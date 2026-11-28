@@ -39,7 +39,7 @@ const MAX_PENDING_SHARED: usize = 128;
 const MAX_PENDING_PER_ATTACHMENT: usize = 32;
 const MAX_ORPHANED_PENDING: usize = 256;
 const MAX_WAITING_STARTUPS: usize = 64;
-const MAX_PINNED_CLIENT_REQUESTS: usize = 64;
+const MAX_CLIENT_REQUESTS: usize = 64;
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(
@@ -134,10 +134,9 @@ impl Args {
                 Arg::new("client_request_timeout")
                     .long("client-request-timeout")
                     .value_name("DURATION")
-                    .requires("pinned_session")
                     .value_parser(parse_duration)
                     .help(
-                        "Timeout for relayed agent-to-client requests in pinned mode (e.g. 30s, 5m; default 5m)",
+                        "Timeout for relayed agent-to-client requests (e.g. 30s, 5m; default 5m)",
                     ),
             )
             .subcommand(
@@ -330,9 +329,6 @@ fn parse_replay_mode(
     if cursor == &object([("type", "start".into())]) {
         return Ok(ReplayMode::Start);
     }
-    if !pinned {
-        return Err(Failure::bad("unsupported replay cursor"));
-    }
     let Some(map) = cursor.as_object() else {
         return Err(Failure::invalid_params("unsupported replay cursor"));
     };
@@ -473,18 +469,14 @@ impl IntoResponse for Failure {
             .into_response()
     }
 }
-#[derive(Clone, Debug)]
-struct PinnedConfig {
-    session_id: String,
-    client_request_timeout: Duration,
-}
 struct Gateway {
     // Set only by shutdown while holding sessions; checked again under that
     // lock by create/restore so late HTTP requests cannot escape the drain.
     stopping: AtomicBool,
     token: BearerToken,
     roots: Vec<PathBuf>,
-    pinned: Option<PinnedConfig>,
+    pinned_session: Option<String>,
+    client_request_timeout: Duration,
     // Writers: create/restore inserts a fully spawned actor; reclamation removes
     // completed actors; shutdown takes all entries. No guard spans await or child
     // teardown. Before insertion Child is kill-on-drop; afterwards actor owns it.
@@ -641,13 +633,10 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if roots.is_empty() {
         return Err("at least one --project directory is required".into());
     }
-    let pinned = match args.pinned_session {
+    let pinned_session = match args.pinned_session {
         Some(session_id) => {
             crate::session::validate_id(&session_id)?;
-            Some(PinnedConfig {
-                session_id,
-                client_request_timeout: args.client_request_timeout,
-            })
+            Some(session_id)
         }
         None => None,
     };
@@ -655,7 +644,8 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
         stopping: AtomicBool::new(false),
         token: BearerToken::load(&path)?,
         roots,
-        pinned,
+        pinned_session,
+        client_request_timeout: args.client_request_timeout,
         sessions: Mutex::new(HashMap::new()),
     });
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
@@ -755,7 +745,7 @@ async fn handle(
             gateway.reclaim_exited().await;
             let entries = gateway.sessions.lock().await.clone();
             let roots = gateway.roots.clone();
-            let pinned_id = gateway.pinned.as_ref().map(|p| p.session_id.clone());
+            let pinned_id = gateway.pinned_session.clone();
             let rows = tokio::task::spawn_blocking(move || {
                 let mut rows = Vec::new();
                 for root in &roots {
@@ -826,23 +816,18 @@ async fn handle(
                 return Err(Failure::root("project is not registered"));
             }
             gateway.reclaim_exited().await;
-            let (id, check_workspace, pinned_timeout) = if let Some(pinned) = &gateway.pinned {
+            let (id, check_workspace, pinned) = if let Some(pinned_id) = &gateway.pinned_session {
                 if let Some(requested) = &session
-                    && requested != &pinned.session_id
+                    && requested != pinned_id
                 {
                     return Err(Failure::bad(format!(
-                        "gateway is pinned to session {}; other session ids are not allowed",
-                        pinned.session_id
+                        "gateway is pinned to session {pinned_id}; other session ids are not allowed"
                     )));
                 }
-                (
-                    pinned.session_id.clone(),
-                    true,
-                    Some(pinned.client_request_timeout),
-                )
+                (pinned_id.clone(), true, true)
             } else {
                 let check = session.is_some();
-                (session.unwrap_or_else(crate::session::new_id), check, None)
+                (session.unwrap_or_else(crate::session::new_id), check, false)
             };
             let mut restore = false;
             if check_workspace {
@@ -860,7 +845,7 @@ async fn handle(
                 drop(entries);
                 let belongs =
                     crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)?;
-                if pinned_timeout.is_none() && !belongs {
+                if !pinned && !belongs {
                     return Err(Failure::root("session does not belong to this project"));
                 }
                 restore = belongs;
@@ -874,8 +859,15 @@ async fn handle(
                     return Err(Failure::root("session belongs to another project"));
                 }
             } else {
-                let entry = spawn(&root, &id, restore, force, pinned_timeout)
-                    .map_err(|error| Failure::unavailable(error.to_string()))?;
+                let entry = spawn(
+                    &root,
+                    &id,
+                    restore,
+                    force,
+                    pinned,
+                    gateway.client_request_timeout,
+                )
+                .map_err(|error| Failure::unavailable(error.to_string()))?;
                 let replaced = entries.insert(id.clone(), entry);
                 drop(entries);
                 drop(replaced);
@@ -894,12 +886,11 @@ async fn handle(
                 | Request::Detach { session, .. } => session,
                 _ => return Err(Failure::bad("invalid operation")),
             };
-            if let Some(pinned) = &gateway.pinned
-                && id != &pinned.session_id
+            if let Some(pinned_id) = &gateway.pinned_session
+                && id != pinned_id
             {
                 return Err(Failure::bad(format!(
-                    "gateway is pinned to session {}; other session ids are not allowed",
-                    pinned.session_id
+                    "gateway is pinned to session {pinned_id}; other session ids are not allowed"
                 )));
             }
             let entry = gateway
@@ -1011,7 +1002,7 @@ struct WaitingStartup {
     request_id: Value,
     replay: ReplayMode,
 }
-struct PreparedPinnedStartup {
+struct PreparedStartup {
     messages: Vec<Value>,
     pending_requests: Vec<(String, Value)>,
 }
@@ -1025,8 +1016,9 @@ struct PendingClientRequest {
     // True once any target failed with a non-(-32601) error; prevents treating
     // remaining -32601 declines as "no attachment supports this".
     had_client_error: bool,
-    // True once any target detached without answering (e.g. mid-reload); keeps
-    // the request pending until timeout even if remaining targets reply -32601.
+    // True once any target detached without answering (e.g. mid-reload or
+    // controller replacement); keeps the request pending until timeout even if
+    // remaining targets reply -32601.
     had_detached_target: bool,
     // Buffered child-bound JSON-RPC reply when child stdin is backpressured.
     resolved_reply: Option<(Value, Option<Arc<agent_client_protocol::ChargedFrame>>)>,
@@ -1040,45 +1032,14 @@ struct PinnedState {
     attachments: HashMap<String, Attachment>,
     startup_driver: Option<String>,
     waiting_startups: Vec<WaitingStartup>,
-    client_request_timeout: Duration,
-    next_relay_id: u64,
-    client_requests: HashMap<String, PendingClientRequest>,
 }
 impl PinnedState {
-    fn new(client_request_timeout: Duration) -> Self {
+    fn new() -> Self {
         Self {
             attachments: HashMap::new(),
             startup_driver: None,
             waiting_startups: Vec::new(),
-            client_request_timeout,
-            next_relay_id: 0,
-            client_requests: HashMap::new(),
         }
-    }
-
-    fn pending_request_messages(&self) -> Vec<(String, Value)> {
-        let mut items: Vec<_> = self
-            .client_requests
-            .iter()
-            .filter(|(_, req)| req.resolved_reply.is_none())
-            .map(|(relay_id, req)| {
-                (
-                    req.seq,
-                    relay_id.clone(),
-                    object([
-                        ("jsonrpc", "2.0".into()),
-                        ("id", relay_id.clone().into()),
-                        ("method", req.method.clone().into()),
-                        ("params", req.params.clone()),
-                    ]),
-                )
-            })
-            .collect();
-        items.sort_by_key(|(seq, _, _)| *seq);
-        items
-            .into_iter()
-            .map(|(_, relay_id, message)| (relay_id, message))
-            .collect()
     }
 }
 struct Actor {
@@ -1093,6 +1054,9 @@ struct Actor {
     committed_owner: Option<CommittedOwner>,
     // Present only in `--pinned-session` mode; default single-controller mode leaves this None.
     pinned: Option<PinnedState>,
+    client_request_timeout: Duration,
+    next_relay_id: u64,
+    client_requests: HashMap<String, PendingClientRequest>,
     serial: u64,
     pending: HashMap<u64, Pending>,
     initialized: Option<Value>,
@@ -1107,7 +1071,13 @@ struct Actor {
     replay_complete: bool,
 }
 impl Actor {
-    fn new(id: String, root: PathBuf, restore: bool, pinned_timeout: Option<Duration>) -> Self {
+    fn new(
+        id: String,
+        root: PathBuf,
+        restore: bool,
+        pinned: bool,
+        client_request_timeout: Duration,
+    ) -> Self {
         Self {
             id,
             root,
@@ -1115,7 +1085,10 @@ impl Actor {
             closed: false,
             attachment: None,
             committed_owner: None,
-            pinned: pinned_timeout.map(PinnedState::new),
+            pinned: pinned.then(PinnedState::new),
+            client_request_timeout,
+            next_relay_id: 0,
+            client_requests: HashMap::new(),
             serial: 0,
             pending: HashMap::new(),
             initialized: None,
@@ -1137,7 +1110,8 @@ fn spawn(
     id: &str,
     restore: bool,
     force: bool,
-    pinned_timeout: Option<Duration>,
+    pinned: bool,
+    client_request_timeout: Duration,
 ) -> io::Result<Entry> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
@@ -1156,7 +1130,13 @@ fn spawn(
         }
     }
     let child = command.spawn()?;
-    let actor = Actor::new(id.to_owned(), root.to_owned(), restore, pinned_timeout);
+    let actor = Actor::new(
+        id.to_owned(),
+        root.to_owned(),
+        restore,
+        pinned,
+        client_request_timeout,
+    );
     let (sender, receiver) = mpsc::channel(32);
     let (completion, stopped) = watch::channel(());
     tokio::spawn(async move {
@@ -1205,7 +1185,7 @@ impl Actor {
                 None
             };
             let next_deadline = if withdrawal.is_none() && ready_client_reply.is_none() {
-                self.next_pinned_deadline()
+                self.next_deadline()
             } else {
                 None
             };
@@ -1331,7 +1311,7 @@ impl Actor {
             }
         }
         // Cancel any pending relayed requests for live targets when the child exits.
-        self.cancel_all_relayed_client_requests();
+        let cancelled_relays = self.cancel_all_relayed_client_requests();
         // EOF permits ACP's normal session cleanup to release transcript locks.
         // Abort the writer (including a stalled write) to close stdin, then drain
         // stdout concurrently with waiting: final notifications must not fill a
@@ -1357,14 +1337,13 @@ impl Actor {
                             continue;
                         }
                         let poll = matches!(command.request, Request::Poll { .. });
-                        let has_pinned_drain = poll
+                        let has_exit_drain = poll
                             && !stopping
-                            && self.pinned.as_ref().is_some_and(|p| {
-                                p.attachments.values().any(|a| !a.events.is_empty())
-                            });
+                            && cancelled_relays
+                            && self.has_queued_attachment_events();
                         let result = if self.closed {
                             self.command(command.request, &writes)
-                        } else if has_pinned_drain {
+                        } else if has_exit_drain {
                             Ok(object([]))
                         } else {
                             Err(Failure::unavailable("child exited; restore its transcript"))
@@ -1405,26 +1384,17 @@ impl Actor {
                 }
             };
             let _ = tokio::time::timeout(LEASE, drain).await;
-        } else if !stopping
-            && self
-                .pinned
-                .as_ref()
-                .is_some_and(|p| p.attachments.values().any(|a| !a.events.is_empty()))
-        {
+        } else if !stopping && cancelled_relays && self.has_queued_attachment_events() {
             // Briefly drain queued terminal notifications (such as $/cancel_request
-            // for relayed requests) before reporting child exit to pinned attachments.
+            // for relayed requests) before reporting child exit to live attachments.
             let drain = async {
                 while let Some(command) = commands.recv().await {
                     if matches!(command.request, Request::Shutdown) {
                         break;
                     }
-                    let result = self.drain_exited_pinned(command.request);
+                    let result = self.drain_exited(command.request);
                     let _ = command.reply.send(result);
-                    if !self
-                        .pinned
-                        .as_ref()
-                        .is_some_and(|p| p.attachments.values().any(|a| !a.events.is_empty()))
-                    {
+                    if !self.has_queued_attachment_events() {
                         break;
                     }
                 }
@@ -1439,8 +1409,80 @@ impl Actor {
             let retired = self.attachment.take().map(|attachment| attachment.id);
             if let Some(id) = retired {
                 self.mark_withdrawals(&id);
+                self.mark_target_detached(&id);
             }
         }
+    }
+    fn live_attachment_ids(&self) -> Vec<String> {
+        if let Some(pinned) = &self.pinned {
+            pinned
+                .attachments
+                .values()
+                .filter(|a| a.live && !a.closing && !a.overflowed)
+                .map(|a| a.id.clone())
+                .collect()
+        } else {
+            self.attachment
+                .as_ref()
+                .filter(|a| a.live && a.touched.elapsed() < LEASE)
+                .map(|a| a.id.clone())
+                .into_iter()
+                .collect()
+        }
+    }
+    fn has_queued_attachment_events(&self) -> bool {
+        if let Some(pinned) = &self.pinned {
+            pinned.attachments.values().any(|a| !a.events.is_empty())
+        } else {
+            self.attachment
+                .as_ref()
+                .is_some_and(|a| !a.events.is_empty())
+        }
+    }
+    fn push_to_attachment(&mut self, attachment_id: &str, message: Value) -> bool {
+        if self.pinned.is_some() {
+            return self.push_pinned_attachment(attachment_id, message);
+        }
+        if self
+            .attachment
+            .as_ref()
+            .is_some_and(|a| a.id == attachment_id)
+        {
+            self.emit(message);
+            return self.attachment.is_some();
+        }
+        false
+    }
+    fn mark_target_detached(&mut self, attachment_id: &str) {
+        for request in self.client_requests.values_mut() {
+            if request.targets.remove(attachment_id) {
+                request.had_detached_target = true;
+            }
+        }
+    }
+    fn pending_request_messages(&self) -> Vec<(String, Value)> {
+        let mut items: Vec<_> = self
+            .client_requests
+            .iter()
+            .filter(|(_, req)| req.resolved_reply.is_none())
+            .map(|(relay_id, req)| {
+                (
+                    req.seq,
+                    relay_id.clone(),
+                    object([
+                        ("jsonrpc", "2.0".into()),
+                        ("id", relay_id.clone().into()),
+                        ("method", req.method.clone().into()),
+                        ("params", req.params.clone()),
+                    ]),
+                )
+            })
+            .collect();
+        items.sort_by_key(|(seq, _, _)| *seq);
+        items
+            .into_iter()
+            .map(|(_, relay_id, message)| (relay_id, message))
+            .collect()
     }
     fn push_pinned_attachment(&mut self, attachment_id: &str, message: Value) -> bool {
         let Some(pinned) = &mut self.pinned else {
@@ -1467,12 +1509,8 @@ impl Actor {
                 pending.orphaned = true;
             }
         }
+        self.mark_target_detached(attachment_id);
         if let Some(pinned) = &mut self.pinned {
-            for request in pinned.client_requests.values_mut() {
-                if request.targets.remove(attachment_id) {
-                    request.had_detached_target = true;
-                }
-            }
             pinned
                 .waiting_startups
                 .retain(|waiter| waiter.attachment != attachment_id);
@@ -1509,7 +1547,7 @@ impl Actor {
             }
         }
         for waiter in failed_waiters {
-            self.push_pinned_startup_error(
+            self.push_startup_error(
                 &waiter.attachment,
                 waiter.request_id,
                 object([
@@ -1538,34 +1576,46 @@ impl Actor {
             self.retire_pinned_attachment(&id, RetireMode::Remove);
         }
     }
-    fn drain_exited_pinned(&mut self, request: Request) -> ResultValue {
+    fn drain_exited(&mut self, request: Request) -> ResultValue {
         match request {
             Request::Detach { attachment, .. } => {
                 if let Some(pinned) = &mut self.pinned {
                     pinned.attachments.remove(&attachment);
+                } else if self.attachment.as_ref().is_some_and(|a| a.id == attachment) {
+                    self.attachment = None;
                 }
                 Ok(object([]))
             }
             Request::Poll {
                 attachment, cursor, ..
             } => {
-                let Some(pinned) = &mut self.pinned else {
-                    return Err(Failure::unavailable("child exited; restore its transcript"));
+                let entry = if let Some(pinned) = &mut self.pinned {
+                    let Some(entry) = pinned.attachments.get_mut(&attachment) else {
+                        return Err(Failure::unavailable("child exited; restore its transcript"));
+                    };
+                    if entry.overflowed {
+                        pinned.attachments.remove(&attachment);
+                        return Err(Failure(
+                            StatusCode::CONFLICT,
+                            "attachment queue overflowed; reconnect".into(),
+                            "queue_overflow",
+                        ));
+                    }
+                    entry
+                } else {
+                    let Some(entry) = self.attachment.as_mut().filter(|a| a.id == attachment)
+                    else {
+                        return Err(Failure::unavailable("child exited; restore its transcript"));
+                    };
+                    entry
                 };
-                let Some(entry) = pinned.attachments.get_mut(&attachment) else {
-                    return Err(Failure::unavailable("child exited; restore its transcript"));
-                };
-                if entry.overflowed {
-                    pinned.attachments.remove(&attachment);
-                    return Err(Failure(
-                        StatusCode::CONFLICT,
-                        "attachment queue overflowed; reconnect".into(),
-                        "queue_overflow",
-                    ));
-                }
                 let (events, _) = entry.poll(cursor)?;
                 if events.is_empty() {
-                    pinned.attachments.remove(&attachment);
+                    if let Some(pinned) = &mut self.pinned {
+                        pinned.attachments.remove(&attachment);
+                    } else {
+                        self.attachment = None;
+                    }
                     return Err(Failure::unavailable("child exited; restore its transcript"));
                 }
                 Ok(object([
@@ -1576,12 +1626,28 @@ impl Actor {
             _ => Err(Failure::unavailable("child exited; restore its transcript")),
         }
     }
-    fn push_pinned_startup_error(&mut self, attachment_id: &str, request_id: Value, error: Value) {
-        if !self.pinned.as_ref().is_some_and(|p| {
-            p.attachments
+    fn active_attachment(&self, attachment_id: &str) -> Option<&Attachment> {
+        if let Some(pinned) = &self.pinned {
+            pinned
+                .attachments
                 .get(attachment_id)
-                .is_some_and(|a| !a.closing && !a.overflowed)
-        }) {
+                .filter(|a| !a.closing && !a.overflowed)
+        } else {
+            self.attachment.as_ref().filter(|a| a.id == attachment_id)
+        }
+    }
+    fn active_attachment_mut(&mut self, attachment_id: &str) -> Option<&mut Attachment> {
+        if let Some(pinned) = &mut self.pinned {
+            pinned
+                .attachments
+                .get_mut(attachment_id)
+                .filter(|a| !a.closing && !a.overflowed)
+        } else {
+            self.attachment.as_mut().filter(|a| a.id == attachment_id)
+        }
+    }
+    fn push_startup_error(&mut self, attachment_id: &str, request_id: Value, error: Value) {
+        if self.active_attachment(attachment_id).is_none() {
             return;
         }
         let message = object([
@@ -1589,9 +1655,9 @@ impl Actor {
             ("id", request_id),
             ("error", error),
         ]);
-        if self.push_pinned_attachment(attachment_id, message)
-            && let Some(pinned) = &mut self.pinned
-            && let Some(attachment) = pinned.attachments.get_mut(attachment_id)
+        if self.push_to_attachment(attachment_id, message)
+            && self.pinned.is_some()
+            && let Some(attachment) = self.active_attachment_mut(attachment_id)
         {
             attachment.live = false;
             attachment.closing = true;
@@ -1611,34 +1677,31 @@ impl Actor {
         seq
     }
     fn next_ready_client_reply(&self) -> Option<String> {
-        let pinned = self.pinned.as_ref()?;
         let now = Instant::now();
-        pinned
-            .client_requests
+        self.client_requests
             .iter()
             .filter(|(_, req)| req.resolved_reply.is_some() || req.deadline <= now)
             .min_by_key(|(_, req)| (req.resolved_reply.is_none(), req.deadline, req.seq))
             .map(|(relay_id, _)| relay_id.clone())
     }
-    fn next_pinned_deadline(&self) -> Option<Instant> {
-        let pinned = self.pinned.as_ref()?;
-        let request_deadline = pinned
+    fn next_deadline(&self) -> Option<Instant> {
+        let request_deadline = self
             .client_requests
             .values()
             .filter(|req| req.resolved_reply.is_none())
             .map(|req| req.deadline)
             .min();
-        let lease_deadline = pinned.attachments.values().map(|a| a.touched + LEASE).min();
+        let lease_deadline = self
+            .pinned
+            .as_ref()
+            .and_then(|pinned| pinned.attachments.values().map(|a| a.touched + LEASE).min());
         match (request_deadline, lease_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         }
     }
     fn flush_client_request_reply(&mut self, relay_id: &str, permit: mpsc::Permit<'_, ChildWrite>) {
-        let Some(pinned) = &mut self.pinned else {
-            return;
-        };
-        let Some(req) = pinned.client_requests.remove(relay_id) else {
+        let Some(req) = self.client_requests.remove(relay_id) else {
             return;
         };
         if let Some((message, charge)) = req.resolved_reply {
@@ -1656,24 +1719,22 @@ impl Actor {
         });
         let cancel = cancel_request_message(Value::String(relay_id.to_owned()));
         for target in req.targets {
-            self.push_pinned_attachment(&target, cancel.clone());
+            self.push_to_attachment(&target, cancel.clone());
         }
     }
-    fn cancel_all_relayed_client_requests(&mut self) {
-        let drained = if let Some(pinned) = &mut self.pinned {
-            std::mem::take(&mut pinned.client_requests)
-        } else {
-            return;
-        };
+    fn cancel_all_relayed_client_requests(&mut self) -> bool {
+        let drained = std::mem::take(&mut self.client_requests);
+        let mut notified = false;
         for (relay_id, req) in drained {
             if req.resolved_reply.is_some() {
                 continue;
             }
             let cancel = cancel_request_message(Value::String(relay_id));
             for target in req.targets {
-                self.push_pinned_attachment(&target, cancel.clone());
+                notified |= self.push_to_attachment(&target, cancel.clone());
             }
         }
+        notified
     }
     fn relay_client_request(
         &mut self,
@@ -1694,19 +1755,11 @@ impl Actor {
                 ),
             ])
         };
-        let Some(pinned) = &mut self.pinned else {
-            return Some(no_services());
-        };
-        let live_targets: Vec<String> = pinned
-            .attachments
-            .values()
-            .filter(|a| a.live && !a.closing && !a.overflowed)
-            .map(|a| a.id.clone())
-            .collect();
+        let live_targets = self.live_attachment_ids();
         if live_targets.is_empty() {
             return Some(no_services());
         }
-        if pinned.client_requests.len() >= MAX_PINNED_CLIENT_REQUESTS {
+        if self.client_requests.len() >= MAX_CLIENT_REQUESTS {
             return Some(object([
                 ("jsonrpc", "2.0".into()),
                 ("id", child_id),
@@ -1719,12 +1772,12 @@ impl Actor {
                 ),
             ]));
         }
-        let Some(seq) = pinned.next_relay_id.checked_add(1) else {
+        let Some(seq) = self.next_relay_id.checked_add(1) else {
             return Some(no_services());
         };
-        pinned.next_relay_id = seq;
+        self.next_relay_id = seq;
         let relay_id = format!("kit-gw-req-{seq}");
-        let timeout = pinned.client_request_timeout;
+        let timeout = self.client_request_timeout;
         let relayed = object([
             ("jsonrpc", "2.0".into()),
             ("id", relay_id.clone().into()),
@@ -1733,50 +1786,45 @@ impl Actor {
         ]);
         let mut delivered = HashSet::new();
         for target in live_targets {
-            if self.push_pinned_attachment(&target, relayed.clone()) {
+            if self.push_to_attachment(&target, relayed.clone()) {
                 delivered.insert(target);
             }
         }
         if delivered.is_empty() {
             return Some(no_services());
         }
-        if let Some(pinned) = &mut self.pinned {
-            pinned.client_requests.insert(
-                relay_id,
-                PendingClientRequest {
-                    seq,
-                    child_id,
-                    method,
-                    params,
-                    targets: delivered,
-                    deadline: Instant::now() + timeout,
-                    had_client_error: false,
-                    had_detached_target: false,
-                    resolved_reply: None,
-                },
-            );
-        }
+        self.client_requests.insert(
+            relay_id,
+            PendingClientRequest {
+                seq,
+                child_id,
+                method,
+                params,
+                targets: delivered,
+                deadline: Instant::now() + timeout,
+                had_client_error: false,
+                had_detached_target: false,
+                resolved_reply: None,
+            },
+        );
         None
     }
     fn cancel_relayed_client_request(&mut self, child_request_id: &Value) {
-        let Some(pinned) = &mut self.pinned else {
-            return;
-        };
-        let Some(relay_id) = pinned.client_requests.iter().find_map(|(relay_id, req)| {
+        let Some(relay_id) = self.client_requests.iter().find_map(|(relay_id, req)| {
             (req.resolved_reply.is_none() && &req.child_id == child_request_id)
                 .then(|| relay_id.clone())
         }) else {
             return;
         };
-        let Some(req) = pinned.client_requests.remove(&relay_id) else {
+        let Some(req) = self.client_requests.remove(&relay_id) else {
             return;
         };
         let cancel = cancel_request_message(Value::String(relay_id));
         for target in req.targets {
-            self.push_pinned_attachment(&target, cancel.clone());
+            self.push_to_attachment(&target, cancel.clone());
         }
     }
-    fn prepare_pinned_startup(
+    fn prepare_startup(
         &self,
         attachment_id: &str,
         existing_events: usize,
@@ -1784,12 +1832,8 @@ impl Actor {
         result: Value,
         request_id: Value,
         replay: &ReplayMode,
-    ) -> Result<PreparedPinnedStartup, Failure> {
-        let pending_requests = self
-            .pinned
-            .as_ref()
-            .map(PinnedState::pending_request_messages)
-            .unwrap_or_default();
+    ) -> Result<PreparedStartup, Failure> {
+        let pending_requests = self.pending_request_messages();
         let pending_bytes: usize = pending_requests
             .iter()
             .map(|(_, m)| m.to_string().len())
@@ -1818,44 +1862,28 @@ impl Actor {
                 "session snapshot exceeds the gateway limit",
             ));
         }
-        Ok(PreparedPinnedStartup {
+        Ok(PreparedStartup {
             messages,
             pending_requests,
         })
     }
-    fn apply_pinned_startup(&mut self, attachment_id: &str, prepared: PreparedPinnedStartup) {
+    fn apply_startup(&mut self, attachment_id: &str, prepared: PreparedStartup) {
         for update in prepared.messages {
-            self.push_pinned_attachment(attachment_id, update);
+            self.push_to_attachment(attachment_id, update);
         }
         for (relay_id, req_msg) in prepared.pending_requests {
-            let delivered = if let Some(pinned) = &mut self.pinned
-                && let Some(attachment) = pinned.attachments.get_mut(attachment_id)
-                && !attachment.overflowed
-                && !attachment.closing
-            {
-                // Relayed requests are already bounded by MAX_PINNED_CLIENT_REQUESTS;
-                // reserve startup headroom so a complete full journal never fails on them.
+            if let Some(attachment) = self.active_attachment_mut(attachment_id) {
                 attachment.push_reserved(req_msg);
-                true
-            } else {
-                false
-            };
-            if delivered
-                && let Some(pinned) = &mut self.pinned
-                && let Some(req) = pinned.client_requests.get_mut(&relay_id)
-            {
-                req.targets.insert(attachment_id.to_owned());
+                if let Some(req) = self.client_requests.get_mut(&relay_id) {
+                    req.targets.insert(attachment_id.to_owned());
+                }
             }
         }
-        if let Some(pinned) = &mut self.pinned
-            && let Some(attachment) = pinned.attachments.get_mut(attachment_id)
-            && !attachment.overflowed
-            && !attachment.closing
-        {
+        if let Some(attachment) = self.active_attachment_mut(attachment_id) {
             attachment.live = true;
         }
     }
-    fn deliver_pinned_startup(
+    fn deliver_startup(
         &mut self,
         attachment_id: &str,
         result: Value,
@@ -1863,15 +1891,12 @@ impl Actor {
         replay: &ReplayMode,
     ) {
         let Some((existing_events, existing_bytes)) = self
-            .pinned
-            .as_ref()
-            .and_then(|p| p.attachments.get(attachment_id))
-            .filter(|a| !a.closing && !a.overflowed)
+            .active_attachment(attachment_id)
             .map(|a| (a.events.len(), a.bytes))
         else {
             return;
         };
-        match self.prepare_pinned_startup(
+        match self.prepare_startup(
             attachment_id,
             existing_events,
             existing_bytes,
@@ -1880,10 +1905,10 @@ impl Actor {
             replay,
         ) {
             Ok(prepared) => {
-                self.apply_pinned_startup(attachment_id, prepared);
+                self.apply_startup(attachment_id, prepared);
             }
             Err(error) => {
-                self.push_pinned_startup_error(
+                self.push_startup_error(
                     attachment_id,
                     request_id,
                     object([
@@ -1898,24 +1923,11 @@ impl Actor {
     fn output(&mut self, mut message: Value) -> Option<Value> {
         if message.get("method").is_some() {
             if let Some(id) = message.get("id").cloned() {
-                if self.pinned.is_some() {
-                    let method = message["method"].as_str().unwrap_or_default().to_owned();
-                    let params = message.get("params").cloned().unwrap_or_else(|| object([]));
-                    return self.relay_client_request(id, method, params);
-                }
-                return Some(object([
-                    ("jsonrpc", "2.0".into()),
-                    ("id", id),
-                    (
-                        "error",
-                        object([
-                            ("code", (-32601).into()),
-                            ("message", "gateway has no client-side services".into()),
-                        ]),
-                    ),
-                ]));
+                let method = message["method"].as_str().unwrap_or_default().to_owned();
+                let params = message.get("params").cloned().unwrap_or_else(|| object([]));
+                return self.relay_client_request(id, method, params);
             }
-            if self.pinned.is_some() && message["method"] == "$/cancel_request" {
+            if message["method"] == "$/cancel_request" {
                 if let Some(req_id) = message["params"].get("requestId").cloned() {
                     self.cancel_relayed_client_request(&req_id);
                 }
@@ -2011,7 +2023,7 @@ impl Actor {
                             );
                     if let Some(result) = message.get("result").cloned() {
                         for (att, req_id, replay) in recipients {
-                            self.deliver_pinned_startup(&att, result.clone(), req_id, &replay);
+                            self.deliver_startup(&att, result.clone(), req_id, &replay);
                         }
                     } else {
                         let error_obj = message.get("error").cloned().unwrap_or_else(|| {
@@ -2021,7 +2033,7 @@ impl Actor {
                             ])
                         });
                         for (att, req_id, _) in recipients {
-                            self.push_pinned_startup_error(&att, req_id, error_obj.clone());
+                            self.push_startup_error(&att, req_id, error_obj.clone());
                         }
                     }
                 } else if !pending.orphaned
@@ -2041,71 +2053,18 @@ impl Actor {
                 .as_ref()
                 .is_some_and(|a| a.id == pending.attachment)
             {
-                message["id"] = pending.original;
                 if matches!(pending.method.as_str(), "session/new" | "session/resume")
-                    && message.get("result").is_some()
+                    && let Some(result) = message.get("result").cloned()
                 {
-                    let messages = self.startup_messages(
-                        message["result"].clone(),
-                        message["id"].clone(),
-                        &pending.replay,
+                    self.deliver_startup(
                         &pending.attachment,
-                        0,
-                        0,
+                        result,
+                        pending.original,
+                        &pending.replay,
                     );
-                    match messages {
-                        Ok(messages) => {
-                            // Include any unpolled initialization response in admission.
-                            let fits = self.attachment.as_ref().is_some_and(|a| {
-                                a.events.len() + messages.len() <= MAX_QUEUE
-                                    && a.bytes
-                                        + messages
-                                            .iter()
-                                            .map(|m| m.to_string().len())
-                                            .sum::<usize>()
-                                        <= MAX_REPLAY
-                            });
-                            if fits {
-                                for update in messages {
-                                    self.emit(update);
-                                }
-                                if let Some(attachment) = &mut self.attachment {
-                                    attachment.live = true;
-                                }
-                                return None;
-                            }
-                            message = object([
-                                ("jsonrpc", "2.0".into()),
-                                ("id", message["id"].clone()),
-                                (
-                                    "error",
-                                    object([
-                                        ("code", (-32000).into()),
-                                        (
-                                            "message",
-                                            "session snapshot exceeds the gateway limit".into(),
-                                        ),
-                                        ("data", Failure::replay("snapshot overflow").data()),
-                                    ]),
-                                ),
-                            ]);
-                        }
-                        Err(error) => {
-                            message = object([
-                                ("jsonrpc", "2.0".into()),
-                                ("id", message["id"].clone()),
-                                (
-                                    "error",
-                                    object([
-                                        ("code", error.jsonrpc_code().into()),
-                                        ("data", error.data()),
-                                        ("message", error.1.into()),
-                                    ]),
-                                ),
-                            ]);
-                        }
-                    }
+                    return None;
                 }
+                message["id"] = pending.original;
                 self.emit(message);
             }
         }
@@ -2295,7 +2254,9 @@ impl Actor {
         if method == "_kit/session/update_mcp" && message["params"]["sessionId"] != self.id {
             return Err(Failure::bad("ACP session does not match gateway session"));
         }
-        if method == "kit/background/cancel" && message["params"]["session_id"] != self.id {
+        if matches!(method, "kit/background/cancel" | "kit/subagent/steer")
+            && message["params"]["session_id"] != self.id
+        {
             return Err(Failure::bad("ACP session does not match gateway session"));
         }
         Ok(())
@@ -2411,12 +2372,8 @@ impl Actor {
             }
         }
         if method == "initialize" {
-            // Advertise form elicitation capability to the child ONLY in pinned mode.
-            message["params"]["capabilities"] = if pinned {
-                object([("elicitation", object([("form", object([]))]))])
-            } else {
-                object([])
-            };
+            message["params"]["capabilities"] =
+                forwarded_client_capabilities(message["params"].get("capabilities"), pinned);
         }
         let pending = if let Some(original) = original {
             self.serial = self
@@ -2604,30 +2561,23 @@ impl Actor {
                 ));
             }
             let id = crate::session::new_id();
-            let mut attachment = Attachment::new(id.clone());
-            let started = if let (Some(startup), Some(result)) =
-                (startup, self.session_result.clone())
-            {
-                let request_id = startup
-                    .get("id")
-                    .cloned()
-                    .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
-                for message in self.startup_messages(result, request_id, &replay_mode, &id, 0, 0)? {
-                    if !attachment.push(message) {
-                        return Err(Failure::replay(
-                            "session snapshot exceeds the gateway limit",
-                        ));
-                    }
-                }
-                attachment.live = true;
-                true
-            } else {
-                false
-            };
+            let attachment = Attachment::new(id.clone());
+            let prepared =
+                if let (Some(startup), Some(result)) = (startup, self.session_result.clone()) {
+                    let request_id = startup
+                        .get("id")
+                        .cloned()
+                        .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
+                    Some(self.prepare_startup(&id, 0, 0, result, request_id, &replay_mode)?)
+                } else {
+                    None
+                };
+            let started = prepared.is_some();
             // No fallible work after the ownership commit. The previous controller
             // survives every replay/snapshot preparation failure.
             if let Some(previous) = self.attachment.take() {
                 self.mark_withdrawals(&previous.id);
+                self.mark_target_detached(&previous.id);
                 self.flush_withdrawals(writes);
             }
             self.committed_owner = Some(CommittedOwner {
@@ -2636,6 +2586,9 @@ impl Actor {
                 recovery_attempt,
             });
             self.attachment = Some(attachment);
+            if let Some(prepared) = prepared {
+                self.apply_startup(&id, prepared);
+            }
             return Ok(object([
                 ("started", started.into()),
                 ("attachment", id.into()),
@@ -2664,6 +2617,7 @@ impl Actor {
             Request::Detach { attachment, .. } => {
                 self.attachment = None;
                 self.mark_withdrawals(&attachment);
+                self.mark_target_detached(&attachment);
                 self.flush_withdrawals(writes);
                 Ok(object([]))
             }
@@ -2680,6 +2634,12 @@ impl Actor {
                 charge,
                 ..
             } => {
+                if !message.is_object() || message["jsonrpc"] != "2.0" {
+                    return Err(Failure::bad("invalid ACP message"));
+                }
+                if is_client_response(&message) {
+                    return self.handle_client_response(&attachment, message, charge, writes);
+                }
                 let method = message["method"]
                     .as_str()
                     .ok_or_else(|| Failure::bad("ACP method required"))?
@@ -2704,20 +2664,22 @@ impl Actor {
                     return Err(Failure::bad("session close requires a request id"));
                 }
                 let startup = matches!(method.as_str(), "session/new" | "session/resume");
-                if startup {
+                let replay = if startup {
                     if original.is_none() {
                         return Err(Failure::bad("session startup requires a request id"));
                     }
                     if self.attachment.as_ref().is_some_and(|a| a.live) {
                         return Err(Failure::conflict("attachment already opened its session"));
                     }
-                    if let Some(cursor) = message["params"].get("replayFrom")
-                        && !cursor.is_null()
-                        && cursor != &object([("type", "start".into())])
-                    {
-                        return Err(Failure::bad("unsupported replay cursor"));
-                    }
-                }
+                    parse_replay_mode(
+                        message["params"].get("replayFrom"),
+                        &self.id,
+                        false,
+                        method == "session/new",
+                    )?
+                } else {
+                    ReplayMode::None
+                };
                 if let Some(id) = &original
                     && self
                         .pending
@@ -2726,13 +2688,6 @@ impl Actor {
                 {
                     return Err(Failure::conflict("duplicate pending request id"));
                 }
-                let replay = if method == "session/new"
-                    || message["params"]["replayFrom"] == object([("type", "start".into())])
-                {
-                    ReplayMode::Start
-                } else {
-                    ReplayMode::None
-                };
                 if startup && matches!(replay, ReplayMode::Start) && !self.replay_complete {
                     return Err(Failure::replay("full live replay is unavailable"));
                 }
@@ -2749,25 +2704,19 @@ impl Actor {
                         let Some(id) = original else {
                             return Err(Failure::bad("session startup requires a request id"));
                         };
-                        let messages =
-                            self.startup_messages(result, id, &replay, &attachment, 0, 0)?;
-                        let fits = self.attachment.as_ref().is_some_and(|a| {
-                            a.events.len() + messages.len() <= MAX_QUEUE
-                                && a.bytes
-                                    + messages.iter().map(|m| m.to_string().len()).sum::<usize>()
-                                    <= MAX_REPLAY
-                        });
-                        if !fits {
-                            return Err(Failure::replay(
-                                "session snapshot exceeds the gateway limit",
-                            ));
-                        }
-                        for update in messages {
-                            self.emit(update);
-                        }
-                        if let Some(attachment) = &mut self.attachment {
-                            attachment.live = true;
-                        }
+                        let (existing_events, existing_bytes) = self
+                            .attachment
+                            .as_ref()
+                            .map_or((0, 0), |a| (a.events.len(), a.bytes));
+                        let prepared = self.prepare_startup(
+                            &attachment,
+                            existing_events,
+                            existing_bytes,
+                            result,
+                            id,
+                            &replay,
+                        )?;
+                        self.apply_startup(&attachment, prepared);
                     } else if let Some(id) = original {
                         self.emit(object([
                             ("jsonrpc", "2.0".into()),
@@ -2822,12 +2771,11 @@ impl Actor {
                     .get("id")
                     .cloned()
                     .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
-                let prepared =
-                    self.prepare_pinned_startup(&id, 0, 0, result, request_id, &replay_mode)?;
+                let prepared = self.prepare_startup(&id, 0, 0, result, request_id, &replay_mode)?;
                 if let Some(pinned) = &mut self.pinned {
                     pinned.attachments.insert(id.clone(), attachment);
                 }
-                self.apply_pinned_startup(&id, prepared);
+                self.apply_startup(&id, prepared);
                 true
             } else if let Some(startup_msg) = startup
                 && startup_in_flight
@@ -2948,16 +2896,8 @@ impl Actor {
                     return Err(Failure::bad("invalid ACP message"));
                 }
                 // Client-to-agent JSON-RPC response for a relayed request.
-                if message.get("method").is_none()
-                    && (message.get("result").is_some_and(|v| !v.is_null())
-                        || message.get("error").is_some_and(Value::is_object))
-                {
-                    return self.handle_pinned_client_response(
-                        &attachment,
-                        message,
-                        charge,
-                        writes,
-                    );
+                if is_client_response(&message) {
+                    return self.handle_client_response(&attachment, message, charge, writes);
                 }
                 let method = message["method"]
                     .as_str()
@@ -3086,7 +3026,7 @@ impl Actor {
         }
     }
 
-    fn handle_pinned_client_response(
+    fn handle_client_response(
         &mut self,
         attachment: &str,
         message: Value,
@@ -3096,12 +3036,12 @@ impl Actor {
         let Some(relay_id) = message["id"].as_str().map(str::to_owned) else {
             return Ok(object([]));
         };
-        let Some((method, is_target)) = self.pinned.as_ref().and_then(|p| {
-            p.client_requests
-                .get(&relay_id)
-                .filter(|req| req.resolved_reply.is_none())
-                .map(|req| (req.method.clone(), req.targets.contains(attachment)))
-        }) else {
+        let Some((method, is_target)) = self
+            .client_requests
+            .get(&relay_id)
+            .filter(|req| req.resolved_reply.is_none())
+            .map(|req| (req.method.clone(), req.targets.contains(attachment)))
+        else {
             // Already resolved, cancelled, or expired; ignore late duplicate race.
             return Ok(object([]));
         };
@@ -3111,9 +3051,7 @@ impl Actor {
         if let Some(error) = message.get("error").filter(|v| v.is_object()) {
             let is_unsupported = error["code"].as_i64() == Some(-32601);
             let mut should_decline = None;
-            if let Some(pinned) = &mut self.pinned
-                && let Some(req) = pinned.client_requests.get_mut(&relay_id)
-            {
+            if let Some(req) = self.client_requests.get_mut(&relay_id) {
                 req.targets.remove(attachment);
                 if !is_unsupported {
                     // Client-side failure: drop only this target and keep pending
@@ -3152,9 +3090,7 @@ impl Actor {
             return Err(Failure::bad("invalid response for relayed client request"));
         }
         let mut other_targets = Vec::new();
-        if let Some(pinned) = &mut self.pinned
-            && let Some(req) = pinned.client_requests.get_mut(&relay_id)
-        {
+        if let Some(req) = self.client_requests.get_mut(&relay_id) {
             let reply = object([
                 ("jsonrpc", "2.0".into()),
                 ("id", req.child_id.clone()),
@@ -3171,7 +3107,7 @@ impl Actor {
         }
         let cancel = cancel_request_message(Value::String(relay_id));
         for target in other_targets {
-            self.push_pinned_attachment(&target, cancel.clone());
+            self.push_to_attachment(&target, cancel.clone());
         }
         Ok(object([]))
     }
@@ -3185,6 +3121,29 @@ fn has_nonempty_mcp_servers(message: &Value) -> bool {
         .is_some_and(|servers| !servers.is_null() && servers != &Value::Array(Vec::new()))
 }
 
+fn is_client_response(message: &Value) -> bool {
+    message.get("method").is_none()
+        && (message.get("result").is_some_and(|v| !v.is_null())
+            || message.get("error").is_some_and(Value::is_object))
+}
+
+fn forwarded_client_capabilities(client_caps: Option<&Value>, pinned: bool) -> Value {
+    // In pinned mode, many heterogeneous clients share one child initialized once,
+    // so always advertise form elicitation (relay handles declines). In default
+    // mode, forward only relayable capabilities declared by the connecting client
+    // (stripping host-only auth, browser-callback url elicitation, fs, terminal).
+    let advertise_form = pinned
+        || client_caps
+            .and_then(|caps| caps.get("elicitation"))
+            .and_then(|elicitation| elicitation.get("form"))
+            .is_some_and(Value::is_object);
+    if advertise_form {
+        object([("elicitation", object([("form", object([]))]))])
+    } else {
+        object([])
+    }
+}
+
 fn is_supported_acp_method(method: &str, allow_close: bool) -> bool {
     matches!(
         method,
@@ -3194,6 +3153,7 @@ fn is_supported_acp_method(method: &str, allow_close: bool) -> bool {
             | "session/prompt"
             | "session/cancel"
             | "kit/background/cancel"
+            | "kit/subagent/steer"
             | "kit/session/status"
             | "session/set_config_option"
             | "_kit/session/update_mcp"

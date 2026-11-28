@@ -31,7 +31,8 @@ impl Harness {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
             roots: vec![directory.path().canonicalize().unwrap()],
-            pinned: None,
+            pinned_session: None,
+            client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
             sessions: Mutex::new(HashMap::new()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -106,7 +107,13 @@ for line in sys.stdin:
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let actor = Actor::new(id.to_owned(), self.gateway.roots[0].clone(), false, None);
+        let actor = Actor::new(
+            id.to_owned(),
+            self.gateway.roots[0].clone(),
+            false,
+            false,
+            DEFAULT_CLIENT_REQUEST_TIMEOUT,
+        );
         let (sender, receiver) = mpsc::channel(32);
         let (completion, stopped) = watch::channel(());
         tokio::spawn(async move {
@@ -433,7 +440,13 @@ fn bind_policy_requires_separate_explicit_opt_ins() {
 }
 
 pub(super) fn isolated_actor() -> Actor {
-    Actor::new("resident".into(), PathBuf::from("/approved"), false, None)
+    Actor::new(
+        "resident".into(),
+        PathBuf::from("/approved"),
+        false,
+        false,
+        DEFAULT_CLIENT_REQUEST_TIMEOUT,
+    )
 }
 
 #[tokio::test]

@@ -158,6 +158,10 @@ struct SdkClient {
 
 impl SdkClient {
     async fn connect(url: &str) -> Self {
+        Self::connect_with_capabilities(url, json!({})).await
+    }
+
+    async fn connect_with_capabilities(url: &str, capabilities: Value) -> Self {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
@@ -176,7 +180,17 @@ impl SdkClient {
             transport: tokio::spawn(future.expect("HTTP transport requires a connection driver")),
             updates: Vec::new(),
         };
-        let response = client.request(1, "initialize", json!({"protocolVersion":2,"info":{"name":"standard-sdk-test","version":"0"},"capabilities":{}})).await;
+        let response = client
+            .request(
+                1,
+                "initialize",
+                json!({
+                    "protocolVersion": 2,
+                    "info": {"name": "standard-sdk-test", "version": "0"},
+                    "capabilities": capabilities
+                }),
+            )
+            .await;
         assert_eq!(response["result"]["protocolVersion"], 2, "{response}");
         assert_eq!(
             response["result"]["capabilities"]["session"]["mcp"],
@@ -2096,7 +2110,7 @@ async fn pinned_sdk_http_initialize_capabilities_and_session_stream_contract() {
         initialized,
         json!({"jsonrpc":"2.0","id":1,"result":{
             "protocolVersion":2,"info":{"name":"kit-gateway","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"_meta":{"kit/session/status":{}},"session":{"prompt":{"image":{},"audio":{},"embeddedContext":{},"delivery":{"steer":{},"queue":{}}},"list":{},"mcp":{"stdio":{},"http":{},"_meta":{"kit/updateMcp":{"method":"_kit/session/update_mcp","upsert":true}}}}},
+            "capabilities":{"_meta":{"kit/session/status":{},"kit/subagent/steer":{}},"session":{"prompt":{"image":{},"audio":{},"embeddedContext":{},"delivery":{"steer":{},"queue":{}}},"list":{},"mcp":{"stdio":{},"http":{},"_meta":{"kit/updateMcp":{"method":"_kit/session/update_mcp","upsert":true}}}}},
             "_meta":{"kit/gateway":{"experimental":true,"transport":"bounded-http","maxFrameBytes":1048576,"coreBufferedBytesPerDirection":16777216,"httpEgressBytesPerConnection":4194304,"liveReplayLimitBytes":8388608,"liveReplayLimitEvents":4093}}
         }})
     );
@@ -3561,6 +3575,149 @@ async fn pinned_real_child_retry_storm_reparents_and_does_not_block_other_client
     c1.detach().await;
     final_deliverer.detach().await;
     other_client.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn default_gateway_capability_forwarding_and_replay_cursors_with_real_child() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture.gateway().await;
+
+    // 1. Default-mode client with capabilities: {} (e.g. headless/Go client) must NOT see ask_user.
+    let mut headless = SdkClient::connect(&url).await;
+    let created_headless = headless
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(
+        created_headless.get("error").is_none(),
+        "{created_headless}"
+    );
+    let headless_id = created_headless["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    headless
+        .start_prompt(3, &headless_id, "Check headless tools")
+        .await;
+    let (headless_body, release_h) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let headless_has_ask_user = headless_body["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "ask_user"));
+    assert!(
+        !headless_has_ask_user,
+        "client with capabilities:{{}} must not receive ask_user tool: {headless_body}"
+    );
+    release_h.send("Headless ok.").unwrap();
+    headless.wait_idle().await;
+    headless.detach().await;
+
+    // 2. Default-mode client declaring elicitation.form DOES see ask_user in the real child,
+    //    AND can use _kit_current_turn and _kit_message replay cursors on session/resume!
+    let mut interactive =
+        SdkClient::connect_with_capabilities(&url, json!({"elicitation": {"form": {}}})).await;
+    let created_interactive = interactive
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(
+        created_interactive.get("error").is_none(),
+        "{created_interactive}"
+    );
+    let sid = created_interactive["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Turn 1
+    interactive
+        .start_prompt(3, &sid, "First default turn")
+        .await;
+    let (interactive_body, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let interactive_has_ask_user = interactive_body["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "ask_user"));
+    assert!(
+        interactive_has_ask_user,
+        "client declaring elicitation.form must receive ask_user tool: {interactive_body}"
+    );
+    release1.send("First default answer.").unwrap();
+    interactive.wait_idle().await;
+
+    // Turn 2
+    interactive
+        .start_prompt(4, &sid, "Second default turn")
+        .await;
+    let (_, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    release2.send("Second default answer.").unwrap();
+    interactive.wait_idle().await;
+    let turn2_user_msg_id = interactive
+        .updates
+        .iter()
+        .find_map(|u| {
+            (u["sessionUpdate"] == "user_message"
+                && u["content"].to_string().contains("Second default turn"))
+            .then(|| u["messageId"].as_str().map(str::to_owned))
+            .flatten()
+        })
+        .expect("Turn 2 user_message with messageId");
+    interactive.detach().await;
+
+    // Resume in default mode with _kit_current_turn -> Turn 2 only!
+    let mut resumer1 = SdkClient::connect(&url).await;
+    let resumed_turn = resumer1
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": sid,
+                "cwd": fixture.root,
+                "replayFrom": {"type": "_kit_current_turn"}
+            }),
+        )
+        .await;
+    assert!(resumed_turn.get("error").is_none(), "{resumed_turn}");
+    assert_replayed_answer(&resumer1.updates, "Second default answer.");
+    assert!(
+        !serde_json::to_string(&resumer1.updates)
+            .unwrap()
+            .contains("First default answer.")
+    );
+    resumer1.detach().await;
+
+    // Resume in default mode with _kit_message(turn2_user_msg_id) -> Turn 2 inclusively!
+    let mut resumer2 = SdkClient::connect(&url).await;
+    let resumed_msg = resumer2
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": sid,
+                "cwd": fixture.root,
+                "replayFrom": {
+                    "type": "_kit_message",
+                    "sessionId": sid,
+                    "messageId": turn2_user_msg_id
+                }
+            }),
+        )
+        .await;
+    assert!(resumed_msg.get("error").is_none(), "{resumed_msg}");
+    assert_replayed_answer(&resumer2.updates, "Second default answer.");
+    assert!(
+        !serde_json::to_string(&resumer2.updates)
+            .unwrap()
+            .contains("First default answer.")
+    );
+    resumer2.detach().await;
+
     stop_gateway(&mut gateway).await;
     provider.abort();
 }

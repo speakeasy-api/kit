@@ -25,6 +25,14 @@ impl Drop for PinnedHarness {
 
 impl PinnedHarness {
     async fn new(session_id: &str, client_request_timeout: Duration) -> Self {
+        Self::with_mode(Some(session_id.to_owned()), client_request_timeout).await
+    }
+
+    async fn default_mode(client_request_timeout: Duration) -> Self {
+        Self::with_mode(None, client_request_timeout).await
+    }
+
+    async fn with_mode(pinned_session: Option<String>, client_request_timeout: Duration) -> Self {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "pinned-secret").unwrap();
@@ -32,10 +40,8 @@ impl PinnedHarness {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
             roots: vec![directory.path().canonicalize().unwrap()],
-            pinned: Some(PinnedConfig {
-                session_id: session_id.to_owned(),
-                client_request_timeout,
-            }),
+            pinned_session,
+            client_request_timeout,
             sessions: Mutex::new(HashMap::new()),
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -63,17 +69,12 @@ impl PinnedHarness {
             .kill_on_drop(true)
             .spawn()
             .unwrap();
-        let timeout = self
-            .gateway
-            .pinned
-            .as_ref()
-            .map(|p| p.client_request_timeout)
-            .unwrap_or(DEFAULT_CLIENT_REQUEST_TIMEOUT);
         let actor = Actor::new(
             id.to_owned(),
             self.gateway.roots[0].clone(),
             false,
-            Some(timeout),
+            self.gateway.pinned_session.is_some(),
+            self.gateway.client_request_timeout,
         );
         let (sender, receiver) = mpsc::channel(32);
         let (completion, stopped) = watch::channel(());
@@ -92,6 +93,10 @@ impl PinnedHarness {
     }
 
     async fn connect(&self, name: &str) -> HttpConn {
+        self.connect_with_capabilities(name, json!({})).await
+    }
+
+    async fn connect_with_capabilities(&self, name: &str, capabilities: Value) -> HttpConn {
         let response = self
             .client
             .post(&self.url)
@@ -103,7 +108,7 @@ impl PinnedHarness {
                 "params": {
                     "protocolVersion": 2,
                     "info": { "name": name, "version": "1" },
-                    "capabilities": {}
+                    "capabilities": capabilities
                 }
             }))
             .send()
@@ -234,7 +239,11 @@ impl HttpConn {
 }
 
 fn pinned_actor(id: &str, timeout: Duration) -> Actor {
-    Actor::new(id.into(), PathBuf::from("/approved"), false, Some(timeout))
+    Actor::new(id.into(), PathBuf::from("/approved"), false, true, timeout)
+}
+
+fn default_actor(id: &str, timeout: Duration) -> Actor {
+    Actor::new(id.into(), PathBuf::from("/approved"), false, false, timeout)
 }
 
 #[test]
@@ -261,11 +270,15 @@ fn pinned_cli_flags_and_duration_parsing() {
         DEFAULT_CLIENT_REQUEST_TIMEOUT
     );
 
-    // --client-request-timeout requires --pinned-session
-    assert!(
-        Args::command()
-            .try_get_matches_from(["gateway", "--client-request-timeout", "30s"])
-            .is_err()
+    // --client-request-timeout is valid in default single-controller mode too
+    let non_pinned_matches = Args::command()
+        .try_get_matches_from(["gateway", "--client-request-timeout", "30s"])
+        .unwrap();
+    let non_pinned_args = Args::from_matches(&non_pinned_matches).unwrap();
+    assert!(non_pinned_args.pinned_session.is_none());
+    assert_eq!(
+        non_pinned_args.client_request_timeout,
+        Duration::from_secs(30)
     );
     // Reject zero or invalid durations
     assert!(parse_duration("0s").is_err());
@@ -1251,15 +1264,7 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
             }))
             .is_none()
     );
-    let relay_id = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_id = actor.client_requests.keys().next().unwrap().clone();
     actor
         .command(
             Request::Send {
@@ -1273,14 +1278,7 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
         .unwrap();
     // Request is still pending for c2!
     assert!(child_rx.try_recv().is_err());
-    assert!(
-        actor
-            .pinned
-            .as_ref()
-            .unwrap()
-            .client_requests
-            .contains_key(&relay_id)
-    );
+    assert!(actor.client_requests.contains_key(&relay_id));
     actor
         .command(
             Request::Send {
@@ -1307,15 +1305,7 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
             }))
             .is_none()
     );
-    let relay_id2 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_id2 = actor.client_requests.keys().next().unwrap().clone();
     for att in [&c1, &c2] {
         actor
             .command(
@@ -1353,15 +1343,7 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
             }))
             .is_none()
     );
-    let relay_reload = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_reload = actor.client_requests.keys().next().unwrap().clone();
     // Detach the only target c1 -> must NOT cancel ask-reload!
     actor
         .command(
@@ -1373,14 +1355,7 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
         )
         .unwrap();
     assert!(child_rx.try_recv().is_err());
-    assert!(
-        actor
-            .pinned
-            .as_ref()
-            .unwrap()
-            .client_requests
-            .contains_key(&relay_reload)
-    );
+    assert!(actor.client_requests.contains_key(&relay_reload));
     // Reattach as c3 -> receives pending ask-reload right after startup and answers it!
     let c3 = attach(&mut actor, 3);
     let c3_events: Vec<Value> = actor.pinned.as_ref().unwrap().attachments[&c3]
@@ -1416,15 +1391,7 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
             }))
             .is_none()
     );
-    let relay_timeout = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_timeout = actor.client_requests.keys().next().unwrap().clone();
     assert!(actor.next_ready_client_reply().is_none());
     tokio::time::advance(timeout).await;
     let expired_id = actor.next_ready_client_reply().unwrap();
@@ -1467,21 +1434,13 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
             }))
             .is_none()
     );
-    let relay_cancel = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_cancel = actor.client_requests.keys().next().unwrap().clone();
     actor.output(json!({
         "jsonrpc": "2.0",
         "method": "$/cancel_request",
         "params": { "requestId": "ask-agent-cancel" }
     }));
-    assert!(actor.pinned.as_ref().unwrap().client_requests.is_empty());
+    assert!(actor.client_requests.is_empty());
     let c3_cancel = actor.pinned.as_ref().unwrap().attachments[&c3]
         .events
         .back()
@@ -1674,15 +1633,7 @@ fn pinned_audit_edge_cases_send_before_poll_overflow_close_cleanup_and_null_erro
             }))
             .is_none()
     );
-    let relay_id = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_id = actor.client_requests.keys().next().unwrap().clone();
     actor
         .command(
             Request::Send {
@@ -1729,7 +1680,8 @@ async fn pinned_session_new_without_replay_from_defaults_to_none_and_survives_ev
         "pinned-restore".into(),
         PathBuf::from("/approved"),
         true,
-        Some(Duration::from_secs(60)),
+        true,
+        Duration::from_secs(60),
     );
     let (writes, mut child_rx) = mpsc::channel(8);
     let driver = restore_actor
@@ -2376,15 +2328,7 @@ async fn pinned_non_32601_client_error_keeps_relayed_request_pending_for_late_jo
             }))
             .is_none()
     );
-    let relay1 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay1 = actor.client_requests.keys().next().unwrap().clone();
     actor
         .command(
             Request::Send {
@@ -2411,14 +2355,7 @@ async fn pinned_non_32601_client_error_keeps_relayed_request_pending_for_late_jo
         child_rx.try_recv().is_err(),
         "must NOT send -32601 after non-32601 error"
     );
-    assert!(
-        actor
-            .pinned
-            .as_ref()
-            .unwrap()
-            .client_requests
-            .contains_key(&relay1)
-    );
+    assert!(actor.client_requests.contains_key(&relay1));
 
     // Late joiner c3 receives the still-pending request and answers validly!
     let c3 = attach(&mut actor, 3);
@@ -2467,15 +2404,7 @@ async fn pinned_non_32601_client_error_keeps_relayed_request_pending_for_late_jo
             }))
             .is_none()
     );
-    let relay2 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay2 = actor.client_requests.keys().next().unwrap().clone();
     actor
         .command(
             Request::Send {
@@ -2544,15 +2473,7 @@ fn pinned_relayed_response_buffers_under_child_backpressure_and_flushes() {
             }))
             .is_none()
     );
-    let relay1 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay1 = actor.client_requests.keys().next().unwrap().clone();
     actor
         .command(
             Request::Send {
@@ -2581,7 +2502,7 @@ fn pinned_relayed_response_buffers_under_child_backpressure_and_flushes() {
     let flushed = child_rx.try_recv().unwrap().message;
     assert_eq!(flushed["id"], "ask-bp-win");
     assert_eq!(flushed["result"]["content"]["k"], "v");
-    assert!(actor.pinned.as_ref().unwrap().client_requests.is_empty());
+    assert!(actor.client_requests.is_empty());
 
     // 2. All-32601 decline also buffers under backpressure and flushes cleanly.
     writes
@@ -2601,15 +2522,7 @@ fn pinned_relayed_response_buffers_under_child_backpressure_and_flushes() {
             }))
             .is_none()
     );
-    let relay2 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay2 = actor.client_requests.keys().next().unwrap().clone();
     for att in [&c1, &c2] {
         actor
             .command(
@@ -3072,15 +2985,7 @@ async fn pinned_relayed_request_race_late_answer_and_non_target_ignored() {
             }))
             .is_none()
     );
-    let relay1 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay1 = actor.client_requests.keys().next().unwrap().clone();
     actor
         .command(
             Request::Send {
@@ -3130,15 +3035,7 @@ async fn pinned_relayed_request_race_late_answer_and_non_target_ignored() {
             }))
             .is_none()
     );
-    let relay2 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay2 = actor.client_requests.keys().next().unwrap().clone();
     // Remove c1 from targets by having c1 reply -32601.
     actor
         .command(
@@ -3164,14 +3061,7 @@ async fn pinned_relayed_request_race_late_answer_and_non_target_ignored() {
         )
         .unwrap();
     assert!(child_rx.try_recv().is_err());
-    assert!(
-        actor
-            .pinned
-            .as_ref()
-            .unwrap()
-            .client_requests
-            .contains_key(&relay2)
-    );
+    assert!(actor.client_requests.contains_key(&relay2));
 
     // 3. Timeout expires; late answer from c2 after timeout is ignored cleanly (no second child write).
     tokio::time::advance(timeout).await;
@@ -3214,7 +3104,7 @@ for line in sys.stdin:
         emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
 "#;
 
-    // Pinned mode advertises {"elicitation": {"form": {}}}.
+    // 1. Pinned mode ALWAYS advertises {"elicitation": {"form": {}}}, even when the first client sends {}.
     let pinned_harness = PinnedHarness::new("cap-pinned", Duration::from_secs(60)).await;
     pinned_harness
         .child_source("cap-pinned", source, &["cap-pinned".into()])
@@ -3233,83 +3123,60 @@ for line in sys.stdin:
     );
     let _ = pc.delete().await;
 
-    // Default mode advertises {} (no elicitation capability).
-    let dir = tempfile::tempdir().unwrap();
-    let token = dir.path().join("token");
-    std::fs::write(&token, "default-secret").unwrap();
-    let gateway = Arc::new(Gateway {
-        stopping: AtomicBool::new(false),
-        token: BearerToken::load(&token).unwrap(),
-        roots: vec![dir.path().canonicalize().unwrap()],
-        pinned: None,
-        sessions: Mutex::new(HashMap::new()),
-    });
-    let child = tokio::process::Command::new("python3")
-        .args(["-u", "-c", source, "cap-default"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let actor = Actor::new("cap-default".into(), gateway.roots[0].clone(), false, None);
-    let (sender, receiver) = mpsc::channel(32);
-    let (completion, stopped) = watch::channel(());
-    tokio::spawn(async move {
-        actor.run(child, receiver).await;
-        drop(completion);
-    });
-    gateway.sessions.lock().await.insert(
-        "cap-default".into(),
-        Entry {
-            root: gateway.roots[0].clone(),
-            sender,
-            stopped,
-        },
-    );
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}/acp/v2", listener.local_addr().unwrap());
-    let app = router(gateway).unwrap();
-    let server = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    let client = reqwest::Client::new();
-    let init = client
-        .post(&url)
-        .bearer_auth("default-secret")
-        .json(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"info":{"name":"dc","version":"1"},"capabilities":{"elicitation":{"form":{}}}}}))
-        .send()
-        .await
-        .unwrap();
-    let conn_id = init.headers()["acp-connection-id"]
-        .to_str()
-        .unwrap()
-        .to_owned();
-    let stream_resp = client
-        .get(&url)
-        .bearer_auth("default-secret")
-        .header("acp-connection-id", &conn_id)
-        .header("acp-session-id", "cap-default")
-        .header("accept", "text/event-stream")
-        .send()
-        .await
-        .unwrap();
-    let mut s_default = SseReader::new(stream_resp);
+    // 2. Default mode forwards ONLY relayable capabilities declared by the client (elicitation.form),
+    //    stripping host-only auth, browser-callback elicitation.url, fs, and terminal.
+    let default_harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    default_harness
+        .child_source("cap-form", source, &["cap-form".into()])
+        .await;
+    let c_form = default_harness
+        .connect_with_capabilities(
+            "dc-form",
+            json!({
+                "elicitation": { "form": {}, "url": {} },
+                "auth": { "terminal": {} },
+                "fs": { "readTextFile": true },
+                "terminal": true
+            }),
+        )
+        .await;
+    let mut s_form = c_form.open_session_stream("cap-form").await;
     assert_eq!(
-        client
-            .post(&url)
-            .bearer_auth("default-secret")
-            .header("acp-connection-id", &conn_id)
-            .json(&json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"cap-default"}}))
-            .send()
-            .await
-            .unwrap()
-            .status(),
+        c_form
+            .post(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"cap-form"}}))
+            .await,
         StatusCode::ACCEPTED
     );
-    let dr = s_default.next_matching(|e| e["id"] == 2).await;
-    assert_eq!(dr["result"]["_meta"]["seenCaps"], json!({}));
-    server.abort();
+    let dr_form = s_form.next_matching(|e| e["id"] == 2).await;
+    assert_eq!(
+        dr_form["result"]["_meta"]["seenCaps"],
+        json!({"elicitation": {"form": {}}})
+    );
+    let _ = c_form.delete().await;
+
+    // 3. Default mode forwards {} when the client sends {} (no unsolicited ask_user capability).
+    default_harness
+        .child_source("cap-empty", source, &["cap-empty".into()])
+        .await;
+    let c_empty = default_harness
+        .connect_with_capabilities(
+            "dc-empty",
+            json!({
+                "elicitation": { "url": {} },
+                "auth": { "terminal": {} }
+            }),
+        )
+        .await;
+    let mut s_empty = c_empty.open_session_stream("cap-empty").await;
+    assert_eq!(
+        c_empty
+            .post(json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"cap-empty"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let dr_empty = s_empty.next_matching(|e| e["id"] == 3).await;
+    assert_eq!(dr_empty["result"]["_meta"]["seenCaps"], json!({}));
+    let _ = c_empty.delete().await;
 }
 
 #[test]
@@ -3364,15 +3231,7 @@ fn pinned_current_turn_full_journal_with_pending_relay_succeeds_for_event_and_by
             }))
             .is_none()
     );
-    let relay_id = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_id = actor.client_requests.keys().next().unwrap().clone();
 
     let c2 = actor
         .command(
@@ -3398,11 +3257,7 @@ fn pinned_current_turn_full_journal_with_pending_relay_succeeds_for_event_and_by
     );
     assert_eq!(events.last().unwrap()["method"], "elicitation/create");
     assert_eq!(events.last().unwrap()["id"], relay_id);
-    assert!(
-        actor.pinned.as_ref().unwrap().client_requests[&relay_id]
-            .targets
-            .contains(&c2)
-    );
+    assert!(actor.client_requests[&relay_id].targets.contains(&c2));
     // Joiner can answer the pending relayed request!
     actor
         .command(
@@ -3467,18 +3322,10 @@ fn pinned_current_turn_full_journal_with_pending_relay_succeeds_for_event_and_by
             }))
             .is_none()
     );
-    let byte_relay_id = byte_actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let byte_relay_id = byte_actor.client_requests.keys().next().unwrap().clone();
     // Verify both fresh attach (existing=0) and prepare_pinned_startup with non-zero existing bytes.
     let prepared = byte_actor
-        .prepare_pinned_startup(
+        .prepare_startup(
             "existing-att",
             2,
             128 * 1024,
@@ -3829,15 +3676,7 @@ async fn pinned_detached_target_prevents_32601_decline_from_remaining_target() {
             }))
             .is_none()
     );
-    let relay1 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay1 = actor.client_requests.keys().next().unwrap().clone();
 
     // Dashboard detaches without answering.
     actor
@@ -3865,14 +3704,7 @@ async fn pinned_detached_target_prevents_32601_decline_from_remaining_target() {
         child_rx.try_recv().is_err(),
         "must NOT decline with -32601 when another target detached mid-request"
     );
-    assert!(
-        actor
-            .pinned
-            .as_ref()
-            .unwrap()
-            .client_requests
-            .contains_key(&relay1)
-    );
+    assert!(actor.client_requests.contains_key(&relay1));
 
     // Reloaded dashboard c3 attaches, receives the pending request, and answers!
     let c3 = attach(&mut actor, 3);
@@ -3910,15 +3742,7 @@ async fn pinned_detached_target_prevents_32601_decline_from_remaining_target() {
             }))
             .is_none()
     );
-    let relay2 = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay2 = actor.client_requests.keys().next().unwrap().clone();
     actor
         .command(
             Request::Detach {
@@ -4183,15 +4007,7 @@ fn pinned_start_replay_succeeds_on_exact_full_complete_journal_with_pending_rela
             }))
             .is_none()
     );
-    let relay_id = actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let relay_id = actor.client_requests.keys().next().unwrap().clone();
 
     let c2 = actor
         .command(
@@ -4212,11 +4028,7 @@ fn pinned_start_replay_succeeds_on_exact_full_complete_journal_with_pending_rela
     assert_eq!(c2_att.events.len(), MAX_QUEUE + 1);
     assert_eq!(c2_att.events[0].1["params"]["update"]["message"], "m-0");
     assert_eq!(c2_att.events.back().unwrap().1["id"], relay_id);
-    assert!(
-        actor.pinned.as_ref().unwrap().client_requests[&relay_id]
-            .targets
-            .contains(&c2)
-    );
+    assert!(actor.client_requests[&relay_id].targets.contains(&c2));
     // Joiner can answer the pending relayed request!
     actor
         .command(
@@ -4304,15 +4116,7 @@ fn pinned_start_replay_succeeds_on_exact_full_complete_journal_with_pending_rela
             }))
             .is_none()
     );
-    let byte_relay_id = byte_actor
-        .pinned
-        .as_ref()
-        .unwrap()
-        .client_requests
-        .keys()
-        .next()
-        .unwrap()
-        .clone();
+    let byte_relay_id = byte_actor.client_requests.keys().next().unwrap().clone();
     let b2 = byte_actor
         .command(
             Request::Attach {
@@ -4330,4 +4134,496 @@ fn pinned_start_replay_succeeds_on_exact_full_complete_journal_with_pending_rela
     let b2_att = &byte_actor.pinned.as_ref().unwrap().attachments[&b2];
     assert_eq!(b2_att.events.len(), 16 + 3 + 1);
     assert_eq!(b2_att.events.back().unwrap().1["id"], byte_relay_id);
+}
+
+#[tokio::test]
+async fn default_mode_relays_ask_user_survives_controller_replace_timeout_and_child_crash() {
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source = r#"
+import sys, json, os
+prompt_req = None
+expected_ask = None
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        if expected_ask and req['id'] == expected_ask and prompt_req:
+            emit({'jsonrpc':'2.0','id':prompt_req['id'],'result':{'reply': req.get('result'), 'error': req.get('error')}})
+            prompt_req = None
+            expected_ask = None
+        continue
+    m = req['method']
+    if m == 'initialize':
+        assert req['params']['capabilities'] == {'elicitation': {'form': {}}}, req
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':sys.argv[1],'configOptions':[]}})
+    elif m == 'session/prompt':
+        text = req['params']['prompt'][0]['text']
+        prompt_req = req
+        expected_ask = f'ask-{text}'
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':sys.argv[1],'update':{'sessionUpdate':'state_update','state':'running'}}})
+        emit({
+            'jsonrpc':'2.0',
+            'id':expected_ask,
+            'method':'elicitation/create',
+            'params':{'sessionId':sys.argv[1],'mode':'form','message':text}
+        })
+    elif m == 'kit/session/status':
+        os._exit(1)
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness
+        .child_source("def-relay", source, &["def-relay".into()])
+        .await;
+
+    // 1. Controller 1 declares elicitation.form, receives elicitation/create, answers it.
+    let c1 = harness
+        .connect_with_capabilities("ctrl-1", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut s1 = c1.open_session_stream("def-relay").await;
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"def-relay"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = s1.next_matching(|e| e["id"] == 1).await;
+
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":"def-relay","prompt":[{"type":"text","text":"direct"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let q1 = s1
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let relay1 = q1["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":relay1,"result":{"action":"accept","content":{"ans":"from-c1"}}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let done1 = s1.next_matching(|e| e["id"] == "p1").await;
+    assert_eq!(done1["result"]["reply"]["content"]["ans"], "from-c1");
+
+    // 2. Controller 1 triggers ask-replace, then Controller 2 replaces Controller 1 mid-request.
+    //    Pending request survives replacement, is re-offered to Controller 2, and Controller 2 answers it!
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":"p2","method":"session/prompt","params":{"sessionId":"def-relay","prompt":[{"type":"text","text":"replace"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let q2 = s1
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let relay2 = q2["id"].as_str().unwrap().to_owned();
+
+    let mut c2 = harness
+        .connect_with_capabilities("ctrl-2", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut s2 = c2.open_session_stream("def-relay").await;
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"def-relay"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = s2.next_matching(|e| e["id"] == 2).await;
+    let reoffered = s2
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    assert_eq!(reoffered["id"], relay2);
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":relay2,"result":{"action":"accept","content":{"ans":"from-c2"}}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+
+    // 3. Child crash with pending relayed request cancels it via $/cancel_request in default mode!
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":"p4","method":"session/prompt","params":{"sessionId":"def-relay","prompt":[{"type":"text","text":"crash"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let q4 = s2
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let relay4 = q4["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":"crash","method":"kit/session/status","params":{"sessionId":"def-relay"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let cancel4 = c2
+        .conn_stream
+        .next_matching(|e| e["method"] == "$/cancel_request")
+        .await;
+    assert_eq!(cancel4["params"]["requestId"], relay4);
+
+    let _ = c1.delete().await;
+    let _ = c2.delete().await;
+
+    // 4. Separate short-timeout default-mode gateway: unanswered ask expires via --client-request-timeout!
+    let timeout_harness = PinnedHarness::default_mode(Duration::from_millis(250)).await;
+    timeout_harness
+        .child_source("def-timeout", source, &["def-timeout".into()])
+        .await;
+    let mut ct = timeout_harness
+        .connect_with_capabilities("ctrl-t", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut st = ct.open_session_stream("def-timeout").await;
+    assert_eq!(
+        ct.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"def-timeout"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = st.next_matching(|e| e["id"] == 1).await;
+    assert_eq!(
+        ct.post(json!({"jsonrpc":"2.0","id":"p3","method":"session/prompt","params":{"sessionId":"def-timeout","prompt":[{"type":"text","text":"timeout"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let q3 = st
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let relay3 = q3["id"].as_str().unwrap().to_owned();
+    let done3 = st.next_matching(|e| e["id"] == "p3").await;
+    assert_eq!(done3["result"]["error"]["code"], -32603);
+    assert_eq!(
+        done3["result"]["error"]["message"],
+        "Incoming transport closed"
+    );
+    let cancel3 = ct
+        .conn_stream
+        .next_matching(|e| e["method"] == "$/cancel_request")
+        .await;
+    assert_eq!(cancel3["params"]["requestId"], relay3);
+    let _ = ct.delete().await;
+}
+
+#[test]
+fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_start_with_relay() {
+    let mut actor = default_actor("def-replay", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "def-replay", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(8);
+
+    // Attach initial controller so updates & relays have a live target.
+    let c1 = actor
+        .command(
+            Request::Attach {
+                session: "def-replay".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"def-replay"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Turn 1 (completed).
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"def-replay","update":{"sessionUpdate":"state_update","state":"running"}}}));
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"def-replay","update":{"sessionUpdate":"user_message","messageId":"u-1","content":[{"type":"text","text":"turn 1"}]}}}));
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"def-replay","update":{"sessionUpdate":"agent_message","messageId":"a-1","content":[{"type":"text","text":"answer 1"}]}}}));
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"def-replay","update":{"sessionUpdate":"state_update","state":"idle"}}}));
+
+    // Turn 2 (mid-turn).
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"def-replay","update":{"sessionUpdate":"state_update","state":"running"}}}));
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"def-replay","update":{"sessionUpdate":"user_message","messageId":"u-2","content":[{"type":"text","text":"turn 2"}]}}}));
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"def-replay","update":{"sessionUpdate":"agent_message_chunk","content":[{"type":"text","text":"turn 2 partial"}]}}}));
+
+    // 1. `_kit_current_turn` in default mode replays Turn 2 only.
+    let _c2 = actor
+        .command(
+            Request::Attach {
+                session: "def-replay".into(),
+                replay: ReplayMode::CurrentTurn,
+                replace: true,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"def-replay","replayFrom":{"type":"_kit_current_turn"}}})),
+            },
+            &writes,
+        )
+        .unwrap();
+    let events_turn: Vec<Value> = actor
+        .attachment
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .map(|(_, m)| m.clone())
+        .collect();
+    assert!(
+        !events_turn
+            .iter()
+            .any(|e| e["params"]["update"]["messageId"] == "u-1")
+    );
+    assert!(
+        events_turn
+            .iter()
+            .any(|e| e["params"]["update"]["messageId"] == "u-2")
+    );
+    assert!(
+        events_turn
+            .iter()
+            .any(|e| e["params"]["update"]["sessionUpdate"] == "agent_message_chunk")
+    );
+    assert!(
+        events_turn.last().unwrap()["result"]["_meta"]["kit/gateway"]
+            .get("replayTruncated")
+            .is_none()
+    );
+
+    // 2. `_kit_message` in default mode replays inclusively from u-1 and rejects unknown with -32602.
+    let _c3 = actor
+        .command(
+            Request::Attach {
+                session: "def-replay".into(),
+                replay: ReplayMode::Message {
+                    message_id: "u-1".into(),
+                },
+                replace: true,
+                startup: Some(json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"def-replay","replayFrom":{"type":"_kit_message","sessionId":"def-replay","messageId":"u-1"}}})),
+            },
+            &writes,
+        )
+        .unwrap();
+    let events_msg: Vec<Value> = actor
+        .attachment
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .map(|(_, m)| m.clone())
+        .collect();
+    assert_eq!(events_msg[0]["params"]["update"]["messageId"], "u-1");
+    assert!(
+        events_msg
+            .iter()
+            .any(|e| e["params"]["update"]["messageId"] == "u-2")
+    );
+
+    let bad_cursor = actor
+        .command(
+            Request::Attach {
+                session: "def-replay".into(),
+                replay: ReplayMode::Message {
+                    message_id: "nope".into(),
+                },
+                replace: true,
+                startup: Some(json!({"jsonrpc":"2.0","id":4,"method":"session/resume","params":{"sessionId":"def-replay"}})),
+            },
+            &writes,
+        )
+        .unwrap_err();
+    assert_eq!(bad_cursor.jsonrpc_code(), -32602);
+    // Failed cursor preserves current controller!
+    assert_ne!(actor.attachment.as_ref().unwrap().id, c1);
+
+    // 3. Exact full complete journal + pending relayed request succeeds with ReplayMode::Start in default mode!
+    let mut full_actor = default_actor("def-full-start", Duration::from_secs(60));
+    full_actor.session_result = Some(json!({"sessionId": "def-full-start", "configOptions": []}));
+    let fc1 = full_actor
+        .command(
+            Request::Attach {
+                session: "def-full-start".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"def-full-start"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for i in 0..(MAX_QUEUE - 3) {
+        full_actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "def-full-start", "update": {"sessionUpdate": "notice", "message": format!("d-{i}")}}
+        }));
+        if i % 64 == 0 {
+            let cur = full_actor.attachment.as_ref().unwrap().next;
+            let _ = full_actor.command(
+                Request::Poll {
+                    session: "def-full-start".into(),
+                    attachment: fc1.clone(),
+                    cursor: cur,
+                },
+                &writes,
+            );
+        }
+    }
+    assert!(full_actor.replay_complete);
+    assert!(
+        full_actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-def-full",
+                "method": "elicitation/create",
+                "params": {"sessionId": "def-full-start", "mode": "form", "message": "ok?"}
+            }))
+            .is_none()
+    );
+    let relay_id = full_actor.client_requests.keys().next().unwrap().clone();
+    let fc2 = full_actor
+        .command(
+            Request::Attach {
+                session: "def-full-start".into(),
+                replay: ReplayMode::Start,
+                replace: true,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"def-full-start","replayFrom":{"type":"start"}}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        full_actor.attachment.as_ref().unwrap().events.len(),
+        MAX_QUEUE + 1
+    );
+    assert_eq!(
+        full_actor
+            .attachment
+            .as_ref()
+            .unwrap()
+            .events
+            .back()
+            .unwrap()
+            .1["id"],
+        relay_id
+    );
+    full_actor
+        .command(
+            Request::Send {
+                session: "def-full-start".into(),
+                attachment: fc2,
+                message: json!({"jsonrpc":"2.0","id":relay_id,"result":{"action":"accept","content":{"ok":true}}}),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert_eq!(child_rx.try_recv().unwrap().message["id"], "ask-def-full");
+
+    // 4. `_kit_current_turn` truncation on evicted turn start in default mode sets replayTruncated = true!
+    let big = "x".repeat(MAX_HTTP_FRAME / 2);
+    for i in 0..22 {
+        actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "def-replay", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("c-{i}:{big}")}}}
+        }));
+    }
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "def-replay", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "def-tail"}}}
+    }));
+    let _c4 = actor
+        .command(
+            Request::Attach {
+                session: "def-replay".into(),
+                replay: ReplayMode::CurrentTurn,
+                replace: true,
+                startup: Some(json!({"jsonrpc":"2.0","id":5,"method":"session/resume","params":{"sessionId":"def-replay"}})),
+            },
+            &writes,
+        )
+        .unwrap();
+    let trunc_events: Vec<Value> = actor
+        .attachment
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .map(|(_, m)| m.clone())
+        .collect();
+    assert!(
+        trunc_events
+            .iter()
+            .any(|e| e["params"]["update"]["content"]["text"] == "def-tail")
+    );
+    assert_eq!(
+        trunc_events.last().unwrap()["result"]["_meta"]["kit/gateway"]["replayTruncated"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn default_and_pinned_mode_kit_subagent_steer_passthrough() {
+    let source = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':sys.argv[1],'configOptions':[]}})
+    elif m == 'kit/subagent/steer':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'receipt':{'subagent':req['params']['id'],'gen':req['params']['generation'],'text':req['params']['prompt']}}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+
+    for (is_pinned, sid) in [(false, "def-steer"), (true, "pin-steer")] {
+        let harness = if is_pinned {
+            PinnedHarness::new(sid, Duration::from_secs(60)).await
+        } else {
+            PinnedHarness::default_mode(Duration::from_secs(60)).await
+        };
+        harness.child_source(sid, source, &[sid.into()]).await;
+        let mut c = harness.connect("steerer").await;
+        assert!(
+            c.init_body["result"]["capabilities"]["_meta"]
+                .get("kit/subagent/steer")
+                .is_some()
+        );
+        let mut s = c.open_session_stream(sid).await;
+        assert_eq!(
+            c.post(
+                json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":sid}})
+            )
+            .await,
+            StatusCode::ACCEPTED
+        );
+        let _ = s.next_matching(|e| e["id"] == 1).await;
+
+        assert_eq!(
+            c.post(json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "kit/subagent/steer",
+                "params": {"session_id": sid, "id": "sub-1", "generation": 3, "prompt": "pivot"}
+            }))
+            .await,
+            StatusCode::ACCEPTED
+        );
+        let steered = c.conn_stream.next_matching(|e| e["id"] == 2).await;
+        assert_eq!(steered["result"]["receipt"]["subagent"], "sub-1");
+        assert_eq!(steered["result"]["receipt"]["gen"], 3);
+        assert_eq!(steered["result"]["receipt"]["text"], "pivot");
+
+        // Foreign / unattached session_id is rejected.
+        assert_eq!(
+            c.post(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "kit/subagent/steer",
+                "params": {"session_id": "other-session", "id": "sub-1", "generation": 1, "prompt": "no"}
+            }))
+            .await,
+            StatusCode::ACCEPTED
+        );
+        let rejected = c.conn_stream.next_matching(|e| e["id"] == 3).await;
+        assert!(rejected.get("error").is_some(), "{rejected}");
+
+        let _ = c.delete().await;
+    }
 }
