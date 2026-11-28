@@ -3187,3 +3187,101 @@ async fn standard_close_releases_residency_and_preserves_explicit_resume() {
     stop_gateway(&mut gateway).await;
     provider.abort();
 }
+
+#[tokio::test]
+async fn pinned_session_creates_fans_out_replays_current_turn_and_restores_across_restart() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-e2e"])
+        .await;
+
+    // Connect two real ACP HTTP SDK clients simultaneously.
+    let mut c1 = SdkClient::connect(&url).await;
+    let created = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    assert_eq!(created["result"]["sessionId"], "pinned-e2e");
+
+    let mut c2 = SdkClient::connect(&url).await;
+    let attached = c2
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-e2e", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    assert_eq!(attached["result"]["sessionId"], "pinned-e2e");
+
+    // Turn 1: submitted by c1, updates fan out to BOTH c1 and c2.
+    c1.start_prompt(10, "pinned-e2e", "First pinned question")
+        .await;
+    let (_, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    release1.send("First pinned answer.").unwrap();
+    c1.wait_idle().await;
+    c2.wait_idle().await;
+    assert_replayed_answer(&c1.updates, "First pinned answer.");
+    assert_replayed_answer(&c2.updates, "First pinned answer.");
+
+    // Turn 2: submitted by c2; then c3 joins with `_kit_current_turn` and sees Turn 2 only.
+    c2.start_prompt(11, "pinned-e2e", "Second pinned question")
+        .await;
+    let (_, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    release2.send("Second pinned answer.").unwrap();
+    c1.wait_idle().await;
+    c2.wait_idle().await;
+
+    let mut c3 = SdkClient::connect(&url).await;
+    let resumed_turn = c3
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": "pinned-e2e",
+                "cwd": fixture.root,
+                "replayFrom": {"type": "_kit_current_turn"}
+            }),
+        )
+        .await;
+    assert!(resumed_turn.get("error").is_none(), "{resumed_turn}");
+    assert_replayed_answer(&c3.updates, "Second pinned answer.");
+    let c3_json = serde_json::to_string(&c3.updates).unwrap();
+    assert!(
+        !c3_json.contains("First pinned answer."),
+        "current-turn replay should exclude Turn 1: {c3_json}"
+    );
+
+    c1.detach().await;
+    c2.detach().await;
+    c3.detach().await;
+    stop_gateway(&mut gateway).await;
+
+    // Restart gateway pinned to the same ID -> restores existing transcript from disk!
+    let (mut gateway2, url2) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-e2e"])
+        .await;
+    let mut c4 = SdkClient::connect(&url2).await;
+    let restored = c4
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": "pinned-e2e",
+                "cwd": fixture.root,
+                "replayFrom": {"type": "start"}
+            }),
+        )
+        .await;
+    assert!(restored.get("error").is_none(), "{restored}");
+    assert_eq!(restored["result"]["sessionId"], "pinned-e2e");
+    assert_replayed_answer(&c4.updates, "First pinned answer.Second pinned answer.");
+
+    c4.detach().await;
+    stop_gateway(&mut gateway2).await;
+    provider.abort();
+}

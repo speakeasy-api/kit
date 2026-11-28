@@ -85,7 +85,7 @@ Its `result._meta` explicitly identifies the experimental limits:
 {"kit/gateway":{"experimental":true,"transport":"bounded-http","maxFrameBytes":1048576,"coreBufferedBytesPerDirection":16777216,"httpEgressBytesPerConnection":4194304,"liveReplayLimitBytes":8388608,"liveReplayLimitEvents":4093}}
 ```
 
-Both connection and session SSE GETs return HTTP 200 with `Content-Type: text/event-stream`. The session stream echoes both ACP ID headers. Accepted subsequent POSTs and successful transport DELETE return HTTP 202; DELETE failures follow the rules above. SSE `data:` contains JSON-RPC replies or notifications, for example:
+Both connection and session SSE GETs return HTTP 200 with `Content-Type: text/event-stream`. The session stream echoes both ACP ID headers. Open gateway SSE streams emit an SSE comment keep-alive (`:\n\n`) every 15 seconds while idle. Accepted subsequent POSTs and successful transport DELETE return HTTP 202; DELETE failures follow the rules above. SSE `data:` contains JSON-RPC replies or notifications, for example:
 
 ```text
 data: {"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"Invalid params"}}
@@ -155,7 +155,7 @@ HTTP POST bodies are limited to 1 MiB, including streamed bodies. Supervisor que
 
 ## Replay retained messages from native Kit
 
-This extension applies to direct native Kit ACP v2 connections (`kit acp --protocol-version 2` or `kit serve --remote-acp`), not the gateway. Gateway `session/resume` accepts replay from `start` only.
+This extension applies to direct native Kit ACP v2 connections (`kit acp --protocol-version 2` or `kit serve --remote-acp`), and to `kit gateway --pinned-session` (see [Pinned-session mode](#pinned-session-mode)). Default single-controller gateway `session/resume` accepts replay from `start` only.
 
 To rebuild a conversation after reconnecting, send `session/resume` with `replayFrom: {"type":"start"}`. To replay only a suffix, use Kit's inclusive cursor with a durable user-message ID previously received from that session:
 
@@ -166,3 +166,31 @@ To rebuild a conversation after reconnecting, send `session/resume` with `replay
 Set this object as `replayFrom`; its `sessionId` must match the request's `sessionId`. Replay includes the identified complete user message and all later retained updates. Store the cursor with the session ID and deduplicate complete messages by message ID. The cursor is not an HTTP SSE event ID and does not resume an interrupted model request.
 
 Only user messages with durable identities support partial replay. Agent-message and thought IDs cannot be used as boundaries because their content can accumulate across other messages in the same response; choose the preceding user message instead. Agent-message IDs, thought IDs, legacy offset-based replay IDs, tool-call IDs, unknown IDs, and IDs removed by compaction are rejected with JSON-RPC `-32602` (Invalid params), as are malformed or session-mismatched cursors. Retry explicitly with `{"type":"start"}` to rebuild from retained history; Kit does not silently fall back to a different position.
+
+<a id="pinned-session-mode"></a>
+
+## Pinned-session mode (`--pinned-session`)
+
+Start the gateway with `--pinned-session <SESSION_ID>` (and optionally `--client-request-timeout <DURATION>`, default `5m`) to serve one session to many simultaneous ACP HTTP attachments. Default single-controller gateway behavior is unchanged when `--pinned-session` is omitted.
+
+> [!WARNING]
+> **Security boundary:** All attachments connected to a pinned-session gateway share the same session. Every attached client receives all session updates, can submit prompts or cancel foreground work, and can answer relayed agent-to-client requests. Because the gateway authenticates only with its single bearer credential, place an authenticating proxy in front of `kit gateway --pinned-session` whenever serving multiple users, browsers, or services.
+
+When pinned mode is active:
+
+- **Discovery (`initialize` and `session/list`):** `initialize.result._meta["kit/gateway"]` includes `"pinnedSession": "<SESSION_ID>"`. `session/list` returns only that single pinned session entry, with `_meta["kit.gateway.state"]` set to `"resident"`, `"restorable"`, `"exited"`, or `"new"` (before first creation).
+- **One session, many attachments:** Both `session/new` and `session/resume` attach to the pinned session (creating it on first use or restoring its existing transcript in the approved project). Requests naming any other session ID fail with an error. If a single `--project` is configured, `cwd` may be omitted. New attachments never replace existing attachments, never trigger controller lease contention, and never withdraw another attachment's held prompts.
+- **Client-local `session/close`:** Sending `session/close` detaches only the calling attachment and returns `{}`; it never closes or terminates the pinned session.
+- **Fan-out and isolated overflow:** Every live attachment receives all `session/update` notifications through its own bounded queue (`4096` events / `8 MiB`). If one attachment's queue overflows, only that attachment is dropped: its stream receives a `_gateway_controller` notification with `data.reason = "queue_overflow"`, its pending requests fail with that reason, and its SSE stream closes cleanly without affecting other attachments or the active turn.
+- **Fan-in and deduplication:** Responses to client requests are delivered only to the originating attachment. `session/prompt` with `delivery: "steer"` or `"queue"` preserves native insertion semantics, and `idempotencyKey` deduplication holds across attachments (both while held and after insertion).
+- **Detach and cancel:** Disconnecting an attachment does not withdraw its already-submitted held prompts, so a deliverer may disconnect before insertion and retry with the same `idempotencyKey`. Explicit `$/cancel_request` from the originating attachment still withdraws its own held prompt. Any live attachment may send `session/cancel`.
+- **Replay cursors for late joiners:** `session/resume` accepts:
+  - omitted / `null`: no history; delivers current config and state snapshots only (`historyAvailable: false`).
+  - `{"type":"start"}`: full retained journal from the beginning of the session (fails with `replay_unavailable` if earlier events were evicted).
+  - `{"type":"_kit_current_turn"}`: replays from the start of the current (or most recent) turn so a mid-turn joiner can render in-progress assistant output, even after older turns have been evicted from the journal.
+  - `{"type":"_kit_message","sessionId":"SESSION_ID","messageId":"MESSAGE_ID"}`: inclusive replay from a retained user message ID; rejects unknown, evicted, or session-mismatched cursors with JSON-RPC `-32602`.
+- **Relayed agent-to-client requests:** In pinned mode the gateway advertises form elicitation to the child and relays agent-to-client requests (such as `elicitation/create` and `session/request_permission`) to every live attachment. Clients that attach while a request is still pending receive it immediately after their startup response and become eligible targets.
+  - If no attachment is live when the request arrives, the gateway answers `-32601` immediately.
+  - The first valid `result` from any target attachment wins and is forwarded to the child; every other target receives `$/cancel_request` for that relayed request ID.
+  - A `-32601` error from an attachment that does not implement the method removes only that target; if no targets remain after `-32601` declines, the gateway answers `-32601` to the child.
+  - Target detach does not cancel a pending request (so transient reconnects such as browser reloads can still answer). If the request is neither answered nor cancelled by the agent before `--client-request-timeout` (default `5m`), the gateway answers the child with `-32603` (`Incoming transport closed`, matching native `kit serve` client disconnect semantics) and sends `$/cancel_request` to current targets.

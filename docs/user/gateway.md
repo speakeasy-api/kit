@@ -107,6 +107,24 @@ Create or resume the session before querying gateway status. Treat a failed stat
 
 The gateway does not expose `session/fork`. When using native Kit transcript forks, stop concurrent submissions and wait for outstanding work to finish. If the fork reports `session must be settled before snapshot`, wait for background and delegated work to finish, or cancel it explicitly and wait for completion. If it reports `session changed during snapshot admission; retry`, wait for activity to settle before retrying the fork. A saved transcript is history, not a checkpoint that restarts interrupted tools.
 
+## Share one session across multiple clients
+
+To host one long-lived session that multiple ACP HTTP clients (for example, a dashboard, an automated trigger, and an operator) attach to simultaneously, pin the gateway to a single session ID:
+
+```sh
+kit gateway --credential-file "$HOME/.kit-gateway-token" \
+  --project /absolute/server/project \
+  --pinned-session my-thread-id \
+  --client-request-timeout 5m
+```
+
+- **Shared session boundary:** All attachments share the pinned session: every connected client receives all live updates, can submit prompts or cancel work, and can answer relayed interactive questions or permission requests. Place an authenticating proxy in front of `kit gateway --pinned-session` when serving multiple users or services; the gateway itself verifies only its single bearer token.
+- **Independent attachments:** Connecting a second client does not displace existing clients or withdraw their held prompts. Sending `session/close` detaches only the calling client without ending the session. If a slow client's output queue overflows, only that client is disconnected; other attachments and the active turn continue.
+- **Late joiners and reconnects:** Clients can attach with `replayFrom: {"type":"_kit_current_turn"}` to catch up on the current or most recent turn, or `{"type":"_kit_message","sessionId":"...","messageId":"..."}` to resume from a retained user message, without replaying the entire session journal.
+- **Interactive prompts (`--client-request-timeout`):** Agent-to-client requests (such as `ask_user` forms) are sent to all attached clients and to clients that attach while the request is pending; the first valid answer wins and the other clients receive a cancellation. If no client is attached when the request arrives, it fails immediately rather than blocking the turn. If clients detach mid-request, the request stays pending until answered, cancelled, or `--client-request-timeout` (default `5m`) expires.
+
+For exact wire behavior, cursors, and limits, see [Pinned-session mode](../reference/gateway-protocol.md#pinned-session-mode).
+
 ## Standard ACP HTTP clients
 
 Use an ACP v2 HTTP/SSE client with the exact endpoint `http://HOST:7766/acp/v2`, a bearer credential on every request, and matching Kit versions. There is no separate Kit session REST API. See the [gateway protocol reference](../reference/gateway-protocol.md) for connection setup, supported operations, close requests, and transport limits.
@@ -132,6 +150,6 @@ See [Implement an ACP HTTP client](../reference/gateway-protocol.md#implement-an
 - There is no fixed resident-session count ceiling. Provision memory and process capacity for your workload. Detaching does not stop a session, even when it is idle; use `session/close` to end resident work. Listing or creating sessions reclaims completed entries without deleting durable transcripts.
 - Transport saturation can disconnect a client without canceling accepted work. HTTP frames are limited to 1 MiB; child output frames to 8 MiB. Oversized or malformed child output stops that child. There is no idle connection expiration or body-read deadline: abandoned transports can retain connection slots, and exhaustion may require restarting the gateway. See [Transport limits](../reference/gateway-protocol.md#transport-limits) before sizing an integration. These bounds are not a hard process-memory ceiling or denial-of-service protection.
 - Use `Ctrl+C` on the gateway host for graceful shutdown. Kit waits for child cleanup and exit, then forcibly stops a child if it exceeds the 10-second timeout. That fallback can leave a stale transcript lock requiring operator intervention. Hard process termination has operating-system-dependent cleanup behavior; arbitrary tool descendants are not a managed process group.
-- Client-side ACP services, arbitrary extra directories, session-scoped HTTP/SSE MCP servers, browser callbacks, and arbitrary ACP methods are not supported. Files, tool execution, and provider authentication belong to the gateway host.
+- In default single-controller mode, client-side ACP services are not supported (pinned-session mode relays agent-to-client requests such as `ask_user` forms to attached clients). Arbitrary extra directories, legacy SSE MCP servers, browser callbacks, and arbitrary ACP methods are not supported. Files, tool execution, and provider authentication belong to the gateway host.
 
 The internal `gateway bridge` stdio command is a transport adapter for the bundled TUI, not a stable public protocol or general-purpose ACP proxy. The public transport is ACP HTTP at `/acp/v2`, implemented by the ACP SDK rather than a Kit-specific RPC protocol.
