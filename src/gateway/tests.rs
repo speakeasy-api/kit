@@ -637,6 +637,7 @@ fn transcript_replay_overflow_returns_error_not_truncated_success() {
             explicit_delivery: false,
             withdrawal_pending: false,
             orphaned: false,
+            idempotency_key: None,
             replay: ReplayMode::Start,
         },
     );
@@ -688,6 +689,7 @@ fn no_replay_restore_and_claim_survive_incomplete_internal_cache() {
             explicit_delivery: false,
             withdrawal_pending: false,
             orphaned: false,
+            idempotency_key: None,
             replay: ReplayMode::None,
         },
     );
@@ -1360,6 +1362,7 @@ fn failed_resident_snapshot_preserves_owner_and_success_fences_old_generation() 
             explicit_delivery: false,
             withdrawal_pending: false,
             orphaned: false,
+            idempotency_key: None,
             replay: ReplayMode::None,
         },
     );
@@ -1519,6 +1522,7 @@ fn stale_config_response_refreshes_snapshot_without_cross_generation_response() 
             explicit_delivery: false,
             withdrawal_pending: false,
             orphaned: false,
+            idempotency_key: None,
             replay: ReplayMode::None,
         },
     );

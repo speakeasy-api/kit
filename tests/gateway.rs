@@ -3400,3 +3400,167 @@ async fn pinned_real_child_detached_steer_retry_dedup_and_after_insertion_idempo
     stop_gateway(&mut gateway).await;
     provider.abort();
 }
+
+#[tokio::test]
+async fn pinned_real_child_retry_storm_reparents_and_does_not_block_other_client() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-storm"])
+        .await;
+
+    // Client 1 creates the session and starts a busy turn.
+    let mut c1 = SdkClient::connect(&url).await;
+    let created = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    c1.start_prompt(3, "pinned-storm", "Start busy turn").await;
+    let (_, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+
+    // Initial deliverer submits a held steer with idempotencyKey "storm-key", fences, and detaches.
+    let mut first = SdkClient::connect(&url).await;
+    let attached = first
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    assert!(first.send(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-storm",
+            "delivery": "steer",
+            "idempotencyKey": "storm-key",
+            "prompt": [{"type": "text", "text": "Storm message once"}]
+        }
+    })));
+    first.fence_prompt_admission("pinned-storm").await;
+    first.detach().await;
+
+    // 265 detached retries (> agentkit-acp's 256-attempt PendingPrompts ceiling!).
+    // Re-parenting ensures zero extra child attempts are created, so neither the gateway
+    // nor the real child's PendingPrompts table is exhausted.
+    let mut retry_client = SdkClient::connect(&url).await;
+    for attempt in 0..265u64 {
+        let base_id = 100 + attempt * 10;
+        let resumed = retry_client
+            .request(
+                base_id,
+                "session/resume",
+                json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+            )
+            .await;
+        assert!(
+            resumed.get("error").is_none(),
+            "attempt {attempt}: {resumed}"
+        );
+        assert!(retry_client.send(json!({
+            "jsonrpc": "2.0",
+            "id": base_id + 1,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "pinned-storm",
+                "delivery": "steer",
+                "idempotencyKey": "storm-key",
+                "prompt": [{"type": "text", "text": "Storm message once"}]
+            }
+        })));
+        // Local session/close detaches ONLY this attachment in FIFO order after session/prompt.
+        let closed = retry_client
+            .request(
+                base_id + 2,
+                "session/close",
+                json!({"sessionId": "pinned-storm"}),
+            )
+            .await;
+        assert!(closed.get("error").is_none(), "attempt {attempt}: {closed}");
+    }
+    retry_client.detach().await;
+
+    // Final deliverer re-attaches, retries "storm-key", and stays attached for the receipt.
+    let mut final_deliverer = SdkClient::connect(&url).await;
+    let resumed_final = final_deliverer
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(resumed_final.get("error").is_none(), "{resumed_final}");
+    assert!(final_deliverer.send(json!({
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-storm",
+            "delivery": "steer",
+            "idempotencyKey": "storm-key",
+            "prompt": [{"type": "text", "text": "Storm message once"}]
+        }
+    })));
+    final_deliverer.fence_prompt_admission("pinned-storm").await;
+
+    // A second, completely different client submits a different steer -> must NOT be blocked!
+    let mut other_client = SdkClient::connect(&url).await;
+    let resumed_other = other_client
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(resumed_other.get("error").is_none(), "{resumed_other}");
+    assert!(other_client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 60,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-storm",
+            "delivery": "steer",
+            "idempotencyKey": "other-client-key",
+            "prompt": [{"type": "text", "text": "Other client steer"}]
+        }
+    })));
+    other_client.fence_prompt_admission("pinned-storm").await;
+
+    // Release Turn 1 -> both distinct steers insert cleanly and each client gets its receipt!
+    release1.send("First turn done.").unwrap();
+    let storm_receipt = final_deliverer.response(50).await;
+    assert!(storm_receipt.get("error").is_none(), "{storm_receipt}");
+    assert!(storm_receipt["result"]["messageId"].as_str().is_some());
+
+    let other_receipt = other_client.response(60).await;
+    assert!(other_receipt.get("error").is_none(), "{other_receipt}");
+    assert!(other_receipt["result"]["messageId"].as_str().is_some());
+
+    let (body2, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let body2_str = body2["messages"].to_string();
+    assert_eq!(
+        body2_str.matches("Storm message once").count(),
+        1,
+        "265 retries must insert storm message exactly once: {body2_str}"
+    );
+    assert_eq!(
+        body2_str.matches("Other client steer").count(),
+        1,
+        "second client's steer must also be inserted: {body2_str}"
+    );
+    release2.send("Steered turn done.").unwrap();
+    c1.wait_idle().await;
+    final_deliverer.wait_idle().await;
+    other_client.wait_idle().await;
+
+    c1.detach().await;
+    final_deliverer.detach().await;
+    other_client.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}

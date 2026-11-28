@@ -660,7 +660,8 @@ for line in sys.stdin:
     drop(s1);
     assert_eq!(c1.delete().await, StatusCode::ACCEPTED);
 
-    // Client 2 retries with the same idempotencyKey "k-survive" -> joins the held group (2 attempts, 1 insertion)!
+    // Client 2 retries with the same idempotencyKey "k-survive" -> re-parents the orphaned
+    // entry without forwarding a duplicate attempt to the child (1 attempt, 1 insertion)!
     assert_eq!(
         c2.post(json!({
             "jsonrpc": "2.0",
@@ -676,11 +677,8 @@ for line in sys.stdin:
         .await,
         StatusCode::ACCEPTED
     );
-    let _ = s2
-        .next_matching(|e| e["params"]["update"]["message"] == "held:k-survive:2")
-        .await;
 
-    // Trigger insertion flush via kit/session/status.
+    // Trigger insertion flush via kit/session/status (ordered after steer-retry on c2).
     assert_eq!(
         c2.post(json!({
             "jsonrpc": "2.0",
@@ -3294,4 +3292,642 @@ for line in sys.stdin:
     let dr = s_default.next_matching(|e| e["id"] == 2).await;
     assert_eq!(dr["result"]["_meta"]["seenCaps"], json!({}));
     server.abort();
+}
+
+#[test]
+fn pinned_current_turn_full_journal_with_pending_relay_succeeds_for_event_and_byte_bounds() {
+    // 1. Event-count bound: full journal (MAX_QUEUE - 3 events in current turn) + pending relay.
+    let mut actor = pinned_actor("pinned-trim-count", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "pinned-trim-count", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(8);
+
+    let c1 = actor
+        .command(
+            Request::Attach {
+                session: "pinned-trim-count".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-trim-count"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"pinned-trim-count","update":{"sessionUpdate":"state_update","state":"running"}}}));
+    for i in 0..MAX_QUEUE {
+        actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "pinned-trim-count", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("e-{i}")}}}
+        }));
+        if i % 64 == 0 {
+            let cur = actor.pinned.as_ref().unwrap().attachments[&c1].next;
+            let _ = actor.command(
+                Request::Poll {
+                    session: "pinned-trim-count".into(),
+                    attachment: c1.clone(),
+                    cursor: cur,
+                },
+                &writes,
+            );
+        }
+    }
+    assert_eq!(actor.journal.len(), MAX_QUEUE - 3);
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-full-count",
+                "method": "elicitation/create",
+                "params": {"sessionId": "pinned-trim-count", "mode": "form", "message": "answer me"}
+            }))
+            .is_none()
+    );
+    let relay_id = actor
+        .pinned
+        .as_ref()
+        .unwrap()
+        .client_requests
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+
+    let c2 = actor
+        .command(
+            Request::Attach {
+                session: "pinned-trim-count".into(),
+                replay: ReplayMode::CurrentTurn,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"pinned-trim-count"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c2_att = &actor.pinned.as_ref().unwrap().attachments[&c2];
+    assert!(c2_att.events.len() <= MAX_QUEUE);
+    let events: Vec<Value> = c2_att.events.iter().map(|(_, m)| m.clone()).collect();
+    let result_msg = events.iter().find(|e| e["id"] == 2).unwrap();
+    assert_eq!(
+        result_msg["result"]["_meta"]["kit/gateway"]["replayTruncated"],
+        true
+    );
+    assert_eq!(events.last().unwrap()["method"], "elicitation/create");
+    assert_eq!(events.last().unwrap()["id"], relay_id);
+    assert!(
+        actor.pinned.as_ref().unwrap().client_requests[&relay_id]
+            .targets
+            .contains(&c2)
+    );
+    // Joiner can answer the pending relayed request!
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-trim-count".into(),
+                attachment: c2,
+                message: json!({"jsonrpc":"2.0","id":relay_id,"result":{"action":"accept","content":{"ok":true}}}),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let reply = child_rx.try_recv().unwrap().message;
+    assert_eq!(reply["id"], "ask-full-count");
+    assert_eq!(reply["result"]["content"]["ok"], true);
+
+    // 2. Byte-bound variant: journal near MAX_REPLAY bytes + large pending relay + existing bytes.
+    let mut byte_actor = pinned_actor("pinned-trim-bytes", Duration::from_secs(60));
+    byte_actor.session_result =
+        Some(json!({"sessionId": "pinned-trim-bytes", "configOptions": []}));
+    let b1 = byte_actor
+        .command(
+            Request::Attach {
+                session: "pinned-trim-bytes".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-trim-bytes"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    byte_actor.output(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"pinned-trim-bytes","update":{"sessionUpdate":"state_update","state":"running"}}}));
+    let chunk_pad = "b".repeat(512 * 1024);
+    for i in 0..16 {
+        byte_actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "pinned-trim-bytes", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": format!("{i}:{chunk_pad}")}}}
+        }));
+        let cur = byte_actor.pinned.as_ref().unwrap().attachments[&b1].next;
+        let _ = byte_actor.command(
+            Request::Poll {
+                session: "pinned-trim-bytes".into(),
+                attachment: b1.clone(),
+                cursor: cur,
+            },
+            &writes,
+        );
+    }
+    assert!(byte_actor.journal_bytes > MAX_REPLAY - 600 * 1024);
+    let large_prompt = "q".repeat(200 * 1024);
+    assert!(
+        byte_actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-full-bytes",
+                "method": "elicitation/create",
+                "params": {"sessionId": "pinned-trim-bytes", "mode": "form", "message": large_prompt}
+            }))
+            .is_none()
+    );
+    let byte_relay_id = byte_actor
+        .pinned
+        .as_ref()
+        .unwrap()
+        .client_requests
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    // Verify both fresh attach (existing=0) and prepare_pinned_startup with non-zero existing bytes.
+    let prepared = byte_actor
+        .prepare_pinned_startup(
+            "existing-att",
+            2,
+            128 * 1024,
+            byte_actor.session_result.clone().unwrap(),
+            json!(99),
+            &ReplayMode::CurrentTurn,
+        )
+        .unwrap();
+    let prepared_bytes: usize = 128 * 1024
+        + prepared
+            .messages
+            .iter()
+            .map(|m| m.to_string().len())
+            .sum::<usize>()
+        + prepared
+            .pending_requests
+            .iter()
+            .map(|(_, m)| m.to_string().len())
+            .sum::<usize>();
+    assert!(prepared_bytes <= MAX_REPLAY);
+    assert_eq!(prepared.pending_requests.len(), 1);
+    assert_eq!(
+        prepared.messages.last().unwrap()["result"]["_meta"]["kit/gateway"]["replayTruncated"],
+        true
+    );
+
+    let b2 = byte_actor
+        .command(
+            Request::Attach {
+                session: "pinned-trim-bytes".into(),
+                replay: ReplayMode::CurrentTurn,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"pinned-trim-bytes"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b2_att = &byte_actor.pinned.as_ref().unwrap().attachments[&b2];
+    assert!(b2_att.bytes <= MAX_REPLAY);
+    assert_eq!(b2_att.events.back().unwrap().1["id"], byte_relay_id);
+    let b2_result = b2_att
+        .events
+        .iter()
+        .find(|(_, m)| m["id"] == 2)
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(
+        b2_result["result"]["_meta"]["kit/gateway"]["replayTruncated"],
+        true
+    );
+}
+
+#[test]
+fn pinned_orphaned_idempotency_retry_reparents_without_forwarding_to_child() {
+    let mut actor = pinned_actor("pinned-reparent", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "pinned-reparent", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(32);
+
+    let attach = |actor: &mut Actor, id: u64| -> String {
+        actor
+            .command(
+                Request::Attach {
+                    session: "pinned-reparent".into(),
+                    replay: ReplayMode::None,
+                    replace: false,
+                    startup: Some(json!({"jsonrpc":"2.0","id":id,"method":"session/resume","params":{"sessionId":"pinned-reparent"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Initial deliverer submits a keyed held steer and detaches.
+    let d0 = attach(&mut actor, 1);
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-reparent".into(),
+                attachment: d0.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "try-0",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-reparent", "delivery": "steer", "idempotencyKey": "k-reparent", "prompt": [{"type":"text","text":"once"}]}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let child_serial = child_rx.try_recv().unwrap().message["id"].clone();
+    actor
+        .command(
+            Request::Detach {
+                session: "pinned-reparent".into(),
+                attachment: d0,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert_eq!(actor.pending.len(), 1);
+
+    // 50 retries from detached deliverers re-parent the SAME single pending entry and send ZERO new attempts to the child!
+    for i in 1..=50u64 {
+        let di = attach(&mut actor, 10 + i);
+        actor
+            .command(
+                Request::Send {
+                    session: "pinned-reparent".into(),
+                    attachment: di.clone(),
+                    message: json!({
+                        "jsonrpc": "2.0",
+                        "id": format!("try-{i}"),
+                        "method": "session/prompt",
+                        "params": {"sessionId": "pinned-reparent", "delivery": "steer", "idempotencyKey": "k-reparent", "prompt": [{"type":"text","text":"once"}]}
+                    }),
+                    charge: None,
+                },
+                &writes,
+            )
+            .unwrap();
+        assert_eq!(actor.pending.len(), 1, "retry {i} must re-parent in place");
+        assert!(
+            child_rx.try_recv().is_err(),
+            "retry {i} must not forward a duplicate attempt to child"
+        );
+        actor
+            .command(
+                Request::Detach {
+                    session: "pinned-reparent".into(),
+                    attachment: di,
+                },
+                &writes,
+            )
+            .unwrap();
+    }
+
+    // Final deliverer attaches, retries with "k-reparent", stays attached, and receives the child's reply!
+    let final_att = attach(&mut actor, 999);
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-reparent".into(),
+                attachment: final_att.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "final-try",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-reparent", "delivery": "steer", "idempotencyKey": "k-reparent", "prompt": [{"type":"text","text":"once"}]}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert_eq!(actor.pending.len(), 1);
+    assert!(child_rx.try_recv().is_err());
+
+    // Meanwhile, two LIVE attachments submitting the same key still forward both to the child.
+    let live2 = attach(&mut actor, 1000);
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-reparent".into(),
+                attachment: live2.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "live-dup",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-reparent", "delivery": "steer", "idempotencyKey": "k-reparent", "prompt": [{"type":"text","text":"once"}]}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert_eq!(actor.pending.len(), 2);
+    let _forwarded_live_dup = child_rx
+        .try_recv()
+        .expect("non-orphaned duplicate key must still forward to child");
+
+    // Child resolves the original serial -> reply arrives at final_att with id "final-try"!
+    actor
+        .output(json!({"jsonrpc":"2.0","id":child_serial,"result":{"messageId":"msg-reparented"}}));
+    let final_events = &actor.pinned.as_ref().unwrap().attachments[&final_att].events;
+    assert_eq!(final_events.back().unwrap().1["id"], "final-try");
+    assert_eq!(
+        final_events.back().unwrap().1["result"]["messageId"],
+        "msg-reparented"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pinned_reaper_drains_queued_poll_before_reaping_after_process_freeze() {
+    let source = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    let child = tokio::process::Command::new("python3")
+        .args(["-u", "-c", source])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut actor = pinned_actor("pinned-freeze", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "pinned-freeze", "configOptions": []}));
+    let (sender, receiver) = mpsc::channel(32);
+    let actor_task = tokio::spawn(async move {
+        actor.run(child, receiver).await;
+    });
+
+    let send_req = |request: Request| {
+        let sender = sender.clone();
+        async move {
+            let (tx, rx) = oneshot::channel();
+            sender.send(Envelope { request, reply: tx }).await.unwrap();
+            rx.await.unwrap()
+        }
+    };
+
+    let a1 = send_req(Request::Attach {
+        session: "pinned-freeze".into(),
+        replay: ReplayMode::None,
+        replace: false,
+        startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-freeze"}})),
+    })
+    .await
+    .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let a2 = send_req(Request::Attach {
+        session: "pinned-freeze".into(),
+        replay: ReplayMode::None,
+        replace: false,
+        startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"pinned-freeze"}})),
+    })
+    .await
+    .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Let Actor::run park on its deadline timer.
+    tokio::task::yield_now().await;
+
+    // Simulate a process freeze > LEASE, then queue a1's Poll BEFORE Actor::run wakes!
+    tokio::time::advance(LEASE + Duration::from_secs(5)).await;
+    let (tx1, rx1) = oneshot::channel();
+    sender
+        .try_send(Envelope {
+            request: Request::Poll {
+                session: "pinned-freeze".into(),
+                attachment: a1.clone(),
+                cursor: 0,
+            },
+            reply: tx1,
+        })
+        .unwrap();
+
+    // a1's queued Poll MUST succeed (not be reaped before Actor::run sees it)!
+    let a1_poll = rx1.await.unwrap();
+    assert!(
+        a1_poll.is_ok(),
+        "queued Poll must refresh lease before reaping: {a1_poll:?}"
+    );
+
+    // Yield so Actor::run's timer arm runs and reaps a2 (which had no queued Poll).
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+
+    let a2_err = send_req(Request::Poll {
+        session: "pinned-freeze".into(),
+        attachment: a2,
+        cursor: 0,
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(a2_err.2, "attachment_closed");
+
+    // a1 is STILL alive!
+    let a1_still_alive = send_req(Request::Poll {
+        session: "pinned-freeze".into(),
+        attachment: a1,
+        cursor: 0,
+    })
+    .await;
+    assert!(a1_still_alive.is_ok(), "{a1_still_alive:?}");
+
+    let (tx, _rx) = oneshot::channel();
+    let _ = sender
+        .send(Envelope {
+            request: Request::Shutdown,
+            reply: tx,
+        })
+        .await;
+    actor_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn pinned_detached_target_prevents_32601_decline_from_remaining_target() {
+    let timeout = Duration::from_secs(10);
+    let mut actor = pinned_actor("pinned-detach-32601", timeout);
+    actor.session_result = Some(json!({"sessionId": "pinned-detach-32601", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(8);
+
+    let attach = |actor: &mut Actor, id: u64| -> String {
+        actor
+            .command(
+                Request::Attach {
+                    session: "pinned-detach-32601".into(),
+                    replay: ReplayMode::None,
+                    replace: false,
+                    startup: Some(json!({"jsonrpc":"2.0","id":id,"method":"session/resume","params":{"sessionId":"pinned-detach-32601"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Case 1: Dashboard c1 detaches mid-reload, then trigger c2 replies -32601 ->
+    // request MUST stay pending so reloaded dashboard c3 can answer!
+    let c1 = attach(&mut actor, 1);
+    let c2 = attach(&mut actor, 2);
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-reload-32601",
+                "method": "elicitation/create",
+                "params": {"sessionId": "pinned-detach-32601", "mode": "form", "message": "confirm"}
+            }))
+            .is_none()
+    );
+    let relay1 = actor
+        .pinned
+        .as_ref()
+        .unwrap()
+        .client_requests
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+
+    // Dashboard detaches without answering.
+    actor
+        .command(
+            Request::Detach {
+                session: "pinned-detach-32601".into(),
+                attachment: c1,
+            },
+            &writes,
+        )
+        .unwrap();
+    // Remaining trigger client replies -32601 (does not implement elicitation).
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-detach-32601".into(),
+                attachment: c2.clone(),
+                message: json!({"jsonrpc":"2.0","id":relay1,"error":{"code":-32601,"message":"Method not found"}}),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert!(
+        child_rx.try_recv().is_err(),
+        "must NOT decline with -32601 when another target detached mid-request"
+    );
+    assert!(
+        actor
+            .pinned
+            .as_ref()
+            .unwrap()
+            .client_requests
+            .contains_key(&relay1)
+    );
+
+    // Reloaded dashboard c3 attaches, receives the pending request, and answers!
+    let c3 = attach(&mut actor, 3);
+    assert_eq!(
+        actor.pinned.as_ref().unwrap().attachments[&c3]
+            .events
+            .back()
+            .unwrap()
+            .1["id"],
+        relay1
+    );
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-detach-32601".into(),
+                attachment: c3.clone(),
+                message: json!({"jsonrpc":"2.0","id":relay1,"result":{"action":"accept","content":{"ok":"yes"}}}),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let answered = child_rx.try_recv().unwrap().message;
+    assert_eq!(answered["id"], "ask-reload-32601");
+    assert_eq!(answered["result"]["content"]["ok"], "yes");
+
+    // Case 2: If no client reattaches before timeout, it expires with -32603 (not -32601).
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-reload-timeout",
+                "method": "elicitation/create",
+                "params": {"sessionId": "pinned-detach-32601", "mode": "form", "message": "confirm2"}
+            }))
+            .is_none()
+    );
+    let relay2 = actor
+        .pinned
+        .as_ref()
+        .unwrap()
+        .client_requests
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    actor
+        .command(
+            Request::Detach {
+                session: "pinned-detach-32601".into(),
+                attachment: c3,
+            },
+            &writes,
+        )
+        .unwrap();
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-detach-32601".into(),
+                attachment: c2,
+                message: json!({"jsonrpc":"2.0","id":relay2,"error":{"code":-32601,"message":"Method not found"}}),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert!(child_rx.try_recv().is_err());
+    tokio::time::advance(timeout).await;
+    let ready = actor.next_ready_client_reply().unwrap();
+    assert_eq!(ready, relay2);
+    actor.flush_client_request_reply(&ready, writes.try_reserve().unwrap());
+    let expired = child_rx.try_recv().unwrap().message;
+    assert_eq!(expired["id"], "ask-reload-timeout");
+    assert_eq!(expired["error"]["code"], -32603);
+    assert_eq!(expired["error"]["message"], "Incoming transport closed");
 }
