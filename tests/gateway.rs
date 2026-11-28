@@ -3285,3 +3285,118 @@ async fn pinned_session_creates_fans_out_replays_current_turn_and_restores_acros
     stop_gateway(&mut gateway2).await;
     provider.abort();
 }
+
+#[tokio::test]
+async fn pinned_real_child_detached_steer_retry_dedup_and_after_insertion_idempotency() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-steer-real"])
+        .await;
+
+    // Client 1 creates and starts a busy turn.
+    let mut c1 = SdkClient::connect(&url).await;
+    let created = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    c1.start_prompt(3, "pinned-steer-real", "Start initial turn")
+        .await;
+    let (_, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+
+    // Client 2 (deliverer 1) attaches, submits a keyed steer while turn is busy, fences, and detaches!
+    let mut c2 = SdkClient::connect(&url).await;
+    let attached2 = c2
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-steer-real", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached2.get("error").is_none(), "{attached2}");
+    assert!(c2.send(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-steer-real",
+            "delivery": "steer",
+            "idempotencyKey": "real-key-1",
+            "prompt": [{"type": "text", "text": "Steered exactly once"}]
+        }
+    })));
+    c2.fence_prompt_admission("pinned-steer-real").await;
+    c2.detach().await;
+
+    // Client 3 (deliverer 2) attaches and retries with the SAME idempotencyKey while still held!
+    let mut c3 = SdkClient::connect(&url).await;
+    let attached3 = c3
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-steer-real", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached3.get("error").is_none(), "{attached3}");
+    assert!(c3.send(json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-steer-real",
+            "delivery": "steer",
+            "idempotencyKey": "real-key-1",
+            "prompt": [{"type": "text", "text": "Steered exactly once"}]
+        }
+    })));
+    c3.fence_prompt_admission("pinned-steer-real").await;
+
+    // Release Turn 1 -> steer is inserted ONCE, c3 receives its receipt with messageId.
+    release1.send("First part.").unwrap();
+    let steer_receipt = c3.response(11).await;
+    assert!(steer_receipt.get("error").is_none(), "{steer_receipt}");
+    let message_id = steer_receipt["result"]["messageId"]
+        .as_str()
+        .expect("steer insertion receipt")
+        .to_owned();
+
+    let (body2, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let body2_str = body2["messages"].to_string();
+    assert_eq!(
+        body2_str.matches("Steered exactly once").count(),
+        1,
+        "held steer + detached retry must insert exactly once: {body2_str}"
+    );
+    release2.send("Steered continuation.").unwrap();
+    c1.wait_idle().await;
+    c3.wait_idle().await;
+
+    // After-insertion idempotency across attachments: Client 1 replays the same idempotencyKey
+    // and receives the EXACT same messageId without invoking the provider again!
+    let replay_receipt = c1
+        .request(
+            20,
+            "session/prompt",
+            json!({
+                "sessionId": "pinned-steer-real",
+                "delivery": "steer",
+                "idempotencyKey": "real-key-1",
+                "prompt": [{"type": "text", "text": "Steered exactly once"}]
+            }),
+        )
+        .await;
+    assert!(replay_receipt.get("error").is_none(), "{replay_receipt}");
+    assert_eq!(replay_receipt["result"]["messageId"], message_id);
+    assert!(
+        requests.try_recv().is_err(),
+        "after-insertion idempotent replay must not start a new provider turn"
+    );
+
+    c1.detach().await;
+    c3.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}

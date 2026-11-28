@@ -461,8 +461,7 @@ async fn accepted_child_write_retains_charge_after_dequeue_until_consumed() {
                     startup: None,
                     session: actor.id.clone(),
                     replace: false,
-                    replay: true,
-                    replay_mode: None,
+                    replay: ReplayMode::Start,
                 },
                 &writes,
             )
@@ -502,8 +501,7 @@ fn failed_child_enqueue_does_not_publish_pending_request() {
                 startup: None,
                 session: actor.id.clone(),
                 replace: false,
-                replay: true,
-                replay_mode: None,
+                replay: ReplayMode::Start,
             },
             &writes,
         )
@@ -541,8 +539,7 @@ fn failed_replay_claim_preserves_owner_and_stale_release_preserves_replacement()
         startup: None,
         session: "resident".into(),
         replace,
-        replay: true,
-        replay_mode: None,
+        replay: ReplayMode::Start,
     };
     let first = actor.command(claim(false), &writes).unwrap()["attachment"]
         .as_str()
@@ -623,8 +620,7 @@ fn transcript_replay_overflow_returns_error_not_truncated_success() {
                 startup: None,
                 session: actor.id.clone(),
                 replace: false,
-                replay: true,
-                replay_mode: None,
+                replay: ReplayMode::Start,
             },
             &writes,
         )
@@ -640,6 +636,7 @@ fn transcript_replay_overflow_returns_error_not_truncated_success() {
             method: "session/resume".into(),
             explicit_delivery: false,
             withdrawal_pending: false,
+            orphaned: false,
             replay: ReplayMode::Start,
         },
     );
@@ -674,8 +671,7 @@ fn no_replay_restore_and_claim_survive_incomplete_internal_cache() {
                 startup: None,
                 session: actor.id.clone(),
                 replace: true,
-                replay: false,
-                replay_mode: None,
+                replay: ReplayMode::None,
             },
             &writes,
         )
@@ -691,6 +687,7 @@ fn no_replay_restore_and_claim_survive_incomplete_internal_cache() {
             method: "session/resume".into(),
             explicit_delivery: false,
             withdrawal_pending: false,
+            orphaned: false,
             replay: ReplayMode::None,
         },
     );
@@ -712,8 +709,7 @@ fn no_replay_restore_and_claim_survive_incomplete_internal_cache() {
                     startup: None,
                     session: actor.id.clone(),
                     replace: true,
-                    replay: true,
-                    replay_mode: None,
+                    replay: ReplayMode::Start,
                 },
                 &writes
             )
@@ -1062,8 +1058,11 @@ pub(super) fn resident_claim(actor: &Actor, replay: bool, id: u64) -> Request {
     Request::Attach {
         session: actor.id.clone(),
         replace: true,
-        replay,
-        replay_mode: None,
+        replay: if replay {
+            ReplayMode::Start
+        } else {
+            ReplayMode::None
+        },
         startup: Some(
             json!({"jsonrpc":"2.0","id":id,"method":"session/resume","params":{"sessionId":actor.id}}),
         ),
@@ -1360,6 +1359,7 @@ fn failed_resident_snapshot_preserves_owner_and_success_fences_old_generation() 
             method: "session/prompt".into(),
             explicit_delivery: false,
             withdrawal_pending: false,
+            orphaned: false,
             replay: ReplayMode::None,
         },
     );
@@ -1518,6 +1518,7 @@ fn stale_config_response_refreshes_snapshot_without_cross_generation_response() 
             method: "session/set_config_option".into(),
             explicit_delivery: false,
             withdrawal_pending: false,
+            orphaned: false,
             replay: ReplayMode::None,
         },
     );
@@ -1850,8 +1851,7 @@ fn resident_startup_omitted_or_empty_mcp_retains_overlay() {
                         Request::Attach {
                             session: actor.id.clone(),
                             replace: true,
-                            replay: false,
-                            replay_mode: None,
+                            replay: ReplayMode::None,
                             startup: if via_attach {
                                 Some(startup.clone())
                             } else {
@@ -1901,8 +1901,7 @@ fn initial_startup_preserves_mcp_servers() {
                 Request::Attach {
                     session: actor.id.clone(),
                     replace: false,
-                    replay: false,
-                    replay_mode: None,
+                    replay: ReplayMode::None,
                     startup: None,
                 },
                 &writes,
@@ -1944,8 +1943,7 @@ fn resident_nonempty_mcp_rejected_without_replacing_controller() {
                         Request::Attach {
                             session: actor.id.clone(),
                             replace: true,
-                            replay: false,
-                            replay_mode: None,
+                            replay: ReplayMode::None,
                             startup: None,
                         }
                     },
@@ -1962,8 +1960,7 @@ fn resident_nonempty_mcp_rejected_without_replacing_controller() {
                 Request::Attach {
                     session: actor.id.clone(),
                     replace: true,
-                    replay: false,
-                    replay_mode: None,
+                    replay: ReplayMode::None,
                     startup: Some(startup),
                 }
             } else {

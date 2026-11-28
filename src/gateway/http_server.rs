@@ -248,6 +248,15 @@ impl Connection {
             {
                 return Err(Failure::bad("unsupported session list cursor"));
             }
+            if let Some(pinned) = &self.gateway.pinned
+                && let Some(requested) = message["params"].get("sessionId").and_then(Value::as_str)
+                && requested != pinned.session_id
+            {
+                return Err(Failure::bad(format!(
+                    "gateway is pinned to session {}; other session ids are not allowed",
+                    pinned.session_id
+                )));
+            }
             let result = self.operation(Request::List).await?;
             let rows = result["sessions"]
                 .as_array()
@@ -255,7 +264,9 @@ impl Connection {
             let cwd = message["params"]["cwd"].as_str();
             let rows: Vec<_> = rows
                 .iter()
-                .filter(|row| cwd.is_none_or(|cwd| row["root"] == cwd))
+                .filter(|row| {
+                    self.gateway.pinned.is_some() || cwd.is_none_or(|cwd| row["root"] == cwd)
+                })
                 .map(|row| {
                     object([
                         ("sessionId", row["session"].clone()),
@@ -291,6 +302,16 @@ impl Connection {
                 }
                 Some(requested)
             } else {
+                if let Some(pinned) = pinned
+                    && let Some(requested) =
+                        message["params"].get("sessionId").and_then(Value::as_str)
+                    && requested != pinned.session_id
+                {
+                    return Err(Failure::bad(format!(
+                        "gateway is pinned to session {}; other session ids are not allowed",
+                        pinned.session_id
+                    )));
+                }
                 pinned.map(|pinned| pinned.session_id.clone())
             };
             if id.as_ref().is_some_and(|id| self.controls.contains_key(id)) {
@@ -374,8 +395,7 @@ impl Connection {
                     request: Request::Attach {
                         session: session.clone(),
                         replace: resume && pinned.is_none(),
-                        replay: matches!(replay_mode, ReplayMode::Start),
-                        replay_mode: Some(replay_mode),
+                        replay: replay_mode,
                         startup: Some(message.clone()),
                     },
                     reply,
@@ -616,13 +636,7 @@ impl Connection {
                         .as_ref()
                         .and_then(|pinned| self.controls.get_mut(&pinned.session_id))
                     {
-                        match control.send(message, Arc::clone(&charged_frame)).await {
-                            Ok(_) | Err(Failure(_, _, "queue_overflow" | "attachment_closed")) => {}
-                            Err(Failure(_, message, "unavailable")) => {
-                                return Err(channel.tx.fail(&message));
-                            }
-                            Err(_) => {}
-                        }
+                        let _ = control.send(message, Arc::clone(&charged_frame)).await;
                     }
                     self.flush(&channel).await?;
                     drop(charged_frame);

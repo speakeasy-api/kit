@@ -23,19 +23,23 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::AsyncWriteExt,
     sync::{Mutex, mpsc, oneshot, watch},
+    time::Instant,
 };
 const LEASE: Duration = Duration::from_secs(15);
 const DEFAULT_CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_REPLAY: usize = 8 * 1024 * 1024;
 const MAX_HTTP_FRAME: usize = 1024 * 1024;
 const MAX_QUEUE: usize = 4096;
+const MAX_PENDING_SHARED: usize = 128;
+const MAX_PENDING_PER_ATTACHMENT: usize = 32;
+const MAX_ORPHANED_PENDING: usize = 256;
+const MAX_WAITING_STARTUPS: usize = 64;
 const MAX_PINNED_CLIENT_REQUESTS: usize = 64;
-const MAX_OVERFLOW_HISTORY: usize = 256;
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(
@@ -267,21 +271,47 @@ impl Remote {
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(test, derive(Deserialize))]
-#[cfg_attr(test, serde(tag = "type", rename_all = "snake_case"))]
 enum ReplayMode {
     None,
     Start,
     CurrentTurn,
     Message { message_id: String },
 }
-
-fn effective_replay_mode(replay: bool, replay_mode: Option<ReplayMode>) -> ReplayMode {
-    replay_mode.unwrap_or(if replay {
-        ReplayMode::Start
-    } else {
-        ReplayMode::None
-    })
+#[cfg(test)]
+impl<'de> Deserialize<'de> for ReplayMode {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Wire {
+            Bool(bool),
+            Tagged {
+                #[serde(rename = "type")]
+                kind: String,
+                #[serde(default)]
+                message_id: Option<String>,
+            },
+        }
+        match Wire::deserialize(deserializer)? {
+            Wire::Bool(true) => Ok(Self::Start),
+            Wire::Bool(false) => Ok(Self::None),
+            Wire::Tagged { kind, message_id } => match kind.as_str() {
+                "none" => Ok(Self::None),
+                "start" => Ok(Self::Start),
+                "current_turn" => Ok(Self::CurrentTurn),
+                "message" => Ok(Self::Message {
+                    message_id: message_id
+                        .ok_or_else(|| serde::de::Error::missing_field("message_id"))?,
+                }),
+                other => Err(serde::de::Error::unknown_variant(
+                    other,
+                    &["none", "start", "current_turn", "message"],
+                )),
+            },
+        }
+    }
 }
 
 fn parse_replay_mode(
@@ -291,7 +321,7 @@ fn parse_replay_mode(
     is_new: bool,
 ) -> Result<ReplayMode, Failure> {
     let Some(cursor) = cursor.filter(|value| !value.is_null()) else {
-        return Ok(if is_new {
+        return Ok(if !pinned && is_new {
             ReplayMode::Start
         } else {
             ReplayMode::None
@@ -370,9 +400,7 @@ enum Request {
     },
     Attach {
         session: String,
-        replay: bool,
-        #[cfg_attr(test, serde(default))]
-        replay_mode: Option<ReplayMode>,
+        replay: ReplayMode,
         #[cfg_attr(test, serde(default))]
         replace: bool,
         #[cfg_attr(test, serde(default))]
@@ -727,71 +755,19 @@ async fn handle(
             gateway.reclaim_exited().await;
             let entries = gateway.sessions.lock().await.clone();
             let roots = gateway.roots.clone();
-            let pinned = gateway.pinned.clone();
+            let pinned_id = gateway.pinned.as_ref().map(|p| p.session_id.clone());
             let rows = tokio::task::spawn_blocking(move || {
-                if let Some(pinned) = pinned {
-                    let id = pinned.session_id;
-                    let resident = entries.get(&id);
-                    let mut catalog_match = None;
-                    for root in &roots {
-                        let catalog =
-                            crate::session::catalog(root).map_err(Failure::unavailable)?;
-                        if let Some(entry) = catalog.into_iter().find(|entry| entry.id == id) {
-                            catalog_match = Some((root.clone(), entry));
-                            break;
-                        }
-                    }
-                    let row = if let Some(entry) = resident {
-                        let state = if entry.sender.is_closed() {
-                            "exited"
-                        } else {
-                            "resident"
-                        };
-                        if let Some((_, catalog_entry)) = catalog_match {
-                            object([
-                                ("session", id.into()),
-                                ("root", entry.root.to_string_lossy().into_owned().into()),
-                                ("title", catalog_entry.title.into()),
-                                ("preview", catalog_entry.preview.into()),
-                                ("state", state.into()),
-                            ])
-                        } else {
-                            object([
-                                ("session", id.into()),
-                                ("root", entry.root.to_string_lossy().into_owned().into()),
-                                ("state", state.into()),
-                            ])
-                        }
-                    } else if let Some((root, catalog_entry)) = catalog_match {
-                        object([
-                            ("session", id.into()),
-                            ("root", root.to_string_lossy().into_owned().into()),
-                            ("title", catalog_entry.title.into()),
-                            ("preview", catalog_entry.preview.into()),
-                            ("state", "restorable".into()),
-                        ])
-                    } else if let Some(root) = roots.first() {
-                        object([
-                            ("session", id.into()),
-                            ("root", root.to_string_lossy().into_owned().into()),
-                            ("state", "new".into()),
-                        ])
-                    } else {
-                        return Ok::<_, Failure>(Vec::new());
-                    };
-                    return Ok::<_, Failure>(vec![row]);
-                }
                 let mut rows = Vec::new();
-                for root in roots {
-                    let catalog = crate::session::catalog(&root).map_err(Failure::unavailable)?;
+                for root in &roots {
+                    let catalog = crate::session::catalog(root).map_err(Failure::unavailable)?;
                     for entry in catalog {
-                        let state = if entries
-                            .get(&entry.id)
-                            .is_some_and(|e| !e.sender.is_closed())
-                        {
-                            "resident"
-                        } else {
-                            "restorable"
+                        if pinned_id.as_deref().is_some_and(|id| id != entry.id) {
+                            continue;
+                        }
+                        let state = match entries.get(&entry.id) {
+                            Some(e) if !e.sender.is_closed() => "resident",
+                            Some(_) if pinned_id.is_some() => "exited",
+                            _ => "restorable",
                         };
                         rows.push(object([
                             ("session", entry.id.into()),
@@ -803,6 +779,9 @@ async fn handle(
                     }
                 }
                 for (id, entry) in entries {
+                    if pinned_id.as_deref().is_some_and(|pin| pin != id) {
+                        continue;
+                    }
                     if !rows.iter().any(|row| row["session"] == id) {
                         rows.push(object([
                             ("session", id.into()),
@@ -818,6 +797,16 @@ async fn handle(
                             ),
                         ]));
                     }
+                }
+                if let Some(id) = pinned_id
+                    && rows.is_empty()
+                    && let Some(root) = roots.first()
+                {
+                    rows.push(object([
+                        ("session", id.into()),
+                        ("root", root.to_string_lossy().into_owned().into()),
+                        ("state", "new".into()),
+                    ]));
                 }
                 Ok::<_, Failure>(rows)
             })
@@ -837,7 +826,7 @@ async fn handle(
                 return Err(Failure::root("project is not registered"));
             }
             gateway.reclaim_exited().await;
-            if let Some(pinned) = &gateway.pinned {
+            let (id, check_workspace, pinned_timeout) = if let Some(pinned) = &gateway.pinned {
                 if let Some(requested) = &session
                     && requested != &pinned.session_id
                 {
@@ -846,52 +835,17 @@ async fn handle(
                         pinned.session_id
                     )));
                 }
-                let id = pinned.session_id.clone();
-                {
-                    let entries = gateway.sessions.lock().await;
-                    if let Some(entry) = entries.get(&id).filter(|e| !e.sender.is_closed()) {
-                        if entry.root != root {
-                            return Err(Failure::root("session belongs to another project"));
-                        }
-                        return Ok(Json(object([
-                            ("session", id.into()),
-                            ("root", root.to_string_lossy().into_owned().into()),
-                            ("state", "resident".into()),
-                        ])));
-                    }
-                }
-                let restore =
-                    crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)?;
-                let mut entries = gateway.sessions.lock().await;
-                if gateway.stopping.load(Ordering::Acquire) {
-                    return Err(Failure::unavailable("gateway is stopping"));
-                }
-                if let Some(entry) = entries.get(&id).filter(|e| !e.sender.is_closed()) {
-                    if entry.root != root {
-                        return Err(Failure::root("session belongs to another project"));
-                    }
-                } else {
-                    let entry = spawn(
-                        &root,
-                        &id,
-                        restore,
-                        force,
-                        Some(pinned.client_request_timeout),
-                    )
-                    .map_err(|error| Failure::unavailable(error.to_string()))?;
-                    let replaced = entries.insert(id.clone(), entry);
-                    drop(entries);
-                    drop(replaced);
-                }
-                return Ok(Json(object([
-                    ("session", id.into()),
-                    ("root", root.to_string_lossy().into_owned().into()),
-                    ("state", "resident".into()),
-                ])));
-            }
-            let restore = session.is_some();
-            let id = session.unwrap_or_else(crate::session::new_id);
-            if restore {
+                (
+                    pinned.session_id.clone(),
+                    true,
+                    Some(pinned.client_request_timeout),
+                )
+            } else {
+                let check = session.is_some();
+                (session.unwrap_or_else(crate::session::new_id), check, None)
+            };
+            let mut restore = false;
+            if check_workspace {
                 let entries = gateway.sessions.lock().await;
                 if let Some(entry) = entries.get(&id).filter(|e| !e.sender.is_closed()) {
                     if entry.root != root {
@@ -904,9 +858,12 @@ async fn handle(
                     ])));
                 }
                 drop(entries);
-                if !crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)? {
+                let belongs =
+                    crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)?;
+                if pinned_timeout.is_none() && !belongs {
                     return Err(Failure::root("session does not belong to this project"));
                 }
+                restore = belongs;
             }
             let mut entries = gateway.sessions.lock().await;
             if gateway.stopping.load(Ordering::Acquire) {
@@ -917,7 +874,7 @@ async fn handle(
                     return Err(Failure::root("session belongs to another project"));
                 }
             } else {
-                let entry = spawn(&root, &id, restore, force, None)
+                let entry = spawn(&root, &id, restore, force, pinned_timeout)
                     .map_err(|error| Failure::unavailable(error.to_string()))?;
                 let replaced = entries.insert(id.clone(), entry);
                 drop(entries);
@@ -984,8 +941,21 @@ struct Attachment {
     bytes: usize,
     live: bool,
     closing: bool,
+    overflowed: bool,
 }
 impl Attachment {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            touched: Instant::now(),
+            next: 0,
+            events: VecDeque::new(),
+            bytes: 0,
+            live: false,
+            closing: false,
+            overflowed: false,
+        }
+    }
     fn push(&mut self, message: Value) -> bool {
         let bytes = message.to_string().len();
         if self.events.len() >= MAX_QUEUE || self.bytes + bytes > MAX_REPLAY {
@@ -1003,6 +973,9 @@ struct Pending {
     method: String,
     explicit_delivery: bool,
     withdrawal_pending: bool,
+    // In pinned mode, detached attachments leave held prompts pending without
+    // consuming the shared active cap.
+    orphaned: bool,
     // The caller's policy, independent of full internal child cache seeding.
     replay: ReplayMode,
 }
@@ -1011,17 +984,30 @@ struct WaitingStartup {
     request_id: Value,
     replay: ReplayMode,
 }
+struct PreparedPinnedStartup {
+    messages: Vec<Value>,
+    pending_requests: Vec<(String, Value)>,
+}
 struct PendingClientRequest {
     seq: u64,
     child_id: Value,
     method: String,
     params: Value,
     targets: HashSet<String>,
-    deadline: tokio::time::Instant,
+    deadline: Instant,
+    // True once any target failed with a non-(-32601) error; prevents treating
+    // remaining -32601 declines as "no attachment supports this".
+    had_client_error: bool,
+    // Buffered child-bound JSON-RPC reply when child stdin is backpressured.
+    resolved_reply: Option<(Value, Option<Arc<agent_client_protocol::ChargedFrame>>)>,
+}
+enum RetireMode {
+    Remove,
+    Overflow,
+    Closing,
 }
 struct PinnedState {
     attachments: HashMap<String, Attachment>,
-    overflowed: VecDeque<String>,
     startup_driver: Option<String>,
     waiting_startups: Vec<WaitingStartup>,
     client_request_timeout: Duration,
@@ -1032,7 +1018,6 @@ impl PinnedState {
     fn new(client_request_timeout: Duration) -> Self {
         Self {
             attachments: HashMap::new(),
-            overflowed: VecDeque::new(),
             startup_driver: None,
             waiting_startups: Vec::new(),
             client_request_timeout,
@@ -1041,39 +1026,11 @@ impl PinnedState {
         }
     }
 
-    fn record_overflow(&mut self, id: String) {
-        if self.overflowed.iter().any(|existing| existing == &id) {
-            return;
-        }
-        if self.overflowed.len() >= MAX_OVERFLOW_HISTORY {
-            self.overflowed.pop_front();
-        }
-        self.overflowed.push_back(id);
-    }
-
-    fn is_overflowed(&self, id: &str) -> bool {
-        self.overflowed.iter().any(|existing| existing == id)
-    }
-
-    fn take_overflow(&mut self, id: &str) -> bool {
-        if let Some(pos) = self.overflowed.iter().position(|existing| existing == id) {
-            self.overflowed.remove(pos);
-            true
-        } else {
-            false
-        }
-    }
-
-    fn remove_target_from_requests(&mut self, attachment_id: &str) {
-        for request in self.client_requests.values_mut() {
-            request.targets.remove(attachment_id);
-        }
-    }
-
     fn pending_request_messages(&self) -> Vec<(String, Value)> {
         let mut items: Vec<_> = self
             .client_requests
             .iter()
+            .filter(|(_, req)| req.resolved_reply.is_none())
             .map(|(relay_id, req)| {
                 (
                     req.seq,
@@ -1211,18 +1168,19 @@ impl Actor {
         });
         let mut lines = framing::Lines::new(stdout);
         loop {
+            self.reap_expired_pinned_attachments();
             let withdrawal = self.next_withdrawal();
-            let expired_request = if withdrawal.is_none() {
-                self.next_expired_client_request()
+            let ready_client_reply = if withdrawal.is_none() {
+                self.next_ready_client_reply()
             } else {
                 None
             };
-            let next_deadline = if withdrawal.is_none() && expired_request.is_none() {
-                self.next_client_request_deadline()
+            let next_deadline = if withdrawal.is_none() && ready_client_reply.is_none() {
+                self.next_pinned_deadline()
             } else {
                 None
             };
-            let needs_write = withdrawal.is_some() || expired_request.is_some();
+            let needs_write = withdrawal.is_some() || ready_client_reply.is_some();
             let event = {
                 let write_permit = std::pin::pin!(async {
                     if needs_write {
@@ -1251,8 +1209,8 @@ impl Actor {
                         };
                         if let Some(id) = withdrawal {
                             self.send_withdrawal(id, permit);
-                        } else if let Some(relay_id) = expired_request {
-                            self.expire_client_request(&relay_id, permit);
+                        } else if let Some(relay_id) = ready_client_reply {
+                            self.flush_client_request_reply(&relay_id, permit);
                         }
                         continue;
                     }
@@ -1310,6 +1268,8 @@ impl Actor {
                 break;
             }
         }
+        // Cancel any pending relayed requests for live targets when the child exits.
+        self.cancel_all_relayed_client_requests();
         // EOF permits ACP's normal session cleanup to release transcript locks.
         // Abort the writer (including a stalled write) to close stdin, then drain
         // stdout concurrently with waiting: final notifications must not fill a
@@ -1335,8 +1295,15 @@ impl Actor {
                             continue;
                         }
                         let poll = matches!(command.request, Request::Poll { .. });
+                        let has_pinned_drain = poll
+                            && !stopping
+                            && self.pinned.as_ref().is_some_and(|p| {
+                                p.attachments.values().any(|a| !a.events.is_empty())
+                            });
                         let result = if self.closed {
                             self.command(command.request, &writes)
+                        } else if has_pinned_drain {
+                            Ok(object([]))
                         } else {
                             Err(Failure::unavailable("child exited; restore its transcript"))
                         }
@@ -1376,6 +1343,31 @@ impl Actor {
                 }
             };
             let _ = tokio::time::timeout(LEASE, drain).await;
+        } else if !stopping
+            && self
+                .pinned
+                .as_ref()
+                .is_some_and(|p| p.attachments.values().any(|a| !a.events.is_empty()))
+        {
+            // Briefly drain queued terminal notifications (such as $/cancel_request
+            // for relayed requests) before reporting child exit to pinned attachments.
+            let drain = async {
+                while let Some(command) = commands.recv().await {
+                    if matches!(command.request, Request::Shutdown) {
+                        break;
+                    }
+                    let result = self.drain_exited_pinned(command.request);
+                    let _ = command.reply.send(result);
+                    if !self
+                        .pinned
+                        .as_ref()
+                        .is_some_and(|p| p.attachments.values().any(|a| !a.events.is_empty()))
+                    {
+                        break;
+                    }
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(2), drain).await;
         }
     }
     fn emit(&mut self, message: Value) {
@@ -1393,15 +1385,30 @@ impl Actor {
             return false;
         };
         let overflowed = if let Some(attachment) = pinned.attachments.get_mut(attachment_id) {
+            if attachment.overflowed {
+                return false;
+            }
             !attachment.push(message)
         } else {
             return false;
         };
         if overflowed {
-            let mut failed_waiters = Vec::new();
-            pinned.attachments.remove(attachment_id);
-            pinned.record_overflow(attachment_id.to_owned());
-            pinned.remove_target_from_requests(attachment_id);
+            self.retire_pinned_attachment(attachment_id, RetireMode::Overflow);
+            return false;
+        }
+        true
+    }
+    fn retire_pinned_attachment(&mut self, attachment_id: &str, mode: RetireMode) {
+        let mut failed_waiters = Vec::new();
+        for pending in self.pending.values_mut() {
+            if pending.attachment == attachment_id {
+                pending.orphaned = true;
+            }
+        }
+        if let Some(pinned) = &mut self.pinned {
+            for request in pinned.client_requests.values_mut() {
+                request.targets.remove(attachment_id);
+            }
             pinned
                 .waiting_startups
                 .retain(|waiter| waiter.attachment != attachment_id);
@@ -1415,20 +1422,114 @@ impl Actor {
                     failed_waiters = std::mem::take(&mut pinned.waiting_startups);
                 }
             }
-            for waiter in failed_waiters {
-                self.push_pinned_startup_error(
-                    &waiter.attachment,
-                    waiter.request_id,
-                    object([
-                        ("code", (-32000).into()),
-                        ("message", "session startup interrupted; retry".into()),
-                        ("data", Failure::unavailable("startup interrupted").data()),
-                    ]),
-                );
+            match mode {
+                RetireMode::Remove => {
+                    pinned.attachments.remove(attachment_id);
+                }
+                RetireMode::Overflow => {
+                    if let Some(attachment) = pinned.attachments.get_mut(attachment_id) {
+                        attachment.events.clear();
+                        attachment.bytes = 0;
+                        attachment.live = false;
+                        attachment.closing = false;
+                        attachment.overflowed = true;
+                        attachment.touched = Instant::now();
+                    }
+                }
+                RetireMode::Closing => {
+                    if let Some(attachment) = pinned.attachments.get_mut(attachment_id) {
+                        attachment.live = false;
+                        attachment.closing = true;
+                    }
+                }
             }
-            return false;
         }
-        true
+        for waiter in failed_waiters {
+            self.push_pinned_startup_error(
+                &waiter.attachment,
+                waiter.request_id,
+                object([
+                    ("code", (-32000).into()),
+                    ("message", "session startup interrupted; retry".into()),
+                    ("data", Failure::unavailable("startup interrupted").data()),
+                ]),
+            );
+        }
+    }
+    fn reap_expired_pinned_attachments(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .pinned
+            .as_ref()
+            .map(|pinned| {
+                pinned
+                    .attachments
+                    .values()
+                    .filter(|a| a.touched + LEASE <= now)
+                    .map(|a| a.id.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in expired {
+            self.retire_pinned_attachment(&id, RetireMode::Remove);
+        }
+    }
+    fn drain_exited_pinned(&mut self, request: Request) -> ResultValue {
+        match request {
+            Request::Detach { attachment, .. } => {
+                if let Some(pinned) = &mut self.pinned {
+                    pinned.attachments.remove(&attachment);
+                }
+                Ok(object([]))
+            }
+            Request::Poll {
+                attachment, cursor, ..
+            } => {
+                let Some(pinned) = &mut self.pinned else {
+                    return Err(Failure::unavailable("child exited; restore its transcript"));
+                };
+                let Some(entry) = pinned.attachments.get_mut(&attachment) else {
+                    return Err(Failure::unavailable("child exited; restore its transcript"));
+                };
+                if entry.overflowed {
+                    pinned.attachments.remove(&attachment);
+                    return Err(Failure(
+                        StatusCode::CONFLICT,
+                        "attachment queue overflowed; reconnect".into(),
+                        "queue_overflow",
+                    ));
+                }
+                if cursor > entry.next {
+                    return Err(Failure::bad("invalid event cursor"));
+                }
+                while entry
+                    .events
+                    .front()
+                    .is_some_and(|(sequence, _)| *sequence <= cursor)
+                {
+                    if let Some((_, message)) = entry.events.pop_front() {
+                        entry.bytes -= message.to_string().len();
+                    }
+                }
+                if entry.events.is_empty() {
+                    pinned.attachments.remove(&attachment);
+                    return Err(Failure::unavailable("child exited; restore its transcript"));
+                }
+                let events: Vec<_> = entry
+                    .events
+                    .iter()
+                    .take(128)
+                    .map(|(sequence, message)| {
+                        object([("cursor", (*sequence).into()), ("message", message.clone())])
+                    })
+                    .collect();
+                Ok(object([
+                    ("closed", false.into()),
+                    ("events", events.into()),
+                ]))
+            }
+            _ => Err(Failure::unavailable("child exited; restore its transcript")),
+        }
     }
     fn push_pinned_startup_error(&mut self, attachment_id: &str, request_id: Value, error: Value) {
         let message = object([
@@ -1457,31 +1558,45 @@ impl Actor {
         }
         seq
     }
-    fn next_expired_client_request(&self) -> Option<String> {
+    fn next_ready_client_reply(&self) -> Option<String> {
         let pinned = self.pinned.as_ref()?;
-        let now = tokio::time::Instant::now();
+        let now = Instant::now();
         pinned
             .client_requests
             .iter()
-            .filter(|(_, req)| req.deadline <= now)
-            .min_by_key(|(_, req)| (req.deadline, req.seq))
+            .filter(|(_, req)| req.resolved_reply.is_some() || req.deadline <= now)
+            .min_by_key(|(_, req)| (req.resolved_reply.is_none(), req.deadline, req.seq))
             .map(|(relay_id, _)| relay_id.clone())
     }
-    fn next_client_request_deadline(&self) -> Option<tokio::time::Instant> {
-        self.pinned
-            .as_ref()?
+    fn next_pinned_deadline(&self) -> Option<Instant> {
+        let pinned = self.pinned.as_ref()?;
+        let request_deadline = pinned
             .client_requests
             .values()
+            .filter(|req| req.resolved_reply.is_none())
             .map(|req| req.deadline)
-            .min()
+            .min();
+        let lease_deadline = pinned.attachments.values().map(|a| a.touched + LEASE).min();
+        match (request_deadline, lease_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        }
     }
-    fn expire_client_request(&mut self, relay_id: &str, permit: mpsc::Permit<'_, ChildWrite>) {
+    fn flush_client_request_reply(&mut self, relay_id: &str, permit: mpsc::Permit<'_, ChildWrite>) {
         let Some(pinned) = &mut self.pinned else {
             return;
         };
         let Some(req) = pinned.client_requests.remove(relay_id) else {
             return;
         };
+        if let Some((message, charge)) = req.resolved_reply {
+            permit.send(ChildWrite {
+                withdrawals: Vec::new(),
+                message,
+                _charge: charge,
+            });
+            return;
+        }
         permit.send(ChildWrite {
             withdrawals: Vec::new(),
             message: incoming_transport_closed_reply(req.child_id, &req.method),
@@ -1490,6 +1605,22 @@ impl Actor {
         let cancel = cancel_request_message(Value::String(relay_id.to_owned()));
         for target in req.targets {
             self.push_pinned_attachment(&target, cancel.clone());
+        }
+    }
+    fn cancel_all_relayed_client_requests(&mut self) {
+        let drained = if let Some(pinned) = &mut self.pinned {
+            std::mem::take(&mut pinned.client_requests)
+        } else {
+            return;
+        };
+        for (relay_id, req) in drained {
+            if req.resolved_reply.is_some() {
+                continue;
+            }
+            let cancel = cancel_request_message(Value::String(relay_id));
+            for target in req.targets {
+                self.push_pinned_attachment(&target, cancel.clone());
+            }
         }
     }
     fn relay_client_request(
@@ -1517,7 +1648,7 @@ impl Actor {
         let live_targets: Vec<String> = pinned
             .attachments
             .values()
-            .filter(|a| a.live && !a.closing)
+            .filter(|a| a.live && !a.closing && !a.overflowed)
             .map(|a| a.id.clone())
             .collect();
         if live_targets.is_empty() {
@@ -1566,7 +1697,9 @@ impl Actor {
                     method,
                     params,
                     targets: delivered,
-                    deadline: tokio::time::Instant::now() + timeout,
+                    deadline: Instant::now() + timeout,
+                    had_client_error: false,
+                    resolved_reply: None,
                 },
             );
         }
@@ -1577,7 +1710,8 @@ impl Actor {
             return;
         };
         let Some(relay_id) = pinned.client_requests.iter().find_map(|(relay_id, req)| {
-            (&req.child_id == child_request_id).then(|| relay_id.clone())
+            (req.resolved_reply.is_none() && &req.child_id == child_request_id)
+                .then(|| relay_id.clone())
         }) else {
             return;
         };
@@ -1589,6 +1723,58 @@ impl Actor {
             self.push_pinned_attachment(&target, cancel.clone());
         }
     }
+    fn prepare_pinned_startup(
+        &self,
+        attachment_id: &str,
+        existing_events: usize,
+        existing_bytes: usize,
+        result: Value,
+        request_id: Value,
+        replay: &ReplayMode,
+    ) -> Result<PreparedPinnedStartup, Failure> {
+        let messages = self.startup_messages(result, request_id, replay, attachment_id)?;
+        let pending_requests = self
+            .pinned
+            .as_ref()
+            .map(PinnedState::pending_request_messages)
+            .unwrap_or_default();
+        let total_count = existing_events + messages.len() + pending_requests.len();
+        let total_bytes: usize = existing_bytes
+            + messages.iter().map(|m| m.to_string().len()).sum::<usize>()
+            + pending_requests
+                .iter()
+                .map(|(_, m)| m.to_string().len())
+                .sum::<usize>();
+        if total_count > MAX_QUEUE || total_bytes > MAX_REPLAY {
+            return Err(Failure::replay(
+                "session snapshot exceeds the gateway limit",
+            ));
+        }
+        Ok(PreparedPinnedStartup {
+            messages,
+            pending_requests,
+        })
+    }
+    fn apply_pinned_startup(&mut self, attachment_id: &str, prepared: PreparedPinnedStartup) {
+        for update in prepared.messages {
+            self.push_pinned_attachment(attachment_id, update);
+        }
+        for (relay_id, req_msg) in prepared.pending_requests {
+            if self.push_pinned_attachment(attachment_id, req_msg)
+                && let Some(pinned) = &mut self.pinned
+                && let Some(req) = pinned.client_requests.get_mut(&relay_id)
+            {
+                req.targets.insert(attachment_id.to_owned());
+            }
+        }
+        if let Some(pinned) = &mut self.pinned
+            && let Some(attachment) = pinned.attachments.get_mut(attachment_id)
+            && !attachment.overflowed
+            && !attachment.closing
+        {
+            attachment.live = true;
+        }
+    }
     fn deliver_pinned_startup(
         &mut self,
         attachment_id: &str,
@@ -1596,61 +1782,25 @@ impl Actor {
         request_id: Value,
         replay: &ReplayMode,
     ) {
-        let startup = self.startup_messages(result, request_id.clone(), replay, attachment_id);
-        match startup {
-            Ok(messages) => {
-                let pending_requests = self
-                    .pinned
-                    .as_ref()
-                    .map(PinnedState::pending_request_messages)
-                    .unwrap_or_default();
-                let total_count = messages.len() + pending_requests.len();
-                let total_bytes: usize =
-                    messages.iter().map(|m| m.to_string().len()).sum::<usize>()
-                        + pending_requests
-                            .iter()
-                            .map(|(_, m)| m.to_string().len())
-                            .sum::<usize>();
-                let fits = self
-                    .pinned
-                    .as_ref()
-                    .and_then(|p| p.attachments.get(attachment_id))
-                    .is_some_and(|a| {
-                        a.events.len() + total_count <= MAX_QUEUE
-                            && a.bytes + total_bytes <= MAX_REPLAY
-                    });
-                if fits {
-                    for update in messages {
-                        self.push_pinned_attachment(attachment_id, update);
-                    }
-                    for (relay_id, req_msg) in pending_requests {
-                        if self.push_pinned_attachment(attachment_id, req_msg)
-                            && let Some(pinned) = &mut self.pinned
-                            && let Some(req) = pinned.client_requests.get_mut(&relay_id)
-                        {
-                            req.targets.insert(attachment_id.to_owned());
-                        }
-                    }
-                    if let Some(pinned) = &mut self.pinned
-                        && let Some(attachment) = pinned.attachments.get_mut(attachment_id)
-                    {
-                        attachment.live = true;
-                    }
-                    return;
-                }
-                let error = Failure::replay("snapshot overflow");
-                self.push_pinned_startup_error(
-                    attachment_id,
-                    request_id,
-                    object([
-                        ("code", error.jsonrpc_code().into()),
-                        (
-                            "message",
-                            "session snapshot exceeds the gateway limit".into(),
-                        ),
-                        ("data", error.data()),
-                    ]),
-                );
+        let Some((existing_events, existing_bytes)) = self
+            .pinned
+            .as_ref()
+            .and_then(|p| p.attachments.get(attachment_id))
+            .filter(|a| !a.closing && !a.overflowed)
+            .map(|a| (a.events.len(), a.bytes))
+        else {
+            return;
+        };
+        match self.prepare_pinned_startup(
+            attachment_id,
+            existing_events,
+            existing_bytes,
+            result,
+            request_id.clone(),
+            replay,
+        ) {
+            Ok(prepared) => {
+                self.apply_pinned_startup(attachment_id, prepared);
             }
             Err(error) => {
                 self.push_pinned_startup_error(
@@ -1725,7 +1875,7 @@ impl Actor {
                 let targets: Vec<String> = pinned
                     .attachments
                     .values()
-                    .filter(|a| a.live && !a.closing)
+                    .filter(|a| a.live && !a.closing && !a.overflowed)
                     .map(|a| a.id.clone())
                     .collect();
                 for target in targets {
@@ -1831,11 +1981,13 @@ impl Actor {
                             }
                         }
                     }
-                } else if self.pinned.as_ref().is_some_and(|p| {
-                    p.attachments
-                        .get(&pending.attachment)
-                        .is_some_and(|a| !a.closing)
-                }) {
+                } else if !pending.orphaned
+                    && self.pinned.as_ref().is_some_and(|p| {
+                        p.attachments
+                            .get(&pending.attachment)
+                            .is_some_and(|a| !a.closing && !a.overflowed)
+                    })
+                {
                     message["id"] = pending.original;
                     self.push_pinned_attachment(&pending.attachment, message);
                 }
@@ -1921,23 +2073,32 @@ impl Actor {
         replay: &ReplayMode,
         attachment: &str,
     ) -> Result<Vec<Value>, Failure> {
-        let (mut messages, history_available): (Vec<Value>, bool) = match replay {
-            ReplayMode::None => (Vec::new(), false),
+        let (mut replay_events, history_available, mut replay_truncated): (
+            VecDeque<Value>,
+            bool,
+            bool,
+        ) = match replay {
+            ReplayMode::None => (VecDeque::new(), false, false),
             ReplayMode::Start => {
                 if !self.replay_complete {
                     return Err(Failure::replay("full live replay is unavailable"));
                 }
-                (self.journal.iter().cloned().collect(), true)
+                (self.journal.clone(), true, false)
             }
             ReplayMode::CurrentTurn => {
                 if let Some(start_seq) = self.current_turn_start {
                     if start_seq < self.journal_base_seq {
-                        return Err(Failure::replay("current turn replay is unavailable"));
+                        (self.journal.clone(), true, true)
+                    } else {
+                        let offset = (start_seq - self.journal_base_seq) as usize;
+                        (
+                            self.journal.iter().skip(offset).cloned().collect(),
+                            true,
+                            false,
+                        )
                     }
-                    let offset = (start_seq - self.journal_base_seq) as usize;
-                    (self.journal.iter().skip(offset).cloned().collect(), true)
                 } else {
-                    (Vec::new(), true)
+                    (VecDeque::new(), true, false)
                 }
             }
             ReplayMode::Message { message_id } => {
@@ -1953,13 +2114,18 @@ impl Actor {
                         "invalid or no longer retained ACP replay cursor",
                     ));
                 };
-                (self.journal.iter().skip(position).cloned().collect(), true)
+                (
+                    self.journal.iter().skip(position).cloned().collect(),
+                    true,
+                    false,
+                )
             }
         };
         let options = result
             .get("configOptions")
             .cloned()
             .unwrap_or_else(|| Value::Array(Vec::new()));
+        let mut snapshots = Vec::with_capacity(3);
         for update in [
             object([
                 ("sessionUpdate", "config_option_update".into()),
@@ -1967,7 +2133,7 @@ impl Actor {
             ]),
             self.state.clone(),
         ] {
-            messages.push(object([
+            snapshots.push(object([
                 ("jsonrpc", "2.0".into()),
                 ("method", "session/update".into()),
                 (
@@ -1977,17 +2143,47 @@ impl Actor {
             ]));
         }
         result["sessionId"] = self.id.clone().into();
-        result["_meta"]["kit/gateway"] = object([
-            ("attachment", attachment.into()),
-            ("historyAvailable", history_available.into()),
-            ("stateSnapshot", true.into()),
-            ("configSnapshot", true.into()),
-        ]);
-        messages.push(object([
-            ("jsonrpc", "2.0".into()),
-            ("id", id),
-            ("result", result),
-        ]));
+        let build_result = |result: &Value, truncated: bool| {
+            let mut result = result.clone();
+            let mut meta = object([
+                ("attachment", attachment.into()),
+                ("historyAvailable", history_available.into()),
+                ("stateSnapshot", true.into()),
+                ("configSnapshot", true.into()),
+            ]);
+            if truncated && let Some(map) = meta.as_object_mut() {
+                map.insert("replayTruncated".into(), true.into());
+            }
+            result["_meta"]["kit/gateway"] = meta;
+            object([
+                ("jsonrpc", "2.0".into()),
+                ("id", id.clone()),
+                ("result", result),
+            ])
+        };
+        if matches!(replay, ReplayMode::CurrentTurn) {
+            // For long turns, trim oldest retained updates so the joiner still
+            // receives the tail of the current turn plus snapshots.
+            let tail_bytes: usize = snapshots.iter().map(|m| m.to_string().len()).sum::<usize>()
+                + build_result(&result, true).to_string().len();
+            let max_events = MAX_QUEUE.saturating_sub(snapshots.len() + 1);
+            let mut replay_bytes: usize = replay_events.iter().map(|m| m.to_string().len()).sum();
+            while replay_events.len() > max_events
+                || replay_bytes.saturating_add(tail_bytes) > MAX_REPLAY
+                || replay_events
+                    .front()
+                    .is_some_and(|m| m.to_string().len() > MAX_HTTP_FRAME)
+            {
+                let Some(dropped) = replay_events.pop_front() else {
+                    break;
+                };
+                replay_bytes = replay_bytes.saturating_sub(dropped.to_string().len());
+                replay_truncated = true;
+            }
+        }
+        let mut messages: Vec<Value> = replay_events.into_iter().collect();
+        messages.extend(snapshots);
+        messages.push(build_result(&result, replay_truncated));
         if messages
             .iter()
             .any(|message| message.to_string().len() > MAX_HTTP_FRAME)
@@ -2038,6 +2234,204 @@ impl Actor {
         }
     }
 
+    fn validate_session_message(&self, method: &str, message: &Value) -> Result<(), Failure> {
+        if !message.is_object() || !message["params"].is_object() || message["jsonrpc"] != "2.0" {
+            return Err(Failure::bad("invalid ACP message"));
+        }
+        if let Some(session) = message["params"].get("sessionId")
+            && session != &Value::String(self.id.clone())
+        {
+            return Err(Failure::bad("ACP session does not match gateway session"));
+        }
+        if method == "_kit/session/update_mcp" && message["params"]["sessionId"] != self.id {
+            return Err(Failure::bad("ACP session does not match gateway session"));
+        }
+        if method == "kit/background/cancel" && message["params"]["session_id"] != self.id {
+            return Err(Failure::bad("ACP session does not match gateway session"));
+        }
+        Ok(())
+    }
+
+    fn handle_cancel_request(
+        &mut self,
+        attachment: &str,
+        original: Option<&Value>,
+        message: &Value,
+        closing: bool,
+        writes: &mpsc::Sender<ChildWrite>,
+    ) -> ResultValue {
+        if original.is_some() {
+            return Err(Failure::bad("request cancellation must be a notification"));
+        }
+        let Some(id) = message["params"]
+            .get("requestId")
+            .filter(|id| id.is_string() || id.as_i64().is_some() || id.as_u64().is_some())
+        else {
+            return Err(Failure::bad("valid cancellation requestId required"));
+        };
+        if closing {
+            return Ok(object([]));
+        }
+        let Some((&child_id, pending)) = self.pending.iter_mut().find(|(_, pending)| {
+            !pending.orphaned
+                && pending.attachment == attachment
+                && pending.original == *id
+                && pending.method == "session/prompt"
+        }) else {
+            return Ok(object([]));
+        };
+        // The normalized child notification needs only the remapped ID.
+        match writes.try_reserve() {
+            Ok(permit) => self.send_withdrawal(child_id, permit),
+            Err(mpsc::error::TrySendError::Full(())) => {
+                pending.withdrawal_pending = true;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                return Err(Failure::unavailable("child input writer closed"));
+            }
+        }
+        Ok(object([]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_child_message(
+        &mut self,
+        attachment: String,
+        original: Option<Value>,
+        method: String,
+        replay: ReplayMode,
+        mut message: Value,
+        charge: Option<Arc<agent_client_protocol::ChargedFrame>>,
+        writes: &mpsc::Sender<ChildWrite>,
+    ) -> ResultValue {
+        let pinned = self.pinned.is_some();
+        let stop = method == "session/cancel" && original.is_none();
+        if !stop {
+            if pinned {
+                let attachment_active = self
+                    .pending
+                    .values()
+                    .filter(|p| !p.orphaned && p.attachment == attachment)
+                    .count();
+                if attachment_active >= MAX_PENDING_PER_ATTACHMENT {
+                    return Err(Failure::unavailable(
+                        "too many pending ACP requests for attachment",
+                    ));
+                }
+                let shared_active = self.pending.values().filter(|p| !p.orphaned).count();
+                if shared_active >= MAX_PENDING_SHARED {
+                    return Err(Failure::unavailable("too many pending ACP requests"));
+                }
+                if self.pending.len() >= MAX_PENDING_SHARED + MAX_ORPHANED_PENDING {
+                    return Err(Failure::unavailable(
+                        "too many orphaned pending ACP requests",
+                    ));
+                }
+            } else if self.pending.len() >= MAX_PENDING_SHARED {
+                return Err(Failure::unavailable("too many pending ACP requests"));
+            }
+        }
+        if matches!(method.as_str(), "session/new" | "session/resume") {
+            if self
+                .pending
+                .values()
+                .any(|p| matches!(p.method.as_str(), "session/new" | "session/resume"))
+            {
+                return Err(Failure::conflict(
+                    "session startup is pending; reconnect after it settles",
+                ));
+            }
+            message["params"]["cwd"] = Value::String(self.root.to_string_lossy().into_owned());
+            message["params"]["additionalDirectories"] = Value::Array(Vec::new());
+            if message["params"]["mcpServers"].is_null() {
+                message["params"]["mcpServers"] = Value::Array(Vec::new());
+            }
+            if self.restore {
+                message["method"] = Value::String("session/resume".into());
+                message["params"]["sessionId"] = Value::String(self.id.clone());
+                message["params"]["replayFrom"] = object([("type", "start".into())]);
+            } else if pinned {
+                message["method"] = Value::String("session/new".into());
+                if let Some(params) = message["params"].as_object_mut() {
+                    params.remove("sessionId");
+                    params.remove("replayFrom");
+                }
+            }
+        }
+        if method == "initialize" {
+            // Advertise form elicitation capability to the child ONLY in pinned mode.
+            message["params"]["capabilities"] = if pinned {
+                object([("elicitation", object([("form", object([]))]))])
+            } else {
+                object([])
+            };
+        }
+        let pending = if let Some(original) = original {
+            self.serial = self
+                .serial
+                .checked_add(1)
+                .ok_or_else(|| Failure::unavailable("request id exhausted"))?;
+            message["id"] = Value::from(self.serial);
+            let explicit_delivery = method == "session/prompt"
+                && matches!(
+                    message["params"]["delivery"].as_str(),
+                    Some("steer" | "queue")
+                );
+            Some(Pending {
+                attachment,
+                original,
+                method,
+                explicit_delivery,
+                withdrawal_pending: false,
+                orphaned: false,
+                replay,
+            })
+        } else {
+            None
+        };
+        // Capacity can return after the withdrawal retry is polled. Stop
+        // must use that first slot without passing accepted withdrawals;
+        // other messages still let the withdrawals take available slots.
+        let permit = loop {
+            let permit = writes.try_reserve().map_err(|_| {
+                Failure::unavailable("child input queue unavailable; message not accepted")
+            })?;
+            if stop {
+                break permit;
+            }
+            let Some(id) = self.next_withdrawal() else {
+                break permit;
+            };
+            self.send_withdrawal(id, permit);
+        };
+        let mut withdrawals = Vec::new();
+        if stop {
+            // At most one normalized ID per entry in the bounded pending
+            // map, and no new writer slots or transport charges for them.
+            withdrawals.extend(
+                self.pending
+                    .iter()
+                    .filter_map(|(&id, pending)| pending.withdrawal_pending.then_some(id)),
+            );
+            withdrawals.sort_unstable();
+            for id in &withdrawals {
+                if let Some(pending) = self.pending.get_mut(id) {
+                    pending.withdrawal_pending = false;
+                }
+            }
+        }
+        // No await separates the accepted write from its pending record.
+        permit.send(ChildWrite {
+            withdrawals,
+            message,
+            _charge: charge,
+        });
+        if let Some(pending) = pending {
+            self.pending.insert(self.serial, pending);
+        }
+        Ok(object([]))
+    }
+
     fn command(&mut self, request: Request, writes: &mpsc::Sender<ChildWrite>) -> ResultValue {
         if self.pinned.is_some() {
             return self.command_pinned(request, writes);
@@ -2053,13 +2447,11 @@ impl Actor {
         }
         if let Request::Attach {
             replace,
-            replay,
-            replay_mode,
+            replay: replay_mode,
             startup,
             ..
         } = request
         {
-            let replay_mode = effective_replay_mode(replay, replay_mode);
             let replay = matches!(replay_mode, ReplayMode::Start);
             // A live runtime owns its MCP configuration. Do not replace the
             // controller and then silently ignore a new configuration.
@@ -2156,15 +2548,7 @@ impl Actor {
                 ));
             }
             let id = crate::session::new_id();
-            let mut attachment = Attachment {
-                id: id.clone(),
-                touched: Instant::now(),
-                next: 0,
-                events: VecDeque::new(),
-                bytes: 0,
-                live: false,
-                closing: false,
-            };
+            let mut attachment = Attachment::new(id.clone());
             let started =
                 if let (Some(startup), Some(result)) = (startup, self.session_result.clone()) {
                     let request_id = startup
@@ -2257,7 +2641,7 @@ impl Actor {
             }
             Request::Send {
                 attachment,
-                mut message,
+                message,
                 charge,
                 ..
             } => {
@@ -2266,61 +2650,15 @@ impl Actor {
                     .ok_or_else(|| Failure::bad("ACP method required"))?
                     .to_owned();
                 let original = message.get("id").cloned();
-                if !message.is_object()
-                    || !message["params"].is_object()
-                    || message["jsonrpc"] != "2.0"
-                {
-                    return Err(Failure::bad("invalid ACP message"));
-                }
-                if let Some(session) = message["params"].get("sessionId")
-                    && session != &Value::String(self.id.clone())
-                {
-                    return Err(Failure::bad("ACP session does not match gateway session"));
-                }
-                if method == "_kit/session/update_mcp" && message["params"]["sessionId"] != self.id
-                {
-                    return Err(Failure::bad("ACP session does not match gateway session"));
-                }
-                if method == "kit/background/cancel" && message["params"]["session_id"] != self.id {
-                    return Err(Failure::bad("ACP session does not match gateway session"));
-                }
-                // Only withdraw a prompt from the same attachment. A request
-                // cancellation never interrupts work for an inserted prompt.
+                self.validate_session_message(&method, &message)?;
                 if method == "$/cancel_request" {
-                    if original.is_some() {
-                        return Err(Failure::bad("request cancellation must be a notification"));
-                    }
-                    let Some(id) = message["params"].get("requestId").filter(|id| {
-                        id.is_string() || id.as_i64().is_some() || id.as_u64().is_some()
-                    }) else {
-                        return Err(Failure::bad("valid cancellation requestId required"));
-                    };
-                    // Leave a validated late withdrawal to the admitted close
-                    // instead of starting another child write.
-                    if closing {
-                        return Ok(object([]));
-                    }
-                    let Some((&child_id, pending)) =
-                        self.pending.iter_mut().find(|(_, pending)| {
-                            pending.attachment == attachment
-                                && pending.original == *id
-                                && pending.method == "session/prompt"
-                        })
-                    else {
-                        return Ok(object([]));
-                    };
-                    // The normalized child notification needs only the remapped
-                    // ID. Do not retain the transport charge with the retry bit.
-                    match writes.try_reserve() {
-                        Ok(permit) => self.send_withdrawal(child_id, permit),
-                        Err(mpsc::error::TrySendError::Full(())) => {
-                            pending.withdrawal_pending = true;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(())) => {
-                            return Err(Failure::unavailable("child input writer closed"));
-                        }
-                    }
-                    return Ok(object([]));
+                    return self.handle_cancel_request(
+                        &attachment,
+                        original.as_ref(),
+                        &message,
+                        closing,
+                        writes,
+                    );
                 }
                 if !matches!(
                     method.as_str(),
@@ -2378,7 +2716,6 @@ impl Actor {
                 let cached = match method.as_str() {
                     "initialize" => self.initialized.clone(),
                     "session/new" | "session/resume" => self.session_result.clone(),
-
                     _ => None,
                 };
                 if let Some(result) = cached {
@@ -2420,98 +2757,9 @@ impl Actor {
                     }
                     return Ok(object([]));
                 }
-                let stop = method == "session/cancel" && original.is_none();
-                if !stop && self.pending.len() >= 128 {
-                    return Err(Failure::unavailable("too many pending ACP requests"));
-                }
-                if matches!(method.as_str(), "session/new" | "session/resume") {
-                    if self
-                        .pending
-                        .values()
-                        .any(|p| matches!(p.method.as_str(), "session/new" | "session/resume"))
-                    {
-                        return Err(Failure::conflict(
-                            "session startup is pending; reconnect after it settles",
-                        ));
-                    }
-                    message["params"]["cwd"] =
-                        Value::String(self.root.to_string_lossy().into_owned());
-                    message["params"]["additionalDirectories"] = Value::Array(Vec::new());
-                    if message["params"]["mcpServers"].is_null() {
-                        message["params"]["mcpServers"] = Value::Array(Vec::new());
-                    }
-                    if self.restore {
-                        message["method"] = Value::String("session/resume".into());
-                        message["params"]["sessionId"] = Value::String(self.id.clone());
-                        message["params"]["replayFrom"] = object([("type", "start".into())]);
-                    }
-                }
-                if method == "initialize" {
-                    message["params"]["capabilities"] = object([]);
-                }
-                let pending = if let Some(original) = original {
-                    self.serial = self
-                        .serial
-                        .checked_add(1)
-                        .ok_or_else(|| Failure::unavailable("request id exhausted"))?;
-                    message["id"] = Value::from(self.serial);
-                    let explicit_delivery = method == "session/prompt"
-                        && matches!(
-                            message["params"]["delivery"].as_str(),
-                            Some("steer" | "queue")
-                        );
-                    Some(Pending {
-                        attachment,
-                        original,
-                        method,
-                        explicit_delivery,
-                        withdrawal_pending: false,
-                        replay,
-                    })
-                } else {
-                    None
-                };
-                // Capacity can return after the withdrawal retry is polled. Stop
-                // must use that first slot without passing accepted withdrawals;
-                // other messages still let the withdrawals take available slots.
-                let permit = loop {
-                    let permit = writes.try_reserve().map_err(|_| {
-                        Failure::unavailable("child input queue unavailable; message not accepted")
-                    })?;
-                    if stop {
-                        break permit;
-                    }
-                    let Some(id) = self.next_withdrawal() else {
-                        break permit;
-                    };
-                    self.send_withdrawal(id, permit);
-                };
-                let mut withdrawals = Vec::new();
-                if stop {
-                    // At most one normalized ID per entry in the bounded pending
-                    // map, and no new writer slots or transport charges for them.
-                    withdrawals.extend(
-                        self.pending
-                            .iter()
-                            .filter_map(|(&id, pending)| pending.withdrawal_pending.then_some(id)),
-                    );
-                    withdrawals.sort_unstable();
-                    for id in &withdrawals {
-                        if let Some(pending) = self.pending.get_mut(id) {
-                            pending.withdrawal_pending = false;
-                        }
-                    }
-                }
-                // No await separates the accepted write from its pending record.
-                permit.send(ChildWrite {
-                    withdrawals,
-                    message,
-                    _charge: charge,
-                });
-                if let Some(pending) = pending {
-                    self.pending.insert(self.serial, pending);
-                }
-                Ok(object([]))
+                self.enqueue_child_message(
+                    attachment, original, method, replay, message, charge, writes,
+                )
             }
             _ => Err(Failure::bad("invalid actor operation")),
         }
@@ -2523,13 +2771,11 @@ impl Actor {
         writes: &mpsc::Sender<ChildWrite>,
     ) -> ResultValue {
         if let Request::Attach {
-            replay,
-            replay_mode,
+            replay: replay_mode,
             startup,
             ..
         } = request
         {
-            let replay_mode = effective_replay_mode(replay, replay_mode);
             let startup_in_flight = self
                 .pinned
                 .as_ref()
@@ -2554,15 +2800,7 @@ impl Actor {
                 ));
             }
             let id = crate::session::new_id();
-            let mut attachment = Attachment {
-                id: id.clone(),
-                touched: Instant::now(),
-                next: 0,
-                events: VecDeque::new(),
-                bytes: 0,
-                live: false,
-                closing: false,
-            };
+            let attachment = Attachment::new(id.clone());
             let started = if let (Some(startup_msg), Some(result)) =
                 (startup.as_ref(), self.session_result.clone())
             {
@@ -2570,49 +2808,12 @@ impl Actor {
                     .get("id")
                     .cloned()
                     .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
-                let messages = self.startup_messages(result, request_id, &replay_mode, &id)?;
-                let pending_requests = self
-                    .pinned
-                    .as_ref()
-                    .map(PinnedState::pending_request_messages)
-                    .unwrap_or_default();
-                let total_count = messages.len() + pending_requests.len();
-                let total_bytes: usize =
-                    messages.iter().map(|m| m.to_string().len()).sum::<usize>()
-                        + pending_requests
-                            .iter()
-                            .map(|(_, m)| m.to_string().len())
-                            .sum::<usize>();
-                if total_count > MAX_QUEUE || total_bytes > MAX_REPLAY {
-                    return Err(Failure::replay(
-                        "session snapshot exceeds the gateway limit",
-                    ));
-                }
-                for message in messages {
-                    if !attachment.push(message) {
-                        return Err(Failure::replay(
-                            "session snapshot exceeds the gateway limit",
-                        ));
-                    }
-                }
-                let mut registered_relays = Vec::new();
-                for (relay_id, req_msg) in pending_requests {
-                    if !attachment.push(req_msg) {
-                        return Err(Failure::replay(
-                            "session snapshot exceeds the gateway limit",
-                        ));
-                    }
-                    registered_relays.push(relay_id);
-                }
-                attachment.live = true;
+                let prepared =
+                    self.prepare_pinned_startup(&id, 0, 0, result, request_id, &replay_mode)?;
                 if let Some(pinned) = &mut self.pinned {
-                    for relay_id in registered_relays {
-                        if let Some(req) = pinned.client_requests.get_mut(&relay_id) {
-                            req.targets.insert(id.clone());
-                        }
-                    }
                     pinned.attachments.insert(id.clone(), attachment);
                 }
+                self.apply_pinned_startup(&id, prepared);
                 true
             } else if let Some(startup_msg) = startup
                 && startup_in_flight
@@ -2621,6 +2822,15 @@ impl Actor {
                     .get("id")
                     .cloned()
                     .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
+                if self
+                    .pinned
+                    .as_ref()
+                    .is_some_and(|p| p.waiting_startups.len() >= MAX_WAITING_STARTUPS)
+                {
+                    return Err(Failure::unavailable(
+                        "too many concurrent session startups; retry",
+                    ));
+                }
                 if let Some(pinned) = &mut self.pinned {
                     pinned.waiting_startups.push(WaitingStartup {
                         attachment: id.clone(),
@@ -2654,63 +2864,32 @@ impl Actor {
         };
 
         if let Request::Detach { .. } = request {
-            let mut failed_waiters = Vec::new();
-            if let Some(pinned) = &mut self.pinned {
-                pinned.attachments.remove(&token);
-                pinned.take_overflow(&token);
-                pinned.waiting_startups.retain(|w| w.attachment != token);
-                pinned.remove_target_from_requests(&token);
-                if pinned.startup_driver.as_deref() == Some(token.as_str()) {
-                    pinned.startup_driver = None;
-                    let startup_sent = self
-                        .pending
-                        .values()
-                        .any(|p| matches!(p.method.as_str(), "session/new" | "session/resume"));
-                    if self.session_result.is_none() && !startup_sent {
-                        failed_waiters = std::mem::take(&mut pinned.waiting_startups);
-                    }
-                }
-            }
-            for waiter in failed_waiters {
-                self.push_pinned_startup_error(
-                    &waiter.attachment,
-                    waiter.request_id,
-                    object([
-                        ("code", (-32000).into()),
-                        ("message", "session startup interrupted; retry".into()),
-                        ("data", Failure::unavailable("startup interrupted").data()),
-                    ]),
-                );
-            }
-            // Pinned mode never withdraws held prompts on detach.
+            self.retire_pinned_attachment(&token, RetireMode::Remove);
             return Ok(object([]));
         }
 
-        if !self
+        let Some(overflowed) = self
             .pinned
             .as_ref()
-            .is_some_and(|p| p.attachments.contains_key(&token))
-        {
-            let overflowed = if matches!(request, Request::Poll { .. }) {
-                self.pinned
-                    .as_mut()
-                    .is_some_and(|p| p.take_overflow(&token))
-            } else {
-                self.pinned
-                    .as_ref()
-                    .is_some_and(|p| p.is_overflowed(&token))
-            };
-            if overflowed {
-                return Err(Failure(
-                    StatusCode::CONFLICT,
-                    "attachment queue overflowed; reconnect".into(),
-                    "queue_overflow",
-                ));
-            }
+            .and_then(|p| p.attachments.get(&token))
+            .map(|a| a.overflowed)
+        else {
             return Err(Failure(
                 StatusCode::CONFLICT,
                 "attachment is not active; reconnect".into(),
                 "attachment_closed",
+            ));
+        };
+        if overflowed {
+            if matches!(request, Request::Poll { .. })
+                && let Some(pinned) = &mut self.pinned
+            {
+                pinned.attachments.remove(&token);
+            }
+            return Err(Failure(
+                StatusCode::CONFLICT,
+                "attachment queue overflowed; reconnect".into(),
+                "queue_overflow",
             ));
         }
 
@@ -2758,7 +2937,7 @@ impl Actor {
             }
             Request::Send {
                 attachment,
-                mut message,
+                message,
                 charge,
                 ..
             } => {
@@ -2790,69 +2969,22 @@ impl Actor {
                     .ok_or_else(|| Failure::bad("ACP method required"))?
                     .to_owned();
                 let original = message.get("id").cloned();
-                if !message["params"].is_object() {
-                    return Err(Failure::bad("invalid ACP message"));
-                }
-                if let Some(session) = message["params"].get("sessionId")
-                    && session != &Value::String(self.id.clone())
-                {
-                    return Err(Failure::bad("ACP session does not match gateway session"));
-                }
-                if method == "_kit/session/update_mcp" && message["params"]["sessionId"] != self.id
-                {
-                    return Err(Failure::bad("ACP session does not match gateway session"));
-                }
-                if method == "kit/background/cancel" && message["params"]["session_id"] != self.id {
-                    return Err(Failure::bad("ACP session does not match gateway session"));
-                }
-                // Explicit $/cancel_request still withdraws this attachment's own held prompt.
+                self.validate_session_message(&method, &message)?;
                 if method == "$/cancel_request" {
-                    if original.is_some() {
-                        return Err(Failure::bad("request cancellation must be a notification"));
-                    }
-                    let Some(id) = message["params"].get("requestId").filter(|id| {
-                        id.is_string() || id.as_i64().is_some() || id.as_u64().is_some()
-                    }) else {
-                        return Err(Failure::bad("valid cancellation requestId required"));
-                    };
-                    let Some((&child_id, pending)) =
-                        self.pending.iter_mut().find(|(_, pending)| {
-                            pending.attachment == attachment
-                                && pending.original == *id
-                                && pending.method == "session/prompt"
-                        })
-                    else {
-                        return Ok(object([]));
-                    };
-                    match writes.try_reserve() {
-                        Ok(permit) => self.send_withdrawal(child_id, permit),
-                        Err(mpsc::error::TrySendError::Full(())) => {
-                            pending.withdrawal_pending = true;
-                        }
-                        Err(mpsc::error::TrySendError::Closed(())) => {
-                            return Err(Failure::unavailable("child input writer closed"));
-                        }
-                    }
-                    return Ok(object([]));
+                    return self.handle_cancel_request(
+                        &attachment,
+                        original.as_ref(),
+                        &message,
+                        false,
+                        writes,
+                    );
                 }
                 // In pinned mode, session/close detaches ONLY this client and never ends the session.
                 if method == "session/close" {
                     let Some(id) = original else {
                         return Err(Failure::bad("session close requires a request id"));
                     };
-                    if let Some(pinned) = &mut self.pinned {
-                        pinned.remove_target_from_requests(&attachment);
-                        pinned
-                            .waiting_startups
-                            .retain(|w| w.attachment != attachment);
-                        if pinned.startup_driver.as_deref() == Some(attachment.as_str()) {
-                            pinned.startup_driver = None;
-                        }
-                        if let Some(a) = pinned.attachments.get_mut(&attachment) {
-                            a.live = false;
-                            a.closing = true;
-                        }
-                    }
+                    self.retire_pinned_attachment(&attachment, RetireMode::Closing);
                     self.push_pinned_attachment(
                         &attachment,
                         object([
@@ -2884,11 +3016,12 @@ impl Actor {
                     if original.is_none() {
                         return Err(Failure::bad("session startup requires a request id"));
                     }
-                    if self
-                        .pinned
-                        .as_ref()
-                        .and_then(|p| p.attachments.get(&attachment))
-                        .is_some_and(|a| a.live)
+                    if self.session_result.is_some()
+                        || self
+                            .pinned
+                            .as_ref()
+                            .and_then(|p| p.attachments.get(&attachment))
+                            .is_some_and(|a| a.live)
                     {
                         return Err(Failure::conflict("attachment already opened its session"));
                     }
@@ -2905,73 +3038,14 @@ impl Actor {
                     && self
                         .pending
                         .values()
-                        .any(|p| p.attachment == attachment && p.original == *id)
+                        .any(|p| !p.orphaned && p.attachment == attachment && p.original == *id)
                 {
                     return Err(Failure::conflict("duplicate pending request id"));
                 }
-                if startup && matches!(replay, ReplayMode::Start) && !self.replay_complete {
-                    return Err(Failure::replay("full live replay is unavailable"));
-                }
-                let cached = match method.as_str() {
-                    "initialize" => self.initialized.clone(),
-                    "session/new" | "session/resume" => self.session_result.clone(),
-                    _ => None,
-                };
-                if let Some(result) = cached {
-                    if startup {
-                        if message["params"].get("mcpServers").is_some_and(|servers| {
-                            !servers.is_null() && servers != &Value::Array(Vec::new())
-                        }) {
-                            return Err(Failure::conflict(
-                                "resident session retains its MCP servers; omit mcpServers or send an empty array; use _kit/session/update_mcp to add or update client servers",
-                            ));
-                        }
-                        let Some(id) = original else {
-                            return Err(Failure::bad("session startup requires a request id"));
-                        };
-                        let messages = self.startup_messages(result, id, &replay, &attachment)?;
-                        let pending_requests = self
-                            .pinned
-                            .as_ref()
-                            .map(PinnedState::pending_request_messages)
-                            .unwrap_or_default();
-                        let total_count = messages.len() + pending_requests.len();
-                        let total_bytes: usize =
-                            messages.iter().map(|m| m.to_string().len()).sum::<usize>()
-                                + pending_requests
-                                    .iter()
-                                    .map(|(_, m)| m.to_string().len())
-                                    .sum::<usize>();
-                        let fits = self
-                            .pinned
-                            .as_ref()
-                            .and_then(|p| p.attachments.get(&attachment))
-                            .is_some_and(|a| {
-                                a.events.len() + total_count <= MAX_QUEUE
-                                    && a.bytes + total_bytes <= MAX_REPLAY
-                            });
-                        if !fits {
-                            return Err(Failure::replay(
-                                "session snapshot exceeds the gateway limit",
-                            ));
-                        }
-                        for update in messages {
-                            self.push_pinned_attachment(&attachment, update);
-                        }
-                        for (relay_id, req_msg) in pending_requests {
-                            if self.push_pinned_attachment(&attachment, req_msg)
-                                && let Some(pinned) = &mut self.pinned
-                                && let Some(req) = pinned.client_requests.get_mut(&relay_id)
-                            {
-                                req.targets.insert(attachment.clone());
-                            }
-                        }
-                        if let Some(pinned) = &mut self.pinned
-                            && let Some(a) = pinned.attachments.get_mut(&attachment)
-                        {
-                            a.live = true;
-                        }
-                    } else if let Some(id) = original {
+                if method == "initialize"
+                    && let Some(result) = self.initialized.clone()
+                {
+                    if let Some(id) = original {
                         self.push_pinned_attachment(
                             &attachment,
                             object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)]),
@@ -2979,110 +3053,9 @@ impl Actor {
                     }
                     return Ok(object([]));
                 }
-                let stop = method == "session/cancel" && original.is_none();
-                if !stop && self.pending.len() >= 128 {
-                    return Err(Failure::unavailable("too many pending ACP requests"));
-                }
-                if startup {
-                    if self
-                        .pending
-                        .values()
-                        .any(|p| matches!(p.method.as_str(), "session/new" | "session/resume"))
-                    {
-                        if let Some(id) = original
-                            && let Some(pinned) = &mut self.pinned
-                        {
-                            pinned.waiting_startups.push(WaitingStartup {
-                                attachment,
-                                request_id: id,
-                                replay,
-                            });
-                            return Ok(object([]));
-                        }
-                        return Err(Failure::conflict(
-                            "session startup is pending; reconnect after it settles",
-                        ));
-                    }
-                    message["params"]["cwd"] =
-                        Value::String(self.root.to_string_lossy().into_owned());
-                    message["params"]["additionalDirectories"] = Value::Array(Vec::new());
-                    if message["params"]["mcpServers"].is_null() {
-                        message["params"]["mcpServers"] = Value::Array(Vec::new());
-                    }
-                    if self.restore {
-                        message["method"] = Value::String("session/resume".into());
-                        message["params"]["sessionId"] = Value::String(self.id.clone());
-                        message["params"]["replayFrom"] = object([("type", "start".into())]);
-                    } else {
-                        message["method"] = Value::String("session/new".into());
-                        if let Some(params) = message["params"].as_object_mut() {
-                            params.remove("sessionId");
-                            params.remove("replayFrom");
-                        }
-                    }
-                }
-                // Advertise form elicitation capability to the child ONLY in pinned mode.
-                if method == "initialize" {
-                    message["params"]["capabilities"] =
-                        object([("elicitation", object([("form", object([]))]))]);
-                }
-                let pending = if let Some(original) = original {
-                    self.serial = self
-                        .serial
-                        .checked_add(1)
-                        .ok_or_else(|| Failure::unavailable("request id exhausted"))?;
-                    message["id"] = Value::from(self.serial);
-                    let explicit_delivery = method == "session/prompt"
-                        && matches!(
-                            message["params"]["delivery"].as_str(),
-                            Some("steer" | "queue")
-                        );
-                    Some(Pending {
-                        attachment,
-                        original,
-                        method,
-                        explicit_delivery,
-                        withdrawal_pending: false,
-                        replay,
-                    })
-                } else {
-                    None
-                };
-                let permit = loop {
-                    let permit = writes.try_reserve().map_err(|_| {
-                        Failure::unavailable("child input queue unavailable; message not accepted")
-                    })?;
-                    if stop {
-                        break permit;
-                    }
-                    let Some(id) = self.next_withdrawal() else {
-                        break permit;
-                    };
-                    self.send_withdrawal(id, permit);
-                };
-                let mut withdrawals = Vec::new();
-                if stop {
-                    withdrawals.extend(
-                        self.pending
-                            .iter()
-                            .filter_map(|(&id, pending)| pending.withdrawal_pending.then_some(id)),
-                    );
-                    withdrawals.sort_unstable();
-                    for id in &withdrawals {
-                        if let Some(pending) = self.pending.get_mut(id) {
-                            pending.withdrawal_pending = false;
-                        }
-                    }
-                }
-                permit.send(ChildWrite {
-                    withdrawals,
-                    message,
-                    _charge: charge,
-                });
-                if let Some(pending) = pending {
-                    self.pending.insert(self.serial, pending);
-                }
-                Ok(object([]))
+                self.enqueue_child_message(
+                    attachment, original, method, replay, message, charge, writes,
+                )
             }
             _ => Err(Failure::bad("invalid actor operation")),
         }
@@ -3101,6 +3074,7 @@ impl Actor {
         let Some((method, is_target)) = self.pinned.as_ref().and_then(|p| {
             p.client_requests
                 .get(&relay_id)
+                .filter(|req| req.resolved_reply.is_none())
                 .map(|req| (req.method.clone(), req.targets.contains(attachment)))
         }) else {
             // Already resolved, cancelled, or expired; ignore late duplicate race.
@@ -3110,48 +3084,37 @@ impl Actor {
             return Ok(object([]));
         }
         if let Some(error) = message.get("error").filter(|v| v.is_object()) {
-            let code = error["code"].as_i64();
-            let remaining_others = self
-                .pinned
-                .as_ref()
-                .and_then(|p| p.client_requests.get(&relay_id))
-                .map(|req| req.targets.iter().any(|t| t != attachment))
-                .unwrap_or(false);
-            if remaining_others {
-                if let Some(pinned) = &mut self.pinned
-                    && let Some(req) = pinned.client_requests.get_mut(&relay_id)
-                {
-                    req.targets.remove(attachment);
+            let is_unsupported = error["code"].as_i64() == Some(-32601);
+            let mut should_decline = None;
+            if let Some(pinned) = &mut self.pinned
+                && let Some(req) = pinned.client_requests.get_mut(&relay_id)
+            {
+                req.targets.remove(attachment);
+                if !is_unsupported {
+                    // Client-side failure: drop only this target and keep pending
+                    // for remaining targets or a late joiner until timeout.
+                    req.had_client_error = true;
+                } else if req.targets.is_empty() && !req.had_client_error {
+                    let reply = object([
+                        ("jsonrpc", "2.0".into()),
+                        ("id", req.child_id.clone()),
+                        (
+                            "error",
+                            object([
+                                ("code", (-32601).into()),
+                                ("message", "gateway has no client-side services".into()),
+                            ]),
+                        ),
+                    ]);
+                    req.resolved_reply = Some((reply, charge));
+                    should_decline = Some(relay_id.clone());
                 }
-                return Ok(object([]));
             }
-            let permit = writes.try_reserve().map_err(|_| {
-                Failure::unavailable("child input queue unavailable; response not accepted")
-            })?;
-            let Some(req) = self
-                .pinned
-                .as_mut()
-                .and_then(|p| p.client_requests.remove(&relay_id))
-            else {
-                return Ok(object([]));
-            };
-            let child_error = if code == Some(-32601) {
-                object([
-                    ("code", (-32601).into()),
-                    ("message", "gateway has no client-side services".into()),
-                ])
-            } else {
-                error.clone()
-            };
-            permit.send(ChildWrite {
-                withdrawals: Vec::new(),
-                message: object([
-                    ("jsonrpc", "2.0".into()),
-                    ("id", req.child_id),
-                    ("error", child_error),
-                ]),
-                _charge: charge,
-            });
+            if let Some(id) = should_decline
+                && let Ok(permit) = writes.try_reserve()
+            {
+                self.flush_client_request_reply(&id, permit);
+            }
             return Ok(object([]));
         }
         let Some(result) = message.get("result") else {
@@ -3160,30 +3123,27 @@ impl Actor {
         if !is_valid_client_result(&method, result) {
             return Err(Failure::bad("invalid response for relayed client request"));
         }
-        let permit = writes.try_reserve().map_err(|_| {
-            Failure::unavailable("child input queue unavailable; response not accepted")
-        })?;
-        let Some(req) = self
-            .pinned
-            .as_mut()
-            .and_then(|p| p.client_requests.remove(&relay_id))
-        else {
-            return Ok(object([]));
-        };
-        permit.send(ChildWrite {
-            withdrawals: Vec::new(),
-            message: object([
+        let mut other_targets = Vec::new();
+        if let Some(pinned) = &mut self.pinned
+            && let Some(req) = pinned.client_requests.get_mut(&relay_id)
+        {
+            let reply = object([
                 ("jsonrpc", "2.0".into()),
-                ("id", req.child_id),
+                ("id", req.child_id.clone()),
                 ("result", result.clone()),
-            ]),
-            _charge: charge,
-        });
+            ]);
+            req.resolved_reply = Some((reply, charge));
+            other_targets = std::mem::take(&mut req.targets)
+                .into_iter()
+                .filter(|target| target != attachment)
+                .collect();
+        }
+        if let Ok(permit) = writes.try_reserve() {
+            self.flush_client_request_reply(&relay_id, permit);
+        }
         let cancel = cancel_request_message(Value::String(relay_id));
-        for target in req.targets {
-            if target != attachment {
-                self.push_pinned_attachment(&target, cancel.clone());
-            }
+        for target in other_targets {
+            self.push_pinned_attachment(&target, cancel.clone());
         }
         Ok(object([]))
     }
