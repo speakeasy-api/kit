@@ -961,10 +961,13 @@ impl Attachment {
         if self.events.len() >= MAX_QUEUE || self.bytes + bytes > MAX_REPLAY {
             return false;
         }
-        self.bytes += bytes;
+        self.push_reserved(message);
+        true
+    }
+    fn push_reserved(&mut self, message: Value) {
+        self.bytes += message.to_string().len();
         self.next += 1;
         self.events.push_back((self.next, message));
-        true
     }
     fn poll(&mut self, cursor: u64) -> Result<(Vec<Value>, bool), Failure> {
         if cursor > self.next {
@@ -1791,19 +1794,26 @@ impl Actor {
             .iter()
             .map(|(_, m)| m.to_string().len())
             .sum();
+        let (reserved_events, reserved_bytes) = if matches!(replay, ReplayMode::CurrentTurn) {
+            (
+                existing_events.saturating_add(pending_requests.len()),
+                existing_bytes.saturating_add(pending_bytes),
+            )
+        } else {
+            (0, 0)
+        };
         let messages = self.startup_messages(
             result,
             request_id,
             replay,
             attachment_id,
-            existing_events.saturating_add(pending_requests.len()),
-            existing_bytes.saturating_add(pending_bytes),
+            reserved_events,
+            reserved_bytes,
         )?;
-        let total_count = existing_events + messages.len() + pending_requests.len();
-        let total_bytes: usize = existing_bytes
-            + messages.iter().map(|m| m.to_string().len()).sum::<usize>()
-            + pending_bytes;
-        if total_count > MAX_QUEUE || total_bytes > MAX_REPLAY {
+        let history_count = existing_events + messages.len();
+        let history_bytes: usize =
+            existing_bytes + messages.iter().map(|m| m.to_string().len()).sum::<usize>();
+        if history_count > MAX_QUEUE || history_bytes > MAX_REPLAY {
             return Err(Failure::replay(
                 "session snapshot exceeds the gateway limit",
             ));
@@ -1818,7 +1828,19 @@ impl Actor {
             self.push_pinned_attachment(attachment_id, update);
         }
         for (relay_id, req_msg) in prepared.pending_requests {
-            if self.push_pinned_attachment(attachment_id, req_msg)
+            let delivered = if let Some(pinned) = &mut self.pinned
+                && let Some(attachment) = pinned.attachments.get_mut(attachment_id)
+                && !attachment.overflowed
+                && !attachment.closing
+            {
+                // Relayed requests are already bounded by MAX_PINNED_CLIENT_REQUESTS;
+                // reserve startup headroom so a complete full journal never fails on them.
+                attachment.push_reserved(req_msg);
+                true
+            } else {
+                false
+            };
+            if delivered
                 && let Some(pinned) = &mut self.pinned
                 && let Some(req) = pinned.client_requests.get_mut(&relay_id)
             {
@@ -2307,6 +2329,9 @@ impl Actor {
         }) else {
             return Ok(object([]));
         };
+        // Clear the idempotency key so a subsequent retry never re-parents onto
+        // a prompt whose cancellation is in flight or pending.
+        pending.idempotency_key = None;
         // The normalized child notification needs only the remapped ID.
         match writes.try_reserve() {
             Ok(permit) => self.send_withdrawal(child_id, permit),
@@ -3014,6 +3039,7 @@ impl Actor {
                         .iter()
                         .filter(|(_, p)| {
                             p.orphaned
+                                && !p.withdrawal_pending
                                 && p.method == "session/prompt"
                                 && p.idempotency_key.as_deref() == Some(key)
                         })

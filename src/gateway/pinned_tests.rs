@@ -1808,8 +1808,8 @@ for line in sys.stdin:
         emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'pinned-evict','configOptions':[]}})
     elif m == 'session/prompt':
         pad = 'x' * (400 * 1024)
-        for i in range(25):
-            emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'pinned-evict','update':{'sessionUpdate':'notice','message':f'{i}:{pad}'}}})
+        for i in range(4):
+            emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'pinned-evict','update':{'sessionUpdate':'notice','message':f'{req["id"]}:{i}:{pad}'}}})
         emit({'jsonrpc':'2.0','id':req['id'],'result':{'stopReason':'end_turn'}})
     elif 'id' in req:
         emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
@@ -1826,13 +1826,31 @@ for line in sys.stdin:
     let r1 = c1.conn_stream.next_matching(|e| e["id"] == 1).await;
     assert_eq!(r1["result"]["sessionId"], "pinned-evict");
 
-    // Emit > 8 MiB so the journal evicts early events.
-    assert_eq!(
-        c1.post(json!({"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"pinned-evict","prompt":[{"type":"text","text":"fill"}]}}))
-            .await,
-        StatusCode::ACCEPTED
-    );
-    let _ = s1.next_matching(|e| e["id"] == 2).await;
+    // Emit > 8 MiB across 6 paced rounds (1.6 MiB per round, well under c1's 4 MiB SDK egress
+    // and 8 MiB attachment queue) so the journal deterministically evicts early events without
+    // overflowing c1.
+    for round in 0..6u64 {
+        let req_id = 10 + round;
+        assert_eq!(
+            c1.post(json!({"jsonrpc":"2.0","id":req_id,"method":"session/prompt","params":{"sessionId":"pinned-evict","prompt":[{"type":"text","text":"fill"}]}}))
+                .await,
+            StatusCode::ACCEPTED
+        );
+        let mut notices = 0usize;
+        let mut saw_reply = false;
+        while !saw_reply || notices < 4 {
+            let ev = tokio::time::timeout(Duration::from_secs(15), s1.next_event())
+                .await
+                .unwrap()
+                .expect("paced c1 stream must stay open");
+            if ev["params"]["update"]["sessionUpdate"] == "notice" {
+                notices += 1;
+            }
+            if ev["id"] == req_id {
+                saw_reply = true;
+            }
+        }
+    }
 
     // A fresh client sending session/new with NO replayFrom succeeds with historyAvailable=false.
     let mut c2 = harness.connect("c2").await;
@@ -3930,4 +3948,386 @@ async fn pinned_detached_target_prevents_32601_decline_from_remaining_target() {
     assert_eq!(expired["id"], "ask-reload-timeout");
     assert_eq!(expired["error"]["code"], -32603);
     assert_eq!(expired["error"]["message"], "Incoming transport closed");
+}
+
+#[test]
+fn pinned_cancelled_orphan_is_not_reparented_and_forwards_fresh_retry() {
+    let mut actor = pinned_actor("pinned-cancel-reparent", Duration::from_secs(60));
+    actor.session_result =
+        Some(json!({"sessionId": "pinned-cancel-reparent", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(1);
+
+    let attach = |actor: &mut Actor, id: u64| -> String {
+        actor
+            .command(
+                Request::Attach {
+                    session: "pinned-cancel-reparent".into(),
+                    replay: ReplayMode::None,
+                    replace: false,
+                    startup: Some(json!({"jsonrpc":"2.0","id":id,"method":"session/resume","params":{"sessionId":"pinned-cancel-reparent"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // Case 1: Deliverer submits keyed steer, cancels while child stdin is full
+    // (sets withdrawal_pending = true), then detaches. Retry MUST forward as a fresh attempt!
+    let d1 = attach(&mut actor, 1);
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d1.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "p-1",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-cancel-reparent", "delivery": "steer", "idempotencyKey": "k-cancelled-bp", "prompt": [{"type":"text","text":"v1"}]}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let orig_serial = child_rx.try_recv().unwrap().message["id"].as_u64().unwrap();
+    // Saturate the single-slot writes channel so $/cancel_request sets withdrawal_pending = true.
+    writes
+        .try_send(ChildWrite {
+            withdrawals: Vec::new(),
+            message: json!({"blocker": true}),
+            _charge: None,
+        })
+        .unwrap();
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d1.clone(),
+                message: json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"p-1"}}),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert!(actor.pending[&orig_serial].withdrawal_pending);
+    actor
+        .command(
+            Request::Detach {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d1,
+            },
+            &writes,
+        )
+        .unwrap();
+    // Free the writes slot; next retry must flush the withdrawal and forward a NEW attempt!
+    let _blocker = child_rx.try_recv().unwrap();
+    let d2 = attach(&mut actor, 2);
+    // Keep 2 slots so enqueue_child_message can flush the withdrawal then send the fresh retry.
+    let (writes2, mut child_rx2) = mpsc::channel(4);
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d2.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "p-2",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-cancel-reparent", "delivery": "steer", "idempotencyKey": "k-cancelled-bp", "prompt": [{"type":"text","text":"v2"}]}
+                }),
+                charge: None,
+            },
+            &writes2,
+        )
+        .unwrap();
+    let first_write = child_rx2.try_recv().unwrap().message;
+    assert_eq!(first_write["method"], "$/cancel_request");
+    assert_eq!(first_write["params"]["requestId"], orig_serial);
+    let second_write = child_rx2.try_recv().unwrap().message;
+    assert_eq!(second_write["method"], "session/prompt");
+    let fresh_serial = second_write["id"].as_u64().unwrap();
+    assert_ne!(fresh_serial, orig_serial);
+
+    // Original cancelled reply (-32800) is dropped (orphaned) and does NOT fail d2!
+    actor.output(json!({"jsonrpc":"2.0","id":orig_serial,"error":{"code":-32800,"message":"Request cancelled"}}));
+    actor.output(json!({"jsonrpc":"2.0","id":fresh_serial,"result":{"messageId":"msg-fresh"}}));
+    let d2_last = actor.pinned.as_ref().unwrap().attachments[&d2]
+        .events
+        .back()
+        .unwrap()
+        .1
+        .clone();
+    assert_eq!(d2_last["id"], "p-2");
+    assert_eq!(d2_last["result"]["messageId"], "msg-fresh");
+
+    // Case 2: Cancel succeeds immediately into child stdin, deliverer detaches before -32800
+    // arrives -> retry still MUST forward as a fresh attempt (not re-parent onto cancelled orphan)!
+    let d3 = attach(&mut actor, 3);
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d3.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "p-3",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-cancel-reparent", "delivery": "steer", "idempotencyKey": "k-cancelled-imm", "prompt": [{"type":"text","text":"v1"}]}
+                }),
+                charge: None,
+            },
+            &writes2,
+        )
+        .unwrap();
+    let imm_serial = child_rx2.try_recv().unwrap().message["id"]
+        .as_u64()
+        .unwrap();
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d3.clone(),
+                message: json!({"jsonrpc":"2.0","method":"$/cancel_request","params":{"requestId":"p-3"}}),
+                charge: None,
+            },
+            &writes2,
+        )
+        .unwrap();
+    let cancel_msg = child_rx2.try_recv().unwrap().message;
+    assert_eq!(cancel_msg["method"], "$/cancel_request");
+    actor
+        .command(
+            Request::Detach {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d3,
+            },
+            &writes2,
+        )
+        .unwrap();
+    let d4 = attach(&mut actor, 4);
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-cancel-reparent".into(),
+                attachment: d4.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "p-4",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-cancel-reparent", "delivery": "steer", "idempotencyKey": "k-cancelled-imm", "prompt": [{"type":"text","text":"v2"}]}
+                }),
+                charge: None,
+            },
+            &writes2,
+        )
+        .unwrap();
+    let fresh_imm = child_rx2.try_recv().unwrap().message;
+    assert_eq!(fresh_imm["method"], "session/prompt");
+    assert_ne!(fresh_imm["id"].as_u64().unwrap(), imm_serial);
+}
+
+#[test]
+fn pinned_start_replay_succeeds_on_exact_full_complete_journal_with_pending_relay() {
+    let (writes, mut child_rx) = mpsc::channel(8);
+
+    // 1. Event-count full complete journal (exactly MAX_QUEUE - 3 events, replay_complete == true)
+    //    + pending relayed request -> ReplayMode::Start MUST succeed and deliver both full history
+    //    AND the relayed request!
+    let mut actor = pinned_actor("pinned-start-count", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "pinned-start-count", "configOptions": []}));
+    let c1 = actor
+        .command(
+            Request::Attach {
+                session: "pinned-start-count".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-start-count"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    for i in 0..(MAX_QUEUE - 3) {
+        actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "pinned-start-count", "update": {"sessionUpdate": "notice", "message": format!("m-{i}")}}
+        }));
+        if i % 64 == 0 {
+            let cur = actor.pinned.as_ref().unwrap().attachments[&c1].next;
+            let _ = actor.command(
+                Request::Poll {
+                    session: "pinned-start-count".into(),
+                    attachment: c1.clone(),
+                    cursor: cur,
+                },
+                &writes,
+            );
+        }
+    }
+    assert!(actor.replay_complete);
+    assert_eq!(actor.journal.len(), MAX_QUEUE - 3);
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-start-count",
+                "method": "elicitation/create",
+                "params": {"sessionId": "pinned-start-count", "mode": "form", "message": "confirm"}
+            }))
+            .is_none()
+    );
+    let relay_id = actor
+        .pinned
+        .as_ref()
+        .unwrap()
+        .client_requests
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+
+    let c2 = actor
+        .command(
+            Request::Attach {
+                session: "pinned-start-count".into(),
+                replay: ReplayMode::Start,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"pinned-start-count","replayFrom":{"type":"start"}}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c2_att = &actor.pinned.as_ref().unwrap().attachments[&c2];
+    // Full journal (MAX_QUEUE - 3) + 2 snapshots + 1 startup result + 1 pending relay = MAX_QUEUE + 1.
+    assert_eq!(c2_att.events.len(), MAX_QUEUE + 1);
+    assert_eq!(c2_att.events[0].1["params"]["update"]["message"], "m-0");
+    assert_eq!(c2_att.events.back().unwrap().1["id"], relay_id);
+    assert!(
+        actor.pinned.as_ref().unwrap().client_requests[&relay_id]
+            .targets
+            .contains(&c2)
+    );
+    // Joiner can answer the pending relayed request!
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-start-count".into(),
+                attachment: c2,
+                message: json!({"jsonrpc":"2.0","id":relay_id,"result":{"action":"accept","content":{"ok":true}}}),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert_eq!(
+        child_rx.try_recv().unwrap().message["id"],
+        "ask-start-count"
+    );
+
+    // One more event evicts m-0 so history itself is incomplete -> ReplayMode::Start fails!
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "pinned-start-count", "update": {"sessionUpdate": "notice", "message": "evict-first"}}
+    }));
+    assert!(!actor.replay_complete);
+    let err = actor
+        .command(
+            Request::Attach {
+                session: "pinned-start-count".into(),
+                replay: ReplayMode::Start,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"pinned-start-count","replayFrom":{"type":"start"}}})),
+            },
+            &writes,
+        )
+        .unwrap_err();
+    assert_eq!(err.2, "replay_unavailable");
+
+    // 2. Byte-bound full complete journal (journal + snapshots + result fits MAX_REPLAY,
+    //    but adding a large pending relay exceeds MAX_REPLAY) -> ReplayMode::Start MUST succeed!
+    let mut byte_actor = pinned_actor("pinned-start-bytes", Duration::from_secs(60));
+    byte_actor.session_result =
+        Some(json!({"sessionId": "pinned-start-bytes", "configOptions": []}));
+    let b1 = byte_actor
+        .command(
+            Request::Attach {
+                session: "pinned-start-bytes".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-start-bytes"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Fill ~8 MiB - 8 KiB (complete, no eviction, history+snapshots+result fits MAX_REPLAY).
+    let chunk_pad = "s".repeat(512 * 1024 - 1024);
+    for i in 0..16 {
+        byte_actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "pinned-start-bytes", "update": {"sessionUpdate": "notice", "message": format!("{i}:{chunk_pad}")}}
+        }));
+        let cur = byte_actor.pinned.as_ref().unwrap().attachments[&b1].next;
+        let _ = byte_actor.command(
+            Request::Poll {
+                session: "pinned-start-bytes".into(),
+                attachment: b1.clone(),
+                cursor: cur,
+            },
+            &writes,
+        );
+    }
+    assert!(byte_actor.replay_complete);
+    assert!(byte_actor.journal_bytes > MAX_REPLAY - 32 * 1024);
+    let large_prompt = "r".repeat(128 * 1024);
+    assert!(
+        byte_actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-start-bytes",
+                "method": "elicitation/create",
+                "params": {"sessionId": "pinned-start-bytes", "mode": "form", "message": large_prompt}
+            }))
+            .is_none()
+    );
+    let byte_relay_id = byte_actor
+        .pinned
+        .as_ref()
+        .unwrap()
+        .client_requests
+        .keys()
+        .next()
+        .unwrap()
+        .clone();
+    let b2 = byte_actor
+        .command(
+            Request::Attach {
+                session: "pinned-start-bytes".into(),
+                replay: ReplayMode::Start,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"pinned-start-bytes","replayFrom":{"type":"start"}}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let b2_att = &byte_actor.pinned.as_ref().unwrap().attachments[&b2];
+    assert_eq!(b2_att.events.len(), 16 + 3 + 1);
+    assert_eq!(b2_att.events.back().unwrap().1["id"], byte_relay_id);
 }
