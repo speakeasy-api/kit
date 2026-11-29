@@ -2712,16 +2712,20 @@ fn pinned_reply_dropped_when_sender_detached_never_leaks_to_other_attachment() {
 
 #[tokio::test]
 async fn pinned_real_actor_http_overflow_isolates_slow_client_while_fast_client_continues() {
+    use agent_client_protocol::{BoundedChannel, ChannelLimits, TransportFrame};
+    use futures_util::StreamExt;
+
     let harness = PinnedHarness::new("pinned-real-ovf", Duration::from_secs(60)).await;
-    // Emit a single child response to client 1's request whose raw stdout line fits within
-    // MAX_REPLAY (8 MiB), but whose remapped client request id pushes the queued frame over
-    // MAX_REPLAY. That deterministically triggers `RetireMode::Overflow` on client 1's actor
-    // queue in one atomic step without racing the 25 ms poll tick or the SDK's 4 MiB HTTP
-    // egress cap, while leaving client 2 completely unaffected.
+    // Client 1 drives the real `http_server::Connection` explicitly (stopping `flush` to model a
+    // stalled/slow attachment with zero wall-clock drain-timeout race), while Client 2 runs over
+    // real HTTP (`PinnedHarness`). Client 2 paces 82 x 50 = 4100 tiny `session/update` frames
+    // (> MAX_QUEUE = 4096, ~550 KiB total), draining every batch cleanly while Client 1's unpolled
+    // actor queue deterministically hits `QueueOverflow`, retires only Client 1, emits
+    // `_gateway_controller` (`queue_overflow`) + pending error on Client 1's next `flush`, and
+    // marks Client 1's connection for clean close while Client 2 continues unaffected.
     let source = r#"
 import sys, json
 def emit(v): print(json.dumps(v), flush=True)
-MAX_REPLAY = 8 * 1024 * 1024
 for line in sys.stdin:
     req = json.loads(line)
     m = req['method']
@@ -2730,14 +2734,13 @@ for line in sys.stdin:
     elif m in ('session/new', 'session/resume'):
         emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'pinned-real-ovf','configOptions':[]}})
     elif m == 'kit/session/status':
-        if req['params'].get('hold'):
+        p = req['params']
+        if p.get('hold') == 'pending':
             continue
-        if req['params'].get('overflow'):
-            shell = json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pad':''}}, separators=(',',':'))
-            pad_len = MAX_REPLAY - len(shell) - 16
-            out = json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pad':'z' * pad_len}}, separators=(',',':'))
-            sys.stdout.write(out + '\n')
-            sys.stdout.flush()
+        if p.get('emit_tiny'):
+            for i in range(int(p['emit_tiny'])):
+                emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'pinned-real-ovf','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':f'm{i}'}}}})
+            emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
         else:
             emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
     elif 'id' in req:
@@ -2745,14 +2748,82 @@ for line in sys.stdin:
 "#;
     harness.child_source("pinned-real-ovf", source, &[]).await;
 
-    let c1 = harness.connect("overflower").await;
-    let mut s1 = c1.open_session_stream("pinned-real-ovf").await;
-    assert_eq!(
-        c1.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-real-ovf"}}))
-            .await,
-        StatusCode::ACCEPTED
+    let (mut peer1, mut channel1) = BoundedChannel::duplex(ChannelLimits::default()).unwrap();
+    let mut c1 = http_server::Connection::new(harness.gateway.clone());
+
+    async fn send_request(
+        c1: &mut http_server::Connection,
+        peer_tx: &agent_client_protocol::BoundedSender,
+        channel: &mut BoundedChannel,
+        message: Value,
+    ) -> Option<Value> {
+        let raw = message.to_string();
+        peer_tx
+            .send(TransportFrame::parse_json(&raw))
+            .await
+            .unwrap();
+        let charged = Arc::new(channel.rx.next().await.unwrap());
+        let reply = c1.request(message, channel, &charged).await.unwrap();
+        drop(charged);
+        reply
+    }
+    fn decode_frame(charged: agent_client_protocol::ChargedFrame) -> Value {
+        let value = match charged.decode() {
+            TransportFrame::Single(message) => serde_json::to_value(message).unwrap(),
+            other => panic!("unexpected frame on c1: {other:?}"),
+        };
+        drop(charged);
+        value
+    }
+    async fn flush_until_id(
+        c1: &mut http_server::Connection,
+        channel: &BoundedChannel,
+        peer_rx: &mut agent_client_protocol::BoundedReceiver,
+        expected: Value,
+    ) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while tokio::time::Instant::now() < deadline {
+            c1.flush(channel).await.unwrap();
+            while let Some(Some(charged)) = futures_util::FutureExt::now_or_never(peer_rx.next()) {
+                if decode_frame(charged)["id"] == expected {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for c1 reply {expected}");
+    }
+
+    assert!(
+        send_request(
+            &mut c1,
+            &peer1.tx,
+            &mut channel1,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 0,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": 2,
+                    "info": {"name": "slow", "version": "1"},
+                    "capabilities": {}
+                }
+            }),
+        )
+        .await
+        .is_some()
     );
-    let _ = s1.next_matching(|e| e["id"] == 1).await;
+    assert!(
+        send_request(
+            &mut c1,
+            &peer1.tx,
+            &mut channel1,
+            json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-real-ovf"}}),
+        )
+        .await
+        .is_none()
+    );
+    flush_until_id(&mut c1, &channel1, &mut peer1.rx, json!(1)).await;
 
     let c2 = harness.connect("healthy").await;
     let mut s2 = c2.open_session_stream("pinned-real-ovf").await;
@@ -2763,50 +2834,85 @@ for line in sys.stdin:
     );
     let _ = s2.next_matching(|e| e["id"] == 2).await;
 
-    // Submit a held request on c1 so we also verify pending request settlement on queue_overflow.
-    assert_eq!(
-        c1.post(json!({"jsonrpc":"2.0","id":"still-pending","method":"kit/session/status","params":{"sessionId":"pinned-real-ovf","hold":true}}))
-            .await,
-        StatusCode::ACCEPTED
+    // Register a held pending request on c1 and sync so it is guaranteed in-flight in the child.
+    assert!(
+        send_request(
+            &mut c1,
+            &peer1.tx,
+            &mut channel1,
+            json!({"jsonrpc":"2.0","id":"still-pending","method":"kit/session/status","params":{"sessionId":"pinned-real-ovf","hold":"pending"}}),
+        )
+        .await
+        .is_none()
     );
-    // Trigger deterministic actor-queue overflow for c1 alone via a long client request id.
-    let long_id = "o".repeat(256);
-    assert_eq!(
-        c1.post(json!({"jsonrpc":"2.0","id":long_id,"method":"kit/session/status","params":{"sessionId":"pinned-real-ovf","overflow":true}}))
-            .await,
-        StatusCode::ACCEPTED
+    assert!(
+        send_request(
+            &mut c1,
+            &peer1.tx,
+            &mut channel1,
+            json!({"jsonrpc":"2.0","id":"sync-held","method":"kit/session/status","params":{"sessionId":"pinned-real-ovf"}}),
+        )
+        .await
+        .is_none()
     );
+    flush_until_id(&mut c1, &channel1, &mut peer1.rx, json!("sync-held")).await;
+
+    // Client 1 now stops polling. Client 2 paces 82 x 50 = 4100 tiny updates (> MAX_QUEUE = 4096,
+    // < 64 max_egress_frames per batch) over real HTTP and drains every batch cleanly. Once batch
+    // 81's reply arrives on Client 2, all 4100 updates have been processed by the actor and
+    // Client 1's unpolled queue has deterministically hit `QueueOverflow`.
+    for batch in 0..82 {
+        let req_id = format!("fill-{batch}");
+        assert_eq!(
+            c2.post(json!({"jsonrpc":"2.0","id":req_id,"method":"kit/session/status","params":{"sessionId":"pinned-real-ovf","emit_tiny":50}}))
+                .await,
+            StatusCode::ACCEPTED
+        );
+        let mut tiny_seen = 0usize;
+        let mut saw_reply = false;
+        while tiny_seen < 50 || !saw_reply {
+            let ev = tokio::time::timeout(Duration::from_secs(10), s2.next_event())
+                .await
+                .unwrap()
+                .expect("fast client stream must remain open");
+            if ev["method"] == "session/update" {
+                tiny_seen += 1;
+            }
+            if ev["id"] == req_id {
+                saw_reply = true;
+            }
+        }
+    }
+
+    // Client 1's next flush polls the actor, observes `queue_overflow`, emits `_gateway_controller`
+    // (`reason == "queue_overflow"`) and settles `still-pending` with `queue_overflow`, and marks
+    // the connection for clean close.
+    c1.flush(&channel1).await.unwrap();
+    assert!(
+        c1.closing_connection,
+        "overflowed pinned connection must mark itself for clean close"
+    );
+    channel1.tx.close_channel();
 
     let mut saw_overflow_notice = false;
     let mut saw_pending_overflow_error = false;
-    let mut ended_cleanly = false;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    while tokio::time::Instant::now() < deadline {
-        match tokio::time::timeout(Duration::from_secs(5), s1.next_event()).await {
-            Ok(Some(ev)) => {
-                if ev["params"]["update"]["sessionUpdate"] == "_gateway_controller"
-                    && ev["params"]["update"]["_meta"]["kit/gateway"]["reason"] == "queue_overflow"
-                {
-                    saw_overflow_notice = true;
-                }
-                if ev["id"] == "still-pending" && ev["error"]["data"]["reason"] == "queue_overflow"
-                {
-                    saw_pending_overflow_error = true;
-                }
-            }
-            Ok(None) => {
-                ended_cleanly = true;
-                break;
-            }
-            Err(_) => break,
+    while let Some(charged) = peer1.rx.next().await {
+        let ev = decode_frame(charged);
+        if ev["params"]["update"]["sessionUpdate"] == "_gateway_controller"
+            && ev["params"]["update"]["_meta"]["kit/gateway"]["reason"] == "queue_overflow"
+        {
+            saw_overflow_notice = true;
+        }
+        if ev["id"] == "still-pending" && ev["error"]["data"]["reason"] == "queue_overflow" {
+            saw_pending_overflow_error = true;
         }
     }
     assert!(
-        ended_cleanly && saw_overflow_notice && saw_pending_overflow_error,
-        "overflowed client stream must emit queue_overflow notice + pending errors and close cleanly (ended={ended_cleanly}, notice={saw_overflow_notice}, err={saw_pending_overflow_error})"
+        saw_overflow_notice && saw_pending_overflow_error,
+        "overflowed client stream must emit queue_overflow notice + pending errors (notice={saw_overflow_notice}, err={saw_pending_overflow_error})"
     );
 
-    // Client 2 continues working normally after Client 1 overflowed.
+    // Client 2 continues working normally over real HTTP after Client 1 overflowed.
     assert_eq!(
         c2.post(json!({"jsonrpc":"2.0","id":"after-burst","method":"kit/session/status","params":{"sessionId":"pinned-real-ovf"}}))
             .await,
@@ -2815,7 +2921,6 @@ for line in sys.stdin:
     let status = s2.next_matching(|e| e["id"] == "after-burst").await;
     assert_eq!(status["result"]["settled"], true);
 
-    let _ = c1.delete().await;
     let _ = c2.delete().await;
 }
 
@@ -7115,6 +7220,11 @@ for line in sys.stdin:
         emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
     elif m in ('session/new', 'session/resume'):
         emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'live-ov-a','configOptions':[]}})
+    elif m == 'kit/session/status':
+        if req['params'].get('huge_response'):
+            emit({'jsonrpc':'2.0','id':req['id'],'result':{'pad':'y' * (1024 * 1024 + 4096)}})
+        else:
+            emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
     elif m == 'session/prompt':
         emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'live-ov-a','update':{'sessionUpdate':'state_update','state':'running'}}})
         emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'live-ov-a','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'x' * (1024 * 1024 + 4096)}}}})
@@ -7158,8 +7268,30 @@ for line in sys.stdin:
     );
     let _ = sb.next_matching(|e| e["id"] == 2).await;
 
-    // Trigger >1 MiB live update on session A -> contained as a session-scoped delivery failure
-    // on session A without killing the shared HTTP connection!
+    // 1. An oversized ordinary response (> 1 MiB) returns a bounded -32603 frame_too_large error
+    //    on the originating request WITHOUT retiring session A's attachment!
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":"huge-res","method":"kit/session/status","params":{"sessionId":"live-ov-a","huge_response":true}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let huge_err = sa.next_matching(|e| e["id"] == "huge-res").await;
+    assert_eq!(huge_err["error"]["code"], -32603);
+    assert_eq!(huge_err["error"]["data"]["reason"], "frame_too_large");
+    assert_eq!(huge_err["error"]["data"]["terminal"], false);
+
+    // Session A's attachment is STILL alive after the oversized ordinary response!
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":"ok-after-huge","method":"kit/session/status","params":{"sessionId":"live-ov-a"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let ok_res = sa.next_matching(|e| e["id"] == "ok-after-huge").await;
+    assert_eq!(ok_res["result"]["settled"], true);
+
+    // 2. Trigger >1 MiB live update on session A -> contained as a non-terminal frame_too_large
+    //    session-scoped delivery failure (NOT terminal controller_replaced!) without killing the
+    //    shared HTTP connection!
     assert_eq!(
         conn.post(json!({"jsonrpc":"2.0","id":"pa","method":"session/prompt","params":{"sessionId":"live-ov-a","prompt":[{"type":"text","text":"big"}]}}))
             .await,
@@ -7169,6 +7301,14 @@ for line in sys.stdin:
         .next_matching(|e| e["params"]["update"]["sessionUpdate"] == "_gateway_controller")
         .await;
     assert_eq!(notice["params"]["sessionId"], "live-ov-a");
+    assert_eq!(
+        notice["params"]["update"]["_meta"]["kit/gateway"]["reason"],
+        "frame_too_large"
+    );
+    assert_eq!(
+        notice["params"]["update"]["_meta"]["kit/gateway"]["terminal"],
+        false
+    );
 
     // Unrelated session B on the SAME multiplexed HTTP connection remains completely healthy!
     assert_eq!(

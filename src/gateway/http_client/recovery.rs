@@ -518,6 +518,13 @@ pub(super) async fn run(
                             lost = true;
                             break;
                         }
+                        if value["method"] == "session/update"
+                            && value["params"]["sessionId"].as_str() == session.as_deref()
+                            && value["params"]["update"]["sessionUpdate"] == "_gateway_controller"
+                        {
+                            lost = true;
+                            break;
+                        }
                         if value.get("id").is_some()
                             && value.get("method").is_none()
                             && reserved(&value["id"])

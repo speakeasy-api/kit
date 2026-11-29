@@ -69,6 +69,12 @@ fn terminal_classification_uses_structured_metadata_only() {
     );
     assert_eq!(
         terminal_reason(
+            &json!({"method":"session/update","params":{"update":{"sessionUpdate":"_gateway_controller","_meta":{"kit/gateway":{"terminal":false,"reason":"frame_too_large"}}}}})
+        ),
+        None
+    );
+    assert_eq!(
+        terminal_reason(
             &json!({"method":"session/update","params":{"update":{"sessionUpdate":"_gateway_controller","_meta":{"kit/gateway":{"terminal":true,"reason":"controller_replaced"}}}}})
         ),
         Some("controller_replaced")
@@ -564,6 +570,88 @@ async fn recovered_initialize_accepts_follow_up_before_output_flush_returns() {
             until_id(&mut output, json!(2)).await["result"]["sessionId"],
             "durable"
         );
+        drop(send);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(run(remote, "/remote".into(), lines, writer), scenario)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(server.requests.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn non_terminal_frame_too_large_controller_notice_triggers_recovery() {
+    let mut server = Server::new(None).await;
+    let remote = server.remote.clone();
+    let (send, lines) = mpsc::channel(16);
+    let (writer, mut output) = output_pipe();
+    let scenario = async {
+        send.send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        let init = server.requests.recv().await.unwrap();
+        assert_eq!(init["method"], "initialize");
+        until_id(&mut output, json!(1)).await;
+        send.send(frame(
+            2,
+            "session/new",
+            json!({"cwd":"/local","mcpServers":[]}),
+        ))
+        .await
+        .unwrap();
+        let new = server.requests.recv().await.unwrap();
+        server.result(
+            &new,
+            json!({"sessionId":"durable","configOptions":[],"_meta":{"kit/gateway":{"attachment":"owner-1"}}}),
+            "",
+        );
+        until_id(&mut output, json!(2)).await;
+
+        // Emit a non-terminal frame_too_large controller notice -> bundled client MUST enter
+        // automatic recovery rather than exiting as terminal controller_replaced!
+        server
+            .events
+            .send((
+                "*".into(),
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "durable",
+                        "update": {
+                            "sessionUpdate": "_gateway_controller",
+                            "_meta": {
+                                "kit/gateway": {
+                                    "reason": "frame_too_large",
+                                    "terminal": false
+                                }
+                            }
+                        }
+                    }
+                })),
+            ))
+            .unwrap();
+        until_kind(&mut output, "begin").await;
+
+        let reinit = server.requests.recv().await.unwrap();
+        assert_eq!(reinit["method"], "initialize");
+        let resume = server.requests.recv().await.unwrap();
+        assert_eq!(resume["method"], "session/resume");
+        assert_eq!(resume["params"]["sessionId"], "durable");
+        assert_eq!(
+            resume["params"]["_meta"]["kit/gateway"]["previousAttachment"],
+            "owner-1"
+        );
+        server.update(json!({"sessionUpdate":"config_option_update","configOptions":[]}));
+        server.update(json!({"sessionUpdate":"state_update","state":"idle"}));
+        server.result(
+            &resume,
+            json!({"_meta":{"kit/gateway":{"attachment":"owner-2","historyAvailable":true,"stateSnapshot":true,"configSnapshot":true}}}),
+            "durable",
+        );
+        until_kind(&mut output, "commit").await;
         drop(send);
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {

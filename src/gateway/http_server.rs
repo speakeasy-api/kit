@@ -15,7 +15,7 @@ pub(super) struct Connection {
     initialize: Option<(Value, Arc<ChargedFrame>)>,
     controls: HashMap<String, Control>,
     relay_routes: HashMap<String, String>,
-    closing_connection: bool,
+    pub(super) closing_connection: bool,
 }
 
 struct Control {
@@ -128,7 +128,7 @@ impl Connection {
             .map(|Json(value)| value)
     }
 
-    async fn request(
+    pub(super) async fn request(
         &mut self,
         mut message: Value,
         channel: &BoundedChannel,
@@ -240,7 +240,11 @@ impl Connection {
                 | Err(Failure(
                     _,
                     _,
-                    "controller_replaced" | "unavailable" | "queue_overflow" | "attachment_closed",
+                    "controller_replaced"
+                    | "unavailable"
+                    | "queue_overflow"
+                    | "frame_too_large"
+                    | "attachment_closed",
                 )) => {}
                 Err(error) => return Err(error),
             }
@@ -516,7 +520,10 @@ impl Connection {
         Ok(None)
     }
 
-    async fn flush(&mut self, channel: &BoundedChannel) -> agent_client_protocol::Result<()> {
+    pub(super) async fn flush(
+        &mut self,
+        channel: &BoundedChannel,
+    ) -> agent_client_protocol::Result<()> {
         self.flush_with_response(channel, None).await
     }
 
@@ -594,8 +601,8 @@ impl Connection {
         // Settle that controller's pending calls explicitly before forgetting it.
         for (id, error) in failed {
             if let Some(mut control) = self.controls.remove(&id) {
-                let overflowed_pinned =
-                    self.gateway.pinned_session.is_some() && error.2 == "queue_overflow";
+                let close_pinned = self.gateway.pinned_session.is_some()
+                    && matches!(error.2, "queue_overflow" | "frame_too_large");
                 send(
                     channel,
                     object([
@@ -637,7 +644,7 @@ impl Connection {
                     )
                     .await?;
                 }
-                if overflowed_pinned {
+                if close_pinned {
                     self.closing_connection = true;
                 }
             }

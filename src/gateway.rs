@@ -434,7 +434,10 @@ impl Failure {
     fn data(&self) -> Value {
         object([
             ("reason", self.2.into()),
-            ("terminal", (self.2 != "unavailable").into()),
+            (
+                "terminal",
+                (!matches!(self.2, "unavailable" | "frame_too_large")).into(),
+            ),
         ])
     }
     fn jsonrpc_code(&self) -> i64 {
@@ -981,6 +984,27 @@ struct CommittedOwner {
     recovery_id: Option<String>,
     recovery_attempt: Option<u64>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachmentFailure {
+    QueueOverflow,
+    FrameTooLarge,
+}
+impl AttachmentFailure {
+    fn into_failure(self) -> Failure {
+        match self {
+            Self::QueueOverflow => Failure(
+                StatusCode::CONFLICT,
+                "attachment queue overflowed; reconnect".into(),
+                "queue_overflow",
+            ),
+            Self::FrameTooLarge => Failure(
+                StatusCode::CONFLICT,
+                "session frame exceeded HTTP frame limit; reconnect".into(),
+                "frame_too_large",
+            ),
+        }
+    }
+}
 struct Attachment {
     id: String,
     touched: Instant,
@@ -997,7 +1021,7 @@ struct Attachment {
     elicitation_form: bool,
     live: bool,
     closing: bool,
-    overflowed: bool,
+    failed: Option<AttachmentFailure>,
 }
 impl Attachment {
     fn new(id: String, elicitation_form: bool) -> Self {
@@ -1012,7 +1036,7 @@ impl Attachment {
             elicitation_form,
             live: false,
             closing: false,
-            overflowed: false,
+            failed: None,
         }
     }
     fn can_receive_client_request(&self, method: &str) -> bool {
@@ -1027,18 +1051,18 @@ impl Attachment {
     fn live_bytes(&self) -> usize {
         self.bytes.saturating_sub(self.reserved_bytes)
     }
-    fn push_shared(&mut self, message: Arc<Value>) -> bool {
+    fn push_shared(&mut self, message: Arc<Value>) -> Result<(), AttachmentFailure> {
         let bytes = message.to_string().len();
-        if bytes > MAX_HTTP_FRAME
-            || self.live_events() >= MAX_QUEUE
-            || self.live_bytes() + bytes > MAX_REPLAY
-        {
-            return false;
+        if self.live_events() >= MAX_QUEUE || self.live_bytes() + bytes > MAX_REPLAY {
+            return Err(AttachmentFailure::QueueOverflow);
+        }
+        if bytes > MAX_HTTP_FRAME {
+            return Err(AttachmentFailure::FrameTooLarge);
         }
         self.bytes += bytes;
         self.next += 1;
         self.events.push_back((self.next, message));
-        true
+        Ok(())
     }
     fn push_reserved(&mut self, message: Arc<Value>, bytes: usize) {
         self.bytes += bytes;
@@ -1119,7 +1143,7 @@ struct PendingClientRequest {
 }
 enum RetireMode {
     Remove,
-    Overflow,
+    Failed(AttachmentFailure),
     Closing,
 }
 struct PinnedState {
@@ -1502,7 +1526,7 @@ impl Actor {
     fn live_update_targets(&self) -> Vec<String> {
         self.attachments
             .values()
-            .filter(|a| a.live && !a.closing && !a.overflowed)
+            .filter(|a| a.live && !a.closing && a.failed.is_none())
             .map(|a| a.id.clone())
             .collect()
     }
@@ -1513,7 +1537,7 @@ impl Actor {
             .filter(|a| {
                 a.live
                     && !a.closing
-                    && !a.overflowed
+                    && a.failed.is_none()
                     && a.can_receive_client_request(method)
                     && (pinned || a.touched.elapsed() < LEASE)
             })
@@ -1522,7 +1546,7 @@ impl Actor {
     }
     fn has_queued_relay_cancellations(&self) -> bool {
         self.attachments.values().any(|a| {
-            !a.overflowed
+            a.failed.is_none()
                 && a.events
                     .iter()
                     .any(|(_, m)| m["method"] == "$/cancel_request")
@@ -1531,28 +1555,41 @@ impl Actor {
     fn active_attachment(&self, attachment_id: &str) -> Option<&Attachment> {
         self.attachments
             .get(attachment_id)
-            .filter(|a| !a.closing && !a.overflowed)
+            .filter(|a| !a.closing && a.failed.is_none())
     }
     fn active_attachment_mut(&mut self, attachment_id: &str) -> Option<&mut Attachment> {
         self.attachments
             .get_mut(attachment_id)
-            .filter(|a| !a.closing && !a.overflowed)
+            .filter(|a| !a.closing && a.failed.is_none())
     }
     fn push_to_attachment(&mut self, attachment_id: &str, message: Value) -> bool {
         self.push_shared_to_attachment(attachment_id, Arc::new(message))
     }
     fn push_shared_to_attachment(&mut self, attachment_id: &str, message: Arc<Value>) -> bool {
-        let overflowed = if let Some(attachment) = self.attachments.get_mut(attachment_id) {
-            if attachment.overflowed {
+        let failure = if let Some(attachment) = self.attachments.get_mut(attachment_id) {
+            if attachment.failed.is_some() {
                 return false;
             }
-            !attachment.push_shared(message)
+            attachment.push_shared(message).err()
         } else {
             return false;
         };
-        if overflowed {
+        if let Some(reason) = failure {
             if self.pinned.is_some() {
-                self.retire_pinned_attachment(attachment_id, RetireMode::Overflow);
+                self.retire_pinned_attachment(attachment_id, RetireMode::Failed(reason));
+            } else if reason == AttachmentFailure::FrameTooLarge {
+                if let Some(attachment) = self.attachments.get_mut(attachment_id) {
+                    attachment.events.clear();
+                    attachment.bytes = 0;
+                    attachment.reserved.clear();
+                    attachment.reserved_bytes = 0;
+                    attachment.live = false;
+                    attachment.closing = false;
+                    attachment.failed = Some(reason);
+                    attachment.touched = Instant::now();
+                }
+                self.mark_withdrawals(attachment_id);
+                self.mark_target_detached(attachment_id);
             } else {
                 self.attachments.remove(attachment_id);
                 self.mark_withdrawals(attachment_id);
@@ -1641,7 +1678,7 @@ impl Actor {
             RetireMode::Remove => {
                 self.attachments.remove(attachment_id);
             }
-            RetireMode::Overflow => {
+            RetireMode::Failed(reason) => {
                 if let Some(attachment) = self.attachments.get_mut(attachment_id) {
                     attachment.events.clear();
                     attachment.bytes = 0;
@@ -1649,7 +1686,7 @@ impl Actor {
                     attachment.reserved_bytes = 0;
                     attachment.live = false;
                     attachment.closing = false;
-                    attachment.overflowed = true;
+                    attachment.failed = Some(reason);
                     attachment.touched = Instant::now();
                 }
             }
@@ -1699,13 +1736,9 @@ impl Actor {
                 let Some(entry) = self.attachments.get_mut(&attachment) else {
                     return Err(Failure::unavailable("child exited; restore its transcript"));
                 };
-                if entry.overflowed {
+                if let Some(reason) = entry.failed {
                     self.attachments.remove(&attachment);
-                    return Err(Failure(
-                        StatusCode::CONFLICT,
-                        "attachment queue overflowed; reconnect".into(),
-                        "queue_overflow",
-                    ));
+                    return Err(reason.into_failure());
                 }
                 let (events, _) = entry.poll(cursor)?;
                 if events.is_empty() {
@@ -2177,7 +2210,32 @@ impl Actor {
                     return None;
                 }
                 message["id"] = pending.original;
-                self.push_to_attachment(&pending.attachment, message);
+                if message.to_string().len() > MAX_HTTP_FRAME {
+                    let error = object([
+                        ("jsonrpc", "2.0".into()),
+                        ("id", message["id"].clone()),
+                        (
+                            "error",
+                            object([
+                                ("code", (-32603).into()),
+                                (
+                                    "message",
+                                    "session response exceeds HTTP frame limit".into(),
+                                ),
+                                (
+                                    "data",
+                                    object([
+                                        ("reason", "frame_too_large".into()),
+                                        ("terminal", false.into()),
+                                    ]),
+                                ),
+                            ]),
+                        ),
+                    ]);
+                    self.push_to_attachment(&pending.attachment, error);
+                } else {
+                    self.push_to_attachment(&pending.attachment, message);
+                }
             }
         }
         None
@@ -2684,7 +2742,7 @@ impl Actor {
                 && self
                     .attachments
                     .values()
-                    .any(|a| a.touched.elapsed() < LEASE)
+                    .any(|a| a.failed.is_none() && a.touched.elapsed() < LEASE)
             {
                 return Err(Failure::conflict(
                     "session already has a controlling attachment",
@@ -2743,13 +2801,14 @@ impl Actor {
         let token = match &request {
             Request::Poll { attachment, .. }
             | Request::Send { attachment, .. }
-            | Request::Detach { attachment, .. } => attachment,
+            | Request::Detach { attachment, .. } => attachment.clone(),
             _ => return Err(Failure::bad("invalid actor operation")),
         };
-        let attachment = self
+        let failed = self
             .attachments
-            .get_mut(token)
+            .get(&token)
             .filter(|a| a.touched.elapsed() < LEASE)
+            .map(|a| a.failed)
             .ok_or_else(|| {
                 Failure(
                     StatusCode::CONFLICT,
@@ -2757,15 +2816,28 @@ impl Actor {
                     "controller_replaced",
                 )
             })?;
+        if let Request::Detach { attachment, .. } = request {
+            self.attachments.remove(&attachment);
+            self.mark_withdrawals(&attachment);
+            self.mark_target_detached(&attachment);
+            self.flush_withdrawals(writes);
+            return Ok(object([]));
+        }
+        if let Some(reason) = failed {
+            if matches!(request, Request::Poll { .. }) {
+                self.attachments.remove(&token);
+            }
+            return Err(reason.into_failure());
+        }
+        let attachment = self.attachments.get_mut(&token).ok_or_else(|| {
+            Failure(
+                StatusCode::CONFLICT,
+                "attachment expired or was replaced; reconnect".into(),
+                "controller_replaced",
+            )
+        })?;
         attachment.touched = Instant::now();
         match request {
-            Request::Detach { attachment, .. } => {
-                self.attachments.remove(&attachment);
-                self.mark_withdrawals(&attachment);
-                self.mark_target_detached(&attachment);
-                self.flush_withdrawals(writes);
-                Ok(object([]))
-            }
             Request::Poll { cursor, .. } => {
                 let (events, drained) = attachment.poll(cursor)?;
                 Ok(object([
@@ -2878,22 +2950,18 @@ impl Actor {
             return Ok(object([]));
         }
 
-        let Some(overflowed) = self.attachments.get(&token).map(|a| a.overflowed) else {
+        let Some(failed) = self.attachments.get(&token).map(|a| a.failed) else {
             return Err(Failure(
                 StatusCode::CONFLICT,
                 "attachment is not active; reconnect".into(),
                 "attachment_closed",
             ));
         };
-        if overflowed {
+        if let Some(reason) = failed {
             if matches!(request, Request::Poll { .. }) {
                 self.attachments.remove(&token);
             }
-            return Err(Failure(
-                StatusCode::CONFLICT,
-                "attachment queue overflowed; reconnect".into(),
-                "queue_overflow",
-            ));
+            return Err(reason.into_failure());
         }
 
         match request {
