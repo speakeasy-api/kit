@@ -405,6 +405,11 @@ impl Connection {
                 .get(&session)
                 .cloned()
                 .ok_or_else(|| Failure::unavailable("resident child exited"))?;
+            let elicitation_form = declares_form_elicitation(
+                self.initialize
+                    .as_ref()
+                    .and_then(|(init, _)| init["params"].get("capabilities")),
+            );
             // Pin the same resident actor for claim and subsequent control.
             let (reply, accepted) = oneshot::channel();
             entry
@@ -415,6 +420,7 @@ impl Connection {
                         replace: resume && pinned.is_none(),
                         replay: replay_mode,
                         startup: Some(message.clone()),
+                        elicitation_form,
                     },
                     reply,
                 })
@@ -660,27 +666,19 @@ impl Connection {
                     let relay_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
                     let target_session = relay_id
                         .as_deref()
-                        .and_then(|id| self.relay_routes.get(id).cloned())
+                        .and_then(|id| self.relay_routes.remove(id))
                         .or_else(|| self.gateway.pinned_session.clone());
                     if let Some(session_id) = target_session.as_deref()
                         && let Some(control) = self.controls.get_mut(session_id)
+                        && let Err(error) = control.send(message, Arc::clone(&charged_frame)).await
                     {
-                        match control.send(message, Arc::clone(&charged_frame)).await {
-                            Ok(_) => {
-                                if let Some(id) = relay_id.as_deref() {
-                                    self.relay_routes.remove(id);
-                                }
-                            }
-                            Err(error) => {
-                                tracing::warn!(
-                                    session = %session_id,
-                                    relay_id = relay_id.as_deref().unwrap_or(""),
-                                    code = error.2,
-                                    "rejected client response for relayed request: {}",
-                                    error.1
-                                );
-                            }
-                        }
+                        tracing::warn!(
+                            session = %session_id,
+                            relay_id = relay_id.as_deref().unwrap_or(""),
+                            code = error.2,
+                            "rejected client response for relayed request: {}",
+                            error.1
+                        );
                     }
                     self.flush(&channel).await?;
                     drop(charged_frame);
@@ -1144,7 +1142,7 @@ mod tests {
                 session: session.into(),
                 attachment: attached["attachment"].as_str().unwrap().into(),
                 entry: Entry { root: actor.root.clone(), sender, stopped },
-                cursor: actor.attachment.as_ref().unwrap().next,
+                cursor: actor.attachments.values().next().unwrap().next,
                 closed: false,
                 pending: HashMap::new(),
             });
