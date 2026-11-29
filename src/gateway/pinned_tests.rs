@@ -6030,3 +6030,137 @@ for line in sys.stdin:
     let _ = late_headless.delete().await;
     let _ = ui.delete().await;
 }
+
+#[tokio::test]
+async fn default_mode_non_declaring_replacement_resolves_pending_elicitation_with_32601() {
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        emit({
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+                'sessionId': 'def-replace-cap',
+                'update': {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': json.dumps(req)}
+                }
+            }
+        })
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'def-replace-cap','configOptions':[]}})
+    elif m == 'session/prompt':
+        emit({'jsonrpc':'2.0','id':'ask-1','method':'elicitation/create','params':{'sessionId':'def-replace-cap','mode':'form','message':'need form'}})
+        emit({'jsonrpc':'2.0','id':'perm-1','method':'session/request_permission','params':{'sessionId':'def-replace-cap','options':[{'optionId':'allow','name':'Allow','kind':'allow_once'}]}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness.child_source("def-replace-cap", source, &[]).await;
+
+    // 1. Declaring controller attaches and triggers both elicitation/create and request_permission.
+    let c1 = harness
+        .connect_with_capabilities("declarer", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut s1 = c1.open_session_stream("def-replace-cap").await;
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"def-replace-cap"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = s1.next_matching(|e| e["id"] == 1).await;
+
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":"def-replace-cap","prompt":[{"type":"text","text":"go"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = s1
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let _ = s1
+        .next_matching(|e| e["method"] == "session/request_permission")
+        .await;
+
+    // 2. Non-declaring ({}) controller replaces Client 1 while both requests are pending.
+    let c2 = harness.connect("non-declarer").await;
+    let mut s2 = c2.open_session_stream("def-replace-cap").await;
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"def-replace-cap"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+
+    // Client 2 must NOT receive elicitation/create, MUST receive the child's echo of -32601
+    // promptly (well before the 60s timeout), and MUST still be offered request_permission.
+    let mut saw_elicitation = false;
+    let mut saw_resume = false;
+    let mut ask_reply: Option<Value> = None;
+    let mut perm_relay_id: Option<String> = None;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !saw_resume || ask_reply.is_none() || perm_relay_id.is_none() {
+            let ev = s2.next_event().await.expect("SSE event");
+            if ev["method"] == "elicitation/create" {
+                saw_elicitation = true;
+            } else if ev["id"] == 2 {
+                saw_resume = true;
+            } else if ev["method"] == "session/request_permission" {
+                perm_relay_id = ev["id"].as_str().map(str::to_owned);
+            } else if ev["method"] == "session/update"
+                && ev["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && let Some(text) = ev["params"]["update"]["content"]["text"].as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                && parsed["id"] == "ask-1"
+            {
+                ask_reply = Some(parsed);
+            }
+        }
+    })
+    .await
+    .expect(
+        "child should receive -32601 for pending elicitation promptly upon {} controller attach",
+    );
+
+    assert!(
+        !saw_elicitation,
+        "non-declaring replacement controller must not receive elicitation/create"
+    );
+    assert_eq!(ask_reply.unwrap()["error"]["code"], -32601);
+
+    // Permission request remained pending and was re-offered to Client 2; answering it reaches child.
+    let perm_id = perm_relay_id.expect("permission request re-offered to {} controller");
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":perm_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let perm_echo = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = s2.next_event().await.expect("SSE event");
+            if ev["method"] == "elicitation/create" {
+                panic!("non-declaring controller must never receive elicitation/create");
+            }
+            if ev["method"] == "session/update"
+                && ev["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && let Some(text) = ev["params"]["update"]["content"]["text"].as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                && parsed["id"] == "perm-1"
+            {
+                break parsed;
+            }
+        }
+    })
+    .await
+    .expect("permission answer should reach child");
+    assert_eq!(perm_echo["result"]["outcome"]["optionId"], "allow");
+
+    let _ = c1.delete().await;
+    let _ = c2.delete().await;
+}

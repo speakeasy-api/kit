@@ -1543,6 +1543,28 @@ impl Actor {
             }
         }
     }
+    fn resolve_ineligible_client_requests(
+        &mut self,
+        attachment_id: &str,
+        writes: &mpsc::Sender<ChildWrite>,
+    ) {
+        let Some(attachment) = self.attachments.get(attachment_id) else {
+            return;
+        };
+        let mut ineligible: Vec<(u64, String)> = self
+            .client_requests
+            .iter()
+            .filter(|(_, req)| !attachment.can_receive_client_request(&req.method))
+            .map(|(relay_id, req)| (req.seq, relay_id.clone()))
+            .collect();
+        ineligible.sort_by_key(|(seq, _)| *seq);
+        for (_, relay_id) in ineligible {
+            let Some(req) = self.client_requests.remove(&relay_id) else {
+                continue;
+            };
+            let _ = self.queue_child_reply(no_client_services_reply(req.child_id), None, writes);
+        }
+    }
     fn pending_request_messages(&self, elicitation_form: bool) -> Vec<(String, Value)> {
         let now = Instant::now();
         let mut items: Vec<_> = self
@@ -1802,22 +1824,9 @@ impl Actor {
         method: String,
         params: Value,
     ) -> Option<Value> {
-        let no_services = || {
-            object([
-                ("jsonrpc", "2.0".into()),
-                ("id", child_id.clone()),
-                (
-                    "error",
-                    object([
-                        ("code", (-32601).into()),
-                        ("message", "gateway has no client-side services".into()),
-                    ]),
-                ),
-            ])
-        };
         let live_targets = self.live_relay_targets(&method);
         if live_targets.is_empty() {
-            return Some(no_services());
+            return Some(no_client_services_reply(child_id));
         }
         if self.client_requests.len() >= MAX_CLIENT_REQUESTS {
             return Some(object([
@@ -1848,7 +1857,7 @@ impl Actor {
             }
         }
         if delivered.is_empty() {
-            return Some(no_services());
+            return Some(no_client_services_reply(child_id));
         }
         self.client_requests.insert(
             relay_id,
@@ -2645,6 +2654,7 @@ impl Actor {
             if let Some(prepared) = prepared {
                 self.apply_startup(&id, prepared);
             }
+            self.resolve_ineligible_client_requests(&id, writes);
             return Ok(object([
                 ("started", started.into()),
                 ("attachment", id.into()),
@@ -3067,17 +3077,7 @@ impl Actor {
                 ),
             ])
         } else {
-            object([
-                ("jsonrpc", "2.0".into()),
-                ("id", req.child_id),
-                (
-                    "error",
-                    object([
-                        ("code", (-32601).into()),
-                        ("message", "gateway has no client-side services".into()),
-                    ]),
-                ),
-            ])
+            no_client_services_reply(req.child_id)
         };
         let _ = self.queue_child_reply(reply, charge, writes);
     }
@@ -3215,6 +3215,20 @@ fn cancel_request_message(request_id: Value) -> Value {
         ("jsonrpc", "2.0".into()),
         ("method", "$/cancel_request".into()),
         ("params", object([("requestId", request_id)])),
+    ])
+}
+
+fn no_client_services_reply(child_id: Value) -> Value {
+    object([
+        ("jsonrpc", "2.0".into()),
+        ("id", child_id),
+        (
+            "error",
+            object([
+                ("code", (-32601).into()),
+                ("message", "gateway has no client-side services".into()),
+            ]),
+        ),
     ])
 }
 
