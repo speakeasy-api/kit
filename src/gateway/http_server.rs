@@ -721,12 +721,6 @@ impl Connection {
                     continue;
                 }
                 let id = message.get("id").cloned();
-                if id
-                    .as_ref()
-                    .is_some_and(|id| validate_request_id(id).is_err())
-                {
-                    return Err(channel.tx.fail("ACP request id exceeds gateway limit"));
-                }
                 let response = match self.request(message, &channel, &charged_frame).await {
                     Ok(Some(result)) => id.map(|id| {
                         object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)])
@@ -739,7 +733,7 @@ impl Connection {
                         let Some(id) = id else {
                             return Err(channel.tx.fail(&error.1));
                         };
-                        Some(object([
+                        let response = object([
                             ("jsonrpc", "2.0".into()),
                             ("id", id),
                             (
@@ -747,10 +741,14 @@ impl Connection {
                                 object([
                                     ("code", error.jsonrpc_code().into()),
                                     ("data", error.data()),
-                                    ("message", error.1.into()),
+                                    ("message", error.1.clone().into()),
                                 ]),
                             ),
-                        ]))
+                        ]);
+                        if response.to_string().len() > MAX_HTTP_FRAME {
+                            return Err(channel.tx.fail(&error.1));
+                        }
+                        Some(response)
                     }
                 };
                 self.flush_with_response(&channel, response).await?;

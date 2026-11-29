@@ -7687,35 +7687,91 @@ async fn over_budget_request_id_rejected_at_admission_without_oversized_error_or
     assert_eq!(fallback["message"]["error"]["data"]["terminal"], false);
     assert!(fallback["message"].to_string().len() <= MAX_HTTP_FRAME);
 
-    // 2) HTTP Connection::run rejects an over-budget ID at admission without emitting an
-    //    oversized JSON-RPC error echoing that ID.
-    let directory = tempfile::tempdir().unwrap();
-    let token = directory.path().join("token");
-    std::fs::write(&token, "test-token").unwrap();
-    let gateway = Arc::new(Gateway {
-        stopping: AtomicBool::new(false),
-        token: BearerToken::load(&token).unwrap(),
-        roots: Vec::new(),
-        pinned_session: None,
-        client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
-        sessions: Mutex::new(HashMap::new()),
-    });
-    let connection = http_server::Connection::new(gateway);
+    // 2) HTTP Connection::run rejects a moderately over-budget ID (> 4 KiB) with a normal
+    //    correlated JSON-RPC error when the encoded rejection fits within 1 MiB, without
+    //    dropping unrelated session controls on the same connection; only when the encoded
+    //    rejection itself would exceed 1 MiB does it fail the transport without emitting a frame.
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'id-keepalive','configOptions':[]}})
+    elif m == 'kit/session/status':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness.child_source("id-keepalive", source, &[]).await;
+
+    let conn = harness.connect("id-client").await;
+    let mut stream = conn.open_session_stream("id-keepalive").await;
+    assert_eq!(
+        conn.post(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "session/resume",
+            "params": {"sessionId": "id-keepalive"}
+        }))
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = stream.next_matching(|e| e["id"] == 1).await;
+
+    let fitting_over_budget_id = "o".repeat(MAX_REQUEST_ID_BYTES + 256);
+    assert_eq!(
+        conn.post(json!({
+            "jsonrpc": "2.0",
+            "id": fitting_over_budget_id,
+            "method": "kit/session/status",
+            "params": {"sessionId": "id-keepalive"}
+        }))
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let correlated_err = stream
+        .next_matching(|e| e["id"] == fitting_over_budget_id)
+        .await;
+    assert_eq!(correlated_err["error"]["code"], -32000);
+    assert_eq!(correlated_err["error"]["data"]["reason"], "protocol");
+
+    // Connection and session control remain intact after the correlated rejection!
+    assert_eq!(
+        conn.post(json!({
+            "jsonrpc": "2.0",
+            "id": "still-alive",
+            "method": "kit/session/status",
+            "params": {"sessionId": "id-keepalive"}
+        }))
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let alive = stream.next_matching(|e| e["id"] == "still-alive").await;
+    assert_eq!(alive["result"]["settled"], true);
+    let _ = conn.delete().await;
+
+    // 3) When the over-budget ID is so large that the encoded JSON-RPC rejection itself would
+    //    exceed MAX_HTTP_FRAME, Connection::run fails the transport without emitting an oversized
+    //    error frame echoing that ID.
+    let connection = http_server::Connection::new(harness.gateway.clone());
     let (mut peer, endpoint) = BoundedChannel::duplex(ChannelLimits::default()).unwrap();
+    let max_inbound_id = "k".repeat(MAX_HTTP_FRAME - 80);
     let frame_str = json!({
         "jsonrpc": "2.0",
-        "id": huge_id,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": 2,
-            "info": {"name": "huge-id", "version": "1"},
-            "capabilities": {}
-        }
+        "id": max_inbound_id,
+        "method": "session/list",
+        "params": {}
     })
     .to_string();
     assert!(
         frame_str.len() <= MAX_HTTP_FRAME,
-        "inbound request itself fits within MAX_HTTP_FRAME"
+        "inbound request itself fits within MAX_HTTP_FRAME (len={})",
+        frame_str.len()
     );
     peer.tx
         .try_send(TransportFrame::parse_json(&frame_str))
