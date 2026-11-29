@@ -1400,3 +1400,151 @@ async fn reconnect_backoff_applies_request_id_bounds_and_preserves_not_sent_for_
     );
     assert!(server2.requests.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn batch_request_id_bounds_apply_in_active_and_backoff_loops() {
+    use super::super::super::{MAX_HTTP_FRAME, MAX_REQUEST_ID_BYTES};
+
+    let over_budget_id = "o".repeat(MAX_REQUEST_ID_BYTES + 256);
+    let unfitting_id = "u".repeat(MAX_HTTP_FRAME - 80);
+
+    // 1) Active loop: batch with a valid ID + fitting over-budget ID rejects each entry cleanly
+    //    without failing the bridge; batch with an unfitting ID fails cleanly without echoing it.
+    let mut server = Server::new(None).await;
+    let remote = server.remote.clone();
+    let (send, lines) = mpsc::channel(16);
+    let (writer, mut output) = output_pipe();
+    let scenario = async {
+        send.send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.requests.recv().await.unwrap()["method"],
+            "initialize"
+        );
+        until_id(&mut output, json!(1)).await;
+
+        send.send((
+            Instant::now(),
+            Ok(json!([
+                {"jsonrpc": "2.0", "id": 10, "method": "session/list", "params": {}},
+                {"jsonrpc": "2.0", "id": over_budget_id, "method": "session/list", "params": {}}
+            ])
+            .to_string()),
+        ))
+        .await
+        .unwrap();
+        let valid_err = until_id(&mut output, json!(10)).await;
+        assert_eq!(valid_err["error"]["data"]["reason"], "not_sent");
+        let over_err = until_id(&mut output, json!(over_budget_id)).await;
+        assert_eq!(over_err["error"]["data"]["reason"], "request_id_too_large");
+        assert_eq!(over_err["error"]["data"]["terminal"], false);
+
+        send.send((
+            Instant::now(),
+            Ok(json!([
+                {"jsonrpc": "2.0", "id": 11, "method": "session/list", "params": {}},
+                {"jsonrpc": "2.0", "id": unfitting_id, "method": "session/list", "params": {}}
+            ])
+            .to_string()),
+        ))
+        .await
+        .unwrap();
+        while let Some(value) = output.recv().await {
+            assert!(
+                value.get("id") != Some(&json!(unfitting_id))
+                    && value.get("id") != Some(&json!(11)),
+                "unfitting batch must fail cleanly without emitting any entry: {value}"
+            );
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(run(remote, "/remote".into(), lines, writer), scenario)
+    })
+    .await
+    .unwrap();
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("request id exceeds"),
+        "expected unfitting batch failure in active loop, got: {err}"
+    );
+    assert!(server.requests.try_recv().is_err());
+
+    // 2) Reconnect backoff loop: batch with an unfitting ID fails cleanly without echoing it.
+    let mut server2 = Server::new(None).await;
+    let remote2 = server2.remote.clone();
+    let (send2, lines2) = mpsc::channel(16);
+    let (writer2, mut output2) = output_pipe();
+    let scenario2 = async {
+        send2
+            .send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            server2.requests.recv().await.unwrap()["method"],
+            "initialize"
+        );
+        until_id(&mut output2, json!(1)).await;
+        send2
+            .send(frame(
+                2,
+                "session/new",
+                json!({"cwd":"/local","mcpServers":[]}),
+            ))
+            .await
+            .unwrap();
+        let new = server2.requests.recv().await.unwrap();
+        server2.result(
+            &new,
+            json!({"sessionId":"durable","configOptions":[],"_meta":{"kit/gateway":{"attachment":"owner-1"}}}),
+            "",
+        );
+        until_id(&mut output2, json!(2)).await;
+
+        server2.events.send(("*".into(), None)).unwrap();
+        until_kind(&mut output2, "begin").await;
+
+        send2
+            .send((
+                Instant::now(),
+                Ok(json!([
+                    {"jsonrpc": "2.0", "id": 12, "method": "session/list", "params": {}},
+                    {"jsonrpc": "2.0", "id": unfitting_id, "method": "session/list", "params": {}}
+                ])
+                .to_string()),
+            ))
+            .await
+            .unwrap();
+        let mut failed = None;
+        while failed.is_none() {
+            let value = output2.recv().await.unwrap();
+            assert!(
+                value.get("id") != Some(&json!(unfitting_id))
+                    && value.get("id") != Some(&json!(12)),
+                "backoff batch with unfitting ID must not emit any entry: {value}"
+            );
+            if value["params"]["_meta"][META]["kind"] == "failed" {
+                failed = Some(value);
+            }
+        }
+        let failed = failed.unwrap();
+        assert!(
+            failed["params"]["update"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("request id exceeds")
+        );
+        assert!(output2.try_recv().is_err());
+    };
+    let (result2, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(run(remote2, "/remote".into(), lines2, writer2), scenario2)
+    })
+    .await
+    .unwrap();
+    let err2 = result2.unwrap_err().to_string();
+    assert!(
+        err2.contains("request id exceeds"),
+        "expected unfitting batch failure in backoff loop, got: {err2}"
+    );
+    assert!(server2.requests.try_recv().is_err());
+}

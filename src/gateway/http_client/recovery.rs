@@ -29,19 +29,42 @@ enum IdCheck {
     Unfitting(String),
 }
 
-fn check_request_id(output: &mut impl io::Write, value: &Value) -> Result<IdCheck, Error> {
-    if !value.is_array()
-        && value.get("method").is_some()
-        && let Some(id) = value.get("id")
-        && let Err(error) = super::super::validate_request_id(id)
-    {
-        if let Some(response) = super::super::bounded_error_response(id.clone(), &error) {
-            emit(output, &response)?;
-            return Ok(IdCheck::Rejected);
+fn check_request_id(
+    output: &mut impl io::Write,
+    value: &Value,
+    session: &Option<String>,
+) -> Result<IdCheck, Error> {
+    let mut has_over_budget = false;
+    for entry in entries(value) {
+        if entry.get("method").is_some()
+            && let Some(id) = entry.get("id")
+            && let Err(error) = super::super::validate_request_id(id)
+        {
+            if super::super::bounded_error_response(id.clone(), &error).is_none() {
+                return Ok(IdCheck::Unfitting(error.1));
+            }
+            has_over_budget = true;
         }
-        return Ok(IdCheck::Unfitting(error.1));
     }
-    Ok(IdCheck::Ok)
+    if !has_over_budget {
+        return Ok(IdCheck::Ok);
+    }
+    for entry in entries(value) {
+        if entry.get("method").is_some()
+            && let Some(id) = entry.get("id")
+        {
+            match super::super::validate_request_id(id) {
+                Err(error) => {
+                    if let Some(response) = super::super::bounded_error_response(id.clone(), &error)
+                    {
+                        emit(output, &response)?;
+                    }
+                }
+                Ok(()) => reject(output, entry, "not_sent", session)?,
+            }
+        }
+    }
+    Ok(IdCheck::Rejected)
 }
 
 fn reject(
@@ -299,7 +322,7 @@ pub(super) async fn run(
                     Either::Left(_) => break,
                     Either::Right((Some((_, line)), _)) => {
                         let value = serde_json::from_str::<Value>(&line?)?;
-                        match check_request_id(&mut output, &value)? {
+                        match check_request_id(&mut output, &value, &session)? {
                             IdCheck::Ok => reject(&mut output, &value, "not_sent", &session)?,
                             IdCheck::Rejected => {}
                             IdCheck::Unfitting(message) => {
@@ -394,13 +417,7 @@ pub(super) async fn run(
                 }
                 Event::Line(Some((admitted, line))) => {
                     let value: Value = serde_json::from_str(&line?)?;
-                    if value.is_array() {
-                        // The upstream SDK treats a batch as malformed. Reject
-                        // it locally before registering any pending IDs.
-                        reject(&mut output, &value, "not_sent", &session)?;
-                        continue;
-                    }
-                    match check_request_id(&mut output, &value)? {
+                    match check_request_id(&mut output, &value, &session)? {
                         IdCheck::Ok => {}
                         IdCheck::Rejected => continue,
                         IdCheck::Unfitting(message) => {
@@ -408,6 +425,12 @@ pub(super) async fn run(
                             lost = true;
                             continue;
                         }
+                    }
+                    if value.is_array() {
+                        // The upstream SDK treats a batch as malformed. Reject
+                        // it locally before registering any pending IDs.
+                        reject(&mut output, &value, "not_sent", &session)?;
+                        continue;
                     }
                     if phase != "live"
                         || resumed.is_some()
