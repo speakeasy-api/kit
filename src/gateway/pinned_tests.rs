@@ -992,7 +992,7 @@ fn pinned_replay_current_turn_and_kit_message_cursors_mid_turn_and_after_evictio
     let events_turn: Vec<Value> = actor.attachments[&a_turn]
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert!(
         !events_turn
@@ -1036,7 +1036,7 @@ fn pinned_replay_current_turn_and_kit_message_cursors_mid_turn_and_after_evictio
     let events_msg: Vec<Value> = actor.attachments[&a_msg]
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert_eq!(events_msg[0]["params"]["update"]["messageId"], "u-1");
     assert!(
@@ -1118,7 +1118,7 @@ fn pinned_replay_current_turn_and_kit_message_cursors_mid_turn_and_after_evictio
     let events_turn3: Vec<Value> = actor.attachments[&a_turn3]
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert!(
         events_turn3
@@ -1394,7 +1394,7 @@ async fn pinned_relayed_request_no_clients_32601_late_joiner_reload_and_timeout(
     let c3_events: Vec<Value> = actor.attachments[&c3]
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert_eq!(c3_events.last().unwrap()["method"], "elicitation/create");
     assert_eq!(c3_events.last().unwrap()["id"], relay_reload);
@@ -2113,7 +2113,7 @@ fn pinned_current_turn_replay_truncates_gracefully_when_turn_start_evicted() {
     let events: Vec<Value> = actor.attachments[&a_trunc]
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert!(
         events
@@ -3258,7 +3258,7 @@ fn pinned_current_turn_full_journal_with_pending_relay_succeeds_for_event_and_by
         .to_owned();
     let c2_att = &actor.attachments[&c2];
     assert!(c2_att.events.len() <= MAX_QUEUE);
-    let events: Vec<Value> = c2_att.events.iter().map(|(_, m)| m.clone()).collect();
+    let events: Vec<Value> = c2_att.events.iter().map(|(_, m)| (**m).clone()).collect();
     let result_msg = events.iter().find(|e| e["id"] == 2).unwrap();
     assert_eq!(
         result_msg["result"]["_meta"]["kit/gateway"]["replayTruncated"],
@@ -3354,7 +3354,7 @@ fn pinned_current_turn_full_journal_with_pending_relay_succeeds_for_event_and_by
         + prepared
             .pending_requests
             .iter()
-            .map(|(_, m)| m.to_string().len())
+            .map(|(_, _, bytes)| *bytes)
             .sum::<usize>();
     assert!(prepared_bytes <= MAX_REPLAY);
     assert_eq!(prepared.pending_requests.len(), 1);
@@ -4366,7 +4366,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
         .unwrap()
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert!(
         !events_turn
@@ -4411,7 +4411,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
         .sole_attachment()
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert_eq!(events_msg[0]["params"]["update"]["messageId"], "u-1");
     assert!(
@@ -4560,7 +4560,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
         .unwrap()
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert!(
         trunc_events
@@ -4847,7 +4847,7 @@ async fn relay_expiration_is_terminal_even_when_child_writer_is_full() {
             .unwrap()
             .events
             .iter()
-            .map(|(_, m)| m.clone())
+            .map(|(_, m)| (**m).clone())
             .collect();
         assert!(
             a1_events
@@ -4877,7 +4877,7 @@ async fn relay_expiration_is_terminal_even_when_child_writer_is_full() {
             .unwrap()
             .events
             .iter()
-            .map(|(_, m)| m.clone())
+            .map(|(_, m)| (**m).clone())
             .collect();
         assert!(
             !a2_events
@@ -6277,7 +6277,7 @@ fn current_turn_replay_trims_past_oversized_interior_update() {
     let events: Vec<Value> = actor.attachments[&c1]
         .events
         .iter()
-        .map(|(_, m)| m.clone())
+        .map(|(_, m)| (**m).clone())
         .collect();
     assert!(
         events.iter().all(|m| m.to_string().len() <= MAX_HTTP_FRAME),
@@ -7100,4 +7100,240 @@ for line in sys.stdin:
     assert!(list_reply["result"]["sessions"].is_array());
 
     let _ = conn.delete().await;
+}
+
+#[tokio::test]
+async fn oversized_live_update_is_contained_to_session_without_killing_multiplexed_connection() {
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source_a = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get('method')
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'live-ov-a','configOptions':[]}})
+    elif m == 'session/prompt':
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'live-ov-a','update':{'sessionUpdate':'state_update','state':'running'}}})
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'live-ov-a','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'x' * (1024 * 1024 + 4096)}}}})
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'live-ov-a','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'tail-after-oversized'}}}})
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'live-ov-a','update':{'sessionUpdate':'state_update','state':'idle'}}})
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'stopReason':'end_turn'}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    let source_b = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get('method')
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'live-ov-b','configOptions':[]}})
+    elif m == 'session/prompt':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'ok':'b-alive'}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness.child_source("live-ov-a", source_a, &[]).await;
+    harness.child_source("live-ov-b", source_b, &[]).await;
+
+    let conn = harness.connect("mux").await;
+    let mut sa = conn.open_session_stream("live-ov-a").await;
+    let mut sb = conn.open_session_stream("live-ov-b").await;
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"live-ov-a"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sa.next_matching(|e| e["id"] == 1).await;
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"live-ov-b"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sb.next_matching(|e| e["id"] == 2).await;
+
+    // Trigger >1 MiB live update on session A -> contained as a session-scoped delivery failure
+    // on session A without killing the shared HTTP connection!
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":"pa","method":"session/prompt","params":{"sessionId":"live-ov-a","prompt":[{"type":"text","text":"big"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let notice = sa
+        .next_matching(|e| e["params"]["update"]["sessionUpdate"] == "_gateway_controller")
+        .await;
+    assert_eq!(notice["params"]["sessionId"], "live-ov-a");
+
+    // Unrelated session B on the SAME multiplexed HTTP connection remains completely healthy!
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":"pb","method":"session/prompt","params":{"sessionId":"live-ov-b","prompt":[{"type":"text","text":"ping"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let done_b = sb.next_matching(|e| e["id"] == "pb").await;
+    assert_eq!(done_b["result"]["ok"], "b-alive");
+
+    // Reconnecting to session A with `_kit_current_turn` trims past the oversized update and
+    // recovers the usable tail from retained history!
+    let conn2 = harness.connect("rejoin").await;
+    let mut sa2 = conn2.open_session_stream("live-ov-a").await;
+    assert_eq!(
+        conn2
+            .post(json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"live-ov-a","replayFrom":{"type":"_kit_current_turn"}}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let mut saw_tail = false;
+    let resumed = sa2
+        .next_matching(|e| {
+            if e["params"]["update"]["content"]["text"] == "tail-after-oversized" {
+                saw_tail = true;
+            }
+            e["id"] == 3
+        })
+        .await;
+    assert!(saw_tail, "usable tail after oversized update must replay");
+    assert_eq!(
+        resumed["result"]["_meta"]["kit/gateway"]["replayTruncated"],
+        true
+    );
+
+    let _ = conn.delete().await;
+    let _ = conn2.delete().await;
+}
+
+#[test]
+fn startup_relay_payloads_are_shared_and_aggregate_relay_bytes_are_bounded() {
+    let mut actor = pinned_actor("shared-relays", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "shared-relays", "configOptions": []}));
+    let (writes, _rx) = mpsc::channel(8);
+
+    let c1 = actor
+        .command(
+            Request::Attach {
+                session: "shared-relays".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"shared-relays"}})),
+                elicitation_form: true,
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Emit 8 relays of ~950 KiB each (~7.6 MiB <= 8 MiB MAX_REPLAY), draining c1's queue so
+    //    live admission stays within MAX_REPLAY.
+    let big_msg = "r".repeat(950 * 1024);
+    for i in 0..8 {
+        let reply = actor.output(json!({
+            "jsonrpc": "2.0",
+            "id": format!("ask-{i}"),
+            "method": "elicitation/create",
+            "params": {"sessionId": "shared-relays", "mode": "form", "message": big_msg}
+        }));
+        assert!(
+            reply.is_none(),
+            "relay {i} within 8 MiB budget must succeed"
+        );
+        let cur = actor.attachments[&c1].next;
+        let _ = actor.command(
+            Request::Poll {
+                session: "shared-relays".into(),
+                attachment: c1.clone(),
+                cursor: cur,
+            },
+            &writes,
+        );
+    }
+    assert_eq!(actor.client_requests.len(), 8);
+
+    // 2. A 9th 950 KiB relay would exceed MAX_REPLAY (8 MiB) aggregate pending relay bytes ->
+    //    rejected immediately toward child with -32603 pending_relay_budget_exceeded!
+    let rejected = actor
+        .output(json!({
+            "jsonrpc": "2.0",
+            "id": "ask-overflow-budget",
+            "method": "elicitation/create",
+            "params": {"sessionId": "shared-relays", "mode": "form", "message": big_msg}
+        }))
+        .expect("9th 950 KiB relay must be rejected by aggregate relay byte budget");
+    assert_eq!(rejected["id"], "ask-overflow-budget");
+    assert_eq!(rejected["error"]["code"], -32603);
+    assert_eq!(
+        rejected["error"]["data"]["reason"],
+        "pending_relay_budget_exceeded"
+    );
+    assert_eq!(actor.client_requests.len(), 8);
+
+    // 3. Multiple joining attachments share the exact same Arc<Value> allocations with
+    //    PendingClientRequest.wire (zero deep clones) without consuming live-update headroom!
+    let c2 = actor
+        .command(
+            Request::Attach {
+                session: "shared-relays".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"shared-relays"}})),
+                elicitation_form: true,
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let c3 = actor
+        .command(
+            Request::Attach {
+                session: "shared-relays".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"shared-relays"}})),
+                elicitation_form: true,
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let att2 = &actor.attachments[&c2];
+    let att3 = &actor.attachments[&c3];
+    // Startup reservations remain excluded from live-update byte headroom!
+    assert!(att2.live_bytes() < 4096);
+    assert!(att3.live_bytes() < 4096);
+
+    let mut matched = 0usize;
+    for (relay_id, req) in &actor.client_requests {
+        let ev2 = att2
+            .events
+            .iter()
+            .find(|(_, m)| m.get("id").and_then(Value::as_str) == Some(relay_id.as_str()))
+            .expect("c2 has pending relay");
+        let ev3 = att3
+            .events
+            .iter()
+            .find(|(_, m)| m.get("id").and_then(Value::as_str) == Some(relay_id.as_str()))
+            .expect("c3 has pending relay");
+        assert!(
+            Arc::ptr_eq(&req.wire, &ev2.1),
+            "c2 startup relay must share Arc<Value> with PendingClientRequest.wire"
+        );
+        assert!(
+            Arc::ptr_eq(&req.wire, &ev3.1),
+            "c3 startup relay must share Arc<Value> with PendingClientRequest.wire"
+        );
+        matched += 1;
+    }
+    assert_eq!(matched, 8);
 }

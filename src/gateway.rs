@@ -985,11 +985,13 @@ struct Attachment {
     id: String,
     touched: Instant,
     next: u64,
-    events: VecDeque<(u64, Value)>,
+    events: VecDeque<(u64, Arc<Value>)>,
     bytes: usize,
-    // Startup-reserved relay requests are bounded by MAX_CLIENT_REQUESTS and
-    // excluded from live queue admission until polled so they cannot exhaust
-    // headroom needed for ordinary updates during a nearly full replay.
+    // Startup-reserved relay requests share immutable Arc<Value> payloads with
+    // PendingClientRequest, are bounded by MAX_CLIENT_REQUESTS / MAX_REPLAY per
+    // session, and are excluded from live queue admission until polled so they
+    // cannot exhaust headroom needed for ordinary updates during a nearly full
+    // replay.
     reserved: HashMap<u64, usize>,
     reserved_bytes: usize,
     elicitation_form: bool,
@@ -1025,9 +1027,12 @@ impl Attachment {
     fn live_bytes(&self) -> usize {
         self.bytes.saturating_sub(self.reserved_bytes)
     }
-    fn push(&mut self, message: Value) -> bool {
+    fn push_shared(&mut self, message: Arc<Value>) -> bool {
         let bytes = message.to_string().len();
-        if self.live_events() >= MAX_QUEUE || self.live_bytes() + bytes > MAX_REPLAY {
+        if bytes > MAX_HTTP_FRAME
+            || self.live_events() >= MAX_QUEUE
+            || self.live_bytes() + bytes > MAX_REPLAY
+        {
             return false;
         }
         self.bytes += bytes;
@@ -1035,8 +1040,7 @@ impl Attachment {
         self.events.push_back((self.next, message));
         true
     }
-    fn push_reserved(&mut self, message: Value) {
-        let bytes = message.to_string().len();
+    fn push_reserved(&mut self, message: Arc<Value>, bytes: usize) {
         self.bytes += bytes;
         self.next += 1;
         self.reserved.insert(self.next, bytes);
@@ -1064,7 +1068,10 @@ impl Attachment {
             .iter()
             .take(128)
             .map(|(sequence, message)| {
-                object([("cursor", (*sequence).into()), ("message", message.clone())])
+                object([
+                    ("cursor", (*sequence).into()),
+                    ("message", (**message).clone()),
+                ])
             })
             .collect();
         Ok((events, self.events.len() <= 128))
@@ -1090,13 +1097,15 @@ struct WaitingStartup {
 }
 struct PreparedStartup {
     messages: Vec<Value>,
-    pending_requests: Vec<(String, Value)>,
+    pending_requests: Vec<(String, Arc<Value>, usize)>,
 }
 struct PendingClientRequest {
     seq: u64,
     child_id: Value,
     method: String,
     params: Value,
+    wire: Arc<Value>,
+    wire_bytes: usize,
     targets: HashSet<String>,
     deadline: Instant,
     // Set once any target fails with a non-(-32601) error or invalid answer;
@@ -1530,11 +1539,14 @@ impl Actor {
             .filter(|a| !a.closing && !a.overflowed)
     }
     fn push_to_attachment(&mut self, attachment_id: &str, message: Value) -> bool {
+        self.push_shared_to_attachment(attachment_id, Arc::new(message))
+    }
+    fn push_shared_to_attachment(&mut self, attachment_id: &str, message: Arc<Value>) -> bool {
         let overflowed = if let Some(attachment) = self.attachments.get_mut(attachment_id) {
             if attachment.overflowed {
                 return false;
             }
-            !attachment.push(message)
+            !attachment.push_shared(message)
         } else {
             return false;
         };
@@ -1579,7 +1591,7 @@ impl Actor {
             let _ = self.queue_child_reply(no_client_services_reply(req.child_id), None, writes);
         }
     }
-    fn pending_request_messages(&self, elicitation_form: bool) -> Vec<(String, Value)> {
+    fn pending_request_messages(&self, elicitation_form: bool) -> Vec<(String, Arc<Value>, usize)> {
         let now = Instant::now();
         let mut items: Vec<_> = self
             .client_requests
@@ -1591,19 +1603,15 @@ impl Actor {
                 (
                     req.seq,
                     relay_id.clone(),
-                    object([
-                        ("jsonrpc", "2.0".into()),
-                        ("id", relay_id.clone().into()),
-                        ("method", req.method.clone().into()),
-                        ("params", req.params.clone()),
-                    ]),
+                    Arc::clone(&req.wire),
+                    req.wire_bytes,
                 )
             })
             .collect();
-        items.sort_by_key(|(seq, _, _)| *seq);
+        items.sort_by_key(|(seq, _, _, _)| *seq);
         items
             .into_iter()
-            .map(|(_, relay_id, message)| (relay_id, message))
+            .map(|(_, relay_id, message, bytes)| (relay_id, message, bytes))
             .collect()
     }
     fn retire_pinned_attachment(&mut self, attachment_id: &str, mode: RetireMode) {
@@ -1862,7 +1870,8 @@ impl Actor {
             ("method", method.clone().into()),
             ("params", params.clone()),
         ]);
-        if relayed.to_string().len() > MAX_HTTP_FRAME {
+        let wire_bytes = relayed.to_string().len();
+        if wire_bytes > MAX_HTTP_FRAME {
             return Some(object([
                 ("jsonrpc", "2.0".into()),
                 ("id", child_id),
@@ -1885,9 +1894,38 @@ impl Actor {
                 ),
             ]));
         }
+        let pending_relay_bytes: usize = self
+            .client_requests
+            .values()
+            .map(|req| req.wire_bytes)
+            .sum();
+        if pending_relay_bytes.saturating_add(wire_bytes) > MAX_REPLAY {
+            return Some(object([
+                ("jsonrpc", "2.0".into()),
+                ("id", child_id),
+                (
+                    "error",
+                    object([
+                        ("code", (-32603).into()),
+                        (
+                            "message",
+                            "pending relayed client request byte limit exceeded".into(),
+                        ),
+                        (
+                            "data",
+                            object([
+                                ("reason", "pending_relay_budget_exceeded".into()),
+                                ("method", method.into()),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]));
+        }
+        let wire = Arc::new(relayed);
         let mut delivered = HashSet::new();
         for target in live_targets {
-            if self.push_to_attachment(&target, relayed.clone()) {
+            if self.push_shared_to_attachment(&target, Arc::clone(&wire)) {
                 delivered.insert(target);
             }
         }
@@ -1901,6 +1939,8 @@ impl Actor {
                 child_id,
                 method,
                 params,
+                wire,
+                wire_bytes,
                 targets: delivered,
                 deadline: Instant::now() + timeout,
                 last_failure: None,
@@ -1935,10 +1975,7 @@ impl Actor {
         replay: &ReplayMode,
     ) -> Result<PreparedStartup, Failure> {
         let pending_requests = self.pending_request_messages(elicitation_form);
-        let pending_bytes: usize = pending_requests
-            .iter()
-            .map(|(_, m)| m.to_string().len())
-            .sum();
+        let pending_bytes: usize = pending_requests.iter().map(|(_, _, bytes)| *bytes).sum();
         let (reserved_events, reserved_bytes) = if matches!(replay, ReplayMode::CurrentTurn) {
             (
                 existing_events.saturating_add(pending_requests.len()),
@@ -1972,9 +2009,9 @@ impl Actor {
         for update in prepared.messages {
             self.push_to_attachment(attachment_id, update);
         }
-        for (relay_id, req_msg) in prepared.pending_requests {
+        for (relay_id, req_msg, bytes) in prepared.pending_requests {
             if let Some(attachment) = self.active_attachment_mut(attachment_id) {
-                attachment.push_reserved(req_msg);
+                attachment.push_reserved(req_msg, bytes);
                 if let Some(req) = self.client_requests.get_mut(&relay_id) {
                     req.targets.insert(attachment_id.to_owned());
                 }
@@ -2066,8 +2103,9 @@ impl Actor {
                 }
                 _ => {}
             }
+            let shared = Arc::new(message);
             for target in self.live_update_targets() {
-                self.push_to_attachment(&target, message.clone());
+                self.push_shared_to_attachment(&target, Arc::clone(&shared));
             }
         } else if let Some(id) = message["id"].as_u64()
             && let Some(pending) = self.pending.remove(&id)
