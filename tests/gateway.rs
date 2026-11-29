@@ -3866,3 +3866,122 @@ async fn pinned_cold_start_binds_to_existing_workspace_and_rejects_conflicting_o
     stop_gateway(&mut gw3).await;
     provider.abort();
 }
+
+#[tokio::test]
+async fn sdk_pinned_unbound_legacy_global_transcript_isolation() {
+    let fixture = Fixture::new();
+    let project_a = fixture.root.canonicalize().unwrap();
+    let project_b_dir = tempfile::tempdir().unwrap();
+    let project_b = project_b_dir.path().canonicalize().unwrap();
+    let project_b_str = project_b.to_string_lossy().into_owned();
+
+    let session_id = "pinned-legacy-global";
+    let legacy_record = json!({
+        "schema_version": 2,
+        "session_id": session_id,
+        "generation": 1,
+        "item": agentkit_core::Item::text(agentkit_core::ItemKind::System, "legacy global"),
+    });
+    let global_dir = fixture.home.path().join(".kit/sessions");
+    fs::create_dir_all(&global_dir).unwrap();
+    fs::write(
+        global_dir.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+
+    // 1. Unbound legacy global transcript alone MUST NOT report multiple approved projects on a
+    //    2-project pinned gateway, reports state="restorable", and requires explicit cwd.
+    let (mut gw1, url1) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", session_id],
+        )
+        .await;
+    let mut c1 = SdkClient::connect(&url1).await;
+    let listed = c1.request(2, "session/list", json!({})).await;
+    assert!(listed.get("error").is_none(), "{listed}");
+    let rows = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["sessionId"], session_id);
+    assert_eq!(rows[0]["_meta"]["kit.gateway.state"], "restorable");
+
+    let missing_cwd = c1
+        .request(3, "session/resume", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        missing_cwd["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cwd required"),
+        "unbound multi-project pinned resume without cwd must fail: {missing_cwd}"
+    );
+    c1.detach().await;
+    stop_gateway(&mut gw1).await;
+
+    // 2. Adding a workspace-bound transcript in project A alongside the unbound global transcript
+    //    MUST resolve cleanly to project A (not multi-project conflict) and reject project B.
+    let dir_a = project_a.join(".kit/sessions");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::write(
+        dir_a.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+
+    let (mut gw2, url2) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", session_id],
+        )
+        .await;
+    let mut c2 = SdkClient::connect(&url2).await;
+    let listed_bound = c2.request(2, "session/list", json!({})).await;
+    assert!(listed_bound.get("error").is_none(), "{listed_bound}");
+    assert_eq!(
+        listed_bound["result"]["sessions"][0]["cwd"],
+        project_a.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        listed_bound["result"]["sessions"][0]["_meta"]["kit.gateway.state"],
+        "restorable"
+    );
+
+    let wrong_project = c2
+        .request(
+            3,
+            "session/resume",
+            json!({"sessionId": session_id, "cwd": project_b}),
+        )
+        .await;
+    assert_eq!(wrong_project["error"]["data"]["reason"], "root_denied");
+    c2.detach().await;
+    stop_gateway(&mut gw2).await;
+
+    // 3. Adding a second workspace-bound transcript in project B MUST fail with conflict.
+    let dir_b = project_b.join(".kit/sessions");
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(
+        dir_b.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+
+    let (mut gw3, url3) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", session_id],
+        )
+        .await;
+    let mut c3 = SdkClient::connect(&url3).await;
+    let conflict = c3.request(2, "session/list", json!({})).await;
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("multiple approved projects"),
+        "two distinct bound owners must fail with conflict: {conflict}"
+    );
+    c3.detach().await;
+    stop_gateway(&mut gw3).await;
+}

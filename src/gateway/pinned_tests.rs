@@ -6517,102 +6517,300 @@ for line in sys.stdin:
 }
 
 #[tokio::test]
-async fn pinned_unbound_legacy_global_transcript_does_not_cause_false_multi_owner_conflict() {
-    let dir = tempfile::tempdir().unwrap();
-    let first = dir.path().join("first");
-    let second = dir.path().join("second");
-    std::fs::create_dir_all(&first).unwrap();
-    std::fs::create_dir_all(&second).unwrap();
-    let first = first.canonicalize().unwrap();
-    let second = second.canonicalize().unwrap();
+async fn default_mode_displaced_controller_and_pinned_close_cancel_unanswered_relays() {
+    // 1. Default mode takeover on a multiplexed connection: displacing session A MUST cancel
+    //    session A's unanswered relays on the old connection while leaving session B and the
+    //    replacement controller's re-offered requests untouched.
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source_a = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        emit({
+            'jsonrpc': '2.0',
+            'method': 'session/update',
+            'params': {
+                'sessionId': 'disp-a',
+                'update': {
+                    'sessionUpdate': 'agent_message_chunk',
+                    'content': {'type': 'text', 'text': json.dumps(req)}
+                }
+            }
+        })
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'disp-a','configOptions':[]}})
+    elif m == 'session/prompt':
+        emit({'jsonrpc':'2.0','id':'ask-a','method':'elicitation/create','params':{'sessionId':'disp-a','mode':'form','message':'form-a'}})
+        emit({'jsonrpc':'2.0','id':'perm-a','method':'session/request_permission','params':{'sessionId':'disp-a','options':[{'optionId':'allow','name':'Allow','kind':'allow_once'}]}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    let source_b = r#"
+import sys, json
+prompt_req = None
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        if req.get('id') == 'ask-b' and prompt_req:
+            emit({'jsonrpc':'2.0','id':prompt_req['id'],'result':{'reply': req.get('result')}})
+            prompt_req = None
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'disp-b','configOptions':[]}})
+    elif m == 'session/prompt':
+        prompt_req = req
+        emit({'jsonrpc':'2.0','id':'ask-b','method':'elicitation/create','params':{'sessionId':'disp-b','mode':'form','message':'form-b'}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness.child_source("disp-a", source_a, &[]).await;
+    harness.child_source("disp-b", source_b, &[]).await;
 
-    let session_id = format!("pinned-legacy-{}", crate::session::new_id());
-    let home = std::env::var_os("HOME").expect("HOME set by test harness");
-    let global_dir = PathBuf::from(home).join(".kit/sessions");
-    std::fs::create_dir_all(&global_dir).unwrap();
-    let global_transcript = global_dir.join(format!("{session_id}.jsonl"));
-    struct CleanupFile(PathBuf);
-    impl Drop for CleanupFile {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
+    let mut conn1 = harness
+        .connect_with_capabilities("old-mux", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut sa1 = conn1.open_session_stream("disp-a").await;
+    let mut sb1 = conn1.open_session_stream("disp-b").await;
+    assert_eq!(
+        conn1
+            .post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"disp-a"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sa1.next_matching(|e| e["id"] == 1).await;
+    assert_eq!(
+        conn1
+            .post(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"disp-b"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sb1.next_matching(|e| e["id"] == 2).await;
+
+    // Trigger unanswered relays on both disp-a (elicitation + permission) and disp-b (elicitation).
+    assert_eq!(
+        conn1
+            .post(json!({"jsonrpc":"2.0","id":"pa","method":"session/prompt","params":{"sessionId":"disp-a","prompt":[{"type":"text","text":"go"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        conn1
+            .post(json!({"jsonrpc":"2.0","id":"pb","method":"session/prompt","params":{"sessionId":"disp-b","prompt":[{"type":"text","text":"go"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let ask_a = sa1
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let perm_a = sa1
+        .next_matching(|e| e["method"] == "session/request_permission")
+        .await;
+    let ask_b = sb1
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let ask_a_id = ask_a["id"].as_str().unwrap().to_owned();
+    let perm_a_id = perm_a["id"].as_str().unwrap().to_owned();
+    let ask_b_id = ask_b["id"].as_str().unwrap().to_owned();
+
+    // conn2 takes over disp-a.
+    let conn2 = harness
+        .connect_with_capabilities("new-ctrl", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut sa2 = conn2.open_session_stream("disp-a").await;
+    assert_eq!(
+        conn2
+            .post(json!({"jsonrpc":"2.0","id":3,"method":"session/resume","params":{"sessionId":"disp-a"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sa2.next_matching(|e| e["id"] == 3).await;
+
+    // Old connection MUST receive controller_replaced on disp-a AND $/cancel_request for both
+    // disp-a relays on conn_stream, without cancelling disp-b's relay.
+    let replaced = sa1
+        .next_matching(|e| {
+            e["params"]["update"]["sessionUpdate"] == "_gateway_controller"
+                && e["params"]["update"]["_meta"]["kit/gateway"]["reason"] == "controller_replaced"
+        })
+        .await;
+    assert_eq!(replaced["params"]["sessionId"], "disp-a");
+
+    let mut cancelled_ids = HashSet::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while cancelled_ids.len() < 2 {
+            let ev = conn1.conn_stream.next_event().await.expect("conn1 event");
+            if ev["method"] == "$/cancel_request"
+                && let Some(rid) = ev["params"]["requestId"].as_str()
+            {
+                assert_ne!(
+                    rid, ask_b_id,
+                    "unrelated session B relay must not be cancelled"
+                );
+                cancelled_ids.insert(rid.to_owned());
+            }
         }
-    }
-    let _cleanup = CleanupFile(global_transcript.clone());
+    })
+    .await
+    .expect("displaced controller must receive $/cancel_request for both unanswered relays");
+    assert!(cancelled_ids.contains(&ask_a_id));
+    assert!(cancelled_ids.contains(&perm_a_id));
 
-    let legacy_record = json!({
-        "schema_version": 2,
-        "session_id": session_id,
-        "generation": 1,
-        "item": agentkit_core::Item::text(agentkit_core::ItemKind::System, "legacy global"),
-    });
-    std::fs::write(&global_transcript, format!("{legacy_record}\n")).unwrap();
-
-    let harness = PinnedHarness::with_roots(
-        dir,
-        vec![first.clone(), second.clone()],
-        Some(session_id.clone()),
-        Duration::from_secs(60),
-    )
-    .await;
-
-    // 1. Unbound global transcript alone MUST NOT report multiple approved projects!
+    // Unrelated session B on conn1 remains healthy and can still answer ask_b!
     assert_eq!(
-        resolve_pinned_owner(&[first.clone(), second.clone()], &session_id).unwrap(),
-        None
+        conn1
+            .post(json!({"jsonrpc":"2.0","id":ask_b_id,"result":{"action":"accept","content":{"ok":"b"}}}))
+            .await,
+        StatusCode::ACCEPTED
     );
-    let listed = handle(State(harness.gateway.clone()), Json(Request::List))
-        .await
-        .expect("list must succeed with single unbound global transcript")
-        .0;
-    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(listed["sessions"][0]["session"], session_id);
-    assert_eq!(listed["sessions"][0]["state"], "restorable");
+    let done_b = sb1.next_matching(|e| e["id"] == "pb").await;
+    assert_eq!(done_b["result"]["reply"]["content"]["ok"], "b");
 
-    // 2. Adding a workspace-bound transcript in `first` alongside the unbound global transcript
-    //    MUST resolve cleanly to `first` (not a multi-owner conflict).
-    let first_local = first.join(".kit/sessions");
-    std::fs::create_dir_all(&first_local).unwrap();
-    std::fs::write(
-        first_local.join(format!("{session_id}.jsonl")),
-        format!("{legacy_record}\n"),
-    )
-    .unwrap();
+    // Replacement controller conn2 receives re-offered ask-a and perm-a and can answer both!
+    let re_ask_a = sa2
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let re_perm_a = sa2
+        .next_matching(|e| e["method"] == "session/request_permission")
+        .await;
+    assert_eq!(re_ask_a["id"], ask_a_id);
+    assert_eq!(re_perm_a["id"], perm_a_id);
     assert_eq!(
-        resolve_pinned_owner(&[first.clone(), second.clone()], &session_id).unwrap(),
-        Some(first.clone())
+        conn2
+            .post(json!({"jsonrpc":"2.0","id":ask_a_id,"result":{"action":"accept","content":{"ok":"a"}}}))
+            .await,
+        StatusCode::ACCEPTED
     );
-    let listed_bound = handle(State(harness.gateway.clone()), Json(Request::List))
-        .await
-        .expect("list must resolve to sole bound workspace owner")
-        .0;
     assert_eq!(
-        listed_bound["sessions"][0]["root"],
-        first.to_string_lossy().as_ref()
+        conn2
+            .post(json!({"jsonrpc":"2.0","id":perm_a_id,"result":{"outcome":{"outcome":"selected","optionId":"allow"}}}))
+            .await,
+        StatusCode::ACCEPTED
     );
-    assert_eq!(listed_bound["sessions"][0]["state"], "restorable");
+    let mut answered_a = HashSet::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while answered_a.len() < 2 {
+            let ev = sa2.next_event().await.expect("sa2 event");
+            if ev["method"] == "session/update"
+                && ev["params"]["update"]["sessionUpdate"] == "agent_message_chunk"
+                && let Some(text) = ev["params"]["update"]["content"]["text"].as_str()
+                && let Ok(parsed) = serde_json::from_str::<Value>(text)
+                && let Some(id) = parsed["id"].as_str()
+            {
+                answered_a.insert(id.to_owned());
+            }
+        }
+    })
+    .await
+    .expect("replacement controller answers must reach child");
+    assert!(answered_a.contains("ask-a"));
+    assert!(answered_a.contains("perm-a"));
 
-    let wrong_root = handle(
-        State(harness.gateway.clone()),
-        Json(Request::Create {
-            root: second.clone(),
-            session: Some(session_id.clone()),
-            force: false,
-        }),
+    let _ = conn1.delete().await;
+    let _ = conn2.delete().await;
+
+    // 2. Sibling path: pinned client-local session/close drops control without killing the session;
+    //    closing client MUST receive $/cancel_request for its unanswered relay while other client
+    //    remains able to answer.
+    let pinned = PinnedHarness::new("pin-close-cancel", Duration::from_secs(60)).await;
+    let source_pin = r#"
+import sys, json
+prompt_req = None
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        if req.get('id') == 'ask-pin' and prompt_req:
+            emit({'jsonrpc':'2.0','id':prompt_req['id'],'result':{'reply': req.get('result')}})
+            prompt_req = None
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'pin-close-cancel','configOptions':[]}})
+    elif m == 'session/prompt':
+        prompt_req = req
+        emit({'jsonrpc':'2.0','id':'ask-pin','method':'elicitation/create','params':{'sessionId':'pin-close-cancel','mode':'form','message':'pin-q'}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    pinned
+        .child_source("pin-close-cancel", source_pin, &[])
+        .await;
+
+    let mut p1 = pinned
+        .connect_with_capabilities("p1", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut sp1 = p1.open_session_stream("pin-close-cancel").await;
+    assert_eq!(
+        p1.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pin-close-cancel"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sp1.next_matching(|e| e["id"] == 1).await;
+
+    let p2 = pinned
+        .connect_with_capabilities("p2", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut sp2 = p2.open_session_stream("pin-close-cancel").await;
+    assert_eq!(
+        p2.post(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"pin-close-cancel"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sp2.next_matching(|e| e["id"] == 2).await;
+
+    assert_eq!(
+        p2.post(json!({"jsonrpc":"2.0","id":"pp","method":"session/prompt","params":{"sessionId":"pin-close-cancel","prompt":[{"type":"text","text":"go"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let qp1 = sp1
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let qp2 = sp2
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let pin_relay_id = qp1["id"].as_str().unwrap().to_owned();
+    assert_eq!(qp2["id"], pin_relay_id);
+
+    // p1 detaches via session/close -> receives close {} AND $/cancel_request for pin_relay_id.
+    assert_eq!(
+        p1.post(json!({"jsonrpc":"2.0","id":"close-1","method":"session/close","params":{"sessionId":"pin-close-cancel"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sp1.next_matching(|e| e["id"] == "close-1").await;
+    let cancel_p1 = tokio::time::timeout(
+        Duration::from_secs(5),
+        p1.conn_stream
+            .next_matching(|e| e["method"] == "$/cancel_request"),
     )
     .await
-    .unwrap_err();
-    assert_eq!(wrong_root.2, "root_denied");
+    .expect("detaching pinned client must receive $/cancel_request for unanswered relay");
+    assert_eq!(cancel_p1["params"]["requestId"], pin_relay_id);
 
-    // 3. Adding a second distinct workspace-bound transcript in `second` MUST fail with conflict.
-    let second_local = second.join(".kit/sessions");
-    std::fs::create_dir_all(&second_local).unwrap();
-    std::fs::write(
-        second_local.join(format!("{session_id}.jsonl")),
-        format!("{legacy_record}\n"),
-    )
-    .unwrap();
-    let conflict = resolve_pinned_owner(&[first, second], &session_id).unwrap_err();
-    assert_eq!(conflict.0, StatusCode::CONFLICT);
+    // p2 can still answer pin_relay_id and complete the prompt!
+    assert_eq!(
+        p2.post(json!({"jsonrpc":"2.0","id":pin_relay_id,"result":{"action":"accept","content":{"from":"p2"}}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let done_pin = sp2.next_matching(|e| e["id"] == "pp").await;
+    assert_eq!(done_pin["result"]["reply"]["content"]["from"], "p2");
+
+    let _ = p1.delete().await;
+    let _ = p2.delete().await;
 }
 
 #[tokio::test]

@@ -642,8 +642,22 @@ impl Connection {
                 }
             }
         }
-        self.relay_routes
-            .retain(|_, session_id| self.controls.contains_key(session_id));
+        let mut orphan_relays: Vec<String> = self
+            .relay_routes
+            .iter()
+            .filter(|(_, session_id)| !self.controls.contains_key(*session_id))
+            .map(|(relay_id, _)| relay_id.clone())
+            .collect();
+        orphan_relays.sort();
+        for relay_id in orphan_relays {
+            self.relay_routes.remove(&relay_id);
+            send(
+                channel,
+                super::cancel_request_message(Value::String(relay_id)),
+                deadline,
+            )
+            .await?;
+        }
         Ok(())
     }
 
