@@ -138,6 +138,9 @@ impl Connection {
             .as_str()
             .ok_or_else(|| Failure::bad("ACP method required"))?
             .to_owned();
+        if let Some(id) = message.get("id") {
+            validate_request_id(id)?;
+        }
         if method == "initialize" {
             if self.initialize.is_some() {
                 return Err(Failure::conflict("connection already initialized"));
@@ -718,6 +721,12 @@ impl Connection {
                     continue;
                 }
                 let id = message.get("id").cloned();
+                if id
+                    .as_ref()
+                    .is_some_and(|id| validate_request_id(id).is_err())
+                {
+                    return Err(channel.tx.fail("ACP request id exceeds gateway limit"));
+                }
                 let response = match self.request(message, &channel, &charged_frame).await {
                     Ok(Some(result)) => id.map(|id| {
                         object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)])

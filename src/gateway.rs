@@ -34,6 +34,7 @@ const LEASE: Duration = Duration::from_secs(15);
 const DEFAULT_CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_REPLAY: usize = 8 * 1024 * 1024;
 const MAX_HTTP_FRAME: usize = 1024 * 1024;
+const MAX_REQUEST_ID_BYTES: usize = 4 * 1024;
 const MAX_QUEUE: usize = 4096;
 const MAX_PENDING_SHARED: usize = 128;
 const MAX_PENDING_PER_ATTACHMENT: usize = 32;
@@ -1189,6 +1190,13 @@ struct Actor {
     current_turn_start: Option<u64>,
     replay_complete: bool,
 }
+fn validate_request_id(id: &Value) -> Result<(), Failure> {
+    if id.to_string().len() > MAX_REQUEST_ID_BYTES {
+        return Err(Failure::bad("ACP request id exceeds gateway limit"));
+    }
+    Ok(())
+}
+
 impl Actor {
     fn new(
         id: String,
@@ -2422,6 +2430,9 @@ impl Actor {
         if !message.is_object() || !message["params"].is_object() || message["jsonrpc"] != "2.0" {
             return Err(Failure::bad("invalid ACP message"));
         }
+        if let Some(id) = message.get("id") {
+            validate_request_id(id)?;
+        }
         if let Some(session) = message["params"].get("sessionId")
             && session != &Value::String(self.id.clone())
         {
@@ -2761,6 +2772,7 @@ impl Actor {
                         .get("id")
                         .cloned()
                         .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
+                    validate_request_id(&request_id)?;
                     Some(self.prepare_startup(
                         &id,
                         elicitation_form,
@@ -2893,6 +2905,7 @@ impl Actor {
                     .get("id")
                     .cloned()
                     .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
+                validate_request_id(&request_id)?;
                 let prepared = self.prepare_startup(
                     &id,
                     elicitation_form,
@@ -2912,6 +2925,7 @@ impl Actor {
                     .get("id")
                     .cloned()
                     .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
+                validate_request_id(&request_id)?;
                 if let Some(pinned) = &mut self.pinned {
                     pinned.waiting_startups.push(WaitingStartup {
                         attachment: id.clone(),

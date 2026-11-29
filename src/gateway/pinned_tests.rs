@@ -7555,3 +7555,183 @@ fn oversized_live_update_exceeding_remaining_queue_budget_reports_frame_too_larg
     assert_eq!(err.data()["reason"], "frame_too_large");
     assert_eq!(err.data()["terminal"], false);
 }
+
+#[tokio::test]
+async fn over_budget_request_id_rejected_at_admission_without_oversized_error_or_retiring_attachment()
+ {
+    use agent_client_protocol::{BoundedChannel, ChannelLimits, ConnectTo, TransportFrame};
+    use futures_util::StreamExt;
+
+    // 1) Actor rejects over-budget IDs on Send and Attach before forwarding, keeping the
+    //    attachment alive; a max-budget admitted ID still fits in the frame_too_large fallback
+    //    error envelope without retiring the attachment.
+    let mut actor = default_actor("id-budget", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "id-budget", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(8);
+
+    let huge_id = "k".repeat(MAX_HTTP_FRAME - 160);
+    let attach_err = actor
+        .command(
+            Request::Attach {
+                session: "id-budget".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "session/resume",
+                    "params": {"sessionId": "id-budget"}
+                })),
+                elicitation_form: true,
+            },
+            &writes,
+        )
+        .unwrap_err();
+    assert_eq!(attach_err.2, "protocol");
+
+    let att = actor
+        .command(
+            Request::Attach {
+                session: "id-budget".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/resume",
+                    "params": {"sessionId": "id-budget"}
+                })),
+                elicitation_form: true,
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let send_err = actor
+        .command(
+            Request::Send {
+                session: "id-budget".into(),
+                attachment: att.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": huge_id,
+                    "method": "kit/session/status",
+                    "params": {"sessionId": "id-budget"}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap_err();
+    assert_eq!(send_err.2, "protocol");
+    assert!(child_rx.try_recv().is_err());
+    assert!(actor.attachments[&att].failed.is_none());
+
+    // Exact max-budget serialized ID (`"..."` = MAX_REQUEST_ID_BYTES) is admitted and its
+    // oversized-response fallback error stays well within MAX_HTTP_FRAME without retiring att.
+    let max_id = "m".repeat(MAX_REQUEST_ID_BYTES - 2);
+    assert_eq!(
+        Value::String(max_id.clone()).to_string().len(),
+        MAX_REQUEST_ID_BYTES
+    );
+    actor
+        .command(
+            Request::Send {
+                session: "id-budget".into(),
+                attachment: att.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": max_id,
+                    "method": "kit/session/status",
+                    "params": {"sessionId": "id-budget"}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let child_id = child_rx.try_recv().unwrap().message["id"].clone();
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "id": child_id,
+        "result": {"pad": "z".repeat(MAX_HTTP_FRAME + 1024)}
+    }));
+    assert!(
+        actor.attachments[&att].failed.is_none(),
+        "frame_too_large fallback error for admitted max-budget ID must not retire the attachment"
+    );
+    let polled = actor
+        .command(
+            Request::Poll {
+                session: "id-budget".into(),
+                attachment: att,
+                cursor: 0,
+            },
+            &writes,
+        )
+        .unwrap();
+    let fallback = polled["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|ev| ev["message"]["id"] == max_id)
+        .expect("fallback error must echo admitted max-budget ID");
+    assert_eq!(fallback["message"]["error"]["code"], -32603);
+    assert_eq!(
+        fallback["message"]["error"]["data"]["reason"],
+        "frame_too_large"
+    );
+    assert_eq!(fallback["message"]["error"]["data"]["terminal"], false);
+    assert!(fallback["message"].to_string().len() <= MAX_HTTP_FRAME);
+
+    // 2) HTTP Connection::run rejects an over-budget ID at admission without emitting an
+    //    oversized JSON-RPC error echoing that ID.
+    let directory = tempfile::tempdir().unwrap();
+    let token = directory.path().join("token");
+    std::fs::write(&token, "test-token").unwrap();
+    let gateway = Arc::new(Gateway {
+        stopping: AtomicBool::new(false),
+        token: BearerToken::load(&token).unwrap(),
+        roots: Vec::new(),
+        pinned_session: None,
+        client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
+        sessions: Mutex::new(HashMap::new()),
+    });
+    let connection = http_server::Connection::new(gateway);
+    let (mut peer, endpoint) = BoundedChannel::duplex(ChannelLimits::default()).unwrap();
+    let frame_str = json!({
+        "jsonrpc": "2.0",
+        "id": huge_id,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 2,
+            "info": {"name": "huge-id", "version": "1"},
+            "capabilities": {}
+        }
+    })
+    .to_string();
+    assert!(
+        frame_str.len() <= MAX_HTTP_FRAME,
+        "inbound request itself fits within MAX_HTTP_FRAME"
+    );
+    peer.tx
+        .try_send(TransportFrame::parse_json(&frame_str))
+        .unwrap();
+    let error = tokio::time::timeout(Duration::from_secs(5), connection.connect_to(endpoint))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("request id exceeds"),
+        "expected over-budget ID rejection error, got: {error}"
+    );
+    assert!(
+        futures_util::FutureExt::now_or_never(peer.rx.next())
+            .flatten()
+            .is_none(),
+        "connection must not emit an oversized JSON-RPC error echoing the over-budget ID"
+    );
+}
