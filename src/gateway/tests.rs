@@ -9,6 +9,18 @@ use super::*;
 use serde_json::json;
 use tempfile::TempDir;
 
+impl Actor {
+    pub(super) fn sole_attachment(&self) -> &Attachment {
+        assert_eq!(
+            self.attachments.len(),
+            1,
+            "expected exactly one attachment, found {}",
+            self.attachments.len()
+        );
+        self.attachments.values().next().unwrap()
+    }
+}
+
 struct Harness {
     _directory: TempDir,
     client: reqwest::Client,
@@ -577,12 +589,12 @@ fn failed_replay_claim_preserves_owner_and_stale_release_preserves_replacement()
             )
             .is_err()
     );
-    assert_eq!(actor.attachments.values().next().unwrap().id, second);
+    assert_eq!(actor.sole_attachment().id, second);
     actor.remember(json!({"payload":"x".repeat(MAX_REPLAY + 1)}));
     assert!(!actor.replay_complete);
     assert!(actor.journal_bytes <= MAX_REPLAY);
     assert!(actor.command(claim(true), &writes).is_err());
-    assert_eq!(actor.attachments.values().next().unwrap().id, second);
+    assert_eq!(actor.sole_attachment().id, second);
 }
 
 #[tokio::test]
@@ -674,7 +686,7 @@ fn transcript_replay_overflow_returns_error_not_truncated_success() {
     assert_eq!(response["id"], 42);
     assert!(response.get("error").is_some());
     assert!(response.get("result").is_none());
-    assert!(!actor.attachments.values().next().unwrap().live);
+    assert!(!actor.sole_attachment().live);
 }
 
 #[test]
@@ -712,7 +724,7 @@ fn no_replay_restore_and_claim_survive_incomplete_internal_cache() {
         },
     );
     actor.output(json!({"jsonrpc":"2.0","id":1,"result":{"sessionId":"resident"}}));
-    let owner = actor.attachments.values().next().unwrap();
+    let owner = actor.sole_attachment();
     assert!(owner.live);
     assert_eq!(owner.events.len(), 3);
     assert_eq!(owner.events[2].1["id"], 42);
@@ -736,7 +748,7 @@ fn no_replay_restore_and_claim_survive_incomplete_internal_cache() {
             )
             .is_err()
     );
-    assert_eq!(actor.attachments.values().next().unwrap().id, attachment);
+    assert_eq!(actor.sole_attachment().id, attachment);
 }
 
 #[tokio::test]
@@ -1125,7 +1137,7 @@ fn resident_snapshot_follows_replay_and_precedes_success() {
     assert_eq!(events[4]["id"], 50);
     assert_eq!(
         events[4]["result"]["_meta"]["kit/gateway"],
-        json!({"historyAvailable":true,"stateSnapshot":true,"configSnapshot":true,"attachment":actor.attachments.values().next().unwrap().id})
+        json!({"historyAvailable":true,"stateSnapshot":true,"configSnapshot":true,"attachment":actor.sole_attachment().id})
     );
     // Validate snapshots using the actual ACP v2 SDK, not an invented shape.
     for event in &events[2..4] {
@@ -1148,7 +1160,7 @@ fn no_replay_snapshot_retains_running_state_and_current_config_after_eviction() 
     actor
         .command(resident_claim(&actor, false, 51), &writes)
         .unwrap();
-    let owner = actor.attachments.values().next().unwrap();
+    let owner = actor.sole_attachment();
     assert_eq!(owner.events.len(), 3);
     assert_eq!(
         owner.events[0].1["params"]["update"]["configOptions"],
@@ -1182,7 +1194,7 @@ fn replacing_a_controller_withdraws_only_its_explicit_pending_prompt() {
     actor
         .command(resident_claim(&actor, false, 60), &writes)
         .unwrap();
-    let old = actor.attachments.values().next().unwrap().id.clone();
+    let old = actor.sole_attachment().id.clone();
     for (id, delivery) in [(1, None), (2, Some("steer"))] {
         actor.command(Request::Send {
             session: "resident".into(),
@@ -1216,7 +1228,7 @@ fn client_withdrawal_waits_for_writer_capacity_unless_the_prompt_settles() {
         actor
             .command(resident_claim(&actor, false, 60), &writes)
             .unwrap();
-        let attachment = actor.attachments.values().next().unwrap().id.clone();
+        let attachment = actor.sole_attachment().id.clone();
         actor.command(Request::Send {
             session: "resident".into(),
             attachment: attachment.clone(),
@@ -1262,7 +1274,7 @@ async fn stop_uses_one_writer_slot_for_all_pending_withdrawals() {
     actor
         .command(resident_claim(&actor, false, 60), &writes)
         .unwrap();
-    let attachment = actor.attachments.values().next().unwrap().id.clone();
+    let attachment = actor.sole_attachment().id.clone();
     let send = |message, charge| Request::Send {
         session: "resident".into(),
         attachment: attachment.clone(),
@@ -1343,7 +1355,7 @@ fn overflowing_the_controller_output_withdraws_its_held_prompt() {
     actor
         .command(resident_claim(&actor, false, 60), &writes)
         .unwrap();
-    let attachment = actor.attachments.values().next().unwrap().id.clone();
+    let attachment = actor.sole_attachment().id.clone();
     actor.command(Request::Send {
         session: "resident".into(),
         attachment: attachment.clone(),
@@ -1369,7 +1381,7 @@ fn failed_resident_snapshot_preserves_owner_and_success_fences_old_generation() 
     actor
         .command(resident_claim(&actor, false, 60), &writes)
         .unwrap();
-    let old = actor.attachments.values().next().unwrap().id.clone();
+    let old = actor.sole_attachment().id.clone();
     // Journal itself is below aggregate limits, but cannot cross HTTP as one frame.
     actor.remember(json!({"payload":"x".repeat(MAX_HTTP_FRAME)}));
     assert!(actor.replay_complete);
@@ -1377,7 +1389,7 @@ fn failed_resident_snapshot_preserves_owner_and_success_fences_old_generation() 
         .command(resident_claim(&actor, true, 61), &writes)
         .unwrap_err();
     assert_eq!(error.2, "replay_unavailable");
-    assert_eq!(actor.attachments.values().next().unwrap().id, old);
+    assert_eq!(actor.sole_attachment().id, old);
     assert_eq!(
         actor
             .attachments
@@ -1407,9 +1419,9 @@ fn failed_resident_snapshot_preserves_owner_and_success_fences_old_generation() 
         .command(resident_claim(&actor, false, 62), &writes)
         .unwrap();
     actor.output(json!({"jsonrpc":"2.0","id":9,"result":{"stopReason":"end_turn"}}));
-    let current = actor.attachments.values().next().unwrap().id.clone();
+    let current = actor.sole_attachment().id.clone();
     assert_ne!(old, current);
-    assert_eq!(actor.attachments.values().next().unwrap().events.len(), 3);
+    assert_eq!(actor.sole_attachment().events.len(), 3);
     let error = actor
         .command(
             Request::Detach {
@@ -1420,7 +1432,7 @@ fn failed_resident_snapshot_preserves_owner_and_success_fences_old_generation() 
         )
         .unwrap_err();
     assert_eq!(error.2, "controller_replaced");
-    assert_eq!(actor.attachments.values().next().unwrap().id, current);
+    assert_eq!(actor.sole_attachment().id, current);
 }
 
 #[test]
@@ -1431,7 +1443,7 @@ fn automatic_resume_is_conditioned_on_previous_controller_generation() {
     actor
         .command(resident_claim(&actor, false, 70), &writes)
         .unwrap();
-    let old = actor.attachments.values().next().unwrap().id.clone();
+    let old = actor.sole_attachment().id.clone();
     let mut recovery = resident_claim(&actor, false, 72);
     if let Request::Attach {
         startup: Some(message),
@@ -1444,10 +1456,10 @@ fn automatic_resume_is_conditioned_on_previous_controller_generation() {
     actor
         .command(resident_claim(&actor, false, 71), &writes)
         .unwrap();
-    let current = actor.attachments.values().next().unwrap().id.clone();
+    let current = actor.sole_attachment().id.clone();
     let error = actor.command(recovery, &writes).unwrap_err();
     assert_eq!(error.2, "controller_replaced");
-    assert_eq!(actor.attachments.values().next().unwrap().id, current);
+    assert_eq!(actor.sole_attachment().id, current);
     assert_eq!(
         actor
             .attachments
@@ -1469,7 +1481,7 @@ fn automatic_resume_is_conditioned_on_previous_controller_generation() {
         message["params"]["_meta"]["kit/gateway"]["previousAttachment"] = current.clone().into();
     }
     actor.command(recovery, &writes).unwrap();
-    assert_ne!(actor.attachments.values().next().unwrap().id, current);
+    assert_ne!(actor.sole_attachment().id, current);
     assert_eq!(
         actor
             .attachments
@@ -1480,9 +1492,9 @@ fn automatic_resume_is_conditioned_on_previous_controller_generation() {
             .back()
             .unwrap()
             .1["result"]["_meta"]["kit/gateway"]["attachment"],
-        actor.attachments.values().next().unwrap().id
+        actor.sole_attachment().id
     );
-    let newest = actor.attachments.values().next().unwrap().id.clone();
+    let newest = actor.sole_attachment().id.clone();
     actor
         .command(
             Request::Detach {
@@ -1511,7 +1523,7 @@ fn recovery_sequence_retries_own_unconfirmed_claim_but_not_manual_replacement() 
     actor
         .command(resident_claim(&actor, false, 80), &writes)
         .unwrap();
-    let old = actor.attachments.values().next().unwrap().id.clone();
+    let old = actor.sole_attachment().id.clone();
     let recovery = |actor: &Actor, id| {
         let mut request = resident_claim(actor, false, id);
         if let Request::Attach {
@@ -1524,19 +1536,19 @@ fn recovery_sequence_retries_own_unconfirmed_claim_but_not_manual_replacement() 
         request
     };
     actor.command(recovery(&actor, 81), &writes).unwrap();
-    let unconfirmed = actor.attachments.values().next().unwrap().id.clone();
+    let unconfirmed = actor.sole_attachment().id.clone();
     // The previous result was lost; reuse the same outage ID and old confirmed token.
     actor.command(recovery(&actor, 82), &writes).unwrap();
-    assert_ne!(actor.attachments.values().next().unwrap().id, unconfirmed);
+    assert_ne!(actor.sole_attachment().id, unconfirmed);
     actor
         .command(resident_claim(&actor, false, 83), &writes)
         .unwrap();
-    let manual = actor.attachments.values().next().unwrap().id.clone();
+    let manual = actor.sole_attachment().id.clone();
     assert_eq!(
         actor.command(recovery(&actor, 84), &writes).unwrap_err().2,
         "controller_replaced"
     );
-    assert_eq!(actor.attachments.values().next().unwrap().id, manual);
+    assert_eq!(actor.sole_attachment().id, manual);
     // Invalid recovery capabilities cannot mutate ownership either.
     for metadata in [
         json!({"recoveryId":"orphan"}),
@@ -1552,7 +1564,7 @@ fn recovery_sequence_retries_own_unconfirmed_claim_but_not_manual_replacement() 
             message["params"]["_meta"]["kit/gateway"] = metadata;
         }
         assert_eq!(actor.command(request, &writes).unwrap_err().2, "protocol");
-        assert_eq!(actor.attachments.values().next().unwrap().id, manual);
+        assert_eq!(actor.sole_attachment().id, manual);
     }
 }
 
@@ -1564,7 +1576,7 @@ fn stale_config_response_refreshes_snapshot_without_cross_generation_response() 
     actor
         .command(resident_claim(&actor, false, 90), &writes)
         .unwrap();
-    let old = actor.attachments.values().next().unwrap().id.clone();
+    let old = actor.sole_attachment().id.clone();
     actor.pending.insert(
         1,
         Pending {
@@ -1583,12 +1595,12 @@ fn stale_config_response_refreshes_snapshot_without_cross_generation_response() 
         .unwrap();
     let options = json!([{"id":"model","name":"Model","type":"select","currentValue":"updated","options":[{"value":"updated","name":"Updated"}]}]);
     actor.output(json!({"jsonrpc":"2.0","id":1,"result":{"configOptions":options}}));
-    assert_eq!(actor.attachments.values().next().unwrap().events.len(), 3);
+    assert_eq!(actor.sole_attachment().events.len(), 3);
     actor
         .command(resident_claim(&actor, false, 92), &writes)
         .unwrap();
     assert_eq!(
-        actor.attachments.values().next().unwrap().events[0].1["params"]["update"]["configOptions"],
+        actor.sole_attachment().events[0].1["params"]["update"]["configOptions"],
         options
     );
 }
@@ -1601,7 +1613,7 @@ fn aggregate_snapshot_overflow_preserves_prior_controller() {
     actor
         .command(resident_claim(&actor, false, 93), &writes)
         .unwrap();
-    let old = actor.attachments.values().next().unwrap().id.clone();
+    let old = actor.sole_attachment().id.clone();
     // Every frame fits, and the journal alone fits, but trailing snapshots do not.
     let frame = json!({"payload":"x".repeat(MAX_HTTP_FRAME / 2 - 100)});
     for _ in 0..16 {
@@ -1618,7 +1630,7 @@ fn aggregate_snapshot_overflow_preserves_prior_controller() {
             .2,
         "replay_unavailable"
     );
-    assert_eq!(actor.attachments.values().next().unwrap().id, old);
+    assert_eq!(actor.sole_attachment().id, old);
 }
 
 #[test]
@@ -1629,7 +1641,7 @@ fn recovery_attempt_high_water_mark_fences_delayed_and_duplicate_claims() {
     actor
         .command(resident_claim(&actor, false, 100), &writes)
         .unwrap();
-    let original = actor.attachments.values().next().unwrap().id.clone();
+    let original = actor.sole_attachment().id.clone();
     let recovery = |actor: &Actor, previous: &str, attempt: u64| {
         let mut request = resident_claim(actor, false, 100 + attempt);
         if let Request::Attach {
@@ -1648,14 +1660,14 @@ fn recovery_attempt_high_water_mark_fences_delayed_and_duplicate_claims() {
     actor
         .command(recovery(&actor, &original, 2), &writes)
         .unwrap();
-    let second = actor.attachments.values().next().unwrap().id.clone();
-    let queued = actor.attachments.values().next().unwrap().events.clone();
+    let second = actor.sole_attachment().id.clone();
+    let queued = actor.sole_attachment().events.clone();
     assert_eq!(
         actor.command(late, &writes).unwrap_err().2,
         "stale_recovery"
     );
-    assert_eq!(actor.attachments.values().next().unwrap().id, second);
-    assert_eq!(actor.attachments.values().next().unwrap().events, queued);
+    assert_eq!(actor.sole_attachment().id, second);
+    assert_eq!(actor.sole_attachment().events, queued);
     // Even the current attachment ID must not bypass duplicate/older fencing.
     for attempt in [1, 2] {
         let error = actor
@@ -1665,12 +1677,12 @@ fn recovery_attempt_high_water_mark_fences_delayed_and_duplicate_claims() {
             error.data(),
             json!({"reason":"stale_recovery","terminal":true})
         );
-        assert_eq!(actor.attachments.values().next().unwrap().events, queued);
+        assert_eq!(actor.sole_attachment().events, queued);
     }
     actor
         .command(recovery(&actor, &original, 3), &writes)
         .unwrap();
-    assert_ne!(actor.attachments.values().next().unwrap().id, second);
+    assert_ne!(actor.sole_attachment().id, second);
     assert_eq!(
         actor.committed_owner.as_ref().unwrap().recovery_attempt,
         Some(3)
@@ -1678,7 +1690,7 @@ fn recovery_attempt_high_water_mark_fences_delayed_and_duplicate_claims() {
     actor
         .command(resident_claim(&actor, false, 104), &writes)
         .unwrap();
-    let manual = actor.attachments.values().next().unwrap().id.clone();
+    let manual = actor.sole_attachment().id.clone();
     assert!(
         actor
             .committed_owner
@@ -1702,7 +1714,7 @@ fn recovery_attempt_high_water_mark_fences_delayed_and_duplicate_claims() {
             .2,
         "controller_replaced"
     );
-    assert_eq!(actor.attachments.values().next().unwrap().id, manual);
+    assert_eq!(actor.sole_attachment().id, manual);
 }
 
 #[test]
@@ -1713,7 +1725,7 @@ fn recovery_attempt_metadata_is_paired_positive_and_bounded() {
     actor
         .command(resident_claim(&actor, false, 110), &writes)
         .unwrap();
-    let owner = actor.attachments.values().next().unwrap().id.clone();
+    let owner = actor.sole_attachment().id.clone();
     let mut invalid = vec![
         json!({"previousAttachment":owner,"recoveryId":"missing-attempt"}),
         json!({"previousAttachment":owner,"recoveryAttempt":1}),
@@ -1739,7 +1751,7 @@ fn recovery_attempt_metadata_is_paired_positive_and_bounded() {
             message["params"]["_meta"]["kit/gateway"] = metadata;
         }
         assert_eq!(actor.command(request, &writes).unwrap_err().2, "protocol");
-        assert_eq!(actor.attachments.values().next().unwrap().id, owner);
+        assert_eq!(actor.sole_attachment().id, owner);
         assert!(
             actor
                 .committed_owner
@@ -1774,11 +1786,11 @@ fn detached_owner_fences_replaced_controller_and_preserves_recovery_high_water_m
         actor
             .command(resident_claim(&actor, false, 200), &writes)
             .unwrap();
-        let a = actor.attachments.values().next().unwrap().id.clone();
+        let a = actor.sole_attachment().id.clone();
         actor
             .command(resident_claim(&actor, false, 201), &writes)
             .unwrap();
-        let b = actor.attachments.values().next().unwrap().id.clone();
+        let b = actor.sole_attachment().id.clone();
         if overflow {
             actor.push_to_attachment(&b, json!({"payload":"x".repeat(MAX_REPLAY)}));
         } else {
@@ -1823,7 +1835,7 @@ fn detached_owner_fences_replaced_controller_and_preserves_recovery_high_water_m
         actor
             .command(recovery_claim(&actor, &b, "b-outage", 2), &writes)
             .unwrap();
-        let recovered = actor.attachments.values().next().unwrap().id.clone();
+        let recovered = actor.sole_attachment().id.clone();
         actor
             .command(
                 Request::Detach {
@@ -1934,7 +1946,7 @@ fn resident_startup_omitted_or_empty_mcp_retains_overlay() {
                 // No child request means the resident overlay is left untouched.
                 assert!(actor.pending.is_empty());
                 assert!(receiver.try_recv().is_err());
-                let attachment = actor.attachments.values().next().unwrap();
+                let attachment = actor.sole_attachment();
                 assert!(attachment.live);
                 let response = &attachment.events.back().unwrap().1;
                 assert_eq!(response["id"], 71);
@@ -2009,8 +2021,8 @@ fn resident_nonempty_mcp_rejected_without_replacing_controller() {
                     &writes,
                 )
                 .unwrap();
-            let owner = actor.attachments.values().next().unwrap().id.clone();
-            let events = actor.attachments.values().next().unwrap().events.clone();
+            let owner = actor.sole_attachment().id.clone();
+            let events = actor.sole_attachment().events.clone();
             let startup = json!({"jsonrpc":"2.0","id":76,"method":method,"params":{
                 "sessionId":"resident",
                 "mcpServers":[{"name":"remote","type":"http","url":"https://example.com/mcp","headers":[]}]
@@ -2034,7 +2046,7 @@ fn resident_nonempty_mcp_rejected_without_replacing_controller() {
             let error = actor.command(request, &writes).unwrap_err();
             assert_eq!(error.0, StatusCode::CONFLICT);
             assert!(error.1.contains("_kit/session/update_mcp"));
-            let attachment = actor.attachments.values().next().unwrap();
+            let attachment = actor.sole_attachment();
             assert_eq!(attachment.id, owner);
             assert_eq!(attachment.live, via_attach);
             assert_eq!(attachment.events, events);
@@ -2078,7 +2090,7 @@ fn direct_mcp_update_keeps_owner_and_returns_extension_response() {
                 json!({"jsonrpc":"2.0","id":update["id"],"result":{}})
             };
             actor.output(response);
-            let attachment = actor.attachments.values().next().unwrap();
+            let attachment = actor.sole_attachment();
             assert_eq!(attachment.id, owner);
             assert!(attachment.live);
             let response = &attachment.events.back().unwrap().1;

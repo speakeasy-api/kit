@@ -795,10 +795,16 @@ async fn handle(
                     if rows.is_empty()
                         && let Some(root) = owner.as_ref().or_else(|| roots.first())
                     {
+                        let restorable = owner.is_some()
+                            || crate::session::belongs_to_workspace(root, &id)
+                                .map_err(Failure::bad)?;
                         rows.push(object([
                             ("session", id.into()),
                             ("root", root.to_string_lossy().into_owned().into()),
-                            ("state", "new".into()),
+                            (
+                                "state",
+                                if restorable { "restorable" } else { "new" }.into(),
+                            ),
                         ]));
                     }
                     return Ok::<_, Failure>(rows);
@@ -886,6 +892,10 @@ async fn handle(
                         if owner != root {
                             return Err(Failure::root("session belongs to another project"));
                         }
+                        restore = true;
+                    } else if crate::session::belongs_to_workspace(&root, &id)
+                        .map_err(Failure::bad)?
+                    {
                         restore = true;
                     }
                 } else {
@@ -1390,7 +1400,7 @@ impl Actor {
             }
         }
         // Cancel any pending relayed requests for live targets when the child exits.
-        let cancelled_relays = self.cancel_all_relayed_client_requests();
+        self.cancel_all_relayed_client_requests();
         // EOF permits ACP's normal session cleanup to release transcript locks.
         // Abort the writer (including a stalled write) to close stdin, then drain
         // stdout concurrently with waiting: final notifications must not fill a
@@ -1416,10 +1426,8 @@ impl Actor {
                             continue;
                         }
                         let poll = matches!(command.request, Request::Poll { .. });
-                        let has_exit_drain = poll
-                            && !stopping
-                            && cancelled_relays
-                            && self.has_queued_attachment_events();
+                        let has_exit_drain =
+                            poll && !stopping && self.has_queued_relay_cancellations();
                         let result = if self.closed {
                             self.command(command.request, &writes)
                         } else if has_exit_drain {
@@ -1463,9 +1471,10 @@ impl Actor {
                 }
             };
             let _ = tokio::time::timeout(LEASE, drain).await;
-        } else if !stopping && cancelled_relays && self.has_queued_attachment_events() {
+        } else if !stopping && self.has_queued_relay_cancellations() {
             // Briefly drain queued terminal notifications (such as $/cancel_request
-            // for relayed requests) before reporting child exit to live attachments.
+            // for relayed requests, including cancellations queued before child exit)
+            // before reporting child exit to live attachments.
             let drain = async {
                 while let Some(command) = commands.recv().await {
                     if matches!(command.request, Request::Shutdown) {
@@ -1473,7 +1482,7 @@ impl Actor {
                     }
                     let result = self.drain_exited(command.request);
                     let _ = command.reply.send(result);
-                    if !self.has_queued_attachment_events() {
+                    if !self.has_queued_relay_cancellations() {
                         break;
                     }
                 }
@@ -1502,8 +1511,13 @@ impl Actor {
             .map(|a| a.id.clone())
             .collect()
     }
-    fn has_queued_attachment_events(&self) -> bool {
-        self.attachments.values().any(|a| !a.events.is_empty())
+    fn has_queued_relay_cancellations(&self) -> bool {
+        self.attachments.values().any(|a| {
+            !a.overflowed
+                && a.events
+                    .iter()
+                    .any(|(_, m)| m["method"] == "$/cancel_request")
+        })
     }
     fn active_attachment(&self, attachment_id: &str) -> Option<&Attachment> {
         self.attachments
@@ -1807,16 +1821,14 @@ impl Actor {
             (a, b) => a.or(b),
         }
     }
-    fn cancel_all_relayed_client_requests(&mut self) -> bool {
+    fn cancel_all_relayed_client_requests(&mut self) {
         let drained = std::mem::take(&mut self.client_requests);
-        let mut notified = false;
         for (relay_id, req) in drained {
             let cancel = cancel_request_message(Value::String(relay_id));
             for target in req.targets {
-                notified |= self.push_to_attachment(&target, cancel.clone());
+                self.push_to_attachment(&target, cancel.clone());
             }
         }
-        notified
     }
     fn relay_client_request(
         &mut self,
@@ -1850,6 +1862,29 @@ impl Actor {
             ("method", method.clone().into()),
             ("params", params.clone()),
         ]);
+        if relayed.to_string().len() > MAX_HTTP_FRAME {
+            return Some(object([
+                ("jsonrpc", "2.0".into()),
+                ("id", child_id),
+                (
+                    "error",
+                    object([
+                        ("code", (-32603).into()),
+                        (
+                            "message",
+                            "relayed client request exceeds HTTP frame limit".into(),
+                        ),
+                        (
+                            "data",
+                            object([
+                                ("reason", "frame_too_large".into()),
+                                ("method", method.into()),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ]));
+        }
         let mut delivered = HashSet::new();
         for target in live_targets {
             if self.push_to_attachment(&target, relayed.clone()) {
@@ -2215,12 +2250,18 @@ impl Actor {
             let max_events = MAX_QUEUE.saturating_sub(snapshots.len() + 1 + reserved_events);
             let max_bytes = MAX_REPLAY.saturating_sub(tail_bytes.saturating_add(reserved_bytes));
             let mut replay_bytes: usize = replay_events.iter().map(|m| m.to_string().len()).sum();
-            while replay_events.len() > max_events
-                || replay_bytes > max_bytes
-                || replay_events
-                    .front()
-                    .is_some_and(|m| m.to_string().len() > MAX_HTTP_FRAME)
+            if let Some(last_oversized) = replay_events
+                .iter()
+                .rposition(|m| m.to_string().len() > MAX_HTTP_FRAME)
             {
+                for _ in 0..=last_oversized {
+                    if let Some(dropped) = replay_events.pop_front() {
+                        replay_bytes = replay_bytes.saturating_sub(dropped.to_string().len());
+                    }
+                }
+                replay_truncated = true;
+            }
+            while replay_events.len() > max_events || replay_bytes > max_bytes {
                 let Some(dropped) = replay_events.pop_front() else {
                     break;
                 };
@@ -3171,8 +3212,7 @@ fn has_nonempty_mcp_servers(message: &Value) -> bool {
 
 fn is_client_response(message: &Value) -> bool {
     message.get("method").is_none()
-        && (message.get("result").is_some_and(|v| !v.is_null())
-            || message.get("error").is_some_and(Value::is_object))
+        && (message.get("result").is_some() || message.get("error").is_some_and(Value::is_object))
 }
 
 fn declares_form_elicitation(client_caps: Option<&Value>) -> bool {
@@ -3256,7 +3296,7 @@ fn incoming_transport_closed_reply(child_id: Value, method: &str) -> Value {
 fn resolve_pinned_owner(roots: &[PathBuf], id: &str) -> Result<Option<PathBuf>, Failure> {
     let mut owners = Vec::new();
     for root in roots {
-        if crate::session::belongs_to_workspace(root, id).map_err(Failure::bad)? {
+        if crate::session::belongs_to_workspace_bound(root, id).map_err(Failure::bad)? {
             owners.push(root.clone());
         }
     }

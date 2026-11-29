@@ -371,6 +371,15 @@ impl Connection {
                     };
                     if let Some(root) = resident_root {
                         root
+                    } else if let Some(pinned_id) = pinned {
+                        let roots = self.gateway.roots.clone();
+                        let pinned_id = pinned_id.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            super::resolve_pinned_owner(&roots, &pinned_id)
+                        })
+                        .await
+                        .map_err(|_| Failure::unavailable("catalog task failed"))??
+                        .ok_or_else(|| Failure::bad("cwd required"))?
                     } else {
                         let catalog = self.operation(Request::List).await?;
                         catalog["sessions"]
@@ -1142,7 +1151,7 @@ mod tests {
                 session: session.into(),
                 attachment: attached["attachment"].as_str().unwrap().into(),
                 entry: Entry { root: actor.root.clone(), sender, stopped },
-                cursor: actor.attachments.values().next().unwrap().next,
+                cursor: actor.sole_attachment().next,
                 closed: false,
                 pending: HashMap::new(),
             });

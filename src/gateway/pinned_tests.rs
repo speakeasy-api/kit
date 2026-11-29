@@ -34,12 +34,28 @@ impl PinnedHarness {
 
     async fn with_mode(pinned_session: Option<String>, client_request_timeout: Duration) -> Self {
         let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        Self::with_roots(
+            directory,
+            vec![root],
+            pinned_session,
+            client_request_timeout,
+        )
+        .await
+    }
+
+    async fn with_roots(
+        directory: TempDir,
+        roots: Vec<PathBuf>,
+        pinned_session: Option<String>,
+        client_request_timeout: Duration,
+    ) -> Self {
         let token = directory.path().join("token");
         std::fs::write(&token, "pinned-secret").unwrap();
         let gateway = Arc::new(Gateway {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
-            roots: vec![directory.path().canonicalize().unwrap()],
+            roots,
             pinned_session,
             client_request_timeout,
             sessions: Mutex::new(HashMap::new()),
@@ -60,6 +76,11 @@ impl PinnedHarness {
     }
 
     async fn child_source(&self, id: &str, source: &str, args: &[String]) {
+        self.child_source_in(id, self.gateway.roots[0].clone(), source, args)
+            .await;
+    }
+
+    async fn child_source_in(&self, id: &str, root: PathBuf, source: &str, args: &[String]) {
         let child = tokio::process::Command::new("python3")
             .args(["-u", "-c", source])
             .args(args)
@@ -71,7 +92,7 @@ impl PinnedHarness {
             .unwrap();
         let actor = Actor::new(
             id.to_owned(),
-            self.gateway.roots[0].clone(),
+            root.clone(),
             false,
             self.gateway.pinned_session.is_some(),
             self.gateway.client_request_timeout,
@@ -85,7 +106,7 @@ impl PinnedHarness {
         self.gateway.sessions.lock().await.insert(
             id.to_owned(),
             Entry {
-                root: self.gateway.roots[0].clone(),
+                root,
                 sender,
                 stopped,
             },
@@ -2692,9 +2713,15 @@ fn pinned_reply_dropped_when_sender_detached_never_leaks_to_other_attachment() {
 #[tokio::test]
 async fn pinned_real_actor_http_overflow_isolates_slow_client_while_fast_client_continues() {
     let harness = PinnedHarness::new("pinned-real-ovf", Duration::from_secs(60)).await;
+    // Emit a single child response to client 1's request whose raw stdout line fits within
+    // MAX_REPLAY (8 MiB), but whose remapped client request id pushes the queued frame over
+    // MAX_REPLAY. That deterministically triggers `RetireMode::Overflow` on client 1's actor
+    // queue in one atomic step without racing the 25 ms poll tick or the SDK's 4 MiB HTTP
+    // egress cap, while leaving client 2 completely unaffected.
     let source = r#"
 import sys, json
 def emit(v): print(json.dumps(v), flush=True)
+MAX_REPLAY = 8 * 1024 * 1024
 for line in sys.stdin:
     req = json.loads(line)
     m = req['method']
@@ -2702,20 +2729,23 @@ for line in sys.stdin:
         emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
     elif m in ('session/new', 'session/resume'):
         emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'pinned-real-ovf','configOptions':[]}})
-    elif m == 'session/prompt':
-        pad = 'z' * (32 * 1024)
-        for j in range(40):
-            emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'pinned-real-ovf','update':{'sessionUpdate':'notice','message':f'{req["id"]}:{j}:{pad}'}}})
-        emit({'jsonrpc':'2.0','id':req['id'],'result':{'stopReason':'end_turn'}})
     elif m == 'kit/session/status':
-        emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
+        if req['params'].get('hold'):
+            continue
+        if req['params'].get('overflow'):
+            shell = json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pad':''}}, separators=(',',':'))
+            pad_len = MAX_REPLAY - len(shell) - 16
+            out = json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'pad':'z' * pad_len}}, separators=(',',':'))
+            sys.stdout.write(out + '\n')
+            sys.stdout.flush()
+        else:
+            emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
     elif 'id' in req:
         emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
 "#;
     harness.child_source("pinned-real-ovf", source, &[]).await;
 
-    // Client 1 (slow): attaches and then does NOT read its session stream during the flood!
-    let c1 = harness.connect("slow").await;
+    let c1 = harness.connect("overflower").await;
     let mut s1 = c1.open_session_stream("pinned-real-ovf").await;
     assert_eq!(
         c1.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-real-ovf"}}))
@@ -2724,10 +2754,7 @@ for line in sys.stdin:
     );
     let _ = s1.next_matching(|e| e["id"] == 1).await;
 
-    // Client 2 (fast): attaches and actively drains each paced round (~1.28 MiB / 40 frames per
-    // round, well within SDK egress bounds for c2, while accumulating > 15 MiB for unread c1 so
-    // c1 saturates its 4 MiB SDK egress and then overflows its 8 MiB actor queue!).
-    let c2 = harness.connect("fast").await;
+    let c2 = harness.connect("healthy").await;
     let mut s2 = c2.open_session_stream("pinned-real-ovf").await;
     assert_eq!(
         c2.post(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"pinned-real-ovf"}}))
@@ -2736,42 +2763,22 @@ for line in sys.stdin:
     );
     let _ = s2.next_matching(|e| e["id"] == 2).await;
 
-    const ROUNDS: usize = 12;
-    for round in 0..ROUNDS {
-        let req_id = format!("burst-{round}");
-        assert_eq!(
-            c2.post(json!({"jsonrpc":"2.0","id":req_id,"method":"session/prompt","params":{"sessionId":"pinned-real-ovf","prompt":[{"type":"text","text":"flood"}]}}))
-                .await,
-            StatusCode::ACCEPTED
-        );
-        let mut notices = 0usize;
-        let mut saw_reply = false;
-        while !saw_reply || notices < 40 {
-            let ev = tokio::time::timeout(Duration::from_secs(15), s2.next_event())
-                .await
-                .unwrap()
-                .expect("fast client stream must stay open");
-            if ev["params"]["update"]["sessionUpdate"] == "notice" {
-                notices += 1;
-            }
-            if ev["id"] == req_id {
-                saw_reply = true;
-            }
-        }
-    }
-
-    // Client 2 continues working normally after slow Client 1 overflowed.
+    // Submit a held request on c1 so we also verify pending request settlement on queue_overflow.
     assert_eq!(
-        c2.post(json!({"jsonrpc":"2.0","id":"after-burst","method":"kit/session/status","params":{"sessionId":"pinned-real-ovf"}}))
+        c1.post(json!({"jsonrpc":"2.0","id":"still-pending","method":"kit/session/status","params":{"sessionId":"pinned-real-ovf","hold":true}}))
             .await,
         StatusCode::ACCEPTED
     );
-    let status = s2.next_matching(|e| e["id"] == "after-burst").await;
-    assert_eq!(status["result"]["settled"], true);
+    // Trigger deterministic actor-queue overflow for c1 alone via a long client request id.
+    let long_id = "o".repeat(256);
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":long_id,"method":"kit/session/status","params":{"sessionId":"pinned-real-ovf","overflow":true}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
 
-    // Now drain slow Client 1's stream: it must receive `_gateway_controller` with `queue_overflow`
-    // and close cleanly without having disrupted Client 2!
     let mut saw_overflow_notice = false;
+    let mut saw_pending_overflow_error = false;
     let mut ended_cleanly = false;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     while tokio::time::Instant::now() < deadline {
@@ -2782,6 +2789,10 @@ for line in sys.stdin:
                 {
                     saw_overflow_notice = true;
                 }
+                if ev["id"] == "still-pending" && ev["error"]["data"]["reason"] == "queue_overflow"
+                {
+                    saw_pending_overflow_error = true;
+                }
             }
             Ok(None) => {
                 ended_cleanly = true;
@@ -2791,9 +2802,18 @@ for line in sys.stdin:
         }
     }
     assert!(
-        ended_cleanly && saw_overflow_notice,
-        "overflowed slow client stream must emit queue_overflow notice and close cleanly (ended={ended_cleanly}, notice={saw_overflow_notice})"
+        ended_cleanly && saw_overflow_notice && saw_pending_overflow_error,
+        "overflowed client stream must emit queue_overflow notice + pending errors and close cleanly (ended={ended_cleanly}, notice={saw_overflow_notice}, err={saw_pending_overflow_error})"
     );
+
+    // Client 2 continues working normally after Client 1 overflowed.
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":"after-burst","method":"kit/session/status","params":{"sessionId":"pinned-real-ovf"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let status = s2.next_matching(|e| e["id"] == "after-burst").await;
+    assert_eq!(status["result"]["settled"], true);
 
     let _ = c1.delete().await;
     let _ = c2.delete().await;
@@ -4299,7 +4319,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
     let (writes, mut child_rx) = mpsc::channel(8);
 
     // Attach initial controller so updates & relays have a live target.
-    let c1 = actor
+    let _c1 = actor
         .command(
             Request::Attach {
                 session: "def-replay".into(),
@@ -4370,7 +4390,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
     );
 
     // 2. `_kit_message` in default mode replays inclusively from u-1 and rejects unknown with -32602.
-    let _c3 = actor
+    let c3 = actor
         .command(
             Request::Attach {
                 session: "def-replay".into(),
@@ -4383,12 +4403,12 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
             },
             &writes,
         )
-        .unwrap();
-    let events_msg: Vec<Value> = actor
-        .attachments
-        .values()
-        .next()
+        .unwrap()["attachment"]
+        .as_str()
         .unwrap()
+        .to_owned();
+    let events_msg: Vec<Value> = actor
+        .sole_attachment()
         .events
         .iter()
         .map(|(_, m)| m.clone())
@@ -4416,7 +4436,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
         .unwrap_err();
     assert_eq!(bad_cursor.jsonrpc_code(), -32602);
     // Failed cursor preserves current controller!
-    assert_ne!(actor.attachments.values().next().unwrap().id, c1);
+    assert_eq!(actor.sole_attachment().id, c3);
 
     // 3. Exact full complete journal + pending relayed request succeeds with ReplayMode::Start in default mode!
     let mut full_actor = default_actor("def-full-start", Duration::from_secs(60));
@@ -4443,7 +4463,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
             "params": {"sessionId": "def-full-start", "update": {"sessionUpdate": "notice", "message": format!("d-{i}")}}
         }));
         if i % 64 == 0 {
-            let cur = full_actor.attachments.values().next().unwrap().next;
+            let cur = full_actor.sole_attachment().next;
             let _ = full_actor.command(
                 Request::Poll {
                     session: "def-full-start".into(),
@@ -4481,10 +4501,7 @@ fn default_mode_replay_cursors_current_turn_truncation_kit_message_and_full_star
         .as_str()
         .unwrap()
         .to_owned();
-    assert_eq!(
-        full_actor.attachments.values().next().unwrap().events.len(),
-        MAX_QUEUE + 1
-    );
+    assert_eq!(full_actor.sole_attachment().events.len(), MAX_QUEUE + 1);
     assert_eq!(
         full_actor
             .attachments
@@ -4924,6 +4941,8 @@ for line in sys.stdin:
             r2 = json.loads(line2)
             if 'method' not in r2 and isinstance(r2.get('id'), str) and r2['id'].startswith('cap-'):
                 rejections.append((r2['id'], r2.get('error', {}).get('code')))
+                if len(rejections) == 2:
+                    emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':'pinned-sat','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'rejections-ready'}}}})
             elif r2.get('method') == 'kit/session/status':
                 emit({'jsonrpc':'2.0','id':r2['id'],'result':{'rejections':rejections}})
             elif 'id' in r2:
@@ -4970,13 +4989,17 @@ for line in sys.stdin:
         .get("pinned-sat")
         .cloned()
         .unwrap();
-    let actor_call = |request: Request| {
+    let actor_try_call = |request: Request| {
         let sender = entry.sender.clone();
         async move {
             let (reply, rx) = oneshot::channel();
             sender.send(Envelope { request, reply }).await.unwrap();
-            rx.await.unwrap().unwrap()
+            rx.await.unwrap()
         }
+    };
+    let actor_call = |request: Request| {
+        let fut = actor_try_call(request);
+        async move { fut.await.unwrap() }
     };
     let filler = actor_call(Request::Attach {
         session: "pinned-sat".into(),
@@ -4989,7 +5012,15 @@ for line in sys.stdin:
         .as_str()
         .unwrap()
         .to_owned();
-    let big = "p".repeat(256 * 1024);
+    // Deterministically saturate the 16-slot `writes` channel without a fixed sleep:
+    // 1) Prompt 0 (512 KiB, well above the OS pipe buffer while child is parked at `gate`)
+    //    is enqueued first.
+    // 2) Enqueueing prompts 1..=16 (17 accepted messages total for a 16-slot channel)
+    //    cannot complete until the writer task has popped prompt 0 and blocked inside
+    //    `write_all`. If prompt 16 momentarily sees `unavailable` before the writer pops
+    //    prompt 0, yield and retry until all 16 slots are filled.
+    // 3) Probe prompt 17 MUST fail with `unavailable`, proving `writes` is full.
+    let big = "p".repeat(512 * 1024);
     let _ = actor_call(Request::Send {
         session: "pinned-sat".into(),
         attachment: filler.clone(),
@@ -5002,21 +5033,47 @@ for line in sys.stdin:
         charge: None,
     })
     .await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    for i in 1..=16 {
-        let _ = actor_call(Request::Send {
-            session: "pinned-sat".into(),
-            attachment: filler.clone(),
-            message: json!({
-                "jsonrpc": "2.0",
-                "id": 200 + i,
-                "method": "session/prompt",
-                "params": {"sessionId": "pinned-sat", "delivery": "queue", "prompt": [{"type": "text", "text": format!("fill-{i}")}]}
-            }),
-            charge: None,
-        })
-        .await;
-    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for i in 1..=16 {
+            loop {
+                match actor_try_call(Request::Send {
+                    session: "pinned-sat".into(),
+                    attachment: filler.clone(),
+                    message: json!({
+                        "jsonrpc": "2.0",
+                        "id": 200 + i,
+                        "method": "session/prompt",
+                        "params": {"sessionId": "pinned-sat", "delivery": "queue", "prompt": [{"type": "text", "text": format!("fill-{i}")}]}
+                    }),
+                    charge: None,
+                })
+                .await
+                {
+                    Ok(_) => break,
+                    Err(err) if err.0 == StatusCode::SERVICE_UNAVAILABLE => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(err) => panic!("unexpected filler send error: {err:?}"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("writer task should pop prompt 0 and allow all 16 channel slots to fill");
+    let full = actor_try_call(Request::Send {
+        session: "pinned-sat".into(),
+        attachment: filler.clone(),
+        message: json!({
+            "jsonrpc": "2.0",
+            "id": 217,
+            "method": "session/prompt",
+            "params": {"sessionId": "pinned-sat", "delivery": "queue", "prompt": [{"type": "text", "text": "probe-full"}]}
+        }),
+        charge: None,
+    })
+    .await
+    .expect_err("17th queued prompt must fail when writes channel is saturated");
+    assert_eq!(full.0, StatusCode::SERVICE_UNAVAILABLE);
     let _ = actor_call(Request::Detach {
         session: "pinned-sat".into(),
         attachment: filler,
@@ -5035,6 +5092,12 @@ for line in sys.stdin:
     sock.write_all(b"R").await.unwrap();
     let trigger_done = s1.next_matching(|e| e["id"] == 100).await;
     assert_eq!(trigger_done["result"]["settled"], true);
+    let _ = s1
+        .next_matching(|e| {
+            e["method"] == "session/update"
+                && e["params"]["update"]["content"]["text"] == "rejections-ready"
+        })
+        .await;
 
     // Ask the still-living child for the rejections it received (after draining the queued prompts).
     assert_eq!(
@@ -6163,4 +6226,680 @@ for line in sys.stdin:
 
     let _ = c1.delete().await;
     let _ = c2.delete().await;
+}
+
+#[test]
+fn current_turn_replay_trims_past_oversized_interior_update() {
+    let mut actor = pinned_actor("oversized-interior", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "oversized-interior", "configOptions": []}));
+    let (writes, _rx) = mpsc::channel(8);
+
+    // Build a turn that fits the 8 MiB aggregate budget and starts with a small update,
+    // has a >1 MiB interior update, and ends with a small usable tail update.
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "oversized-interior", "update": {"sessionUpdate": "state_update", "state": "running"}}
+    }));
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "oversized-interior", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "before-oversized"}}}
+    }));
+    let oversized = "x".repeat(MAX_HTTP_FRAME + 1024);
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "oversized-interior", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": oversized}}}
+    }));
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "oversized-interior", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "after-oversized"}}}
+    }));
+
+    let c1 = actor
+        .command(
+            Request::Attach {
+                session: "oversized-interior".into(),
+                replay: ReplayMode::CurrentTurn,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"oversized-interior"}})),
+                elicitation_form: true,
+            },
+            &writes,
+        )
+        .expect("current-turn replay must trim past an oversized interior update")
+        ["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let events: Vec<Value> = actor.attachments[&c1]
+        .events
+        .iter()
+        .map(|(_, m)| m.clone())
+        .collect();
+    assert!(
+        events.iter().all(|m| m.to_string().len() <= MAX_HTTP_FRAME),
+        "every replayed frame must fit within MAX_HTTP_FRAME"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|m| m["params"]["update"]["content"]["text"] == "before-oversized"),
+        "updates before the oversized interior frame must be trimmed"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|m| m["params"]["update"]["content"]["text"] == "after-oversized"),
+        "usable tail after the oversized interior frame must be preserved"
+    );
+    let startup_reply = events.iter().find(|m| m["id"] == 1).unwrap();
+    assert_eq!(
+        startup_reply["result"]["_meta"]["kit/gateway"]["replayTruncated"],
+        true
+    );
+}
+
+#[tokio::test]
+async fn expired_relay_cancellation_drains_when_child_exits_before_next_poll() {
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gate_port = gate.local_addr().unwrap().port();
+    let source = r#"
+import sys, json, socket
+gate_port = int(sys.argv[1])
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        if req.get('id') == 'ask-exp':
+            s = socket.create_connection(('127.0.0.1', gate_port))
+            s.close()
+            sys.exit(0)
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'exp-exit','configOptions':[]}})
+    elif m == 'session/prompt':
+        emit({'jsonrpc':'2.0','id':'ask-exp','method':'elicitation/create','params':{'sessionId':'exp-exit','mode':'form','message':'hurry'}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    let child = tokio::process::Command::new("python3")
+        .args(["-u", "-c", source, &gate_port.to_string()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let actor = Actor::new(
+        "exp-exit".into(),
+        dir.path().canonicalize().unwrap(),
+        false,
+        true,
+        Duration::from_millis(150),
+    );
+    let (sender, receiver) = mpsc::channel(32);
+    let actor_task = tokio::spawn(async move {
+        actor.run(child, receiver).await;
+    });
+    let call = |request: Request| {
+        let sender = sender.clone();
+        async move {
+            let (reply, rx) = oneshot::channel();
+            sender.send(Envelope { request, reply }).await.unwrap();
+            rx.await.unwrap()
+        }
+    };
+
+    let att = call(Request::Attach {
+        session: "exp-exit".into(),
+        replay: ReplayMode::None,
+        replace: false,
+        startup: None,
+        elicitation_form: true,
+    })
+    .await
+    .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    call(Request::Send {
+        session: "exp-exit".into(),
+        attachment: att.clone(),
+        message: json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":2,"capabilities":{"elicitation":{"form":{}}}}}),
+        charge: None,
+    })
+    .await
+    .unwrap();
+    call(Request::Send {
+        session: "exp-exit".into(),
+        attachment: att.clone(),
+        message: json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd": dir.path()}}),
+        charge: None,
+    })
+    .await
+    .unwrap();
+
+    // Poll until startup completes, then send prompt and poll until elicitation/create arrives.
+    let mut cursor = 0u64;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = call(Request::Poll {
+                session: "exp-exit".into(),
+                attachment: att.clone(),
+                cursor,
+            })
+            .await
+            .unwrap();
+            let mut started = false;
+            for ev in res["events"].as_array().unwrap() {
+                cursor = ev["cursor"].as_u64().unwrap();
+                if ev["message"]["id"] == 2 {
+                    started = true;
+                }
+            }
+            if started {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    call(Request::Send {
+        session: "exp-exit".into(),
+        attachment: att.clone(),
+        message: json!({"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":"exp-exit","prompt":[{"type":"text","text":"ask"}]}}),
+        charge: None,
+    })
+    .await
+    .unwrap();
+    let relay_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = call(Request::Poll {
+                session: "exp-exit".into(),
+                attachment: att.clone(),
+                cursor,
+            })
+            .await
+            .unwrap();
+            for ev in res["events"].as_array().unwrap() {
+                cursor = ev["cursor"].as_u64().unwrap();
+                if ev["message"]["method"] == "elicitation/create" {
+                    return ev["message"]["id"].as_str().unwrap().to_owned();
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Wait for the relay to expire AND the child to receive -32603 and exit BEFORE we poll again.
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut eof = Vec::new();
+    tokio::io::AsyncReadExt::read_to_end(&mut sock, &mut eof)
+        .await
+        .unwrap();
+
+    // Deterministically wait until the actor has left its main loop (child exit observed)
+    // before polling for the queued $/cancel_request.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut probe_id = 500u64;
+        loop {
+            probe_id += 1;
+            match call(Request::Send {
+                session: "exp-exit".into(),
+                attachment: att.clone(),
+                message: json!({"jsonrpc":"2.0","id":probe_id,"method":"kit/session/status","params":{"sessionId":"exp-exit"}}),
+                charge: None,
+            })
+            .await
+            {
+                Err(err) if err.0 == StatusCode::SERVICE_UNAVAILABLE => break,
+                Ok(_) => tokio::time::sleep(Duration::from_millis(10)).await,
+                Err(err) => panic!("unexpected probe error: {err:?}"),
+            }
+        }
+    })
+    .await
+    .expect("actor should observe child exit");
+
+    // Poll MUST still receive the queued $/cancel_request from the post-exit drain even though
+    // the relay expired before child exit.
+    let saw_cancel = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let res = call(Request::Poll {
+                session: "exp-exit".into(),
+                attachment: att.clone(),
+                cursor,
+            })
+            .await
+            .expect("queued $/cancel_request must drain after child exit");
+            for ev in res["events"].as_array().unwrap() {
+                cursor = ev["cursor"].as_u64().unwrap();
+                if ev["message"]["method"] == "$/cancel_request"
+                    && ev["message"]["params"]["requestId"] == relay_id
+                {
+                    return true;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(saw_cancel);
+
+    // Acknowledge the cancellation cursor -> next poll reports child exit and actor finishes cleanly.
+    let err = call(Request::Poll {
+        session: "exp-exit".into(),
+        attachment: att,
+        cursor,
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.0, StatusCode::SERVICE_UNAVAILABLE);
+    tokio::time::timeout(Duration::from_secs(5), actor_task)
+        .await
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
+async fn pinned_unbound_legacy_global_transcript_does_not_cause_false_multi_owner_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("first");
+    let second = dir.path().join("second");
+    std::fs::create_dir_all(&first).unwrap();
+    std::fs::create_dir_all(&second).unwrap();
+    let first = first.canonicalize().unwrap();
+    let second = second.canonicalize().unwrap();
+
+    let session_id = format!("pinned-legacy-{}", crate::session::new_id());
+    let home = std::env::var_os("HOME").expect("HOME set by test harness");
+    let global_dir = PathBuf::from(home).join(".kit/sessions");
+    std::fs::create_dir_all(&global_dir).unwrap();
+    let global_transcript = global_dir.join(format!("{session_id}.jsonl"));
+    struct CleanupFile(PathBuf);
+    impl Drop for CleanupFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = CleanupFile(global_transcript.clone());
+
+    let legacy_record = json!({
+        "schema_version": 2,
+        "session_id": session_id,
+        "generation": 1,
+        "item": agentkit_core::Item::text(agentkit_core::ItemKind::System, "legacy global"),
+    });
+    std::fs::write(&global_transcript, format!("{legacy_record}\n")).unwrap();
+
+    let harness = PinnedHarness::with_roots(
+        dir,
+        vec![first.clone(), second.clone()],
+        Some(session_id.clone()),
+        Duration::from_secs(60),
+    )
+    .await;
+
+    // 1. Unbound global transcript alone MUST NOT report multiple approved projects!
+    assert_eq!(
+        resolve_pinned_owner(&[first.clone(), second.clone()], &session_id).unwrap(),
+        None
+    );
+    let listed = handle(State(harness.gateway.clone()), Json(Request::List))
+        .await
+        .expect("list must succeed with single unbound global transcript")
+        .0;
+    assert_eq!(listed["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["sessions"][0]["session"], session_id);
+    assert_eq!(listed["sessions"][0]["state"], "restorable");
+
+    // 2. Adding a workspace-bound transcript in `first` alongside the unbound global transcript
+    //    MUST resolve cleanly to `first` (not a multi-owner conflict).
+    let first_local = first.join(".kit/sessions");
+    std::fs::create_dir_all(&first_local).unwrap();
+    std::fs::write(
+        first_local.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_pinned_owner(&[first.clone(), second.clone()], &session_id).unwrap(),
+        Some(first.clone())
+    );
+    let listed_bound = handle(State(harness.gateway.clone()), Json(Request::List))
+        .await
+        .expect("list must resolve to sole bound workspace owner")
+        .0;
+    assert_eq!(
+        listed_bound["sessions"][0]["root"],
+        first.to_string_lossy().as_ref()
+    );
+    assert_eq!(listed_bound["sessions"][0]["state"], "restorable");
+
+    let wrong_root = handle(
+        State(harness.gateway.clone()),
+        Json(Request::Create {
+            root: second.clone(),
+            session: Some(session_id.clone()),
+            force: false,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wrong_root.2, "root_denied");
+
+    // 3. Adding a second distinct workspace-bound transcript in `second` MUST fail with conflict.
+    let second_local = second.join(".kit/sessions");
+    std::fs::create_dir_all(&second_local).unwrap();
+    std::fs::write(
+        second_local.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+    let conflict = resolve_pinned_owner(&[first, second], &session_id).unwrap_err();
+    assert_eq!(conflict.0, StatusCode::CONFLICT);
+}
+
+#[tokio::test]
+async fn pinned_multi_root_requires_explicit_cwd_before_first_creation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root1 = dir.path().join("proj-a");
+    let root2 = dir.path().join("proj-b");
+    std::fs::create_dir_all(&root1).unwrap();
+    std::fs::create_dir_all(&root2).unwrap();
+    let root1 = root1.canonicalize().unwrap();
+    let root2 = root2.canonicalize().unwrap();
+
+    let harness = PinnedHarness::with_roots(
+        dir,
+        vec![root1.clone(), root2.clone()],
+        Some("multi-pin".into()),
+        Duration::from_secs(60),
+    )
+    .await;
+
+    let mut c1 = harness.connect("client-1").await;
+    // Before the pinned session exists in any project, omitting cwd MUST fail with "cwd required"
+    // rather than silently creating in roots[0] from the synthetic state="new" discovery row.
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":10,"method":"session/new","params":{}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let new_err = c1.conn_stream.next_matching(|e| e["id"] == 10).await;
+    assert_eq!(new_err["error"]["data"]["reason"], "protocol");
+    assert!(
+        new_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cwd required"),
+        "unexpected error: {new_err}"
+    );
+
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":11,"method":"session/resume","params":{"sessionId":"multi-pin"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let resume_err = c1.conn_stream.next_matching(|e| e["id"] == 11).await;
+    assert_eq!(resume_err["error"]["data"]["reason"], "protocol");
+    assert!(
+        resume_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cwd required"),
+        "unexpected error: {resume_err}"
+    );
+
+    // Once resident in root2, omitting cwd attaches to root2, and passing root1 is rejected.
+    let source = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get('method')
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'multi-pin','configOptions':[]}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness
+        .child_source_in("multi-pin", root2.clone(), source, &[])
+        .await;
+
+    let _s1 = c1.open_session_stream("multi-pin").await;
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":12,"method":"session/new","params":{}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let ok = c1.conn_stream.next_matching(|e| e["id"] == 12).await;
+    assert_eq!(ok["result"]["sessionId"], "multi-pin");
+
+    let mut c2 = harness.connect("client-2").await;
+    assert_eq!(
+        c2.post(json!({"jsonrpc":"2.0","id":13,"method":"session/resume","params":{"sessionId":"multi-pin","cwd": root1}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let wrong_cwd = c2.conn_stream.next_matching(|e| e["id"] == 13).await;
+    assert_eq!(wrong_cwd["error"]["data"]["reason"], "root_denied");
+
+    let _ = c1.delete().await;
+    let _ = c2.delete().await;
+}
+
+#[tokio::test]
+async fn oversized_relayed_request_is_rejected_before_enqueueing_and_keeps_connection_alive() {
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source_a = r#"
+import sys, json
+prompt_req = None
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        if req.get('id') == 'ask-huge' and prompt_req:
+            emit({'jsonrpc':'2.0','id':prompt_req['id'],'result':{'err': req.get('error')}})
+            prompt_req = None
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'ov-a','configOptions':[]}})
+    elif m == 'session/prompt':
+        prompt_req = req
+        emit({'jsonrpc':'2.0','id':'ask-huge','method':'elicitation/create','params':{'sessionId':'ov-a','mode':'form','message':'x' * (1024 * 1024 + 1024)}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    let source_b = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get('method')
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'ov-b','configOptions':[]}})
+    elif m == 'session/prompt':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'ok': True}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness.child_source("ov-a", source_a, &[]).await;
+    harness.child_source("ov-b", source_b, &[]).await;
+
+    let conn = harness
+        .connect_with_capabilities("mux", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut sa = conn.open_session_stream("ov-a").await;
+    let mut sb = conn.open_session_stream("ov-b").await;
+    assert_eq!(
+        conn.post(
+            json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"ov-a"}})
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sa.next_matching(|e| e["id"] == 1).await;
+    assert_eq!(
+        conn.post(
+            json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"ov-b"}})
+        )
+        .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = sb.next_matching(|e| e["id"] == 2).await;
+
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":"p-huge","method":"session/prompt","params":{"sessionId":"ov-a","prompt":[{"type":"text","text":"huge"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let mut saw_elicitation = false;
+    let done_a = sa
+        .next_matching(|e| {
+            if e["method"] == "elicitation/create" {
+                saw_elicitation = true;
+            }
+            e["id"] == "p-huge"
+        })
+        .await;
+    assert!(
+        !saw_elicitation,
+        "oversized relay must never be enqueued to attachments"
+    );
+    assert_eq!(done_a["result"]["err"]["code"], -32603);
+    assert_eq!(done_a["result"]["err"]["data"]["reason"], "frame_too_large");
+
+    // Unrelated session on the same connection remains healthy.
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":"p-b","method":"session/prompt","params":{"sessionId":"ov-b","prompt":[{"type":"text","text":"hi"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let done_b = sb.next_matching(|e| e["id"] == "p-b").await;
+    assert_eq!(done_b["result"]["ok"], true);
+
+    let _ = conn.delete().await;
+}
+
+#[tokio::test]
+async fn null_relay_result_routes_through_response_validation_without_echoing_rpc_error() {
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source = r#"
+import sys, json
+prompt_req = None
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        if req.get('id') == 'ask-null' and prompt_req:
+            emit({'jsonrpc':'2.0','id':prompt_req['id'],'result':{'res': req.get('result'), 'err': req.get('error')}})
+            prompt_req = None
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'null-res','configOptions':[]}})
+    elif m == 'session/prompt':
+        prompt_req = req
+        emit({'jsonrpc':'2.0','id':'ask-null','method':'elicitation/create','params':{'sessionId':'null-res','mode':'form','message':'answer'}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness.child_source("null-res", source, &[]).await;
+
+    let mut conn = harness
+        .connect_with_capabilities("ui", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut stream = conn.open_session_stream("null-res").await;
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"null-res"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = stream.next_matching(|e| e["id"] == 1).await;
+
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":"null-res","prompt":[{"type":"text","text":"go"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let ask = stream
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let relay_id = ask["id"].as_str().unwrap().to_owned();
+
+    // Send explicit `result: null` response -> MUST route through response validation,
+    // resolve promptly toward the child with -32603 invalid_client_response, and NEVER
+    // echo a JSON-RPC error back to the client using relay_id.
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":relay_id,"result":null}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let mut echoed_relay_error = false;
+    let done = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let ev = stream.next_event().await.expect("SSE event");
+            if ev.get("id").and_then(Value::as_str) == Some(relay_id.as_str()) {
+                echoed_relay_error = true;
+            }
+            if ev["id"] == "p1" {
+                break ev;
+            }
+        }
+    })
+    .await
+    .expect("sole-responder null result must resolve promptly rather than waiting for timeout");
+    assert!(
+        !echoed_relay_error,
+        "must not echo a JSON-RPC error back to a response frame"
+    );
+    assert_eq!(done["result"]["err"]["code"], -32603);
+    assert_eq!(
+        done["result"]["err"]["data"]["reason"],
+        "invalid_client_response"
+    );
+
+    // Also verify conn_stream received no JSON-RPC error for relay_id by running a quick session/list.
+    assert_eq!(
+        conn.post(json!({"jsonrpc":"2.0","id":99,"method":"session/list","params":{}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let list_reply = conn
+        .conn_stream
+        .next_matching(|e| {
+            if e.get("id").and_then(Value::as_str) == Some(relay_id.as_str()) {
+                panic!("unexpected JSON-RPC reply to response frame on conn_stream: {e}");
+            }
+            e["id"] == 99
+        })
+        .await;
+    assert!(list_reply["result"]["sessions"].is_array());
+
+    let _ = conn.delete().await;
 }
