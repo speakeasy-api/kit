@@ -1023,3 +1023,194 @@ for line in sys.stdin:
     result.unwrap();
     server_task.abort();
 }
+
+#[tokio::test]
+async fn bundled_bridge_keeps_initialize_and_explicit_attach_retryable_after_request_id_too_large()
+{
+    use super::super::super::{
+        Actor, BearerToken, DEFAULT_CLIENT_REQUEST_TIMEOUT, Entry, Gateway, MAX_HTTP_FRAME,
+        MAX_REQUEST_ID_BYTES, router,
+    };
+    use std::{
+        collections::HashMap,
+        process::Stdio,
+        sync::{Arc, atomic::AtomicBool},
+    };
+    use tokio::sync::{Mutex, watch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut credential = tempfile::NamedTempFile::new().unwrap();
+    writeln!(credential, "test-token").unwrap();
+    let token_path = credential.path().to_owned();
+    let gateway = Arc::new(Gateway {
+        stopping: AtomicBool::new(false),
+        token: BearerToken::load(&token_path).unwrap(),
+        roots: vec![root.clone()],
+        pinned_session: None,
+        client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
+        sessions: Mutex::new(HashMap::new()),
+    });
+
+    let source = r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'bridge-retry','configOptions':[]}})
+    elif m == 'kit/session/status':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    let child = tokio::process::Command::new("python3")
+        .args(["-u", "-c", source])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let actor = Actor::new(
+        "bridge-retry".into(),
+        root.clone(),
+        false,
+        false,
+        DEFAULT_CLIENT_REQUEST_TIMEOUT,
+    );
+    let (actor_tx, actor_rx) = mpsc::channel(32);
+    let (completion, stopped) = watch::channel(());
+    tokio::spawn(async move {
+        actor.run(child, actor_rx).await;
+        drop(completion);
+    });
+    gateway.sessions.lock().await.insert(
+        "bridge-retry".into(),
+        Entry {
+            root: root.clone(),
+            sender: actor_tx,
+            stopped,
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = router(gateway).unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let remote = super::super::super::Remote {
+        url: format!("http://{address}"),
+        credential_file: token_path,
+        session: Some("bridge-retry".into()),
+        no_replay: false,
+    };
+    let (send, lines) = mpsc::channel(16);
+    let (writer, mut output) = output_pipe();
+    let over_budget_id = "o".repeat(MAX_REQUEST_ID_BYTES + 256);
+    let unfitting_id = "u".repeat(MAX_HTTP_FRAME - 80);
+    let scenario = async {
+        // 1) Over-budget ID on initialize returns non-terminal rejection and leaves initialize retryable.
+        send.send((
+            Instant::now(),
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": over_budget_id,
+                "method": "initialize",
+                "params": initialize_params().unwrap()
+            })
+            .to_string()),
+        ))
+        .await
+        .unwrap();
+        let init_err = until_id(&mut output, json!(over_budget_id)).await;
+        assert_eq!(init_err["error"]["data"]["reason"], "request_id_too_large");
+        assert_eq!(init_err["error"]["data"]["terminal"], false);
+
+        send.send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        let init_ok = until_id(&mut output, json!(1)).await;
+        assert!(init_ok.get("result").is_some());
+
+        // 2) Over-budget ID on the first explicit --remote-session attach returns non-terminal
+        //    rejection without rewriting or terminating the bridge, so a valid retry attaches cleanly.
+        send.send((
+            Instant::now(),
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": over_budget_id,
+                "method": "session/new",
+                "params": {"cwd": root, "mcpServers": []}
+            })
+            .to_string()),
+        ))
+        .await
+        .unwrap();
+        let attach_err = until_id(&mut output, json!(over_budget_id)).await;
+        assert_eq!(
+            attach_err["error"]["data"]["reason"],
+            "request_id_too_large"
+        );
+        assert_eq!(attach_err["error"]["data"]["terminal"], false);
+
+        send.send(frame(2, "session/new", json!({"cwd":root,"mcpServers":[]})))
+            .await
+            .unwrap();
+        until_kind(&mut output, "commit").await;
+        let attach_ok = until_id(&mut output, json!(2)).await;
+        assert!(attach_ok.get("result").is_some());
+
+        send.send(frame(
+            3,
+            "kit/session/status",
+            json!({"sessionId":"bridge-retry"}),
+        ))
+        .await
+        .unwrap();
+        let status = until_id(&mut output, json!(3)).await;
+        assert_eq!(status["result"]["settled"], true);
+
+        // 3) An over-budget ID whose correlated rejection exceeds MAX_HTTP_FRAME fails the bridge
+        //    cleanly without emitting an oversized error frame echoing that ID.
+        send.send((
+            Instant::now(),
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": unfitting_id,
+                "method": "session/list",
+                "params": {}
+            })
+            .to_string()),
+        ))
+        .await
+        .unwrap();
+        let failed = until_kind(&mut output, "failed").await;
+        assert!(
+            failed["params"]["update"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("request id exceeds")
+        );
+        assert!(
+            output.try_recv().is_err(),
+            "must not emit an oversized error frame echoing the unfitting ID"
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run(remote, root.clone(), lines, writer), scenario)
+    })
+    .await
+    .unwrap();
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("request id exceeds"),
+        "expected transport failure for unfitting ID, got: {err}"
+    );
+    server_task.abort();
+}

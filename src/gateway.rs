@@ -1205,6 +1205,22 @@ fn validate_request_id(id: &Value) -> Result<(), Failure> {
     Ok(())
 }
 
+fn bounded_error_response(id: Value, error: &Failure) -> Option<Value> {
+    let response = object([
+        ("jsonrpc", "2.0".into()),
+        ("id", id),
+        (
+            "error",
+            object([
+                ("code", error.jsonrpc_code().into()),
+                ("data", error.data()),
+                ("message", error.1.clone().into()),
+            ]),
+        ),
+    ]);
+    (response.to_string().len() <= MAX_HTTP_FRAME).then_some(response)
+}
+
 impl Actor {
     fn new(
         id: String,

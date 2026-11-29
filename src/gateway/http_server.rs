@@ -733,21 +733,9 @@ impl Connection {
                         let Some(id) = id else {
                             return Err(channel.tx.fail(&error.1));
                         };
-                        let response = object([
-                            ("jsonrpc", "2.0".into()),
-                            ("id", id),
-                            (
-                                "error",
-                                object([
-                                    ("code", error.jsonrpc_code().into()),
-                                    ("data", error.data()),
-                                    ("message", error.1.clone().into()),
-                                ]),
-                            ),
-                        ]);
-                        if response.to_string().len() > MAX_HTTP_FRAME {
+                        let Some(response) = bounded_error_response(id, &error) else {
                             return Err(channel.tx.fail(&error.1));
-                        }
+                        };
                         Some(response)
                     }
                 };

@@ -369,6 +369,20 @@ pub(super) async fn run(
                         reject(&mut output, &value, "not_sent", &session)?;
                         continue;
                     }
+                    if value.get("method").is_some()
+                        && let Some(id) = value.get("id")
+                        && let Err(error) = super::super::validate_request_id(id)
+                    {
+                        if let Some(response) =
+                            super::super::bounded_error_response(id.clone(), &error)
+                        {
+                            emit(&mut output, &response)?;
+                            continue;
+                        }
+                        terminal = Some(error.1);
+                        lost = true;
+                        continue;
+                    }
                     if phase != "live"
                         || resumed.is_some()
                         || gate.is_some_and(|gate| admitted <= gate)
