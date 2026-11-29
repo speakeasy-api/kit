@@ -3721,3 +3721,148 @@ async fn default_gateway_capability_forwarding_and_replay_cursors_with_real_chil
     stop_gateway(&mut gateway).await;
     provider.abort();
 }
+
+#[tokio::test]
+async fn pinned_cold_start_binds_to_existing_workspace_and_rejects_conflicting_or_ambiguous_projects()
+ {
+    let (fixture, _started, release, provider) = delayed_provider("Workspace A answer.").await;
+    let _ = release.send(());
+    let project_a = fixture.root.clone();
+    let project_b = fixture.home.path().join("project-b");
+    fs::create_dir(&project_b).unwrap();
+    let project_b = project_b.canonicalize().unwrap();
+    let project_b_str = project_b.to_string_lossy().into_owned();
+
+    // 1. Start pinned gateway with both approved projects A and B, persist transcript in A.
+    let (mut gw1, url1) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", "pinned-ws"],
+        )
+        .await;
+    let mut c1 = SdkClient::connect(&url1).await;
+    let started = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": project_a, "mcpServers": []}),
+        )
+        .await;
+    assert_eq!(started["result"]["sessionId"], "pinned-ws", "{started}");
+    let prompted = c1
+        .request(
+            3,
+            "session/prompt",
+            json!({"sessionId": "pinned-ws", "prompt": [{"type": "text", "text": "Complete offline"}]}),
+        )
+        .await;
+    assert!(prompted.get("error").is_none(), "{prompted}");
+    c1.wait_idle().await;
+    c1.detach().await;
+    stop_gateway(&mut gw1).await;
+
+    // 2. Cold restart with both approved projects A and B:
+    //    - resume or new with conflicting cwd B MUST fail (not create a second empty session!)
+    //    - session/list returns one row bound to project A
+    //    - resume with project A restores the existing transcript.
+    let (mut gw2, url2) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", "pinned-ws"],
+        )
+        .await;
+    let mut c2 = SdkClient::connect(&url2).await;
+    let wrong_resume = c2
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-ws", "cwd": project_b}),
+        )
+        .await;
+    assert!(
+        wrong_resume.get("error").is_some(),
+        "resume in wrong project B must fail: {wrong_resume}"
+    );
+    let wrong_new = c2
+        .request(
+            3,
+            "session/new",
+            json!({"cwd": project_b, "mcpServers": []}),
+        )
+        .await;
+    assert!(
+        wrong_new.get("error").is_some(),
+        "new in wrong project B must fail: {wrong_new}"
+    );
+    let listed = c2.request(4, "session/list", json!({})).await;
+    assert!(listed.get("error").is_none(), "{listed}");
+    let sessions = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{listed}");
+    assert_eq!(sessions[0]["sessionId"], "pinned-ws");
+    assert_eq!(sessions[0]["cwd"], project_a.to_string_lossy().as_ref());
+    assert_eq!(sessions[0]["_meta"]["kit.gateway.state"], "restorable");
+
+    let right_resume = c2
+        .request(
+            5,
+            "session/resume",
+            json!({
+                "sessionId": "pinned-ws",
+                "cwd": project_a,
+                "replayFrom": {"type": "start"}
+            }),
+        )
+        .await;
+    assert!(right_resume.get("error").is_none(), "{right_resume}");
+    assert_replayed_answer(&c2.updates, "Workspace A answer.");
+    c2.detach().await;
+    stop_gateway(&mut gw2).await;
+
+    // 3. Create an identical pinned transcript in project B to simulate ambiguous ownership
+    //    across approved roots -> both session/list and session/resume MUST reject it!
+    let sessions_root = fixture.home.path().join(".kit/sessions");
+    let mut transcript_a = None;
+    for entry in fs::read_dir(&sessions_root).unwrap() {
+        let path = entry.unwrap().path().join("pinned-ws.jsonl");
+        if path.is_file() {
+            transcript_a = Some(path);
+            break;
+        }
+    }
+    let transcript_a = transcript_a.expect("persisted transcript in project A");
+    let dir_b = project_b.join(".kit/sessions");
+    fs::create_dir_all(&dir_b).unwrap();
+    let mut contents = fs::read_to_string(&transcript_a).unwrap();
+    contents = contents.replace(
+        project_a.to_string_lossy().as_ref(),
+        project_b.to_string_lossy().as_ref(),
+    );
+    fs::write(dir_b.join("pinned-ws.jsonl"), contents).unwrap();
+
+    let (mut gw3, url3) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", "pinned-ws"],
+        )
+        .await;
+    let mut c3 = SdkClient::connect(&url3).await;
+    let ambiguous_list = c3.request(2, "session/list", json!({})).await;
+    assert!(
+        ambiguous_list.get("error").is_some(),
+        "ambiguous ownership must fail session/list: {ambiguous_list}"
+    );
+    let ambiguous_resume = c3
+        .request(
+            3,
+            "session/resume",
+            json!({"sessionId": "pinned-ws", "cwd": project_a}),
+        )
+        .await;
+    assert!(
+        ambiguous_resume.get("error").is_some(),
+        "ambiguous ownership must fail session/resume: {ambiguous_resume}"
+    );
+    c3.detach().await;
+    stop_gateway(&mut gw3).await;
+    provider.abort();
+}

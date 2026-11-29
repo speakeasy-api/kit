@@ -40,6 +40,7 @@ const MAX_PENDING_PER_ATTACHMENT: usize = 32;
 const MAX_ORPHANED_PENDING: usize = 256;
 const MAX_WAITING_STARTUPS: usize = 64;
 const MAX_CLIENT_REQUESTS: usize = 64;
+const MAX_DEFERRED_CHILD_REPLIES: usize = 64;
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(
@@ -748,15 +749,62 @@ async fn handle(
             let pinned_id = gateway.pinned_session.clone();
             let rows = tokio::task::spawn_blocking(move || {
                 let mut rows = Vec::new();
+                if let Some(id) = pinned_id {
+                    let owner = resolve_pinned_owner(&roots, &id)?;
+                    if let Some(owner_root) = &owner {
+                        let catalog =
+                            crate::session::catalog(owner_root).map_err(Failure::unavailable)?;
+                        for entry in catalog {
+                            if entry.id != id {
+                                continue;
+                            }
+                            let state = match entries.get(&entry.id) {
+                                Some(e) if !e.sender.is_closed() => "resident",
+                                Some(_) => "exited",
+                                None => "restorable",
+                            };
+                            rows.push(object([
+                                ("session", entry.id.into()),
+                                ("root", owner_root.to_string_lossy().into_owned().into()),
+                                ("title", entry.title.into()),
+                                ("preview", entry.preview.into()),
+                                ("state", state.into()),
+                            ]));
+                        }
+                    }
+                    if rows.is_empty()
+                        && let Some(entry) = entries.get(&id)
+                    {
+                        rows.push(object([
+                            ("session", id.clone().into()),
+                            ("root", entry.root.to_string_lossy().into_owned().into()),
+                            (
+                                "state",
+                                if entry.sender.is_closed() {
+                                    "exited"
+                                } else {
+                                    "resident"
+                                }
+                                .into(),
+                            ),
+                        ]));
+                    }
+                    if rows.is_empty()
+                        && let Some(root) = owner.as_ref().or_else(|| roots.first())
+                    {
+                        rows.push(object([
+                            ("session", id.into()),
+                            ("root", root.to_string_lossy().into_owned().into()),
+                            ("state", "new".into()),
+                        ]));
+                    }
+                    return Ok::<_, Failure>(rows);
+                }
                 for root in &roots {
                     let catalog = crate::session::catalog(root).map_err(Failure::unavailable)?;
                     for entry in catalog {
-                        if pinned_id.as_deref().is_some_and(|id| id != entry.id) {
-                            continue;
-                        }
                         let state = match entries.get(&entry.id) {
                             Some(e) if !e.sender.is_closed() => "resident",
-                            Some(_) if pinned_id.is_some() => "exited",
                             _ => "restorable",
                         };
                         rows.push(object([
@@ -769,9 +817,6 @@ async fn handle(
                     }
                 }
                 for (id, entry) in entries {
-                    if pinned_id.as_deref().is_some_and(|pin| pin != id) {
-                        continue;
-                    }
                     if !rows.iter().any(|row| row["session"] == id) {
                         rows.push(object([
                             ("session", id.into()),
@@ -787,16 +832,6 @@ async fn handle(
                             ),
                         ]));
                     }
-                }
-                if let Some(id) = pinned_id
-                    && rows.is_empty()
-                    && let Some(root) = roots.first()
-                {
-                    rows.push(object([
-                        ("session", id.into()),
-                        ("root", root.to_string_lossy().into_owned().into()),
-                        ("state", "new".into()),
-                    ]));
                 }
                 Ok::<_, Failure>(rows)
             })
@@ -843,12 +878,21 @@ async fn handle(
                     ])));
                 }
                 drop(entries);
-                let belongs =
-                    crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)?;
-                if !pinned && !belongs {
-                    return Err(Failure::root("session does not belong to this project"));
+                if pinned {
+                    if let Some(owner) = resolve_pinned_owner(&gateway.roots, &id)? {
+                        if owner != root {
+                            return Err(Failure::root("session belongs to another project"));
+                        }
+                        restore = true;
+                    }
+                } else {
+                    let belongs =
+                        crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)?;
+                    if !belongs {
+                        return Err(Failure::root("session does not belong to this project"));
+                    }
+                    restore = true;
                 }
-                restore = belongs;
             }
             let mut entries = gateway.sessions.lock().await;
             if gateway.stopping.load(Ordering::Acquire) {
@@ -930,6 +974,11 @@ struct Attachment {
     next: u64,
     events: VecDeque<(u64, Value)>,
     bytes: usize,
+    // Startup-reserved relay requests are bounded by MAX_CLIENT_REQUESTS and
+    // excluded from live queue admission until polled so they cannot exhaust
+    // headroom needed for ordinary updates during a nearly full replay.
+    reserved: HashMap<u64, usize>,
+    reserved_bytes: usize,
     live: bool,
     closing: bool,
     overflowed: bool,
@@ -942,22 +991,35 @@ impl Attachment {
             next: 0,
             events: VecDeque::new(),
             bytes: 0,
+            reserved: HashMap::new(),
+            reserved_bytes: 0,
             live: false,
             closing: false,
             overflowed: false,
         }
     }
+    fn live_events(&self) -> usize {
+        self.events.len().saturating_sub(self.reserved.len())
+    }
+    fn live_bytes(&self) -> usize {
+        self.bytes.saturating_sub(self.reserved_bytes)
+    }
     fn push(&mut self, message: Value) -> bool {
         let bytes = message.to_string().len();
-        if self.events.len() >= MAX_QUEUE || self.bytes + bytes > MAX_REPLAY {
+        if self.live_events() >= MAX_QUEUE || self.live_bytes() + bytes > MAX_REPLAY {
             return false;
         }
-        self.push_reserved(message);
+        self.bytes += bytes;
+        self.next += 1;
+        self.events.push_back((self.next, message));
         true
     }
     fn push_reserved(&mut self, message: Value) {
-        self.bytes += message.to_string().len();
+        let bytes = message.to_string().len();
+        self.bytes += bytes;
         self.next += 1;
+        self.reserved.insert(self.next, bytes);
+        self.reserved_bytes += bytes;
         self.events.push_back((self.next, message));
     }
     fn poll(&mut self, cursor: u64) -> Result<(Vec<Value>, bool), Failure> {
@@ -969,8 +1031,11 @@ impl Attachment {
             .front()
             .is_some_and(|(sequence, _)| *sequence <= cursor)
         {
-            if let Some((_, message)) = self.events.pop_front() {
+            if let Some((sequence, message)) = self.events.pop_front() {
                 self.bytes -= message.to_string().len();
+                if let Some(res_bytes) = self.reserved.remove(&sequence) {
+                    self.reserved_bytes = self.reserved_bytes.saturating_sub(res_bytes);
+                }
             }
         }
         let events: Vec<_> = self
@@ -1057,6 +1122,9 @@ struct Actor {
     client_request_timeout: Duration,
     next_relay_id: u64,
     client_requests: HashMap<String, PendingClientRequest>,
+    // Bounded deferred child replies (e.g. immediate relay rejections when child
+    // stdin is temporarily full) so transient saturation never stops the child.
+    deferred_child_replies: VecDeque<Value>,
     serial: u64,
     pending: HashMap<u64, Pending>,
     initialized: Option<Value>,
@@ -1089,6 +1157,7 @@ impl Actor {
             client_request_timeout,
             next_relay_id: 0,
             client_requests: HashMap::new(),
+            deferred_child_replies: VecDeque::new(),
             serial: 0,
             pending: HashMap::new(),
             initialized: None,
@@ -1178,18 +1247,18 @@ impl Actor {
         });
         let mut lines = framing::Lines::new(stdout);
         loop {
+            self.expire_elapsed_client_requests();
             let withdrawal = self.next_withdrawal();
-            let ready_client_reply = if withdrawal.is_none() {
+            let has_deferred_reply = !self.deferred_child_replies.is_empty();
+            let ready_client_reply = if withdrawal.is_none() && !has_deferred_reply {
                 self.next_ready_client_reply()
             } else {
                 None
             };
-            let next_deadline = if withdrawal.is_none() && ready_client_reply.is_none() {
-                self.next_deadline()
-            } else {
-                None
-            };
-            let needs_write = withdrawal.is_some() || ready_client_reply.is_some();
+            let next_deadline = self.next_deadline();
+            let needs_write =
+                withdrawal.is_some() || has_deferred_reply || ready_client_reply.is_some();
+            let read_stdout = self.deferred_child_replies.len() < MAX_DEFERRED_CHILD_REPLIES;
             enum LoopEvent {
                 Command(Option<Envelope>),
                 Deadline,
@@ -1212,7 +1281,13 @@ impl Actor {
                     }
                 });
                 let command = std::pin::pin!(commands.recv());
-                let line = std::pin::pin!(lines.next_line());
+                let line = std::pin::pin!(async {
+                    if read_stdout {
+                        lines.next_line().await
+                    } else {
+                        std::future::pending().await
+                    }
+                });
                 let exited = std::pin::pin!(child.wait());
                 let written = std::pin::pin!(writer.join_next());
                 let io = std::pin::pin!(select(line, select(exited, written)));
@@ -1224,6 +1299,12 @@ impl Actor {
                         };
                         if let Some(id) = withdrawal {
                             self.send_withdrawal(id, permit);
+                        } else if let Some(reply) = self.deferred_child_replies.pop_front() {
+                            permit.send(ChildWrite {
+                                withdrawals: Vec::new(),
+                                message: reply,
+                                _charge: None,
+                            });
                         } else if let Some(relay_id) = ready_client_reply {
                             self.flush_client_request_reply(&relay_id, permit);
                         }
@@ -1245,6 +1326,9 @@ impl Actor {
             };
             match event {
                 LoopEvent::Deadline => {
+                    // Settle expired relays before draining commands so late
+                    // post-deadline answers cannot win even while stdin is full.
+                    self.expire_elapsed_client_requests();
                     // Drain ready commands (such as a queued Poll after a process pause)
                     // before reaping attachments whose lease appears elapsed.
                     let mut stop_loop = false;
@@ -1289,13 +1373,7 @@ impl Actor {
                     Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
                         Ok(message) => {
                             if let Some(reply) = self.output(message)
-                                && writes
-                                    .try_send(ChildWrite {
-                                        withdrawals: Vec::new(),
-                                        message: reply,
-                                        _charge: None,
-                                    })
-                                    .is_err()
+                                && !self.enqueue_immediate_child_reply(reply, &writes)
                             {
                                 break;
                             }
@@ -1461,10 +1539,11 @@ impl Actor {
         }
     }
     fn pending_request_messages(&self) -> Vec<(String, Value)> {
+        let now = Instant::now();
         let mut items: Vec<_> = self
             .client_requests
             .iter()
-            .filter(|(_, req)| req.resolved_reply.is_none())
+            .filter(|(_, req)| req.resolved_reply.is_none() && req.deadline > now)
             .map(|(relay_id, req)| {
                 (
                     req.seq,
@@ -1532,6 +1611,8 @@ impl Actor {
                     if let Some(attachment) = pinned.attachments.get_mut(attachment_id) {
                         attachment.events.clear();
                         attachment.bytes = 0;
+                        attachment.reserved.clear();
+                        attachment.reserved_bytes = 0;
                         attachment.live = false;
                         attachment.closing = false;
                         attachment.overflowed = true;
@@ -1676,6 +1757,55 @@ impl Actor {
         }
         seq
     }
+    fn expire_elapsed_client_requests(&mut self) {
+        let now = Instant::now();
+        let expired: Vec<String> = self
+            .client_requests
+            .iter()
+            .filter(|(_, req)| req.resolved_reply.is_none() && req.deadline <= now)
+            .map(|(relay_id, _)| relay_id.clone())
+            .collect();
+        for relay_id in expired {
+            let targets = if let Some(req) = self.client_requests.get_mut(&relay_id) {
+                req.resolved_reply = Some((
+                    incoming_transport_closed_reply(req.child_id.clone(), &req.method),
+                    None,
+                ));
+                std::mem::take(&mut req.targets)
+            } else {
+                continue;
+            };
+            let cancel = cancel_request_message(Value::String(relay_id));
+            for target in targets {
+                self.push_to_attachment(&target, cancel.clone());
+            }
+        }
+    }
+    fn enqueue_immediate_child_reply(
+        &mut self,
+        reply: Value,
+        writes: &mpsc::Sender<ChildWrite>,
+    ) -> bool {
+        if writes.is_closed() {
+            return false;
+        }
+        if self.deferred_child_replies.is_empty() {
+            match writes.try_send(ChildWrite {
+                withdrawals: Vec::new(),
+                message: reply,
+                _charge: None,
+            }) {
+                Ok(()) => return true,
+                Err(mpsc::error::TrySendError::Full(write)) => {
+                    self.deferred_child_replies.push_back(write.message);
+                    return true;
+                }
+                Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            }
+        }
+        self.deferred_child_replies.push_back(reply);
+        true
+    }
     fn next_ready_client_reply(&self) -> Option<String> {
         let now = Instant::now();
         self.client_requests
@@ -1701,6 +1831,7 @@ impl Actor {
         }
     }
     fn flush_client_request_reply(&mut self, relay_id: &str, permit: mpsc::Permit<'_, ChildWrite>) {
+        self.expire_elapsed_client_requests();
         let Some(req) = self.client_requests.remove(relay_id) else {
             return;
         };
@@ -1892,7 +2023,7 @@ impl Actor {
     ) {
         let Some((existing_events, existing_bytes)) = self
             .active_attachment(attachment_id)
-            .map(|a| (a.events.len(), a.bytes))
+            .map(|a| (a.live_events(), a.live_bytes()))
         else {
             return;
         };
@@ -1921,6 +2052,7 @@ impl Actor {
         }
     }
     fn output(&mut self, mut message: Value) -> Option<Value> {
+        self.expire_elapsed_client_requests();
         if message.get("method").is_some() {
             if let Some(id) = message.get("id").cloned() {
                 let method = message["method"].as_str().unwrap_or_default().to_owned();
@@ -2282,26 +2414,41 @@ impl Actor {
         if closing {
             return Ok(object([]));
         }
-        let Some((&child_id, pending)) = self.pending.iter_mut().find(|(_, pending)| {
-            !pending.orphaned
-                && pending.attachment == attachment
-                && pending.original == *id
-                && pending.method == "session/prompt"
-        }) else {
+        let Some((child_id, cancelled_key)) =
+            self.pending.iter().find_map(|(&child_id, pending)| {
+                (!pending.orphaned
+                    && pending.attachment == attachment
+                    && pending.original == *id
+                    && pending.method == "session/prompt")
+                    .then(|| (child_id, pending.idempotency_key.clone()))
+            })
+        else {
             return Ok(object([]));
         };
-        // Clear the idempotency key so a subsequent retry never re-parents onto
-        // a prompt whose cancellation is in flight or pending.
-        pending.idempotency_key = None;
         // The normalized child notification needs only the remapped ID.
         match writes.try_reserve() {
             Ok(permit) => self.send_withdrawal(child_id, permit),
             Err(mpsc::error::TrySendError::Full(())) => {
-                pending.withdrawal_pending = true;
+                if let Some(pending) = self.pending.get_mut(&child_id) {
+                    pending.withdrawal_pending = true;
+                }
             }
             Err(mpsc::error::TrySendError::Closed(())) => {
                 return Err(Failure::unavailable("child input writer closed"));
             }
+        }
+        // Clear the idempotency key on this attempt and any sibling attempts
+        // sharing the same key (the child withdraws the entire idempotency
+        // group), so a subsequent retry never re-parents onto a doomed sibling.
+        if let Some(key) = cancelled_key.as_deref() {
+            for entry in self.pending.values_mut() {
+                if entry.method == "session/prompt" && entry.idempotency_key.as_deref() == Some(key)
+                {
+                    entry.idempotency_key = None;
+                }
+            }
+        } else if let Some(entry) = self.pending.get_mut(&child_id) {
+            entry.idempotency_key = None;
         }
         Ok(object([]))
     }
@@ -2452,6 +2599,7 @@ impl Actor {
     }
 
     fn command(&mut self, request: Request, writes: &mpsc::Sender<ChildWrite>) -> ResultValue {
+        self.expire_elapsed_client_requests();
         if self.pinned.is_some() {
             return self.command_pinned(request, writes);
         }
@@ -2707,7 +2855,7 @@ impl Actor {
                         let (existing_events, existing_bytes) = self
                             .attachment
                             .as_ref()
-                            .map_or((0, 0), |a| (a.events.len(), a.bytes));
+                            .map_or((0, 0), |a| (a.live_events(), a.live_bytes()));
                         let prepared = self.prepare_startup(
                             &attachment,
                             existing_events,
@@ -3036,11 +3184,17 @@ impl Actor {
         let Some(relay_id) = message["id"].as_str().map(str::to_owned) else {
             return Ok(object([]));
         };
-        let Some((method, is_target)) = self
+        let Some((method, params, is_target)) = self
             .client_requests
             .get(&relay_id)
             .filter(|req| req.resolved_reply.is_none())
-            .map(|req| (req.method.clone(), req.targets.contains(attachment)))
+            .map(|req| {
+                (
+                    req.method.clone(),
+                    req.params.clone(),
+                    req.targets.contains(attachment),
+                )
+            })
         else {
             // Already resolved, cancelled, or expired; ignore late duplicate race.
             return Ok(object([]));
@@ -3086,7 +3240,7 @@ impl Actor {
         let Some(result) = message.get("result") else {
             return Err(Failure::bad("invalid client response"));
         };
-        if !is_valid_client_result(&method, result) {
+        if !is_valid_client_result(&method, &params, result) {
             return Err(Failure::bad("invalid response for relayed client request"));
         }
         let mut other_targets = Vec::new();
@@ -3189,21 +3343,129 @@ fn incoming_transport_closed_reply(child_id: Value, method: &str) -> Value {
     ])
 }
 
-fn is_valid_client_result(method: &str, result: &Value) -> bool {
+fn resolve_pinned_owner(roots: &[PathBuf], id: &str) -> Result<Option<PathBuf>, Failure> {
+    let mut owners = Vec::new();
+    for root in roots {
+        if crate::session::belongs_to_workspace(root, id).map_err(Failure::bad)? {
+            owners.push(root.clone());
+        }
+    }
+    match owners.len() {
+        0 => Ok(None),
+        1 => Ok(owners.into_iter().next()),
+        _ => Err(Failure::conflict(
+            "pinned session belongs to multiple approved projects",
+        )),
+    }
+}
+
+fn is_valid_client_result(method: &str, params: &Value, result: &Value) -> bool {
+    use agent_client_protocol::v2::schema as wire;
     match method {
         "elicitation/create" => {
-            let Some(action) = result.get("action").and_then(Value::as_str) else {
+            let Ok(response) =
+                serde_json::from_value::<wire::CreateElicitationResponse>(result.clone())
+            else {
                 return false;
             };
-            match action {
-                "accept" => result
-                    .get("content")
-                    .is_none_or(|value| value.is_object() || value.is_null()),
-                "decline" | "cancel" => true,
+            match response.action {
+                wire::ElicitationAction::Accept(accept) => {
+                    let is_form = params.get("mode").and_then(Value::as_str) == Some("form")
+                        || params.get("requestedSchema").is_some();
+                    if is_form {
+                        let Some(content) = &accept.content else {
+                            return false;
+                        };
+                        if let Some(required) = params
+                            .get("requestedSchema")
+                            .and_then(|schema| schema.get("required"))
+                            .and_then(Value::as_array)
+                            && required
+                                .iter()
+                                .filter_map(Value::as_str)
+                                .any(|key| !content.contains_key(key))
+                        {
+                            return false;
+                        }
+                        if let Some(properties) = params
+                            .get("requestedSchema")
+                            .and_then(|schema| schema.get("properties"))
+                            .and_then(Value::as_object)
+                        {
+                            for (key, value) in content {
+                                if let Some(expected_type) = properties
+                                    .get(key)
+                                    .and_then(|prop| prop.get("type"))
+                                    .and_then(Value::as_str)
+                                {
+                                    let valid_type = match expected_type {
+                                        "string" => {
+                                            matches!(
+                                                value,
+                                                wire::ElicitationContentValue::String(_)
+                                            )
+                                        }
+                                        "integer" => {
+                                            matches!(
+                                                value,
+                                                wire::ElicitationContentValue::Integer(_)
+                                            )
+                                        }
+                                        "number" => matches!(
+                                            value,
+                                            wire::ElicitationContentValue::Integer(_)
+                                                | wire::ElicitationContentValue::Number(_)
+                                        ),
+                                        "boolean" => {
+                                            matches!(
+                                                value,
+                                                wire::ElicitationContentValue::Boolean(_)
+                                            )
+                                        }
+                                        "array" => matches!(
+                                            value,
+                                            wire::ElicitationContentValue::StringArray(_)
+                                        ),
+                                        _ => true,
+                                    };
+                                    if !valid_type {
+                                        return false;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    true
+                }
+                wire::ElicitationAction::Decline | wire::ElicitationAction::Cancel => true,
+                wire::ElicitationAction::Other(other) => !other.action.trim().is_empty(),
                 _ => false,
             }
         }
-        "session/request_permission" => result.get("outcome").is_some_and(Value::is_object),
+        "session/request_permission" => {
+            let Ok(response) =
+                serde_json::from_value::<wire::RequestPermissionResponse>(result.clone())
+            else {
+                return false;
+            };
+            match response.outcome {
+                wire::RequestPermissionOutcome::Cancelled(_) => true,
+                wire::RequestPermissionOutcome::Selected(selected) => {
+                    if selected.option_id.0.is_empty() {
+                        return false;
+                    }
+                    if let Some(options) = params.get("options").and_then(Value::as_array) {
+                        return options.iter().any(|opt| {
+                            opt.get("optionId").and_then(Value::as_str)
+                                == Some(&*selected.option_id.0)
+                        });
+                    }
+                    true
+                }
+                wire::RequestPermissionOutcome::Other(other) => !other.outcome.trim().is_empty(),
+                _ => false,
+            }
+        }
         _ => result.is_object(),
     }
 }

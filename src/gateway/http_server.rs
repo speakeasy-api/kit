@@ -357,7 +357,7 @@ impl Connection {
                 None if pinned.is_some() && self.gateway.roots.len() == 1 => {
                     self.gateway.roots[0].clone()
                 }
-                None if resume => {
+                None if resume || pinned.is_some() => {
                     let resident_root = if let Some(session_id) = id.as_deref() {
                         self.gateway
                             .sessions
@@ -657,16 +657,30 @@ impl Connection {
                 let message = serde_json::to_value(message).map_err(sdk_error)?;
                 // Forward client-to-agent JSON-RPC responses for relayed requests in both modes.
                 if is_client_response(&message) {
-                    let target_session = message
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .and_then(|relay_id| self.relay_routes.remove(relay_id))
-                        .or_else(|| self.gateway.pinned_session.clone());
-                    if let Some(control) = target_session
+                    let relay_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
+                    let target_session = relay_id
                         .as_deref()
-                        .and_then(|session_id| self.controls.get_mut(session_id))
+                        .and_then(|id| self.relay_routes.get(id).cloned())
+                        .or_else(|| self.gateway.pinned_session.clone());
+                    if let Some(session_id) = target_session.as_deref()
+                        && let Some(control) = self.controls.get_mut(session_id)
                     {
-                        let _ = control.send(message, Arc::clone(&charged_frame)).await;
+                        match control.send(message, Arc::clone(&charged_frame)).await {
+                            Ok(_) => {
+                                if let Some(id) = relay_id.as_deref() {
+                                    self.relay_routes.remove(id);
+                                }
+                            }
+                            Err(error) => {
+                                tracing::warn!(
+                                    session = %session_id,
+                                    relay_id = relay_id.as_deref().unwrap_or(""),
+                                    code = error.2,
+                                    "rejected client response for relayed request: {}",
+                                    error.1
+                                );
+                            }
+                        }
                     }
                     self.flush(&channel).await?;
                     drop(charged_frame);

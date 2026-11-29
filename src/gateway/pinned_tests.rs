@@ -4627,3 +4627,954 @@ for line in sys.stdin:
         let _ = c.delete().await;
     }
 }
+
+#[test]
+fn pinned_keyed_cancellation_invalidates_detached_sibling_from_reparenting() {
+    let mut actor = pinned_actor("pinned-sib", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "pinned-sib", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(16);
+
+    let attach = |actor: &mut Actor, id: u64| {
+        actor
+            .command(
+                Request::Attach {
+                    session: "pinned-sib".into(),
+                    replay: ReplayMode::None,
+                    replace: false,
+                    startup: Some(json!({"jsonrpc":"2.0","id":id,"method":"session/resume","params":{"sessionId":"pinned-sib"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    let a = attach(&mut actor, 1);
+    let b = attach(&mut actor, 2);
+    let c = attach(&mut actor, 3);
+
+    // Attachment a and b both submit held prompts with the same idempotencyKey.
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-sib".into(),
+                attachment: a.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "a-p",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-sib", "delivery": "steer", "idempotencyKey": "k-sib", "prompt": [{"type":"text","text":"hi"}]}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let orig_child_id = child_rx.try_recv().unwrap().message["id"].as_u64().unwrap();
+
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-sib".into(),
+                attachment: b.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "b-p",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-sib", "delivery": "steer", "idempotencyKey": "k-sib", "prompt": [{"type":"text","text":"hi"}]}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let sib_child_id = child_rx.try_recv().unwrap().message["id"].as_u64().unwrap();
+    assert_ne!(orig_child_id, sib_child_id);
+
+    // Attachment a detaches, leaving orig_child_id orphaned.
+    actor
+        .command(
+            Request::Detach {
+                session: "pinned-sib".into(),
+                attachment: a,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert!(actor.pending[&orig_child_id].orphaned);
+
+    // Attachment b explicitly cancels its sibling attempt -> child gets cancel ONLY for sib_child_id,
+    // and BOTH attempts lose their idempotencyKey so neither can be re-parented.
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-sib".into(),
+                attachment: b,
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "method": "$/cancel_request",
+                    "params": {"requestId": "b-p"}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let cancel_msg = child_rx.try_recv().unwrap().message;
+    assert_eq!(cancel_msg["method"], "$/cancel_request");
+    assert_eq!(cancel_msg["params"]["requestId"], sib_child_id);
+    assert!(child_rx.try_recv().is_err());
+
+    // Attachment c retries with the same key BEFORE child replies -> MUST forward a fresh prompt,
+    // NOT re-parent onto a's doomed orphan!
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-sib".into(),
+                attachment: c,
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": "c-p",
+                    "method": "session/prompt",
+                    "params": {"sessionId": "pinned-sib", "delivery": "steer", "idempotencyKey": "k-sib", "prompt": [{"type":"text","text":"hi"}]}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let fresh_child_id = child_rx.try_recv().unwrap().message["id"].as_u64().unwrap();
+    assert_ne!(fresh_child_id, orig_child_id);
+    assert_ne!(fresh_child_id, sib_child_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn relay_expiration_is_terminal_even_when_child_writer_is_full() {
+    for is_pinned in [true, false] {
+        let timeout = Duration::from_secs(5);
+        let mut actor = if is_pinned {
+            pinned_actor("exp-full", timeout)
+        } else {
+            default_actor("exp-full", timeout)
+        };
+        actor.session_result = Some(json!({"sessionId": "exp-full", "configOptions": []}));
+        let (writes, mut child_rx) = mpsc::channel(1);
+
+        let a1 = actor
+            .command(
+                Request::Attach {
+                    session: "exp-full".into(),
+                    replay: ReplayMode::None,
+                    replace: false,
+                    startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"exp-full"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Start a relayed elicitation/create request.
+        assert!(
+            actor
+                .output(json!({
+                    "jsonrpc": "2.0",
+                    "id": "ask-exp",
+                    "method": "elicitation/create",
+                    "params": {"sessionId": "exp-full", "mode": "form", "message": "decide"}
+                }))
+                .is_none()
+        );
+        let relay_id = actor.client_requests.keys().next().unwrap().clone();
+
+        // Saturate the 1-slot child writer channel so timeout reply cannot be written yet.
+        writes
+            .try_send(ChildWrite {
+                withdrawals: Vec::new(),
+                message: json!({"jsonrpc": "2.0", "method": "dummy"}),
+                _charge: None,
+            })
+            .unwrap();
+        assert!(writes.try_reserve().is_err());
+
+        // Advance past the relay deadline while writer is still full.
+        tokio::time::advance(timeout + Duration::from_millis(1)).await;
+
+        // A late valid answer arriving after deadline MUST NOT override expiration!
+        actor
+            .command(
+                Request::Send {
+                    session: "exp-full".into(),
+                    attachment: a1.clone(),
+                    message: json!({
+                        "jsonrpc": "2.0",
+                        "id": relay_id,
+                        "result": {"action": "accept", "content": {"ok": true}}
+                    }),
+                    charge: None,
+                },
+                &writes,
+            )
+            .unwrap();
+
+        // Existing target received $/cancel_request when deadline settled.
+        let a1_events: Vec<Value> = actor
+            .active_attachment(&a1)
+            .unwrap()
+            .events
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert!(
+            a1_events
+                .iter()
+                .any(|e| e["method"] == "$/cancel_request" && e["params"]["requestId"] == relay_id),
+            "expected cancel on target for is_pinned={is_pinned}: {a1_events:?}"
+        );
+
+        // Late joiner attaching while writer is still full MUST NOT receive the expired relay.
+        let a2 = actor
+            .command(
+                Request::Attach {
+                    session: "exp-full".into(),
+                    replay: ReplayMode::None,
+                    replace: !is_pinned,
+                    startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"exp-full"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let a2_events: Vec<Value> = actor
+            .active_attachment(&a2)
+            .unwrap()
+            .events
+            .iter()
+            .map(|(_, m)| m.clone())
+            .collect();
+        assert!(
+            !a2_events
+                .iter()
+                .any(|e| e["method"] == "elicitation/create"),
+            "late joiner must not see expired relay (is_pinned={is_pinned}): {a2_events:?}"
+        );
+
+        // Free the blocked writer and flush -> child receives -32603 timeout, NEVER the late accept!
+        let _ = child_rx.try_recv().unwrap();
+        let ready = actor.next_ready_client_reply().unwrap();
+        assert_eq!(ready, relay_id);
+        let permit = writes.try_reserve().unwrap();
+        actor.flush_client_request_reply(&ready, permit);
+        let reply = child_rx.try_recv().unwrap().message;
+        assert_eq!(reply["id"], "ask-exp");
+        assert_eq!(reply["error"]["code"], -32603);
+        assert_eq!(reply["error"]["message"], "Incoming transport closed");
+    }
+}
+
+#[tokio::test]
+async fn relay_rejection_under_saturated_child_writer_does_not_stop_child_and_preserves_order() {
+    use tokio::io::AsyncWriteExt;
+
+    let gate = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let gate_port = gate.local_addr().unwrap().port();
+    let harness = PinnedHarness::new("pinned-sat", Duration::from_secs(60)).await;
+    // Fake child initializes, opens session, then on trigger emits 66 elicitation/create
+    // requests (64 fill client_requests, 2 trigger immediate -32603 rejections) while NOT
+    // reading stdin until the test opens the gate (so the 16-slot writes channel is full!).
+    let source = r#"
+import sys, json, socket
+def emit(v): print(json.dumps(v), flush=True)
+gate_port = int(sys.argv[1])
+triggered = False
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req.get('method')
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'pinned-sat','configOptions':[]}})
+    elif m == 'kit/session/status' and not triggered:
+        triggered = True
+        # Stop reading stdin until gate releases so gateway's 16-slot writes queue fills up!
+        # Wait for the test to fill the writes channel first, then emit 66 relays.
+        with socket.create_connection(('127.0.0.1', gate_port)) as sock:
+            assert sock.recv(1) == b'E'
+            for i in range(66):
+                emit({
+                    'jsonrpc':'2.0',
+                    'id':f'cap-{i}',
+                    'method':'elicitation/create',
+                    'params':{'sessionId':'pinned-sat','mode':'form','message':f'q-{i}'}
+                })
+            # Keep stdin unread until test releases us to drain and report rejections!
+            assert sock.recv(1) == b'R'
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'settled':True}})
+        # Now collect the two deferred cap-rejection replies and report them on next status call.
+        rejections = []
+        for line2 in sys.stdin:
+            r2 = json.loads(line2)
+            if 'method' not in r2 and isinstance(r2.get('id'), str) and r2['id'].startswith('cap-'):
+                rejections.append((r2['id'], r2.get('error', {}).get('code')))
+            elif r2.get('method') == 'kit/session/status':
+                emit({'jsonrpc':'2.0','id':r2['id'],'result':{'rejections':rejections}})
+            elif 'id' in r2:
+                emit({'jsonrpc':'2.0','id':r2['id'],'result':{}})
+        break
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness
+        .child_source("pinned-sat", source, &[gate_port.to_string()])
+        .await;
+
+    let c1 = harness.connect("observer").await;
+    let mut s1 = c1.open_session_stream("pinned-sat").await;
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-sat"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = s1.next_matching(|e| e["id"] == 1).await;
+
+    // Trigger child to pause reading stdin at the gate.
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":100,"method":"kit/session/status","params":{"sessionId":"pinned-sat"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let (mut sock, _) = tokio::time::timeout(Duration::from_secs(5), gate.accept())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Saturate the 16-slot child writer channel directly through the actor mailbox
+    // so HTTP connection frame limits never interfere:
+    // 1) Prompt 0 (256 KiB > OS pipe buffer) is popped by the writer task and blocks inside write_all.
+    // 2) Prompts 1..=16 fill all 16 slots of `writes` so `try_send` returns Full!
+    let entry = harness
+        .gateway
+        .sessions
+        .lock()
+        .await
+        .get("pinned-sat")
+        .cloned()
+        .unwrap();
+    let actor_call = |request: Request| {
+        let sender = entry.sender.clone();
+        async move {
+            let (reply, rx) = oneshot::channel();
+            sender.send(Envelope { request, reply }).await.unwrap();
+            rx.await.unwrap().unwrap()
+        }
+    };
+    let filler = actor_call(Request::Attach {
+        session: "pinned-sat".into(),
+        replay: ReplayMode::None,
+        replace: false,
+        startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"pinned-sat"}})),
+    })
+    .await["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let big = "p".repeat(256 * 1024);
+    let _ = actor_call(Request::Send {
+        session: "pinned-sat".into(),
+        attachment: filler.clone(),
+        message: json!({
+            "jsonrpc": "2.0",
+            "id": 200,
+            "method": "session/prompt",
+            "params": {"sessionId": "pinned-sat", "delivery": "queue", "prompt": [{"type": "text", "text": big}]}
+        }),
+        charge: None,
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    for i in 1..=16 {
+        let _ = actor_call(Request::Send {
+            session: "pinned-sat".into(),
+            attachment: filler.clone(),
+            message: json!({
+                "jsonrpc": "2.0",
+                "id": 200 + i,
+                "method": "session/prompt",
+                "params": {"sessionId": "pinned-sat", "delivery": "queue", "prompt": [{"type": "text", "text": format!("fill-{i}")}]}
+            }),
+            charge: None,
+        })
+        .await;
+    }
+    let _ = actor_call(Request::Detach {
+        session: "pinned-sat".into(),
+        attachment: filler,
+    })
+    .await;
+
+    // Tell child to emit 66 elicitation/create requests while writes is FULL -> 64 accepted,
+    // cap-64 & cap-65 produce immediate -32603 rejections that MUST defer instead of killing child!
+    sock.write_all(b"E").await.unwrap();
+    // Wait for the 64th relayed request to arrive on s1, ensuring cap-64 and cap-65 were processed too.
+    let _ = s1
+        .next_matching(|e| e["method"] == "elicitation/create" && e["params"]["message"] == "q-63")
+        .await;
+
+    // Release child stdin so writer drains; child MUST still be alive and receive cap-64, cap-65 in order!
+    sock.write_all(b"R").await.unwrap();
+    let trigger_done = s1.next_matching(|e| e["id"] == 100).await;
+    assert_eq!(trigger_done["result"]["settled"], true);
+
+    // Ask the still-living child for the rejections it received (after draining the queued prompts).
+    assert_eq!(
+        c1.post(json!({"jsonrpc":"2.0","id":999,"method":"kit/session/status","params":{"sessionId":"pinned-sat"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let report = s1.next_matching(|e| e["id"] == 999).await;
+    assert_eq!(
+        report["result"]["rejections"],
+        json!([["cap-64", -32603], ["cap-65", -32603]])
+    );
+
+    let _ = c1.delete().await;
+}
+
+#[test]
+fn relay_validates_permission_and_elicitation_answers_before_cancelling_others() {
+    let mut actor = pinned_actor("pinned-val", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "pinned-val", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(8);
+
+    let attach = |actor: &mut Actor, id: u64| {
+        actor
+            .command(
+                Request::Attach {
+                    session: "pinned-val".into(),
+                    replay: ReplayMode::None,
+                    replace: false,
+                    startup: Some(json!({"jsonrpc":"2.0","id":id,"method":"session/resume","params":{"sessionId":"pinned-val"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    let c1 = attach(&mut actor, 1);
+    let c2 = attach(&mut actor, 2);
+
+    // 1. Permission request with offered options.
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "perm-1",
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": "pinned-val",
+                    "toolCall": {"toolCallId": "tc-1"},
+                    "options": [
+                        {"optionId": "allow_once", "name": "Allow", "kind": "allow_once"},
+                        {"optionId": "reject_once", "name": "Reject", "kind": "reject_once"}
+                    ]
+                }
+            }))
+            .is_none()
+    );
+    let perm_relay = actor.client_requests.keys().next().unwrap().clone();
+
+    // Invalid outcomes MUST be rejected without resolving relay or cancelling c2.
+    for bad_result in [
+        json!({"outcome": {}}),
+        json!({"outcome": {"outcome": "selected"}}),
+        json!({"outcome": {"outcome": "selected", "optionId": "not_offered"}}),
+        json!({"outcome": {"outcome": "selected", "optionId": ""}}),
+        json!({"outcome": {"outcome": ""}}),
+    ] {
+        let err = actor
+            .command(
+                Request::Send {
+                    session: "pinned-val".into(),
+                    attachment: c1.clone(),
+                    message: json!({"jsonrpc": "2.0", "id": perm_relay, "result": bad_result}),
+                    charge: None,
+                },
+                &writes,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad_result}");
+        assert!(child_rx.try_recv().is_err(), "{bad_result}");
+        assert!(actor.client_requests[&perm_relay].resolved_reply.is_none());
+        assert!(actor.client_requests[&perm_relay].targets.contains(&c2));
+    }
+
+    // Valid offered optionId from c2 wins and cancels c1.
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-val".into(),
+                attachment: c2.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": perm_relay,
+                    "result": {"outcome": {"outcome": "selected", "optionId": "allow_once"}}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let perm_reply = child_rx.try_recv().unwrap().message;
+    assert_eq!(perm_reply["id"], "perm-1");
+    assert_eq!(perm_reply["result"]["outcome"]["optionId"], "allow_once");
+    assert_eq!(
+        actor
+            .active_attachment(&c1)
+            .unwrap()
+            .events
+            .back()
+            .unwrap()
+            .1["method"],
+        "$/cancel_request"
+    );
+
+    // 2. Form elicitation with required field.
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "form-1",
+                "method": "elicitation/create",
+                "params": {
+                    "sessionId": "pinned-val",
+                    "mode": "form",
+                    "message": "Pick",
+                    "requestedSchema": {
+                        "type": "object",
+                        "required": ["question_0"],
+                        "properties": {"question_0": {"type": "string"}}
+                    }
+                }
+            }))
+            .is_none()
+    );
+    let form_relay = actor.client_requests.keys().next().unwrap().clone();
+
+    // Missing content, null content, missing required key, and non-scalar content value MUST fail.
+    for bad_result in [
+        json!({"action": "accept"}),
+        json!({"action": "accept", "content": null}),
+        json!({"action": "accept", "content": "not-an-object"}),
+        json!({"action": "accept", "content": {}}),
+        json!({"action": "accept", "content": {"question_0": {"nested": true}}}),
+        json!({"action": ""}),
+    ] {
+        let err = actor
+            .command(
+                Request::Send {
+                    session: "pinned-val".into(),
+                    attachment: c1.clone(),
+                    message: json!({"jsonrpc": "2.0", "id": form_relay, "result": bad_result}),
+                    charge: None,
+                },
+                &writes,
+            )
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST, "{bad_result}");
+        assert!(child_rx.try_recv().is_err(), "{bad_result}");
+        assert!(actor.client_requests[&form_relay].resolved_reply.is_none());
+    }
+
+    // Valid form answer from c2 succeeds and cancels c1.
+    actor
+        .command(
+            Request::Send {
+                session: "pinned-val".into(),
+                attachment: c2,
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": form_relay,
+                    "result": {"action": "accept", "content": {"question_0": "opt-a"}}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let form_reply = child_rx.try_recv().unwrap().message;
+    assert_eq!(form_reply["id"], "form-1");
+    assert_eq!(form_reply["result"]["content"]["question_0"], "opt-a");
+    assert_eq!(
+        actor
+            .active_attachment(&c1)
+            .unwrap()
+            .events
+            .back()
+            .unwrap()
+            .1["params"]["requestId"],
+        form_relay
+    );
+}
+
+#[tokio::test]
+async fn relay_preserves_unknown_extension_actions_and_keeps_default_route_after_invalid_reply() {
+    // 1. Unit check: custom/future elicitation and permission actions forward immediately!
+    let mut actor = default_actor("ext-act", Duration::from_secs(300));
+    actor.session_result = Some(json!({"sessionId": "ext-act", "configOptions": []}));
+    let (writes, mut child_rx) = mpsc::channel(8);
+    let a1 = actor
+        .command(
+            Request::Attach {
+                session: "ext-act".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"ext-act"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-ext",
+                "method": "elicitation/create",
+                "params": {"sessionId": "ext-act", "mode": "form", "message": "ext"}
+            }))
+            .is_none()
+    );
+    let ask_relay = actor.client_requests.keys().next().unwrap().clone();
+    actor
+        .command(
+            Request::Send {
+                session: "ext-act".into(),
+                attachment: a1.clone(),
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": ask_relay,
+                    "result": {"action": "_extension", "vendorFlag": true}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let ask_reply = child_rx.try_recv().unwrap().message;
+    assert_eq!(ask_reply["id"], "ask-ext");
+    assert_eq!(ask_reply["result"]["action"], "_extension");
+    assert_eq!(ask_reply["result"]["vendorFlag"], true);
+
+    assert!(
+        actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "perm-ext",
+                "method": "session/request_permission",
+                "params": {"sessionId": "ext-act", "options": [{"optionId": "allow", "name": "Allow", "kind": "allow_once"}]}
+            }))
+            .is_none()
+    );
+    let perm_relay = actor.client_requests.keys().next().unwrap().clone();
+    actor
+        .command(
+            Request::Send {
+                session: "ext-act".into(),
+                attachment: a1,
+                message: json!({
+                    "jsonrpc": "2.0",
+                    "id": perm_relay,
+                    "result": {"outcome": {"outcome": "_policy_defer", "ttl": 30}}
+                }),
+                charge: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let perm_reply = child_rx.try_recv().unwrap().message;
+    assert_eq!(perm_reply["id"], "perm-ext");
+    assert_eq!(perm_reply["result"]["outcome"]["outcome"], "_policy_defer");
+    assert_eq!(perm_reply["result"]["outcome"]["ttl"], 30);
+
+    // 2. HTTP default-mode check: an invalid client reply does NOT consume relay_routes,
+    //    so a subsequent valid reply from the same controller still routes and resolves!
+    let harness = PinnedHarness::default_mode(Duration::from_secs(60)).await;
+    let source = r#"
+import sys, json
+prompt_req = None
+def emit(v): print(json.dumps(v), flush=True)
+for line in sys.stdin:
+    req = json.loads(line)
+    if 'method' not in req:
+        if req['id'] == 'ask-http' and prompt_req:
+            emit({'jsonrpc':'2.0','id':prompt_req['id'],'result':{'got': req.get('result')}})
+            prompt_req = None
+        continue
+    m = req['method']
+    if m == 'initialize':
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':2,'info':{'name':'fake','version':'1'},'capabilities':{}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{'sessionId':'def-ext','configOptions':[]}})
+    elif m == 'session/prompt':
+        prompt_req = req
+        emit({'jsonrpc':'2.0','id':'ask-http','method':'elicitation/create','params':{'sessionId':'def-ext','mode':'form','message':'hi'}})
+    elif 'id' in req:
+        emit({'jsonrpc':'2.0','id':req['id'],'result':{}})
+"#;
+    harness.child_source("def-ext", source, &[]).await;
+    let c = harness
+        .connect_with_capabilities("ctrl", json!({"elicitation": {"form": {}}}))
+        .await;
+    let mut s = c.open_session_stream("def-ext").await;
+    assert_eq!(
+        c.post(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"def-ext"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let _ = s.next_matching(|e| e["id"] == 1).await;
+    assert_eq!(
+        c.post(json!({"jsonrpc":"2.0","id":"p1","method":"session/prompt","params":{"sessionId":"def-ext","prompt":[{"type":"text","text":"go"}]}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let q = s
+        .next_matching(|e| e["method"] == "elicitation/create")
+        .await;
+    let rid = q["id"].as_str().unwrap().to_owned();
+
+    // First send an invalid form accept (missing content) -> rejected silently with diagnostic, route preserved!
+    assert_eq!(
+        c.post(json!({"jsonrpc":"2.0","id":rid,"result":{"action":"accept"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    // Then send a valid extension action -> succeeds immediately without waiting for timeout!
+    assert_eq!(
+        c.post(json!({"jsonrpc":"2.0","id":rid,"result":{"action":"_extension","k":"v"}}))
+            .await,
+        StatusCode::ACCEPTED
+    );
+    let done = s.next_matching(|e| e["id"] == "p1").await;
+    assert_eq!(done["result"]["got"]["action"], "_extension");
+    assert_eq!(done["result"]["got"]["k"], "v");
+    let _ = c.delete().await;
+}
+
+#[test]
+fn startup_reserved_relays_do_not_exhaust_live_queue_before_first_poll() {
+    let (writes, _child_rx) = mpsc::channel(8);
+
+    // 1. Event-count bound (both pinned and default modes):
+    //    journal has MAX_QUEUE - 4 events (+ 2 snapshots + 1 startup result = MAX_QUEUE - 1,
+    //    leaving 1 live slot). Appending 2 pending relays via push_reserved must NOT consume
+    //    that 1 live slot when a live update arrives before the joiner's first poll!
+    for is_pinned in [true, false] {
+        let mut actor = if is_pinned {
+            pinned_actor("res-count", Duration::from_secs(60))
+        } else {
+            default_actor("res-count", Duration::from_secs(60))
+        };
+        actor.session_result = Some(json!({"sessionId": "res-count", "configOptions": []}));
+        let c1 = actor
+            .command(
+                Request::Attach {
+                    session: "res-count".into(),
+                    replay: ReplayMode::None,
+                    replace: false,
+                    startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"res-count"}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        for i in 0..(MAX_QUEUE - 4) {
+            actor.output(json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": "res-count", "update": {"sessionUpdate": "notice", "message": format!("e-{i}")}}
+            }));
+            if i % 64 == 0 {
+                let cur = actor.active_attachment(&c1).unwrap().next;
+                let _ = actor.command(
+                    Request::Poll {
+                        session: "res-count".into(),
+                        attachment: c1.clone(),
+                        cursor: cur,
+                    },
+                    &writes,
+                );
+            }
+        }
+        assert!(actor.replay_complete);
+        for k in 0..2 {
+            assert!(
+                actor
+                    .output(json!({
+                        "jsonrpc": "2.0",
+                        "id": format!("ask-{k}"),
+                        "method": "elicitation/create",
+                        "params": {"sessionId": "res-count", "mode": "form", "message": format!("q-{k}")}
+                    }))
+                    .is_none()
+            );
+        }
+
+        let joiner = actor
+            .command(
+                Request::Attach {
+                    session: "res-count".into(),
+                    replay: ReplayMode::Start,
+                    replace: !is_pinned,
+                    startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"res-count","replayFrom":{"type":"start"}}})),
+                },
+                &writes,
+            )
+            .unwrap()["attachment"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        // Emit an ordinary live update BEFORE the joiner's first poll!
+        actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "res-count", "update": {"sessionUpdate": "notice", "message": "live-after-startup"}}
+        }));
+
+        // Drain the joiner via Poll: MUST NOT overflow and MUST deliver startup result,
+        // both reserved relays, and the live update in order!
+        let mut cursor = 0;
+        let mut drained = Vec::new();
+        loop {
+            let polled = actor
+                .command(
+                    Request::Poll {
+                        session: "res-count".into(),
+                        attachment: joiner.clone(),
+                        cursor,
+                    },
+                    &writes,
+                )
+                .unwrap();
+            let batch = polled["events"].as_array().unwrap();
+            if batch.is_empty() {
+                break;
+            }
+            for item in batch {
+                cursor = item["cursor"].as_u64().unwrap();
+                drained.push(item["message"].clone());
+            }
+        }
+        assert_eq!(drained.len(), (MAX_QUEUE - 1) + 2 + 1);
+        assert!(drained.iter().any(|m| m["id"] == 2));
+        assert_eq!(
+            drained
+                .iter()
+                .filter(|m| m["method"] == "elicitation/create")
+                .count(),
+            2
+        );
+        assert_eq!(
+            drained.last().unwrap()["params"]["update"]["message"],
+            "live-after-startup"
+        );
+        // After draining past the reserved events, reserved counters return to 0.
+        let att = actor.active_attachment(&joiner).unwrap();
+        assert!(att.reserved.is_empty());
+        assert_eq!(att.reserved_bytes, 0);
+    }
+
+    // 2. Byte-bound variant: replay leaves ~16 KiB headroom, 128 KiB reserved relay is appended,
+    //    and a 1 KiB live update arrives before first poll -> MUST NOT overflow!
+    let mut byte_actor = pinned_actor("res-bytes", Duration::from_secs(60));
+    byte_actor.session_result = Some(json!({"sessionId": "res-bytes", "configOptions": []}));
+    let b1 = byte_actor
+        .command(
+            Request::Attach {
+                session: "res-bytes".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":1,"method":"session/resume","params":{"sessionId":"res-bytes"}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let pad = "b".repeat(512 * 1024 - 2048);
+    for i in 0..16 {
+        byte_actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "res-bytes", "update": {"sessionUpdate": "notice", "message": format!("{i}:{pad}")}}
+        }));
+        let cur = byte_actor.active_attachment(&b1).unwrap().next;
+        let _ = byte_actor.command(
+            Request::Poll {
+                session: "res-bytes".into(),
+                attachment: b1.clone(),
+                cursor: cur,
+            },
+            &writes,
+        );
+    }
+    let big_relay = "r".repeat(128 * 1024);
+    assert!(
+        byte_actor
+            .output(json!({
+                "jsonrpc": "2.0",
+                "id": "ask-big",
+                "method": "elicitation/create",
+                "params": {"sessionId": "res-bytes", "mode": "form", "message": big_relay}
+            }))
+            .is_none()
+    );
+    let b2 = byte_actor
+        .command(
+            Request::Attach {
+                session: "res-bytes".into(),
+                replay: ReplayMode::Start,
+                replace: false,
+                startup: Some(json!({"jsonrpc":"2.0","id":2,"method":"session/resume","params":{"sessionId":"res-bytes","replayFrom":{"type":"start"}}})),
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    byte_actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": "res-bytes", "update": {"sessionUpdate": "notice", "message": "small-live-update"}}
+    }));
+    let polled = byte_actor
+        .command(
+            Request::Poll {
+                session: "res-bytes".into(),
+                attachment: b2,
+                cursor: 0,
+            },
+            &writes,
+        )
+        .unwrap();
+    let events = polled["events"].as_array().unwrap();
+    assert_eq!(events.len(), 16 + 3 + 1 + 1);
+    assert_eq!(
+        events.last().unwrap()["message"]["params"]["update"]["message"],
+        "small-live-update"
+    );
+}
