@@ -23,6 +23,27 @@ fn entries(value: &Value) -> &[Value] {
 fn reserved(id: &Value) -> bool {
     id.as_str().is_some_and(|id| id.starts_with(PREFIX))
 }
+enum IdCheck {
+    Ok,
+    Rejected,
+    Unfitting(String),
+}
+
+fn check_request_id(output: &mut impl io::Write, value: &Value) -> Result<IdCheck, Error> {
+    if !value.is_array()
+        && value.get("method").is_some()
+        && let Some(id) = value.get("id")
+        && let Err(error) = super::super::validate_request_id(id)
+    {
+        if let Some(response) = super::super::bounded_error_response(id.clone(), &error) {
+            emit(output, &response)?;
+            return Ok(IdCheck::Rejected);
+        }
+        return Ok(IdCheck::Unfitting(error.1));
+    }
+    Ok(IdCheck::Ok)
+}
+
 fn reject(
     output: &mut impl io::Write,
     value: &Value,
@@ -271,18 +292,28 @@ pub(super) async fn run(
             let delay =
                 tokio::time::sleep(Duration::from_millis(250u64 << (attempt - 1)).min(remaining));
             tokio::pin!(delay);
+            let mut aborted = false;
             loop {
                 let line = std::pin::pin!(lines.recv());
                 match select(&mut delay, line).await {
                     Either::Left(_) => break,
-                    Either::Right((Some((_, line)), _)) => reject(
-                        &mut output,
-                        &serde_json::from_str::<Value>(&line?)?,
-                        "not_sent",
-                        &session,
-                    )?,
+                    Either::Right((Some((_, line)), _)) => {
+                        let value = serde_json::from_str::<Value>(&line?)?;
+                        match check_request_id(&mut output, &value)? {
+                            IdCheck::Ok => reject(&mut output, &value, "not_sent", &session)?,
+                            IdCheck::Rejected => {}
+                            IdCheck::Unfitting(message) => {
+                                terminal = Some(message);
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
                     Either::Right((None, _)) => return Ok(()),
                 }
+            }
+            if aborted {
+                continue;
             }
         }
         let (mut channel, mut transport) = client(&remote)?.into_bounded_channel_and_future();
@@ -369,19 +400,14 @@ pub(super) async fn run(
                         reject(&mut output, &value, "not_sent", &session)?;
                         continue;
                     }
-                    if value.get("method").is_some()
-                        && let Some(id) = value.get("id")
-                        && let Err(error) = super::super::validate_request_id(id)
-                    {
-                        if let Some(response) =
-                            super::super::bounded_error_response(id.clone(), &error)
-                        {
-                            emit(&mut output, &response)?;
+                    match check_request_id(&mut output, &value)? {
+                        IdCheck::Ok => {}
+                        IdCheck::Rejected => continue,
+                        IdCheck::Unfitting(message) => {
+                            terminal = Some(message);
+                            lost = true;
                             continue;
                         }
-                        terminal = Some(error.1);
-                        lost = true;
-                        continue;
                     }
                     if phase != "live"
                         || resumed.is_some()

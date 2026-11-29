@@ -1190,7 +1190,18 @@ for line in sys.stdin:
         ))
         .await
         .unwrap();
-        let failed = until_kind(&mut output, "failed").await;
+        let mut failed = None;
+        while failed.is_none() {
+            let value = output.recv().await.unwrap();
+            assert!(
+                value.get("id") != Some(&json!(unfitting_id)),
+                "must not emit an oversized error frame echoing the unfitting ID"
+            );
+            if value["params"]["_meta"][META]["kind"] == "failed" {
+                failed = Some(value);
+            }
+        }
+        let failed = failed.unwrap();
         assert!(
             failed["params"]["update"]["description"]
                 .as_str()
@@ -1199,7 +1210,7 @@ for line in sys.stdin:
         );
         assert!(
             output.try_recv().is_err(),
-            "must not emit an oversized error frame echoing the unfitting ID"
+            "must not emit any frame after terminal failure"
         );
     };
     let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
@@ -1213,4 +1224,179 @@ for line in sys.stdin:
         "expected transport failure for unfitting ID, got: {err}"
     );
     server_task.abort();
+}
+
+#[tokio::test]
+async fn reconnect_backoff_applies_request_id_bounds_and_preserves_not_sent_for_valid_ids() {
+    use super::super::super::{MAX_HTTP_FRAME, MAX_REQUEST_ID_BYTES};
+
+    // 1) During reconnect backoff: valid-ID requests still get `not_sent`, while fitting
+    //    over-budget IDs get `request_id_too_large` (`terminal: false`), and recovery still commits.
+    let mut server = Server::new(None).await;
+    let remote = server.remote.clone();
+    let (send, lines) = mpsc::channel(16);
+    let (writer, mut output) = output_pipe();
+    let over_budget_id = "o".repeat(MAX_REQUEST_ID_BYTES + 256);
+    let scenario = async {
+        send.send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            server.requests.recv().await.unwrap()["method"],
+            "initialize"
+        );
+        until_id(&mut output, json!(1)).await;
+        send.send(frame(
+            2,
+            "session/new",
+            json!({"cwd":"/local","mcpServers":[]}),
+        ))
+        .await
+        .unwrap();
+        let new = server.requests.recv().await.unwrap();
+        server.result(
+            &new,
+            json!({"sessionId":"durable","configOptions":[],"_meta":{"kit/gateway":{"attachment":"owner-1"}}}),
+            "",
+        );
+        until_id(&mut output, json!(2)).await;
+
+        // Drop transport so bridge enters reconnect backoff (250 ms delay after `begin`).
+        server.events.send(("*".into(), None)).unwrap();
+        until_kind(&mut output, "begin").await;
+
+        // Immediately send both a valid-ID request and a fitting over-budget-ID request during backoff.
+        send.send(frame(
+            3,
+            "kit/session/status",
+            json!({"sessionId":"durable"}),
+        ))
+        .await
+        .unwrap();
+        send.send((
+            Instant::now(),
+            Ok(json!({
+                "jsonrpc": "2.0",
+                "id": over_budget_id,
+                "method": "kit/session/status",
+                "params": {"sessionId": "durable"}
+            })
+            .to_string()),
+        ))
+        .await
+        .unwrap();
+        let valid_rejected = until_id(&mut output, json!(3)).await;
+        assert_eq!(valid_rejected["error"]["data"]["reason"], "not_sent");
+        let over_rejected = until_id(&mut output, json!(over_budget_id)).await;
+        assert_eq!(
+            over_rejected["error"]["data"]["reason"],
+            "request_id_too_large"
+        );
+        assert_eq!(over_rejected["error"]["data"]["terminal"], false);
+
+        // Recovery still completes normally after backoff.
+        assert_eq!(
+            server.requests.recv().await.unwrap()["method"],
+            "initialize"
+        );
+        let resume = server.requests.recv().await.unwrap();
+        assert_eq!(resume["method"], "session/resume");
+        server.update(json!({"sessionUpdate":"config_option_update","configOptions":[]}));
+        server.update(json!({"sessionUpdate":"state_update","state":"idle"}));
+        server.result(
+            &resume,
+            json!({"_meta":{"kit/gateway":{"attachment":"owner-2","historyAvailable":true,"stateSnapshot":true,"configSnapshot":true}}}),
+            "durable",
+        );
+        until_kind(&mut output, "commit").await;
+        drop(send);
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(run(remote, "/remote".into(), lines, writer), scenario)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(server.requests.try_recv().is_err());
+
+    // 2) An unfitting over-budget ID received during reconnect backoff fails the bridge cleanly
+    //    without emitting an oversized error frame echoing that ID.
+    let mut server2 = Server::new(None).await;
+    let remote2 = server2.remote.clone();
+    let (send2, lines2) = mpsc::channel(16);
+    let (writer2, mut output2) = output_pipe();
+    let unfitting_id = "u".repeat(MAX_HTTP_FRAME - 80);
+    let scenario2 = async {
+        send2
+            .send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        assert_eq!(
+            server2.requests.recv().await.unwrap()["method"],
+            "initialize"
+        );
+        until_id(&mut output2, json!(1)).await;
+        send2
+            .send(frame(
+                2,
+                "session/new",
+                json!({"cwd":"/local","mcpServers":[]}),
+            ))
+            .await
+            .unwrap();
+        let new = server2.requests.recv().await.unwrap();
+        server2.result(
+            &new,
+            json!({"sessionId":"durable","configOptions":[],"_meta":{"kit/gateway":{"attachment":"owner-1"}}}),
+            "",
+        );
+        until_id(&mut output2, json!(2)).await;
+
+        server2.events.send(("*".into(), None)).unwrap();
+        until_kind(&mut output2, "begin").await;
+
+        send2
+            .send((
+                Instant::now(),
+                Ok(json!({
+                    "jsonrpc": "2.0",
+                    "id": unfitting_id,
+                    "method": "session/list",
+                    "params": {}
+                })
+                .to_string()),
+            ))
+            .await
+            .unwrap();
+        let mut failed = None;
+        while failed.is_none() {
+            let value = output2.recv().await.unwrap();
+            assert!(
+                value.get("id") != Some(&json!(unfitting_id)),
+                "backoff must not emit an oversized error frame echoing the unfitting ID"
+            );
+            if value["params"]["_meta"][META]["kind"] == "failed" {
+                failed = Some(value);
+            }
+        }
+        let failed = failed.unwrap();
+        assert!(
+            failed["params"]["update"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("request id exceeds")
+        );
+        assert!(output2.try_recv().is_err());
+    };
+    let (result2, ()) = tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(run(remote2, "/remote".into(), lines2, writer2), scenario2)
+    })
+    .await
+    .unwrap();
+    let err2 = result2.unwrap_err().to_string();
+    assert!(
+        err2.contains("request id exceeds"),
+        "expected backoff transport failure for unfitting ID, got: {err2}"
+    );
+    assert!(server2.requests.try_recv().is_err());
 }
