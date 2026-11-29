@@ -437,7 +437,11 @@ impl Failure {
             ("reason", self.2.into()),
             (
                 "terminal",
-                (!matches!(self.2, "unavailable" | "frame_too_large")).into(),
+                (!matches!(
+                    self.2,
+                    "unavailable" | "frame_too_large" | "request_id_too_large"
+                ))
+                .into(),
             ),
         ])
     }
@@ -1192,7 +1196,11 @@ struct Actor {
 }
 fn validate_request_id(id: &Value) -> Result<(), Failure> {
     if id.to_string().len() > MAX_REQUEST_ID_BYTES {
-        return Err(Failure::bad("ACP request id exceeds gateway limit"));
+        return Err(Failure(
+            StatusCode::BAD_REQUEST,
+            "ACP request id exceeds gateway limit".into(),
+            "request_id_too_large",
+        ));
     }
     Ok(())
 }

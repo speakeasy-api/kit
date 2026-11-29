@@ -7587,7 +7587,8 @@ async fn over_budget_request_id_rejected_at_admission_without_oversized_error_or
             &writes,
         )
         .unwrap_err();
-    assert_eq!(attach_err.2, "protocol");
+    assert_eq!(attach_err.2, "request_id_too_large");
+    assert_eq!(attach_err.data()["terminal"], false);
 
     let att = actor
         .command(
@@ -7626,7 +7627,8 @@ async fn over_budget_request_id_rejected_at_admission_without_oversized_error_or
             &writes,
         )
         .unwrap_err();
-    assert_eq!(send_err.2, "protocol");
+    assert_eq!(send_err.2, "request_id_too_large");
+    assert_eq!(send_err.data()["terminal"], false);
     assert!(child_rx.try_recv().is_err());
     assert!(actor.attachments[&att].failed.is_none());
 
@@ -7738,7 +7740,11 @@ for line in sys.stdin:
         .next_matching(|e| e["id"] == fitting_over_budget_id)
         .await;
     assert_eq!(correlated_err["error"]["code"], -32000);
-    assert_eq!(correlated_err["error"]["data"]["reason"], "protocol");
+    assert_eq!(
+        correlated_err["error"]["data"]["reason"],
+        "request_id_too_large"
+    );
+    assert_eq!(correlated_err["error"]["data"]["terminal"], false);
 
     // Connection and session control remain intact after the correlated rejection!
     assert_eq!(
