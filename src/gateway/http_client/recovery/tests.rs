@@ -662,3 +662,193 @@ async fn non_terminal_frame_too_large_controller_notice_triggers_recovery() {
     result.unwrap();
     assert!(server.requests.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn real_gateway_full_replay_preserves_frame_too_large_cause_and_keeps_explicit_no_replay_opt_in()
+ {
+    use super::super::super::{
+        Actor, BearerToken, DEFAULT_CLIENT_REQUEST_TIMEOUT, Entry, Gateway, MAX_HTTP_FRAME, router,
+    };
+    use std::{
+        collections::HashMap,
+        process::Stdio,
+        sync::{Arc, atomic::AtomicBool},
+    };
+    use tokio::sync::{Mutex, watch};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let mut credential = tempfile::NamedTempFile::new().unwrap();
+    writeln!(credential, "test-token").unwrap();
+    let token_path = credential.path().to_owned();
+    let gateway = Arc::new(Gateway {
+        stopping: AtomicBool::new(false),
+        token: BearerToken::load(&token_path).unwrap(),
+        roots: vec![root.clone()],
+        pinned_session: None,
+        client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
+        sessions: Mutex::new(HashMap::new()),
+    });
+
+    let source = format!(
+        r#"
+import sys, json
+def emit(v): print(json.dumps(v), flush=True)
+oversized = 'x' * ({} + 2048)
+for line in sys.stdin:
+    req = json.loads(line)
+    m = req['method']
+    if m == 'initialize':
+        emit({{'jsonrpc':'2.0','id':req['id'],'result':{{'protocolVersion':2,'info':{{'name':'fake','version':'1'}},'capabilities':{{}}}}}})
+    elif m in ('session/new', 'session/resume'):
+        emit({{'jsonrpc':'2.0','id':req['id'],'result':{{'sessionId':'oversized-replay','configOptions':[]}}}})
+    elif m == 'kit/session/status':
+        if req['params'].get('emit_oversized'):
+            emit({{'jsonrpc':'2.0','method':'session/update','params':{{'sessionId':'oversized-replay','update':{{'sessionUpdate':'agent_message_chunk','content':{{'type':'text','text':oversized}}}}}}}})
+        emit({{'jsonrpc':'2.0','id':req['id'],'result':{{'settled':True}}}})
+    elif 'id' in req:
+        emit({{'jsonrpc':'2.0','id':req['id'],'result':{{}}}})
+"#,
+        MAX_HTTP_FRAME
+    );
+    let child = tokio::process::Command::new("python3")
+        .args(["-u", "-c", &source])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let actor = Actor::new(
+        "oversized-replay".into(),
+        root.clone(),
+        false,
+        false,
+        DEFAULT_CLIENT_REQUEST_TIMEOUT,
+    );
+    let (actor_tx, actor_rx) = mpsc::channel(32);
+    let (completion, stopped) = watch::channel(());
+    tokio::spawn(async move {
+        actor.run(child, actor_rx).await;
+        drop(completion);
+    });
+    gateway.sessions.lock().await.insert(
+        "oversized-replay".into(),
+        Entry {
+            root: root.clone(),
+            sender: actor_tx,
+            stopped,
+        },
+    );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let app = router(gateway).unwrap();
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    // 1) Default client (no_replay: false) attaches, triggers an oversized live update, enters
+    // automatic recovery, and hits terminal `replay_unavailable` on real full replay -> both the
+    // emitted failure notice and returned error must preserve `frame_too_large` alongside
+    // `replay_unavailable` and the explicit `--remote-no-replay` opt-in.
+    let remote = super::super::super::Remote {
+        url: format!("http://{address}"),
+        credential_file: token_path.clone(),
+        session: Some("oversized-replay".into()),
+        no_replay: false,
+    };
+    let (send, lines) = mpsc::channel(16);
+    let (writer, mut output) = output_pipe();
+    let scenario = async {
+        send.send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        until_id(&mut output, json!(1)).await;
+        send.send(frame(2, "session/new", json!({"cwd":root,"mcpServers":[]})))
+            .await
+            .unwrap();
+        let initial_commit = until_kind(&mut output, "commit").await;
+        assert_eq!(
+            initial_commit["params"]["_meta"][META]["historyAvailable"],
+            true
+        );
+        until_id(&mut output, json!(2)).await;
+
+        send.send(frame(
+            3,
+            "kit/session/status",
+            json!({"sessionId":"oversized-replay","emit_oversized":true}),
+        ))
+        .await
+        .unwrap();
+        let begin = until_kind(&mut output, "begin").await;
+        assert!(begin["params"]["_meta"][META]["epoch"].as_u64().unwrap() >= 2);
+        let failed = until_kind(&mut output, "failed").await;
+        let failed_msg = failed["params"]["update"]["description"].as_str().unwrap();
+        assert_eq!(failed["params"]["_meta"][META]["message"], failed_msg);
+        assert!(
+            failed_msg.contains("replay_unavailable")
+                && failed_msg.contains("frame_too_large")
+                && failed_msg.contains("--remote-no-replay"),
+            "failed notice must preserve both replay_unavailable and frame_too_large: {failed_msg}"
+        );
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(run(remote, root.clone(), lines, writer), scenario)
+    })
+    .await
+    .unwrap();
+    let err = result.unwrap_err().to_string();
+    assert!(
+        err.contains("replay_unavailable")
+            && err.contains("frame_too_large")
+            && err.contains("--remote-no-replay"),
+        "returned error must preserve both replay_unavailable and frame_too_large: {err}"
+    );
+
+    // 2) Explicit --remote-no-replay opt-in attaches cleanly to the same resident session.
+    let remote_no_replay = super::super::super::Remote {
+        url: format!("http://{address}"),
+        credential_file: token_path,
+        session: Some("oversized-replay".into()),
+        no_replay: true,
+    };
+    let (send2, lines2) = mpsc::channel(16);
+    let (writer2, mut output2) = output_pipe();
+    let scenario2 = async {
+        send2
+            .send(frame(1, "initialize", initialize_params().unwrap()))
+            .await
+            .unwrap();
+        until_id(&mut output2, json!(1)).await;
+        send2
+            .send(frame(2, "session/new", json!({"cwd":root,"mcpServers":[]})))
+            .await
+            .unwrap();
+        let commit = until_kind(&mut output2, "commit").await;
+        assert_eq!(commit["params"]["_meta"][META]["historyAvailable"], false);
+        until_id(&mut output2, json!(2)).await;
+        send2
+            .send(frame(
+                3,
+                "kit/session/status",
+                json!({"sessionId":"oversized-replay"}),
+            ))
+            .await
+            .unwrap();
+        let reply = until_id(&mut output2, json!(3)).await;
+        assert_eq!(reply["result"]["settled"], true);
+        drop(send2);
+    };
+    let (result2, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(
+            run(remote_no_replay, root.clone(), lines2, writer2),
+            scenario2
+        )
+    })
+    .await
+    .unwrap();
+    result2.unwrap();
+    server_task.abort();
+}

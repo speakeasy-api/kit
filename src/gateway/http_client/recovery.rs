@@ -220,6 +220,7 @@ pub(super) async fn run(
     let mut epoch = 1;
     let mut attempt = 0;
     let mut recovery_start = None;
+    let mut recovery_cause: Option<String> = None;
     let mut gate = None;
     let mut terminal: Option<String> = None;
     loop {
@@ -512,9 +513,14 @@ pub(super) async fn run(
                                 )?;
                                 pending.remove(index);
                             }
-                            terminal = Some(format!(
-                                "Gateway {reason}; submission outcome may be unknown. Inspect kit gateway list and restart explicitly; replay_unavailable requires explicit --remote-no-replay opt-in."
-                            ));
+                            terminal = Some(match (reason, recovery_cause.as_deref()) {
+                                ("replay_unavailable", Some("frame_too_large")) => {
+                                    "Gateway replay_unavailable after frame_too_large (live update exceeded the 1 MiB HTTP frame limit); submission outcome may be unknown. Inspect kit gateway list and restart explicitly; replay_unavailable requires explicit --remote-no-replay opt-in.".into()
+                                }
+                                _ => format!(
+                                    "Gateway {reason}; submission outcome may be unknown. Inspect kit gateway list and restart explicitly; replay_unavailable requires explicit --remote-no-replay opt-in."
+                                ),
+                            });
                             lost = true;
                             break;
                         }
@@ -522,6 +528,10 @@ pub(super) async fn run(
                             && value["params"]["sessionId"].as_str() == session.as_deref()
                             && value["params"]["update"]["sessionUpdate"] == "_gateway_controller"
                         {
+                            recovery_cause =
+                                value["params"]["update"]["_meta"]["kit/gateway"]["reason"]
+                                    .as_str()
+                                    .map(str::to_owned);
                             lost = true;
                             break;
                         }
@@ -552,6 +562,7 @@ pub(super) async fn run(
                                     phase = "live";
                                     gate = Some(Instant::now());
                                     recovery_start = None;
+                                    recovery_cause = None;
                                     attempt = 0;
                                     // Initial initialize is safe to retry; preserve its original local ID.
                                     if let Some(index) =
@@ -624,6 +635,7 @@ pub(super) async fn run(
                                     phase = "live";
                                     gate = Some(Instant::now());
                                     recovery_start = None;
+                                    recovery_cause = None;
                                     notice(
                                         &mut output,
                                         session.as_deref().ok_or("Missing durable target")?,

@@ -1053,11 +1053,11 @@ impl Attachment {
     }
     fn push_shared(&mut self, message: Arc<Value>) -> Result<(), AttachmentFailure> {
         let bytes = message.to_string().len();
-        if self.live_events() >= MAX_QUEUE || self.live_bytes() + bytes > MAX_REPLAY {
-            return Err(AttachmentFailure::QueueOverflow);
-        }
         if bytes > MAX_HTTP_FRAME {
             return Err(AttachmentFailure::FrameTooLarge);
+        }
+        if self.live_events() >= MAX_QUEUE || self.live_bytes() + bytes > MAX_REPLAY {
+            return Err(AttachmentFailure::QueueOverflow);
         }
         self.bytes += bytes;
         self.next += 1;

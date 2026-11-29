@@ -1792,7 +1792,9 @@ fn detached_owner_fences_replaced_controller_and_preserves_recovery_high_water_m
             .unwrap();
         let b = actor.sole_attachment().id.clone();
         if overflow {
-            actor.push_to_attachment(&b, json!({"payload":"x".repeat(MAX_REPLAY)}));
+            for _ in 0..=MAX_QUEUE {
+                actor.push_to_attachment(&b, state_update("running"));
+            }
         } else {
             actor
                 .command(

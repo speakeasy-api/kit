@@ -7477,3 +7477,81 @@ fn startup_relay_payloads_are_shared_and_aggregate_relay_bytes_are_bounded() {
     }
     assert_eq!(matched, 8);
 }
+
+#[test]
+fn oversized_live_update_exceeding_remaining_queue_budget_reports_frame_too_large() {
+    let mut actor = default_actor("overlap-frame-limit", Duration::from_secs(60));
+    actor.session_result = Some(json!({"sessionId": "overlap-frame-limit", "configOptions": []}));
+    let (writes, _child_rx) = mpsc::channel(8);
+
+    let att = actor
+        .command(
+            Request::Attach {
+                session: "overlap-frame-limit".into(),
+                replay: ReplayMode::None,
+                replace: false,
+                startup: Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "session/resume",
+                    "params": {"sessionId": "overlap-frame-limit"}
+                })),
+                elicitation_form: true,
+            },
+            &writes,
+        )
+        .unwrap()["attachment"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Fill the attachment's valid queue near MAX_REPLAY (8 x 900 KiB = 7.2 MiB < 8 MiB) so an
+    // incoming > 1 MiB frame ALSO exceeds the remaining aggregate byte budget.
+    let valid_pad = "a".repeat(900 * 1024);
+    for i in 0..8 {
+        actor.output(json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "overlap-frame-limit",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": format!("{i}:{valid_pad}")}
+                }
+            }
+        }));
+    }
+    assert!(
+        actor.attachments[&att].failed.is_none(),
+        "valid <= 1 MiB frames within MAX_REPLAY must stay queued"
+    );
+
+    // Emit a single > 1 MiB live update that would also push live_bytes past MAX_REPLAY.
+    // Must classify as non-terminal `frame_too_large` rather than `queue_overflow` / `controller_replaced`.
+    let oversized_pad = "b".repeat(MAX_HTTP_FRAME + 1024);
+    actor.output(json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "overlap-frame-limit",
+            "update": {
+                "sessionUpdate": "agent_message_chunk",
+                "content": {"type": "text", "text": oversized_pad}
+            }
+        }
+    }));
+
+    let err = actor
+        .command(
+            Request::Poll {
+                session: "overlap-frame-limit".into(),
+                attachment: att,
+                cursor: 0,
+            },
+            &writes,
+        )
+        .unwrap_err();
+    assert_eq!(err.2, "frame_too_large");
+    assert_eq!(err.data()["reason"], "frame_too_large");
+    assert_eq!(err.data()["terminal"], false);
+}
