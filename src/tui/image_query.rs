@@ -119,11 +119,23 @@ fn query(terminal: &std::fs::File, tmux: bool, blacklist: bool, timeout: Duratio
     // perpetually readable input. The absolute monotonic deadline never resets.
     // One-byte reads stop exactly at DSR, leaving subsequent input untouched.
     for _ in 0..MAX_QUERY_BYTES {
-        if !ready(fd, libc::POLLIN, deadline) {
+        if Instant::now() >= deadline {
             break;
         }
         let mut byte = [0];
-        match terminal.read(&mut byte) {
+        // Replies usually arrive in bursts. Read queued bytes directly from
+        // the nonblocking tty; only wait when no byte is immediately available.
+        // POSIX permits an empty nonblocking tty to report zero or EAGAIN.
+        let mut read = terminal.read(&mut byte);
+        if matches!(read, Ok(0))
+            || matches!(&read, Err(e) if e.kind() == std::io::ErrorKind::WouldBlock)
+        {
+            if !ready(fd, libc::POLLIN, deadline) {
+                break;
+            }
+            read = terminal.read(&mut byte);
+        }
+        match read {
             Ok(0) => break,
             Ok(_) => {}
             Err(e)
