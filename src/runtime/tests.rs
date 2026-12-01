@@ -1570,6 +1570,10 @@ async fn compose_can_load_a_skill_added_after_its_spec_is_frozen() {
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let compose = runtime.compose(0);
     let frozen_description = &compose.specs()[0].description;
+    assert_eq!(
+        &compose.backgroundable.spec().description,
+        frozen_description
+    );
     assert!(frozen_description.contains("- name: reusable"));
     assert!(!frozen_description.contains(r#""enum":["reusable"]"#));
     write_skill(
@@ -1577,6 +1581,11 @@ async fn compose_can_load_a_skill_added_after_its_spec_is_frozen() {
         "added-later",
         "Added after the Compose schema was frozen.",
         "new instructions",
+    );
+    assert!(
+        compose.specs()[0]
+            .description
+            .contains("- name: added-later")
     );
     let source: Arc<dyn ToolSource> = Arc::new(compose.compose.clone());
     let executor: Arc<dyn ToolExecutor> = Arc::new(BasicToolExecutor::new([source]));

@@ -1916,13 +1916,15 @@ impl Runtime {
             children = crate::ahp::hooked_tools(children, hooks);
         }
         let hidden_tools = children.clone();
-        let compose = ComposeTool::wrap(children)
-            .with_config(
-                ComposeConfig::new()
-                    .with_max_nested_tool_calls(128)
-                    .with_max_result_bytes(MAX_COMPOSE_RESULT_BYTES),
-            )
-            .with_backend(HiddenRunletBackend(hidden_tools.clone()));
+        // Compose rebuilds its schema on each builder call. Attach the live
+        // source last so only the final configuration enumerates child tools.
+        let compose = ComposeTool::new(
+            ComposeConfig::new()
+                .with_max_nested_tool_calls(128)
+                .with_max_result_bytes(MAX_COMPOSE_RESULT_BYTES),
+        )
+        .with_backend(HiddenRunletBackend(hidden_tools.clone()))
+        .with_source(children);
         ComposeOnly {
             backgroundable: BackgroundableCompose::new(
                 compose.clone(),
@@ -2705,23 +2707,17 @@ impl DynamicSkillTool {
             .ok_or_else(|| ToolError::InvalidInput("skill name must be a string".into()))
     }
 
-    fn base_names(tool: &Arc<dyn Tool>) -> BTreeSet<String> {
-        tool.current_spec()
-            .and_then(|spec| {
-                spec.input_schema["properties"]["name"]["enum"]
-                    .as_array()
-                    .cloned()
-            })
-            .unwrap_or_default()
+    fn base_names(spec: Option<&ToolSpec>) -> BTreeSet<String> {
+        spec.and_then(|spec| spec.input_schema["properties"]["name"]["enum"].as_array())
             .into_iter()
+            .flatten()
             .filter_map(|name| name.as_str().map(str::to_owned))
             .collect()
     }
 
     fn merged_spec(&self) -> ToolSpec {
-        let base = self.base().ok();
-        let base_spec = base.as_ref().and_then(|tool| tool.current_spec());
-        let mut names = base.as_ref().map(Self::base_names).unwrap_or_default();
+        let base_spec = self.base().ok().and_then(|tool| tool.current_spec());
+        let mut names = Self::base_names(base_spec.as_ref());
         let snapshot = self.plugins.snapshot();
         let plugin_skills = snapshot
             .skills
@@ -2770,7 +2766,7 @@ impl Tool for DynamicSkillTool {
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
         let base = self.base().map_err(ToolError::Unavailable)?;
-        if Self::base_names(&base).contains(Self::requested_name(request)?) {
+        if Self::base_names(base.current_spec().as_ref()).contains(Self::requested_name(request)?) {
             base.proposed_requests(request)
         } else {
             Ok(Vec::new())
@@ -2785,7 +2781,7 @@ impl Tool for DynamicSkillTool {
         let _generation = self.plugins.generation_lease().await;
         let name = Self::requested_name(&request)?.to_owned();
         let base = self.base().map_err(ToolError::Unavailable)?;
-        if Self::base_names(&base).contains(&name) {
+        if Self::base_names(base.current_spec().as_ref()).contains(&name) {
             return base.invoke(request, context).await;
         }
         let snapshot = self.plugins.snapshot();
@@ -3295,7 +3291,7 @@ impl Tool for BackgroundableCompose {
 
     fn current_spec(&self) -> Option<ToolSpec> {
         self.inner.current_spec().map(|mut spec| {
-            spec.description = HiddenRunletBackend(self.hidden_tools.clone()).description(None);
+            spec.description = hidden_tool_description(&self.hidden_tools.specs());
             backgroundable_spec(spec)
         })
     }
@@ -3546,34 +3542,39 @@ fn background_route(request: &ToolRequest) -> RoutingDecision {
     }
 }
 
-fn skill_spec_with_open_name(mut spec: ToolSpec) -> ToolSpec {
-    if let Some(name_schema) = spec
-        .input_schema
+fn open_skill_name(input_schema: &mut Value) {
+    if let Some(name_schema) = input_schema
         .pointer_mut("/properties/name")
         .and_then(Value::as_object_mut)
     {
         name_schema.remove("enum");
     }
-    spec
+}
+
+fn hidden_tool_description(catalog: &[ToolSpec]) -> String {
+    let mut description = RunletBackend.description(None);
+    description.push_str(
+        "\n\nHidden callable tools. Each entry includes the exact compact JSON schemas \
+         used by Runlet for input checking and output typing:",
+    );
+    for spec in catalog {
+        let mut input_schema = std::borrow::Cow::Borrowed(&spec.input_schema);
+        if spec.name.0 == "skill" {
+            open_skill_name(input_schema.to_mut());
+        }
+        let _ = write!(
+            description,
+            "\n\n- `{}`: {}\n  Input JSON schema: `{}`\n  Output JSON schema: `{}`",
+            spec.name.0,
+            spec.description,
+            input_schema,
+            spec.output_schema.as_ref().unwrap_or(&Value::Null),
+        );
+    }
+    description
 }
 
 struct HiddenRunletBackend(agentkit_tools_core::ToolRegistry);
-
-impl HiddenRunletBackend {
-    fn specs(&self) -> Vec<ToolSpec> {
-        self.0
-            .specs()
-            .into_iter()
-            .map(|spec| {
-                if spec.name == ToolName::new("skill") {
-                    skill_spec_with_open_name(spec)
-                } else {
-                    spec
-                }
-            })
-            .collect()
-    }
-}
 
 #[async_trait]
 impl ComposeBackend for HiddenRunletBackend {
@@ -3581,23 +3582,8 @@ impl ComposeBackend for HiddenRunletBackend {
         RunletBackend.name()
     }
 
-    fn description(&self, _catalog: Option<&[ToolSpec]>) -> String {
-        let mut description = RunletBackend.description(None);
-        description.push_str(
-            "\n\nHidden callable tools. Each entry includes the exact compact JSON schemas \
-             used by Runlet for input checking and output typing:",
-        );
-        for spec in self.specs() {
-            let _ = write!(
-                description,
-                "\n\n- `{}`: {}\n  Input JSON schema: `{}`\n  Output JSON schema: `{}`",
-                spec.name.0,
-                spec.description,
-                spec.input_schema,
-                spec.output_schema.as_ref().unwrap_or(&Value::Null),
-            );
-        }
-        description
+    fn description(&self, catalog: Option<&[ToolSpec]>) -> String {
+        hidden_tool_description(catalog.unwrap_or_default())
     }
 
     fn script_description(&self) -> &'static str {
@@ -3605,7 +3591,14 @@ impl ComposeBackend for HiddenRunletBackend {
     }
 
     async fn execute(&self, mut run: BackendRun) -> Result<Value, ComposeOutcome> {
-        run.visible_specs = self.specs();
+        run.visible_specs = self.0.specs();
+        if let Some(skill) = run
+            .visible_specs
+            .iter_mut()
+            .find(|spec| spec.name.0 == "skill")
+        {
+            open_skill_name(&mut skill.input_schema);
+        }
         RunletBackend.execute(run).await
     }
 }
