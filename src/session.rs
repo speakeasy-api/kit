@@ -2730,6 +2730,10 @@ pub(crate) fn belongs_to_workspace(root: &Path, session_id: &str) -> Result<bool
     belongs_to_workspace_in(root, &default_directory()?, session_id)
 }
 
+pub(crate) fn belongs_to_workspace_bound(root: &Path, session_id: &str) -> Result<bool, String> {
+    belongs_to_workspace_bound_in(root, &default_directory()?, session_id)
+}
+
 fn belongs_to_workspace_in(
     root: &Path,
     global_directory: &Path,
@@ -2738,6 +2742,24 @@ fn belongs_to_workspace_in(
     validate_id(session_id)?;
     let root = canonical_workspace(root);
     Ok(select_authority(global_directory, &root, session_id)?.is_some())
+}
+
+fn belongs_to_workspace_bound_in(
+    root: &Path,
+    global_directory: &Path,
+    session_id: &str,
+) -> Result<bool, String> {
+    validate_id(session_id)?;
+    let root = canonical_workspace(root);
+    Ok(select_authority_with(
+        fs::best_effort_global(),
+        global_directory,
+        &root,
+        session_id,
+        false,
+        false,
+    )?
+    .is_some())
 }
 
 fn list_ids_in_with(filesystem: &Fs, directory: &Path) -> Result<Vec<String>, String> {
@@ -7726,6 +7748,45 @@ mod tests {
             Some(canonical_workspace(&first))
         );
         assert!(!belongs_to_workspace_in(&second, storage.path(), "legacy").unwrap());
+    }
+
+    #[test]
+    fn belongs_to_workspace_bound_excludes_unbound_global_fallback() {
+        let storage = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let first = roots.path().join("first");
+        let second = roots.path().join("second");
+        fs::create_dir_all(&first).unwrap();
+        fs::create_dir_all(&second).unwrap();
+
+        // 1. Only an unbound legacy global transcript exists -> explicit resume accepts both,
+        //    but strict workspace-bound ownership reports neither.
+        let global = super::transcript_path(storage.path(), "unbound");
+        write_history(
+            &global,
+            PREVIOUS_SCHEMA_VERSION,
+            "unbound",
+            &["legacy"],
+            None,
+        );
+        assert!(belongs_to_workspace_in(&first, storage.path(), "unbound").unwrap());
+        assert!(belongs_to_workspace_in(&second, storage.path(), "unbound").unwrap());
+        assert!(!belongs_to_workspace_bound_in(&first, storage.path(), "unbound").unwrap());
+        assert!(!belongs_to_workspace_bound_in(&second, storage.path(), "unbound").unwrap());
+
+        // 2. One workspace has a bound transcript AND an unbound global transcript shares the ID ->
+        //    only the workspace with the bound transcript is reported as a bound owner.
+        let first_legacy = workspace_directory(&first);
+        fs::create_dir_all(&first_legacy).unwrap();
+        write_history(
+            &first_legacy.join("unbound.jsonl"),
+            PREVIOUS_SCHEMA_VERSION,
+            "unbound",
+            &["bound-first"],
+            None,
+        );
+        assert!(belongs_to_workspace_bound_in(&first, storage.path(), "unbound").unwrap());
+        assert!(!belongs_to_workspace_bound_in(&second, storage.path(), "unbound").unwrap());
     }
 
     #[cfg(not(windows))]

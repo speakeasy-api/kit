@@ -23,6 +23,50 @@ fn entries(value: &Value) -> &[Value] {
 fn reserved(id: &Value) -> bool {
     id.as_str().is_some_and(|id| id.starts_with(PREFIX))
 }
+enum IdCheck {
+    Ok,
+    Rejected,
+    Unfitting(String),
+}
+
+fn check_request_id(
+    output: &mut impl io::Write,
+    value: &Value,
+    session: &Option<String>,
+) -> Result<IdCheck, Error> {
+    let mut has_over_budget = false;
+    for entry in entries(value) {
+        if entry.get("method").is_some()
+            && let Some(id) = entry.get("id")
+            && let Err(error) = super::super::validate_request_id(id)
+        {
+            if super::super::bounded_error_response(id.clone(), &error).is_none() {
+                return Ok(IdCheck::Unfitting(error.1));
+            }
+            has_over_budget = true;
+        }
+    }
+    if !has_over_budget {
+        return Ok(IdCheck::Ok);
+    }
+    for entry in entries(value) {
+        if entry.get("method").is_some()
+            && let Some(id) = entry.get("id")
+        {
+            match super::super::validate_request_id(id) {
+                Err(error) => {
+                    if let Some(response) = super::super::bounded_error_response(id.clone(), &error)
+                    {
+                        emit(output, &response)?;
+                    }
+                }
+                Ok(()) => reject(output, entry, "not_sent", session)?,
+            }
+        }
+    }
+    Ok(IdCheck::Rejected)
+}
+
 fn reject(
     output: &mut impl io::Write,
     value: &Value,
@@ -220,6 +264,7 @@ pub(super) async fn run(
     let mut epoch = 1;
     let mut attempt = 0;
     let mut recovery_start = None;
+    let mut recovery_cause: Option<String> = None;
     let mut gate = None;
     let mut terminal: Option<String> = None;
     loop {
@@ -270,18 +315,28 @@ pub(super) async fn run(
             let delay =
                 tokio::time::sleep(Duration::from_millis(250u64 << (attempt - 1)).min(remaining));
             tokio::pin!(delay);
+            let mut aborted = false;
             loop {
                 let line = std::pin::pin!(lines.recv());
                 match select(&mut delay, line).await {
                     Either::Left(_) => break,
-                    Either::Right((Some((_, line)), _)) => reject(
-                        &mut output,
-                        &serde_json::from_str::<Value>(&line?)?,
-                        "not_sent",
-                        &session,
-                    )?,
+                    Either::Right((Some((_, line)), _)) => {
+                        let value = serde_json::from_str::<Value>(&line?)?;
+                        match check_request_id(&mut output, &value, &session)? {
+                            IdCheck::Ok => reject(&mut output, &value, "not_sent", &session)?,
+                            IdCheck::Rejected => {}
+                            IdCheck::Unfitting(message) => {
+                                terminal = Some(message);
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
                     Either::Right((None, _)) => return Ok(()),
                 }
+            }
+            if aborted {
+                continue;
             }
         }
         let (mut channel, mut transport) = client(&remote)?.into_bounded_channel_and_future();
@@ -362,6 +417,15 @@ pub(super) async fn run(
                 }
                 Event::Line(Some((admitted, line))) => {
                     let value: Value = serde_json::from_str(&line?)?;
+                    match check_request_id(&mut output, &value, &session)? {
+                        IdCheck::Ok => {}
+                        IdCheck::Rejected => continue,
+                        IdCheck::Unfitting(message) => {
+                            terminal = Some(message);
+                            lost = true;
+                            continue;
+                        }
+                    }
                     if value.is_array() {
                         // The upstream SDK treats a batch as malformed. Reject
                         // it locally before registering any pending IDs.
@@ -512,9 +576,25 @@ pub(super) async fn run(
                                 )?;
                                 pending.remove(index);
                             }
-                            terminal = Some(format!(
-                                "Gateway {reason}; submission outcome may be unknown. Inspect kit gateway list and restart explicitly; replay_unavailable requires explicit --remote-no-replay opt-in."
-                            ));
+                            terminal = Some(match (reason, recovery_cause.as_deref()) {
+                                ("replay_unavailable", Some("frame_too_large")) => {
+                                    "Gateway replay_unavailable after frame_too_large (live update exceeded the 1 MiB HTTP frame limit); submission outcome may be unknown. Inspect kit gateway list and restart explicitly; replay_unavailable requires explicit --remote-no-replay opt-in.".into()
+                                }
+                                _ => format!(
+                                    "Gateway {reason}; submission outcome may be unknown. Inspect kit gateway list and restart explicitly; replay_unavailable requires explicit --remote-no-replay opt-in."
+                                ),
+                            });
+                            lost = true;
+                            break;
+                        }
+                        if value["method"] == "session/update"
+                            && value["params"]["sessionId"].as_str() == session.as_deref()
+                            && value["params"]["update"]["sessionUpdate"] == "_gateway_controller"
+                        {
+                            recovery_cause =
+                                value["params"]["update"]["_meta"]["kit/gateway"]["reason"]
+                                    .as_str()
+                                    .map(str::to_owned);
                             lost = true;
                             break;
                         }
@@ -545,6 +625,7 @@ pub(super) async fn run(
                                     phase = "live";
                                     gate = Some(Instant::now());
                                     recovery_start = None;
+                                    recovery_cause = None;
                                     attempt = 0;
                                     // Initial initialize is safe to retry; preserve its original local ID.
                                     if let Some(index) =
@@ -617,6 +698,7 @@ pub(super) async fn run(
                                     phase = "live";
                                     gate = Some(Instant::now());
                                     recovery_start = None;
+                                    recovery_cause = None;
                                     notice(
                                         &mut output,
                                         session.as_deref().ok_or("Missing durable target")?,

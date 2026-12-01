@@ -158,6 +158,10 @@ struct SdkClient {
 
 impl SdkClient {
     async fn connect(url: &str) -> Self {
+        Self::connect_with_capabilities(url, json!({})).await
+    }
+
+    async fn connect_with_capabilities(url: &str, capabilities: Value) -> Self {
         let mut headers = reqwest::header::HeaderMap::new();
         headers.insert(
             reqwest::header::AUTHORIZATION,
@@ -176,7 +180,17 @@ impl SdkClient {
             transport: tokio::spawn(future.expect("HTTP transport requires a connection driver")),
             updates: Vec::new(),
         };
-        let response = client.request(1, "initialize", json!({"protocolVersion":2,"info":{"name":"standard-sdk-test","version":"0"},"capabilities":{}})).await;
+        let response = client
+            .request(
+                1,
+                "initialize",
+                json!({
+                    "protocolVersion": 2,
+                    "info": {"name": "standard-sdk-test", "version": "0"},
+                    "capabilities": capabilities
+                }),
+            )
+            .await;
         assert_eq!(response["result"]["protocolVersion"], 2, "{response}");
         assert_eq!(
             response["result"]["capabilities"]["session"]["mcp"],
@@ -2096,7 +2110,7 @@ async fn pinned_sdk_http_initialize_capabilities_and_session_stream_contract() {
         initialized,
         json!({"jsonrpc":"2.0","id":1,"result":{
             "protocolVersion":2,"info":{"name":"kit-gateway","version":env!("CARGO_PKG_VERSION")},
-            "capabilities":{"_meta":{"kit/session/status":{}},"session":{"prompt":{"image":{},"audio":{},"embeddedContext":{},"delivery":{"steer":{},"queue":{}}},"list":{},"mcp":{"stdio":{},"http":{},"_meta":{"kit/updateMcp":{"method":"_kit/session/update_mcp","upsert":true}}}}},
+            "capabilities":{"_meta":{"kit/session/status":{},"kit/subagent/steer":{}},"session":{"prompt":{"image":{},"audio":{},"embeddedContext":{},"delivery":{"steer":{},"queue":{}}},"list":{},"mcp":{"stdio":{},"http":{},"_meta":{"kit/updateMcp":{"method":"_kit/session/update_mcp","upsert":true}}}}},
             "_meta":{"kit/gateway":{"experimental":true,"transport":"bounded-http","maxFrameBytes":1048576,"coreBufferedBytesPerDirection":16777216,"httpEgressBytesPerConnection":4194304,"liveReplayLimitBytes":8388608,"liveReplayLimitEvents":4093}}
         }})
     );
@@ -3186,4 +3200,788 @@ async fn standard_close_releases_residency_and_preserves_explicit_resume() {
     client.detach().await;
     stop_gateway(&mut gateway).await;
     provider.abort();
+}
+
+#[tokio::test]
+async fn pinned_session_creates_fans_out_replays_current_turn_and_restores_across_restart() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-e2e"])
+        .await;
+
+    // Connect two real ACP HTTP SDK clients simultaneously.
+    let mut c1 = SdkClient::connect(&url).await;
+    let created = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    assert_eq!(created["result"]["sessionId"], "pinned-e2e");
+
+    let mut c2 = SdkClient::connect(&url).await;
+    let attached = c2
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-e2e", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    assert_eq!(attached["result"]["sessionId"], "pinned-e2e");
+
+    // Turn 1: submitted by c1, updates fan out to BOTH c1 and c2.
+    c1.start_prompt(10, "pinned-e2e", "First pinned question")
+        .await;
+    let (_, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    release1.send("First pinned answer.").unwrap();
+    c1.wait_idle().await;
+    c2.wait_idle().await;
+    assert_replayed_answer(&c1.updates, "First pinned answer.");
+    assert_replayed_answer(&c2.updates, "First pinned answer.");
+
+    // Turn 2: submitted by c2; then c3 joins with `_kit_current_turn` and sees Turn 2 only.
+    c2.start_prompt(11, "pinned-e2e", "Second pinned question")
+        .await;
+    let (_, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    release2.send("Second pinned answer.").unwrap();
+    c1.wait_idle().await;
+    c2.wait_idle().await;
+
+    let mut c3 = SdkClient::connect(&url).await;
+    let resumed_turn = c3
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": "pinned-e2e",
+                "cwd": fixture.root,
+                "replayFrom": {"type": "_kit_current_turn"}
+            }),
+        )
+        .await;
+    assert!(resumed_turn.get("error").is_none(), "{resumed_turn}");
+    assert_replayed_answer(&c3.updates, "Second pinned answer.");
+    let c3_json = serde_json::to_string(&c3.updates).unwrap();
+    assert!(
+        !c3_json.contains("First pinned answer."),
+        "current-turn replay should exclude Turn 1: {c3_json}"
+    );
+
+    c1.detach().await;
+    c2.detach().await;
+    c3.detach().await;
+    stop_gateway(&mut gateway).await;
+
+    // Restart gateway pinned to the same ID -> restores existing transcript from disk!
+    let (mut gateway2, url2) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-e2e"])
+        .await;
+    let mut c4 = SdkClient::connect(&url2).await;
+    let restored = c4
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": "pinned-e2e",
+                "cwd": fixture.root,
+                "replayFrom": {"type": "start"}
+            }),
+        )
+        .await;
+    assert!(restored.get("error").is_none(), "{restored}");
+    assert_eq!(restored["result"]["sessionId"], "pinned-e2e");
+    assert_replayed_answer(&c4.updates, "First pinned answer.Second pinned answer.");
+
+    c4.detach().await;
+    stop_gateway(&mut gateway2).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn pinned_real_child_detached_steer_retry_dedup_and_after_insertion_idempotency() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-steer-real"])
+        .await;
+
+    // Client 1 creates and starts a busy turn.
+    let mut c1 = SdkClient::connect(&url).await;
+    let created = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    c1.start_prompt(3, "pinned-steer-real", "Start initial turn")
+        .await;
+    let (_, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+
+    // Client 2 (deliverer 1) attaches, submits a keyed steer while turn is busy, fences, and detaches!
+    let mut c2 = SdkClient::connect(&url).await;
+    let attached2 = c2
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-steer-real", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached2.get("error").is_none(), "{attached2}");
+    assert!(c2.send(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-steer-real",
+            "delivery": "steer",
+            "idempotencyKey": "real-key-1",
+            "prompt": [{"type": "text", "text": "Steered exactly once"}]
+        }
+    })));
+    c2.fence_prompt_admission("pinned-steer-real").await;
+    c2.detach().await;
+
+    // Client 3 (deliverer 2) attaches and retries with the SAME idempotencyKey while still held!
+    let mut c3 = SdkClient::connect(&url).await;
+    let attached3 = c3
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-steer-real", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached3.get("error").is_none(), "{attached3}");
+    assert!(c3.send(json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-steer-real",
+            "delivery": "steer",
+            "idempotencyKey": "real-key-1",
+            "prompt": [{"type": "text", "text": "Steered exactly once"}]
+        }
+    })));
+    c3.fence_prompt_admission("pinned-steer-real").await;
+
+    // Release Turn 1 -> steer is inserted ONCE, c3 receives its receipt with messageId.
+    release1.send("First part.").unwrap();
+    let steer_receipt = c3.response(11).await;
+    assert!(steer_receipt.get("error").is_none(), "{steer_receipt}");
+    let message_id = steer_receipt["result"]["messageId"]
+        .as_str()
+        .expect("steer insertion receipt")
+        .to_owned();
+
+    let (body2, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let body2_str = body2["messages"].to_string();
+    assert_eq!(
+        body2_str.matches("Steered exactly once").count(),
+        1,
+        "held steer + detached retry must insert exactly once: {body2_str}"
+    );
+    release2.send("Steered continuation.").unwrap();
+    c1.wait_idle().await;
+    c3.wait_idle().await;
+
+    // After-insertion idempotency across attachments: Client 1 replays the same idempotencyKey
+    // and receives the EXACT same messageId without invoking the provider again!
+    let replay_receipt = c1
+        .request(
+            20,
+            "session/prompt",
+            json!({
+                "sessionId": "pinned-steer-real",
+                "delivery": "steer",
+                "idempotencyKey": "real-key-1",
+                "prompt": [{"type": "text", "text": "Steered exactly once"}]
+            }),
+        )
+        .await;
+    assert!(replay_receipt.get("error").is_none(), "{replay_receipt}");
+    assert_eq!(replay_receipt["result"]["messageId"], message_id);
+    assert!(
+        requests.try_recv().is_err(),
+        "after-insertion idempotent replay must not start a new provider turn"
+    );
+
+    c1.detach().await;
+    c3.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn pinned_real_child_retry_storm_reparents_and_does_not_block_other_client() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture
+        .gateway_with_bind("127.0.0.1:0", &["--pinned-session", "pinned-storm"])
+        .await;
+
+    // Client 1 creates the session and starts a busy turn.
+    let mut c1 = SdkClient::connect(&url).await;
+    let created = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(created.get("error").is_none(), "{created}");
+    c1.start_prompt(3, "pinned-storm", "Start busy turn").await;
+    let (_, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+
+    // Initial deliverer submits a held steer with idempotencyKey "storm-key", fences, and detaches.
+    let mut first = SdkClient::connect(&url).await;
+    let attached = first
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    assert!(first.send(json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-storm",
+            "delivery": "steer",
+            "idempotencyKey": "storm-key",
+            "prompt": [{"type": "text", "text": "Storm message once"}]
+        }
+    })));
+    first.fence_prompt_admission("pinned-storm").await;
+    first.detach().await;
+
+    // 265 detached retries (> agentkit-acp's 256-attempt PendingPrompts ceiling!).
+    // Re-parenting ensures zero extra child attempts are created, so neither the gateway
+    // nor the real child's PendingPrompts table is exhausted.
+    let mut retry_client = SdkClient::connect(&url).await;
+    for attempt in 0..265u64 {
+        let base_id = 100 + attempt * 10;
+        let resumed = retry_client
+            .request(
+                base_id,
+                "session/resume",
+                json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+            )
+            .await;
+        assert!(
+            resumed.get("error").is_none(),
+            "attempt {attempt}: {resumed}"
+        );
+        assert!(retry_client.send(json!({
+            "jsonrpc": "2.0",
+            "id": base_id + 1,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": "pinned-storm",
+                "delivery": "steer",
+                "idempotencyKey": "storm-key",
+                "prompt": [{"type": "text", "text": "Storm message once"}]
+            }
+        })));
+        // Local session/close detaches ONLY this attachment in FIFO order after session/prompt.
+        let closed = retry_client
+            .request(
+                base_id + 2,
+                "session/close",
+                json!({"sessionId": "pinned-storm"}),
+            )
+            .await;
+        assert!(closed.get("error").is_none(), "attempt {attempt}: {closed}");
+    }
+    retry_client.detach().await;
+
+    // Final deliverer re-attaches, retries "storm-key", and stays attached for the receipt.
+    let mut final_deliverer = SdkClient::connect(&url).await;
+    let resumed_final = final_deliverer
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(resumed_final.get("error").is_none(), "{resumed_final}");
+    assert!(final_deliverer.send(json!({
+        "jsonrpc": "2.0",
+        "id": 50,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-storm",
+            "delivery": "steer",
+            "idempotencyKey": "storm-key",
+            "prompt": [{"type": "text", "text": "Storm message once"}]
+        }
+    })));
+    final_deliverer.fence_prompt_admission("pinned-storm").await;
+
+    // A second, completely different client submits a different steer -> must NOT be blocked!
+    let mut other_client = SdkClient::connect(&url).await;
+    let resumed_other = other_client
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-storm", "cwd": fixture.root}),
+        )
+        .await;
+    assert!(resumed_other.get("error").is_none(), "{resumed_other}");
+    assert!(other_client.send(json!({
+        "jsonrpc": "2.0",
+        "id": 60,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": "pinned-storm",
+            "delivery": "steer",
+            "idempotencyKey": "other-client-key",
+            "prompt": [{"type": "text", "text": "Other client steer"}]
+        }
+    })));
+    other_client.fence_prompt_admission("pinned-storm").await;
+
+    // Release Turn 1 -> both distinct steers insert cleanly and each client gets its receipt!
+    release1.send("First turn done.").unwrap();
+    let storm_receipt = final_deliverer.response(50).await;
+    assert!(storm_receipt.get("error").is_none(), "{storm_receipt}");
+    assert!(storm_receipt["result"]["messageId"].as_str().is_some());
+
+    let other_receipt = other_client.response(60).await;
+    assert!(other_receipt.get("error").is_none(), "{other_receipt}");
+    assert!(other_receipt["result"]["messageId"].as_str().is_some());
+
+    let (body2, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let body2_str = body2["messages"].to_string();
+    assert_eq!(
+        body2_str.matches("Storm message once").count(),
+        1,
+        "265 retries must insert storm message exactly once: {body2_str}"
+    );
+    assert_eq!(
+        body2_str.matches("Other client steer").count(),
+        1,
+        "second client's steer must also be inserted: {body2_str}"
+    );
+    release2.send("Steered turn done.").unwrap();
+    c1.wait_idle().await;
+    final_deliverer.wait_idle().await;
+    other_client.wait_idle().await;
+
+    c1.detach().await;
+    final_deliverer.detach().await;
+    other_client.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn default_gateway_capability_forwarding_and_replay_cursors_with_real_child() {
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    let (mut gateway, url) = fixture.gateway().await;
+
+    // 1. Default-mode client with capabilities: {} (e.g. headless/Go client) must NOT see ask_user.
+    let mut headless = SdkClient::connect(&url).await;
+    let created_headless = headless
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(
+        created_headless.get("error").is_none(),
+        "{created_headless}"
+    );
+    let headless_id = created_headless["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    headless
+        .start_prompt(3, &headless_id, "Check headless tools")
+        .await;
+    let (headless_body, release_h) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let headless_has_ask_user = headless_body["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "ask_user"));
+    assert!(
+        !headless_has_ask_user,
+        "client with capabilities:{{}} must not receive ask_user tool: {headless_body}"
+    );
+    release_h.send("Headless ok.").unwrap();
+    headless.wait_idle().await;
+    headless.detach().await;
+
+    // 2. Default-mode client declaring elicitation.form DOES see ask_user in the real child,
+    //    AND can use _kit_current_turn and _kit_message replay cursors on session/resume!
+    let mut interactive =
+        SdkClient::connect_with_capabilities(&url, json!({"elicitation": {"form": {}}})).await;
+    let created_interactive = interactive
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": fixture.root, "mcpServers": []}),
+        )
+        .await;
+    assert!(
+        created_interactive.get("error").is_none(),
+        "{created_interactive}"
+    );
+    let sid = created_interactive["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Turn 1
+    interactive
+        .start_prompt(3, &sid, "First default turn")
+        .await;
+    let (interactive_body, release1) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let interactive_has_ask_user = interactive_body["tools"]
+        .as_array()
+        .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "ask_user"));
+    assert!(
+        interactive_has_ask_user,
+        "client declaring elicitation.form must receive ask_user tool: {interactive_body}"
+    );
+    release1.send("First default answer.").unwrap();
+    interactive.wait_idle().await;
+
+    // Turn 2
+    interactive
+        .start_prompt(4, &sid, "Second default turn")
+        .await;
+    let (_, release2) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    release2.send("Second default answer.").unwrap();
+    interactive.wait_idle().await;
+    let turn2_user_msg_id = interactive
+        .updates
+        .iter()
+        .find_map(|u| {
+            (u["sessionUpdate"] == "user_message"
+                && u["content"].to_string().contains("Second default turn"))
+            .then(|| u["messageId"].as_str().map(str::to_owned))
+            .flatten()
+        })
+        .expect("Turn 2 user_message with messageId");
+    interactive.detach().await;
+
+    // Resume in default mode with _kit_current_turn -> Turn 2 only!
+    let mut resumer1 = SdkClient::connect(&url).await;
+    let resumed_turn = resumer1
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": sid,
+                "cwd": fixture.root,
+                "replayFrom": {"type": "_kit_current_turn"}
+            }),
+        )
+        .await;
+    assert!(resumed_turn.get("error").is_none(), "{resumed_turn}");
+    assert_replayed_answer(&resumer1.updates, "Second default answer.");
+    assert!(
+        !serde_json::to_string(&resumer1.updates)
+            .unwrap()
+            .contains("First default answer.")
+    );
+    resumer1.detach().await;
+
+    // Resume in default mode with _kit_message(turn2_user_msg_id) -> Turn 2 inclusively!
+    let mut resumer2 = SdkClient::connect(&url).await;
+    let resumed_msg = resumer2
+        .request(
+            2,
+            "session/resume",
+            json!({
+                "sessionId": sid,
+                "cwd": fixture.root,
+                "replayFrom": {
+                    "type": "_kit_message",
+                    "sessionId": sid,
+                    "messageId": turn2_user_msg_id
+                }
+            }),
+        )
+        .await;
+    assert!(resumed_msg.get("error").is_none(), "{resumed_msg}");
+    assert_replayed_answer(&resumer2.updates, "Second default answer.");
+    assert!(
+        !serde_json::to_string(&resumer2.updates)
+            .unwrap()
+            .contains("First default answer.")
+    );
+    resumer2.detach().await;
+
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn pinned_cold_start_binds_to_existing_workspace_and_rejects_conflicting_or_ambiguous_projects()
+ {
+    let (fixture, _started, release, provider) = delayed_provider("Workspace A answer.").await;
+    let _ = release.send(());
+    let project_a = fixture.root.clone();
+    let project_b = fixture.home.path().join("project-b");
+    fs::create_dir(&project_b).unwrap();
+    let project_b = project_b.canonicalize().unwrap();
+    let project_b_str = project_b.to_string_lossy().into_owned();
+
+    // 1. Start pinned gateway with both approved projects A and B, persist transcript in A.
+    let (mut gw1, url1) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", "pinned-ws"],
+        )
+        .await;
+    let mut c1 = SdkClient::connect(&url1).await;
+    let started = c1
+        .request(
+            2,
+            "session/new",
+            json!({"cwd": project_a, "mcpServers": []}),
+        )
+        .await;
+    assert_eq!(started["result"]["sessionId"], "pinned-ws", "{started}");
+    let prompted = c1
+        .request(
+            3,
+            "session/prompt",
+            json!({"sessionId": "pinned-ws", "prompt": [{"type": "text", "text": "Complete offline"}]}),
+        )
+        .await;
+    assert!(prompted.get("error").is_none(), "{prompted}");
+    c1.wait_idle().await;
+    c1.detach().await;
+    stop_gateway(&mut gw1).await;
+
+    // 2. Cold restart with both approved projects A and B:
+    //    - resume or new with conflicting cwd B MUST fail (not create a second empty session!)
+    //    - session/list returns one row bound to project A
+    //    - resume with project A restores the existing transcript.
+    let (mut gw2, url2) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", "pinned-ws"],
+        )
+        .await;
+    let mut c2 = SdkClient::connect(&url2).await;
+    let wrong_resume = c2
+        .request(
+            2,
+            "session/resume",
+            json!({"sessionId": "pinned-ws", "cwd": project_b}),
+        )
+        .await;
+    assert!(
+        wrong_resume.get("error").is_some(),
+        "resume in wrong project B must fail: {wrong_resume}"
+    );
+    let wrong_new = c2
+        .request(
+            3,
+            "session/new",
+            json!({"cwd": project_b, "mcpServers": []}),
+        )
+        .await;
+    assert!(
+        wrong_new.get("error").is_some(),
+        "new in wrong project B must fail: {wrong_new}"
+    );
+    let listed = c2.request(4, "session/list", json!({})).await;
+    assert!(listed.get("error").is_none(), "{listed}");
+    let sessions = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "{listed}");
+    assert_eq!(sessions[0]["sessionId"], "pinned-ws");
+    assert_eq!(sessions[0]["cwd"], project_a.to_string_lossy().as_ref());
+    assert_eq!(sessions[0]["_meta"]["kit.gateway.state"], "restorable");
+
+    let right_resume = c2
+        .request(
+            5,
+            "session/resume",
+            json!({
+                "sessionId": "pinned-ws",
+                "cwd": project_a,
+                "replayFrom": {"type": "start"}
+            }),
+        )
+        .await;
+    assert!(right_resume.get("error").is_none(), "{right_resume}");
+    assert_replayed_answer(&c2.updates, "Workspace A answer.");
+    c2.detach().await;
+    stop_gateway(&mut gw2).await;
+
+    // 3. Create an identical pinned transcript in project B to simulate ambiguous ownership
+    //    across approved roots -> both session/list and session/resume MUST reject it!
+    let sessions_root = fixture.home.path().join(".kit/sessions");
+    let mut transcript_a = None;
+    for entry in fs::read_dir(&sessions_root).unwrap() {
+        let path = entry.unwrap().path().join("pinned-ws.jsonl");
+        if path.is_file() {
+            transcript_a = Some(path);
+            break;
+        }
+    }
+    let transcript_a = transcript_a.expect("persisted transcript in project A");
+    let dir_b = project_b.join(".kit/sessions");
+    fs::create_dir_all(&dir_b).unwrap();
+    let mut contents = fs::read_to_string(&transcript_a).unwrap();
+    contents = contents.replace(
+        project_a.to_string_lossy().as_ref(),
+        project_b.to_string_lossy().as_ref(),
+    );
+    fs::write(dir_b.join("pinned-ws.jsonl"), contents).unwrap();
+
+    let (mut gw3, url3) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", "pinned-ws"],
+        )
+        .await;
+    let mut c3 = SdkClient::connect(&url3).await;
+    let ambiguous_list = c3.request(2, "session/list", json!({})).await;
+    assert!(
+        ambiguous_list.get("error").is_some(),
+        "ambiguous ownership must fail session/list: {ambiguous_list}"
+    );
+    let ambiguous_resume = c3
+        .request(
+            3,
+            "session/resume",
+            json!({"sessionId": "pinned-ws", "cwd": project_a}),
+        )
+        .await;
+    assert!(
+        ambiguous_resume.get("error").is_some(),
+        "ambiguous ownership must fail session/resume: {ambiguous_resume}"
+    );
+    c3.detach().await;
+    stop_gateway(&mut gw3).await;
+    provider.abort();
+}
+
+#[tokio::test]
+async fn sdk_pinned_unbound_legacy_global_transcript_isolation() {
+    let fixture = Fixture::new();
+    let project_a = fixture.root.canonicalize().unwrap();
+    let project_b_dir = tempfile::tempdir().unwrap();
+    let project_b = project_b_dir.path().canonicalize().unwrap();
+    let project_b_str = project_b.to_string_lossy().into_owned();
+
+    let session_id = "pinned-legacy-global";
+    let legacy_record = json!({
+        "schema_version": 2,
+        "session_id": session_id,
+        "generation": 1,
+        "item": agentkit_core::Item::text(agentkit_core::ItemKind::System, "legacy global"),
+    });
+    let global_dir = fixture.home.path().join(".kit/sessions");
+    fs::create_dir_all(&global_dir).unwrap();
+    fs::write(
+        global_dir.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+
+    // 1. Unbound legacy global transcript alone MUST NOT report multiple approved projects on a
+    //    2-project pinned gateway, reports state="restorable", and requires explicit cwd.
+    let (mut gw1, url1) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", session_id],
+        )
+        .await;
+    let mut c1 = SdkClient::connect(&url1).await;
+    let listed = c1.request(2, "session/list", json!({})).await;
+    assert!(listed.get("error").is_none(), "{listed}");
+    let rows = listed["result"]["sessions"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["sessionId"], session_id);
+    assert_eq!(rows[0]["_meta"]["kit.gateway.state"], "restorable");
+
+    let missing_cwd = c1
+        .request(3, "session/resume", json!({"sessionId": session_id}))
+        .await;
+    assert!(
+        missing_cwd["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("cwd required"),
+        "unbound multi-project pinned resume without cwd must fail: {missing_cwd}"
+    );
+    c1.detach().await;
+    stop_gateway(&mut gw1).await;
+
+    // 2. Adding a workspace-bound transcript in project A alongside the unbound global transcript
+    //    MUST resolve cleanly to project A (not multi-project conflict) and reject project B.
+    let dir_a = project_a.join(".kit/sessions");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::write(
+        dir_a.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+
+    let (mut gw2, url2) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", session_id],
+        )
+        .await;
+    let mut c2 = SdkClient::connect(&url2).await;
+    let listed_bound = c2.request(2, "session/list", json!({})).await;
+    assert!(listed_bound.get("error").is_none(), "{listed_bound}");
+    assert_eq!(
+        listed_bound["result"]["sessions"][0]["cwd"],
+        project_a.to_string_lossy().as_ref()
+    );
+    assert_eq!(
+        listed_bound["result"]["sessions"][0]["_meta"]["kit.gateway.state"],
+        "restorable"
+    );
+
+    let wrong_project = c2
+        .request(
+            3,
+            "session/resume",
+            json!({"sessionId": session_id, "cwd": project_b}),
+        )
+        .await;
+    assert_eq!(wrong_project["error"]["data"]["reason"], "root_denied");
+    c2.detach().await;
+    stop_gateway(&mut gw2).await;
+
+    // 3. Adding a second workspace-bound transcript in project B MUST fail with conflict.
+    let dir_b = project_b.join(".kit/sessions");
+    fs::create_dir_all(&dir_b).unwrap();
+    fs::write(
+        dir_b.join(format!("{session_id}.jsonl")),
+        format!("{legacy_record}\n"),
+    )
+    .unwrap();
+
+    let (mut gw3, url3) = fixture
+        .gateway_with_bind(
+            "127.0.0.1:0",
+            &["--project", &project_b_str, "--pinned-session", session_id],
+        )
+        .await;
+    let mut c3 = SdkClient::connect(&url3).await;
+    let conflict = c3.request(2, "session/list", json!({})).await;
+    assert!(
+        conflict["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("multiple approved projects"),
+        "two distinct bound owners must fail with conflict: {conflict}"
+    );
+    c3.detach().await;
+    stop_gateway(&mut gw3).await;
 }
