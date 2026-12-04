@@ -2903,16 +2903,12 @@ impl McpRuntime {
         Ok((records, available))
     }
 
-    /// Caller owns the server operation writer. Initialization cannot publish an
-    /// old restore while this transition retires the backend and OAuth owner.
-    async fn clear_authentication(&self, name: &str) -> Result<(), ToolError> {
-        let _initialization = self.inner.initialization.lock().await;
-        let _setup = self.inner.auth_setup.lock().await;
-        let record = self
-            .inner
-            .servers
-            .read()
-            .await
+    /// Credential identities define the interactive aliases retired together.
+    fn authentication_group(
+        name: &str,
+        servers: &BTreeMap<String, ServerRecord>,
+    ) -> Result<Vec<String>, ToolError> {
+        let record = servers
             .get(name)
             .cloned()
             .ok_or_else(|| ToolError::InvalidInput(format!("unknown MCP server: {name}")))?;
@@ -2929,27 +2925,60 @@ impl McpRuntime {
         if oauth.machine().is_some() || oauth.workload().is_some() {
             return Err(ToolError::InvalidInput("machine MCP authentication is managed by provisioned credentials, not interactive auth".into()));
         }
-        // Older credentials are keyed by URL/client/scopes, not config name.
-        // Refuse a destructive action on an alias rather than silently signing
-        // another configured server out. A future per-name migration can lift
-        // this restriction without changing the agent-facing action API.
-        let others = self.inner.servers.read().await.clone();
-        for (other_name, other) in others {
-            if other_name == name || other.static_authorization {
+        let mut affected = Vec::new();
+        for (other_name, other) in servers {
+            let other_oauth = other.oauth.clone().unwrap_or_default();
+            if other.static_authorization
+                || other_oauth.machine().is_some()
+                || other_oauth.workload().is_some()
+            {
                 continue;
             }
-            let Some(other_url) = other.url.as_deref() else {
-                continue;
-            };
-            let other_oauth = other.oauth.unwrap_or_default();
-            if auth::same_identity(url, &oauth, other_url, &other_oauth)
-                .map_err(ToolError::InvalidInput)?
+            if let Some(other_url) = other.url.as_deref()
+                && auth::same_identity(url, &oauth, other_url, &other_oauth)
+                    .map_err(ToolError::InvalidInput)?
             {
-                return Err(ToolError::InvalidInput(format!(
-                    "MCP server {name} shares OAuth credentials with {other_name}; per-server reset is unsupported for shared credential identities"
-                )));
+                affected.push(other_name.clone());
             }
         }
+        Ok(affected)
+    }
+
+    /// Acquire alias writers in name order, then stabilize membership against
+    /// config publication and credential restoration with initialization.
+    async fn clear_authentication(
+        &self,
+        name: &str,
+    ) -> Result<(Vec<String>, Vec<OwnedRwLockWriteGuard<()>>), ToolError> {
+        let (affected, operations, _initialization) = loop {
+            let affected = Self::authentication_group(name, &*self.inner.servers.read().await)?;
+            let mut operations = Vec::with_capacity(affected.len());
+            for server in &affected {
+                let gate = self.operation_gate(server).await;
+                operations.push(
+                    tokio::time::timeout(CONNECT_TIMEOUT, gate.write_owned())
+                        .await
+                        .map_err(|_| {
+                            ToolError::Unavailable(format!(
+                                "timed out waiting for an in-flight MCP operation on {server}"
+                            ))
+                        })?,
+                );
+            }
+            let initialization = self.inner.initialization.lock().await;
+            let current = Self::authentication_group(name, &*self.inner.servers.read().await)?;
+            if current == affected {
+                break (affected, operations, initialization);
+            }
+            // Release all claims before retrying the newly published group.
+        };
+        let _setup = self.inner.auth_setup.lock().await;
+        let record = self.inner.servers.read().await[name].clone();
+        let url = record
+            .url
+            .as_deref()
+            .ok_or_else(|| ToolError::InvalidInput(format!("MCP server {name} is not remote")))?;
+        let oauth = record.oauth.unwrap_or_default();
         credentials::with_refresh_lock(&self.inner.credential_storage, async {
             // Persist revocation before any network shutdown. This transaction
             // is owned by the reset task even if its caller stops awaiting it.
@@ -2966,42 +2995,50 @@ impl McpRuntime {
             let mut sessions = self.inner.oauth_sessions.lock().await;
             let mut active = self.inner.active_replays.lock().await;
             let mut servers = self.inner.servers.write().await;
-            if let Some(owner) = sessions.get(name) {
-                owner.isolate();
-            }
-            if let Some(flow) = pending.get(name) {
-                flow.identity.abandoned.store(true, Ordering::Release);
-            }
-            let retired = (
-                challenges.remove(name),
-                pending.remove(name),
-                sessions.remove(name),
-                active.remove(name),
-            );
-            if let Some(record) = servers.get_mut(name) {
-                record.status = ServerStatus::AuthenticationRequired;
-                record.catalog_stale = false;
-                record.catalog_error = None;
-                record.subscription = None;
+            let mut retired = Vec::with_capacity(affected.len());
+            for name in &affected {
+                if let Some(owner) = sessions.get(name) {
+                    owner.isolate();
+                }
+                if let Some(flow) = pending.get(name) {
+                    flow.identity.abandoned.store(true, Ordering::Release);
+                }
+                retired.push((
+                    challenges.remove(name),
+                    pending.remove(name),
+                    sessions.remove(name),
+                    active.remove(name),
+                ));
+                if let Some(record) = servers.get_mut(name) {
+                    record.status = ServerStatus::AuthenticationRequired;
+                    record.catalog_stale = false;
+                    record.catalog_error = None;
+                    record.subscription = None;
+                }
             }
             drop(servers);
             drop(active);
             drop(sessions);
             drop(pending);
             drop(challenges);
-            if let Some(flow) = &retired.1 {
-                flow.abort.abort();
+            for (_, flow, _, _) in &retired {
+                if let Some(flow) = flow {
+                    flow.abort.abort();
+                }
             }
             drop(retired);
-            self.inner.skills.remove(name);
             let manager = publication.backend().map_err(ToolError::Unavailable)?;
-            // Close errors are advisory: disconnect always removes the handle.
-            // The owned reset task holds the operation writer through shutdown.
-            let _ = manager.disconnect_server(&McpServerId::new(name)).await;
-            let cleared = manager
-                .resolve_auth(AuthResolution::cancelled(connect_auth_request(name)))
-                .await
-                .map_err(|error| ToolError::Unavailable(error.to_string()));
+            let mut cleared = Ok(());
+            for name in &affected {
+                self.inner.skills.remove(name);
+                // Disconnect removes the handle even when transport close fails.
+                let _ = manager.disconnect_server(&McpServerId::new(name)).await;
+                let result = manager
+                    .resolve_auth(AuthResolution::cancelled(connect_auth_request(name)))
+                    .await
+                    .map_err(|error| ToolError::Unavailable(error.to_string()));
+                cleared = cleared.and(result);
+            }
             publication.release_backend();
             // Even an unknown backend registration leaves this server detached;
             // it is not a reason to isolate unrelated server connections.
@@ -3010,7 +3047,8 @@ impl McpRuntime {
             cleared
         })
         .await
-        .map_err(|error| ToolError::Unavailable(error.to_string()))?
+        .map_err(|error| ToolError::Unavailable(error.to_string()))??;
+        Ok((affected, operations))
     }
 
     async fn authorize(&self, name: &str, session_id: String) -> Result<Value, ToolError> {
@@ -3055,27 +3093,30 @@ impl McpRuntime {
                 .await
                 .map_err(ToolError::Unavailable)?;
         }
-        let operation = self.operation_gate(name).await;
-        let _operation = tokio::time::timeout(CONNECT_TIMEOUT, operation.write())
-            .await
-            .map_err(|_| {
-                ToolError::Unavailable(format!(
-                    "timed out waiting for an in-flight MCP operation on {name}"
-                ))
-            })?;
         if action == AuthAction::Reauthenticate && !self.inner.interactive_oauth_enabled {
             return Err(ToolError::Unavailable(
                 "interactive MCP authentication requires the tui, serve, or acp command".into(),
             ));
         }
-        if action != AuthAction::Authenticate {
-            self.clear_authentication(name).await?;
-            if action == AuthAction::Clear {
-                return Ok(Value::Object(Map::from_iter([
-                    ("server".into(), Value::from(name)),
-                    ("status".into(), Value::from("cleared")),
-                ])));
-            }
+        let (affected_servers, _operations) = if action == AuthAction::Authenticate {
+            let operation = self.operation_gate(name).await;
+            let guard = tokio::time::timeout(CONNECT_TIMEOUT, operation.write_owned())
+                .await
+                .map_err(|_| {
+                    ToolError::Unavailable(format!(
+                        "timed out waiting for an in-flight MCP operation on {name}"
+                    ))
+                })?;
+            (Vec::new(), vec![guard])
+        } else {
+            self.clear_authentication(name).await?
+        };
+        if action == AuthAction::Clear {
+            return Ok(Value::Object(Map::from_iter([
+                ("server".into(), Value::from(name)),
+                ("status".into(), Value::from("cleared")),
+                ("affected_servers".into(), Value::from(affected_servers)),
+            ])));
         }
         let expected_owner = self.inner.oauth_sessions.lock().await.get(name).cloned();
         if let Some(session) = &expected_owner {
@@ -3267,14 +3308,19 @@ impl McpRuntime {
         )
         .await
         .map_err(ToolError::Unavailable)?;
-        self.start_authorization(
-            name.to_string(),
-            record.fingerprint,
-            request,
-            pending,
-            session_id,
-        )
-        .await
+        let mut response = self
+            .start_authorization(
+                name.to_string(),
+                record.fingerprint,
+                request,
+                pending,
+                session_id,
+            )
+            .await?;
+        if action == AuthAction::Reauthenticate {
+            response["affected_servers"] = Value::from(affected_servers);
+        }
+        Ok(response)
     }
 
     async fn start_authorization(
@@ -3835,7 +3881,7 @@ impl AuthTool {
             runtime,
             spec: ToolSpec::new(
                 ToolName::new("auth"),
-                "Manage OAuth for a configured remote MCP server. authenticate (default) reuses existing auth; reauthenticate clears local credentials and starts a fresh interactive OAuth flow; clear removes local OAuth credentials and disconnects this runtime without signing in. Configuration is preserved. Neither action logs out of the browser or revokes provider tokens. Static, machine, and shared-identity aliases are unsupported for reset. Return sign-in URLs to the user; browser completion connects the server and notifies the originating ACP session.",
+                "Manage OAuth for a configured remote MCP server. authenticate (default) reuses existing auth; reauthenticate clears local credentials and starts a fresh interactive OAuth flow; clear removes local OAuth credentials and disconnects matching entries in this runtime, leaving them ready for a later sign-in. Configuration, browser sessions, and provider grants remain intact. Reset supports interactive OAuth and clears all configured aliases sharing the credential identity; affected_servers lists those entries. Static and machine credentials are managed through their configuration. Return sign-in URLs to the user; browser completion connects the server and notifies the originating ACP session.",
                 Value::Object(Map::from_iter([
                     ("type".into(), Value::from("object")),
                     (

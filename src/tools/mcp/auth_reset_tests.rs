@@ -52,6 +52,29 @@ async fn runtime_with_storage(storage: CredentialStorage) -> McpRuntime {
     runtime
 }
 
+async fn add_alias(runtime: &McpRuntime, source: &str, alias: &str) {
+    let record = runtime.inner.servers.read().await[source].clone();
+    let url = record.url.clone().unwrap();
+    runtime
+        .inner
+        .servers
+        .write()
+        .await
+        .insert(alias.into(), record);
+    runtime
+        .inner
+        .manager
+        .lock()
+        .await
+        .register_server_with_options(
+            McpServerConfig::new(
+                alias,
+                McpTransportBinding::StreamableHttp(StreamableHttpTransportConfig::new(url)),
+            ),
+            McpServerOptions::new().with_timeout(CONNECT_TIMEOUT),
+        );
+}
+
 // A real discovery endpoint and callback listener, without external OAuth services.
 async fn discovery_server() -> (String, tokio::task::JoinHandle<()>) {
     oauth_server(None).await
@@ -127,7 +150,10 @@ async fn clear_connected_server_preserves_configuration_and_other_servers() {
         .authorize_action("remote", "session".into(), AuthAction::Clear)
         .await
         .unwrap();
-    assert_eq!(result, json!({"server": "remote", "status": "cleared"}));
+    assert_eq!(
+        result,
+        json!({"server": "remote", "status": "cleared", "affected_servers": ["remote"]})
+    );
     let records = runtime.inner.servers.read().await;
     assert_eq!(records.len(), 2);
     let target = &records["remote"];
@@ -152,45 +178,93 @@ async fn clear_connected_server_preserves_configuration_and_other_servers() {
 }
 
 #[tokio::test]
-async fn destructive_auth_rejects_shared_identity_without_changing_either_server() {
+async fn reset_shared_identity_retires_aliases_and_reauthenticates_selected_entry() {
     for action in [AuthAction::Clear, AuthAction::Reauthenticate] {
+        let (base, server) = discovery_server().await;
         let runtime = runtime().await;
+        {
+            let mut records = runtime.inner.servers.write().await;
+            let remote = records.get_mut("remote").unwrap();
+            remote.url = Some(format!("{base}/mcp"));
+            remote.oauth = Some(
+                serde_json::from_value(json!({
+                    "type": "oauth", "clientId": "kit-client"
+                }))
+                .unwrap(),
+            );
+        }
+        add_alias(&runtime, "remote", "alias").await;
+        add_alias(&runtime, "remote", "distinct-client").await;
         runtime
             .inner
             .servers
             .write()
             .await
-            .get_mut("other")
+            .get_mut("distinct-client")
             .unwrap()
-            .url = Some("https://example.com/mcp".into());
+            .oauth = Some(
+            serde_json::from_value(json!({"type": "oauth", "clientId": "other-client"})).unwrap(),
+        );
+        let fingerprints = runtime
+            .inner
+            .servers
+            .read()
+            .await
+            .iter()
+            .map(|(name, record)| (name.clone(), record.fingerprint.clone()))
+            .collect::<BTreeMap<_, _>>();
         runtime.inner.challenges.lock().await.extend([
             ("remote".into(), connect_auth_request("remote")),
+            ("alias".into(), connect_auth_request("alias")),
             ("other".into(), connect_auth_request("other")),
         ]);
-        let error = runtime
+        let result = runtime
             .authorize_action("remote", "session".into(), action)
             .await
-            .unwrap_err();
-        assert!(matches!(error, ToolError::InvalidInput(_)));
-        assert!(
-            error
-                .to_string()
-                .contains("shares OAuth credentials with other")
-        );
+            .unwrap();
+        assert_eq!(result["affected_servers"], json!(["alias", "remote"]));
         let records = runtime.inner.servers.read().await;
-        assert_eq!(records.len(), 2);
-        for name in ["remote", "other"] {
-            let record = &records[name];
-            assert!(matches!(record.status, ServerStatus::Connected));
-            assert_eq!(record.url.as_deref(), Some("https://example.com/mcp"));
-            assert_eq!(record.fingerprint, vec![1]);
-            assert_eq!(record.description, "Remote");
+        assert_eq!(records.len(), 4);
+        for (name, fingerprint) in fingerprints {
+            assert_eq!(records[&name].fingerprint, fingerprint);
+        }
+        assert!(matches!(
+            records["alias"].status,
+            ServerStatus::AuthenticationRequired
+        ));
+        assert!(matches!(records["other"].status, ServerStatus::Connected));
+        assert!(matches!(
+            records["distinct-client"].status,
+            ServerStatus::Connected
+        ));
+        if action == AuthAction::Clear {
+            assert_eq!(result["status"], "cleared");
+            assert!(matches!(
+                records["remote"].status,
+                ServerStatus::AuthenticationRequired
+            ));
+        } else {
+            assert_eq!(result["status"], "pending");
+            assert!(matches!(records["remote"].status, ServerStatus::Pending(_)));
         }
         drop(records);
-        let challenges = runtime.inner.challenges.lock().await;
-        assert!(challenges.contains_key("remote"));
-        assert!(challenges.contains_key("other"));
+        assert!(!runtime.inner.challenges.lock().await.contains_key("alias"));
+        assert!(runtime.inner.challenges.lock().await.contains_key("other"));
+        let pending = runtime.inner.pending.lock().await;
+        assert_eq!(
+            pending.len(),
+            usize::from(action == AuthAction::Reauthenticate)
+        );
+        assert!(!pending.contains_key("alias"));
+        drop(pending);
+        // Clearing through either name also retires the selected entry's flow.
+        runtime
+            .authorize_action("alias", "session".into(), AuthAction::Clear)
+            .await
+            .unwrap();
+        assert!(runtime.inner.pending.lock().await.is_empty());
         assert!(runtime.inner.healthy.load(Ordering::Acquire));
+        server.abort();
     }
 }
 
@@ -202,6 +276,11 @@ async fn clear_disconnects_real_backend_without_disconnecting_other_server() {
     let other = super::refresh_tests::Peer::with_protocol(vec![], false).await;
     let runtime =
         super::refresh_tests::runtime(&path, &[("remote", &remote), ("other", &other)]).await;
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["mcpServers"]["alias"] = config["mcpServers"]["remote"].clone();
+    std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+    runtime.reload_config().await.unwrap();
+    runtime.initialize_servers(&["alias".into()]).await.unwrap();
     let configuration = std::fs::read(&path).unwrap();
     let fingerprints = {
         let records = runtime.inner.servers.read().await;
@@ -223,15 +302,21 @@ async fn clear_disconnects_real_backend_without_disconnecting_other_server() {
                 .is_some()
         );
     }
-    runtime
+    let result = runtime
         .authorize_action("remote", "session".into(), AuthAction::Clear)
         .await
         .unwrap();
+    assert_eq!(result["affected_servers"], json!(["alias", "remote"]));
     {
         let manager = runtime.inner.manager.lock().await;
         assert!(
             manager
                 .connected_server(&McpServerId::new("remote"))
+                .is_none()
+        );
+        assert!(
+            manager
+                .connected_server(&McpServerId::new("alias"))
                 .is_none()
         );
         assert!(
@@ -242,7 +327,11 @@ async fn clear_disconnects_real_backend_without_disconnecting_other_server() {
     }
     assert_eq!(std::fs::read(&path).unwrap(), configuration);
     let records = runtime.inner.servers.read().await;
-    assert_eq!(records.len(), 2);
+    assert_eq!(records.len(), 3);
+    assert!(matches!(
+        records["alias"].status,
+        ServerStatus::AuthenticationRequired
+    ));
     assert_eq!(records["remote"].fingerprint, fingerprints[0]);
     assert_eq!(records["other"].fingerprint, fingerprints[1]);
     assert!(matches!(
@@ -255,7 +344,8 @@ async fn clear_disconnects_real_backend_without_disconnecting_other_server() {
 #[tokio::test]
 async fn clear_waits_for_in_flight_invocation_without_blocking_other_servers() {
     let runtime = runtime().await;
-    let invocation = runtime.acquire_invocation("mcp_remote_read").await.unwrap();
+    add_alias(&runtime, "remote", "alias").await;
+    let invocation = runtime.acquire_invocation("mcp_alias_read").await.unwrap();
     let mut clear =
         Box::pin(runtime.authorize_action("remote", "session".into(), AuthAction::Clear));
     assert!(futures_util::poll!(clear.as_mut()).is_pending());
@@ -367,7 +457,7 @@ async fn reauthenticate_connected_server_starts_pending_flow_and_clear_cancels_c
     let _ = server.await;
 }
 
-async fn reset_during_token_exchange(action: AuthAction) {
+async fn reset_during_token_exchange(action: AuthAction, through_alias: bool) {
     tokio::time::timeout(Duration::from_secs(15), async {
         let directory = tempfile::tempdir().unwrap();
         let storage = CredentialStorage::Filesystem(directory.path().to_path_buf());
@@ -390,6 +480,10 @@ async fn reset_during_token_exchange(action: AuthAction) {
             record.url = Some(resource.clone());
             record.oauth = Some(config.clone());
         }
+        if through_alias {
+            add_alias(&runtime, "remote", "alias").await;
+        }
+        let selected = if through_alias { "alias" } else { "remote" };
         let first = runtime
             .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
             .await
@@ -408,9 +502,17 @@ async fn reset_during_token_exchange(action: AuthAction) {
         // remote token endpoint, not a callback listener that has never fired.
         token_requested.await.unwrap();
         let reset = runtime
-            .authorize_action("remote", "session".into(), action)
+            .authorize_action(selected, "session".into(), action)
             .await
             .unwrap();
+        assert_eq!(
+            reset["affected_servers"],
+            if through_alias {
+                json!(["alias", "remote"])
+            } else {
+                json!(["remote"])
+            }
+        );
         if action == AuthAction::Clear {
             assert_eq!(reset["status"], "cleared");
         } else {
@@ -458,7 +560,7 @@ async fn reset_during_token_exchange(action: AuthAction) {
                     ServerStatus::AuthenticationRequired
                 ));
             } else {
-                assert!(matches!(records["remote"].status, ServerStatus::Pending(_)));
+                assert!(matches!(records[selected].status, ServerStatus::Pending(_)));
             }
         }
         {
@@ -466,7 +568,7 @@ async fn reset_during_token_exchange(action: AuthAction) {
             if action == AuthAction::Clear {
                 assert!(!pending.contains_key("remote"));
             } else {
-                let replacement = &pending["remote"];
+                let replacement = &pending[selected];
                 assert_eq!(replacement.url, reset["url"].as_str().unwrap());
                 assert!(!replacement.identity.abandoned.load(Ordering::Acquire));
                 assert!(!replacement.abort.is_finished());
@@ -488,10 +590,57 @@ async fn reset_during_token_exchange(action: AuthAction) {
 
 #[tokio::test]
 async fn clear_during_token_exchange_cannot_restore_credentials_or_connection() {
-    reset_during_token_exchange(AuthAction::Clear).await;
+    reset_during_token_exchange(AuthAction::Clear, false).await;
 }
 
 #[tokio::test]
 async fn second_forced_sign_in_invalidates_older_token_exchange() {
-    reset_during_token_exchange(AuthAction::Reauthenticate).await;
+    reset_during_token_exchange(AuthAction::Reauthenticate, false).await;
+}
+
+#[tokio::test]
+async fn alias_clear_fences_in_flight_token_exchange() {
+    reset_during_token_exchange(AuthAction::Clear, true).await;
+}
+
+#[tokio::test]
+async fn alias_reauthentication_fences_in_flight_token_exchange() {
+    reset_during_token_exchange(AuthAction::Reauthenticate, true).await;
+}
+
+#[tokio::test]
+async fn reset_includes_alias_published_while_waiting_for_an_invocation() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        let remote = super::refresh_tests::Peer::with_protocol(vec![], false).await;
+        let runtime = super::refresh_tests::runtime(&path, &[("remote", &remote)]).await;
+        let gate = runtime.operation_gate("remote").await;
+        let invocation = gate.read().await;
+        let reset_runtime = runtime.clone();
+        let reset = tokio::spawn(async move {
+            reset_runtime
+                .authorize_action("remote", "session".into(), AuthAction::Clear)
+                .await
+        });
+        // Tokio's writer queue establishes that reset has captured the old group.
+        while gate.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["mcpServers"]["alias"] = config["mcpServers"]["remote"].clone();
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        runtime.reload_config().await.unwrap();
+        drop(invocation);
+        let result = reset.await.unwrap().unwrap();
+        assert_eq!(result["affected_servers"], json!(["alias", "remote"]));
+        for name in ["alias", "remote"] {
+            assert!(matches!(
+                runtime.inner.servers.read().await[name].status,
+                ServerStatus::AuthenticationRequired
+            ));
+        }
+    })
+    .await
+    .expect("reset and config publication settle");
 }

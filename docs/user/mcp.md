@@ -340,26 +340,26 @@ To start a fresh interactive OAuth flow, including when a server is already auth
 auth({ name: "projects", action: "reauthenticate" })
 ```
 
-Kit disconnects that server, forgets its saved OAuth credentials, and returns a fresh `pending` result with a `url`. Give that URL to the user. Re-authentication requires `tui`, `serve`, or `acp`, just like ordinary interactive authentication. If starting the new flow fails, the old credentials remain cleared; retry `auth` to sign in.
+Kit clears the shared login, disconnects each configured entry using it in this runtime, and starts one fresh OAuth flow for `projects`. The result includes `status: "pending"`, a `url`, and `affected_servers` listing the matching entries. Give that URL to the user. Re-authentication requires `tui`, `serve`, or `acp`, just like ordinary interactive authentication. If starting the fresh flow fails, the credentials remain cleared; retry `auth` to sign in.
 
-To forget authentication without starting another sign-in, call:
+To clear the saved login and leave its entries ready for a later sign-in, call:
 
 ```javascript
 auth({ name: "projects", action: "clear" })
-// Result: { "server": "projects", "status": "cleared" }
+// Result: { "server": "projects", "status": "cleared", "affected_servers": ["projects"] }
 ```
 
-Clearing disconnects the server in this runtime, cancels its pending OAuth flow, and removes its saved credentials from the selected credential store. It leaves the server configuration intact and reports `authentication_required`; call `auth({ name: "projects" })` when ready to sign in again. Repeated clearing is safe. Omitting `action`, or setting it to `"authenticate"`, retains ordinary sign-in behavior: an existing connection or pending flow can be reused.
+Clearing removes the shared credentials from the selected credential store, disconnects matching entries in this runtime, and cancels their pending OAuth flows. Each affected entry retains its configuration and reports `authentication_required`; call `auth` for an entry when ready to sign in again. Repeated clearing is safe. Omitting `action`, or setting it to `"authenticate"`, retains ordinary sign-in behavior: an existing connection or pending flow can be reused.
 
-Both actions wait for in-flight operations on the selected server; a timeout reports an error rather than claiming it cleared authentication. Once submitted, the action continues to completion even if the calling tool request is cancelled, so cancellation does not undo a clear or re-authentication. They support memory, file, and operating-system credential stores. A successful file-store clear confirms persistent deletion. Storage failures are reported as errors, not successful clearing. Neither action logs out of the browser or revokes provider-side authorization. The provider may reuse its browser session during a fresh OAuth flow; use its account chooser or browser logout if you need a different account.
+Both actions wait for in-flight operations on all matching entries; a timeout returns an error. Once submitted, the action continues to completion even if the calling tool request is cancelled. Memory, file, and operating-system credential stores support these actions. A successful file-store clear confirms persistent deletion. Storage failures return errors. Browser sessions and provider-side grants remain active; use the provider's account chooser or browser logout to select a different account during a fresh OAuth flow.
 
-These actions apply only to interactive OAuth on remote servers. Stdio servers, static `bearerToken` or `Authorization` headers, machine client credentials, and workload identity return an explicit unsupported error; their configuration is not changed.
+These actions manage interactive OAuth on remote servers. Stdio servers, static `bearerToken` or `Authorization` headers, machine client credentials, and workload identity return an explicit error and retain their configured authentication settings.
 
 ### Shared credentials and other Kit processes
 
-OAuth credentials are identified by the server URL and OAuth client, scope, and registration settings, not by the configured server name. If another server in the current configuration shares that identity, Kit rejects `clear` and `reauthenticate` rather than silently clearing the alias's credentials. Servers with distinct credential identities retain their authentication.
+OAuth credentials are identified by the server URL and OAuth client, scope, and registration settings. Entries with matching values share one saved login, including entries with different names. Clearing either entry clears that login and disconnects all matching entries in this runtime. For example, clearing `projects` when `projects-backup` shares its login returns `affected_servers: ["projects", "projects-backup"]`. Servers with distinct credential identities retain their authentication.
 
-Processes using the same persistent store and OAuth identity share saved credentials: clearing that identity removes the saved credentials for all of them, even when their configured server names differ. Clearing does **not** instantly disconnect their established connections. Kit coordinates credential changes so stale OAuth callbacks and refreshes cannot restore cleared credentials; another process can still establish a new sign-in after clearing. This protection requires all participating processes to support these authentication actions; older Kit binaries do not honor the credential invalidation marker. Names in other processes or workspaces are not checked for aliases.
+Processes using the same persistent store and OAuth identity share saved credentials. Clearing that identity removes the saved login for all of them. Established connections in other processes remain active until their own connection lifecycle requires authentication. Credential invalidation fences stale OAuth callbacks and refreshes in cooperating, epoch-aware Kit versions; each process can establish a fresh sign-in after clearing. Run matching Kit versions across processes sharing a credential store. The `affected_servers` result lists entries configured in the current runtime.
 
 ## OAuth credential stores
 
