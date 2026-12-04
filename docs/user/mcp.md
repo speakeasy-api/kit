@@ -332,6 +332,35 @@ Schema references are validated against the session and current MCP catalog. Do 
 
 Nested built-in `acp.kit` children receive the configured and explicit MCP paths, credential settings, and effective project root from their parent. They rediscover the project `.mcp.json` and reload plugins from the same global Kit configuration, preserving the plugin → configured → project → explicit precedence. External ACP profiles are separate programs: Kit sends them standard ACP initialization and prompt traffic, but does not inject Kit plugin declarations or Kit MCP configuration. Configure MCP separately in an external agent if it supports that behavior.
 
+## Re-authenticate or clear MCP OAuth
+
+To start a fresh interactive OAuth flow, including when a server is already authenticated or has a pending sign-in, call:
+
+```javascript
+auth({ name: "projects", action: "reauthenticate" })
+```
+
+Kit disconnects that server, forgets its saved OAuth credentials, and returns a fresh `pending` result with a `url`. Give that URL to the user. Re-authentication requires `tui`, `serve`, or `acp`, just like ordinary interactive authentication. If starting the new flow fails, the old credentials remain cleared; retry `auth` to sign in.
+
+To forget authentication without starting another sign-in, call:
+
+```javascript
+auth({ name: "projects", action: "clear" })
+// Result: { "server": "projects", "status": "cleared" }
+```
+
+Clearing disconnects the server in this runtime, cancels its pending OAuth flow, and removes its saved credentials from the selected credential store. It leaves the server configuration intact and reports `authentication_required`; call `auth({ name: "projects" })` when ready to sign in again. Repeated clearing is safe. Omitting `action`, or setting it to `"authenticate"`, retains ordinary sign-in behavior: an existing connection or pending flow can be reused.
+
+Both actions wait for in-flight operations on the selected server; a timeout reports an error rather than claiming it cleared authentication. Once submitted, the action continues to completion even if the calling tool request is cancelled, so cancellation does not undo a clear or re-authentication. They support memory, file, and operating-system credential stores. A successful file-store clear confirms persistent deletion. Storage failures are reported as errors, not successful clearing. Neither action logs out of the browser or revokes provider-side authorization. The provider may reuse its browser session during a fresh OAuth flow; use its account chooser or browser logout if you need a different account.
+
+These actions apply only to interactive OAuth on remote servers. Stdio servers, static `bearerToken` or `Authorization` headers, machine client credentials, and workload identity return an explicit unsupported error; their configuration is not changed.
+
+### Shared credentials and other Kit processes
+
+OAuth credentials are identified by the server URL and OAuth client, scope, and registration settings, not by the configured server name. If another server in the current configuration shares that identity, Kit rejects `clear` and `reauthenticate` rather than silently clearing the alias's credentials. Servers with distinct credential identities retain their authentication.
+
+Processes using the same persistent store and OAuth identity share saved credentials: clearing that identity removes the saved credentials for all of them, even when their configured server names differ. Clearing does **not** instantly disconnect their established connections. Kit coordinates credential changes so stale OAuth callbacks and refreshes cannot restore cleared credentials; another process can still establish a new sign-in after clearing. This protection requires all participating processes to support these authentication actions; older Kit binaries do not honor the credential invalidation marker. Names in other processes or workspaces are not checked for aliases.
+
 ## OAuth credential stores
 
 OpenAI and interactive MCP OAuth use one shared backend. [Machine OAuth credential files](#machine-oauth-credentials) do not use this setting. Choose it with `--credential-store` or `credential_store` in `~/.kit/config.toml`. The allowed values are `memory`, `keychain`, and `file`.
