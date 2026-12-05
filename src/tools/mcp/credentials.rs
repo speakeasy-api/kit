@@ -445,4 +445,87 @@ mod tests {
             32
         );
     }
+    #[tokio::test]
+    async fn failed_logout_deletion_keeps_persisted_epoch_and_recovers_after_repair() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(directory.path().to_path_buf());
+        let identity = "partial-logout";
+        let stale = McpCredentialStore::new(&storage, identity).await.unwrap();
+        stale.save(credentials("old login")).await.unwrap();
+        let other = McpCredentialStore::new(&storage, "unrelated")
+            .await
+            .unwrap();
+        other.save(credentials("unrelated login")).await.unwrap();
+        storage.make_entry_undeletable_for_test(super::NAMESPACE, identity);
+        let current = storage.entry(super::NAMESPACE, identity);
+        let path = current.filesystem_path().unwrap();
+
+        let error = super::invalidate(&storage, identity).await.unwrap_err();
+        assert!(error.to_string().contains("must be a regular file"));
+        let fresh = McpCredentialStore::new(&storage, identity).await.unwrap();
+        assert!(fresh.load().await.is_err());
+        let epoch = storage.entry(super::EPOCH_NAMESPACE, identity);
+        assert_eq!(
+            std::fs::read(epoch.filesystem_path().unwrap())
+                .unwrap()
+                .len(),
+            32
+        );
+        assert!(path.is_dir(), "failure fixture must remain on disk");
+        assert!(matches!(
+            stale.load().await,
+            Err(rmcp::transport::auth::AuthError::AuthorizationRequired)
+        ));
+        assert!(matches!(
+            stale.save(credentials("late refresh")).await,
+            Err(rmcp::transport::auth::AuthError::AuthorizationRequired)
+        ));
+        assert!(matches!(
+            stale.clear().await,
+            Err(rmcp::transport::auth::AuthError::AuthorizationRequired)
+        ));
+        assert_eq!(
+            other.load().await.unwrap().unwrap().client_id,
+            "unrelated login"
+        );
+
+        std::fs::remove_dir(path).unwrap();
+        super::invalidate(&storage, identity).await.unwrap();
+        assert!(!path.exists());
+        let fresh = McpCredentialStore::new(&storage, identity).await.unwrap();
+        assert!(fresh.load().await.unwrap().is_none());
+        fresh.save(credentials("new login")).await.unwrap();
+        assert_eq!(fresh.load().await.unwrap().unwrap().client_id, "new login");
+        assert!(stale.clear().await.is_err());
+        assert_eq!(fresh.load().await.unwrap().unwrap().client_id, "new login");
+    }
+    #[tokio::test]
+    async fn failed_logout_epoch_save_preserves_credentials_until_repaired_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(directory.path().to_path_buf());
+        let identity = "failed-epoch";
+        let stale = McpCredentialStore::new(&storage, identity).await.unwrap();
+        stale.save(credentials("old login")).await.unwrap();
+        storage.make_entry_undeletable_for_test(super::EPOCH_NAMESPACE, identity);
+        let current = storage.entry(super::NAMESPACE, identity);
+        let before = std::fs::read(current.filesystem_path().unwrap()).unwrap();
+        let error = super::invalidate(&storage, identity).await.unwrap_err();
+        assert!(error.to_string().contains("must be a regular file"));
+        assert_eq!(
+            std::fs::read(current.filesystem_path().unwrap()).unwrap(),
+            before
+        );
+        assert!(stale.save(credentials("late refresh")).await.is_err());
+        let epoch = storage.entry(super::EPOCH_NAMESPACE, identity);
+        std::fs::remove_dir(epoch.filesystem_path().unwrap()).unwrap();
+        super::invalidate(&storage, identity).await.unwrap();
+        assert!(matches!(
+            stale.load().await,
+            Err(rmcp::transport::auth::AuthError::AuthorizationRequired)
+        ));
+        let fresh = McpCredentialStore::new(&storage, identity).await.unwrap();
+        assert!(fresh.load().await.unwrap().is_none());
+        fresh.save(credentials("recovered")).await.unwrap();
+        assert_eq!(fresh.load().await.unwrap().unwrap().client_id, "recovered");
+    }
 }

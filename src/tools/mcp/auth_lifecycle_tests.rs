@@ -346,3 +346,68 @@ async fn aliases_restore_rotating_credentials_without_reusing_consumed_refresh_t
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn failed_clear_retires_matching_connections_and_preserves_other_server_calls() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        let peer = Peer::with_gates(None, None).await;
+        let remote = format!("{}/remote", peer.base);
+        let config = directory.path().join("mcp.json");
+        std::fs::write(
+            &config,
+            json!({"mcpServers": {
+                "remote": {"url": remote}, "alias": {"url": remote},
+                "other": {"url": format!("{}/other", peer.base)}
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let runtime = connect(Some(config.as_path()), &[], false, storage.clone())
+            .await
+            .unwrap();
+        runtime
+            .initialize_servers(&["remote".into(), "alias".into(), "other".into()])
+            .await
+            .unwrap();
+        call_server(&runtime, "remote").await;
+        call_server(&runtime, "alias").await;
+        let identity = format!("{remote}\0\0\0[]");
+        storage.make_entry_undeletable_for_test("mcp-oauth", &identity);
+        assert!(
+            runtime
+                .authorize_action("remote", "failure-test".into(), AuthAction::Clear)
+                .await
+                .is_err()
+        );
+        for name in ["remote", "alias"] {
+            assert!(matches!(
+                runtime.inner.servers.read().await[name].status,
+                ServerStatus::AuthenticationRequired
+            ));
+            assert!(
+                runtime
+                    .inner
+                    .manager
+                    .lock()
+                    .await
+                    .connected_server(&McpServerId::new(name))
+                    .is_none()
+            );
+        }
+        runtime.ensure_healthy().unwrap();
+        call_server(&runtime, "other").await;
+        let current = storage.entry("mcp-oauth", &identity);
+        std::fs::remove_dir(current.filesystem_path().unwrap()).unwrap();
+        let result = runtime
+            .authorize_action("alias", "failure-test".into(), AuthAction::Clear)
+            .await
+            .unwrap();
+        assert_eq!(result["affected_servers"], json!(["alias", "remote"]));
+        assert!(current.load().unwrap().is_none());
+        call_server(&runtime, "other").await;
+    })
+    .await
+    .unwrap();
+}

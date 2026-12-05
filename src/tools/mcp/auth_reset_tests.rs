@@ -401,8 +401,21 @@ async fn destructive_auth_rejects_local_static_and_machine_configuration() {
 
 #[tokio::test]
 async fn reauthenticate_connected_server_starts_pending_flow_and_clear_cancels_callback() {
+    clear_pending_callback(false).await;
+}
+
+#[tokio::test]
+async fn failed_clear_retires_pending_callback_and_recovers_after_storage_repair() {
+    tokio::time::timeout(Duration::from_secs(15), clear_pending_callback(true))
+        .await
+        .unwrap();
+}
+
+async fn clear_pending_callback(fail_storage: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(directory.path().to_path_buf());
     let (base, server) = discovery_server().await;
-    let runtime = runtime().await;
+    let runtime = runtime_with_storage(storage.clone()).await;
     {
         let mut records = runtime.inner.servers.write().await;
         let record = records.get_mut("remote").unwrap();
@@ -429,10 +442,18 @@ async fn reauthenticate_connected_server_starts_pending_flow_and_clear_cancels_c
         runtime.inner.servers.read().await["remote"].status,
         ServerStatus::Pending(_)
     ));
-    runtime
+    let identity = format!("{base}/mcp\0kit-client\0\0[]");
+    if fail_storage {
+        storage.make_entry_undeletable_for_test("mcp-oauth", &identity);
+    }
+    let cleared = runtime
         .authorize_action("remote", "session".into(), AuthAction::Clear)
-        .await
-        .unwrap();
+        .await;
+    if fail_storage {
+        assert!(cleared.is_err());
+    } else {
+        cleared.unwrap();
+    }
     assert!(flow.identity.abandoned.load(Ordering::Acquire));
     assert!(!runtime.inner.pending.lock().await.contains_key("remote"));
     // Abort completion is asynchronous; wait on the existing task handle rather
@@ -453,6 +474,24 @@ async fn reauthenticate_connected_server_starts_pending_flow_and_clear_cancels_c
         runtime.inner.servers.read().await["other"].status,
         ServerStatus::Connected
     ));
+    if fail_storage {
+        let current = storage.entry("mcp-oauth", &identity);
+        std::fs::remove_dir(current.filesystem_path().unwrap()).unwrap();
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Clear)
+            .await
+            .unwrap();
+        assert!(current.load().unwrap().is_none());
+        let retry = runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        assert_eq!(retry["status"], "pending");
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Clear)
+            .await
+            .unwrap();
+    }
     server.abort();
     let _ = server.await;
 }
