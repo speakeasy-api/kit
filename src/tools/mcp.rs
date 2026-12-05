@@ -1184,6 +1184,19 @@ fn prepare_config(
             fingerprint.push(0);
             fingerprint.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
         }
+        // The same JSON from an operator file and from the project file must
+        // build different workload clients, so a reload that changes the
+        // effective source replaces the transport.
+        if operator
+            && let Server::Http(server) = &server
+            && server
+                .auth
+                .as_ref()
+                .and_then(auth::Config::workload)
+                .is_some_and(|config| !config.token_command.is_empty())
+        {
+            fingerprint.extend_from_slice(b"\0workload-captured-env");
+        }
         entries.insert(id.clone(), fingerprint.clone());
         let (binding, record) =
             prepare_server(&id, server, fingerprint, effective_cwd.as_deref(), operator)?;

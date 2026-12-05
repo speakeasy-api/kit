@@ -65,6 +65,7 @@ input and a 10-second limit, and stops its whole process group on timeout. Stand
 output must be one JWT, subject to the same size limit as `tokenFile`; trailing
 newlines are trimmed and standard error is discarded. A non-zero exit, timeout, or
 malformed output stops the exchange without falling back to another credential.
+Once the command closes standard output, Kit stops any processes it left running.
 Configure exactly one of `tokenFile` and `tokenCommand`.
 
 The command starts with a cleared environment that keeps only `PATH`, `HOME`,
@@ -77,8 +78,9 @@ startup rather than leaving a named variable visible.
 
 Only operator configuration grants the captured variables: inference providers
 in `~/.kit/config.toml` and MCP servers in the configured `mcp_config` or
-`--mcp-config` files. A `tokenCommand` declared in a project `.mcp.json`, an ACP
-session, or a plugin runs without them. Kit also forwards them to its own
+`--mcp-config` files. A `tokenCommand` declared in a project `.mcp.json` runs
+without them. MCP servers declared by an ACP session or a plugin do not support
+workload authentication. Kit also forwards them to its own
 processes (built-in subagents, gateway sessions, and the TUI's local backend),
 which capture them the same way. An `[acp.kit]` executable override never receives
 them, because it may be a wrapper or an older Kit that would pass them on.

@@ -239,10 +239,22 @@ mod command {
     use std::os::unix::fs::PermissionsExt;
 
     fn script(dir: &std::path::Path, body: &str) -> Vec<String> {
+        script_with_args(dir, body, &[])
+    }
+
+    /// Paths reach the script as quoted arguments, never interpolated source.
+    fn script_with_args(
+        dir: &std::path::Path,
+        body: &str,
+        args: &[&std::path::Path],
+    ) -> Vec<String> {
         let path = dir.join("mint");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
-        vec![path.to_string_lossy().into_owned()]
+        std::iter::once(path.as_path())
+            .chain(args.iter().copied())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
     }
 
     fn env(pairs: &[(&str, &str)]) -> Vec<(String, Zeroizing<String>)> {
@@ -320,9 +332,10 @@ mod command {
     async fn timeout_stops_the_command_and_its_helpers() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("helper-finished");
-        let argv = script(
+        let argv = script_with_args(
             dir.path(),
-            &format!("(sleep 12; touch {}) &\nsleep 30", marker.display()),
+            "(sleep 12; touch \"$1\") &\nsleep 30",
+            &[&marker],
         );
         assert_eq!(
             run_assertion_command(&argv, &[], MAX_BYTES)
@@ -341,23 +354,53 @@ mod command {
         let dir = tempfile::tempdir().unwrap();
         let started = dir.path().join("started");
         let marker = dir.path().join("helper-finished");
-        let argv = script(
+        let argv = script_with_args(
             dir.path(),
-            &format!(
-                "(sleep 2; touch {}) &\ntouch {}\nsleep 30",
-                marker.display(),
-                started.display()
-            ),
+            "(sleep 2; touch \"$2\") &\ntouch \"$1\"\nsleep 30",
+            &[&started, &marker],
         );
-        let task = tokio::spawn(async move { run_assertion_command(&argv, &[], MAX_BYTES).await });
-        while !started.exists() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut task =
+            tokio::spawn(async move { run_assertion_command(&argv, &[], MAX_BYTES).await });
+        let ready = tokio::time::timeout(Duration::from_secs(10), async {
+            while !started.exists() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        tokio::select! {
+            result = ready => {
+                if result.is_err() {
+                    task.abort();
+                    panic!("token command never signalled readiness");
+                }
+            }
+            result = &mut task => panic!("token command finished before readiness: {result:?}"),
         }
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
         // The helper would finish two seconds after starting if it survived.
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!marker.exists(), "helper outlived cancellation");
+    }
+
+    #[tokio::test]
+    async fn helpers_are_stopped_when_the_command_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("helper-finished");
+        // The helper drops the stdout pipe, so Kit sees EOF while it keeps running.
+        let argv = script_with_args(
+            dir.path(),
+            "(exec >/dev/null; sleep 2; touch \"$1\") &\nexit 3",
+            &[&marker],
+        );
+        assert_eq!(
+            run_assertion_command(&argv, &[], MAX_BYTES)
+                .await
+                .err()
+                .unwrap(),
+            "workload token command exited with status 3"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "helper outlived the failed command");
     }
 }
 

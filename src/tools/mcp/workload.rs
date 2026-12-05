@@ -789,6 +789,39 @@ mod tests {
         };
         assert!(granted("operator"));
         assert!(!granted("project"));
+
+        // The same JSON under one name: an explicit operator file overrides the
+        // project file, and dropping it must change the reload identity.
+        let shared = |operator: bool| {
+            let mut sources = vec![super::super::SourceState {
+                source: super::super::ConfigSource::optional_project(
+                    project.path().join(".mcp.json"),
+                    project.path().to_path_buf(),
+                ),
+                raw: Some(server("shared")),
+            }];
+            if operator {
+                sources.push(super::super::SourceState {
+                    source: super::super::ConfigSource::required("/etc/kit/explicit.json".into()),
+                    raw: Some(server("shared")),
+                });
+            }
+            let (prepared, entries) =
+                super::super::prepare_sources(&sources, &Default::default(), &Default::default())
+                    .unwrap();
+            let grant = prepared["shared"]
+                .record
+                .oauth
+                .as_ref()
+                .and_then(super::super::auth::Config::workload)
+                .unwrap()
+                .receives_captured_env;
+            (grant, entries["shared"].clone())
+        };
+        let (operator_grant, operator_identity) = shared(true);
+        let (project_grant, project_identity) = shared(false);
+        assert!(operator_grant && !project_grant);
+        assert_ne!(operator_identity, project_identity);
     }
 
     #[tokio::test]

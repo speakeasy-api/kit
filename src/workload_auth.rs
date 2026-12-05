@@ -620,8 +620,9 @@ async fn run_assertion_command(
     let mut child = command
         .spawn()
         .map_err(|_| "could not start workload token command")?;
-    // Stops helpers the command started if this future is dropped (caller
-    // cancellation or an outer deadline) before the command is reaped.
+    // Stops helpers the command started once its output is complete, on any
+    // error, and if this future is dropped (caller cancellation or an outer
+    // deadline) before the command is reaped.
     let mut group = ProcessGroup::new(&child);
     let Some(stdout) = child.stdout.take() else {
         return Err("could not start workload token command".into());
@@ -636,6 +637,9 @@ async fn run_assertion_command(
         if bytes.len() > limit {
             return Err("workload assertion exceeds size limit");
         }
+        // Output is complete. Stop any helpers the command left running while
+        // the unreaped leader still pins the group ID, whatever its exit status.
+        group.stop();
         child
             .wait()
             .await
@@ -643,11 +647,7 @@ async fn run_assertion_command(
     })
     .await;
     let status = match outcome {
-        Ok(Ok(status)) => {
-            // Reaped: the group ID may be reused, so it must not be signalled.
-            group.disarm();
-            status
-        }
+        Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             group.stop();
             let _ = child.start_kill();
@@ -685,18 +685,12 @@ impl ProcessGroup {
         }
     }
 
+    /// Signals the group at most once, always before the leader is reaped.
     fn stop(&mut self) {
         #[cfg(unix)]
         if let Some(id) = self.id.take() {
             // SAFETY: signals only the group created for this unreaped child.
             unsafe { libc::killpg(id, libc::SIGKILL) };
-        }
-    }
-
-    fn disarm(&mut self) {
-        #[cfg(unix)]
-        {
-            self.id = None;
         }
     }
 }
