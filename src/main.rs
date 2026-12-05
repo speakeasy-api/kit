@@ -2181,7 +2181,9 @@ async fn supervise_serve_with_trigger(
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // SAFETY: first statement of main, before the runtime or any other thread starts.
-    unsafe { kit::capture_workload_command_env() };
+    if let Err(error) = unsafe { kit::capture_workload_command_env() } {
+        return Err(error.into());
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

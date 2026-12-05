@@ -43,7 +43,10 @@ impl Instances {
                         .into(),
                 );
             }
-            let session = Arc::new(crate::workload_auth::Session::new(config.workload)?);
+            // Inference providers come only from the operator's Kit config file.
+            let mut workload = config.workload;
+            workload.receives_captured_env = true;
+            let session = Arc::new(crate::workload_auth::Session::new(workload)?);
             instances.insert(
                 name,
                 Instance {

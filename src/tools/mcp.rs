@@ -1135,10 +1135,14 @@ fn resolve_stdio_cwd(cwd: Option<&Path>, default: Option<&Path>) -> Option<PathB
     }
 }
 
+/// `operator` marks the configured `mcp_config` and `--mcp-config` files. Only
+/// their workload token commands receive the variables captured from
+/// `KIT_WORKLOAD_ENV`; project, session and plugin entries never do.
 fn prepare_config(
     bytes: &[u8],
     path: &Path,
     default_stdio_cwd: Option<&Path>,
+    operator: bool,
 ) -> Result<PreparedConfiguration, String> {
     let config: Config = serde_json::from_slice(bytes)
         .map_err(|error| format!("invalid MCP config {}: {error}", path.display()))?;
@@ -1181,7 +1185,8 @@ fn prepare_config(
             fingerprint.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
         }
         entries.insert(id.clone(), fingerprint.clone());
-        let (binding, record) = prepare_server(&id, server, fingerprint, effective_cwd.as_deref())?;
+        let (binding, record) =
+            prepare_server(&id, server, fingerprint, effective_cwd.as_deref(), operator)?;
         prepared.insert(
             id.clone(),
             PreparedServer {
@@ -1212,6 +1217,7 @@ fn prepare_server(
     server: Server,
     fingerprint: Vec<u8>,
     effective_stdio_cwd: Option<&Path>,
+    operator: bool,
 ) -> Result<(McpTransportBinding, ServerRecord), String> {
     match server {
         Server::Stdio(server) => {
@@ -1246,6 +1252,10 @@ fn prepare_server(
             ))
         }
         Server::Http(server) => {
+            let mut server = server;
+            if let Some(auth::Config::Workload(config)) = server.auth.as_mut() {
+                config.receives_captured_env = operator;
+            }
             if server.url.trim().is_empty() {
                 return Err(format!("MCP server {id} has an empty URL"));
             }
@@ -1615,6 +1625,7 @@ fn prepare_sources(
             bytes,
             &state.source.path,
             state.source.default_stdio_cwd.as_deref(),
+            state.source.required && state.source.session_bytes.is_none(),
         )?;
         for name in source_prepared.keys() {
             if session_names.contains(name)
@@ -2412,8 +2423,12 @@ impl McpRuntime {
                     let raw = read_source(source)
                         .await?
                         .ok_or("missing session MCP config")?;
-                    let (prepared, _) =
-                        prepare_config(&raw, &source.path, source.default_stdio_cwd.as_deref())?;
+                    let (prepared, _) = prepare_config(
+                        &raw,
+                        &source.path,
+                        source.default_stdio_cwd.as_deref(),
+                        false,
+                    )?;
                     validate_server_names(prepared.keys())?;
                     prepared.keys().cloned().collect::<BTreeSet<_>>()
                 }
@@ -7292,7 +7307,7 @@ mod tests {
             serde_json::to_vec(&config).unwrap()
         };
         for (value, expected) in [(None, 64 * 1024 * 1024), (Some(json!(54321)), 54321)] {
-            let (prepared, _) = prepare_config(&config(value), path, None).unwrap();
+            let (prepared, _) = prepare_config(&config(value), path, None, false).unwrap();
             let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
                 panic!("expected stdio transport");
             };
@@ -7300,17 +7315,18 @@ mod tests {
         }
         for value in [json!(0), json!(usize::MAX)] {
             assert!(matches!(
-                prepare_config(&config(Some(value)), path, None),
+                prepare_config(&config(Some(value)), path, None, false),
                 Err(error) if error.contains("MCP server local: max_line_length must be between")
             ));
         }
         for value in [json!(null), json!(-1), json!(1.5), json!("1024")] {
-            assert!(prepare_config(&config(Some(value)), path, None).is_err());
+            assert!(prepare_config(&config(Some(value)), path, None, false).is_err());
         }
         assert!(prepare_config(
             br#"{"mcpServers":{"remote":{"url":"https://example.com/mcp","max_line_length":1024}}}"#,
             path,
             None,
+            false,
         ).is_err());
     }
 
@@ -7365,7 +7381,7 @@ for line in sys.stdin:
         let path = first.path().join(".mcp.json");
 
         let missing = br#"{"mcpServers":{"local":{"command":"server"}}}"#;
-        let (prepared, _) = prepare_config(missing, &path, Some(first.path())).unwrap();
+        let (prepared, _) = prepare_config(missing, &path, Some(first.path()), false).unwrap();
         let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
             panic!("expected stdio transport");
         };
@@ -7373,7 +7389,7 @@ for line in sys.stdin:
 
         let relative = br#"{"mcpServers":{"local":{"command":"server","cwd":"tools"}}}"#;
         let (prepared, first_entries) =
-            prepare_config(relative, &path, Some(first.path())).unwrap();
+            prepare_config(relative, &path, Some(first.path()), false).unwrap();
         let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
             panic!("expected stdio transport");
         };
@@ -7381,7 +7397,8 @@ for line in sys.stdin:
             transport.cwd.as_deref(),
             Some(first.path().join("tools").as_path())
         );
-        let (_, second_entries) = prepare_config(relative, &path, Some(second.path())).unwrap();
+        let (_, second_entries) =
+            prepare_config(relative, &path, Some(second.path()), false).unwrap();
         assert_ne!(first_entries["local"], second_entries["local"]);
 
         let absolute = first.path().join("absolute");
@@ -7392,13 +7409,13 @@ for line in sys.stdin:
         }))
         .unwrap();
         let (prepared, first_entries) =
-            prepare_config(&absolute_config, &path, Some(first.path())).unwrap();
+            prepare_config(&absolute_config, &path, Some(first.path()), false).unwrap();
         let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
             panic!("expected stdio transport");
         };
         assert_eq!(transport.cwd.as_deref(), Some(absolute.as_path()));
         let (_, second_entries) =
-            prepare_config(&absolute_config, &path, Some(second.path())).unwrap();
+            prepare_config(&absolute_config, &path, Some(second.path()), false).unwrap();
         assert_eq!(first_entries["local"], second_entries["local"]);
     }
 
@@ -9827,6 +9844,7 @@ for line in sys.stdin:
             br#"{"mcpServers":{"remote":{"url":"https://example.com/mcp","headers":{"AUTHORIZATION":"Bearer static"},"auth":{"type":"oauth"}}}}"#,
             path,
             None,
+            false,
         ) {
             Ok(_) => panic!("OAuth and static authorization were accepted together"),
             Err(error) => error,

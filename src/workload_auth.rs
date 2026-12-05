@@ -38,6 +38,16 @@ pub(crate) mod test_support {
             cached: tokio::sync::Mutex::new(None),
         })
     }
+    /// Makes one fixture variable "captured" for this test process, as
+    /// `KIT_WORKLOAD_ENV` would at startup, and returns its name.
+    pub(crate) fn capture_fixture() -> &'static str {
+        const NAME: &str = "KIT_WORKLOAD_TEST_FIXTURE";
+        let _ = super::CAPTURED_ENV.set(vec![(
+            NAME.to_owned(),
+            zeroize::Zeroizing::new("fixture".to_owned()),
+        )]);
+        NAME
+    }
     impl super::Session {
         pub async fn token(&self) -> Result<String, String> {
             self.acquisition()
@@ -76,6 +86,11 @@ pub struct Config {
     /// output is one fresh assertion. Exactly one source must be configured.
     #[serde(default)]
     pub token_command: Vec<String>,
+    /// Whether `tokenCommand` receives the variables captured from
+    /// `KIT_WORKLOAD_ENV`. Set only for operator configuration (the Kit config
+    /// file and configured or command-line MCP files), never from JSON.
+    #[serde(skip)]
+    pub receives_captured_env: bool,
     #[serde(default)]
     pub expected_issuer: String,
     pub token_endpoint: String,
@@ -297,7 +312,12 @@ impl Session {
         let assertion = if self.config.token_command.is_empty() {
             read_assertion_bounded(&self.config.token_file, limit).await?
         } else {
-            run_assertion_command(&self.config.token_command, captured_env(), limit).await?
+            let env = if self.config.receives_captured_env {
+                captured_env()
+            } else {
+                &[]
+            };
+            run_assertion_command(&self.config.token_command, env, limit).await?
         };
         let mut form = Vec::new();
         match self.config.grant {
@@ -503,27 +523,45 @@ fn valid_env_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 128
         && !name.as_bytes()[0].is_ascii_digit()
-        && name
-            .bytes()
-            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
 /// Moves the variables named by `KIT_WORKLOAD_ENV` out of the process
 /// environment, so tools, MCP servers, hooks and other harnesses never inherit
-/// them. Only workload token commands and built-in Kit children receive them.
+/// them. Only operator-configured workload token commands and built-in Kit
+/// children receive them. An invalid list is an error rather than a partial
+/// capture that would leave a named secret in the tool environment.
 ///
 /// # Safety
 ///
 /// Call once, before any other thread starts: it removes environment
 /// variables, which is unsound while another thread may read the environment.
-pub unsafe fn capture_command_env() {
+pub unsafe fn capture_command_env() -> Result<(), String> {
     let mut captured = Vec::new();
     if let Some(list) = std::env::var_os(COMMAND_ENV) {
-        for name in list.to_string_lossy().split(',').map(str::trim) {
-            if !valid_env_name(name) || captured.iter().any(|(n, _)| n == name) {
-                continue;
+        let list = list
+            .into_string()
+            .map_err(|_| format!("{COMMAND_ENV} must be valid UTF-8"))?;
+        let mut names = Vec::new();
+        for name in list
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            if !valid_env_name(name) {
+                return Err(format!(
+                    "{COMMAND_ENV} contains invalid variable name {name:?}"
+                ));
             }
-            if let Some(value) = std::env::var_os(name).and_then(|v| v.into_string().ok()) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        for name in names {
+            if let Some(value) = std::env::var_os(name) {
+                let value = value
+                    .into_string()
+                    .map_err(|_| format!("{name} must be valid UTF-8"))?;
                 captured.push((name.to_owned(), Zeroizing::new(value)));
             }
             // SAFETY: the caller guarantees no other thread is running.
@@ -533,12 +571,16 @@ pub unsafe fn capture_command_env() {
         unsafe { std::env::remove_var(COMMAND_ENV) };
     }
     let _ = CAPTURED_ENV.set(captured);
+    Ok(())
 }
 
 /// Variables a built-in Kit child needs to capture the same command
 /// environment on its own startup. Never pass these to other harnesses.
 pub fn child_command_env() -> Vec<(String, String)> {
-    let captured = captured_env();
+    child_env_from(captured_env())
+}
+
+fn child_env_from(captured: &[(String, Zeroizing<String>)]) -> Vec<(String, String)> {
     if captured.is_empty() {
         return Vec::new();
     }
@@ -578,6 +620,9 @@ async fn run_assertion_command(
     let mut child = command
         .spawn()
         .map_err(|_| "could not start workload token command")?;
+    // Stops helpers the command started if this future is dropped (caller
+    // cancellation or an outer deadline) before the command is reaped.
+    let mut group = ProcessGroup::new(&child);
     let Some(stdout) = child.stdout.take() else {
         return Err("could not start workload token command".into());
     };
@@ -598,13 +643,19 @@ async fn run_assertion_command(
     })
     .await;
     let status = match outcome {
-        Ok(Ok(status)) => status,
+        Ok(Ok(status)) => {
+            // Reaped: the group ID may be reused, so it must not be signalled.
+            group.disarm();
+            status
+        }
         Ok(Err(error)) => {
-            stop_command(&mut child);
+            group.stop();
+            let _ = child.start_kill();
             return Err(error.into());
         }
         Err(_) => {
-            stop_command(&mut child);
+            group.stop();
+            let _ = child.start_kill();
             return Err("workload token command timed out".into());
         }
     };
@@ -617,13 +668,43 @@ async fn run_assertion_command(
     parse_assertion(&bytes, limit)
 }
 
-fn stop_command(child: &mut tokio::process::Child) {
+/// The process group of an unreaped token command. While the command has not
+/// been reaped its PID, and so the group ID, cannot be reused.
+struct ProcessGroup {
     #[cfg(unix)]
-    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
-        // SAFETY: signals the process group created for this child only.
-        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    id: Option<libc::pid_t>,
+}
+
+impl ProcessGroup {
+    fn new(child: &tokio::process::Child) -> Self {
+        #[cfg(not(unix))]
+        let _ = child;
+        Self {
+            #[cfg(unix)]
+            id: child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()),
+        }
     }
-    let _ = child.start_kill();
+
+    fn stop(&mut self) {
+        #[cfg(unix)]
+        if let Some(id) = self.id.take() {
+            // SAFETY: signals only the group created for this unreaped child.
+            unsafe { libc::killpg(id, libc::SIGKILL) };
+        }
+    }
+
+    fn disarm(&mut self) {
+        #[cfg(unix)]
+        {
+            self.id = None;
+        }
+    }
+}
+
+impl Drop for ProcessGroup {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 fn parse_assertion(bytes: &[u8], limit: usize) -> Result<Zeroizing<String>, String> {

@@ -56,9 +56,12 @@ after about five minutes, so a token saved once at job start would not work.
 
 The Kit step sets
 `KIT_WORKLOAD_ENV=ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
-Kit removes those variables from its environment at startup and passes them only
-to the token script and its own subagents, so the model's shell tool and MCP
-servers cannot request GitHub tokens. The script, configuration, and responses
+Kit removes those variables from the environment its tools and MCP servers
+inherit and passes them only to the token script and its own subagents. They
+remain readable to code running as the runner user (GitHub Actions gives every
+step of a job the same request credentials), so they bound, rather than isolate,
+what a tool can do: request GitHub tokens for this job's subject until the job
+ends, which Speakeasy maps to the same agent Kit already acts as. The script, configuration, and responses
 live in a private runner temporary directory and are never uploaded.
 
 ### Speakeasy setup
@@ -89,7 +92,9 @@ controls bound what such a call can do, and they must be in place before
 releasing:
 
 - The Slack bot belongs only to the release channel and has `chat:write`, without
-  `chat:write.public`, so it cannot post anywhere else.
+  `chat:write.public` or `im:write`, and the app's App Home Messages tab is off.
+  It can then post only to channels it belongs to, not to public channels or
+  users' direct messages.
 - The Slack MCP server exposes only posting and permalink retrieval.
 - Releases run only from `main`, so injected content must first be merged.
 
@@ -112,10 +117,7 @@ Configure these values on both environments (or once on the repository), except
 | Variable | `SLACK_CHANNEL_ID` | Stable Slack channel ID, not its name. Resolve it once during setup; releases use the ID directly. |
 
 `RELEASE_NOTES_MODEL` must be available through Speakeasy inference. Kit never
-falls back to another credential when a workload exchange fails. The release jobs
-run the Kit CLI built from the release candidate, which must include
-`tokenCommand` support; resuming an older unpublished candidate that predates it
-fails at configuration loading.
+falls back to another credential when a workload exchange fails.
 
 ## Slack announcement smoke test
 

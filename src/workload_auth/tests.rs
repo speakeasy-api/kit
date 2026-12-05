@@ -225,7 +225,10 @@ fn command_env_names_are_restricted() {
     for name in ["ACTIONS_ID_TOKEN_REQUEST_URL", "A1", "_X"] {
         assert!(valid_env_name(name), "{name}");
     }
-    for name in ["", "1A", "lower", "A-B", "A B", "A=B"] {
+    for name in ["WorkloadSecret", "lower"] {
+        assert!(valid_env_name(name), "{name}");
+    }
+    for name in ["", "1A", "A-B", "A B", "A=B"] {
         assert!(!valid_env_name(name), "{name}");
     }
 }
@@ -332,4 +335,107 @@ mod command {
         tokio::time::sleep(Duration::from_secs(3)).await;
         assert!(!marker.exists(), "helper outlived the timeout");
     }
+
+    #[tokio::test]
+    async fn cancellation_stops_the_command_and_its_helpers() {
+        let dir = tempfile::tempdir().unwrap();
+        let started = dir.path().join("started");
+        let marker = dir.path().join("helper-finished");
+        let argv = script(
+            dir.path(),
+            &format!(
+                "(sleep 2; touch {}) &\ntouch {}\nsleep 30",
+                marker.display(),
+                started.display()
+            ),
+        );
+        let task = tokio::spawn(async move { run_assertion_command(&argv, &[], MAX_BYTES).await });
+        while !started.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        // The helper would finish two seconds after starting if it survived.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!marker.exists(), "helper outlived cancellation");
+    }
+}
+
+#[test]
+fn children_receive_captured_names_and_values() {
+    let captured = vec![
+        ("A_URL".to_owned(), Zeroizing::new("https://a".to_owned())),
+        ("WorkloadSecret".to_owned(), Zeroizing::new("s".to_owned())),
+    ];
+    assert_eq!(
+        child_env_from(&captured),
+        [
+            ("A_URL".to_owned(), "https://a".to_owned()),
+            ("WorkloadSecret".to_owned(), "s".to_owned()),
+            (COMMAND_ENV.to_owned(), "A_URL,WorkloadSecret".to_owned()),
+        ]
+    );
+    assert!(child_env_from(&[]).is_empty());
+}
+
+/// Startup capture mutates the process environment, so it runs in a fresh
+/// copy of this test binary.
+#[cfg(unix)]
+#[test]
+fn startup_capture_hides_variables_from_children_but_not_token_commands() {
+    const CHILD: &str = "KIT_WORKLOAD_CAPTURE_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        // SAFETY: this child process runs only this test, before any thread uses the environment.
+        unsafe { capture_command_env() }.unwrap();
+        let inherited = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf %s \"${WorkloadSecret:-absent},${KIT_WORKLOAD_ENV:-absent}\"",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(inherited.stdout).unwrap(),
+            "absent,absent"
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mint = dir.path().join("mint");
+        std::fs::write(&mint, "#!/bin/sh\nprintf 'h.%s.s' \"$WorkloadSecret\"\n").unwrap();
+        std::fs::set_permissions(
+            &mint,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
+        )
+        .unwrap();
+        let argv = vec![mint.to_string_lossy().into_owned()];
+        let assertion = runtime
+            .block_on(run_assertion_command(&argv, captured_env(), MAX_BYTES))
+            .unwrap();
+        assert_eq!(assertion.as_str(), "h.secret.s");
+        return;
+    }
+    let run = |list: &str| {
+        std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "workload_auth::tests::startup_capture_hides_variables_from_children_but_not_token_commands",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("WorkloadSecret", "secret")
+            .env(COMMAND_ENV, list)
+            .output()
+            .unwrap()
+    };
+    let captured = run(" WorkloadSecret ,");
+    assert!(
+        captured.status.success(),
+        "{}",
+        String::from_utf8_lossy(&captured.stdout)
+    );
+    // An invalid name fails startup instead of leaving the secret visible.
+    assert!(!run("WorkloadSecret,BAD-NAME").status.success());
 }

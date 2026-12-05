@@ -72,8 +72,22 @@ The command starts with a cleared environment that keeps only `PATH`, `HOME`,
 requesting tokens without exposing them to the model, list their names in the
 `KIT_WORKLOAD_ENV` environment variable (comma-separated) when starting Kit. Kit
 captures and removes those variables at startup, so shell tools, MCP servers,
-hooks, and other ACP harnesses never inherit them. Kit passes them only to token
-commands and to its own built-in subagents, which capture them the same way.
+hooks, and other ACP harnesses never inherit them. An invalid name stops Kit at
+startup rather than leaving a named variable visible.
+
+Only operator configuration grants the captured variables: inference providers
+in `~/.kit/config.toml` and MCP servers in the configured `mcp_config` or
+`--mcp-config` files. A `tokenCommand` declared in a project `.mcp.json`, an ACP
+session, or a plugin runs without them. Kit also forwards them to its own
+processes (built-in subagents, gateway sessions, and the TUI's local backend),
+which capture them the same way. An `[acp.kit]` executable override never receives
+them, because it may be a wrapper or an older Kit that would pass them on.
+
+Removing a variable does not change the initial environment block that the
+operating system keeps for the Kit process. Code running as the same OS user can
+still read it, for example through `/proc` on Linux. `KIT_WORKLOAD_ENV` keeps the
+credentials out of inherited environments; use a separate OS user when tools
+must not reach them at all.
 
 For example, in a GitHub Actions job with `permissions: id-token: write`:
 

@@ -714,7 +714,7 @@ mod tests {
         });
         let server = serde_json::from_value(value.clone()).unwrap();
         let (binding, _) =
-            super::super::prepare_server("workload", server, Vec::new(), None).unwrap();
+            super::super::prepare_server("workload", server, Vec::new(), None, false).unwrap();
         let super::super::McpTransportBinding::StreamableHttp(transport) = binding else {
             panic!("expected workload authentication configuration")
         };
@@ -739,8 +739,56 @@ mod tests {
                 serde_json::json!("static")
             };
             let server = serde_json::from_value(conflict).unwrap();
-            assert!(super::super::prepare_server("workload", server, Vec::new(), None).is_err());
+            assert!(
+                super::super::prepare_server("workload", server, Vec::new(), None, false).is_err()
+            );
         }
+    }
+
+    #[test]
+    fn only_operator_files_grant_captured_environment_to_token_commands() {
+        let server = |name: &str| {
+            serde_json::json!({"mcpServers": {name: {
+                "url": "https://mcp.example/mcp",
+                "auth": {
+                    "type": "workload_identity",
+                    "tokenCommand": ["/opt/identity/mint"],
+                    "endpointMode": "explicit",
+                    "tokenEndpoint": "https://issuer.example/token",
+                    "resource": "https://mcp.example/mcp"
+                }
+            }}})
+            .to_string()
+            .into_bytes()
+        };
+        let project = tempfile::tempdir().unwrap();
+        let sources = [
+            super::super::SourceState {
+                source: super::super::ConfigSource::required("/etc/kit/mcp.json".into()),
+                raw: Some(server("operator")),
+            },
+            super::super::SourceState {
+                source: super::super::ConfigSource::optional_project(
+                    project.path().join(".mcp.json"),
+                    project.path().to_path_buf(),
+                ),
+                raw: Some(server("project")),
+            },
+        ];
+        let (prepared, _) =
+            super::super::prepare_sources(&sources, &Default::default(), &Default::default())
+                .unwrap();
+        let granted = |name: &str| {
+            prepared[name]
+                .record
+                .oauth
+                .as_ref()
+                .and_then(super::super::auth::Config::workload)
+                .unwrap()
+                .receives_captured_env
+        };
+        assert!(granted("operator"));
+        assert!(!granted("project"));
     }
 
     #[tokio::test]

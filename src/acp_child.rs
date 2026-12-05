@@ -298,11 +298,12 @@ impl AcpHarnesses {
         } else {
             let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
             command.args(["acp", "--protocol-version", "2"]);
+            // This executable captures and removes them again at startup, then
+            // runs its own workload token commands. An `[acp.kit]` override may
+            // be a wrapper or an older Kit, so it never receives them.
+            command.envs(crate::workload_auth::child_command_env());
             command
         };
-        // Built-in children run their own workload token commands, so they need
-        // the variables the parent removed from its environment at startup.
-        command.envs(crate::workload_auth::child_command_env());
         let (id, resume) = persisted.ok_or("Kit harness requires a persistent session")?;
         command
             .arg("--root")
@@ -391,6 +392,8 @@ pub(crate) fn serve_command(
     resume: bool,
 ) -> std::io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
+    // The local backend is this executable, which captures these again.
+    command.envs(crate::workload_auth::child_command_env());
     command
         .arg("serve")
         .arg("--stdio-protocol-version")
@@ -3152,6 +3155,68 @@ mod tests {
         assert!(command.as_std().get_envs().any(|(name, value)| {
             name == "OPENROUTER_API_KEY" && value == Some(std::ffi::OsStr::new("tui-secret"))
         }));
+    }
+
+    #[test]
+    fn captured_workload_env_reaches_only_the_current_kit_executable() {
+        let fixture = crate::workload_auth::test_support::capture_fixture();
+        let sets = |command: &Command| {
+            command
+                .as_std()
+                .get_envs()
+                .any(|(name, value)| name == fixture && value.is_some())
+        };
+        let root = tempfile::tempdir().unwrap();
+        let config = |harnesses: AcpHarnesses| ChildConfig {
+            additional_directories: Vec::new(),
+            root: root.path().into(),
+            model: "model".into(),
+            provider: crate::ProviderKind::OpenRouter,
+            reasoning_effort: None,
+            openrouter_api_key: None,
+            configured_mcp_config: None,
+            configured_mcp_config_inherited: false,
+            legacy_mcp_config: false,
+            mcp_config: None,
+            credential_storage: Default::default(),
+            telemetry: Default::default(),
+            harnesses,
+            default_harness: BUILTIN_HARNESS.into(),
+            parent_id: None,
+            parent_name: None,
+            tree_slots: None,
+            prompt_cache_key: None,
+            ahp_parent_event: None,
+        };
+        let native = AcpHarnesses::default();
+        let command = native
+            .kit_command(&config(native.clone()), Some(("session", false)), 1)
+            .unwrap();
+        assert!(sets(&command));
+        let overridden = AcpHarnesses::new(BTreeMap::from([(
+            "kit".into(),
+            AcpHarnessProfile {
+                command: "/opt/wrappers/kit".into(),
+                args: vec!["acp".into(), "--protocol-version".into(), "2".into()],
+                permissions: AcpPermissionPolicy::Deny,
+            },
+        )]))
+        .unwrap();
+        let command = overridden
+            .kit_command(&config(overridden.clone()), Some(("session", false)), 1)
+            .unwrap();
+        assert!(!sets(&command));
+        let serve = serve_command(
+            root.path(),
+            "model",
+            crate::ProviderKind::OpenRouter,
+            None,
+            None,
+            "session",
+            false,
+        )
+        .unwrap();
+        assert!(sets(&serve));
     }
 
     #[test]
