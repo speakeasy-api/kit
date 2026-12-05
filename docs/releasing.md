@@ -41,16 +41,18 @@ through Speakeasy inference.
 The `release-notes` and `announce-release` jobs store no inference or MCP
 credentials. Each job runs in its own GitHub environment with `id-token: write`,
 and the `speakeasy-workload-auth` composite action configures Kit to exchange the
-job's GitHub OIDC token at a Speakeasy shared authorization server. Speakeasy maps
-each environment's subject to a separate agent identity:
+job's GitHub OIDC token at a Speakeasy shared authorization server. Each
+environment has its own subject, and both subjects map to the Kit release agent:
 
-| Job | GitHub environment | Speakeasy agent policy |
+| Job | GitHub environment | Upstream Slack credential |
 | --- | --- | --- |
-| `release-notes` | `kit-release-notes` | Inference on the project only. |
-| `announce-release` | `kit-release` | Inference on the project and the Slack MCP server, with the shared Slack credential chosen for this subject. |
+| `release-notes` | `kit-release-notes` | None chosen; the job uses inference only. |
+| `announce-release` | `kit-release` | The shared Slack bot credential. |
 
-Release-note generation reads commit messages and diffs, so it never holds Slack
-authority. Only the action's background refresher keeps GitHub's OIDC request
+Both jobs read commit messages and diffs, so a prompt injection in merged history
+can reach the announcement job's Slack access. The Slack bot credential bounds
+that: it can only post to the release channel, and the MCP server exposes only
+posting and permalink tools. Only the action's background refresher keeps GitHub's OIDC request
 credentials: the workflow runs Kit without `ACTIONS_ID_TOKEN_REQUEST_URL` and
 `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, so Kit's tools cannot mint new assertions.
 
@@ -74,25 +76,25 @@ token, so the release prompts tell Kit not to delegate.
 1. Attach the Slack MCP server to a shared authorization server and give it a
    hosted address. Note the shared server's issuer URL
    (`https://<host>/oauth/usi/<id>`).
-2. Create two agent identities. Grant both `inference:execute` on the project;
-   their owner also needs it. Grant `mcp:connect` on the Slack MCP server only to
-   the announcement agent.
+2. Create an agent identity with `inference:execute` on the project and
+   `mcp:connect` on the Slack MCP server. The agent's owner also needs
+   `inference:execute`.
 3. Trust GitHub Actions (`https://token.actions.githubusercontent.com`) and admit
-   one exact subject per agent:
+   two exact subjects for the agent:
    `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release-notes`
-   for release notes and
-   `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release`
-   for announcements. The repository uses immutable subject IDs, so the owner and
+   and
+   `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release`. The repository uses immutable subject IDs, so the owner and
    repository names carry their numeric IDs. Admit each rule on the same tier as
    the trust entry that the MCP server and inference project resolve.
 4. On the Slack MCP server, under the apps that sign in without a browser, choose
-   the shared Slack credential for the `kit-release` subject only.
+   the shared Slack credential for the `kit-release` subject only. Limit the Slack
+   bot to `chat:write` in the release channel.
 
 ### GitHub setup
 
 Create the `kit-release-notes` and `kit-release` environments and allow only the
 `main` branch to deploy to them. Speakeasy admits only jobs in these
-environments, so any job that can authenticate as either agent must run from
+environments, so any job that can authenticate as the agent must run from
 `main`.
 
 Configure these values on both environments (or once on the repository), except
@@ -102,7 +104,7 @@ Configure these values on both environments (or once on the repository), except
 | --- | --- | --- |
 | Variable | `SPEAKEASY_WORKLOAD_ISSUER` | Issuer URL of the shared authorization server. It is also the GitHub OIDC audience. |
 | Variable | `SPEAKEASY_INFERENCE_URL` | Speakeasy chat completions endpoint, for example `https://ai.speakeasy.com/chat/completions`. |
-| Variable | `SPEAKEASY_PROJECT_ID` | Project that grants the agents inference. |
+| Variable | `SPEAKEASY_PROJECT_ID` | Project that grants the agent inference. |
 | Variable | `SLACK_MCP_URL` | Hosted HTTPS address of the Slack MCP server, exactly as the server advertises it. |
 | Variable | `SLACK_CHANNEL_ID` | Stable Slack channel ID, not its name. Resolve it once during setup; releases use the ID directly. |
 
