@@ -60,11 +60,14 @@ an external rotation loop.
 
 `tokenCommand` is an argument array: an absolute executable path followed by at
 most 63 arguments. Kit runs it directly, never through a shell, with no standard
-input and a 10-second limit, and stops its whole process group on timeout. Standard
+input and a 10-second limit. Standard
 output must be one JWT, subject to the same size limit as `tokenFile`; trailing
 newlines are trimmed and standard error is discarded. A non-zero exit, timeout, or
 malformed output stops the exchange without falling back to another credential.
-Once the command closes standard output, Kit stops any processes it left running.
+On Unix, Kit runs the command in its own process group. Once the command exits,
+and on timeout or cancellation, Kit stops processes still in that group; helpers
+that move to another group or session are not tracked. On other platforms Kit
+stops only the command itself.
 Configure exactly one of `tokenFile` and `tokenCommand`.
 
 The command starts with a cleared environment that keeps only `PATH`, `HOME`,
@@ -77,7 +80,9 @@ startup rather than leaving a named variable visible.
 
 Only operator configuration grants the captured variables: inference providers
 in `~/.kit/config.toml` and MCP servers in the configured `mcp_config` or
-`--mcp-config` files. A `tokenCommand` declared in a project `.mcp.json` runs
+`--mcp-config` files, when those files lie outside the workspace root. A
+configured file inside the workspace, such as a relative `mcp_config` resolved
+from a launch in the checkout, loads normally but grants nothing. A `tokenCommand` declared in a project `.mcp.json` runs
 without them. MCP servers declared by an ACP session or a plugin do not support
 workload authentication. Kit also forwards them to its own
 processes (built-in subagents, gateway sessions, and the TUI's local backend),

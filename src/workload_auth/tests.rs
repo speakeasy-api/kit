@@ -267,15 +267,13 @@ mod command {
     #[tokio::test]
     async fn runs_for_every_assertion_with_only_allowed_environment() {
         let dir = tempfile::tempdir().unwrap();
-        let counter = dir.path().join("count");
+        let counter = dir.path().join("assertion count");
         // CARGO_MANIFEST_DIR is set for the test process; the command must not see it.
-        let argv = script(
+        let argv = script_with_args(
             dir.path(),
-            &format!(
-                "n=$(($(cat {c} 2>/dev/null || echo 0) + 1)); echo $n > {c}\n\
-                 printf 'n%s.%s.%s\\n' \"$n\" \"${{GIVEN:-missing}}\" \"${{CARGO_MANIFEST_DIR:+leaked}}x\"",
-                c = counter.display()
-            ),
+            "n=$(($(cat \"$1\" 2>/dev/null || echo 0) + 1)); echo $n > \"$1\"\n\
+             printf 'n%s.%s.%s\\n' \"$n\" \"${GIVEN:-missing}\" \"${CARGO_MANIFEST_DIR:+leaked}x\"",
+            &[&counter],
         );
         let given = env(&[("GIVEN", "yes")]);
         let first = run_assertion_command(&argv, &given, MAX_BYTES)
@@ -286,6 +284,28 @@ mod command {
             .unwrap();
         assert_eq!(first.as_str(), "n1.yes.x");
         assert_eq!(second.as_str(), "n2.yes.x");
+    }
+
+    #[tokio::test]
+    async fn command_may_finish_after_closing_stdout() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("cleanup complete");
+        let argv = script_with_args(
+            dir.path(),
+            "printf h.p.s\nexec 1>&-\nsleep 1\ntouch \"$1\"",
+            &[&marker],
+        );
+        assert_eq!(
+            run_assertion_command(&argv, &[], MAX_BYTES)
+                .await
+                .unwrap()
+                .as_str(),
+            "h.p.s"
+        );
+        assert!(
+            marker.exists(),
+            "cleanup after closing stdout was interrupted"
+        );
     }
 
     #[tokio::test]

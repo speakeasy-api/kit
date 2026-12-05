@@ -637,8 +637,11 @@ async fn run_assertion_command(
         if bytes.len() > limit {
             return Err("workload assertion exceeds size limit");
         }
-        // Output is complete. Stop any helpers the command left running while
-        // the unreaped leader still pins the group ID, whatever its exit status.
+        // EOF only means stdout closed. Let the command finish naturally, then
+        // stop any helpers it left while the unreaped leader still pins the
+        // group ID, and only then reap it for its own exit status.
+        #[cfg(unix)]
+        exited_unreaped(&child).await?;
         group.stop();
         child
             .wait()
@@ -666,6 +669,39 @@ async fn run_assertion_command(
         });
     }
     parse_assertion(&bytes, limit)
+}
+
+/// Waits for the command to exit without reaping it, so its PID (and group ID)
+/// cannot be reused until `wait` collects its status.
+#[cfg(unix)]
+async fn exited_unreaped(child: &tokio::process::Child) -> Result<(), &'static str> {
+    let Some(pid) = child.id().and_then(|pid| libc::id_t::try_from(pid).ok()) else {
+        return Ok(());
+    };
+    while !has_exited_unreaped(pid)? {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn has_exited_unreaped(pid: libc::id_t) -> Result<bool, &'static str> {
+    // SAFETY: zeroed siginfo_t is a valid output buffer for waitid.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    // SAFETY: queries this process's own child; WNOWAIT leaves it waitable.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == -1 {
+        return Err("workload token command failed");
+    }
+    // SAFETY: waitid filled `info`; si_pid stays zero while the child runs.
+    Ok(unsafe { info.si_pid() } != 0)
 }
 
 /// The process group of an unreaped token command. While the command has not

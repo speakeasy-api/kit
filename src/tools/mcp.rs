@@ -209,6 +209,9 @@ struct ReloadState {
 pub(crate) struct ConfigSource {
     path: PathBuf,
     required: bool,
+    /// Whether this file's workload token commands receive the variables
+    /// captured from `KIT_WORKLOAD_ENV`: operator files outside the workspace.
+    grants_workload_env: bool,
     default_stdio_cwd: Option<PathBuf>,
     // Immutable request configuration; never read from or written to disk.
     session_bytes: Option<Arc<[u8]>>,
@@ -219,8 +222,20 @@ impl ConfigSource {
         Self {
             path,
             required: true,
+            grants_workload_env: false,
             default_stdio_cwd: None,
             session_bytes: None,
+        }
+    }
+
+    /// A configured or command-line file. It grants captured workload variables
+    /// only when it lies outside the workspace root: a file the checkout can
+    /// supply, such as a launch-relative path, never does.
+    pub(crate) fn operator(path: PathBuf, workspace: &Path) -> Self {
+        let grants_workload_env = !canonical_prefix(&path).starts_with(canonical_prefix(workspace));
+        Self {
+            grants_workload_env,
+            ..Self::required(path)
         }
     }
 
@@ -228,8 +243,31 @@ impl ConfigSource {
         Self {
             path,
             required: false,
+            grants_workload_env: false,
             default_stdio_cwd: Some(cwd),
             session_bytes: None,
+        }
+    }
+}
+
+/// Resolves symlinks through the deepest existing ancestor, keeping any
+/// remaining components, so a missing file compares against a canonical root.
+fn canonical_prefix(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        if let Ok(resolved) = std::fs::canonicalize(current) {
+            return missing
+                .iter()
+                .rev()
+                .fold(resolved, |path, part| path.join(part));
+        }
+        match (current.parent(), current.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name.to_owned());
+                current = parent;
+            }
+            _ => return path.to_path_buf(),
         }
     }
 }
@@ -1638,7 +1676,7 @@ fn prepare_sources(
             bytes,
             &state.source.path,
             state.source.default_stdio_cwd.as_deref(),
-            state.source.required && state.source.session_bytes.is_none(),
+            state.source.grants_workload_env,
         )?;
         for name in source_prepared.keys() {
             if session_names.contains(name)
@@ -1903,6 +1941,7 @@ fn session_config_source(
     Ok(ConfigSource {
         path: PathBuf::from("<session MCP servers>"),
         required: true,
+        grants_workload_env: false,
         default_stdio_cwd: Some(cwd.to_path_buf()),
         session_bytes: Some(Arc::from(bytes)),
     })

@@ -1417,7 +1417,9 @@ impl Runtime {
             return Ok(runtime);
         }
         let sources = path
-            .map(|path| crate::tools::mcp::ConfigSource::required(path.to_path_buf()))
+            .map(|path| {
+                crate::tools::mcp::ConfigSource::operator(path.to_path_buf(), &runtime.root)
+            })
             .into_iter()
             .collect();
         Self::install_mcp(
@@ -1481,14 +1483,20 @@ impl Runtime {
         let explicit_path = explicit_path.map(resolve);
         let mut sources = Vec::new();
         if let Some(path) = &configured_path {
-            sources.push(crate::tools::mcp::ConfigSource::required(path.clone()));
+            sources.push(crate::tools::mcp::ConfigSource::operator(
+                path.clone(),
+                &runtime.root,
+            ));
         }
         sources.push(crate::tools::mcp::ConfigSource::optional_project(
             runtime.root.join(".mcp.json"),
             runtime.root.clone(),
         ));
         if let Some(path) = &explicit_path {
-            sources.push(crate::tools::mcp::ConfigSource::required(path.clone()));
+            sources.push(crate::tools::mcp::ConfigSource::operator(
+                path.clone(),
+                &runtime.root,
+            ));
         }
         Self::install_mcp(
             runtime,

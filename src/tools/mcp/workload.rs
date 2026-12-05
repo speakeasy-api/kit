@@ -764,7 +764,10 @@ mod tests {
         let project = tempfile::tempdir().unwrap();
         let sources = [
             super::super::SourceState {
-                source: super::super::ConfigSource::required("/etc/kit/mcp.json".into()),
+                source: super::super::ConfigSource::operator(
+                    "/etc/kit/mcp.json".into(),
+                    project.path(),
+                ),
                 raw: Some(server("operator")),
             },
             super::super::SourceState {
@@ -789,6 +792,25 @@ mod tests {
         };
         assert!(granted("operator"));
         assert!(!granted("project"));
+        // A configured file inside the workspace, such as a launch-relative
+        // mcp_config resolved in the checkout, never grants.
+        let in_workspace = project.path().join(".kit").join("mcp.json");
+        let sources = [super::super::SourceState {
+            source: super::super::ConfigSource::operator(in_workspace, project.path()),
+            raw: Some(server("checkout")),
+        }];
+        let (checkout, _) =
+            super::super::prepare_sources(&sources, &Default::default(), &Default::default())
+                .unwrap();
+        assert!(
+            !checkout["checkout"]
+                .record
+                .oauth
+                .as_ref()
+                .and_then(super::super::auth::Config::workload)
+                .unwrap()
+                .receives_captured_env
+        );
 
         // The same JSON under one name: an explicit operator file overrides the
         // project file, and dropping it must change the reload identity.
@@ -802,7 +824,10 @@ mod tests {
             }];
             if operator {
                 sources.push(super::super::SourceState {
-                    source: super::super::ConfigSource::required("/etc/kit/explicit.json".into()),
+                    source: super::super::ConfigSource::operator(
+                        "/etc/kit/explicit.json".into(),
+                        project.path(),
+                    ),
                     raw: Some(server("shared")),
                 });
             }

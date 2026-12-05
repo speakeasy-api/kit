@@ -652,19 +652,19 @@ async fn https_token_command_supplies_a_fresh_assertion_per_exchange() {
     use std::os::unix::fs::PermissionsExt;
     let mut server = Server::start().await;
     let dir = tempfile::tempdir().unwrap();
-    let counter = dir.path().join("count");
+    let counter = dir.path().join("assertion count");
     let mint = dir.path().join("mint");
     std::fs::write(
         &mint,
-        format!(
-            "#!/bin/sh\nn=$(($(cat {c} 2>/dev/null || echo 0) + 1)); echo $n > {c}\nprintf 'h.p%s.s' \"$n\"\n",
-            c = counter.display()
-        ),
+        "#!/bin/sh\nn=$(($(cat \"$1\" 2>/dev/null || echo 0) + 1)); echo $n > \"$1\"\nprintf 'h.p%s.s' \"$n\"\n",
     )
     .unwrap();
     std::fs::set_permissions(&mint, std::fs::Permissions::from_mode(0o700)).unwrap();
     let session = server.session_with(Config {
-        token_command: vec![mint.to_string_lossy().into_owned()],
+        token_command: vec![
+            mint.to_string_lossy().into_owned(),
+            counter.to_string_lossy().into_owned(),
+        ],
         ..server.config("https://api.example/mcp")
     });
     server.exchange("first-access", 1);
