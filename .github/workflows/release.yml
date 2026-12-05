@@ -428,8 +428,10 @@ jobs:
   release-notes:
     needs: [verify, linux-x64]
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    environment: kit-release
     permissions:
       contents: read
+      id-token: write
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
     steps:
@@ -445,19 +447,25 @@ jobs:
         with:
           name: kit-linux-x64
           path: dist
+      - id: speakeasy
+        uses: ./.github/actions/speakeasy-workload-auth
+        with:
+          issuer: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
+          inference-url: ${{ vars.SPEAKEASY_INFERENCE_URL }}
+          project-id: ${{ vars.SPEAKEASY_PROJECT_ID }}
       - name: Generate release notes with the built Kit CLI
         env:
           GH_TOKEN: ${{ github.token }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          KIT_HOME: ${{ steps.speakeasy.outputs.home }}
         shell: bash
         run: |
           mkdir -p release-kit
           tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             -C release-kit
           release-kit/kit --version
-          release-kit/kit prompt \
+          HOME="$KIT_HOME" release-kit/kit prompt \
             --root "$GITHUB_WORKSPACE" \
-            --provider openrouter \
+            --provider speakeasy \
             --model "$RELEASE_NOTES_MODEL" \
             "use release-notes skill for ${{ needs.verify.outputs.previous_tag }}..${{ needs.verify.outputs.release_sha }}; respond only with release notes" \
             > kit-output.txt
@@ -584,15 +592,15 @@ jobs:
     needs: [verify, publish, containers]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
+    environment: kit-release
     permissions:
       contents: read
+      id-token: write
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
       PREVIOUS_TAG: ${{ needs.verify.outputs.previous_tag }}
       SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
-      SLACK_MCP_URL: ${{ vars.SLACK_MCP_URL }}
-      GRAM_ENVIRONMENT: ${{ vars.GRAM_ENVIRONMENT }}
     steps:
       - uses: useblacksmith/checkout@v1
         with:
@@ -603,57 +611,30 @@ jobs:
         with:
           name: kit-linux-x64
           path: dist
-      - name: Post and verify announcement with the released Kit CLI
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          GRAM_API_KEY: ${{ secrets.GRAM_API_KEY }}
+      - name: Check Slack announcement configuration
         shell: bash
         run: |
-          for name in OPENROUTER_API_KEY SLACK_CHANNEL_ID SLACK_MCP_URL GRAM_ENVIRONMENT GRAM_API_KEY; do
-            if [[ -z ${!name} ]]; then
-              echo "::error::Missing required $name for the Slack release smoke test."
-              exit 1
-            fi
-          done
-
           if [[ ! $SLACK_CHANNEL_ID =~ ^[CG][A-Z0-9]+$ ]]; then
             echo "::error::SLACK_CHANNEL_ID must be a Slack channel ID, not a channel name."
             exit 1
           fi
-
-          # HTTP headers are literal config values, not environment placeholders.
-          # Keep the credential-bearing config private and outside the checkout.
-          umask 077
-          mcp_dir=$(mktemp -d "$RUNNER_TEMP/kit-slack.XXXXXX")
-          trap 'rm -rf "$mcp_dir"' EXIT
-          export SLACK_MCP_CONFIG="$mcp_dir/mcp.json"
-          python3 - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-          from urllib.parse import urlsplit
-
-          url = os.environ["SLACK_MCP_URL"]
-          parsed = urlsplit(url)
-          if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-              raise SystemExit("SLACK_MCP_URL must be an HTTPS MCP endpoint without URL credentials")
-          config = {
-              "mcpServers": {
-                  "slack": {
-                      "type": "http",
-                      "description": "Slack: post release announcements and retrieve message permalinks",
-                      "url": url,
-                      "headers": {
-                          "Authorization": "Bearer " + os.environ["GRAM_API_KEY"],
-                          "Gram-Environment": os.environ["GRAM_ENVIRONMENT"],
-                      },
-                  }
-              }
-          }
-          Path(os.environ["SLACK_MCP_CONFIG"]).write_text(json.dumps(config))
-          PY
-          unset GRAM_API_KEY
+      - id: speakeasy
+        uses: ./.github/actions/speakeasy-workload-auth
+        with:
+          issuer: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
+          inference-url: ${{ vars.SPEAKEASY_INFERENCE_URL }}
+          project-id: ${{ vars.SPEAKEASY_PROJECT_ID }}
+          mcp-name: slack
+          mcp-url: ${{ vars.SLACK_MCP_URL }}
+          mcp-description: "Slack: post release announcements and retrieve message permalinks"
+      - name: Post and verify announcement with the released Kit CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_HOME: ${{ steps.speakeasy.outputs.home }}
+          SLACK_MCP_CONFIG: ${{ steps.speakeasy.outputs.mcp-config }}
+        shell: bash
+        run: |
+          out_dir=$(mktemp -d "$RUNNER_TEMP/kit-announce.XXXXXX")
 
           mkdir -p release-kit
           tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
@@ -664,14 +645,14 @@ jobs:
           This is a noninteractive release smoke test: post directly, do not draft or request confirmation. The bot can post messages but has no channel-history access. Use the skill's restricted-bot verification: inspect the actual message returned by the successful send response, verify its channel matches ${SLACK_CHANNEL_ID}, timestamp and formatting, then retrieve its permalink through MCP. Do not call history tools or message search.
           Do not expose credentials or read the MCP config. If any step fails, report the failing step and exact error without credentials, and do not return a success link. Only after successful posting and verification, respond with just the Slack message permalink on its own line."
           kit_status=0
-          release-kit/kit prompt \
+          HOME="$KIT_HOME" release-kit/kit prompt \
             --root "$GITHUB_WORKSPACE" \
-            --provider openrouter \
+            --provider speakeasy \
             --model "$RELEASE_NOTES_MODEL" \
             --mcp-config "$SLACK_MCP_CONFIG" \
             "$prompt" \
-            > "$mcp_dir/output.txt" || kit_status=$?
-          announcement=$(sed '$ { /^session_id: /d; }' "$mcp_dir/output.txt")
+            > "$out_dir/output.txt" || kit_status=$?
+          announcement=$(sed '$ { /^session_id: /d; }' "$out_dir/output.txt")
           if (( kit_status != 0 )) || [[ ! $announcement =~ ^https://[a-zA-Z0-9-]+\.slack\.com/archives/${SLACK_CHANNEL_ID}/p[0-9]+$ ]]; then
             echo "::error::Kit did not confirm a posted and verified Slack announcement with a permalink (CLI exit code: $kit_status)."
             # Disable both modern and legacy workflow commands in model-controlled output.

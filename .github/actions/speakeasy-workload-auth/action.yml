@@ -1,0 +1,149 @@
+name: Speakeasy workload authentication
+description: >-
+  Configure Kit to authenticate to Speakeasy inference, and optionally one MCP
+  server, with the job's GitHub OIDC token instead of a stored API key.
+
+inputs:
+  issuer:
+    description: Speakeasy shared authorization server issuer URL (https://<host>/oauth/usi/<id>).
+    required: true
+  inference-url:
+    description: Speakeasy chat completions endpoint.
+    required: true
+  project-id:
+    description: Speakeasy project ID that grants the agent inference.
+    required: true
+  mcp-name:
+    description: Name of the MCP server entry in Kit's MCP config.
+    required: false
+    default: ""
+  mcp-url:
+    description: HTTPS URL of an MCP server attached to the issuer. Omit to configure inference only.
+    required: false
+    default: ""
+  mcp-description:
+    description: Description of the MCP server entry.
+    required: false
+    default: ""
+
+outputs:
+  home:
+    description: HOME directory holding Kit's workload config. Run Kit with HOME set to it.
+    value: ${{ steps.configure.outputs.home }}
+  mcp-config:
+    description: Path to the MCP config, when mcp-url is set.
+    value: ${{ steps.configure.outputs.mcp-config }}
+
+runs:
+  using: composite
+  steps:
+    - id: configure
+      shell: bash
+      env:
+        ISSUER: ${{ inputs.issuer }}
+        INFERENCE_URL: ${{ inputs.inference-url }}
+        PROJECT_ID: ${{ inputs.project-id }}
+        MCP_NAME: ${{ inputs.mcp-name }}
+        MCP_URL: ${{ inputs.mcp-url }}
+        MCP_DESCRIPTION: ${{ inputs.mcp-description }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z ${ACTIONS_ID_TOKEN_REQUEST_URL:-} || -z ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-} ]]; then
+          echo "::error::GitHub OIDC is unavailable. Grant the job 'permissions: id-token: write'."
+          exit 1
+        fi
+        https_url='^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%/-]*)?$'
+        [[ $ISSUER =~ $https_url ]] || { echo "::error::issuer must be an HTTPS URL without credentials, query or fragment."; exit 1; }
+        [[ $INFERENCE_URL =~ $https_url ]] || { echo "::error::inference-url must be an HTTPS URL without credentials, query or fragment."; exit 1; }
+        [[ $PROJECT_ID =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]] || { echo "::error::project-id must be a UUID."; exit 1; }
+        if [[ -n $MCP_URL ]]; then
+          [[ $MCP_URL =~ $https_url ]] || { echo "::error::mcp-url must be an HTTPS URL without credentials, query or fragment."; exit 1; }
+          [[ $MCP_NAME =~ ^[A-Za-z0-9_-]+$ ]] || { echo "::error::mcp-name must be letters, digits, '-' or '_'."; exit 1; }
+        fi
+
+        umask 077
+        root=$(mktemp -d "$RUNNER_TEMP/kit-workload.XXXXXX")
+        mkdir -p "$root/home/.kit"
+
+        # Speakeasy accepts each GitHub assertion once (jti replay protection), and
+        # Kit exchanges the inference and MCP files independently and again on
+        # renewal. Each file gets its own token, and a background loop replaces both
+        # well before Kit renews its 15-minute sessions. The loop ends with the job.
+        targets=("$root/inference.jwt")
+        [[ -n $MCP_URL ]] && targets+=("$root/mcp.jwt")
+        cat > "$root/refresh.sh" <<'SH'
+        #!/usr/bin/env bash
+        set -uo pipefail
+        mint() {
+          local tmp
+          tmp=$(mktemp "$1.XXXXXX") || return 1
+          if curl -fsS --retry 3 --get \
+              -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              --data-urlencode "audience=$ISSUER" "$ACTIONS_ID_TOKEN_REQUEST_URL" \
+            | jq -er .value > "$tmp"; then
+            mv -f "$tmp" "$1"
+          else
+            rm -f "$tmp"
+            return 1
+          fi
+        }
+        mint_all() {
+          local file status=0
+          for file in "$@"; do mint "$file" || status=1; done
+          return "$status"
+        }
+        if [[ ${1:-} == --loop ]]; then
+          shift
+          while sleep 120; do
+            mint_all "$@" || echo "::warning::Refreshing the GitHub OIDC token for Speakeasy failed."
+          done
+        else
+          mint_all "$@"
+        fi
+        SH
+        chmod 700 "$root/refresh.sh"
+        "$root/refresh.sh" "${targets[@]}"
+        nohup "$root/refresh.sh" --loop "${targets[@]}" > /dev/null 2>&1 &
+
+        cat > "$root/home/.kit/config.toml" <<EOF
+        [inference_providers.speakeasy]
+        endpoint = "$INFERENCE_URL"
+        [inference_providers.speakeasy.workload]
+        tokenFile = "$root/inference.jwt"
+        endpointMode = "explicit"
+        grant = "jwtBearer"
+        tokenEndpoint = "$ISSUER/token"
+        resource = "urn:speakeasy:inference"
+        [inference_providers.speakeasy.workload.extensions]
+        project_id = "$PROJECT_ID"
+        EOF
+        echo "home=$root/home" >> "$GITHUB_OUTPUT"
+
+        if [[ -n $MCP_URL ]]; then
+          ROOT=$root python3 - <<'PY'
+        import json
+        import os
+        from pathlib import Path
+
+        root = os.environ["ROOT"]
+        url = os.environ["MCP_URL"]
+        server = {
+            "type": "http",
+            "url": url,
+            "auth": {
+                "type": "workload_identity",
+                "tokenFile": f"{root}/mcp.jwt",
+                "endpointMode": "explicit",
+                "grant": "jwtBearer",
+                "tokenEndpoint": os.environ["ISSUER"] + "/token",
+                "resource": url,
+            },
+        }
+        if os.environ["MCP_DESCRIPTION"]:
+            server["description"] = os.environ["MCP_DESCRIPTION"]
+        config = {"mcpServers": {os.environ["MCP_NAME"]: server}}
+        Path(root, "mcp.json").write_text(json.dumps(config))
+        PY
+          echo "mcp-config=$root/mcp.json" >> "$GITHUB_OUTPUT"
+        fi
