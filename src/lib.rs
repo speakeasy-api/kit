@@ -39,6 +39,7 @@ pub mod provider;
 pub mod request_budget;
 pub mod runtime;
 mod workload_auth;
+pub use workload_auth::capture_command_env as capture_workload_command_env;
 /// Shared internal filesystem and process-lifetime recovery controls.
 pub mod resilient_fs {
     pub use crate::filesystem::*;

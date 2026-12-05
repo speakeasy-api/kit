@@ -39,37 +39,27 @@ through Speakeasy inference.
 ## Speakeasy workload identity
 
 The `release-notes` and `announce-release` jobs store no inference or MCP
-credentials. Each job runs in its own GitHub environment with `id-token: write`,
-and the `speakeasy-workload-auth` composite action configures Kit to exchange the
-job's GitHub OIDC token at a Speakeasy shared authorization server. Each
-environment has its own subject, and both subjects map to the Kit release agent:
+credentials. Each job runs in its own GitHub environment with `id-token: write`
+and authenticates to Speakeasy with the job's GitHub OIDC token:
 
 | Job | GitHub environment | Upstream Slack credential |
 | --- | --- | --- |
 | `release-notes` | `kit-release-notes` | None chosen; the job uses inference only. |
 | `announce-release` | `kit-release` | The shared Slack bot credential. |
 
-Both jobs read commit messages and diffs, so a prompt injection in merged history
-can reach the announcement job's Slack access. The Slack bot credential bounds
-that: it can only post to the release channel, and the MCP server exposes only
-posting and permalink tools. Only the action's background refresher keeps GitHub's OIDC request
-credentials: the workflow runs Kit without `ACTIONS_ID_TOKEN_REQUEST_URL` and
-`ACTIONS_ID_TOKEN_REQUEST_TOKEN`, so Kit's tools cannot mint new assertions.
+Each job writes a small `github-oidc-token` script and a Kit configuration that
+names it as the workload `tokenCommand` for inference and, in the announcement,
+for the Slack MCP server. Kit runs the script for every exchange (inference, MCP,
+renewals and built-in subagents), so each exchange presents an unused GitHub
+token. Speakeasy accepts each GitHub token only once, and GitHub tokens expire
+after about five minutes, so a token saved once at job start would not work.
 
-The workflow loads the action from its own revision into a temporary path and
-removes it before Kit runs. A resumed release candidate that predates the action
-therefore still authenticates, and Kit's workspace holds only release content.
-
-Speakeasy accepts each GitHub token once. The action gives inference and MCP
-separate token files and replaces both every 30 seconds in the background, so Kit
-renews its 15-minute Speakeasy sessions with an unused token. Each OIDC request is
-time-bounded and retried briefly. Setup fails if the first tokens cannot be
-fetched; later rotation failures are logged as warnings by the Kit step. The files
+The Kit step sets
+`KIT_WORKLOAD_ENV=ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
+Kit removes those variables from its environment at startup and passes them only
+to the token script and its own subagents, so the model's shell tool and MCP
+servers cannot request GitHub tokens. The script, configuration, and responses
 live in a private runner temporary directory and are never uploaded.
-
-Kit subagents start separate processes that exchange the same token file. A child
-started within one rotation of its parent's exchange would present a consumed
-token, so the release prompts tell Kit not to delegate.
 
 ### Speakeasy setup
 
@@ -83,12 +73,25 @@ token, so the release prompts tell Kit not to delegate.
    two exact subjects for the agent:
    `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release-notes`
    and
-   `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release`. The repository uses immutable subject IDs, so the owner and
-   repository names carry their numeric IDs. Admit each rule on the same tier as
-   the trust entry that the MCP server and inference project resolve.
+   `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release`.
+   The repository uses immutable subject IDs, so the owner and repository names
+   carry their numeric IDs. Admit each rule on the same tier as the trust entry
+   that the MCP server and inference project resolve.
 4. On the Slack MCP server, under the apps that sign in without a browser, choose
-   the shared Slack credential for the `kit-release` subject only. Limit the Slack
-   bot to `chat:write` in the release channel.
+   the shared Slack credential for the `kit-release` subject only.
+
+### Slack credential prerequisites
+
+Both jobs read commit messages and diffs, so a prompt injection in merged history
+can reach the announcement job's Slack access. The prompt, the skill, and the
+permalink check run after any tool call and do not authorize anything. These
+controls bound what such a call can do, and they must be in place before
+releasing:
+
+- The Slack bot belongs only to the release channel and has `chat:write`, without
+  `chat:write.public`, so it cannot post anywhere else.
+- The Slack MCP server exposes only posting and permalink retrieval.
+- Releases run only from `main`, so injected content must first be merged.
 
 ### GitHub setup
 
@@ -109,7 +112,10 @@ Configure these values on both environments (or once on the repository), except
 | Variable | `SLACK_CHANNEL_ID` | Stable Slack channel ID, not its name. Resolve it once during setup; releases use the ID directly. |
 
 `RELEASE_NOTES_MODEL` must be available through Speakeasy inference. Kit never
-falls back to another credential when a workload exchange fails.
+falls back to another credential when a workload exchange fails. The release jobs
+run the Kit CLI built from the release candidate, which must include
+`tokenCommand` support; resuming an older unpublished candidate that predates it
+fails at configuration loading.
 
 ## Slack announcement smoke test
 

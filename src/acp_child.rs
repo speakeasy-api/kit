@@ -300,6 +300,9 @@ impl AcpHarnesses {
             command.args(["acp", "--protocol-version", "2"]);
             command
         };
+        // Built-in children run their own workload token commands, so they need
+        // the variables the parent removed from its environment at startup.
+        command.envs(crate::workload_auth::child_command_env());
         let (id, resume) = persisted.ok_or("Kit harness requires a persistent session")?;
         command
             .arg("--root")

@@ -159,13 +159,20 @@ impl Server {
         self.enqueue(Reply::token(token, expiry));
     }
     fn session(&self, path: PathBuf, resource: &str) -> Session {
-        let config = Config {
+        self.session_with(Config {
             token_file: path,
+            ..self.config(resource)
+        })
+    }
+    fn config(&self, resource: &str) -> Config {
+        Config {
             expected_issuer: format!("{}/tenant", self.origin),
             token_endpoint: format!("{}/token", self.origin),
             resource: resource.into(),
             ..Default::default()
-        };
+        }
+    }
+    fn session_with(&self, config: Config) -> Session {
         test_support::session(
             config,
             reqwest::Client::builder()
@@ -637,4 +644,39 @@ async fn https_explicit_rejection_never_retries_or_retains_stale_token() {
         assert!(session.cached.lock().await.is_none());
         assert_eq!(server.drain().len(), 1);
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn https_token_command_supplies_a_fresh_assertion_per_exchange() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut server = Server::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let counter = dir.path().join("count");
+    let mint = dir.path().join("mint");
+    std::fs::write(
+        &mint,
+        format!(
+            "#!/bin/sh\nn=$(($(cat {c} 2>/dev/null || echo 0) + 1)); echo $n > {c}\nprintf 'h.p%s.s' \"$n\"\n",
+            c = counter.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&mint, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let session = server.session_with(Config {
+        token_command: vec![mint.to_string_lossy().into_owned()],
+        ..server.config("https://api.example/mcp")
+    });
+    server.exchange("first-access", 1);
+    assert_eq!(session.token().await.unwrap(), "first-access");
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    server.exchange("renewed-access", 3600);
+    assert_eq!(session.token().await.unwrap(), "renewed-access");
+    let assertions: Vec<_> = server
+        .drain()
+        .iter()
+        .filter(|r| r.method == "POST")
+        .map(|r| r.form()["assertion"].clone())
+        .collect();
+    assert_eq!(assertions, ["h.p1.s", "h.p2.s"]);
 }
