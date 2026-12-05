@@ -121,13 +121,12 @@ pub async fn begin(
     www_authenticate: Option<&str>,
 ) -> Result<PendingAuthorization, String> {
     config.interactive()?;
-    let migration_lock = credential_storage
-        .lock_refresh()
-        .await
-        .map_err(|error| format!("could not lock MCP credential migration: {error}"))?;
-    migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
-    drop(migration_lock);
-    let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
+    let mut manager = super::credentials::with_refresh_lock(credential_storage, async {
+        migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
+        manager(resource_url, config.interactive()?, credential_storage).await
+    })
+    .await
+    .map_err(|error| error.to_string())??;
     let config = config.interactive()?;
     let metadata = manager
         .resolve_metadata_from_challenge(www_authenticate)
@@ -183,6 +182,58 @@ pub async fn begin(
     })
 }
 
+/// Forget interactive OAuth credentials, fencing managers and pending callbacks.
+/// Identical URL/config identities intentionally share credentials, even across server names.
+/// Machine and workload authentication do not persist interactive credentials.
+pub async fn clear(
+    resource_url: &str,
+    config: &Config,
+    credential_storage: &CredentialStorage,
+) -> Result<(), String> {
+    let Config::Oauth(config) = config else {
+        return Ok(());
+    };
+    config.validate()?;
+    // The legacy key omits scopes and can belong to another configured server.
+    // Preserve it; the epoch tombstone prevents this identity from reimporting it.
+    super::credentials::invalidate(
+        credential_storage,
+        &credential_identity(resource_url, config)?,
+    )
+    .await
+    .map_err(|error| format!("could not clear OAuth credentials: {error}"))
+}
+
+/// Check the manager's persisted generation before publishing an interactive result.
+/// This is a point-in-time check, not a lease: callers must still serialize local
+/// publication against reset. It must not be used for machine/workload managers.
+pub async fn validate(manager: &mut AuthorizationManager) -> Result<(), String> {
+    match manager.initialize_from_store().await {
+        Ok(true) => Ok(()),
+        Ok(false) | Err(AuthError::AuthorizationRequired) => {
+            Err("OAuth authorization was cleared; sign in again".into())
+        }
+        Err(error) => Err(format!("could not validate OAuth authorization: {error}")),
+    }
+}
+
+/// Server names are not part of the persisted interactive credential identity.
+/// Use this before resetting one alias while other configured aliases still exist.
+pub(super) fn same_identity(
+    resource_url: &str,
+    config: &Config,
+    other_resource_url: &str,
+    other_config: &Config,
+) -> Result<bool, String> {
+    let (Config::Oauth(config), Config::Oauth(other_config)) = (config, other_config) else {
+        return Ok(false);
+    };
+    config.validate()?;
+    other_config.validate()?;
+    Ok(credential_identity(resource_url, config)?
+        == credential_identity(other_resource_url, other_config)?)
+}
+
 pub async fn restore(
     resource_url: &str,
     config: &Config,
@@ -201,24 +252,24 @@ pub async fn restore(
     if !credential_storage.is_persistent() {
         return Ok(None);
     }
-    let _refresh_lock = credential_storage
-        .lock_refresh()
-        .await
-        .map_err(|error| format!("could not lock MCP credential refresh: {error}"))?;
-    migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
-    let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
-    if !manager
-        .initialize_from_store()
-        .await
-        .map_err(|error| format!("could not restore OAuth credentials: {error}"))?
-    {
-        return Ok(None);
-    }
-    match manager.get_access_token().await {
-        Ok(token) => Ok(Some((token, manager))),
-        Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => Ok(None),
-        Err(error) => Err(format!("could not restore OAuth access token: {error}")),
-    }
+    super::credentials::with_refresh_lock(credential_storage, async {
+        migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
+        let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
+        if !manager
+            .initialize_from_store()
+            .await
+            .map_err(|error| format!("could not restore OAuth credentials: {error}"))?
+        {
+            return Ok(None);
+        }
+        match manager.get_access_token().await {
+            Ok(token) => Ok(Some((token, manager))),
+            Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => Ok(None),
+            Err(error) => Err(format!("could not restore OAuth access token: {error}")),
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 pub async fn refresh(
@@ -226,18 +277,18 @@ pub async fn refresh(
     credential_storage: &CredentialStorage,
     rejected_access_token: &str,
 ) -> Result<String, AuthError> {
-    let _refresh_lock = credential_storage.lock_refresh().await.map_err(|error| {
-        AuthError::InternalError(format!("could not lock MCP credential refresh: {error}"))
-    })?;
-    if !manager.initialize_from_store().await? {
-        return Err(AuthError::AuthorizationRequired);
-    }
-    let current_access_token = manager.get_access_token().await?;
-    if current_access_token != rejected_access_token {
-        return Ok(current_access_token);
-    }
-    manager.refresh_token().await?;
-    manager.get_access_token().await
+    super::credentials::with_refresh_lock(credential_storage, async {
+        if !manager.initialize_from_store().await? {
+            return Err(AuthError::AuthorizationRequired);
+        }
+        let current_access_token = manager.get_access_token().await?;
+        if current_access_token != rejected_access_token {
+            return Ok(current_access_token);
+        }
+        manager.refresh_token().await?;
+        manager.get_access_token().await
+    })
+    .await?
 }
 
 async fn manager(
@@ -252,7 +303,9 @@ async fn manager(
         credential_storage,
         &mut manager,
         &credential_identity(resource_url, config)?,
-    );
+    )
+    .await
+    .map_err(|error| format!("could not configure OAuth credentials: {error}"))?;
     Ok(manager)
 }
 
@@ -1053,5 +1106,120 @@ mod tests {
             identity(serde_json::json!({"type":"oauth", "dynamicRegistration": true})),
             default
         );
+    }
+    #[tokio::test]
+    async fn clear_removes_current_but_preserves_legacy_and_other_modes() {
+        let storage = CredentialStorage::Memory;
+        let resource = "https://logout-identities.example/mcp";
+        let default = Config::default();
+        let dynamic: Config = serde_json::from_value(serde_json::json!({
+            "type": "oauth", "dynamicRegistration": true
+        }))
+        .unwrap();
+        let current = storage.entry(
+            "mcp-oauth",
+            &credential_identity(resource, default.interactive().unwrap()).unwrap(),
+        );
+        let other = storage.entry(
+            "mcp-oauth",
+            &credential_identity(resource, dynamic.interactive().unwrap()).unwrap(),
+        );
+        let legacy = storage.entry(
+            "mcp-oauth",
+            &super::legacy_credential_identity(resource, default.interactive().unwrap()),
+        );
+        current.save(b"current").unwrap();
+        other.save(b"dynamic").unwrap();
+        legacy.save(b"legacy").unwrap();
+        super::clear(resource, &dynamic, &storage).await.unwrap();
+        assert!(other.load().unwrap().is_none());
+        assert!(current.load().unwrap().is_some());
+        assert!(legacy.load().unwrap().is_some());
+        other.save(b"new dynamic").unwrap();
+        super::clear(resource, &default, &storage).await.unwrap();
+        super::clear(resource, &default, &storage).await.unwrap();
+        assert!(current.load().unwrap().is_none());
+        assert!(legacy.load().unwrap().is_some());
+        assert_eq!(other.load().unwrap().unwrap().as_slice(), b"new dynamic");
+    }
+    #[tokio::test]
+    async fn clearing_one_scope_preserves_another_scopes_legacy_migration() {
+        let directory = tempfile::tempdir().unwrap();
+        for storage in [
+            CredentialStorage::Memory,
+            CredentialStorage::Filesystem(directory.path().to_path_buf()),
+        ] {
+            let resource = "https://legacy-shared-scopes.example/mcp";
+            let first: Config =
+                serde_json::from_value(serde_json::json!({"type":"oauth", "scopes":["first"]}))
+                    .unwrap();
+            let second: Config =
+                serde_json::from_value(serde_json::json!({"type":"oauth", "scopes":["second"]}))
+                    .unwrap();
+            let legacy = storage.entry(
+                "mcp-oauth",
+                &super::legacy_credential_identity(resource, first.interactive().unwrap()),
+            );
+            legacy.save(b"shared legacy token").unwrap();
+            super::clear(resource, &first, &storage).await.unwrap();
+            super::migrate_credentials(resource, first.interactive().unwrap(), &storage)
+                .await
+                .unwrap();
+            let first_entry = storage.entry(
+                "mcp-oauth",
+                &credential_identity(resource, first.interactive().unwrap()).unwrap(),
+            );
+            assert!(first_entry.load().unwrap().is_none());
+            assert_eq!(
+                legacy.load().unwrap().unwrap().as_slice(),
+                b"shared legacy token"
+            );
+            super::migrate_credentials(resource, second.interactive().unwrap(), &storage)
+                .await
+                .unwrap();
+            let second_entry = storage.entry(
+                "mcp-oauth",
+                &credential_identity(resource, second.interactive().unwrap()).unwrap(),
+            );
+            assert_eq!(
+                second_entry.load().unwrap().unwrap().as_slice(),
+                b"shared legacy token"
+            );
+            assert!(first_entry.load().unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn shared_identity_detection_matches_persisted_keys() {
+        let default = Config::default();
+        let dynamic = serde_json::from_value(serde_json::json!({
+            "type": "oauth", "dynamicRegistration": true
+        }))
+        .unwrap();
+        let scoped = serde_json::from_value(serde_json::json!({
+            "type": "oauth", "scopes": ["read"]
+        }))
+        .unwrap();
+        let resource = "https://alias.example/mcp";
+        assert!(super::same_identity(resource, &default, resource, &default).unwrap());
+        assert!(!super::same_identity(resource, &default, resource, &dynamic).unwrap());
+        assert!(!super::same_identity(resource, &default, resource, &scoped).unwrap());
+        assert!(
+            !super::same_identity(resource, &default, "https://other.example/mcp", &default)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn publication_validation_rejects_a_cleared_manager() {
+        let resource = "https://validate-cleared.example/mcp";
+        let config = Config::default();
+        let storage = CredentialStorage::Memory;
+        let mut manager = super::manager(resource, config.interactive().unwrap(), &storage)
+            .await
+            .unwrap();
+        super::clear(resource, &config, &storage).await.unwrap();
+        let error = super::validate(&mut manager).await.unwrap_err();
+        assert!(error.contains("cleared"));
     }
 }

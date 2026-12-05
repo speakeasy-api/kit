@@ -332,6 +332,35 @@ Schema references are validated against the session and current MCP catalog. Do 
 
 Nested built-in `acp.kit` children receive the configured and explicit MCP paths, credential settings, and effective project root from their parent. They rediscover the project `.mcp.json` and reload plugins from the same global Kit configuration, preserving the plugin → configured → project → explicit precedence. External ACP profiles are separate programs: Kit sends them standard ACP initialization and prompt traffic, but does not inject Kit plugin declarations or Kit MCP configuration. Configure MCP separately in an external agent if it supports that behavior.
 
+## Re-authenticate or clear MCP OAuth
+
+To start a fresh interactive OAuth flow, including when a server is already authenticated or has a pending sign-in, call:
+
+```javascript
+auth({ name: "projects", action: "reauthenticate" })
+```
+
+Kit clears the shared login, disconnects each configured entry using it in this runtime, and starts one fresh OAuth flow for `projects`. The result includes `status: "pending"`, a `url`, and `affected_servers` listing the matching entries. Give that URL to the user. Re-authentication requires `tui`, `serve`, or `acp`, just like ordinary interactive authentication. If starting the fresh flow fails, the credentials remain cleared; retry `auth` to sign in.
+
+To clear the saved login and leave its entries ready for a later sign-in, call:
+
+```javascript
+auth({ name: "projects", action: "clear" })
+// Result: { "server": "projects", "status": "cleared", "affected_servers": ["projects"] }
+```
+
+Clearing removes the shared credentials from the selected credential store, disconnects matching entries in this runtime, and cancels their pending OAuth flows. Each affected entry retains its configuration and reports `authentication_required`; call `auth` for an entry when ready to sign in again. Repeated clearing is safe. Omitting `action`, or setting it to `"authenticate"`, retains ordinary sign-in behavior: an existing connection or pending flow can be reused.
+
+Both actions wait for in-flight operations on all matching entries; a timeout returns an error. Once submitted, the action continues to completion even if the calling tool request is cancelled. Memory, file, and operating-system credential stores support these actions. A successful file-store clear confirms persistent deletion. Storage failures return errors. Browser sessions and provider-side grants remain active; use the provider's account chooser or browser logout to select a different account during a fresh OAuth flow.
+
+These actions manage interactive OAuth on remote servers. Stdio servers, static `bearerToken` or `Authorization` headers, machine client credentials, and workload identity return an explicit error and retain their configured authentication settings.
+
+### Shared credentials and other Kit processes
+
+OAuth credentials are identified by the server URL and OAuth client, scope, and registration settings. Entries with matching values share one saved login, including entries with different names. Clearing either entry clears that login and disconnects all matching entries in this runtime. For example, clearing `projects` when `projects-backup` shares its login returns `affected_servers: ["projects", "projects-backup"]`. Servers with distinct credential identities retain their authentication.
+
+Processes using the same persistent store and OAuth identity share saved credentials. Clearing that identity removes the saved login for all of them. In cooperating, epoch-aware Kit versions, credential invalidation rejects later storage writes from OAuth callbacks and refreshes that started with the cleared credentials. Other processes retain their established connections and may finish applying a token obtained by an in-flight refresh before clearing. Each process can also establish a fresh sign-in after clearing. These cross-process guarantees protect the saved login; connection retirement applies to the current runtime. Run matching Kit versions across processes sharing a credential store. The `affected_servers` result lists entries configured in the current runtime.
+
 ## OAuth credential stores
 
 OpenAI and interactive MCP OAuth use one shared backend. [Machine OAuth credential files](#machine-oauth-credentials) do not use this setting. Choose it with `--credential-store` or `credential_store` in `~/.kit/config.toml`. The allowed values are `memory`, `keychain`, and `file`.

@@ -1,4 +1,23 @@
 mod auth;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros
+)]
+mod auth_lifecycle_tests;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros
+)]
+mod auth_reset_tests;
 mod credentials;
 mod machine;
 mod refresh;
@@ -2619,8 +2638,8 @@ impl McpRuntime {
     }
 
     /// Connects every named server that is still `Uninitialized`: stored
-    /// OAuth credentials are restored in parallel, then all connections
-    /// settle concurrently. Never starts interactive authorization.
+    /// OAuth credentials are restored serially (aliases may share rotating
+    /// tokens), then all connections settle concurrently. Never starts interactive authorization.
     async fn initialize_servers(&self, names: &[String]) -> Result<(), String> {
         self.ensure_healthy()?;
         refresh::start(&self.inner);
@@ -2641,6 +2660,30 @@ impl McpRuntime {
         if records.is_empty() {
             return Ok(());
         }
+        let stored_oauth = records.iter().any(|(_, record)| {
+            record.url.is_some()
+                && !record.static_authorization
+                && record
+                    .oauth
+                    .as_ref()
+                    .is_none_or(|config| matches!(config, auth::Config::Oauth(_)))
+                && self.inner.credential_storage.is_persistent()
+        });
+        // Keep restore and connection publication in the same cross-process
+        // credential transaction. Clear cannot overtake an already-read token.
+        let initialize = self.initialize_records(records);
+        if stored_oauth {
+            credentials::with_refresh_lock(&self.inner.credential_storage, initialize)
+                .await
+                .map_err(|error| error.to_string())?
+        } else {
+            initialize.await
+        }
+    }
+
+    /// Called with the initialization guard, and (when restoring OAuth) the
+    /// credential transaction, held through backend and status publication.
+    async fn initialize_records(&self, records: Vec<(String, ServerRecord)>) -> Result<(), String> {
         let expected_owners = {
             let sessions = self.inner.oauth_sessions.lock().await;
             let mut owners = BTreeMap::new();
@@ -2654,27 +2697,28 @@ impl McpRuntime {
             owners
         };
         let restore_started = machine::now();
-        let restores = futures_util::future::join_all(records.iter().map(|(name, record)| {
-            let credential_storage = self.inner.credential_storage.clone();
-            async move {
-                let restore = match record.url.as_deref() {
-                    Some(resource_url)
-                        if !record.static_authorization
-                            && (credential_storage.is_persistent()
-                                || record
-                                    .oauth
-                                    .as_ref()
-                                    .is_some_and(|config| config.machine().is_some())) =>
-                    {
-                        let oauth = record.oauth.clone().unwrap_or_default();
-                        Some(auth::restore(resource_url, &oauth, &credential_storage).await)
-                    }
-                    _ => None,
-                };
-                (name.clone(), restore)
-            }
-        }))
-        .await;
+        // The batch owns a credential transaction. Nested restores reuse that
+        // lock, so they must not run concurrently: aliases can rotate the same
+        // refresh token. Network connections below still settle concurrently.
+        let mut restores = Vec::with_capacity(records.len());
+        for (name, record) in &records {
+            let credential_storage = &self.inner.credential_storage;
+            let restore = match record.url.as_deref() {
+                Some(resource_url)
+                    if !record.static_authorization
+                        && (credential_storage.is_persistent()
+                            || record
+                                .oauth
+                                .as_ref()
+                                .is_some_and(|config| config.machine().is_some())) =>
+                {
+                    let oauth = record.oauth.clone().unwrap_or_default();
+                    Some(auth::restore(resource_url, &oauth, credential_storage).await)
+                }
+                _ => None,
+            };
+            restores.push((name.clone(), restore));
+        }
 
         let mut connectable = Vec::new();
         let mut restored = BTreeMap::new();
@@ -2859,19 +2903,221 @@ impl McpRuntime {
         Ok((records, available))
     }
 
+    /// Credential identities define the interactive aliases retired together.
+    fn authentication_group(
+        name: &str,
+        servers: &BTreeMap<String, ServerRecord>,
+    ) -> Result<Vec<String>, ToolError> {
+        let record = servers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ToolError::InvalidInput(format!("unknown MCP server: {name}")))?;
+        let url = record
+            .url
+            .as_deref()
+            .ok_or_else(|| ToolError::InvalidInput(format!("MCP server {name} is not remote")))?;
+        let oauth = record.oauth.clone().unwrap_or_default();
+        if record.static_authorization {
+            return Err(ToolError::InvalidInput(format!(
+                "MCP server {name} uses static authorization; update its configuration instead"
+            )));
+        }
+        if oauth.machine().is_some() || oauth.workload().is_some() {
+            return Err(ToolError::InvalidInput("machine MCP authentication is managed by provisioned credentials, not interactive auth".into()));
+        }
+        let mut affected = Vec::new();
+        for (other_name, other) in servers {
+            let other_oauth = other.oauth.clone().unwrap_or_default();
+            if other.static_authorization
+                || other_oauth.machine().is_some()
+                || other_oauth.workload().is_some()
+            {
+                continue;
+            }
+            if let Some(other_url) = other.url.as_deref()
+                && auth::same_identity(url, &oauth, other_url, &other_oauth)
+                    .map_err(ToolError::InvalidInput)?
+            {
+                affected.push(other_name.clone());
+            }
+        }
+        Ok(affected)
+    }
+
+    /// Acquire alias writers in name order, then stabilize membership against
+    /// config publication and credential restoration with initialization.
+    async fn clear_authentication(
+        &self,
+        name: &str,
+    ) -> Result<(Vec<String>, Vec<OwnedRwLockWriteGuard<()>>), ToolError> {
+        let (affected, operations, _initialization) = loop {
+            let affected = Self::authentication_group(name, &*self.inner.servers.read().await)?;
+            let mut operations = Vec::with_capacity(affected.len());
+            for server in &affected {
+                let gate = self.operation_gate(server).await;
+                operations.push(
+                    tokio::time::timeout(CONNECT_TIMEOUT, gate.write_owned())
+                        .await
+                        .map_err(|_| {
+                            ToolError::Unavailable(format!(
+                                "timed out waiting for an in-flight MCP operation on {server}"
+                            ))
+                        })?,
+                );
+            }
+            let initialization = self.inner.initialization.lock().await;
+            let current = Self::authentication_group(name, &*self.inner.servers.read().await)?;
+            if current == affected {
+                break (affected, operations, initialization);
+            }
+            // Release all claims before retrying the newly published group.
+        };
+        let _setup = self.inner.auth_setup.lock().await;
+        let record = self.inner.servers.read().await[name].clone();
+        let url = record
+            .url
+            .as_deref()
+            .ok_or_else(|| ToolError::InvalidInput(format!("MCP server {name} is not remote")))?;
+        let oauth = record.oauth.unwrap_or_default();
+        credentials::with_refresh_lock(&self.inner.credential_storage, async {
+            // Persist revocation before any network shutdown. This transaction
+            // is owned by the reset task even if its caller stops awaiting it.
+            let storage_result = auth::clear(url, &oauth, &self.inner.credential_storage).await;
+            // A persistence failure is reported after local retirement: it must
+            // not leave the targeted connection using credentials we meant to clear.
+            let mut publication = self
+                .begin_backend_publication()
+                .await
+                .map_err(ToolError::Unavailable)?;
+            // Commit retirement without awaits after acquiring the coordinated maps.
+            let mut challenges = self.inner.challenges.lock().await;
+            let mut pending = self.inner.pending.lock().await;
+            let mut sessions = self.inner.oauth_sessions.lock().await;
+            let mut active = self.inner.active_replays.lock().await;
+            let mut servers = self.inner.servers.write().await;
+            let mut retired = Vec::with_capacity(affected.len());
+            for name in &affected {
+                if let Some(owner) = sessions.get(name) {
+                    owner.isolate();
+                }
+                if let Some(flow) = pending.get(name) {
+                    flow.identity.abandoned.store(true, Ordering::Release);
+                }
+                retired.push((
+                    challenges.remove(name),
+                    pending.remove(name),
+                    sessions.remove(name),
+                    active.remove(name),
+                ));
+                if let Some(record) = servers.get_mut(name) {
+                    record.status = ServerStatus::AuthenticationRequired;
+                    record.catalog_stale = false;
+                    record.catalog_error = None;
+                    record.subscription = None;
+                }
+            }
+            drop(servers);
+            drop(active);
+            drop(sessions);
+            drop(pending);
+            drop(challenges);
+            for (_, flow, _, _) in &retired {
+                if let Some(flow) = flow {
+                    flow.abort.abort();
+                }
+            }
+            drop(retired);
+            let manager = publication.backend().map_err(ToolError::Unavailable)?;
+            let mut cleared = Ok(());
+            for name in &affected {
+                self.inner.skills.remove(name);
+                // Disconnect removes the handle even when transport close fails.
+                let _ = manager.disconnect_server(&McpServerId::new(name)).await;
+                let result = manager
+                    .resolve_auth(AuthResolution::cancelled(connect_auth_request(name)))
+                    .await
+                    .map_err(|error| ToolError::Unavailable(error.to_string()));
+                cleared = cleared.and(result);
+            }
+            publication.release_backend();
+            // Even an unknown backend registration leaves this server detached;
+            // it is not a reason to isolate unrelated server connections.
+            publication.complete();
+            storage_result.map_err(ToolError::Unavailable)?;
+            cleared
+        })
+        .await
+        .map_err(|error| ToolError::Unavailable(error.to_string()))??;
+        Ok((affected, operations))
+    }
+
     async fn authorize(&self, name: &str, session_id: String) -> Result<Value, ToolError> {
+        self.authorize_action(name, session_id, AuthAction::Authenticate)
+            .await
+    }
+
+    async fn authorize_action(
+        &self,
+        name: &str,
+        session_id: String,
+        action: AuthAction,
+    ) -> Result<Value, ToolError> {
+        if action == AuthAction::Authenticate {
+            return self.authorize_action_inner(name, session_id, action).await;
+        }
+        // Dropping a tool future must not abandon a half-cleared backend or
+        // release its operation gate. The task owns the entire transition,
+        // including reauthentication setup, until it reaches a settled state.
+        let runtime = self.clone();
+        let name = name.to_owned();
+        tokio::spawn(async move {
+            runtime
+                .authorize_action_inner(&name, session_id, action)
+                .await
+        })
+        .await
+        .map_err(|error| {
+            ToolError::Unavailable(format!("MCP authentication action failed: {error}"))
+        })?
+    }
+
+    async fn authorize_action_inner(
+        &self,
+        name: &str,
+        session_id: String,
+        action: AuthAction,
+    ) -> Result<Value, ToolError> {
         self.reload_config().await.map_err(ToolError::Unavailable)?;
-        self.initialize_uninitialized()
-            .await
-            .map_err(ToolError::Unavailable)?;
-        let operation = self.operation_gate(name).await;
-        let _operation = tokio::time::timeout(CONNECT_TIMEOUT, operation.write())
-            .await
-            .map_err(|_| {
-                ToolError::Unavailable(format!(
-                    "timed out waiting for an in-flight MCP operation on {name}"
-                ))
-            })?;
+        if action == AuthAction::Authenticate {
+            self.initialize_uninitialized()
+                .await
+                .map_err(ToolError::Unavailable)?;
+        }
+        if action == AuthAction::Reauthenticate && !self.inner.interactive_oauth_enabled {
+            return Err(ToolError::Unavailable(
+                "interactive MCP authentication requires the tui, serve, or acp command".into(),
+            ));
+        }
+        let (affected_servers, _operations) = if action == AuthAction::Authenticate {
+            let operation = self.operation_gate(name).await;
+            let guard = tokio::time::timeout(CONNECT_TIMEOUT, operation.write_owned())
+                .await
+                .map_err(|_| {
+                    ToolError::Unavailable(format!(
+                        "timed out waiting for an in-flight MCP operation on {name}"
+                    ))
+                })?;
+            (Vec::new(), vec![guard])
+        } else {
+            self.clear_authentication(name).await?
+        };
+        if action == AuthAction::Clear {
+            return Ok(Value::Object(Map::from_iter([
+                ("server".into(), Value::from(name)),
+                ("status".into(), Value::from("cleared")),
+                ("affected_servers".into(), Value::from(affected_servers)),
+            ])));
+        }
         let expected_owner = self.inner.oauth_sessions.lock().await.get(name).cloned();
         if let Some(session) = &expected_owner {
             session
@@ -2936,6 +3182,7 @@ impl McpRuntime {
 
         let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
         let request = match challenge {
+            _ if action == AuthAction::Reauthenticate => connect_auth_request(name),
             Some(request) => request,
             None => {
                 let mut publication = self
@@ -3061,14 +3308,19 @@ impl McpRuntime {
         )
         .await
         .map_err(ToolError::Unavailable)?;
-        self.start_authorization(
-            name.to_string(),
-            record.fingerprint,
-            request,
-            pending,
-            session_id,
-        )
-        .await
+        let mut response = self
+            .start_authorization(
+                name.to_string(),
+                record.fingerprint,
+                request,
+                pending,
+                session_id,
+            )
+            .await?;
+        if action == AuthAction::Reauthenticate {
+            response["affected_servers"] = Value::from(affected_servers);
+        }
+        Ok(response)
     }
 
     async fn start_authorization(
@@ -3179,7 +3431,7 @@ impl McpRuntime {
         let operation = self.operation_gate(&server).await;
         let _operation = operation.write().await;
         let _reload = self.inner.reload.lock().await;
-        let result = async {
+        let result = credentials::with_refresh_lock(&self.inner.credential_storage, async {
             {
                 let registrations = self.inner.pending.lock().await;
                 let sessions = self.inner.oauth_sessions.lock().await;
@@ -3198,7 +3450,11 @@ impl McpRuntime {
                 }
             }
             let completed = async {
-                let (token, manager) = finished?;
+                let (token, mut manager) = finished?;
+                // Callback token exchange may have finished before a reset in
+                // another process. Loading verifies its captured store epoch;
+                // hold the credential transaction until publication completes.
+                auth::validate(&mut manager).await?;
                 let publication = self
                     .apply_credentials(&server, request, token.clone())
                     .await?;
@@ -3276,8 +3532,10 @@ impl McpRuntime {
                 }
                 Err(error) => Err(error),
             })
-        }
-        .await;
+        })
+        .await
+        .map_err(|error| error.to_string())
+        .and_then(|result| result);
         let (settled, message) = match result {
             Ok(Ok(())) => (
                 true,
@@ -3623,7 +3881,7 @@ impl AuthTool {
             runtime,
             spec: ToolSpec::new(
                 ToolName::new("auth"),
-                "Reload the MCP config and start OAuth for a configured remote server. Return the URL to the user. Browser completion connects the server and notifies the originating ACP session automatically.",
+                "Manage OAuth for a configured remote MCP server. authenticate (default) reuses existing auth; reauthenticate clears local credentials and starts a fresh interactive OAuth flow; clear removes local OAuth credentials and disconnects matching entries in this runtime, leaving them ready for a later sign-in. Configuration, browser sessions, and provider grants remain intact. Reset supports interactive OAuth and clears all configured aliases sharing the credential identity; affected_servers lists those entries. Static and machine credentials are managed through their configuration. Return sign-in URLs to the user; browser completion connects the server and notifies the originating ACP session.",
                 Value::Object(Map::from_iter([
                     ("type".into(), Value::from("object")),
                     (
@@ -3637,6 +3895,9 @@ impl AuthTool {
                                     Value::from("Exact server name returned by tool_search."),
                                 ),
                             ])),
+                        ), (
+                            "action".into(),
+                            Value::Object(Map::from_iter([("type".into(), Value::from("string")), ("enum".into(), Value::Array(["authenticate", "reauthenticate", "clear"].into_iter().map(Value::from).collect())), ("default".into(), Value::from("authenticate"))])),
                         )])),
                     ),
                     ("required".into(), Value::Array(vec![Value::from("name")])),
@@ -3652,6 +3913,17 @@ impl AuthTool {
 #[serde(deny_unknown_fields)]
 struct AuthInput {
     name: String,
+    #[serde(default)]
+    action: AuthAction,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum AuthAction {
+    #[default]
+    Authenticate,
+    Reauthenticate,
+    Clear,
 }
 
 #[async_trait]
@@ -3667,10 +3939,18 @@ impl Tool for AuthTool {
     ) -> Result<ToolResult, ToolError> {
         let input: AuthInput = serde_json::from_value(request.input)
             .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
-        let result = self
-            .runtime
-            .authorize(&input.name, request.session_id.to_string())
-            .await?;
+        let result = match input.action {
+            AuthAction::Authenticate => {
+                self.runtime
+                    .authorize(&input.name, request.session_id.to_string())
+                    .await?
+            }
+            action => {
+                self.runtime
+                    .authorize_action(&input.name, request.session_id.to_string(), action)
+                    .await?
+            }
+        };
         Ok(ToolResult::new(ToolResultPart::success(
             request.call_id,
             ToolOutput::structured(result),
@@ -9350,6 +9630,33 @@ for line in sys.stdin:
             runtime.search("calendar").await.unwrap(),
             json!({"servers":[],"total_matched":0,"total_returned":0,"truncated":false})
         );
+    }
+
+    #[test]
+    fn auth_action_schema_and_defaults_remain_backwards_compatible() {
+        let input: super::AuthInput = serde_json::from_value(json!({"name": "remote"})).unwrap();
+        assert!(input.action == super::AuthAction::Authenticate);
+        for (value, expected) in [
+            ("authenticate", super::AuthAction::Authenticate),
+            ("reauthenticate", super::AuthAction::Reauthenticate),
+            ("clear", super::AuthAction::Clear),
+        ] {
+            let input: super::AuthInput =
+                serde_json::from_value(json!({"name": "remote", "action": value})).unwrap();
+            assert!(input.action == expected);
+        }
+        assert!(
+            serde_json::from_value::<super::AuthInput>(
+                json!({"name": "remote", "action": "delete"})
+            )
+            .is_err()
+        );
+        let tool = super::AuthTool::new(super::empty());
+        assert_eq!(
+            tool.spec.input_schema["properties"]["action"]["enum"],
+            json!(["authenticate", "reauthenticate", "clear"])
+        );
+        assert_eq!(tool.spec.input_schema["required"], json!(["name"]));
     }
 
     #[tokio::test]
