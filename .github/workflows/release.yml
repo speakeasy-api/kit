@@ -428,8 +428,10 @@ jobs:
   release-notes:
     needs: [verify, linux-x64]
     runs-on: blacksmith-2vcpu-ubuntu-2404
+    environment: kit-release-notes
     permissions:
       contents: read
+      id-token: write
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
     steps:
@@ -445,19 +447,65 @@ jobs:
         with:
           name: kit-linux-x64
           path: dist
+      # Kit runs github-oidc-token for every Speakeasy exchange (inference, MCP,
+      # renewals and subagents), so each exchange presents an unused GitHub OIDC
+      # token. KIT_WORKLOAD_ENV on the Kit step hands the request credentials to
+      # that command only; Kit removes them from the environment its tools see.
+      - name: Configure Speakeasy workload identity
+        env:
+          ISSUER: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
+          INFERENCE_URL: ${{ vars.SPEAKEASY_INFERENCE_URL }}
+          PROJECT_ID: ${{ vars.SPEAKEASY_PROJECT_ID }}
+        shell: bash
+        run: |
+          https_url='^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%/-]*)?$'
+          [[ $ISSUER =~ $https_url ]] || { echo "::error::SPEAKEASY_WORKLOAD_ISSUER must be an HTTPS URL without credentials, query or fragment."; exit 1; }
+          [[ $INFERENCE_URL =~ $https_url ]] || { echo "::error::SPEAKEASY_INFERENCE_URL must be an HTTPS URL without credentials, query or fragment."; exit 1; }
+          [[ $PROJECT_ID =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]] || { echo "::error::SPEAKEASY_PROJECT_ID must be a UUID."; exit 1; }
+
+          umask 077
+          dir=$(mktemp -d "$RUNNER_TEMP/kit-workload.XXXXXX")
+          mkdir -p "$dir/home/.kit"
+          cat > "$dir/github-oidc-token" <<'SH'
+          #!/bin/sh
+          # Prints one fresh GitHub OIDC token for the audience in $1.
+          set -eu
+          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?}"
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          curl -fsS --get --connect-timeout 3 --max-time 4 --retry 1 --retry-connrefused \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          jq -er .value "$response"
+          SH
+          chmod 700 "$dir/github-oidc-token"
+
+          cat > "$dir/home/.kit/config.toml" <<EOF
+          [inference_providers.speakeasy]
+          endpoint = "$INFERENCE_URL"
+          [inference_providers.speakeasy.workload]
+          tokenCommand = ["$dir/github-oidc-token", "$ISSUER"]
+          endpointMode = "explicit"
+          grant = "jwtBearer"
+          tokenEndpoint = "$ISSUER/token"
+          resource = "urn:speakeasy:inference"
+          [inference_providers.speakeasy.workload.extensions]
+          project_id = "$PROJECT_ID"
+          EOF
+          echo "KIT_HOME=$dir/home" >> "$GITHUB_ENV"
       - name: Generate release notes with the built Kit CLI
         env:
           GH_TOKEN: ${{ github.token }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          KIT_WORKLOAD_ENV: ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN
         shell: bash
         run: |
           mkdir -p release-kit
           tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
             -C release-kit
           release-kit/kit --version
-          release-kit/kit prompt \
+          HOME="$KIT_HOME" release-kit/kit prompt \
             --root "$GITHUB_WORKSPACE" \
-            --provider openrouter \
+            --provider speakeasy \
             --model "$RELEASE_NOTES_MODEL" \
             "use release-notes skill for ${{ needs.verify.outputs.previous_tag }}..${{ needs.verify.outputs.release_sha }}; respond only with release notes" \
             > kit-output.txt
@@ -584,15 +632,16 @@ jobs:
     needs: [verify, publish, containers]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     timeout-minutes: 15
+    environment: kit-release
     permissions:
       contents: read
+      id-token: write
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
       RELEASE_TAG: ${{ needs.verify.outputs.tag }}
       PREVIOUS_TAG: ${{ needs.verify.outputs.previous_tag }}
       SLACK_CHANNEL_ID: ${{ vars.SLACK_CHANNEL_ID }}
       SLACK_MCP_URL: ${{ vars.SLACK_MCP_URL }}
-      GRAM_ENVIRONMENT: ${{ vars.GRAM_ENVIRONMENT }}
     steps:
       - uses: useblacksmith/checkout@v1
         with:
@@ -603,57 +652,102 @@ jobs:
         with:
           name: kit-linux-x64
           path: dist
-      - name: Post and verify announcement with the released Kit CLI
-        env:
-          GH_TOKEN: ${{ github.token }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          GRAM_API_KEY: ${{ secrets.GRAM_API_KEY }}
+      - name: Check Slack announcement configuration
         shell: bash
         run: |
-          for name in OPENROUTER_API_KEY SLACK_CHANNEL_ID SLACK_MCP_URL GRAM_ENVIRONMENT GRAM_API_KEY; do
+          for name in SLACK_CHANNEL_ID SLACK_MCP_URL; do
             if [[ -z ${!name} ]]; then
               echo "::error::Missing required $name for the Slack release smoke test."
               exit 1
             fi
           done
-
           if [[ ! $SLACK_CHANNEL_ID =~ ^[CG][A-Z0-9]+$ ]]; then
             echo "::error::SLACK_CHANNEL_ID must be a Slack channel ID, not a channel name."
             exit 1
           fi
+      # Kit runs github-oidc-token for every Speakeasy exchange (inference, MCP,
+      # renewals and subagents), so each exchange presents an unused GitHub OIDC
+      # token. KIT_WORKLOAD_ENV on the Kit step hands the request credentials to
+      # that command only; Kit removes them from the environment its tools see.
+      - name: Configure Speakeasy workload identity
+        env:
+          ISSUER: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
+          INFERENCE_URL: ${{ vars.SPEAKEASY_INFERENCE_URL }}
+          PROJECT_ID: ${{ vars.SPEAKEASY_PROJECT_ID }}
+          MCP_URL: ${{ vars.SLACK_MCP_URL }}
+        shell: bash
+        run: |
+          https_url='^https://[A-Za-z0-9.-]+(:[0-9]+)?(/[A-Za-z0-9._~%/-]*)?$'
+          [[ $ISSUER =~ $https_url ]] || { echo "::error::SPEAKEASY_WORKLOAD_ISSUER must be an HTTPS URL without credentials, query or fragment."; exit 1; }
+          [[ $INFERENCE_URL =~ $https_url ]] || { echo "::error::SPEAKEASY_INFERENCE_URL must be an HTTPS URL without credentials, query or fragment."; exit 1; }
+          [[ $PROJECT_ID =~ ^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$ ]] || { echo "::error::SPEAKEASY_PROJECT_ID must be a UUID."; exit 1; }
+          [[ $MCP_URL =~ $https_url ]] || { echo "::error::SLACK_MCP_URL must be an HTTPS URL without credentials, query or fragment."; exit 1; }
 
-          # HTTP headers are literal config values, not environment placeholders.
-          # Keep the credential-bearing config private and outside the checkout.
           umask 077
-          mcp_dir=$(mktemp -d "$RUNNER_TEMP/kit-slack.XXXXXX")
-          trap 'rm -rf "$mcp_dir"' EXIT
-          export SLACK_MCP_CONFIG="$mcp_dir/mcp.json"
-          python3 - <<'PY'
+          dir=$(mktemp -d "$RUNNER_TEMP/kit-workload.XXXXXX")
+          mkdir -p "$dir/home/.kit"
+          cat > "$dir/github-oidc-token" <<'SH'
+          #!/bin/sh
+          # Prints one fresh GitHub OIDC token for the audience in $1.
+          set -eu
+          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?}"
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          curl -fsS --get --connect-timeout 3 --max-time 4 --retry 1 --retry-connrefused \
+            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          jq -er .value "$response"
+          SH
+          chmod 700 "$dir/github-oidc-token"
+
+          cat > "$dir/home/.kit/config.toml" <<EOF
+          [inference_providers.speakeasy]
+          endpoint = "$INFERENCE_URL"
+          [inference_providers.speakeasy.workload]
+          tokenCommand = ["$dir/github-oidc-token", "$ISSUER"]
+          endpointMode = "explicit"
+          grant = "jwtBearer"
+          tokenEndpoint = "$ISSUER/token"
+          resource = "urn:speakeasy:inference"
+          [inference_providers.speakeasy.workload.extensions]
+          project_id = "$PROJECT_ID"
+          EOF
+          echo "KIT_HOME=$dir/home" >> "$GITHUB_ENV"
+          python3 - "$dir" <<'PY'
           import json
           import os
+          import sys
           from pathlib import Path
-          from urllib.parse import urlsplit
 
-          url = os.environ["SLACK_MCP_URL"]
-          parsed = urlsplit(url)
-          if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-              raise SystemExit("SLACK_MCP_URL must be an HTTPS MCP endpoint without URL credentials")
+          root = sys.argv[1]
+          url = os.environ["MCP_URL"]
           config = {
               "mcpServers": {
                   "slack": {
                       "type": "http",
                       "description": "Slack: post release announcements and retrieve message permalinks",
                       "url": url,
-                      "headers": {
-                          "Authorization": "Bearer " + os.environ["GRAM_API_KEY"],
-                          "Gram-Environment": os.environ["GRAM_ENVIRONMENT"],
+                      "auth": {
+                          "type": "workload_identity",
+                          "tokenCommand": [f"{root}/github-oidc-token", os.environ["ISSUER"]],
+                          "endpointMode": "explicit",
+                          "grant": "jwtBearer",
+                          "tokenEndpoint": os.environ["ISSUER"] + "/token",
+                          "resource": url,
                       },
                   }
               }
           }
-          Path(os.environ["SLACK_MCP_CONFIG"]).write_text(json.dumps(config))
+          Path(root, "mcp.json").write_text(json.dumps(config))
           PY
-          unset GRAM_API_KEY
+          echo "SLACK_MCP_CONFIG=$dir/mcp.json" >> "$GITHUB_ENV"
+      - name: Post and verify announcement with the released Kit CLI
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KIT_WORKLOAD_ENV: ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN
+        shell: bash
+        run: |
+          out_dir=$(mktemp -d "$RUNNER_TEMP/kit-announce.XXXXXX")
 
           mkdir -p release-kit
           tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
@@ -664,14 +758,14 @@ jobs:
           This is a noninteractive release smoke test: post directly, do not draft or request confirmation. The bot can post messages but has no channel-history access. Use the skill's restricted-bot verification: inspect the actual message returned by the successful send response, verify its channel matches ${SLACK_CHANNEL_ID}, timestamp and formatting, then retrieve its permalink through MCP. Do not call history tools or message search.
           Do not expose credentials or read the MCP config. If any step fails, report the failing step and exact error without credentials, and do not return a success link. Only after successful posting and verification, respond with just the Slack message permalink on its own line."
           kit_status=0
-          release-kit/kit prompt \
+          HOME="$KIT_HOME" release-kit/kit prompt \
             --root "$GITHUB_WORKSPACE" \
-            --provider openrouter \
+            --provider speakeasy \
             --model "$RELEASE_NOTES_MODEL" \
             --mcp-config "$SLACK_MCP_CONFIG" \
             "$prompt" \
-            > "$mcp_dir/output.txt" || kit_status=$?
-          announcement=$(sed '$ { /^session_id: /d; }' "$mcp_dir/output.txt")
+            > "$out_dir/output.txt" || kit_status=$?
+          announcement=$(sed '$ { /^session_id: /d; }' "$out_dir/output.txt")
           if (( kit_status != 0 )) || [[ ! $announcement =~ ^https://[a-zA-Z0-9-]+\.slack\.com/archives/${SLACK_CHANNEL_ID}/p[0-9]+$ ]]; then
             echo "::error::Kit did not confirm a posted and verified Slack announcement with a permalink (CLI exit code: $kit_status)."
             # Disable both modern and legacy workflow commands in model-controlled output.

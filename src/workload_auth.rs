@@ -2,7 +2,8 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
-    sync::Arc,
+    process::Stdio,
+    sync::{Arc, OnceLock},
     time::{Duration, SystemTime},
 };
 
@@ -12,6 +13,14 @@ use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_COMMAND_ARGS: usize = 64;
+const MAX_COMMAND_ARG_BYTES: usize = 4096;
+/// Comma-separated names of environment variables that only workload token
+/// commands may read. Kit captures and removes them at startup.
+pub const COMMAND_ENV: &str = "KIT_WORKLOAD_ENV";
+/// Ambient variables a token command keeps; everything else is cleared.
+const COMMAND_BASE_ENV: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "SSL_CERT_FILE"];
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +69,13 @@ pub enum EndpointMode {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
+    /// A deployment-projected assertion, reopened for every exchange.
+    #[serde(default)]
     pub token_file: PathBuf,
+    /// An executable and its arguments, run for every exchange. Its standard
+    /// output is one fresh assertion. Exactly one source must be configured.
+    #[serde(default)]
+    pub token_command: Vec<String>,
     #[serde(default)]
     pub expected_issuer: String,
     pub token_endpoint: String,
@@ -80,8 +95,28 @@ pub struct Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.token_file.is_absolute() {
-            return Err("workload tokenFile must be an absolute path".into());
+        match (
+            self.token_file.as_os_str().is_empty(),
+            self.token_command.is_empty(),
+        ) {
+            (false, false) => {
+                return Err("configure either workload tokenFile or tokenCommand, not both".into());
+            }
+            (true, true) => return Err("workload tokenFile or tokenCommand is required".into()),
+            (false, true) if !self.token_file.is_absolute() => {
+                return Err("workload tokenFile must be an absolute path".into());
+            }
+            (true, false)
+                if !std::path::Path::new(&self.token_command[0]).is_absolute()
+                    || self.token_command.len() > MAX_COMMAND_ARGS
+                    || self
+                        .token_command
+                        .iter()
+                        .any(|arg| arg.len() > MAX_COMMAND_ARG_BYTES || arg.contains('\0')) =>
+            {
+                return Err("workload tokenCommand must be an absolute executable path followed by at most 63 bounded arguments".into());
+            }
+            _ => {}
         }
         let endpoint = https_url(&self.token_endpoint)?;
         if self.endpoint_mode == EndpointMode::Discovery {
@@ -252,13 +287,18 @@ impl Session {
         if self.config.endpoint_mode == EndpointMode::Discovery {
             self.verify_issuer().await?;
         }
-        // Reopen on every exchange: projected files rotate through symlinks.
         let limit = if self.config.endpoint_mode == EndpointMode::Explicit {
             16384
         } else {
             MAX_BYTES
         };
-        let assertion = read_assertion_bounded(&self.config.token_file, limit).await?;
+        // A fresh assertion for every exchange: reopen projected files, which
+        // rotate through symlinks, or run the command again.
+        let assertion = if self.config.token_command.is_empty() {
+            read_assertion_bounded(&self.config.token_file, limit).await?
+        } else {
+            run_assertion_command(&self.config.token_command, captured_env(), limit).await?
+        };
         let mut form = Vec::new();
         match self.config.grant {
             Grant::JwtBearer => {
@@ -449,10 +489,148 @@ async fn read_assertion_bounded(
         .read_to_end(&mut bytes)
         .await
         .map_err(|_| "could not read workload token file")?;
+    parse_assertion(&bytes, limit)
+}
+
+/// Captured once in `capture_command_env`; empty when Kit runs as a library.
+static CAPTURED_ENV: OnceLock<Vec<(String, Zeroizing<String>)>> = OnceLock::new();
+
+fn captured_env() -> &'static [(String, Zeroizing<String>)] {
+    CAPTURED_ENV.get().map_or(&[], Vec::as_slice)
+}
+
+fn valid_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.as_bytes()[0].is_ascii_digit()
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+}
+
+/// Moves the variables named by `KIT_WORKLOAD_ENV` out of the process
+/// environment, so tools, MCP servers, hooks and other harnesses never inherit
+/// them. Only workload token commands and built-in Kit children receive them.
+///
+/// # Safety
+///
+/// Call once, before any other thread starts: it removes environment
+/// variables, which is unsound while another thread may read the environment.
+pub unsafe fn capture_command_env() {
+    let mut captured = Vec::new();
+    if let Some(list) = std::env::var_os(COMMAND_ENV) {
+        for name in list.to_string_lossy().split(',').map(str::trim) {
+            if !valid_env_name(name) || captured.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            if let Some(value) = std::env::var_os(name).and_then(|v| v.into_string().ok()) {
+                captured.push((name.to_owned(), Zeroizing::new(value)));
+            }
+            // SAFETY: the caller guarantees no other thread is running.
+            unsafe { std::env::remove_var(name) };
+        }
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(COMMAND_ENV) };
+    }
+    let _ = CAPTURED_ENV.set(captured);
+}
+
+/// Variables a built-in Kit child needs to capture the same command
+/// environment on its own startup. Never pass these to other harnesses.
+pub fn child_command_env() -> Vec<(String, String)> {
+    let captured = captured_env();
+    if captured.is_empty() {
+        return Vec::new();
+    }
+    let mut env: Vec<_> = captured
+        .iter()
+        .map(|(name, value)| (name.clone(), value.as_str().to_owned()))
+        .collect();
+    let names: Vec<_> = captured.iter().map(|(name, _)| name.as_str()).collect();
+    env.push((COMMAND_ENV.to_owned(), names.join(",")));
+    env
+}
+
+async fn run_assertion_command(
+    argv: &[String],
+    extra_env: &[(String, Zeroizing<String>)],
+    limit: usize,
+) -> Result<Zeroizing<String>, String> {
+    let mut command = tokio::process::Command::new(&argv[0]);
+    command
+        .args(&argv[1..])
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for name in COMMAND_BASE_ENV {
+        if let Some(value) = std::env::var_os(name) {
+            command.env(name, value);
+        }
+    }
+    for (name, value) in extra_env {
+        command.env(name, value.as_str());
+    }
+    // Its own process group, so a timeout also stops helpers it started.
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
+        .spawn()
+        .map_err(|_| "could not start workload token command")?;
+    let Some(stdout) = child.stdout.take() else {
+        return Err("could not start workload token command".into());
+    };
+    let mut bytes = Zeroizing::new(Vec::new());
+    let outcome = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        stdout
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "could not read workload token command output")?;
+        if bytes.len() > limit {
+            return Err("workload assertion exceeds size limit");
+        }
+        child
+            .wait()
+            .await
+            .map_err(|_| "workload token command failed")
+    })
+    .await;
+    let status = match outcome {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            stop_command(&mut child);
+            return Err(error.into());
+        }
+        Err(_) => {
+            stop_command(&mut child);
+            return Err("workload token command timed out".into());
+        }
+    };
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("workload token command exited with status {code}"),
+            None => "workload token command was terminated".into(),
+        });
+    }
+    parse_assertion(&bytes, limit)
+}
+
+fn stop_command(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+        // SAFETY: signals the process group created for this child only.
+        unsafe { libc::killpg(pid, libc::SIGKILL) };
+    }
+    let _ = child.start_kill();
+}
+
+fn parse_assertion(bytes: &[u8], limit: usize) -> Result<Zeroizing<String>, String> {
     if bytes.len() > limit {
         return Err("workload assertion exceeds size limit".into());
     }
-    let value = std::str::from_utf8(&bytes)
+    let value = std::str::from_utf8(bytes)
         .map_err(|_| "invalid workload assertion")?
         .trim_end_matches(['\r', '\n']);
     // Syntax only. Claims are never decoded or treated as authorization.

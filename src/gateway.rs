@@ -752,6 +752,7 @@ fn spawn(root: &Path, id: &str, restore: bool, force: bool) -> io::Result<Entry>
         .arg(root)
         .arg("--session-id")
         .arg(id)
+        .envs(crate::workload_auth::child_command_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())

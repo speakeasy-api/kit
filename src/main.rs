@@ -2180,6 +2180,8 @@ async fn supervise_serve_with_trigger(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // SAFETY: first statement of main, before the runtime or any other thread starts.
+    unsafe { kit::capture_workload_command_env() };
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -4931,7 +4933,7 @@ future_option = true
             assert!(inference.endpoint.ends_with("/chat/completions"));
             count += 1;
         }
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
     }
 
     #[test]
