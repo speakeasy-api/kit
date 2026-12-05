@@ -33,6 +33,11 @@ outputs:
   mcp-config:
     description: Path to the MCP config, when mcp-url is set.
     value: ${{ steps.configure.outputs.mcp-config }}
+  refresh-log:
+    description: >-
+      File the background refresher appends failures to (timestamps, token file
+      names and curl exit codes only). Print it from the consuming step.
+    value: ${{ steps.configure.outputs.refresh-log }}
 
 runs:
   using: composite
@@ -69,42 +74,57 @@ runs:
         # Speakeasy accepts each GitHub assertion once (jti replay protection), and
         # Kit exchanges the inference and MCP files independently and again on
         # renewal. Each file gets its own token, and a background loop replaces both
-        # well before Kit renews its 15-minute sessions. The loop ends with the job.
+        # every 30 seconds, well before Kit renews its 15-minute sessions. Requests
+        # are time-bounded so a stalled endpoint cannot block setup or later
+        # rotations. The loop ends with the job.
+        #
+        # Only the refresher keeps the GitHub OIDC request credentials. Consuming
+        # steps must run Kit without ACTIONS_ID_TOKEN_REQUEST_URL and
+        # ACTIONS_ID_TOKEN_REQUEST_TOKEN so its tools cannot mint assertions.
         targets=("$root/inference.jwt")
         [[ -n $MCP_URL ]] && targets+=("$root/mcp.jwt")
         cat > "$root/refresh.sh" <<'SH'
         #!/usr/bin/env bash
         set -uo pipefail
+        log=$1
+        shift
         mint() {
-          local tmp
+          local tmp status
           tmp=$(mktemp "$1.XXXXXX") || return 1
-          if curl -fsS --retry 3 --get \
+          curl -fsS --get --connect-timeout 5 --max-time 10 \
+              --retry 2 --retry-connrefused --retry-delay 1 --retry-max-time 25 \
               -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
               --data-urlencode "audience=$ISSUER" "$ACTIONS_ID_TOKEN_REQUEST_URL" \
-            | jq -er .value > "$tmp"; then
+              2> /dev/null \
+            | jq -er .value > "$tmp" 2> /dev/null
+          status=("${PIPESTATUS[@]}")
+          if (( status[0] == 0 && status[1] == 0 )); then
             mv -f "$tmp" "$1"
           else
             rm -f "$tmp"
+            printf '%s %s: GitHub OIDC request failed (curl %s, jq %s)\n' \
+              "$(date -u +%FT%TZ)" "$(basename "$1")" "${status[0]}" "${status[1]}" >> "$log"
             return 1
           fi
         }
-        mint_all() {
-          local file status=0
-          for file in "$@"; do mint "$file" || status=1; done
-          return "$status"
-        }
         if [[ ${1:-} == --loop ]]; then
           shift
-          while sleep 120; do
-            mint_all "$@" || echo "::warning::Refreshing the GitHub OIDC token for Speakeasy failed."
+          while sleep 30; do
+            # Keep rotating the other files when one request fails.
+            for file in "$@"; do mint "$file" || true; done
           done
         else
-          mint_all "$@"
+          for file in "$@"; do mint "$file" || exit 1; done
         fi
         SH
         chmod 700 "$root/refresh.sh"
-        "$root/refresh.sh" "${targets[@]}"
-        nohup "$root/refresh.sh" --loop "${targets[@]}" > /dev/null 2>&1 &
+        : > "$root/refresh.log"
+        if ! "$root/refresh.sh" "$root/refresh.log" "${targets[@]}"; then
+          echo "::error::Could not get a GitHub OIDC token for Speakeasy: $(tail -n 1 "$root/refresh.log")"
+          exit 1
+        fi
+        nohup "$root/refresh.sh" "$root/refresh.log" --loop "${targets[@]}" > /dev/null 2>&1 &
+        echo "refresh-log=$root/refresh.log" >> "$GITHUB_OUTPUT"
 
         cat > "$root/home/.kit/config.toml" <<EOF
         [inference_providers.speakeasy]
