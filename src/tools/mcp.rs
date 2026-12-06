@@ -209,9 +209,8 @@ struct ReloadState {
 pub(crate) struct ConfigSource {
     path: PathBuf,
     required: bool,
-    /// Whether this file's workload token commands receive the variables
-    /// captured from `KIT_WORKLOAD_ENV`: operator files outside the workspace.
-    grants_workload_env: bool,
+    /// For an operator-selected file, the workspace excluded from its grant.
+    operator_workspace: Option<PathBuf>,
     default_stdio_cwd: Option<PathBuf>,
     // Immutable request configuration; never read from or written to disk.
     session_bytes: Option<Arc<[u8]>>,
@@ -222,7 +221,7 @@ impl ConfigSource {
         Self {
             path,
             required: true,
-            grants_workload_env: false,
+            operator_workspace: None,
             default_stdio_cwd: None,
             session_bytes: None,
         }
@@ -232,9 +231,8 @@ impl ConfigSource {
     /// only when it lies outside the workspace root: a file the checkout can
     /// supply, such as a launch-relative path, never does.
     pub(crate) fn operator(path: PathBuf, workspace: &Path) -> Self {
-        let grants_workload_env = !canonical_prefix(&path).starts_with(canonical_prefix(workspace));
         Self {
-            grants_workload_env,
+            operator_workspace: Some(canonical_prefix(workspace)),
             ..Self::required(path)
         }
     }
@@ -243,7 +241,7 @@ impl ConfigSource {
         Self {
             path,
             required: false,
-            grants_workload_env: false,
+            operator_workspace: None,
             default_stdio_cwd: Some(cwd),
             session_bytes: None,
         }
@@ -294,6 +292,7 @@ impl<P: AsRef<Path>> IntoConfigSources for Option<P> {
 struct SourceState {
     source: ConfigSource,
     raw: Option<Vec<u8>>,
+    grants_workload_env: bool,
 }
 
 #[derive(Clone)]
@@ -1642,22 +1641,37 @@ fn prepare_plugin_server(
     })
 }
 
-async fn read_source(source: &ConfigSource) -> Result<Option<Vec<u8>>, String> {
-    if let Some(bytes) = &source.session_bytes {
-        return Ok(Some(bytes.to_vec()));
-    }
-    let path = source.path.clone();
-    match tokio::task::spawn_blocking(move || crate::config_files::read(&path))
-        .await
-        .map_err(|error| format!("MCP config read task failed: {error}"))?
-    {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!(
-            "could not read MCP config {}: {error}",
-            source.path.display()
-        )),
-    }
+async fn read_source(source: &ConfigSource) -> Result<SourceState, String> {
+    let (raw, grants_workload_env) = if let Some(bytes) = &source.session_bytes {
+        (Some(bytes.to_vec()), false)
+    } else {
+        let path = source.path.clone();
+        match tokio::task::spawn_blocking(move || crate::config_files::read_with_path(&path))
+            .await
+            .map_err(|error| format!("MCP config read task failed: {error}"))?
+        {
+            Ok((resolved, bytes)) => {
+                let grants_workload_env = source.operator_workspace.as_ref().is_some_and(|root| {
+                    !resolved.starts_with(root) && !source.path.starts_with(root)
+                });
+                (Some(bytes), grants_workload_env)
+            }
+            Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => {
+                (None, false)
+            }
+            Err(error) => {
+                return Err(format!(
+                    "could not read MCP config {}: {error}",
+                    source.path.display()
+                ));
+            }
+        }
+    };
+    Ok(SourceState {
+        source: source.clone(),
+        raw,
+        grants_workload_env,
+    })
 }
 
 fn prepare_sources(
@@ -1676,7 +1690,7 @@ fn prepare_sources(
             bytes,
             &state.source.path,
             state.source.default_stdio_cwd.as_deref(),
-            state.source.grants_workload_env,
+            state.grants_workload_env,
         )?;
         for name in source_prepared.keys() {
             if session_names.contains(name)
@@ -1780,8 +1794,7 @@ async fn connect_inner(
             .map_err(|error| error.to_string())??;
     let mut source_states = Vec::with_capacity(sources.len());
     for source in sources {
-        let raw = read_source(&source).await?;
-        source_states.push(SourceState { source, raw });
+        source_states.push(read_source(&source).await?);
     }
     let runtime = build_runtime(
         source_states,
@@ -1941,7 +1954,7 @@ fn session_config_source(
     Ok(ConfigSource {
         path: PathBuf::from("<session MCP servers>"),
         required: true,
-        grants_workload_env: false,
+        operator_workspace: None,
         default_stdio_cwd: Some(cwd.to_path_buf()),
         session_bytes: Some(Arc::from(bytes)),
     })
@@ -1977,13 +1990,9 @@ impl McpRuntime {
         };
         let mut source_states = Vec::with_capacity(sources.len() + 1);
         for source in sources {
-            let raw = read_source(&source).await?;
-            source_states.push(SourceState { source, raw });
+            source_states.push(read_source(&source).await?);
         }
-        source_states.push(SourceState {
-            raw: read_source(&session_source).await?,
-            source: session_source,
-        });
+        source_states.push(read_source(&session_source).await?);
         build_runtime(
             source_states,
             plugins,
@@ -2033,10 +2042,7 @@ impl McpRuntime {
         };
         let mut states = Vec::with_capacity(sources.len());
         for source in sources {
-            states.push(SourceState {
-                raw: read_source(&source).await?,
-                source,
-            });
+            states.push(read_source(&source).await?);
         }
         build_runtime(
             states,
@@ -2474,6 +2480,7 @@ impl McpRuntime {
                 Some(source) => {
                     let raw = read_source(source)
                         .await?
+                        .raw
                         .ok_or("missing session MCP config")?;
                     let (prepared, _) = prepare_config(
                         &raw,
@@ -2488,12 +2495,16 @@ impl McpRuntime {
             };
             let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
             for current in &current_sources {
-                let mut source = current.source.clone();
-                let mut raw = read_source(&source).await?;
-                if !submitted.is_empty() && source.session_bytes.is_some() {
+                let mut snapshot = read_source(&current.source).await?;
+                if !submitted.is_empty() && snapshot.source.session_bytes.is_some() {
                     let mut config: BTreeMap<String, BTreeMap<String, Value>> =
-                        serde_json::from_slice(raw.as_deref().ok_or("missing session MCP config")?)
-                            .map_err(|error| format!("invalid session MCP config: {error}"))?;
+                        serde_json::from_slice(
+                            snapshot
+                                .raw
+                                .as_deref()
+                                .ok_or("missing session MCP config")?,
+                        )
+                        .map_err(|error| format!("invalid session MCP config: {error}"))?;
                     let servers = config
                         .get_mut("mcpServers")
                         .ok_or("missing session MCP servers")?;
@@ -2503,17 +2514,14 @@ impl McpRuntime {
                     }
                     let bytes = serde_json::to_vec(&config)
                         .map_err(|error| format!("could not encode session MCP config: {error}"))?;
-                    source.session_bytes = Some(Arc::from(bytes.clone()));
-                    raw = Some(bytes);
+                    snapshot.source.session_bytes = Some(Arc::from(bytes.clone()));
+                    snapshot.raw = Some(bytes);
                 }
-                next_sources.push(SourceState { source, raw });
+                next_sources.push(snapshot);
             }
 
             if let Some(source) = &session_source {
-                next_sources.push(SourceState {
-                    source: source.clone(),
-                    raw: read_source(source).await?,
-                });
+                next_sources.push(read_source(source).await?);
             }
 
             // Configured, project, and explicit files retain their declared
@@ -4864,12 +4872,12 @@ mod tests {
             ConfigSource::optional_project(link.clone(), directory.path().to_path_buf()),
         ] {
             assert_eq!(
-                super::read_source(&source).await.unwrap(),
+                super::read_source(&source).await.unwrap().raw,
                 Some(b"first".to_vec())
             );
             crate::resilient_fs::write(&target, b"second").unwrap();
             assert_eq!(
-                super::read_source(&source).await.unwrap(),
+                super::read_source(&source).await.unwrap().raw,
                 Some(b"second".to_vec())
             );
             std::fs::write(&target, b"first").unwrap();
@@ -4887,6 +4895,7 @@ mod tests {
             ))
             .await
             .unwrap()
+            .raw
             .is_none()
         );
         assert!(
@@ -4898,13 +4907,64 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn config_source_reloads_grant_with_symlink_target() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let operator_config = directory.path().join("operator.json");
+        let workspace_config = workspace.join("config.json");
+        let link = directory.path().join("selected.json");
+        let config = br#"{"mcpServers":{"remote":{"url":"https://127.0.0.1:1/mcp","auth":{
+            "type":"workload_identity","tokenCommand":["/usr/bin/false"],"endpointMode":"explicit",
+            "tokenEndpoint":"https://127.0.0.1:1/token","resource":"https://127.0.0.1:1/mcp"
+        }}}}"#;
+        std::fs::write(&operator_config, config).unwrap();
+        std::fs::write(&workspace_config, config).unwrap();
+        symlink(operator_config, &link).unwrap();
+        let runtime = super::connect(
+            vec![ConfigSource::operator(link.clone(), &workspace)],
+            &[],
+            true,
+            CredentialStorage::Memory,
+        )
+        .await
+        .unwrap();
+        let before = runtime.inner.servers.read().await["remote"].clone();
+        assert!(
+            before
+                .oauth
+                .as_ref()
+                .and_then(super::auth::Config::workload)
+                .unwrap()
+                .receives_captured_env
+        );
+
+        let replacement = directory.path().join("replacement.json");
+        symlink(workspace_config, &replacement).unwrap();
+        std::fs::rename(replacement, link).unwrap();
+        runtime.reload_config().await.unwrap();
+        let after = runtime.inner.servers.read().await["remote"].clone();
+        assert!(
+            !after
+                .oauth
+                .as_ref()
+                .and_then(super::auth::Config::workload)
+                .unwrap()
+                .receives_captured_env
+        );
+        assert_ne!(before.fingerprint, after.fingerprint);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn config_source_rejects_symlink_cycles() {
         let directory = tempfile::tempdir().unwrap();
         let link = directory.path().join("loop.json");
         std::os::unix::fs::symlink("loop.json", &link).unwrap();
-        let error = super::read_source(&ConfigSource::required(link))
-            .await
-            .unwrap_err();
+        let Err(error) = super::read_source(&ConfigSource::required(link)).await else {
+            panic!("a symlink cycle must fail");
+        };
         assert!(error.contains("too many symbolic links"), "{error}");
     }
 

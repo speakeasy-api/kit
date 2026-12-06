@@ -287,6 +287,14 @@ mod command {
     }
 
     #[tokio::test]
+    async fn command_may_finish_while_a_helper_holds_stdout_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv = script(dir.path(), "sleep 60 &\nprintf h.p.s");
+        let assertion = run_assertion_command(&argv, &[], MAX_BYTES).await.unwrap();
+        assert_eq!(assertion.as_str(), "h.p.s");
+    }
+
+    #[tokio::test]
     async fn command_may_finish_after_closing_stdout() {
         let dir = tempfile::tempdir().unwrap();
         let marker = dir.path().join("cleanup complete");

@@ -629,20 +629,27 @@ async fn run_assertion_command(
     };
     let mut bytes = Zeroizing::new(Vec::new());
     let outcome = tokio::time::timeout(COMMAND_TIMEOUT, async {
-        stdout
-            .take((limit + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| "could not read workload token command output")?;
-        if bytes.len() > limit {
-            return Err("workload assertion exceeds size limit");
-        }
-        // EOF only means stdout closed. Let the command finish naturally, then
-        // stop any helpers it left while the unreaped leader still pins the
-        // group ID, and only then reap it for its own exit status.
+        let output = async {
+            stdout
+                .take((limit + 1) as u64)
+                .read_to_end(&mut bytes)
+                .await
+                .map_err(|_| "could not read workload token command output")?;
+            if bytes.len() > limit {
+                return Err("workload assertion exceeds size limit");
+            }
+            Ok(())
+        };
+        // Observe the natural exit even if a helper still owns the stdout
+        // pipe. Stop the group before reaping the leader, which pins its ID.
         #[cfg(unix)]
-        exited_unreaped(&child).await?;
-        group.stop();
+        tokio::try_join!(output, async {
+            exited_unreaped(&child).await?;
+            group.stop();
+            Ok(())
+        })?;
+        #[cfg(not(unix))]
+        output.await?;
         child
             .wait()
             .await

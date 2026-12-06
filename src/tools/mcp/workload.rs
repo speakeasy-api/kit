@@ -745,8 +745,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn only_operator_files_grant_captured_environment_to_token_commands() {
+    #[tokio::test]
+    async fn only_operator_files_grant_captured_environment_to_token_commands() {
         let server = |name: &str| {
             serde_json::json!({"mcpServers": {name: {
                 "url": "https://mcp.example/mcp",
@@ -761,79 +761,31 @@ mod tests {
             .to_string()
             .into_bytes()
         };
-        let project = tempfile::tempdir().unwrap();
-        let sources = [
-            super::super::SourceState {
-                source: super::super::ConfigSource::operator(
-                    "/etc/kit/mcp.json".into(),
-                    project.path(),
-                ),
-                raw: Some(server("operator")),
-            },
-            super::super::SourceState {
-                source: super::super::ConfigSource::optional_project(
-                    project.path().join(".mcp.json"),
-                    project.path().to_path_buf(),
-                ),
-                raw: Some(server("project")),
-            },
-        ];
-        let (prepared, _) =
-            super::super::prepare_sources(&sources, &Default::default(), &Default::default())
-                .unwrap();
-        let granted = |name: &str| {
-            prepared[name]
-                .record
-                .oauth
-                .as_ref()
-                .and_then(super::super::auth::Config::workload)
-                .unwrap()
-                .receives_captured_env
-        };
-        assert!(granted("operator"));
-        assert!(!granted("project"));
-        // A configured file inside the workspace, such as a launch-relative
-        // mcp_config resolved in the checkout, never grants.
-        let in_workspace = project.path().join(".kit").join("mcp.json");
-        let sources = [super::super::SourceState {
-            source: super::super::ConfigSource::operator(in_workspace, project.path()),
-            raw: Some(server("checkout")),
-        }];
-        let (checkout, _) =
-            super::super::prepare_sources(&sources, &Default::default(), &Default::default())
-                .unwrap();
-        assert!(
-            !checkout["checkout"]
-                .record
-                .oauth
-                .as_ref()
-                .and_then(super::super::auth::Config::workload)
-                .unwrap()
-                .receives_captured_env
-        );
+        use super::super::{ConfigSource, prepare_sources, read_source};
 
-        // The same JSON under one name: an explicit operator file overrides the
-        // project file, and dropping it must change the reload identity.
-        let shared = |operator: bool| {
-            let mut sources = vec![super::super::SourceState {
-                source: super::super::ConfigSource::optional_project(
-                    project.path().join(".mcp.json"),
-                    project.path().to_path_buf(),
-                ),
-                raw: Some(server("shared")),
-            }];
-            if operator {
-                sources.push(super::super::SourceState {
-                    source: super::super::ConfigSource::operator(
-                        "/etc/kit/explicit.json".into(),
-                        project.path(),
-                    ),
-                    raw: Some(server("shared")),
-                });
-            }
+        let directory = tempfile::tempdir().unwrap();
+        let project = directory.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        let operator_path = directory.path().join("mcp.json");
+        let project_path = project.join(".mcp.json");
+        std::fs::write(&operator_path, server("shared")).unwrap();
+        std::fs::write(&project_path, server("shared")).unwrap();
+
+        let project_source = read_source(&ConfigSource::optional_project(
+            project_path.clone(),
+            project.clone(),
+        ))
+        .await
+        .unwrap();
+        let operator_source = read_source(&ConfigSource::operator(operator_path, &project))
+            .await
+            .unwrap();
+        let checkout_source = read_source(&ConfigSource::operator(project_path, &project))
+            .await
+            .unwrap();
+        let shared = |sources: &[super::super::SourceState]| {
             let (prepared, entries) =
-                super::super::prepare_sources(&sources, &Default::default(), &Default::default())
-                    .unwrap();
+                prepare_sources(sources, &Default::default(), &Default::default()).unwrap();
             let grant = prepared["shared"]
                 .record
                 .oauth
@@ -843,9 +795,10 @@ mod tests {
                 .receives_captured_env;
             (grant, entries["shared"].clone())
         };
-        let (operator_grant, operator_identity) = shared(true);
-        let (project_grant, project_identity) = shared(false);
+        let (project_grant, project_identity) = shared(std::slice::from_ref(&project_source));
+        let (operator_grant, operator_identity) = shared(&[project_source, operator_source]);
         assert!(operator_grant && !project_grant);
+        assert!(!shared(&[checkout_source]).0);
         assert_ne!(operator_identity, project_identity);
     }
 

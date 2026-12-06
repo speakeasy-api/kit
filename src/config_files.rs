@@ -73,6 +73,14 @@ pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     read_in(crate::resilient_fs::global(), path)
 }
 
+/// Return the resolved path used for the read along with its contents.
+pub(crate) fn read_with_path(path: &Path) -> io::Result<(std::path::PathBuf, Vec<u8>)> {
+    let filesystem = crate::resilient_fs::global();
+    let resolved = resolve_in(filesystem, path, &mut 0, false)?;
+    let bytes = filesystem.read(&resolved)?;
+    Ok((resolved, bytes))
+}
+
 pub fn read_to_string(path: &Path) -> io::Result<String> {
     String::from_utf8(read(path)?)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
