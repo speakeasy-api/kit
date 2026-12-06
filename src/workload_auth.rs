@@ -553,6 +553,11 @@ pub unsafe fn capture_command_env() -> Result<(), String> {
                     "{COMMAND_ENV} contains invalid variable name {name:?}"
                 ));
             }
+            if crate::tools::mcp::is_mcp_handoff_env_key(name) {
+                return Err(format!(
+                    "{COMMAND_ENV} contains reserved MCP variable name {name:?}"
+                ));
+            }
             if !names.contains(&name) {
                 names.push(name);
             }

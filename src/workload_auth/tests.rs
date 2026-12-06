@@ -514,4 +514,17 @@ fn startup_capture_hides_variables_from_children_but_not_token_commands() {
     );
     // An invalid name fails startup instead of leaving the secret visible.
     assert!(!run("WorkloadSecret,BAD-NAME").status.success());
+    use crate::tools::mcp::{MCP_WORKSPACE_EXCLUSIONS, McpSourceRestrictions};
+    for key in [
+        McpSourceRestrictions::CONFIGURED,
+        McpSourceRestrictions::EXPLICIT,
+        MCP_WORKSPACE_EXCLUSIONS,
+    ] {
+        let output = run(&format!("WorkloadSecret,{key}"));
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("reserved MCP variable name"));
+    }
+    let indexed = run(&format!("WorkloadSecret,{MCP_WORKSPACE_EXCLUSIONS}_0"));
+    assert!(!indexed.status.success());
+    assert!(String::from_utf8_lossy(&indexed.stderr).contains("reserved MCP variable name"));
 }

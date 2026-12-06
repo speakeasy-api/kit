@@ -311,6 +311,20 @@ fn inherited_mcp_workspace_exclusions() -> Vec<PathBuf> {
     read_mcp_workspace_exclusions(std::env::vars_os()).unwrap_or_else(|| vec![PathBuf::new()])
 }
 
+fn env_key_matches(actual: &[u8], expected: &[u8]) -> bool {
+    actual == expected || (cfg!(windows) && actual.eq_ignore_ascii_case(expected))
+}
+
+pub(crate) fn is_mcp_handoff_env_key(name: &str) -> bool {
+    mcp_workspace_env_key(std::ffi::OsStr::new(name)).is_some()
+        || [
+            McpSourceRestrictions::CONFIGURED,
+            McpSourceRestrictions::EXPLICIT,
+        ]
+        .iter()
+        .any(|key| env_key_matches(name.as_bytes(), key.as_bytes()))
+}
+
 // The empty suffix denotes the count. Every other matching name must be
 // an indexed path; malformed names must not be silently ignored.
 fn mcp_workspace_env_key(name: &std::ffi::OsStr) -> Option<&[u8]> {
@@ -318,7 +332,7 @@ fn mcp_workspace_env_key(name: &std::ffi::OsStr) -> Option<&[u8]> {
     // malformed key is still subject to validation and stale-key removal.
     let namespace = MCP_WORKSPACE_EXCLUSIONS.as_bytes();
     let (prefix, suffix) = name.as_encoded_bytes().split_at_checked(namespace.len())?;
-    if !(prefix == namespace || (cfg!(windows) && prefix.eq_ignore_ascii_case(namespace))) {
+    if !env_key_matches(prefix, namespace) {
         return None;
     }
     if suffix.is_empty() || suffix.starts_with(b"_") {
