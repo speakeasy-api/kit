@@ -294,8 +294,12 @@ pub(crate) fn pass_mcp_workspace_exclusions(
     }
     let mut excluded = inherited_mcp_workspace_exclusions();
     excluded.extend_from_slice(roots);
-    // Pass each path as a separate OS-native value. A valid list of gateway
-    // roots can exceed the per-entry size limit if combined into one string.
+    // Replace the inherited payload, including any malformed extra entries.
+    for (name, _) in std::env::vars_os() {
+        if mcp_workspace_env_key(&name).is_some() {
+            command.env_remove(name);
+        }
+    }
     command.env(MCP_WORKSPACE_EXCLUSIONS, excluded.len().to_string());
     for (index, path) in excluded.iter().enumerate() {
         command.env(format!("{MCP_WORKSPACE_EXCLUSIONS}_{index}"), path);
@@ -304,26 +308,61 @@ pub(crate) fn pass_mcp_workspace_exclusions(
 
 fn inherited_mcp_workspace_exclusions() -> Vec<PathBuf> {
     // A malformed handoff must never drop an exclusion and grant access.
-    read_mcp_workspace_exclusions(|name| std::env::var_os(name))
-        .unwrap_or_else(|| vec![PathBuf::new()])
+    read_mcp_workspace_exclusions(std::env::vars_os()).unwrap_or_else(|| vec![PathBuf::new()])
 }
 
-pub(crate) fn read_mcp_workspace_exclusions(
-    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
-) -> Option<Vec<PathBuf>> {
-    let Some(count) = lookup(MCP_WORKSPACE_EXCLUSIONS) else {
-        return Some(Vec::new());
-    };
-    let count = count.to_str()?.parse::<usize>().ok()?;
-    // Bound a malformed count even before inspecting individual entries.
-    if !(1..=65_536).contains(&count) {
+// The empty suffix denotes the count. Every other matching name must be
+// an indexed path; malformed names must not be silently ignored.
+fn mcp_workspace_env_key(name: &std::ffi::OsStr) -> Option<&str> {
+    let name = name.to_str()?;
+    let suffix = name.strip_prefix(MCP_WORKSPACE_EXCLUSIONS)?;
+    if suffix.is_empty() || suffix.starts_with('_') {
+        Some(suffix)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn read_mcp_workspace_exclusions<K, V>(
+    variables: impl IntoIterator<Item = (K, V)>,
+) -> Option<Vec<PathBuf>>
+where
+    K: AsRef<std::ffi::OsStr>,
+    V: AsRef<std::ffi::OsStr>,
+{
+    let mut count = None;
+    let mut indexed = BTreeMap::new();
+    for (name, value) in variables {
+        let Some(key) = mcp_workspace_env_key(name.as_ref()) else {
+            continue;
+        };
+        let value = value.as_ref();
+        if key.is_empty() {
+            if count
+                .replace(value.to_str()?.parse::<usize>().ok()?)
+                .is_some()
+            {
+                return None;
+            }
+        } else {
+            let digits = key.strip_prefix('_')?;
+            let index = digits.parse::<usize>().ok()?;
+            let path = PathBuf::from(value);
+            if digits != index.to_string()
+                || !path.is_absolute()
+                || indexed.insert(index, path).is_some()
+            {
+                return None;
+            }
+        }
+    }
+    if indexed.len() != count.unwrap_or(0) || count == Some(0) {
         return None;
     }
-    (0..count)
-        .map(|index| {
-            let path = PathBuf::from(lookup(&format!("{MCP_WORKSPACE_EXCLUSIONS}_{index}"))?);
-            path.is_absolute().then_some(path)
-        })
+    indexed
+        .into_iter()
+        .enumerate()
+        .map(|(expected, (index, path))| (expected == index).then_some(path))
         .collect()
 }
 
@@ -1704,6 +1743,31 @@ fn prepare_plugin_server(
     })
 }
 
+/// Keep an exclusion for a removed root without ignoring ambiguous paths.
+fn normalize_workspace_exclusion(path: &Path) -> std::io::Result<PathBuf> {
+    use std::io::ErrorKind;
+    let mut parts = Vec::new();
+    let mut current = path;
+    loop {
+        match std::fs::symlink_metadata(current) {
+            Ok(_) => {
+                // A dangling symlink has metadata but cannot be canonicalized.
+                let mut canonical = std::fs::canonicalize(current)?;
+                canonical.extend(parts.into_iter().rev());
+                return Ok(canonical);
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
+                    return Err(error);
+                };
+                parts.push(name);
+                current = parent;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 async fn read_source(source: &ConfigSource) -> Result<SourceState, String> {
     let (raw, grants_workload_env) = if let Some(bytes) = &source.session_bytes {
         (Some(bytes.to_vec()), false)
@@ -1714,7 +1778,7 @@ async fn read_source(source: &ConfigSource) -> Result<SourceState, String> {
             let roots = workspaces.map(|roots| {
                 roots
                     .iter()
-                    .map(std::fs::canonicalize)
+                    .map(|root| normalize_workspace_exclusion(root))
                     .collect::<std::io::Result<Vec<_>>>()
             });
             crate::config_files::read_with_trust(&path, |candidate| {
@@ -5056,23 +5120,50 @@ mod tests {
         ];
         let mut command = tokio::process::Command::new("unused");
         super::pass_mcp_workspace_exclusions(&mut command, &roots);
-        let handoff = command
-            .as_std()
-            .get_envs()
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let lookup = |name: &str| {
-            handoff
-                .get(OsStr::new(name))
-                .and_then(|value| *value)
-                .map(OsStr::to_os_string)
-        };
-        let actual = super::read_mcp_workspace_exclusions(lookup).unwrap();
+        let actual = super::read_mcp_workspace_exclusions(
+            command
+                .as_std()
+                .get_envs()
+                .filter_map(|(name, value)| value.map(|value| (name, value))),
+        )
+        .unwrap();
         assert!(roots.iter().all(|root| actual.contains(root)));
+    }
+
+    #[test]
+    fn workspace_exclusion_handoff_rejects_missing_or_mismatched_counts() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().as_os_str();
+        let count = super::MCP_WORKSPACE_EXCLUSIONS;
+        let first = format!("{count}_0");
+        let second = format!("{count}_1");
+        let read = |vars: &[(&str, &std::ffi::OsStr)]| {
+            super::read_mcp_workspace_exclusions(vars.iter().copied())
+        };
+        assert!(read(&[(first.as_str(), path)]).is_none());
+        assert!(read(&[(count, std::ffi::OsStr::new("2")), (first.as_str(), path)]).is_none());
         assert!(
-            super::read_mcp_workspace_exclusions(|name| {
-                (name == super::MCP_WORKSPACE_EXCLUSIONS).then(|| "2".into())
-            })
+            read(&[
+                (count, std::ffi::OsStr::new("1")),
+                (first.as_str(), path),
+                (second.as_str(), path)
+            ])
             .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn removed_workspace_exclusion_does_not_disable_external_config_grant() {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("removed").join("nested");
+        let file = directory.path().join("operator.json");
+        std::fs::write(&file, b"config").unwrap();
+        let source = ConfigSource::operator(file, &workspace);
+        assert!(
+            super::read_source(&source)
+                .await
+                .unwrap()
+                .grants_workload_env
         );
     }
 

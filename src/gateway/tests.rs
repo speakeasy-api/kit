@@ -21,18 +21,35 @@ fn gateway_child_excludes_all_registered_workspaces() {
     let sibling_path = sibling.path().join(suffix);
     std::fs::create_dir(&sibling_path).unwrap();
     let roots = [primary.path().to_path_buf(), sibling_path];
-    let command = child_command(primary.path(), &roots, "session", false, false).unwrap();
-    let vars = command
-        .as_std()
-        .get_envs()
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let exclusions = crate::tools::mcp::read_mcp_workspace_exclusions(|name| {
-        vars.get(std::ffi::OsStr::new(name))
-            .and_then(|value| *value)
-            .map(std::ffi::OsStr::to_os_string)
-    })
+    let credentials = vec![("TEST_WORKLOAD_VALUE".into(), "fixture".into())];
+    let command =
+        child_command(primary.path(), &roots, "session", false, false, credentials).unwrap();
+    let exclusions = crate::tools::mcp::read_mcp_workspace_exclusions(
+        command
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| value.map(|value| (name, value))),
+    )
     .unwrap();
     assert!(roots.iter().all(|root| exclusions.contains(root)));
+}
+
+#[test]
+fn gateway_child_without_workload_credentials_omits_workspace_payload() {
+    let primary = tempfile::tempdir().unwrap();
+    let roots = (0..1000)
+        .map(|i| primary.path().join(i.to_string()))
+        .collect::<Vec<_>>();
+    let command =
+        child_command(primary.path(), &roots, "session", false, false, Vec::new()).unwrap();
+    let exclusions = crate::tools::mcp::read_mcp_workspace_exclusions(
+        command
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| value.map(|value| (name, value))),
+    )
+    .unwrap();
+    assert!(exclusions.is_empty());
 }
 
 #[cfg(target_os = "linux")]

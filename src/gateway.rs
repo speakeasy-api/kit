@@ -751,6 +751,7 @@ fn child_command(
     id: &str,
     restore: bool,
     force: bool,
+    workload_env: Vec<(String, String)>,
 ) -> io::Result<tokio::process::Command> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
@@ -758,7 +759,6 @@ fn child_command(
         .arg(root)
         .arg("--session-id")
         .arg(id)
-        .envs(crate::workload_auth::child_command_env())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -769,7 +769,10 @@ fn child_command(
             command.arg("--force");
         }
     }
-    crate::tools::mcp::pass_mcp_workspace_exclusions(&mut command, roots);
+    if !workload_env.is_empty() {
+        command.envs(workload_env);
+        crate::tools::mcp::pass_mcp_workspace_exclusions(&mut command, roots);
+    }
     Ok(command)
 }
 
@@ -780,7 +783,15 @@ fn spawn(
     restore: bool,
     force: bool,
 ) -> io::Result<Entry> {
-    let child = child_command(root, roots, id, restore, force)?.spawn()?;
+    let child = child_command(
+        root,
+        roots,
+        id,
+        restore,
+        force,
+        crate::workload_auth::child_command_env(),
+    )?
+    .spawn()?;
     let actor = Actor {
         id: id.to_owned(),
         root: root.to_owned(),

@@ -3222,12 +3222,12 @@ mod tests {
             .kit_command(&child, Some(("session", false)), 1)
             .unwrap();
         let variables = command.as_std().get_envs().collect::<BTreeMap<_, _>>();
-        let roots = crate::tools::mcp::read_mcp_workspace_exclusions(|name| {
-            variables
-                .get(std::ffi::OsStr::new(name))
-                .and_then(|value| *value)
-                .map(std::ffi::OsStr::to_os_string)
-        })
+        let roots = crate::tools::mcp::read_mcp_workspace_exclusions(
+            command
+                .as_std()
+                .get_envs()
+                .filter_map(|(name, value)| value.map(|value| (name, value))),
+        )
         .unwrap();
         assert!(roots.iter().any(|path| path == root.path()));
         use crate::tools::mcp::McpSourceRestrictions;
