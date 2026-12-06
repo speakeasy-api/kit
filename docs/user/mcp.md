@@ -80,9 +80,11 @@ startup rather than leaving a named variable visible.
 
 Only operator configuration grants the captured variables: inference providers
 in `~/.kit/config.toml` and MCP servers in the configured `mcp_config` or
-`--mcp-config` files, when those files lie outside the workspace root. A
-configured file inside the workspace, such as a relative `mcp_config` resolved
-from a launch in the checkout, loads normally but grants nothing. A `tokenCommand` declared in a project `.mcp.json` runs
+`--mcp-config` files, when specified with an absolute path and neither the file
+nor any selecting symlink lies inside an excluded workspace. Relative paths
+still resolve from the launch directory and load normally, without the grant.
+Kit excludes the current workspace and any inherited workspace roots. For a
+gateway child, it also excludes every registered project. A `tokenCommand` declared in a project `.mcp.json` runs
 without them. MCP servers declared by an ACP session or a plugin do not support
 workload authentication. Kit also forwards them to its own
 processes (built-in subagents, gateway sessions, and the TUI's local backend),

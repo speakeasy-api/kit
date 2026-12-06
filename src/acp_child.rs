@@ -302,16 +302,10 @@ impl AcpHarnesses {
             // runs its own workload token commands. An `[acp.kit]` override may
             // be a wrapper or an older Kit, so it never receives them.
             command.envs(crate::workload_auth::child_command_env());
-            if !config.mcp_workspace_exclusions.is_empty() {
-                let name = crate::tools::mcp::MCP_WORKSPACE_EXCLUSIONS;
-                let mut exclusions = std::env::var_os(name)
-                    .map_or_else(Vec::new, |value| std::env::split_paths(&value).collect());
-                exclusions.extend(config.mcp_workspace_exclusions.iter().cloned());
-                // An unrepresentable lineage disables MCP grants in the
-                // child without preventing ordinary config loading or launch.
-                let exclusions = std::env::join_paths(exclusions).unwrap_or_default();
-                command.env(name, exclusions);
-            }
+            crate::tools::mcp::pass_mcp_workspace_exclusions(
+                &mut command,
+                &config.mcp_workspace_exclusions,
+            );
             command
         };
         let (id, resume) = persisted.ok_or("Kit harness requires a persistent session")?;

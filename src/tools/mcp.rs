@@ -252,6 +252,27 @@ impl ConfigSource {
 /// Native Kit children inherit restrictions, never an additional grant.
 pub(crate) const MCP_WORKSPACE_EXCLUSIONS: &str = "KIT_INTERNAL_MCP_WORKSPACE_EXCLUSIONS";
 
+pub(crate) fn pass_mcp_workspace_exclusions(
+    command: &mut tokio::process::Command,
+    roots: &[PathBuf],
+) {
+    if roots.is_empty() {
+        return;
+    }
+    let inherited = std::env::var_os(MCP_WORKSPACE_EXCLUSIONS);
+    // An empty value is a fail-closed lineage and must survive later hops.
+    let exclusions = if inherited.as_ref().is_some_and(|value| value.is_empty()) {
+        std::ffi::OsString::new()
+    } else {
+        let inherited = inherited
+            .as_ref()
+            .into_iter()
+            .flat_map(|value| std::env::split_paths(value));
+        std::env::join_paths(inherited.chain(roots.iter().cloned())).unwrap_or_default()
+    };
+    command.env(MCP_WORKSPACE_EXCLUSIONS, exclusions);
+}
+
 fn workload_config_exclusions(workspace: &Path) -> Vec<PathBuf> {
     let mut excluded = std::env::var_os(MCP_WORKSPACE_EXCLUSIONS).map_or_else(Vec::new, |value| {
         if value.is_empty() {
@@ -4724,6 +4745,15 @@ mod test_support {
 
         pub(crate) fn publish(&self, session_id: &str, event: McpEvent) {
             self.publish_to(session_id, self.event_generation(session_id), event);
+        }
+
+        pub(crate) async fn workload_command_receives_captured_env(&self, name: &str) -> bool {
+            self.inner.servers.read().await[name]
+                .oauth
+                .as_ref()
+                .and_then(auth::Config::workload)
+                .unwrap()
+                .receives_captured_env
         }
 
         pub(crate) async fn config_source_states(&self) -> Vec<(PathBuf, bool, bool)> {

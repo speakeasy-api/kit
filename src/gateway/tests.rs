@@ -9,6 +9,25 @@ use super::*;
 use serde_json::json;
 use tempfile::TempDir;
 
+#[test]
+fn gateway_child_excludes_all_registered_workspaces() {
+    let primary = tempfile::tempdir().unwrap();
+    let sibling = tempfile::tempdir().unwrap();
+    let roots = [primary.path().to_path_buf(), sibling.path().to_path_buf()];
+    let command = child_command(primary.path(), &roots, "session", false, false).unwrap();
+    let encoded = command
+        .as_std()
+        .get_envs()
+        .find_map(|(key, value)| {
+            (key == crate::tools::mcp::MCP_WORKSPACE_EXCLUSIONS)
+                .then_some(value)
+                .flatten()
+        })
+        .unwrap();
+    let exclusions = std::env::split_paths(encoded).collect::<Vec<_>>();
+    assert!(roots.iter().all(|root| exclusions.contains(root)));
+}
+
 struct Harness {
     _directory: TempDir,
     client: reqwest::Client,
