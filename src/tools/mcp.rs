@@ -315,7 +315,12 @@ fn inherited_mcp_workspace_exclusions() -> Vec<PathBuf> {
 // an indexed path; malformed names must not be silently ignored.
 fn mcp_workspace_env_key(name: &std::ffi::OsStr) -> Option<&str> {
     let name = name.to_str()?;
-    let suffix = name.strip_prefix(MCP_WORKSPACE_EXCLUSIONS)?;
+    let (prefix, suffix) = name.split_at_checked(MCP_WORKSPACE_EXCLUSIONS.len())?;
+    if !(prefix == MCP_WORKSPACE_EXCLUSIONS
+        || (cfg!(windows) && prefix.eq_ignore_ascii_case(MCP_WORKSPACE_EXCLUSIONS)))
+    {
+        return None;
+    }
     if suffix.is_empty() || suffix.starts_with('_') {
         Some(suffix)
     } else {
@@ -5150,6 +5155,30 @@ mod tests {
             ])
             .is_none()
         );
+    }
+
+    #[test]
+    fn workspace_exclusion_handoff_follows_platform_env_key_casing() {
+        let root = tempfile::tempdir().unwrap();
+        let count = super::MCP_WORKSPACE_EXCLUSIONS;
+        let lowercase = count.to_ascii_lowercase();
+        let index = format!("{lowercase}_0");
+        let value = std::ffi::OsStr::new("1");
+        let inherited = super::read_mcp_workspace_exclusions([
+            (lowercase.as_str(), value),
+            (index.as_str(), root.path().as_os_str()),
+        ])
+        .unwrap();
+        if cfg!(windows) {
+            assert_eq!(inherited, [root.path()]);
+        } else {
+            assert!(inherited.is_empty());
+        }
+        let mixed = super::read_mcp_workspace_exclusions([
+            (count, value),
+            (index.as_str(), root.path().as_os_str()),
+        ]);
+        assert_eq!(mixed.is_some(), cfg!(windows));
     }
 
     #[tokio::test]
