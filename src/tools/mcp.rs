@@ -313,15 +313,15 @@ fn inherited_mcp_workspace_exclusions() -> Vec<PathBuf> {
 
 // The empty suffix denotes the count. Every other matching name must be
 // an indexed path; malformed names must not be silently ignored.
-fn mcp_workspace_env_key(name: &std::ffi::OsStr) -> Option<&str> {
-    let name = name.to_str()?;
-    let (prefix, suffix) = name.split_at_checked(MCP_WORKSPACE_EXCLUSIONS.len())?;
-    if !(prefix == MCP_WORKSPACE_EXCLUSIONS
-        || (cfg!(windows) && prefix.eq_ignore_ascii_case(MCP_WORKSPACE_EXCLUSIONS)))
-    {
+fn mcp_workspace_env_key(name: &std::ffi::OsStr) -> Option<&[u8]> {
+    // Recognize the ASCII namespace before decoding any suffix so a
+    // malformed key is still subject to validation and stale-key removal.
+    let namespace = MCP_WORKSPACE_EXCLUSIONS.as_bytes();
+    let (prefix, suffix) = name.as_encoded_bytes().split_at_checked(namespace.len())?;
+    if !(prefix == namespace || (cfg!(windows) && prefix.eq_ignore_ascii_case(namespace))) {
         return None;
     }
-    if suffix.is_empty() || suffix.starts_with('_') {
+    if suffix.is_empty() || suffix.starts_with(b"_") {
         Some(suffix)
     } else {
         None
@@ -350,7 +350,7 @@ where
                 return None;
             }
         } else {
-            let digits = key.strip_prefix('_')?;
+            let digits = std::str::from_utf8(key.strip_prefix(b"_")?).ok()?;
             let index = digits.parse::<usize>().ok()?;
             let path = PathBuf::from(value);
             if digits != index.to_string()
@@ -5155,6 +5155,18 @@ mod tests {
             ])
             .is_none()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_exclusion_handoff_rejects_non_utf8_reserved_keys() {
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+        let root = tempfile::tempdir().unwrap();
+        let mut malformed = super::MCP_WORKSPACE_EXCLUSIONS.as_bytes().to_vec();
+        malformed.extend_from_slice(b"_\xff");
+        let name = OsStr::from_bytes(&malformed);
+        assert!(super::mcp_workspace_env_key(name).is_some());
+        assert!(super::read_mcp_workspace_exclusions([(name, root.path().as_os_str())]).is_none());
     }
 
     #[test]
