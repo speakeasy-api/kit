@@ -3221,13 +3221,14 @@ mod tests {
         let command = native
             .kit_command(&child, Some(("session", false)), 1)
             .unwrap();
-        let name = std::ffi::OsStr::new(crate::tools::mcp::MCP_WORKSPACE_EXCLUSIONS);
-        let inherited = command
-            .as_std()
-            .get_envs()
-            .find_map(|(key, value)| if key == name { value } else { None })
-            .unwrap();
-        let roots = crate::tools::mcp::decode_mcp_workspace_exclusions(inherited).unwrap();
+        let variables = command.as_std().get_envs().collect::<BTreeMap<_, _>>();
+        let roots = crate::tools::mcp::read_mcp_workspace_exclusions(|name| {
+            variables
+                .get(std::ffi::OsStr::new(name))
+                .and_then(|value| *value)
+                .map(std::ffi::OsStr::to_os_string)
+        })
+        .unwrap();
         assert!(roots.iter().any(|path| path == root.path()));
         use crate::tools::mcp::McpSourceRestrictions;
         let forwarded = command
@@ -3236,7 +3237,6 @@ mod tests {
             .filter(|arg| *arg == path.as_os_str())
             .count();
         assert_eq!(forwarded, 2);
-        let variables = command.as_std().get_envs().collect::<BTreeMap<_, _>>();
         assert_eq!(
             variables[std::ffi::OsStr::new(McpSourceRestrictions::CONFIGURED)],
             Some(std::ffi::OsStr::new("1"))

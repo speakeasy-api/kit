@@ -294,60 +294,36 @@ pub(crate) fn pass_mcp_workspace_exclusions(
     }
     let mut excluded = inherited_mcp_workspace_exclusions();
     excluded.extend_from_slice(roots);
-    command.env(
-        MCP_WORKSPACE_EXCLUSIONS,
-        encode_mcp_workspace_exclusions(&excluded),
-    );
+    // Pass each path as a separate OS-native value. A valid list of gateway
+    // roots can exceed the per-entry size limit if combined into one string.
+    command.env(MCP_WORKSPACE_EXCLUSIONS, excluded.len().to_string());
+    for (index, path) in excluded.iter().enumerate() {
+        command.env(format!("{MCP_WORKSPACE_EXCLUSIONS}_{index}"), path);
+    }
 }
 
 fn inherited_mcp_workspace_exclusions() -> Vec<PathBuf> {
-    std::env::var_os(MCP_WORKSPACE_EXCLUSIONS).map_or_else(Vec::new, |value| {
-        // A malformed handoff must never drop an exclusion and grant access.
-        decode_mcp_workspace_exclusions(&value).unwrap_or_else(|| vec![PathBuf::new()])
-    })
+    // A malformed handoff must never drop an exclusion and grant access.
+    read_mcp_workspace_exclusions(|name| std::env::var_os(name))
+        .unwrap_or_else(|| vec![PathBuf::new()])
 }
 
-#[cfg(unix)]
-fn encode_mcp_workspace_exclusions(paths: &[PathBuf]) -> std::ffi::OsString {
-    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-    use std::os::unix::ffi::OsStrExt;
-    // NUL cannot occur in a filesystem path; base64 preserves non-UTF-8
-    // names and keeps the NUL separators out of the environment value.
-    let mut bytes = Vec::new();
-    for path in paths {
-        bytes.extend(path.as_os_str().as_bytes());
-        bytes.push(0);
-    }
-    STANDARD_NO_PAD.encode(bytes).into()
-}
-
-#[cfg(unix)]
-pub(crate) fn decode_mcp_workspace_exclusions(value: &std::ffi::OsStr) -> Option<Vec<PathBuf>> {
-    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = STANDARD_NO_PAD.decode(value.as_bytes()).ok()?;
-    let bytes = bytes.strip_suffix(&[0])?;
-    bytes
-        .split(|byte| *byte == 0)
-        .map(|path| {
-            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
-            path.is_absolute().then_some(path)
-        })
-        .collect()
-}
-
-#[cfg(not(unix))]
-fn encode_mcp_workspace_exclusions(paths: &[PathBuf]) -> std::ffi::OsString {
-    std::env::join_paths(paths).unwrap_or_default()
-}
-
-#[cfg(not(unix))]
-pub(crate) fn decode_mcp_workspace_exclusions(value: &std::ffi::OsStr) -> Option<Vec<PathBuf>> {
-    if value.is_empty() {
+pub(crate) fn read_mcp_workspace_exclusions(
+    mut lookup: impl FnMut(&str) -> Option<std::ffi::OsString>,
+) -> Option<Vec<PathBuf>> {
+    let Some(count) = lookup(MCP_WORKSPACE_EXCLUSIONS) else {
+        return Some(Vec::new());
+    };
+    let count = count.to_str()?.parse::<usize>().ok()?;
+    // Bound a malformed count even before inspecting individual entries.
+    if !(1..=65_536).contains(&count) {
         return None;
     }
-    std::env::split_paths(value)
-        .map(|path| path.is_absolute().then_some(path))
+    (0..count)
+        .map(|index| {
+            let path = PathBuf::from(lookup(&format!("{MCP_WORKSPACE_EXCLUSIONS}_{index}"))?);
+            path.is_absolute().then_some(path)
+        })
         .collect()
 }
 
@@ -5073,22 +5049,31 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn workspace_exclusion_handoff_keeps_colons_and_non_utf8_names() {
-        use std::os::unix::ffi::OsStrExt;
-        use std::path::PathBuf;
+        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
         let roots = [
             PathBuf::from("/project:release"),
-            PathBuf::from(std::ffi::OsStr::from_bytes(b"/project/\xff")),
+            PathBuf::from(OsStr::from_bytes(b"/project/\xff")),
         ];
-        let encoded = super::encode_mcp_workspace_exclusions(&roots);
-        assert_eq!(
-            super::decode_mcp_workspace_exclusions(&encoded).unwrap(),
-            roots
-        );
+        let mut command = tokio::process::Command::new("unused");
+        super::pass_mcp_workspace_exclusions(&mut command, &roots);
+        let handoff = command
+            .as_std()
+            .get_envs()
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let lookup = |name: &str| {
+            handoff
+                .get(OsStr::new(name))
+                .and_then(|value| *value)
+                .map(OsStr::to_os_string)
+        };
+        let actual = super::read_mcp_workspace_exclusions(lookup).unwrap();
+        assert!(roots.iter().all(|root| actual.contains(root)));
         assert!(
-            super::decode_mcp_workspace_exclusions(std::ffi::OsStr::new(":malformed")).is_none()
+            super::read_mcp_workspace_exclusions(|name| {
+                (name == super::MCP_WORKSPACE_EXCLUSIONS).then(|| "2".into())
+            })
+            .is_none()
         );
-        let denied = super::encode_mcp_workspace_exclusions(&[PathBuf::new(), roots[0].clone()]);
-        assert!(super::decode_mcp_workspace_exclusions(&denied).is_none());
     }
 
     #[cfg(unix)]

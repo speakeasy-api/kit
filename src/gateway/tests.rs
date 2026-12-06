@@ -22,17 +22,28 @@ fn gateway_child_excludes_all_registered_workspaces() {
     std::fs::create_dir(&sibling_path).unwrap();
     let roots = [primary.path().to_path_buf(), sibling_path];
     let command = child_command(primary.path(), &roots, "session", false, false).unwrap();
-    let encoded = command
+    let vars = command
         .as_std()
         .get_envs()
-        .find_map(|(key, value)| {
-            (key == crate::tools::mcp::MCP_WORKSPACE_EXCLUSIONS)
-                .then_some(value)
-                .flatten()
-        })
-        .unwrap();
-    let exclusions = crate::tools::mcp::decode_mcp_workspace_exclusions(encoded).unwrap();
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let exclusions = crate::tools::mcp::read_mcp_workspace_exclusions(|name| {
+        vars.get(std::ffi::OsStr::new(name))
+            .and_then(|value| *value)
+            .map(std::ffi::OsStr::to_os_string)
+    })
+    .unwrap();
     assert!(roots.iter().all(|root| exclusions.contains(root)));
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn large_workspace_exclusions_fit_in_linux_child_environment() {
+    let roots = (0..512)
+        .map(|i| PathBuf::from(format!("/root/{i}/{}", "x".repeat(233))))
+        .collect::<Vec<_>>();
+    let mut command = tokio::process::Command::new("/bin/true");
+    crate::tools::mcp::pass_mcp_workspace_exclusions(&mut command, &roots);
+    assert!(command.status().await.unwrap().success());
 }
 
 struct Harness {

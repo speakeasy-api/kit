@@ -747,12 +747,13 @@ mod tests {
 
     #[tokio::test]
     async fn only_operator_files_grant_captured_environment_to_token_commands() {
+        let executable = std::env::current_exe().unwrap();
         let server = |name: &str| {
             serde_json::json!({"mcpServers": {name: {
                 "url": "https://mcp.example/mcp",
                 "auth": {
                     "type": "workload_identity",
-                    "tokenCommand": ["/opt/identity/mint"],
+                    "tokenCommand": [executable],
                     "endpointMode": "explicit",
                     "tokenEndpoint": "https://issuer.example/token",
                     "resource": "https://mcp.example/mcp"

@@ -202,8 +202,13 @@ fn explicit_configuration_and_extensions_are_strict() {
 
 #[test]
 fn token_command_is_an_exclusive_absolute_source() {
+    let executable = std::env::current_exe()
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned();
     let mut candidate = config();
-    candidate.token_command = vec!["/usr/bin/true".into()];
+    candidate.token_command = vec![executable.clone()];
     assert!(candidate.validate().is_err(), "both sources configured");
     candidate.token_file = PathBuf::new();
     assert!(candidate.validate().is_ok());
@@ -211,9 +216,9 @@ fn token_command_is_an_exclusive_absolute_source() {
     assert!(candidate.validate().is_err(), "no source configured");
     for argv in [
         vec!["mint".to_string()],
-        vec!["/bin/mint".into(), "nul\0".into()],
-        vec!["/bin/mint".into(), "a".repeat(MAX_COMMAND_ARG_BYTES + 1)],
-        std::iter::repeat_n("/bin/mint".to_string(), MAX_COMMAND_ARGS + 1).collect(),
+        vec![executable.clone(), "nul\0".into()],
+        vec![executable.clone(), "a".repeat(MAX_COMMAND_ARG_BYTES + 1)],
+        std::iter::repeat_n(executable, MAX_COMMAND_ARGS + 1).collect(),
     ] {
         candidate.token_command = argv;
         assert!(candidate.validate().is_err());
