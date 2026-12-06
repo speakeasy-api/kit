@@ -3227,7 +3227,8 @@ mod tests {
             .get_envs()
             .find_map(|(key, value)| if key == name { value } else { None })
             .unwrap();
-        assert!(std::env::split_paths(inherited).any(|path| path == root.path()));
+        let roots = crate::tools::mcp::decode_mcp_workspace_exclusions(inherited).unwrap();
+        assert!(roots.iter().any(|path| path == root.path()));
         use crate::tools::mcp::McpSourceRestrictions;
         let forwarded = command
             .as_std()

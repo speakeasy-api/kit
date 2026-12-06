@@ -292,29 +292,67 @@ pub(crate) fn pass_mcp_workspace_exclusions(
     if roots.is_empty() {
         return;
     }
-    let inherited = std::env::var_os(MCP_WORKSPACE_EXCLUSIONS);
-    // An empty value is a fail-closed lineage and must survive later hops.
-    let exclusions = if inherited.as_ref().is_some_and(|value| value.is_empty()) {
-        std::ffi::OsString::new()
-    } else {
-        let inherited = inherited
-            .as_ref()
-            .into_iter()
-            .flat_map(|value| std::env::split_paths(value));
-        std::env::join_paths(inherited.chain(roots.iter().cloned())).unwrap_or_default()
-    };
-    command.env(MCP_WORKSPACE_EXCLUSIONS, exclusions);
+    let mut excluded = inherited_mcp_workspace_exclusions();
+    excluded.extend_from_slice(roots);
+    command.env(
+        MCP_WORKSPACE_EXCLUSIONS,
+        encode_mcp_workspace_exclusions(&excluded),
+    );
+}
+
+fn inherited_mcp_workspace_exclusions() -> Vec<PathBuf> {
+    std::env::var_os(MCP_WORKSPACE_EXCLUSIONS).map_or_else(Vec::new, |value| {
+        // A malformed handoff must never drop an exclusion and grant access.
+        decode_mcp_workspace_exclusions(&value).unwrap_or_else(|| vec![PathBuf::new()])
+    })
+}
+
+#[cfg(unix)]
+fn encode_mcp_workspace_exclusions(paths: &[PathBuf]) -> std::ffi::OsString {
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+    use std::os::unix::ffi::OsStrExt;
+    // NUL cannot occur in a filesystem path; base64 preserves non-UTF-8
+    // names and keeps the NUL separators out of the environment value.
+    let mut bytes = Vec::new();
+    for path in paths {
+        bytes.extend(path.as_os_str().as_bytes());
+        bytes.push(0);
+    }
+    STANDARD_NO_PAD.encode(bytes).into()
+}
+
+#[cfg(unix)]
+pub(crate) fn decode_mcp_workspace_exclusions(value: &std::ffi::OsStr) -> Option<Vec<PathBuf>> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = STANDARD_NO_PAD.decode(value.as_bytes()).ok()?;
+    let bytes = bytes.strip_suffix(&[0])?;
+    bytes
+        .split(|byte| *byte == 0)
+        .map(|path| {
+            let path = PathBuf::from(std::ffi::OsStr::from_bytes(path));
+            path.is_absolute().then_some(path)
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+fn encode_mcp_workspace_exclusions(paths: &[PathBuf]) -> std::ffi::OsString {
+    std::env::join_paths(paths).unwrap_or_default()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn decode_mcp_workspace_exclusions(value: &std::ffi::OsStr) -> Option<Vec<PathBuf>> {
+    if value.is_empty() {
+        return None;
+    }
+    std::env::split_paths(value)
+        .map(|path| path.is_absolute().then_some(path))
+        .collect()
 }
 
 fn workload_config_exclusions(workspace: &Path) -> Vec<PathBuf> {
-    let mut excluded = std::env::var_os(MCP_WORKSPACE_EXCLUSIONS).map_or_else(Vec::new, |value| {
-        if value.is_empty() {
-            // Fail closed when a native parent could not encode the lineage.
-            vec![PathBuf::new()]
-        } else {
-            std::env::split_paths(&value).collect()
-        }
-    });
+    let mut excluded = inherited_mcp_workspace_exclusions();
     excluded.push(workspace.to_path_buf());
     excluded
 }
@@ -5030,6 +5068,27 @@ mod tests {
                 .receives_captured_env
         );
         assert_ne!(before.fingerprint, after.fingerprint);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_exclusion_handoff_keeps_colons_and_non_utf8_names() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::path::PathBuf;
+        let roots = [
+            PathBuf::from("/project:release"),
+            PathBuf::from(std::ffi::OsStr::from_bytes(b"/project/\xff")),
+        ];
+        let encoded = super::encode_mcp_workspace_exclusions(&roots);
+        assert_eq!(
+            super::decode_mcp_workspace_exclusions(&encoded).unwrap(),
+            roots
+        );
+        assert!(
+            super::decode_mcp_workspace_exclusions(std::ffi::OsStr::new(":malformed")).is_none()
+        );
+        let denied = super::encode_mcp_workspace_exclusions(&[PathBuf::new(), roots[0].clone()]);
+        assert!(super::decode_mcp_workspace_exclusions(&denied).is_none());
     }
 
     #[cfg(unix)]

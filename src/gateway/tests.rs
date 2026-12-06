@@ -13,7 +13,14 @@ use tempfile::TempDir;
 fn gateway_child_excludes_all_registered_workspaces() {
     let primary = tempfile::tempdir().unwrap();
     let sibling = tempfile::tempdir().unwrap();
-    let roots = [primary.path().to_path_buf(), sibling.path().to_path_buf()];
+    let suffix = if cfg!(unix) {
+        "release:workspace"
+    } else {
+        "release-workspace"
+    };
+    let sibling_path = sibling.path().join(suffix);
+    std::fs::create_dir(&sibling_path).unwrap();
+    let roots = [primary.path().to_path_buf(), sibling_path];
     let command = child_command(primary.path(), &roots, "session", false, false).unwrap();
     let encoded = command
         .as_std()
@@ -24,7 +31,7 @@ fn gateway_child_excludes_all_registered_workspaces() {
                 .flatten()
         })
         .unwrap();
-    let exclusions = std::env::split_paths(encoded).collect::<Vec<_>>();
+    let exclusions = crate::tools::mcp::decode_mcp_workspace_exclusions(encoded).unwrap();
     assert!(roots.iter().all(|root| exclusions.contains(root)));
 }
 
