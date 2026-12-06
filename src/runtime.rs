@@ -768,14 +768,14 @@ struct McpInstallSources {
     explicit_path: Option<PathBuf>,
     legacy: bool,
     configured_inherited: bool,
-    workspace_exclusions: Vec<PathBuf>,
+    untrusted_sources: Vec<PathBuf>,
 }
 
 fn mcp_source_from_launch(
     path: &Path,
     launch_cwd: &Path,
     workspace: &Path,
-    workspace_exclusions: &mut Vec<PathBuf>,
+    untrusted_sources: &mut Vec<PathBuf>,
 ) -> (crate::tools::mcp::ConfigSource, PathBuf) {
     use crate::tools::mcp::ConfigSource;
     if path.is_absolute() {
@@ -785,11 +785,9 @@ fn mcp_source_from_launch(
         );
     }
     let absolute = launch_cwd.join(path);
-    // Native children receive an absolute spelling. Retain the selecting
-    // directory as an exclusion so it does not become an operator grant.
-    if let Some(parent) = absolute.parent() {
-        workspace_exclusions.push(parent.to_path_buf());
-    }
+    // Native children receive an absolute spelling. Its grant must still
+    // reflect how this source was chosen, independently of adjacent files.
+    untrusted_sources.push(absolute.clone());
     (ConfigSource::required(absolute.clone()), absolute)
 }
 
@@ -927,6 +925,7 @@ impl Runtime {
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: true,
             mcp_config: None,
             credential_storage: credential_storage.clone(),
@@ -1440,10 +1439,10 @@ impl Runtime {
         if path.is_none() && plugin_mcps.is_empty() && runtime.plugin_runtime.is_none() {
             return Ok(runtime);
         }
-        let mut workspace_exclusions = Vec::new();
+        let mut untrusted_sources = Vec::new();
         let launch_cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let source = path.map(|path| {
-            mcp_source_from_launch(path, &launch_cwd, &runtime.root, &mut workspace_exclusions)
+            mcp_source_from_launch(path, &launch_cwd, &runtime.root, &mut untrusted_sources)
         });
         let (sources, explicit_path) = match source {
             Some((source, path)) => (vec![source], Some(path)),
@@ -1455,7 +1454,7 @@ impl Runtime {
                 sources,
                 configured_path: None,
                 explicit_path,
-                workspace_exclusions,
+                untrusted_sources,
                 legacy: true,
                 configured_inherited: false,
             },
@@ -1500,10 +1499,10 @@ impl Runtime {
         interactive_oauth_enabled: bool,
         credential_storage: crate::tools::mcp::CredentialStorage,
     ) -> Result<Arc<Self>, String> {
-        let mut workspace_exclusions = Vec::new();
+        let mut untrusted_sources = Vec::new();
         let mut sources = Vec::new();
         let mut source_for = |path: &Path| {
-            mcp_source_from_launch(path, launch_cwd, &runtime.root, &mut workspace_exclusions)
+            mcp_source_from_launch(path, launch_cwd, &runtime.root, &mut untrusted_sources)
         };
         let configured_path = configured_path.map(|path| {
             let (source, path) = source_for(path);
@@ -1525,7 +1524,7 @@ impl Runtime {
                 sources,
                 configured_path,
                 explicit_path,
-                workspace_exclusions,
+                untrusted_sources,
                 legacy: false,
                 configured_inherited: true,
             },
@@ -1600,10 +1599,11 @@ impl Runtime {
             openrouter_api_key: runtime.openrouter_api_key.clone(),
             configured_mcp_config: install.configured_path,
             configured_mcp_config_inherited: install.configured_inherited,
-            mcp_workspace_exclusions: previous
-                .mcp_workspace_exclusions
+            mcp_workspace_exclusions: previous.mcp_workspace_exclusions,
+            mcp_untrusted_sources: previous
+                .mcp_untrusted_sources
                 .into_iter()
-                .chain(install.workspace_exclusions)
+                .chain(install.untrusted_sources)
                 .collect(),
             legacy_mcp_config: install.legacy,
             mcp_config: install.explicit_path,

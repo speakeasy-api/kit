@@ -232,8 +232,11 @@ impl ConfigSource {
     /// only when it lies outside the workspace root: a file the checkout can
     /// supply, such as a launch-relative path, never does.
     pub(crate) fn operator(path: PathBuf, workspace: &Path) -> Self {
+        let untrusted = std::env::var_os(MCP_UNTRUSTED_SOURCES).is_some_and(|value| {
+            value.is_empty() || std::env::split_paths(&value).any(|source| source == path)
+        });
         Self {
-            operator_workspaces: Some(workload_config_exclusions(workspace)),
+            operator_workspaces: (!untrusted).then(|| workload_config_exclusions(workspace)),
             ..Self::required(path)
         }
     }
@@ -252,14 +255,27 @@ impl ConfigSource {
 /// Native Kit children inherit restrictions, never an additional grant.
 pub(crate) const MCP_WORKSPACE_EXCLUSIONS: &str = "KIT_INTERNAL_MCP_WORKSPACE_EXCLUSIONS";
 
+pub(crate) const MCP_UNTRUSTED_SOURCES: &str = "KIT_INTERNAL_MCP_UNTRUSTED_SOURCES";
+
 pub(crate) fn pass_mcp_workspace_exclusions(
     command: &mut tokio::process::Command,
     roots: &[PathBuf],
 ) {
-    if roots.is_empty() {
+    pass_mcp_paths(command, MCP_WORKSPACE_EXCLUSIONS, roots);
+}
+
+pub(crate) fn pass_mcp_untrusted_sources(
+    command: &mut tokio::process::Command,
+    sources: &[PathBuf],
+) {
+    pass_mcp_paths(command, MCP_UNTRUSTED_SOURCES, sources);
+}
+
+fn pass_mcp_paths(command: &mut tokio::process::Command, name: &str, paths: &[PathBuf]) {
+    if paths.is_empty() {
         return;
     }
-    let inherited = std::env::var_os(MCP_WORKSPACE_EXCLUSIONS);
+    let inherited = std::env::var_os(name);
     // An empty value is a fail-closed lineage and must survive later hops.
     let exclusions = if inherited.as_ref().is_some_and(|value| value.is_empty()) {
         std::ffi::OsString::new()
@@ -268,9 +284,9 @@ pub(crate) fn pass_mcp_workspace_exclusions(
             .as_ref()
             .into_iter()
             .flat_map(|value| std::env::split_paths(value));
-        std::env::join_paths(inherited.chain(roots.iter().cloned())).unwrap_or_default()
+        std::env::join_paths(inherited.chain(paths.iter().cloned())).unwrap_or_default()
     };
-    command.env(MCP_WORKSPACE_EXCLUSIONS, exclusions);
+    command.env(name, exclusions);
 }
 
 fn workload_config_exclusions(workspace: &Path) -> Vec<PathBuf> {

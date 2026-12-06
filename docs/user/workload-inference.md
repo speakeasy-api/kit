@@ -79,13 +79,11 @@ captures and removes those variables at startup, so shell tools, MCP servers,
 hooks, and other ACP harnesses never inherit them. An invalid name stops Kit at
 startup rather than leaving a named variable visible.
 
-Only operator configuration grants the captured variables: inference providers
-in `~/.kit/config.toml` and MCP servers in the configured `mcp_config` or
-`--mcp-config` files, when those files lie outside the workspace root. A
-configured file inside the workspace, such as a relative `mcp_config` resolved
-from a launch in the checkout, loads normally but grants nothing. A `tokenCommand` declared in a project `.mcp.json` runs
-without them. MCP servers declared by an ACP session or a plugin do not support
-workload authentication. Kit also forwards them to its own
+Only operator configuration grants the captured variables. For inference, use
+`~/.kit/config.toml`. For MCP, follow the [operator config path rules](mcp.md#request-a-fresh-assertion-with-a-command):
+relative configs load without access to the captured variables, and an absolute
+config and its selecting symlinks must be outside all excluded workspaces.
+Kit also forwards them to its own
 processes (built-in subagents, gateway sessions, and the TUI's local backend),
 which capture them the same way. An `[acp.kit]` executable override never receives
 them, because it may be a wrapper or an older Kit that would pass them on.

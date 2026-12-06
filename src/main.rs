@@ -2401,6 +2401,13 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
             let (harnesses, default_harness) = config.harnesses()?;
             let runtime = kit::Runtime::with_acp_harnesses(runtime, harnesses, default_harness)?;
+            // The combined server can also accept ACP sessions in another
+            // workspace. Wait until discovery in the selected runtime.
+            let runtime = if !no_stdio || remote_acp {
+                kit::Runtime::with_lazy_mcp_initialization(runtime)?
+            } else {
+                runtime
+            };
             let runtime = if mcp.legacy_mcp_config {
                 kit::Runtime::with_mcp_config(
                     runtime,

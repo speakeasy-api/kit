@@ -147,12 +147,13 @@ async fn layered_relative_paths_use_captured_launch_cwd() {
         "resource":"https://127.0.0.1:1/mcp"
     }}}});
     std::fs::write(&configured, actual_config.to_string()).unwrap();
-    std::fs::write(&explicit, r#"{"mcpServers":{}}"#).unwrap();
+    let adjacent_operator = actual_config.to_string().replace("relative", "absolute");
+    std::fs::write(&explicit, adjacent_operator).unwrap();
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let runtime = Runtime::with_mcp_sources_from_cwd(
         runtime,
         Some(std::path::Path::new("configured.json")),
-        Some(std::path::Path::new("explicit.json")),
+        Some(&explicit),
         launch.path(),
         Vec::new(),
         false,
@@ -168,10 +169,13 @@ async fn layered_relative_paths_use_captured_launch_cwd() {
     );
     let child = runtime.subagents.child_config();
     assert!(
-        child
-            .mcp_workspace_exclusions
-            .contains(&launch.path().to_path_buf())
+        runtime
+            .mcp
+            .workload_command_receives_captured_env("absolute")
+            .await
     );
+    assert_eq!(child.mcp_untrusted_sources, vec![configured.clone()]);
+    assert!(child.mcp_workspace_exclusions.is_empty());
 
     assert_eq!(
         child.configured_mcp_config.as_deref(),

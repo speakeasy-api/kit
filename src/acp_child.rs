@@ -306,6 +306,10 @@ impl AcpHarnesses {
                 &mut command,
                 &config.mcp_workspace_exclusions,
             );
+            crate::tools::mcp::pass_mcp_untrusted_sources(
+                &mut command,
+                &config.mcp_untrusted_sources,
+            );
             command
         };
         let (id, resume) = persisted.ok_or("Kit harness requires a persistent session")?;
@@ -438,6 +442,7 @@ pub(crate) struct ChildConfig {
     pub configured_mcp_config: Option<PathBuf>,
     pub configured_mcp_config_inherited: bool,
     pub mcp_workspace_exclusions: Vec<PathBuf>,
+    pub mcp_untrusted_sources: Vec<PathBuf>,
     pub legacy_mcp_config: bool,
     pub mcp_config: Option<PathBuf>,
     pub credential_storage: CredentialStorage,
@@ -3058,6 +3063,7 @@ mod tests {
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3186,6 +3192,7 @@ mod tests {
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3204,7 +3211,9 @@ mod tests {
             .unwrap();
         assert!(sets(&command));
         let other_workspace = tempfile::tempdir().unwrap();
-        let child = config(native.clone()).with_root(other_workspace.path().to_path_buf());
+        let mut child = config(native.clone()).with_root(other_workspace.path().to_path_buf());
+        let untrusted = root.path().join("relative.json");
+        child.mcp_untrusted_sources.push(untrusted.clone());
         let command = native
             .kit_command(&child, Some(("session", false)), 1)
             .unwrap();
@@ -3215,6 +3224,13 @@ mod tests {
             .find_map(|(key, value)| if key == name { value } else { None })
             .unwrap();
         assert!(std::env::split_paths(inherited).any(|path| path == root.path()));
+        let source_key = std::ffi::OsStr::new(crate::tools::mcp::MCP_UNTRUSTED_SOURCES);
+        let sources = command
+            .as_std()
+            .get_envs()
+            .find_map(|(key, value)| if key == source_key { value } else { None })
+            .unwrap();
+        assert!(std::env::split_paths(sources).any(|path| path == untrusted));
 
         let overridden = AcpHarnesses::new(BTreeMap::from([(
             "kit".into(),
@@ -3268,6 +3284,7 @@ mod tests {
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
                 mcp_workspace_exclusions: Vec::new(),
+                mcp_untrusted_sources: Vec::new(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -3650,6 +3667,7 @@ for line in sys.stdin:
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
                 mcp_workspace_exclusions: Vec::new(),
+                mcp_untrusted_sources: Vec::new(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -3740,6 +3758,7 @@ for line in sys.stdin:
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3808,6 +3827,7 @@ for line in sys.stdin:
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3871,6 +3891,7 @@ for line in sys.stdin:
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3922,6 +3943,7 @@ for line in sys.stdin:
             configured_mcp_config: Some(configured_mcp.clone()),
             configured_mcp_config_inherited: true,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: CredentialStorage::Filesystem(root.path().join("credentials")),
@@ -4067,6 +4089,7 @@ for line in sys.stdin:
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -4139,6 +4162,7 @@ for line in sys.stdin:
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -4222,6 +4246,7 @@ for line in sys.stdin:
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
                 mcp_workspace_exclusions: Vec::new(),
+                mcp_untrusted_sources: Vec::new(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -4390,6 +4415,7 @@ for line in sys.stdin:
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
                 mcp_workspace_exclusions: Vec::new(),
+                mcp_untrusted_sources: Vec::new(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -5255,6 +5281,7 @@ for line in sys.stdin:
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
                 mcp_workspace_exclusions: Vec::new(),
+                mcp_untrusted_sources: Vec::new(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -5358,6 +5385,7 @@ for line in sys.stdin:
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -5630,6 +5658,7 @@ for line in sys.stdin:
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
+            mcp_untrusted_sources: Vec::new(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -5764,6 +5793,7 @@ for line in sys.stdin:
                     configured_mcp_config: None,
                     configured_mcp_config_inherited: false,
                     mcp_workspace_exclusions: Vec::new(),
+                    mcp_untrusted_sources: Vec::new(),
                     legacy_mcp_config: false,
                     mcp_config: None,
                     credential_storage: Default::default(),
@@ -5909,6 +5939,7 @@ for line in sys.stdin:
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
                 mcp_workspace_exclusions: Vec::new(),
+                mcp_untrusted_sources: Vec::new(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -6374,6 +6405,7 @@ for line in sys.stdin:
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
                 mcp_workspace_exclusions: Vec::new(),
+                mcp_untrusted_sources: Vec::new(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
