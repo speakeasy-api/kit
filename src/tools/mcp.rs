@@ -232,11 +232,8 @@ impl ConfigSource {
     /// only when it lies outside the workspace root: a file the checkout can
     /// supply, such as a launch-relative path, never does.
     pub(crate) fn operator(path: PathBuf, workspace: &Path) -> Self {
-        let untrusted = std::env::var_os(MCP_UNTRUSTED_SOURCES).is_some_and(|value| {
-            value.is_empty() || std::env::split_paths(&value).any(|source| source == path)
-        });
         Self {
-            operator_workspaces: (!untrusted).then(|| workload_config_exclusions(workspace)),
+            operator_workspaces: Some(workload_config_exclusions(workspace)),
             ..Self::required(path)
         }
     }
@@ -255,27 +252,47 @@ impl ConfigSource {
 /// Native Kit children inherit restrictions, never an additional grant.
 pub(crate) const MCP_WORKSPACE_EXCLUSIONS: &str = "KIT_INTERNAL_MCP_WORKSPACE_EXCLUSIONS";
 
-pub(crate) const MCP_UNTRUSTED_SOURCES: &str = "KIT_INTERNAL_MCP_UNTRUSTED_SOURCES";
+/// A trust denial follows the selection, not the file path: configured and
+/// explicit layers can select the same path with different provenance.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct McpSourceRestrictions {
+    pub configured: bool,
+    pub explicit: bool,
+}
+
+impl McpSourceRestrictions {
+    pub(crate) const CONFIGURED: &str = "KIT_INTERNAL_MCP_CONFIGURED_NO_GRANT";
+    pub(crate) const EXPLICIT: &str = "KIT_INTERNAL_MCP_EXPLICIT_NO_GRANT";
+
+    pub(crate) fn inherited() -> Self {
+        Self {
+            configured: std::env::var_os(Self::CONFIGURED).is_some(),
+            explicit: std::env::var_os(Self::EXPLICIT).is_some(),
+        }
+    }
+
+    pub(crate) fn pass_to(self, command: &mut tokio::process::Command) {
+        for (name, deny) in [
+            (Self::CONFIGURED, self.configured),
+            (Self::EXPLICIT, self.explicit),
+        ] {
+            if deny {
+                command.env(name, "1");
+            } else {
+                command.env_remove(name);
+            }
+        }
+    }
+}
 
 pub(crate) fn pass_mcp_workspace_exclusions(
     command: &mut tokio::process::Command,
     roots: &[PathBuf],
 ) {
-    pass_mcp_paths(command, MCP_WORKSPACE_EXCLUSIONS, roots);
-}
-
-pub(crate) fn pass_mcp_untrusted_sources(
-    command: &mut tokio::process::Command,
-    sources: &[PathBuf],
-) {
-    pass_mcp_paths(command, MCP_UNTRUSTED_SOURCES, sources);
-}
-
-fn pass_mcp_paths(command: &mut tokio::process::Command, name: &str, paths: &[PathBuf]) {
-    if paths.is_empty() {
+    if roots.is_empty() {
         return;
     }
-    let inherited = std::env::var_os(name);
+    let inherited = std::env::var_os(MCP_WORKSPACE_EXCLUSIONS);
     // An empty value is a fail-closed lineage and must survive later hops.
     let exclusions = if inherited.as_ref().is_some_and(|value| value.is_empty()) {
         std::ffi::OsString::new()
@@ -284,9 +301,9 @@ fn pass_mcp_paths(command: &mut tokio::process::Command, name: &str, paths: &[Pa
             .as_ref()
             .into_iter()
             .flat_map(|value| std::env::split_paths(value));
-        std::env::join_paths(inherited.chain(paths.iter().cloned())).unwrap_or_default()
+        std::env::join_paths(inherited.chain(roots.iter().cloned())).unwrap_or_default()
     };
-    command.env(name, exclusions);
+    command.env(MCP_WORKSPACE_EXCLUSIONS, exclusions);
 }
 
 fn workload_config_exclusions(workspace: &Path) -> Vec<PathBuf> {

@@ -768,27 +768,26 @@ struct McpInstallSources {
     explicit_path: Option<PathBuf>,
     legacy: bool,
     configured_inherited: bool,
-    untrusted_sources: Vec<PathBuf>,
+    restrictions: crate::tools::mcp::McpSourceRestrictions,
 }
 
 fn mcp_source_from_launch(
     path: &Path,
     launch_cwd: &Path,
     workspace: &Path,
-    untrusted_sources: &mut Vec<PathBuf>,
+    restrict: &mut bool,
 ) -> (crate::tools::mcp::ConfigSource, PathBuf) {
     use crate::tools::mcp::ConfigSource;
-    if path.is_absolute() {
-        return (
-            ConfigSource::operator(path.to_path_buf(), workspace),
-            path.to_path_buf(),
-        );
-    }
+    // Native children receive an absolute spelling but keep the restriction
+    // of this layer, independently of any other selection of the same file.
+    *restrict |= !path.is_absolute();
     let absolute = launch_cwd.join(path);
-    // Native children receive an absolute spelling. Its grant must still
-    // reflect how this source was chosen, independently of adjacent files.
-    untrusted_sources.push(absolute.clone());
-    (ConfigSource::required(absolute.clone()), absolute)
+    let source = if *restrict {
+        ConfigSource::required(absolute.clone())
+    } else {
+        ConfigSource::operator(absolute.clone(), workspace)
+    };
+    (source, absolute)
 }
 
 #[derive(Debug)]
@@ -925,7 +924,7 @@ impl Runtime {
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
             mcp_workspace_exclusions: Vec::new(),
-            mcp_untrusted_sources: Vec::new(),
+            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: true,
             mcp_config: None,
             credential_storage: credential_storage.clone(),
@@ -1439,10 +1438,10 @@ impl Runtime {
         if path.is_none() && plugin_mcps.is_empty() && runtime.plugin_runtime.is_none() {
             return Ok(runtime);
         }
-        let mut untrusted_sources = Vec::new();
+        let mut restrictions = crate::tools::mcp::McpSourceRestrictions::inherited();
         let launch_cwd = std::env::current_dir().map_err(|error| error.to_string())?;
         let source = path.map(|path| {
-            mcp_source_from_launch(path, &launch_cwd, &runtime.root, &mut untrusted_sources)
+            mcp_source_from_launch(path, &launch_cwd, &runtime.root, &mut restrictions.explicit)
         });
         let (sources, explicit_path) = match source {
             Some((source, path)) => (vec![source], Some(path)),
@@ -1454,7 +1453,7 @@ impl Runtime {
                 sources,
                 configured_path: None,
                 explicit_path,
-                untrusted_sources,
+                restrictions,
                 legacy: true,
                 configured_inherited: false,
             },
@@ -1499,13 +1498,15 @@ impl Runtime {
         interactive_oauth_enabled: bool,
         credential_storage: crate::tools::mcp::CredentialStorage,
     ) -> Result<Arc<Self>, String> {
-        let mut untrusted_sources = Vec::new();
+        let mut restrictions = crate::tools::mcp::McpSourceRestrictions::inherited();
         let mut sources = Vec::new();
-        let mut source_for = |path: &Path| {
-            mcp_source_from_launch(path, launch_cwd, &runtime.root, &mut untrusted_sources)
-        };
         let configured_path = configured_path.map(|path| {
-            let (source, path) = source_for(path);
+            let (source, path) = mcp_source_from_launch(
+                path,
+                launch_cwd,
+                &runtime.root,
+                &mut restrictions.configured,
+            );
             sources.push(source);
             path
         });
@@ -1514,7 +1515,8 @@ impl Runtime {
             runtime.root.clone(),
         ));
         let explicit_path = explicit_path.map(|path| {
-            let (source, path) = source_for(path);
+            let (source, path) =
+                mcp_source_from_launch(path, launch_cwd, &runtime.root, &mut restrictions.explicit);
             sources.push(source);
             path
         });
@@ -1524,7 +1526,7 @@ impl Runtime {
                 sources,
                 configured_path,
                 explicit_path,
-                untrusted_sources,
+                restrictions,
                 legacy: false,
                 configured_inherited: true,
             },
@@ -1600,11 +1602,7 @@ impl Runtime {
             configured_mcp_config: install.configured_path,
             configured_mcp_config_inherited: install.configured_inherited,
             mcp_workspace_exclusions: previous.mcp_workspace_exclusions,
-            mcp_untrusted_sources: previous
-                .mcp_untrusted_sources
-                .into_iter()
-                .chain(install.untrusted_sources)
-                .collect(),
+            mcp_source_restrictions: install.restrictions,
             legacy_mcp_config: install.legacy,
             mcp_config: install.explicit_path,
             credential_storage,
