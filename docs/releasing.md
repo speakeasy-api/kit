@@ -24,7 +24,11 @@ After every required build succeeds, the workflow atomically advances `main` to 
 release commit and creates the release tag. If `main` advances while the workflow is
 running, the release stops without updating either ref and must be run again. A
 rerun of the failed jobs resumes publication when the release commit and tag were
-pushed but a later publishing step failed.
+pushed but a later publishing step failed. If Verify says that the candidate
+predates workload token commands, rerun the failed publishing jobs in the original
+release workflow run shown in the error. That run already generated release notes
+before pushing the tag. If its legacy Slack announcement cannot authenticate,
+verify whether Slack received the message before announcing manually.
 
 The atomic push authenticates with the repository's write-enabled `kit-release`
 deploy key. Add **Deploy keys** to the `main` ruleset bypass list and store that

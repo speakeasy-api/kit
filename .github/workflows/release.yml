@@ -114,6 +114,13 @@ jobs:
               echo "::error::Release commit version $cargo_version should be $expected."
               exit 1
             fi
+            # Notes and the announcement both run the candidate CLI. Reject
+            # pre-federation candidates before building or publishing them.
+            if ! git grep -qF 'pub const COMMAND_ENV: &str = "KIT_WORKLOAD_ENV";' \
+                "$release_sha" -- src/workload_auth.rs; then
+              echo "::error::$current_tag predates Kit workload token commands. Rerun the failed publishing jobs from the original release workflow run for $source_sha."
+              exit 1
+            fi
             version=$cargo_version
             tag=$current_tag
           else
@@ -473,9 +480,11 @@ jobs:
           : "${ACTIONS_ID_TOKEN_REQUEST_URL:?}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?}"
           response=$(mktemp)
           trap 'rm -f "$response"' EXIT
-          curl -fsS --get --connect-timeout 3 --max-time 4 --retry 1 --retry-connrefused \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          bearer=$ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          printf 'Authorization: bearer %s\n' "$bearer" | \
+            curl -fsS --get --connect-timeout 3 --max-time 4 --retry 1 --retry-connrefused \
+              --header @- --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
           jq -er .value "$response"
           SH
           chmod 700 "$dir/github-oidc-token"
@@ -693,9 +702,11 @@ jobs:
           : "${ACTIONS_ID_TOKEN_REQUEST_URL:?}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?}"
           response=$(mktemp)
           trap 'rm -f "$response"' EXIT
-          curl -fsS --get --connect-timeout 3 --max-time 4 --retry 1 --retry-connrefused \
-            -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
-            --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
+          bearer=$ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          unset ACTIONS_ID_TOKEN_REQUEST_TOKEN
+          printf 'Authorization: bearer %s\n' "$bearer" | \
+            curl -fsS --get --connect-timeout 3 --max-time 4 --retry 1 --retry-connrefused \
+              --header @- --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
           jq -er .value "$response"
           SH
           chmod 700 "$dir/github-oidc-token"

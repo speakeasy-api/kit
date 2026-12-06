@@ -643,11 +643,12 @@ async fn run_assertion_command(
         // Observe the natural exit even if a helper still owns the stdout
         // pipe. Stop the group before reaping the leader, which pins its ID.
         #[cfg(unix)]
-        tokio::try_join!(output, async {
+        futures_util::future::try_join(output, async {
             exited_unreaped(&child).await?;
             group.stop();
             Ok(())
-        })?;
+        })
+        .await?;
         #[cfg(not(unix))]
         output.await?;
         child

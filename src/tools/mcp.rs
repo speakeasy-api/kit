@@ -209,8 +209,9 @@ struct ReloadState {
 pub(crate) struct ConfigSource {
     path: PathBuf,
     required: bool,
-    /// For an operator-selected file, the workspace excluded from its grant.
-    operator_workspace: Option<PathBuf>,
+    /// Only operator-selected files can grant credentials. Each workspace in
+    /// their lineage stays excluded, even when a child changes roots.
+    operator_workspaces: Option<Vec<PathBuf>>,
     default_stdio_cwd: Option<PathBuf>,
     // Immutable request configuration; never read from or written to disk.
     session_bytes: Option<Arc<[u8]>>,
@@ -221,7 +222,7 @@ impl ConfigSource {
         Self {
             path,
             required: true,
-            operator_workspace: None,
+            operator_workspaces: None,
             default_stdio_cwd: None,
             session_bytes: None,
         }
@@ -232,7 +233,7 @@ impl ConfigSource {
     /// supply, such as a launch-relative path, never does.
     pub(crate) fn operator(path: PathBuf, workspace: &Path) -> Self {
         Self {
-            operator_workspace: Some(canonical_prefix(workspace)),
+            operator_workspaces: Some(workload_config_exclusions(workspace)),
             ..Self::required(path)
         }
     }
@@ -241,33 +242,27 @@ impl ConfigSource {
         Self {
             path,
             required: false,
-            operator_workspace: None,
+            operator_workspaces: None,
             default_stdio_cwd: Some(cwd),
             session_bytes: None,
         }
     }
 }
 
-/// Resolves symlinks through the deepest existing ancestor, keeping any
-/// remaining components, so a missing file compares against a canonical root.
-fn canonical_prefix(path: &Path) -> PathBuf {
-    let mut missing = Vec::new();
-    let mut current = path;
-    loop {
-        if let Ok(resolved) = std::fs::canonicalize(current) {
-            return missing
-                .iter()
-                .rev()
-                .fold(resolved, |path, part| path.join(part));
+/// Native Kit children inherit restrictions, never an additional grant.
+pub(crate) const MCP_WORKSPACE_EXCLUSIONS: &str = "KIT_INTERNAL_MCP_WORKSPACE_EXCLUSIONS";
+
+fn workload_config_exclusions(workspace: &Path) -> Vec<PathBuf> {
+    let mut excluded = std::env::var_os(MCP_WORKSPACE_EXCLUSIONS).map_or_else(Vec::new, |value| {
+        if value.is_empty() {
+            // Fail closed when a native parent could not encode the lineage.
+            vec![PathBuf::new()]
+        } else {
+            std::env::split_paths(&value).collect()
         }
-        match (current.parent(), current.file_name()) {
-            (Some(parent), Some(name)) => {
-                missing.push(name.to_owned());
-                current = parent;
-            }
-            _ => return path.to_path_buf(),
-        }
-    }
+    });
+    excluded.push(workspace.to_path_buf());
+    excluded
 }
 
 pub(crate) trait IntoConfigSources {
@@ -1646,16 +1641,30 @@ async fn read_source(source: &ConfigSource) -> Result<SourceState, String> {
         (Some(bytes.to_vec()), false)
     } else {
         let path = source.path.clone();
-        match tokio::task::spawn_blocking(move || crate::config_files::read_with_path(&path))
-            .await
-            .map_err(|error| format!("MCP config read task failed: {error}"))?
+        let workspaces = source.operator_workspaces.clone();
+        match tokio::task::spawn_blocking(move || {
+            let roots = workspaces.map(|roots| {
+                roots
+                    .iter()
+                    .map(std::fs::canonicalize)
+                    .collect::<std::io::Result<Vec<_>>>()
+            });
+            crate::config_files::read_with_trust(&path, |candidate| {
+                // Canonicalize the parent, not the link: its location matters,
+                // even if its destination is outside every excluded root.
+                let Some(Ok(roots)) = &roots else {
+                    return false;
+                };
+                candidate
+                    .parent()
+                    .and_then(|parent| std::fs::canonicalize(parent).ok())
+                    .is_some_and(|parent| roots.iter().all(|root| !parent.starts_with(root)))
+            })
+        })
+        .await
+        .map_err(|error| format!("MCP config read task failed: {error}"))?
         {
-            Ok((resolved, bytes)) => {
-                let grants_workload_env = source.operator_workspace.as_ref().is_some_and(|root| {
-                    !resolved.starts_with(root) && !source.path.starts_with(root)
-                });
-                (Some(bytes), grants_workload_env)
-            }
+            Ok((bytes, grants_workload_env)) => (Some(bytes), grants_workload_env),
             Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => {
                 (None, false)
             }
@@ -1954,7 +1963,7 @@ fn session_config_source(
     Ok(ConfigSource {
         path: PathBuf::from("<session MCP servers>"),
         required: true,
-        operator_workspace: None,
+        operator_workspaces: None,
         default_stdio_cwd: Some(cwd.to_path_buf()),
         session_bytes: Some(Arc::from(bytes)),
     })
@@ -2024,7 +2033,11 @@ impl McpRuntime {
                         if !source.required && source.session_bytes.is_none() {
                             ConfigSource::optional_project(cwd.join(".mcp.json"), cwd.to_path_buf())
                         } else {
-                            source.clone()
+                            let mut source = source.clone();
+                            if let Some(excluded) = &mut source.operator_workspaces {
+                                excluded.push(cwd.to_path_buf());
+                            }
+                            source
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -4954,6 +4967,63 @@ mod tests {
                 .receives_captured_env
         );
         assert_ne!(before.fingerprint, after.fingerprint);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn config_source_does_not_trust_a_link_selected_through_a_workspace_alias() {
+        use std::os::unix::fs::symlink;
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let alias = directory.path().join("alias");
+        let external = directory.path().join("config.json");
+        std::fs::create_dir(&workspace).unwrap();
+        std::fs::write(&external, b"config").unwrap();
+        symlink(&workspace, &alias).unwrap();
+        symlink(external, workspace.join("config.json")).unwrap();
+        let source = ConfigSource::operator(alias.join("config.json"), &workspace);
+        let snapshot = super::read_source(&source).await.unwrap();
+        assert_eq!(snapshot.raw.as_deref(), Some(b"config".as_slice()));
+        assert!(!snapshot.grants_workload_env);
+    }
+
+    #[tokio::test]
+    async fn config_source_excludes_both_workspaces_after_switching_roots() {
+        let directory = tempfile::tempdir().unwrap();
+        let parent = directory.path().join("parent");
+        let selected = directory.path().join("selected");
+        std::fs::create_dir(&parent).unwrap();
+        std::fs::create_dir(&selected).unwrap();
+        let config = |name: &str| {
+            json!({"mcpServers":{name:{"url":"https://127.0.0.1:1/mcp","auth":{
+                "type":"workload_identity","tokenCommand":[directory.path().join("mint")],
+                "endpointMode":"explicit","tokenEndpoint":"https://127.0.0.1:1/token",
+                "resource":"https://127.0.0.1:1/mcp"
+            }}}})
+            .to_string()
+        };
+        let mut sources = Vec::new();
+        for (root, name) in [(&parent, "parent"), (&selected, "selected")] {
+            let path = root.join("configured.json");
+            std::fs::write(&path, config(name)).unwrap();
+            sources.push(ConfigSource::operator(path, &parent));
+        }
+        let runtime = super::connect(sources, &[], true, CredentialStorage::Memory)
+            .await
+            .unwrap();
+        let grant = |record: &super::ServerRecord| {
+            record
+                .oauth
+                .as_ref()
+                .and_then(super::auth::Config::workload)
+                .unwrap()
+                .receives_captured_env
+        };
+        assert!(grant(&runtime.inner.servers.read().await["selected"]));
+        let selected = runtime.for_workspace(&selected, None).await.unwrap();
+        let servers = selected.inner.servers.read().await;
+        assert!(!grant(&servers["parent"]));
+        assert!(!grant(&servers["selected"]));
     }
 
     #[cfg(unix)]
