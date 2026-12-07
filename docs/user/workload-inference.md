@@ -4,8 +4,9 @@ Use workload identity for deployed workloads that receive projected identity tok
 For interactive local use, follow [provider authentication](getting-started-and-configuration.md#choose-a-provider-and-authenticate) instead.
 
 For `openrouter` or `speakeasy`, configure a provider-specific workload exchange
-in `~/.kit/config.toml`. Kit reads a deployment-projected JWT file; it does not
-mint the external assertion. The deployment must rotate that file before renewal.
+in `~/.kit/config.toml`. Kit reads a deployment-projected JWT file (`tokenFile`),
+which the deployment must rotate before renewal, or runs a command for every
+exchange (`tokenCommand`).
 These settings override API-key and browser credentials for that provider only.
 An exchange failure stops inference: Kit never falls back to another credential.
 
@@ -40,6 +41,61 @@ model = "anthropic/claude-sonnet-4"
 endpoint = "https://ai.speakeasy.com/chat/completions"
 [inference_providers.speakeasy.workload]
 tokenFile = "/var/run/identity/assertion.jwt"
+endpointMode = "explicit"
+grant = "jwtBearer"
+tokenEndpoint = "https://ai.speakeasy.com/oauth/usi/<ISSUER_ID>/token"
+resource = "urn:speakeasy:inference"
+[inference_providers.speakeasy.workload.extensions]
+project_id = "<PROJECT_ID>"
+```
+
+## Request a fresh assertion with a command
+
+Some platforms issue identity tokens on request instead of projecting a file:
+GitHub Actions, cloud metadata services, and similar job runners. Configure
+`tokenCommand` instead of `tokenFile` for these. Kit runs the command for every
+exchange, including renewals, each MCP server or provider, and built-in
+subagents, so each exchange presents an assertion that has not been used before.
+Single-use assertions, such as issuers that reject a repeated `jti`, work without
+an external rotation loop.
+
+`tokenCommand` is an argument array: an absolute executable path followed by at
+most 63 arguments. Kit runs it directly, never through a shell, with no standard
+input and a 10-second limit. Standard output must be one JWT, subject to the same size limit as `tokenFile`; trailing
+newlines are trimmed and standard error is discarded. A non-zero exit, timeout, or
+malformed output stops the exchange without falling back to another credential.
+Configure exactly one of `tokenFile` and `tokenCommand`.
+
+The command runs like any other Kit subprocess: it inherits Kit's environment,
+so a GitHub Actions job's `ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` reach it without extra configuration. Kit's
+tools inherit the same environment, so treat anything the command can request
+as available to the agent's tools too. Kit does not track processes the command
+starts; on timeout it stops only the command.
+
+For example, in a GitHub Actions job with `permissions: id-token: write`:
+
+```sh
+#!/bin/sh
+# /opt/identity/github-oidc-token: prints one GitHub OIDC token for audience $1.
+set -eu
+: "${ACTIONS_ID_TOKEN_REQUEST_URL:?}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?}"
+response=$(mktemp)
+trap 'rm -f "$response"' EXIT
+curl -fsS --get --max-time 4 \
+  -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+  --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
+jq -er .value "$response"
+```
+
+```toml
+provider = "speakeasy"
+model = "anthropic/claude-sonnet-4"
+
+[inference_providers.speakeasy]
+endpoint = "https://ai.speakeasy.com/chat/completions"
+[inference_providers.speakeasy.workload]
+tokenCommand = ["/opt/identity/github-oidc-token", "https://ai.speakeasy.com/oauth/usi/<ISSUER_ID>"]
 endpointMode = "explicit"
 grant = "jwtBearer"
 tokenEndpoint = "https://ai.speakeasy.com/oauth/usi/<ISSUER_ID>/token"

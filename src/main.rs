@@ -4931,7 +4931,7 @@ future_option = true
             assert!(inference.endpoint.ends_with("/chat/completions"));
             count += 1;
         }
-        assert_eq!(count, 2);
+        assert_eq!(count, 3);
     }
 
     #[test]
