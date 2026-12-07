@@ -2660,25 +2660,44 @@ impl McpRuntime {
         if records.is_empty() {
             return Ok(());
         }
-        let stored_oauth = records.iter().any(|(_, record)| {
-            record.url.is_some()
-                && !record.static_authorization
-                && record
-                    .oauth
-                    .as_ref()
-                    .is_none_or(|config| matches!(config, auth::Config::Oauth(_)))
-                && self.inner.credential_storage.is_persistent()
-        });
-        // Keep restore and connection publication in the same cross-process
-        // credential transaction. Clear cannot overtake an already-read token.
-        let initialize = self.initialize_records(records);
-        if stored_oauth {
-            credentials::with_refresh_lock(&self.inner.credential_storage, initialize)
-                .await
-                .map_err(|error| error.to_string())?
-        } else {
-            initialize.await
+        let (oauth_records, other_records): (Vec<_>, Vec<_>) =
+            records.into_iter().partition(|(_, record)| {
+                record.url.is_some()
+                    && !record.static_authorization
+                    && record
+                        .oauth
+                        .as_ref()
+                        .is_none_or(|config| matches!(config, auth::Config::Oauth(_)))
+                    && self.inner.credential_storage.is_persistent()
+            });
+        // Unrelated transports do not depend on the OAuth credential store.
+        if !other_records.is_empty() {
+            self.initialize_records(other_records).await?;
         }
+        if !oauth_records.is_empty() {
+            // Restore and publication remain one transaction: clear cannot
+            // overtake an already-read token, including across aliases.
+            match credentials::with_refresh_lock(
+                &self.inner.credential_storage,
+                self.initialize_records(oauth_records.clone()),
+            )
+            .await
+            {
+                Ok(result) => result?,
+                Err(error) => {
+                    let mut servers = self.inner.servers.write().await;
+                    for (name, record) in oauth_records {
+                        if let Some(current) = servers.get_mut(&name)
+                            && current.fingerprint == record.fingerprint
+                            && matches!(current.status, ServerStatus::Uninitialized)
+                        {
+                            current.status = ServerStatus::Error(error.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Called with the initialization guard, and (when restoring OAuth) the
@@ -2979,76 +2998,92 @@ impl McpRuntime {
             .as_deref()
             .ok_or_else(|| ToolError::InvalidInput(format!("MCP server {name} is not remote")))?;
         let oauth = record.oauth.unwrap_or_default();
-        credentials::with_refresh_lock(&self.inner.credential_storage, async {
-            // Persist revocation before any network shutdown. This transaction
-            // is owned by the reset task even if its caller stops awaiting it.
+        let result = credentials::with_refresh_lock(&self.inner.credential_storage, async {
             let storage_result = auth::clear(url, &oauth, &self.inner.credential_storage).await;
-            // A persistence failure is reported after local retirement: it must
-            // not leave the targeted connection using credentials we meant to clear.
-            let mut publication = self
-                .begin_backend_publication()
-                .await
-                .map_err(ToolError::Unavailable)?;
-            // Commit retirement without awaits after acquiring the coordinated maps.
-            let mut challenges = self.inner.challenges.lock().await;
-            let mut pending = self.inner.pending.lock().await;
-            let mut sessions = self.inner.oauth_sessions.lock().await;
-            let mut active = self.inner.active_replays.lock().await;
-            let mut servers = self.inner.servers.write().await;
-            let mut retired = Vec::with_capacity(affected.len());
-            for name in &affected {
-                if let Some(owner) = sessions.get(name) {
-                    owner.isolate();
-                }
-                if let Some(flow) = pending.get(name) {
-                    flow.identity.abandoned.store(true, Ordering::Release);
-                }
-                retired.push((
-                    challenges.remove(name),
-                    pending.remove(name),
-                    sessions.remove(name),
-                    active.remove(name),
-                ));
-                if let Some(record) = servers.get_mut(name) {
-                    record.status = ServerStatus::AuthenticationRequired;
-                    record.catalog_stale = false;
-                    record.catalog_error = None;
-                    record.subscription = None;
-                }
-            }
-            drop(servers);
-            drop(active);
-            drop(sessions);
-            drop(pending);
-            drop(challenges);
-            for (_, flow, _, _) in &retired {
-                if let Some(flow) = flow {
-                    flow.abort.abort();
-                }
-            }
-            drop(retired);
-            let manager = publication.backend().map_err(ToolError::Unavailable)?;
-            let mut cleared = Ok(());
-            for name in &affected {
-                self.inner.skills.remove(name);
-                // Disconnect removes the handle even when transport close fails.
-                let _ = manager.disconnect_server(&McpServerId::new(name)).await;
-                let result = manager
-                    .resolve_auth(AuthResolution::cancelled(connect_auth_request(name)))
-                    .await
-                    .map_err(|error| ToolError::Unavailable(error.to_string()));
-                cleared = cleared.and(result);
-            }
-            publication.release_backend();
-            // Even an unknown backend registration leaves this server detached;
-            // it is not a reason to isolate unrelated server connections.
-            publication.complete();
-            storage_result.map_err(ToolError::Unavailable)?;
-            cleared
+            self.retire_authentication(&affected, storage_result).await
         })
-        .await
-        .map_err(|error| ToolError::Unavailable(error.to_string()))??;
+        .await;
+        match result {
+            Ok(result) => result?,
+            Err(error) => {
+                // Failure to acquire the persistent lock must still revoke this
+                // runtime's owners. Never claim durable revocation in this case.
+                self.retire_authentication(&affected, Err(error.to_string()))
+                    .await?;
+            }
+        }
         Ok((affected, operations))
+    }
+
+    /// Caller holds sorted alias operation writers, initialization, and auth_setup.
+    /// Maps commit together before backend shutdown; drops occur outside map guards.
+    async fn retire_authentication(
+        &self,
+        affected: &[String],
+        storage_result: Result<(), String>,
+    ) -> Result<(), ToolError> {
+        // A persistence failure is reported after local retirement: it must
+        // not leave the targeted connection using credentials we meant to clear.
+        let mut publication = self
+            .begin_backend_publication()
+            .await
+            .map_err(ToolError::Unavailable)?;
+        // Commit retirement without awaits after acquiring the coordinated maps.
+        let mut challenges = self.inner.challenges.lock().await;
+        let mut pending = self.inner.pending.lock().await;
+        let mut sessions = self.inner.oauth_sessions.lock().await;
+        let mut active = self.inner.active_replays.lock().await;
+        let mut servers = self.inner.servers.write().await;
+        let mut retired = Vec::with_capacity(affected.len());
+        for name in affected {
+            if let Some(owner) = sessions.get(name) {
+                owner.isolate();
+            }
+            if let Some(flow) = pending.get(name) {
+                flow.identity.abandoned.store(true, Ordering::Release);
+            }
+            retired.push((
+                challenges.remove(name),
+                pending.remove(name),
+                sessions.remove(name),
+                active.remove(name),
+            ));
+            if let Some(record) = servers.get_mut(name) {
+                record.status = ServerStatus::AuthenticationRequired;
+                record.catalog_stale = false;
+                record.catalog_error = None;
+                record.subscription = None;
+            }
+        }
+        drop(servers);
+        drop(active);
+        drop(sessions);
+        drop(pending);
+        drop(challenges);
+        for (_, flow, _, _) in &retired {
+            if let Some(flow) = flow {
+                flow.abort.abort();
+            }
+        }
+        drop(retired);
+        let manager = publication.backend().map_err(ToolError::Unavailable)?;
+        let mut cleared = Ok(());
+        for name in affected {
+            self.inner.skills.remove(name);
+            // Disconnect removes the handle even when transport close fails.
+            let _ = manager.disconnect_server(&McpServerId::new(name)).await;
+            let result = manager
+                .resolve_auth(AuthResolution::cancelled(connect_auth_request(name)))
+                .await
+                .map_err(|error| ToolError::Unavailable(error.to_string()));
+            cleared = cleared.and(result);
+        }
+        publication.release_backend();
+        // Even an unknown backend registration leaves this server detached;
+        // it is not a reason to isolate unrelated server connections.
+        publication.complete();
+        storage_result.map_err(ToolError::Unavailable)?;
+        cleared
     }
 
     async fn authorize(&self, name: &str, session_id: String) -> Result<Value, ToolError> {
@@ -3182,7 +3217,6 @@ impl McpRuntime {
 
         let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
         let request = match challenge {
-            _ if action == AuthAction::Reauthenticate => connect_auth_request(name),
             Some(request) => request,
             None => {
                 let mut publication = self
@@ -3200,6 +3234,10 @@ impl McpRuntime {
                 };
                 publication.release_backend();
                 match connected {
+                    Ok(()) if action == AuthAction::Reauthenticate => {
+                        publication.complete();
+                        connect_auth_request(name)
+                    }
                     Ok(()) => {
                         self.commit_auth_state(
                             name,
@@ -3533,9 +3571,37 @@ impl McpRuntime {
                 Err(error) => Err(error),
             })
         })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|result| result);
+        .await;
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                // The callback has consumed its listener. Settle only its own
+                // registration even when no credential transaction can begin.
+                // Operation/reload guards prevent reset or config replacement;
+                // still check every owner before touching coordinated state.
+                let mut registrations = self.inner.pending.lock().await;
+                let sessions = self.inner.oauth_sessions.lock().await;
+                let mut servers = self.inner.servers.write().await;
+                let matching = registrations.get(&server).is_some_and(|flow| {
+                    Arc::ptr_eq(&flow.identity, &identity) && flow.fingerprint == fingerprint
+                }) && same_oauth_owner(sessions.get(&server), expected.as_ref())
+                    && servers
+                        .get(&server)
+                        .is_some_and(|record| record.fingerprint == fingerprint);
+                if matching && let Some(record) = servers.get_mut(&server) {
+                    let retired = registrations.remove(&server);
+                    let status =
+                        std::mem::replace(&mut record.status, ServerStatus::AuthenticationRequired);
+                    drop(servers);
+                    drop(sessions);
+                    drop(registrations);
+                    drop((retired, status));
+                    Ok(Err(error.to_string()))
+                } else {
+                    Err(error.to_string())
+                }
+            }
+        };
         let (settled, message) = match result {
             Ok(Ok(())) => (
                 true,

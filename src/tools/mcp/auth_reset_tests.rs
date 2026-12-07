@@ -115,7 +115,17 @@ async fn oauth_server(mut token_gate: Option<TokenGate>) -> (String, tokio::task
                 });
                 continue;
             }
-            let body = if path.contains("oauth-protected-resource") {
+            if path == "/mcp" {
+                let challenge = format!(
+                    "Bearer resource_metadata=\"{server_base}/resource-metadata\", scope=\"challenge.read challenge.write\""
+                );
+                stream.write_all(format!(
+                    "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: {challenge}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                ).as_bytes()).await.unwrap();
+                continue;
+            }
+            let body = if path == "/resource-metadata" || path.contains("oauth-protected-resource")
+            {
                 json!({
                     "resource": format!("{server_base}/mcp"),
                     "authorization_servers": [server_base]
@@ -182,17 +192,7 @@ async fn reset_shared_identity_retires_aliases_and_reauthenticates_selected_entr
     for action in [AuthAction::Clear, AuthAction::Reauthenticate] {
         let (base, server) = discovery_server().await;
         let runtime = runtime().await;
-        {
-            let mut records = runtime.inner.servers.write().await;
-            let remote = records.get_mut("remote").unwrap();
-            remote.url = Some(format!("{base}/mcp"));
-            remote.oauth = Some(
-                serde_json::from_value(json!({
-                    "type": "oauth", "clientId": "kit-client"
-                }))
-                .unwrap(),
-            );
-        }
+        configure_oauth_record(&runtime, &base).await;
         add_alias(&runtime, "remote", "alias").await;
         add_alias(&runtime, "remote", "distinct-client").await;
         runtime
@@ -416,14 +416,7 @@ async fn clear_pending_callback(fail_storage: bool) {
     let storage = CredentialStorage::Filesystem(directory.path().to_path_buf());
     let (base, server) = discovery_server().await;
     let runtime = runtime_with_storage(storage.clone()).await;
-    {
-        let mut records = runtime.inner.servers.write().await;
-        let record = records.get_mut("remote").unwrap();
-        record.url = Some(format!("{base}/mcp"));
-        record.oauth = Some(
-            serde_json::from_value(json!({"type": "oauth", "clientId": "kit-client"})).unwrap(),
-        );
-    }
+    configure_oauth_record(&runtime, &base).await;
     let result = runtime
         .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
         .await
@@ -513,12 +506,7 @@ async fn reset_during_token_exchange(action: AuthAction, through_alias: bool) {
         let resource = format!("{base}/mcp");
         let config: auth::Config =
             serde_json::from_value(json!({"type": "oauth", "clientId": "kit-client"})).unwrap();
-        {
-            let mut records = runtime.inner.servers.write().await;
-            let record = records.get_mut("remote").unwrap();
-            record.url = Some(resource.clone());
-            record.oauth = Some(config.clone());
-        }
+        configure_oauth_record(&runtime, &base).await;
         if through_alias {
             add_alias(&runtime, "remote", "alias").await;
         }
@@ -682,4 +670,223 @@ async fn reset_includes_alias_published_while_waiting_for_an_invocation() {
     })
     .await
     .expect("reset and config publication settle");
+}
+
+// Fail the real OS lease acquisition, rather than credential deletion inside
+// an already-acquired transaction.
+fn obstruct_refresh_lock(directory: &Path) -> PathBuf {
+    let path = directory.join(".refresh.lock");
+    if path.exists() {
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+async fn configure_oauth_record(runtime: &McpRuntime, base: &str) {
+    let mut records = runtime.inner.servers.write().await;
+    let record = records.get_mut("remote").unwrap();
+    record.url = Some(format!("{base}/mcp"));
+    record.oauth =
+        Some(serde_json::from_value(json!({"type":"oauth", "clientId":"kit-client"})).unwrap());
+    drop(records);
+    runtime
+        .inner
+        .manager
+        .lock()
+        .await
+        .register_server_with_options(
+            McpServerConfig::new(
+                "remote",
+                McpTransportBinding::StreamableHttp(StreamableHttpTransportConfig::new(format!(
+                    "{base}/mcp"
+                ))),
+            ),
+            McpServerOptions::new().with_timeout(CONNECT_TIMEOUT),
+        );
+}
+
+#[tokio::test]
+async fn reauthentication_uses_fresh_http_challenge_metadata_and_scopes() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (base, server) = discovery_server().await;
+        let runtime = runtime().await;
+        configure_oauth_record(&runtime, &base).await;
+        // No cached challenge: a synthetic empty challenge cannot discover the
+        // non-default metadata endpoint (the well-known endpoint returns 404).
+        let result = runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "pending");
+        let authorization = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
+        let query = authorization.query_pairs().collect::<BTreeMap<_, _>>();
+        let scopes = query["scope"].split_whitespace().collect::<BTreeSet<_>>();
+        assert_eq!(
+            scopes,
+            BTreeSet::from(["challenge.read", "challenge.write"])
+        );
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Clear)
+            .await
+            .unwrap();
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn clear_lock_acquisition_failure_retires_pending_aliases() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let directory = tempfile::tempdir().unwrap();
+        let (base, server) = discovery_server().await;
+        let runtime =
+            runtime_with_storage(CredentialStorage::Filesystem(directory.path().into())).await;
+        configure_oauth_record(&runtime, &base).await;
+        add_alias(&runtime, "remote", "alias").await;
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        let flow = runtime.inner.pending.lock().await["remote"].clone();
+        let lock = obstruct_refresh_lock(directory.path());
+        assert!(
+            runtime
+                .authorize_action("alias", "session".into(), AuthAction::Clear)
+                .await
+                .is_err()
+        );
+        assert!(runtime.inner.pending.lock().await.is_empty());
+        assert!(flow.identity.abandoned.load(Ordering::Acquire));
+        let records = runtime.inner.servers.read().await;
+        for name in ["remote", "alias"] {
+            assert!(matches!(
+                records[name].status,
+                ServerStatus::AuthenticationRequired
+            ));
+        }
+        assert!(matches!(records["other"].status, ServerStatus::Connected));
+        drop(records);
+        std::fs::remove_dir(lock).unwrap();
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Clear)
+            .await
+            .unwrap();
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn callback_lock_acquisition_failure_settles_pending_and_allows_retry() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let directory = tempfile::tempdir().unwrap();
+        let (base, server) = discovery_server().await;
+        let runtime =
+            runtime_with_storage(CredentialStorage::Filesystem(directory.path().into())).await;
+        configure_oauth_record(&runtime, &base).await;
+        let result = runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        let flow = runtime.inner.pending.lock().await["remote"].clone();
+        let authorization = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
+        let query = authorization.query_pairs().collect::<BTreeMap<_, _>>();
+        let mut callback = url::Url::parse(&query["redirect_uri"]).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "access_denied")
+            .append_pair("state", &query["state"]);
+        // An explicit provider rejection makes auth::finish return without
+        // attempting token persistence first. The commit must still retire the
+        // consumed callback even when acquiring its credential lock fails.
+        let lock = obstruct_refresh_lock(directory.path());
+        let browser = tokio::spawn(async move { reqwest::get(callback).await });
+        while !flow.abort.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let _ = browser.await.unwrap();
+        assert!(!runtime.inner.pending.lock().await.contains_key("remote"));
+        assert!(matches!(
+            runtime.inner.servers.read().await["remote"].status,
+            ServerStatus::AuthenticationRequired
+        ));
+        std::fs::remove_dir(lock).unwrap();
+        let retry = runtime
+            .authorize_action("remote", "session".into(), AuthAction::Authenticate)
+            .await
+            .unwrap();
+        assert_eq!(retry["status"], "pending");
+        assert_ne!(retry["url"], result["url"]);
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Clear)
+            .await
+            .unwrap();
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn initialization_lock_failure_does_not_block_static_or_connected_servers() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        let peer = super::refresh_tests::Peer::with_protocol(vec![], false).await;
+        // Use the existing real protocol peer to obtain its configuration.
+        let seed = super::refresh_tests::runtime(&path, &[("connected", &peer)]).await;
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["mcpServers"]["static"] = config["mcpServers"]["connected"].clone();
+        config["mcpServers"]["static"]["headers"] = json!({"Authorization":"Bearer static-token"});
+        config["mcpServers"]["oauth"] = config["mcpServers"]["connected"].clone();
+        std::fs::write(&path, config.to_string()).unwrap();
+        let credentials = directory.path().join("credentials");
+        let runtime = connect(
+            Some(path.as_path()),
+            &[],
+            false,
+            CredentialStorage::Filesystem(credentials.clone()),
+        )
+        .await
+        .unwrap();
+        runtime
+            .initialize_servers(&["connected".into()])
+            .await
+            .unwrap();
+        let lock = obstruct_refresh_lock(&credentials);
+        // Individual OAuth failures must not turn initialization of an unrelated
+        // static-auth entry into a global failure, or poison a live connection.
+        runtime
+            .initialize_servers(&["oauth".into(), "static".into(), "connected".into()])
+            .await
+            .unwrap();
+        let records = runtime.inner.servers.read().await;
+        for name in ["static", "connected"] {
+            assert!(
+                matches!(records[name].status, ServerStatus::Connected),
+                "{name} must remain connected"
+            );
+        }
+        assert!(!matches!(
+            records["oauth"].status,
+            ServerStatus::Connected | ServerStatus::Uninitialized
+        ));
+        drop(records);
+        let manager = runtime.inner.manager.lock().await;
+        for name in ["static", "connected"] {
+            assert!(manager.connected_server(&McpServerId::new(name)).is_some());
+        }
+        drop(manager);
+        std::fs::remove_dir(lock).unwrap();
+        drop(seed);
+    })
+    .await
+    .unwrap();
 }
