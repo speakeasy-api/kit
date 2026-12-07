@@ -47,38 +47,48 @@ impl Instances {
                         .into(),
                 );
             }
-            let authentication = match (name.as_str(), config.workload, config.token_command) {
-                ("openrouter" | "speakeasy", Some(workload), None) => {
-                    let session = Arc::new(crate::workload_auth::Session::new(workload)?);
-                    Authentication::new(WorkloadAuthentication(session))
-                }
-                ("openai-subscription", None, Some(command)) => {
-                    if !url.path().ends_with("/responses") {
+            let (endpoint, authentication) =
+                match (name.as_str(), config.workload, config.token_command) {
+                    ("openrouter" | "speakeasy", Some(workload), None) => {
+                        let session = Arc::new(crate::workload_auth::Session::new(workload)?);
+                        (
+                            config.endpoint,
+                            Authentication::new(WorkloadAuthentication(session)),
+                        )
+                    }
+                    ("openai-subscription", None, Some(command)) => {
+                        if !url.path().ends_with("/responses") {
+                            return Err(
+                                "openai-subscription inference endpoint must end in /responses"
+                                    .into(),
+                            );
+                        }
+                        // The parsed form: parsing drops stray whitespace that
+                        // the raw string would carry into the sibling URLs.
+                        (
+                            url.to_string(),
+                            Authentication::new(CommandAuthentication::new(command)?),
+                        )
+                    }
+                    ("openrouter" | "speakeasy", ..) => {
+                        return Err("workload inference requires a workload exchange".into());
+                    }
+                    ("openai-subscription", ..) => {
                         return Err(
-                            "openai-subscription inference endpoint must end in /responses".into(),
+                            "openai-subscription inference requires a tokenCommand and no workload"
+                                .into(),
                         );
                     }
-                    Authentication::new(CommandAuthentication::new(command)?)
-                }
-                ("openrouter" | "speakeasy", ..) => {
-                    return Err("workload inference requires a workload exchange".into());
-                }
-                ("openai-subscription", ..) => {
-                    return Err(
-                        "openai-subscription inference requires a tokenCommand and no workload"
-                            .into(),
-                    );
-                }
-                _ => {
-                    return Err(
-                        "configured inference requires a supported completion provider".into(),
-                    );
-                }
-            };
+                    _ => {
+                        return Err(
+                            "configured inference requires a supported completion provider".into(),
+                        );
+                    }
+                };
             instances.insert(
                 name,
                 Instance {
-                    endpoint: config.endpoint,
+                    endpoint,
                     authentication,
                 },
             );
@@ -161,16 +171,44 @@ impl CommandAuthentication {
             // A terminal client owns the screen; the command's messages would garble it.
             .stderr(std::process::Stdio::null())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
-            .await
-            .map_err(|_| failed("timed out"))?
+        let mut child = command
+            .spawn()
             .map_err(|_| failed("could not be started"))?;
-        let stdout = zeroize::Zeroizing::new(output.stdout);
-        if !output.status.success() {
+        let mut output = child
+            .stdout
+            .take()
+            .ok_or_else(|| failed("could not be started"))?;
+        // Sized for the limit up front so the buffer never reallocates and
+        // leaves an unzeroized copy of the token behind.
+        let mut stdout = zeroize::Zeroizing::new(Vec::with_capacity(MAX_COMMAND_OUTPUT + 1));
+        // One deadline covers reading and exit. Reading stops one byte past
+        // the limit, so a noisy command cannot grow Kit's memory.
+        let outcome = tokio::time::timeout(COMMAND_TIMEOUT, async {
+            tokio::io::AsyncReadExt::read_to_end(
+                &mut tokio::io::AsyncReadExt::take(&mut output, MAX_COMMAND_OUTPUT as u64 + 1),
+                &mut stdout,
+            )
+            .await
+            .map_err(|_| failed("failed"))?;
+            if stdout.len() > MAX_COMMAND_OUTPUT {
+                return Err(failed("printed more than a token"));
+            }
+            child.wait().await.map_err(|_| failed("failed"))
+        })
+        .await;
+        let status = match outcome {
+            Ok(Ok(status)) => status,
+            Ok(Err(error)) => {
+                let _ = child.kill().await;
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = child.kill().await;
+                return Err(failed("timed out"));
+            }
+        };
+        if !status.success() {
             return Err(failed("failed"));
-        }
-        if stdout.len() > MAX_COMMAND_OUTPUT {
-            return Err(failed("printed more than a token"));
         }
         let token = std::str::from_utf8(&stdout)
             .map(str::trim)
@@ -189,13 +227,23 @@ impl AuthenticationProvider for CommandAuthentication {
         previous: Option<&AuthenticationAttempt>,
     ) -> Result<AuthenticationAttempt, HttpError> {
         let mut cached = self.cached.lock().await;
+        let fresh = cached
+            .as_ref()
+            .filter(|(_, at)| at.elapsed() < COMMAND_TOKEN_REUSE)
+            .map(|(token, _)| token);
         // A refusal asks the command again: the proxy refuses before any
-        // provider sees the request, so nothing billed is replayed.
-        let reuse = previous.is_none()
-            && cached
-                .as_ref()
-                .is_some_and(|(_, at)| at.elapsed() < COMMAND_TOKEN_REUSE);
+        // provider sees the request, so nothing billed is replayed. A
+        // refusal of an older token reuses the replacement another request
+        // already fetched.
+        let reuse = match (previous, fresh) {
+            (_, None) => false,
+            (None, Some(_)) => true,
+            (Some(refused), Some(token)) => !sent(refused, token),
+        };
         if !reuse {
+            // Forget the refused token first, so a failed refresh cannot
+            // leave it cached for the next request.
+            *cached = None;
             let token = self.run().await.map_err(HttpError::Other)?;
             *cached = Some((token, tokio::time::Instant::now()));
         }
@@ -208,6 +256,15 @@ impl AuthenticationProvider for CommandAuthentication {
             .authenticate(None)
             .await
     }
+}
+
+/// Whether `attempt` carried `token`.
+fn sent(attempt: &AuthenticationAttempt, token: &str) -> bool {
+    let bearer = zeroize::Zeroizing::new(format!("Bearer {token}"));
+    attempt
+        .headers()
+        .get(reqwest::header::AUTHORIZATION)
+        .is_some_and(|value| value.as_bytes() == bearer.as_bytes())
 }
 
 /// Never surface remote refusal bodies or credential-bearing transport details.
@@ -339,6 +396,53 @@ mod tests {
         assert_eq!(runs(&log), 1, "a fresh token is reused");
         auth.authenticate(Some(&first)).await.unwrap();
         assert_eq!(runs(&log), 2, "a refusal asks the command again");
+    }
+
+    #[tokio::test]
+    async fn a_failed_refresh_forgets_the_refused_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs");
+        // Prints `refused`, then fails, then prints `fresh`.
+        let auth = command(&format!(
+            "echo run >> '{log}'; case $(wc -l < '{log}') in *1) echo refused;; *2) exit 1;; *) echo fresh;; esac",
+            log = log.display()
+        ));
+        let refused = auth.authenticate(None).await.unwrap();
+        assert!(auth.authenticate(Some(&refused)).await.is_err());
+        let next = auth.authenticate(None).await.unwrap();
+        assert_eq!(next.headers()["authorization"], "Bearer fresh");
+    }
+
+    #[tokio::test]
+    async fn a_late_refusal_reuses_the_replacement_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs");
+        let auth = command(&format!(
+            "echo run >> '{log}'; echo token-$(wc -l < '{log}' | tr -d ' ')",
+            log = log.display()
+        ));
+        let first = auth.authenticate(None).await.unwrap();
+        let replacement = auth.authenticate(Some(&first)).await.unwrap();
+        assert_eq!(replacement.headers()["authorization"], "Bearer token-2");
+        // Another request refused with the first token arrives late.
+        let late = auth.authenticate(Some(&first)).await.unwrap();
+        assert_eq!(late.headers()["authorization"], "Bearer token-2");
+        assert_eq!(runs(&log), 2);
+    }
+
+    #[tokio::test]
+    async fn endless_output_is_cut_off_at_the_limit() {
+        // `yes` never stops on its own: reading must stop at the limit and
+        // the command be ended, well within the command deadline.
+        let started = std::time::Instant::now();
+        let error = command("yes token")
+            .authenticate(None)
+            .await
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains("more than a token"), "{error}");
+        assert!(started.elapsed() < COMMAND_TIMEOUT / 2);
     }
 
     #[tokio::test]

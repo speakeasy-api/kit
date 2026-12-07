@@ -281,16 +281,23 @@ impl OpenAiSubscriptionAdapter {
     ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
         self.model_catalog
             .get_or_try_init(&proxy.binding, || async {
-                let attempt =
-                    tokio::time::timeout(timeout, proxy.authentication.authenticate(None))
-                        .await
-                        .map_err(|_| {
-                            LoopError::Provider("model catalog authentication timed out".into())
-                        })?
-                        .map_err(|error| LoopError::Provider(error.to_string()))?;
-                self.catalog_client
+                let attempt = authenticate_proxy(proxy, None, timeout).await?;
+                match self
+                    .catalog_client
                     .fetch_with(attempt.headers().clone(), timeout)
                     .await
+                {
+                    // Like a refused response, a refused catalog request asks
+                    // for a fresh token once.
+                    Err(CatalogFetchError { refused: true, .. }) => {
+                        let retry = authenticate_proxy(proxy, Some(&attempt), timeout).await?;
+                        self.catalog_client
+                            .fetch_with(retry.headers().clone(), timeout)
+                            .await
+                            .map_err(|error| error.error)
+                    }
+                    result => result.map_err(|error| error.error),
+                }
             })
             .await
     }
@@ -299,12 +306,20 @@ impl OpenAiSubscriptionAdapter {
     /// discovery that is already initializing the shared cache.
     pub(crate) async fn model_catalog(&self) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
         if let Route::Proxy(proxy) = &self.route {
-            return tokio::time::timeout(
-                MODEL_CATALOG_AUTH_TIMEOUT,
-                self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT),
-            )
-            .await
-            .map_err(|_| LoopError::Provider("OpenAI model catalog lookup timed out".into()))?;
+            // The token command may take longer than the picker waits. The
+            // lookup carries on in the background and fills the shared cache,
+            // so a later lookup finds the result instead of starting over.
+            let adapter = self.clone();
+            let proxy = Arc::clone(proxy);
+            let lookup = tokio::spawn(async move {
+                adapter
+                    .catalog_through_proxy(&proxy, MODEL_CATALOG_BACKGROUND_TIMEOUT)
+                    .await
+            });
+            return tokio::time::timeout(MODEL_CATALOG_AUTH_TIMEOUT, lookup)
+                .await
+                .map_err(|_| LoopError::Provider("OpenAI model catalog lookup timed out".into()))?
+                .map_err(|_| LoopError::Provider("OpenAI model catalog lookup failed".into()))?;
         }
         tokio::time::timeout(MODEL_CATALOG_AUTH_TIMEOUT, async {
             let credentials = load_credentials(
@@ -993,6 +1008,17 @@ impl AuthenticationProvider for OpenAiAuthenticationProvider {
     }
 }
 
+async fn authenticate_proxy(
+    proxy: &Proxy,
+    previous: Option<&AuthenticationAttempt>,
+    timeout: Duration,
+) -> Result<AuthenticationAttempt, LoopError> {
+    tokio::time::timeout(timeout, proxy.authentication.authenticate(previous))
+        .await
+        .map_err(|_| LoopError::Provider("model catalog authentication timed out".into()))?
+        .map_err(|error| LoopError::Provider(error.to_string()))
+}
+
 /// The proxy's own authentication, bound to the proxy so continuations made
 /// through it are not sent to chatgpt.com directly and vice versa.
 struct ProxyAuthenticationProvider {
@@ -1249,14 +1275,16 @@ impl ModelCatalogClient {
             })?;
             headers.insert("ChatGPT-Account-ID", account);
         }
-        self.fetch_with(headers, timeout).await
+        self.fetch_with(headers, timeout)
+            .await
+            .map_err(|error| error.error)
     }
 
     async fn fetch_with(
         &self,
         authentication: HeaderMap,
         timeout: Duration,
-    ) -> Result<SubscriptionModelCatalog, LoopError> {
+    ) -> Result<SubscriptionModelCatalog, CatalogFetchError> {
         let endpoint = format!(
             "{}?client_version={MODEL_CATALOG_CLIENT_VERSION}",
             self.endpoint
@@ -1273,16 +1301,16 @@ impl ModelCatalogClient {
             .await
             .map_err(|_| LoopError::Provider("model catalog transport failed".into()))?;
         if !response.status().is_success() {
-            return Err(LoopError::Provider(format!(
-                "model catalog returned {}",
-                response.status()
-            )));
+            return Err(CatalogFetchError {
+                refused: matches!(response.status().as_u16(), 401 | 403),
+                error: LoopError::Provider(format!("model catalog returned {}", response.status())),
+            });
         }
         if response
             .content_length()
             .is_some_and(|length| length > MAX_MODELS_BYTES as u64)
         {
-            return Err(protocol("model catalog exceeds 2 MiB"));
+            return Err(protocol("model catalog exceeds 2 MiB").into());
         }
         let mut body = Vec::new();
         let mut stream = response.bytes_stream();
@@ -1290,13 +1318,28 @@ impl ModelCatalogClient {
             let chunk =
                 chunk.map_err(|_| LoopError::Provider("model catalog body failed".into()))?;
             if body.len().saturating_add(chunk.len()) > MAX_MODELS_BYTES {
-                return Err(protocol("model catalog exceeds 2 MiB"));
+                return Err(protocol("model catalog exceeds 2 MiB").into());
             }
             body.extend_from_slice(&chunk);
         }
         let value: Value = serde_json::from_slice(&body)
             .map_err(|_| protocol("model catalog is not valid JSON"))?;
-        parse_model_catalog(&value)
+        Ok(parse_model_catalog(&value)?)
+    }
+}
+
+/// A failed catalog request, and whether the server refused its credentials.
+struct CatalogFetchError {
+    refused: bool,
+    error: LoopError,
+}
+
+impl From<LoopError> for CatalogFetchError {
+    fn from(error: LoopError) -> Self {
+        Self {
+            refused: false,
+            error,
+        }
     }
 }
 

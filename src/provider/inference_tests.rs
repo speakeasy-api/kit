@@ -639,6 +639,20 @@ fn subscription_proxy_configuration_is_validated_and_provider_scoped() {
 }
 
 #[test]
+fn subscription_proxy_endpoint_is_stored_in_parsed_form() {
+    use crate::provider::inference::Instances;
+    // Parsing drops the trailing space; the stored endpoint must too, or
+    // the sibling model catalog URL cannot be derived from it.
+    let instances = Instances::new(BTreeMap::from([(
+        "openai-subscription".into(),
+        proxy_config("https://proxy.example/v1/responses "),
+    )]))
+    .unwrap();
+    let proxy = instances.get(ProviderKind::OpenAiSubscription).unwrap();
+    assert_eq!(proxy.endpoint, "https://proxy.example/v1/responses");
+}
+
+#[test]
 fn federation_configuration_is_validated_redacted_and_provider_scoped() {
     use crate::provider::inference::Instances;
     for endpoint in [

@@ -20,6 +20,16 @@ tokenCommand = ["proxy-cli", "auth", "token"]
   responses there, over a WebSocket as it does with chatgpt.com. It reads the
   model list from the sibling `/models` URL, for example
   `https://proxy.example.com/llm/openai/v1/models`.
+- The `/models` URL must answer in the ChatGPT subscription format, not the
+  public OpenAI API's `data` list. Kit reads a `models` array. Each model has a
+  `slug`, which is its identifier. The picker lists only the models with
+  `"visibility": "list"`. The optional `context_window` gives a model's context
+  size in tokens:
+
+  ```json
+  {"models": [{"slug": "gpt-5.4", "visibility": "list", "context_window": 272000}]}
+  ```
+
 - **`tokenCommand`** is a program and its arguments. Kit runs it without a shell,
   with no input, and uses what it prints to standard output, trimmed, as a bearer
   token. Sign the command in before you start Kit: Kit discards its standard

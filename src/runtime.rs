@@ -1260,7 +1260,14 @@ impl Runtime {
     }
 
     pub(crate) fn supports_logout_authentication(&self) -> bool {
+        // A subscription proxy authenticates through its own command, so
+        // logging out of Kit's credential store would not end its access.
         self.supports_terminal_authentication(ProviderKind::OpenRouter)
+            && self
+                .adapter
+                .inference()
+                .get(ProviderKind::OpenAiSubscription)
+                .is_none()
     }
 
     pub(crate) fn logout_authentication(&self) -> Result<(), LogoutAuthenticationError> {

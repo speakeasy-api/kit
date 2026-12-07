@@ -246,3 +246,67 @@ fn proxy_endpoint_must_be_a_responses_url() {
             .is_err()
     );
 }
+
+/// Hands out `refused` first and `fresh` once a request is refused, like a
+/// token command after the proxy rejects its token.
+struct RotatingToken;
+
+#[async_trait]
+impl AuthenticationProvider for RotatingToken {
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, HttpError> {
+        let token = if previous.is_some() {
+            "fresh"
+        } else {
+            "refused"
+        };
+        Authentication::bearer(token).authenticate(None).await
+    }
+}
+
+#[tokio::test]
+async fn proxy_catalog_refreshes_a_refused_token_once() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/v1/responses", listener.local_addr().unwrap());
+    let adapter =
+        OpenAiSubscriptionAdapter::new(SubscriptionConfig::new("gpt-5.4".into()).unwrap())
+            .unwrap()
+            .with_proxy(&endpoint, Authentication::new(RotatingToken))
+            .unwrap();
+    let lookup = tokio::spawn(async move { adapter.model_catalog().await });
+    let mut bearers = Vec::new();
+    for response in [
+        "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CATALOG}",
+            CATALOG.len()
+        ),
+    ] {
+        let (mut stream, header) = tokio::time::timeout(WAIT, async {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = Vec::new();
+            while !header.ends_with(b"\r\n\r\n") {
+                header.push(stream.read_u8().await.unwrap());
+            }
+            (
+                stream,
+                String::from_utf8(header).unwrap().to_ascii_lowercase(),
+            )
+        })
+        .await
+        .expect("catalog request did not arrive");
+        bearers.push(
+            header
+                .lines()
+                .find_map(|line| line.strip_prefix("authorization: bearer "))
+                .unwrap()
+                .to_owned(),
+        );
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
+    let catalog = lookup.await.unwrap().unwrap();
+    assert_eq!(catalog.visible_models(), ["gpt-5.4"]);
+    assert_eq!(bearers, ["refused", "fresh"]);
+}
