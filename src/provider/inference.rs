@@ -134,11 +134,25 @@ const COMMAND_TOKEN_REUSE: std::time::Duration = std::time::Duration::from_secs(
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MAX_COMMAND_OUTPUT: usize = 16 * 1024;
 
+type CommandToken = Arc<zeroize::Zeroizing<String>>;
+type CommandRun = futures_util::future::Shared<
+    futures_util::future::BoxFuture<'static, Result<CommandToken, String>>,
+>;
+
 /// A bearer token printed by a local program, such as a proxy's CLI. The
 /// program owns sign-in and refresh; Kit only asks it for the current token.
 struct CommandAuthentication {
     argv: Arc<[String]>,
-    cached: tokio::sync::Mutex<Option<(zeroize::Zeroizing<String>, tokio::time::Instant)>>,
+    state: Arc<std::sync::Mutex<CommandState>>,
+}
+
+#[derive(Default)]
+struct CommandState {
+    cached: Option<(CommandToken, tokio::time::Instant)>,
+    /// The one run in flight. Callers share it, and it outlives them: a
+    /// caller that stops waiting does not cancel the command, whose token
+    /// is cached for the next request.
+    running: Option<CommandRun>,
 }
 
 impl CommandAuthentication {
@@ -154,70 +168,90 @@ impl CommandAuthentication {
         }
         Ok(Self {
             argv: argv.into(),
-            cached: Default::default(),
+            state: Default::default(),
         })
     }
 
-    async fn run(&self) -> Result<zeroize::Zeroizing<String>, String> {
-        let program = &self.argv[0];
-        let failed = |why: &str| {
-            format!("inference token command `{program}` {why}; run it in a terminal to see why")
-        };
-        let mut command = tokio::process::Command::new(program);
-        command
-            .args(&self.argv[1..])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            // A terminal client owns the screen; the command's messages would garble it.
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .map_err(|_| failed("could not be started"))?;
-        let mut output = child
-            .stdout
-            .take()
-            .ok_or_else(|| failed("could not be started"))?;
-        // Sized for the limit up front so the buffer never reallocates and
-        // leaves an unzeroized copy of the token behind.
-        let mut stdout = zeroize::Zeroizing::new(Vec::with_capacity(MAX_COMMAND_OUTPUT + 1));
-        // One deadline covers reading and exit. Reading stops one byte past
-        // the limit, so a noisy command cannot grow Kit's memory.
-        let outcome = tokio::time::timeout(COMMAND_TIMEOUT, async {
-            tokio::io::AsyncReadExt::read_to_end(
-                &mut tokio::io::AsyncReadExt::take(&mut output, MAX_COMMAND_OUTPUT as u64 + 1),
-                &mut stdout,
-            )
-            .await
-            .map_err(|_| failed("failed"))?;
-            if stdout.len() > MAX_COMMAND_OUTPUT {
-                return Err(failed("printed more than a token"));
+    fn start(&self) -> CommandRun {
+        let argv = Arc::clone(&self.argv);
+        let state = Arc::clone(&self.state);
+        let task = tokio::spawn(async move {
+            let result = run_command(&argv).await.map(Arc::new);
+            let mut state = state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            state.running = None;
+            if let Ok(token) = &result {
+                state.cached = Some((Arc::clone(token), tokio::time::Instant::now()));
             }
-            child.wait().await.map_err(|_| failed("failed"))
-        })
-        .await;
-        let status = match outcome {
-            Ok(Ok(status)) => status,
-            Ok(Err(error)) => {
-                let _ = child.kill().await;
-                return Err(error);
-            }
-            Err(_) => {
-                let _ = child.kill().await;
-                return Err(failed("timed out"));
-            }
-        };
-        if !status.success() {
-            return Err(failed("failed"));
-        }
-        let token = std::str::from_utf8(&stdout)
-            .map(str::trim)
-            .map_err(|_| failed("printed something other than a token"))?;
-        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(failed("printed something other than a token"));
-        }
-        Ok(zeroize::Zeroizing::new(token.to_owned()))
+            result
+        });
+        futures_util::FutureExt::shared(futures_util::FutureExt::boxed(async move {
+            task.await
+                .unwrap_or_else(|_| Err("inference token command was interrupted".into()))
+        }))
     }
+}
+
+async fn run_command(argv: &[String]) -> Result<zeroize::Zeroizing<String>, String> {
+    let program = &argv[0];
+    let failed = |why: &str| {
+        format!("inference token command `{program}` {why}; run it in a terminal to see why")
+    };
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(&argv[1..])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        // A terminal client owns the screen; the command's messages would garble it.
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(true);
+    let mut child = command
+        .spawn()
+        .map_err(|_| failed("could not be started"))?;
+    let mut output = child
+        .stdout
+        .take()
+        .ok_or_else(|| failed("could not be started"))?;
+    // Sized for the limit up front so the buffer never reallocates and
+    // leaves an unzeroized copy of the token behind.
+    let mut stdout = zeroize::Zeroizing::new(Vec::with_capacity(MAX_COMMAND_OUTPUT + 1));
+    // One deadline covers reading and exit. Reading stops one byte past
+    // the limit, so a noisy command cannot grow Kit's memory.
+    let outcome = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        tokio::io::AsyncReadExt::read_to_end(
+            &mut tokio::io::AsyncReadExt::take(&mut output, MAX_COMMAND_OUTPUT as u64 + 1),
+            &mut stdout,
+        )
+        .await
+        .map_err(|_| failed("failed"))?;
+        if stdout.len() > MAX_COMMAND_OUTPUT {
+            return Err(failed("printed more than a token"));
+        }
+        child.wait().await.map_err(|_| failed("failed"))
+    })
+    .await;
+    let status = match outcome {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            let _ = child.kill().await;
+            return Err(error);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            return Err(failed("timed out"));
+        }
+    };
+    if !status.success() {
+        return Err(failed("failed"));
+    }
+    let token = std::str::from_utf8(&stdout)
+        .map(str::trim)
+        .map_err(|_| failed("printed something other than a token"))?;
+    if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(failed("printed something other than a token"));
+    }
+    Ok(zeroize::Zeroizing::new(token.to_owned()))
 }
 
 #[async_trait]
@@ -226,32 +260,35 @@ impl AuthenticationProvider for CommandAuthentication {
         &self,
         previous: Option<&AuthenticationAttempt>,
     ) -> Result<AuthenticationAttempt, HttpError> {
-        let mut cached = self.cached.lock().await;
-        let fresh = cached
-            .as_ref()
-            .filter(|(_, at)| at.elapsed() < COMMAND_TOKEN_REUSE)
-            .map(|(token, _)| token);
-        // A refusal asks the command again: the proxy refuses before any
-        // provider sees the request, so nothing billed is replayed. A
-        // refusal of an older token reuses the replacement another request
-        // already fetched.
-        let reuse = match (previous, fresh) {
-            (_, None) => false,
-            (None, Some(_)) => true,
-            (Some(refused), Some(token)) => !sent(refused, token),
+        let run = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let fresh = state
+                .cached
+                .as_ref()
+                .filter(|(_, at)| at.elapsed() < COMMAND_TOKEN_REUSE)
+                .map(|(token, _)| Arc::clone(token));
+            // A refusal asks the command again: the proxy refuses before any
+            // provider sees the request, so nothing billed is replayed. A
+            // refusal of an older token reuses the replacement another
+            // request already fetched.
+            match (previous, fresh) {
+                (None, Some(token)) => Ok(token),
+                (Some(refused), Some(token)) if !sent(refused, &token) => Ok(token),
+                _ => {
+                    // Forget the refused token first, so a failed refresh
+                    // cannot leave it cached for the next request.
+                    state.cached = None;
+                    Err(state.running.get_or_insert_with(|| self.start()).clone())
+                }
+            }
         };
-        if !reuse {
-            // Forget the refused token first, so a failed refresh cannot
-            // leave it cached for the next request.
-            *cached = None;
-            let token = self.run().await.map_err(HttpError::Other)?;
-            *cached = Some((token, tokio::time::Instant::now()));
-        }
-        let token = cached
-            .as_ref()
-            .map(|(token, _)| token.clone())
-            .ok_or_else(|| HttpError::Other("inference token is unavailable".into()))?;
-        drop(cached);
+        let token = match run {
+            Ok(token) => token,
+            Err(run) => run.await.map_err(HttpError::Other)?,
+        };
         Authentication::bearer(token.as_str())
             .authenticate(None)
             .await
@@ -428,6 +465,32 @@ mod tests {
         let late = auth.authenticate(Some(&first)).await.unwrap();
         assert_eq!(late.headers()["authorization"], "Bearer token-2");
         assert_eq!(runs(&log), 2);
+    }
+
+    #[tokio::test]
+    async fn a_caller_that_stops_waiting_does_not_cancel_the_command() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs");
+        let auth = command(&format!(
+            "echo run >> '{}'; sleep 0.3; echo slow-token",
+            log.display()
+        ));
+        // Two callers give up before the command finishes.
+        for _ in 0..2 {
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    auth.authenticate(None)
+                )
+                .await
+                .is_err()
+            );
+        }
+        // The one shared run finishes and its token is cached.
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+        let attempt = auth.authenticate(None).await.unwrap();
+        assert_eq!(attempt.headers()["authorization"], "Bearer slow-token");
+        assert_eq!(runs(&log), 1);
     }
 
     #[tokio::test]

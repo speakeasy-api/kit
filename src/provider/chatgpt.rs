@@ -59,8 +59,6 @@ const MAX_SERVER_DELAY: Duration = Duration::from_secs(10 * 60);
 const MAX_SUBSCRIPTION_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const MODEL_CATALOG_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL_CATALOG_BACKGROUND_TIMEOUT: Duration = Duration::from_secs(30);
-/// Covers a proxy's token command, which may take up to 30 seconds.
-const PROXY_CATALOG_AUTH_TIMEOUT: Duration = Duration::from_secs(35);
 const MODEL_CATALOG_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MODEL_CATALOG_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const LEGACY_CONTINUATION_METADATA: &str = "openai.subscription.v1";
@@ -276,17 +274,14 @@ impl OpenAiSubscriptionAdapter {
         Ok(self)
     }
 
-    /// `auth_timeout` bounds each token request and `timeout` each catalog
-    /// request.
     async fn catalog_through_proxy(
         &self,
         proxy: &Proxy,
-        auth_timeout: Duration,
         timeout: Duration,
     ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
         self.model_catalog
             .get_or_try_init(&proxy.binding, || async {
-                let attempt = authenticate_proxy(proxy, None, auth_timeout).await?;
+                let attempt = authenticate_proxy(proxy, None, timeout).await?;
                 match self
                     .catalog_client
                     .fetch_with(attempt.headers().clone(), timeout)
@@ -295,7 +290,7 @@ impl OpenAiSubscriptionAdapter {
                     // Like a refused response, a refused catalog request asks
                     // for a fresh token once.
                     Err(CatalogFetchError { refused: true, .. }) => {
-                        let retry = authenticate_proxy(proxy, Some(&attempt), auth_timeout).await?;
+                        let retry = authenticate_proxy(proxy, Some(&attempt), timeout).await?;
                         self.catalog_client
                             .fetch_with(retry.headers().clone(), timeout)
                             .await
@@ -311,17 +306,15 @@ impl OpenAiSubscriptionAdapter {
     /// discovery that is already initializing the shared cache.
     pub(crate) async fn model_catalog(&self) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
         if let Route::Proxy(proxy) = &self.route {
-            // A token command may take up to its own 30-second deadline, so
-            // the proxy's lookup is bounded per step instead of by the native
-            // five seconds: cancelling a cold command would only start it
-            // over on the next lookup.
-            return self
-                .catalog_through_proxy(
-                    proxy,
-                    PROXY_CATALOG_AUTH_TIMEOUT,
-                    MODEL_CATALOG_AUTH_TIMEOUT,
-                )
-                .await;
+            // Bounded like the native lookup, so session setup never waits
+            // on a slow token command. The command outlives this wait and
+            // caches its token, so a later lookup picks it up.
+            return tokio::time::timeout(
+                MODEL_CATALOG_AUTH_TIMEOUT,
+                self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT),
+            )
+            .await
+            .map_err(|_| LoopError::Provider("OpenAI model catalog lookup timed out".into()))?;
         }
         tokio::time::timeout(MODEL_CATALOG_AUTH_TIMEOUT, async {
             let credentials = load_credentials(
@@ -514,11 +507,7 @@ impl ContextWindowDiscovery {
             let mut delay = MODEL_CATALOG_RETRY_DELAY;
             loop {
                 match adapter
-                    .catalog_through_proxy(
-                        &proxy,
-                        PROXY_CATALOG_AUTH_TIMEOUT,
-                        MODEL_CATALOG_BACKGROUND_TIMEOUT,
-                    )
+                    .catalog_through_proxy(&proxy, MODEL_CATALOG_BACKGROUND_TIMEOUT)
                     .await
                 {
                     Ok(catalog) => {
