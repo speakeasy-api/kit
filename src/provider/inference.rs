@@ -562,12 +562,21 @@ mod tests {
                 started.display()
             ));
             // The caller stops waiting; the shared run stays in flight.
-            let _ = tokio::time::timeout(
-                std::time::Duration::from_millis(50),
-                auth.authenticate(None),
-            )
-            .await;
+            assert!(
+                tokio::time::timeout(
+                    std::time::Duration::from_millis(50),
+                    auth.authenticate(None),
+                )
+                .await
+                .is_err(),
+                "the command finished before shutdown"
+            );
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !started.exists() {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the command did not start"
+                );
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         });
