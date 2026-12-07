@@ -103,6 +103,7 @@ async fn secret_rotation_uses_client_credentials_and_preserves_parameters() {
             token,
             manager,
             acquired_at,
+            ..
         } = authenticate_manager(manager(issuer.clone()).await, &config(&path, false))
             .await
             .unwrap();
@@ -288,14 +289,15 @@ async fn machine_deadlines_distinguish_actual_expiry_from_refresh_buffer() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("secret");
     std::fs::write(&path, "test-secret").unwrap();
-    for (lifetime, acquired_at, expires_at, refresh_at) in [
-        (Some(0), 100, 100, 100),
-        (Some(1), 100, 101, 100),
-        (Some(30), 100, 130, 100),
-        (Some(31), 100, 131, 101),
-        (Some(3600), 100, 3700, 3670),
-        (None, 100, u64::MAX, u64::MAX),
-        (Some(60), u64::MAX - 10, u64::MAX, u64::MAX),
+    let received_at = Instant::now() + Duration::from_millis(950);
+    for (lifetime, acquired_at, refresh_at) in [
+        (Some(0), 100, 100),
+        (Some(1), 100, 100),
+        (Some(30), 100, 100),
+        (Some(31), 100, 101),
+        (Some(3600), 100, 3670),
+        (None, 100, u64::MAX),
+        (Some(60), u64::MAX - 10, u64::MAX),
     ] {
         let issuer = Arc::new(Issuer {
             forms: Mutex::new(Vec::new()),
@@ -306,8 +308,20 @@ async fn machine_deadlines_distinguish_actual_expiry_from_refresh_buffer() {
             authenticate_manager(manager(issuer).await, &config(&path, false))
                 .await
                 .unwrap();
-        let actual = deadlines(&manager, acquired_at).await.unwrap();
+        let actual = deadlines(&manager, acquired_at, received_at).await.unwrap();
+        let expires_at = lifetime.map(|seconds| received_at + Duration::from_secs(seconds));
         assert_eq!(actual.expires_at, expires_at, "lifetime {lifetime:?}");
+        if let Some(expires_at) = expires_at {
+            assert!(!actual.is_expired_at(expires_at - Duration::from_nanos(1)));
+            assert!(actual.is_expired_at(expires_at));
+        } else {
+            assert!(!actual.is_expired_at(received_at + Duration::from_secs(86400)));
+        }
+        if lifetime == Some(1) {
+            assert!(!actual.is_expired_at(received_at + Duration::from_millis(50)));
+            assert!(!actual.is_expired_at(received_at + Duration::from_millis(999)));
+            assert!(actual.is_expired_at(received_at + Duration::from_secs(1)));
+        }
         assert_eq!(actual.refresh_at, refresh_at, "lifetime {lifetime:?}");
         assert_eq!(expiry(&manager, acquired_at).await.unwrap(), refresh_at);
     }
@@ -371,17 +385,23 @@ async fn acquisition_receipt_excludes_discovery_delay_and_renews_after_actual_ex
                 while now() <= held_at {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
-                let released_at = now();
+                let released_at = (now(), Instant::now());
                 gate.release.notify_one();
                 released_at
             });
         let first = first.unwrap();
         assert_eq!(first.token, "test-access");
-        assert!(first.acquired_at >= released_at);
-        let first_deadlines = deadlines(&first.manager, first.acquired_at).await.unwrap();
-        assert_eq!(first_deadlines.expires_at, first.acquired_at + 1);
+        assert!(first.acquired_at >= released_at.0);
+        assert!(first.received_at >= released_at.1);
+        let first_deadlines = deadlines(&first.manager, first.acquired_at, first.received_at)
+            .await
+            .unwrap();
+        assert_eq!(
+            first_deadlines.expires_at,
+            Some(first.received_at + Duration::from_secs(1))
+        );
 
-        while now() < first_deadlines.expires_at {
+        while !first_deadlines.is_expired_at(Instant::now()) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // Successful reacquisition through the same issuer HTTP boundary. This
@@ -390,11 +410,14 @@ async fn acquisition_receipt_excludes_discovery_delay_and_renews_after_actual_ex
             .await
             .unwrap();
         assert_eq!(second.token, "test-access");
-        assert!(second.acquired_at >= first_deadlines.expires_at);
-        let second_deadlines = deadlines(&second.manager, second.acquired_at)
+        assert!(first_deadlines.is_expired_at(second.received_at));
+        let second_deadlines = deadlines(&second.manager, second.acquired_at, second.received_at)
             .await
             .unwrap();
-        assert_eq!(second_deadlines.expires_at, second.acquired_at + 1);
+        assert_eq!(
+            second_deadlines.expires_at,
+            Some(second.received_at + Duration::from_secs(1))
+        );
         assert!(second_deadlines.expires_at > first_deadlines.expires_at);
         let forms = issuer.forms.lock().unwrap();
         assert_eq!(forms.len(), 2);

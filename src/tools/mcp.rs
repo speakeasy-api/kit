@@ -107,6 +107,42 @@ struct StagedInitialization {
     restores: Vec<(String, InitializationRestore)>,
 }
 
+impl StagedInitialization {
+    /// Split at backend admission, retaining expired machine owners for retry.
+    /// Anonymous, static, errors and fresh machines remain one ready batch.
+    fn take_ready(
+        &mut self,
+        records: &mut Vec<(String, ServerRecord)>,
+        now: std::time::Instant,
+    ) -> (Vec<(String, ServerRecord)>, Self) {
+        let expired = self
+            .machine_deadlines
+            .iter()
+            .filter(|(_, deadline)| deadline.is_expired_at(now))
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>();
+        let (waiting_records, ready_records) = std::mem::take(records)
+            .into_iter()
+            .partition(|(name, _)| expired.contains(name));
+        *records = waiting_records;
+        let (waiting, restores) = std::mem::take(&mut self.restores)
+            .into_iter()
+            .partition(|(name, _)| expired.contains(name));
+        self.restores = waiting;
+        let (waiting, machine_deadlines) = std::mem::take(&mut self.machine_deadlines)
+            .into_iter()
+            .partition(|(name, _)| expired.contains(name));
+        self.machine_deadlines = waiting;
+        (
+            ready_records,
+            Self {
+                restores,
+                machine_deadlines,
+            },
+        )
+    }
+}
+
 struct StagedSavedInitialization {
     records: Vec<(String, ServerRecord)>,
     restores: Vec<(String, InitializationRestore)>,
@@ -117,9 +153,9 @@ struct StagedSavedInitialization {
     restaging_required: bool,
 }
 
-enum SavedInitializationAdmission<'a> {
-    Retry(Vec<(String, Option<String>)>),
-    Ready(tokio::sync::MutexGuard<'a, McpServerManager>),
+struct SavedInitializationAdmission<'a> {
+    manager: tokio::sync::MutexGuard<'a, McpServerManager>,
+    stale: Vec<(String, Option<String>)>,
 }
 
 type EventRoutes = Arc<std::sync::Mutex<BTreeMap<String, (u64, mpsc::UnboundedSender<McpEvent>)>>>;
@@ -2727,8 +2763,9 @@ impl McpRuntime {
 
     /// Connects every named server that is still `Uninitialized`: stored
     /// OAuth credentials are restored serially (aliases may share rotating
-    /// tokens). Saved-token connections settle as one revalidated batch; anonymous
-    /// connections settle outside the transaction. Never starts interactive authorization.
+    /// tokens). Ready entries settle together after saved-token revalidation;
+    /// stale entries retry only after that batch, outside store/backend guards.
+    /// Never starts interactive authorization.
     async fn initialize_servers(&self, names: &[String]) -> Result<(), String> {
         self.ensure_healthy()?;
         refresh::start(&self.inner);
@@ -2796,8 +2833,15 @@ impl McpRuntime {
             // repeating rmcp's proactive refresh for short-lived credentials.
             // Preserve first-seen order: scope-specific identities can share a
             // legacy key whose migration has order-dependent deletion effects.
+            let initial = independent.is_some();
             let stage_saved = async {
                 for identity in &identity_order {
+                    // Retry one identity only after every already-staged machine
+                    // has had an admission opportunity. New tokens must not sit
+                    // behind unrelated rediscovery or credential churn.
+                    if !initial && !anonymous.restores.is_empty() {
+                        break;
+                    }
                     let Some(records) = pending.remove(identity) else {
                         continue;
                     };
@@ -2979,6 +3023,9 @@ impl McpRuntime {
                             }
                         }
                     }
+                    if !initial {
+                        break;
+                    }
                 }
             };
             if let Some(independent) = independent.take() {
@@ -2989,12 +3036,11 @@ impl McpRuntime {
             } else {
                 stage_saved.await;
             }
-            self.restage_expired_machines(&other_records, &mut anonymous, &mut machine_retried)
-                .await;
             let admitted = if saved.is_empty() {
-                Ok(SavedInitializationAdmission::Ready(
-                    self.inner.manager.lock().await,
-                ))
+                Ok(SavedInitializationAdmission {
+                    manager: self.inner.manager.lock().await,
+                    stale: Vec::new(),
+                })
             } else {
                 self.with_credential_manager(|manager| async {
                     let mut stale = Vec::new();
@@ -3027,68 +3073,18 @@ impl McpRuntime {
                             stale.push((identity.clone(), None));
                         }
                     }
-                    if !stale.is_empty() {
-                        return Ok(SavedInitializationAdmission::Retry(stale));
-                    }
                     // Admission is the cross-process boundary. Preserve local
                     // backend ownership, but release the store transaction before
                     // peer-controlled handshakes. A later clear fences saved
                     // credentials without cancelling this admitted connection.
-                    Ok::<_, String>(SavedInitializationAdmission::Ready(manager))
+                    Ok::<_, String>(SavedInitializationAdmission { manager, stale })
                 })
                 .await
                 .map_err(|error| error.to_string())
                 .and_then(|result| result)
             };
-            match admitted {
-                Ok(SavedInitializationAdmission::Ready(manager)) => {
-                    // Backend wait (and saved-store validation) can age a machine
-                    // token. Drop admission before reacquiring over the network.
-                    if anonymous
-                        .machine_deadlines
-                        .values()
-                        .any(|deadline| deadline.expires_at <= machine::now())
-                    {
-                        drop(manager);
-                        continue;
-                    }
-                    let mut records = std::mem::take(&mut anonymous_records);
-                    let mut restores = std::mem::take(&mut anonymous.restores);
-                    for (_, entry) in std::mem::take(&mut saved) {
-                        records.extend(entry.records);
-                        restores.extend(entry.restores);
-                    }
-                    self.publish_initialization(
-                        records,
-                        StagedInitialization {
-                            machine_deadlines: std::mem::take(&mut anonymous.machine_deadlines),
-                            restores,
-                        },
-                        Some(manager),
-                    )
-                    .await?;
-                    break;
-                }
-                Ok(SavedInitializationAdmission::Retry(stale)) => {
-                    // Restage only changed identities outside the backend. An
-                    // external writer can keep a group from converging; bound
-                    // that identity without discarding unrelated saved groups.
-                    for (identity, error) in stale {
-                        if let Some(entry) = saved.remove(&identity) {
-                            let error = error.or_else(|| (!retried.insert(identity.clone())).then(||
-                                "OAuth credentials changed or expired repeatedly before backend admission".to_owned()
-                            ));
-                            if let Some(error) = error {
-                                for (name, record) in entry.records {
-                                    anonymous_records.push((name.clone(), record));
-                                    anonymous.restores.push((name, Some(Err(error.clone()))));
-                                }
-                            } else {
-                                pending.insert(identity, entry.records);
-                            }
-                        }
-                    }
-                }
+            let SavedInitializationAdmission { manager, stale } = match admitted {
+                Ok(admitted) => admitted,
                 Err(error) => {
                     self.ensure_healthy()?;
                     for (_, entry) in std::mem::take(&mut saved) {
@@ -3097,10 +3093,51 @@ impl McpRuntime {
                             anonymous.restores.push((name, Some(Err(error.clone()))));
                         }
                     }
-                    // Retry admission without the failed saved groups; independent
-                    // peers still get freshness validation and one settled batch.
+                    // Store failure must not block independent transports.
+                    SavedInitializationAdmission {
+                        manager: self.inner.manager.lock().await,
+                        stale: Vec::new(),
+                    }
+                }
+            };
+            // Defer only invalid saved identities, preserving the admission
+            // fence of every ready sibling while local backend ownership is held.
+            for (identity, error) in stale {
+                if let Some(entry) = saved.remove(&identity) {
+                    let error = error.or_else(|| (!retried.insert(identity.clone())).then(||
+                        "OAuth credentials changed or expired repeatedly before backend admission".to_owned()
+                    ));
+                    if let Some(error) = error {
+                        for (name, record) in entry.records {
+                            anonymous_records.push((name.clone(), record));
+                            anonymous.restores.push((name, Some(Err(error.clone()))));
+                        }
+                    } else {
+                        pending.insert(identity, entry.records);
+                    }
                 }
             }
+            let (mut ready_records, mut ready) =
+                anonymous.take_ready(&mut anonymous_records, std::time::Instant::now());
+            for (_, entry) in std::mem::take(&mut saved) {
+                ready_records.extend(entry.records);
+                ready.restores.extend(entry.restores);
+            }
+            // All ready transport types start together. Never reacquire a stale
+            // sibling while a valid token is waiting for its first handshake.
+            if ready_records.is_empty() {
+                drop(manager);
+            } else {
+                self.publish_initialization(ready_records, ready, Some(manager))
+                    .await?;
+            }
+            if pending.is_empty() && anonymous_records.is_empty() {
+                break;
+            }
+            // Retry one expired machine at a time, then immediately offer its
+            // result for admission. Another retry cannot consume its lifetime.
+            self.restage_expired_machines(&other_records, &mut anonymous, &mut machine_retried)
+                .await;
         }
         Ok(())
     }
@@ -3122,8 +3159,12 @@ impl McpRuntime {
                             let acquired = async {
                                 let acquired = machine::authenticate(resource, config).await?;
                                 deadline = Some(
-                                    machine::deadlines(&acquired.manager, acquired.acquired_at)
-                                        .await?,
+                                    machine::deadlines(
+                                        &acquired.manager,
+                                        acquired.acquired_at,
+                                        acquired.received_at,
+                                    )
+                                    .await?,
                                 );
                                 Ok(Some((acquired.token, acquired.manager)))
                             }
@@ -3154,8 +3195,9 @@ impl McpRuntime {
         }
     }
 
-    /// Reacquire outside both backend and credential guards. Bound churn per
-    /// machine, never discard healthy siblings or restart interactive identities.
+    /// Reacquire one expired machine outside both backend and credential guards,
+    /// then allow admission before retrying another. Bound churn per machine;
+    /// never discard healthy siblings or restart interactive identities.
     async fn restage_expired_machines(
         &self,
         records: &[(String, ServerRecord)],
@@ -3165,7 +3207,8 @@ impl McpRuntime {
         let expired = staged
             .machine_deadlines
             .iter()
-            .filter(|(_, deadline)| deadline.expires_at <= machine::now())
+            .filter(|(_, deadline)| deadline.is_expired_at(std::time::Instant::now()))
+            .take(1)
             .map(|(name, _)| name.clone())
             .collect::<BTreeSet<_>>();
         let mut retry = Vec::new();

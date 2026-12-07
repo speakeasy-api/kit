@@ -1,5 +1,6 @@
 //! Non-interactive credentials never enter the persistent interactive OAuth store.
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use rmcp::transport::auth::{AuthorizationManager, ClientCredentialsConfig, JwtSigningAlgorithm};
 use serde::Deserialize;
@@ -156,6 +157,7 @@ pub struct Acquisition {
     pub token: String,
     pub manager: AuthorizationManager,
     pub acquired_at: u64,
+    pub received_at: Instant,
 }
 
 pub async fn authenticate(url: &str, config: &Config) -> Result<Acquisition, String> {
@@ -236,6 +238,7 @@ async fn authenticate_manager(
         .map_err(|_| "machine OAuth token exchange failed")?;
     // Match the token receipt clock, excluding metadata discovery and worker
     // queueing from the lifetime of a freshly issued credential.
+    let received_at = Instant::now();
     let acquired_at = now();
     // Do not call get_access_token: it may choose refresh_token for short-lived
     // tokens. Machine sessions always reacquire with client_credentials.
@@ -252,6 +255,7 @@ async fn authenticate_manager(
         token: token.access_token,
         manager,
         acquired_at,
+        received_at,
     })
 }
 
@@ -262,12 +266,20 @@ pub struct Token {
 }
 
 pub struct Deadlines {
-    pub expires_at: u64,
+    pub expires_at: Option<Instant>,
     pub refresh_at: u64,
 }
 
+impl Deadlines {
+    pub fn is_expired_at(&self, now: Instant) -> bool {
+        self.expires_at.is_some_and(|expires_at| expires_at <= now)
+    }
+}
+
 pub async fn expiry(manager: &AuthorizationManager, acquired_at: u64) -> Result<u64, String> {
-    Ok(deadlines(manager, acquired_at).await?.refresh_at)
+    Ok(deadlines(manager, acquired_at, Instant::now())
+        .await?
+        .refresh_at)
 }
 
 /// Admission uses actual expiry, not the proactive refresh buffer: a freshly
@@ -275,6 +287,7 @@ pub async fn expiry(manager: &AuthorizationManager, acquired_at: u64) -> Result<
 pub async fn deadlines(
     manager: &AuthorizationManager,
     acquired_at: u64,
+    received_at: Instant,
 ) -> Result<Deadlines, String> {
     let (_, token) = manager
         .get_credentials()
@@ -287,8 +300,12 @@ pub async fn deadlines(
     Ok(Deadlines {
         expires_at: token
             .expires_in
-            .map(|seconds| acquired_at.saturating_add(seconds))
-            .unwrap_or(u64::MAX),
+            .map(|seconds| {
+                received_at
+                    .checked_add(Duration::from_secs(seconds))
+                    .ok_or("machine OAuth token lifetime exceeds supported clock range")
+            })
+            .transpose()?,
         refresh_at: token
             .expires_in
             .map(|seconds| acquired_at.saturating_add(seconds.saturating_sub(30)))

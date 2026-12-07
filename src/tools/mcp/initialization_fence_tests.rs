@@ -336,6 +336,128 @@ async fn mixed_login_peers_initialize_concurrently(other_kind: &str) {
 }
 
 #[tokio::test]
+async fn ready_saved_and_static_peers_initialize_before_stale_saved_retry() {
+    ready_peers_initialize_before_stale_saved_retry("static").await;
+}
+
+#[tokio::test]
+async fn ready_saved_and_anonymous_peers_initialize_before_stale_saved_retry() {
+    ready_peers_initialize_before_stale_saved_retry("anonymous").await;
+}
+
+async fn ready_peers_initialize_before_stale_saved_retry(other_kind: &str) {
+    // The timeout only detects deadlock; all ordering comes from real peer
+    // requests, the backend lock, and the credential-store transaction.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        let mut config = serde_json::Map::new();
+        let mut ready = Vec::new();
+        for name in ["ready-saved", "ready-other"] {
+            let (entered_tx, entered_rx) = oneshot::channel();
+            let (release_tx, release_rx) = oneshot::channel();
+            let (requests_tx, requests_rx) = mpsc::unbounded_channel();
+            let (base, server) = gated_peer(None, Some((entered_tx, release_rx)), vec![], requests_tx).await;
+            let mut record = json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}});
+            if name == "ready-saved" {
+                storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"))
+                    .save(&saved_token("healthy-access")).unwrap();
+            } else if other_kind == "static" {
+                record.as_object_mut().unwrap().remove("auth");
+                record["headers"] = json!({"Authorization":"Bearer static-access"});
+            }
+            config.insert(name.into(), record);
+            ready.push((name, entered_rx, release_tx, requests_rx, server));
+        }
+        let (initial_tx, initial_rx) = oneshot::channel();
+        let (release_initial_tx, release_initial_rx) = oneshot::channel();
+        let (retry_tx, mut retry_rx) = oneshot::channel();
+        let (release_retry_tx, release_retry_rx) = oneshot::channel();
+        let (stale_requests_tx, mut stale_requests_rx) = mpsc::unbounded_channel();
+        let (stale_base, stale_server) = gated_peer(None, None, vec![
+            ((initial_tx, release_initial_rx), 3600, "staged-access"),
+            ((retry_tx, release_retry_rx), 3600, "retried-access"),
+        ], stale_requests_tx).await;
+        config.insert("stale".into(), json!({"url":format!("{stale_base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}}));
+        let entry = storage.entry("mcp-oauth", &format!("{stale_base}/mcp\0kit-client\0\0[]"));
+        let mut expired: rmcp::transport::auth::StoredCredentials = serde_json::from_slice(&saved_token("initial-expired-access")).unwrap();
+        expired.token_received_at = Some(0);
+        entry.save(&serde_json::to_vec(&expired).unwrap()).unwrap();
+        std::fs::write(&path, json!({"mcpServers":config}).to_string()).unwrap();
+        let runtime = connect_with_initialization(Some(path.as_path()), &[], true, storage.clone(), false).await.unwrap();
+        let backend = runtime.inner.manager.lock().await;
+        let initializer = tokio::spawn({
+            let runtime = runtime.clone();
+            // Stage the healthy saved identity before the stale identity.
+            async move { runtime.initialize_servers(&["ready-saved".into(), "ready-other".into(), "stale".into()]).await }
+        });
+        initial_rx.await.unwrap();
+        release_initial_tx.send(()).unwrap();
+        {
+            // Initial refresh holds this transaction through snapshot capture.
+            // Replace its result only after staging, while admission is blocked.
+            let _transaction = storage.lock_refresh().await.unwrap();
+            let mut replacement: rmcp::transport::auth::StoredCredentials = serde_json::from_slice(&saved_token("replacement-expired-access")).unwrap();
+            replacement.token_received_at = Some(0);
+            entry.save(&serde_json::to_vec(&replacement).unwrap()).unwrap();
+        }
+        assert!(stale_requests_rx.try_recv().is_err());
+        for (_, _, _, requests, _) in &mut ready {
+            assert!(requests.try_recv().is_err(), "backend must still be blocked");
+        }
+        drop(backend);
+        tokio::select! {
+            biased;
+            _ = &mut retry_rx => panic!("stale saved retry preempted the ready initialize batch"),
+            _ = async {
+                for (_, entered, _, _, _) in &mut ready {
+                    entered.await.unwrap();
+                }
+            } => {}
+        }
+        // Neither ready peer has answered initialize yet: reaching both gates
+        // proves concurrent admission, not merely eventual connection.
+        assert!(matches!(retry_rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)));
+        let mut servers = Vec::new();
+        for (name, _, release, mut requests, server) in ready {
+            let expected = if name == "ready-saved" {
+                Some("Bearer healthy-access".to_owned())
+            } else if other_kind == "static" {
+                Some("Bearer static-access".to_owned())
+            } else {
+                None
+            };
+            assert_eq!(requests.try_recv().unwrap(), expected);
+            release.send(()).unwrap();
+            servers.push((name, expected, requests, server));
+        }
+        retry_rx.await.unwrap();
+        for (name, _, _, _) in &servers {
+            assert!(matches!(runtime.inner.servers.read().await[*name].status, ServerStatus::Connected));
+        }
+        assert!(stale_requests_rx.try_recv().is_err(), "stale snapshot must not reach MCP");
+        release_retry_tx.send(()).unwrap();
+        initializer.await.unwrap().unwrap();
+        for (name, expected, mut requests, server) in servers {
+            while let Ok(authorization) = requests.try_recv() {
+                assert_eq!(authorization, expected);
+            }
+            assert!(matches!(runtime.inner.servers.read().await[name].status, ServerStatus::Connected));
+            server.abort();
+        }
+        let mut observed = Vec::new();
+        while let Ok(authorization) = stale_requests_rx.try_recv() {
+            observed.push(authorization);
+        }
+        assert!(!observed.is_empty());
+        assert!(observed.iter().all(|authorization| authorization.as_deref() == Some("Bearer retried-access")));
+        assert!(matches!(runtime.inner.servers.read().await["stale"].status, ServerStatus::Connected));
+        stale_server.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn staged_token_aging_during_backend_wait_refreshes_outside_backend() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (discovery_tx, discovery_rx) = oneshot::channel();
