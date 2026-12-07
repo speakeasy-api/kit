@@ -2,6 +2,7 @@
 use std::{
     collections::BTreeMap,
     path::PathBuf,
+    process::Stdio,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -12,6 +13,9 @@ use zeroize::Zeroizing;
 
 const MAX_BYTES: usize = 8192;
 const TIMEOUT: Duration = Duration::from_secs(15);
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_COMMAND_ARGS: usize = 64;
+const MAX_COMMAND_ARG_BYTES: usize = 4096;
 
 #[cfg(test)]
 mod tests;
@@ -60,7 +64,13 @@ pub enum EndpointMode {
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Config {
+    /// A deployment-projected assertion, reopened for every exchange.
+    #[serde(default)]
     pub token_file: PathBuf,
+    /// An executable and its arguments, run for every exchange. Its standard
+    /// output is one fresh assertion. Exactly one source must be configured.
+    #[serde(default)]
+    pub token_command: Vec<String>,
     #[serde(default)]
     pub expected_issuer: String,
     pub token_endpoint: String,
@@ -80,8 +90,28 @@ pub struct Config {
 
 impl Config {
     pub fn validate(&self) -> Result<(), String> {
-        if !self.token_file.is_absolute() {
-            return Err("workload tokenFile must be an absolute path".into());
+        match (
+            self.token_file.as_os_str().is_empty(),
+            self.token_command.is_empty(),
+        ) {
+            (false, false) => {
+                return Err("configure either workload tokenFile or tokenCommand, not both".into());
+            }
+            (true, true) => return Err("workload tokenFile or tokenCommand is required".into()),
+            (false, true) if !self.token_file.is_absolute() => {
+                return Err("workload tokenFile must be an absolute path".into());
+            }
+            (true, false)
+                if !std::path::Path::new(&self.token_command[0]).is_absolute()
+                    || self.token_command.len() > MAX_COMMAND_ARGS
+                    || self
+                        .token_command
+                        .iter()
+                        .any(|arg| arg.len() > MAX_COMMAND_ARG_BYTES || arg.contains('\0')) =>
+            {
+                return Err("workload tokenCommand must be an absolute executable path followed by at most 63 bounded arguments".into());
+            }
+            _ => {}
         }
         let endpoint = https_url(&self.token_endpoint)?;
         if self.endpoint_mode == EndpointMode::Discovery {
@@ -258,7 +288,12 @@ impl Session {
         } else {
             MAX_BYTES
         };
-        let assertion = read_assertion_bounded(&self.config.token_file, limit).await?;
+        let assertion = if self.config.token_command.is_empty() {
+            read_assertion_bounded(&self.config.token_file, limit).await?
+        } else {
+            // A fresh assertion per exchange, for issuers that accept each once.
+            run_assertion_command(&self.config.token_command, limit).await?
+        };
         let mut form = Vec::new();
         match self.config.grant {
             Grant::JwtBearer => {
@@ -449,10 +484,55 @@ async fn read_assertion_bounded(
         .read_to_end(&mut bytes)
         .await
         .map_err(|_| "could not read workload token file")?;
+    parse_assertion(&bytes, limit)
+}
+
+/// Runs the configured command like any other Kit subprocess: inherited
+/// environment, no shell, null stdin, discarded stderr. Stopped on timeout or
+/// when the acquisition is dropped.
+async fn run_assertion_command(argv: &[String], limit: usize) -> Result<Zeroizing<String>, String> {
+    let mut child = tokio::process::Command::new(&argv[0])
+        .args(&argv[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| "could not start workload token command")?;
+    let Some(stdout) = child.stdout.take() else {
+        return Err("could not start workload token command".into());
+    };
+    let mut bytes = Zeroizing::new(Vec::new());
+    let status = tokio::time::timeout(COMMAND_TIMEOUT, async {
+        stdout
+            .take((limit + 1) as u64)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|_| "could not read workload token command output")?;
+        if bytes.len() > limit {
+            return Err("workload assertion exceeds size limit");
+        }
+        child
+            .wait()
+            .await
+            .map_err(|_| "workload token command failed")
+    })
+    .await
+    .map_err(|_| "workload token command timed out")??;
+    if !status.success() {
+        return Err(match status.code() {
+            Some(code) => format!("workload token command exited with status {code}"),
+            None => "workload token command was terminated".into(),
+        });
+    }
+    parse_assertion(&bytes, limit)
+}
+
+fn parse_assertion(bytes: &[u8], limit: usize) -> Result<Zeroizing<String>, String> {
     if bytes.len() > limit {
         return Err("workload assertion exceeds size limit".into());
     }
-    let value = std::str::from_utf8(&bytes)
+    let value = std::str::from_utf8(bytes)
         .map_err(|_| "invalid workload assertion")?
         .trim_end_matches(['\r', '\n']);
     // Syntax only. Claims are never decoded or treated as authorization.

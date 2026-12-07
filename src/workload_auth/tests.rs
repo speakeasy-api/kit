@@ -199,3 +199,106 @@ fn explicit_configuration_and_extensions_are_strict() {
         .insert("custom".into(), "x".repeat(1025));
     assert!(candidate.validate().is_err());
 }
+
+#[test]
+fn token_command_is_an_exclusive_absolute_source() {
+    let mut candidate = config();
+    candidate.token_command = vec!["/usr/bin/true".into()];
+    assert!(candidate.validate().is_err(), "both sources configured");
+    candidate.token_file = PathBuf::new();
+    assert!(candidate.validate().is_ok());
+    candidate.token_command = vec![];
+    assert!(candidate.validate().is_err(), "no source configured");
+    for argv in [
+        vec!["mint".to_string()],
+        vec!["/bin/mint".into(), "nul\0".into()],
+        vec!["/bin/mint".into(), "a".repeat(MAX_COMMAND_ARG_BYTES + 1)],
+        std::iter::repeat_n("/bin/mint".to_string(), MAX_COMMAND_ARGS + 1).collect(),
+    ] {
+        candidate.token_command = argv;
+        assert!(candidate.validate().is_err());
+    }
+}
+
+#[cfg(unix)]
+mod command {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Paths reach the script as quoted arguments, never interpolated source.
+    fn script(dir: &std::path::Path, body: &str, args: &[&std::path::Path]) -> Vec<String> {
+        let path = dir.join("mint");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::iter::once(path.as_path())
+            .chain(args.iter().copied())
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn runs_for_every_assertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("assertion count");
+        let argv = script(
+            dir.path(),
+            "n=$(($(cat \"$1\" 2>/dev/null || echo 0) + 1)); echo $n > \"$1\"\nprintf 'h.p%s.s\\n' \"$n\"",
+            &[&counter],
+        );
+        assert_eq!(
+            run_assertion_command(&argv, MAX_BYTES)
+                .await
+                .unwrap()
+                .as_str(),
+            "h.p1.s"
+        );
+        assert_eq!(
+            run_assertion_command(&argv, MAX_BYTES)
+                .await
+                .unwrap()
+                .as_str(),
+            "h.p2.s"
+        );
+    }
+
+    #[tokio::test]
+    async fn failures_are_reported_without_output() {
+        let dir = tempfile::tempdir().unwrap();
+        for (body, expected) in [
+            (
+                "echo secret.token.value; exit 3",
+                "workload token command exited with status 3",
+            ),
+            ("echo not-a-jwt", "invalid workload assertion"),
+            ("printf ''", "invalid workload assertion"),
+            (
+                "head -c 20000 /dev/zero | tr '\\0' a",
+                "workload assertion exceeds size limit",
+            ),
+        ] {
+            let argv = script(dir.path(), body, &[]);
+            assert_eq!(
+                run_assertion_command(&argv, MAX_BYTES).await.err().unwrap(),
+                expected
+            );
+        }
+        let missing = vec![dir.path().join("absent").to_string_lossy().into_owned()];
+        assert_eq!(
+            run_assertion_command(&missing, MAX_BYTES)
+                .await
+                .err()
+                .unwrap(),
+            "could not start workload token command"
+        );
+    }
+
+    #[tokio::test]
+    async fn slow_commands_time_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let argv = script(dir.path(), "exec sleep 30", &[]);
+        assert_eq!(
+            run_assertion_command(&argv, MAX_BYTES).await.err().unwrap(),
+            "workload token command timed out"
+        );
+    }
+}

@@ -9,7 +9,7 @@ Use `kit config set mcp_config ~/.kit/mcp.json` to select the global MCP file, `
 ## Use a deployment-provided workload assertion
 
 Configure a trusted server with `auth.type: "workload_identity"` to exchange a
-mounted JWT without browser login, client registration, or a client secret:
+mounted or command-issued JWT without browser login, client registration, or a client secret:
 
 ```json
 {
@@ -47,6 +47,55 @@ For deployments without discovery, set `endpointMode: "explicit"`, omit
 This URL cannot contain credentials, a query, or a fragment. This explicitly
 trusts the operator-selected endpoint without metadata verification. The token
 file limit is 16 KiB in explicit mode; discovery retains its 8 KiB limit.
+
+### Request a fresh assertion with a command
+
+Some platforms issue identity tokens on request instead of projecting a file:
+GitHub Actions, cloud metadata services, and similar job runners. Configure
+`tokenCommand` instead of `tokenFile` for these. Kit runs the command for every
+exchange, including renewals, each MCP server or provider, and built-in
+subagents, so each exchange presents an assertion that has not been used before.
+Single-use assertions, such as issuers that reject a repeated `jti`, work without
+an external rotation loop.
+
+`tokenCommand` is an argument array: an absolute executable path followed by at
+most 63 arguments. Kit runs it directly, never through a shell, with no standard
+input and a 10-second limit. Standard output must be one JWT, subject to the same size limit as `tokenFile`; trailing
+newlines are trimmed and standard error is discarded. A non-zero exit, timeout, or
+malformed output stops the exchange without falling back to another credential.
+Configure exactly one of `tokenFile` and `tokenCommand`.
+
+The command runs like any other Kit subprocess: it inherits Kit's environment,
+so a GitHub Actions job's `ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` reach it without extra configuration. Kit's
+tools inherit the same environment, so treat anything the command can request
+as available to the agent's tools too. Kit does not track processes the command
+starts; on timeout it stops only the command.
+
+For example, in a GitHub Actions job with `permissions: id-token: write`:
+
+```sh
+#!/bin/sh
+# /opt/identity/github-oidc-token: prints one GitHub OIDC token for audience $1.
+set -eu
+: "${ACTIONS_ID_TOKEN_REQUEST_URL:?}" "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:?}"
+response=$(mktemp)
+trap 'rm -f "$response"' EXIT
+curl -fsS --get --max-time 4 \
+  -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+  --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
+jq -er .value "$response"
+```
+
+```json
+"auth": {
+  "type": "workload_identity",
+  "tokenCommand": ["/opt/identity/github-oidc-token", "https://auth.example.com/tenant"],
+  "endpointMode": "explicit",
+  "tokenEndpoint": "https://auth.example.com/tenant/token",
+  "resource": "https://service.example.com/mcp"
+}
+```
 
 Both grants accept optional `audience`, `scope`, and an `extensions` object for
 non-secret deployment parameters, for example `{"project_id":"example"}`.

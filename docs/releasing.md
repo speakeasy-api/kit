@@ -24,7 +24,11 @@ After every required build succeeds, the workflow atomically advances `main` to 
 release commit and creates the release tag. If `main` advances while the workflow is
 running, the release stops without updating either ref and must be run again. A
 rerun of the failed jobs resumes publication when the release commit and tag were
-pushed but a later publishing step failed.
+pushed but a later publishing step failed. If Verify says that the candidate
+predates workload token commands, rerun the failed publishing jobs in the original
+release workflow run shown in the error. That run already generated release notes
+before pushing the tag. If its legacy Slack announcement cannot authenticate,
+verify whether Slack received the message before announcing manually.
 
 The atomic push authenticates with the repository's write-enabled `kit-release`
 deploy key. Add **Deploy keys** to the `main` ruleset bypass list and store that
@@ -33,57 +37,119 @@ default `GITHUB_TOKEN` cannot bypass the pull-request and status-check rules.
 
 The newly built Linux Kit CLI reviews every change since the previous release and
 writes the GitHub release notes before the workflow attaches the archives and
-checksums. Configure the repository Actions secret `OPENROUTER_API_KEY` for this
-step. Kit uses the `release-notes` skill with the `openai/gpt-5.6-terra` OpenRouter model.
+checksums. Kit uses the `release-notes` skill with the `RELEASE_NOTES_MODEL` model
+through Speakeasy inference.
+
+## Speakeasy workload identity
+
+The `release-notes` and `announce-release` jobs store no inference or MCP
+credentials. Each job runs in its own GitHub environment with `id-token: write`
+and authenticates to Speakeasy with the job's GitHub OIDC token:
+
+| Job | GitHub environment | Upstream Slack credential |
+| --- | --- | --- |
+| `release-notes` | `kit-release-notes` | None chosen; the job uses inference only. |
+| `announce-release` | `kit-release` | The shared Slack bot credential. |
+
+Each job writes a small `github-oidc-token` script and a Kit configuration that
+names it as the workload `tokenCommand` for inference and, in the announcement,
+for the Slack MCP server. Kit runs the script for every exchange (inference, MCP,
+renewals and built-in subagents), so each exchange presents an unused GitHub
+token. Speakeasy accepts each GitHub token only once, and GitHub tokens expire
+after about five minutes, so a token saved once at job start would not work.
+
+Kit and its tools run with the job's GitHub OIDC request credentials
+(`ACTIONS_ID_TOKEN_REQUEST_URL` and `_TOKEN`) in their environment, as any step
+of a job with `id-token: write` does. A tool, including one steered by a prompt
+injection, can therefore request GitHub tokens for this job's subject until the
+job ends. Speakeasy admits that subject only as the Kit release agent, so this
+grants nothing beyond the access the job already has. Keeping the credentials
+from Kit's tools would require running Kit as a separate OS user, which this
+workflow does not do. The script, configuration, and responses live in a private
+runner temporary directory and are never uploaded.
+
+### Speakeasy setup
+
+1. Attach the Slack MCP server to a shared authorization server and give it a
+   hosted address. Note the shared server's issuer URL
+   (`https://<host>/oauth/usi/<id>`).
+2. Create an agent identity with `inference:execute` on the project and
+   `mcp:connect` on the Slack MCP server. The agent's owner also needs
+   `inference:execute`.
+3. Trust GitHub Actions (`https://token.actions.githubusercontent.com`) and admit
+   two exact subjects for the agent:
+   `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release-notes`
+   and
+   `repo:speakeasy-api@<owner-id>/kit@<repository-id>:environment:kit-release`.
+   The repository uses immutable subject IDs, so the owner and repository names
+   carry their numeric IDs. Admit each rule on the same tier as the trust entry
+   that the MCP server and inference project resolve.
+4. On the Slack MCP server, under the apps that sign in without a browser, choose
+   the shared Slack credential for the `kit-release` subject only.
+
+### Slack credential prerequisites
+
+Both jobs read commit messages and diffs, so a prompt injection in merged history
+can reach the announcement job's Slack access. The prompt, the skill, and the
+permalink check run after any tool call and do not authorize anything. These
+controls bound what such a call can do, and they must be in place before
+releasing:
+
+- The Slack bot belongs only to the release channel and has `chat:write`, without
+  `chat:write.public` or `im:write`, and the app's App Home Messages tab is off.
+  It can then post only to channels it belongs to, not to public channels or
+  users' direct messages.
+- The Slack MCP server exposes only posting and permalink retrieval.
+- Releases run only from `main`, so injected content must first be merged.
+
+### GitHub setup
+
+Create the `kit-release-notes` and `kit-release` environments and allow only the
+`main` branch to deploy to them. Speakeasy admits only jobs in these
+environments, so any job that can authenticate as the agent must run from
+`main`.
+
+Configure these values on both environments (or once on the repository), except
+`SLACK_MCP_URL` and `SLACK_CHANNEL_ID`, which only `kit-release` needs:
+
+| Kind | Name | Value |
+| --- | --- | --- |
+| Variable | `SPEAKEASY_WORKLOAD_ISSUER` | Issuer URL of the shared authorization server. It is also the GitHub OIDC audience. |
+| Variable | `SPEAKEASY_INFERENCE_URL` | Speakeasy chat completions endpoint, for example `https://ai.speakeasy.com/chat/completions`. |
+| Variable | `SPEAKEASY_PROJECT_ID` | Project that grants the agent inference. |
+| Variable | `SLACK_MCP_URL` | Hosted HTTPS address of the Slack MCP server, exactly as the server advertises it. |
+| Variable | `SLACK_CHANNEL_ID` | Stable Slack channel ID, not its name. Resolve it once during setup; releases use the ID directly. |
+
+`RELEASE_NOTES_MODEL` must be available through Speakeasy inference. Kit never
+falls back to another credential when a workload exchange fails.
 
 ## Slack announcement smoke test
 
 After the GitHub release and container images are published, `announce-release`
-runs the newly released Linux CLI with the `announce-kit-release` skill. It uses
-the same `RELEASE_NOTES_MODEL` setting and `OPENROUTER_API_KEY` secret as the
-release-note generator. Kit posts directly to the configured Slack channel ID
+runs the newly released Linux CLI with the `announce-kit-release` skill and the
+same `RELEASE_NOTES_MODEL`. Kit posts directly to the configured Slack channel ID
 through MCP tools, checks the posted message returned by Slack, and retrieves its
 permalink. It does not search for the channel, so renaming it does not break the
 announcement destination.
-This exercises skill activation, MCP discovery and tool calling, and static HTTP
-header authentication. The bot does not need channel-history access: the skill's
-restricted-bot path verifies the actual message, channel, timestamp, and formatting
-in the send response instead of fetching channel history. Verification is performed
-by the agent, not an independent Slack API assertion. The job fails if configuration
-is missing, Kit fails, or its final response is not a single Slack message permalink.
-The permalink is written to the job summary.
-
-Configure these repository Actions values before releasing:
-
-| Kind | Name | Value |
-| --- | --- | --- |
-| Variable | `SLACK_CHANNEL_ID` | Stable Slack channel ID, not its name. Resolve it once during setup; releases use the ID directly. |
-| Variable | `SLACK_MCP_URL` | Trusted HTTPS Gram MCP endpoint exposing the built-in Slack tools and accepting consumer API keys. |
-| Variable | `GRAM_ENVIRONMENT` | Slug of the environment in the MCP's project containing the Slack bot token. |
-| Secret | `GRAM_API_KEY` | Gram API key with `consumer` scope authorized for the MCP's project. |
-
-Store the raw Slack bot token as the secret `SLACK_BOT_TOKEN` in the selected Gram
-environment, not in the workflow's MCP authentication header. If the MCP has
-variable-provisioning controls, allow this variable from the request-selected
-configuration (User), rather than filtering it to an attached System environment.
-Kit sends the Gram key as `Authorization: Bearer <key>` and selects the environment
-with `Gram-Environment`; Gram uses the Slack token for the upstream API calls.
-An issuer-gated endpoint that accepts only OAuth user sessions is not sufficient.
+This exercises skill activation, MCP discovery and tool calling, and workload
+identity authentication for both MCP and inference. The bot does not need
+channel-history access: the skill's restricted-bot path verifies the actual
+message, channel, timestamp, and formatting in the send response instead of
+fetching channel history. Verification is performed by the agent, not an
+independent Slack API assertion. The job fails if configuration is missing, an
+exchange is refused, Kit fails, or its final response is not a single Slack
+message permalink. The permalink is written to the job summary.
 
 The MCP must expose posting with the actual posted message in its response and
 permalink retrieval. Invite the bot to the target channel and grant `chat:write`.
 The bot must be a channel member with this scope; MCP authentication and channel
 lookup can succeed even when posting would fail with `not_in_channel`.
 The announcement does not use channel lookup, message search, or channel-history
-tools. The final permalink must refer to the configured channel ID. Use only a trusted MCP endpoint: it
-receives the Gram API key.
+tools. The final permalink must refer to the configured channel ID.
 
-The workflow writes a private temporary MCP JSON file with an explicit
-`headers.Authorization` and `headers.Gram-Environment`, passes it via `--mcp-config`, and removes it on
-exit. The captured CLI response uses the same temporary directory. On failure,
-the job logs the CLI exit code and up to 8 KiB of its final response (without the
-session ID) to explain which step failed. It does not upload the config or Kit
-session as an artifact.
+On failure, the job logs the CLI exit code and up to 8 KiB of Kit's final response
+(without the session ID) to explain which step failed. It does not upload the MCP
+config, token files, or Kit session as an artifact.
 
 An announcement failure marks the workflow failed but does not roll back the
 already published release. Before rerunning the announcement job, check Slack:
