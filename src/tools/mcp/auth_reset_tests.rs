@@ -1796,3 +1796,6 @@ async fn token_only_rejection_refreshes_despite_historical_scope_hints() {
     .await
     .unwrap();
 }
+
+#[path = "auth_initialization_tests.rs"]
+mod initialization;

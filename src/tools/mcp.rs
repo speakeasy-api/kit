@@ -19,6 +19,15 @@ mod auth_lifecycle_tests;
 )]
 mod auth_reset_tests;
 mod credentials;
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros
+)]
+mod initialization_fence_tests;
 mod machine;
 mod refresh;
 #[cfg(test)]
@@ -86,6 +95,13 @@ const MAX_TOOL_TIMEOUT_SECONDS: u64 = 3_600;
 const AGENTKIT_REPLAY_REJECTED: &str = "MCP auth challenge unresolved after retry";
 const AGENTKIT_RESPONDER_FAILED: &str = "auth responder failed:";
 const AGENTKIT_APPLY_AUTH_FAILED: &str = "applying auth resolution failed:";
+
+type InitializationRestore = Option<Result<Option<(String, AuthorizationManager)>, String>>;
+
+struct StagedInitialization {
+    restore_started: u64,
+    restores: Vec<(String, InitializationRestore)>,
+}
 
 type EventRoutes = Arc<std::sync::Mutex<BTreeMap<String, (u64, mpsc::UnboundedSender<McpEvent>)>>>;
 type OAuthSessions = Arc<Mutex<BTreeMap<String, Arc<OAuthSession>>>>;
@@ -2691,7 +2707,8 @@ impl McpRuntime {
 
     /// Connects every named server that is still `Uninitialized`: stored
     /// OAuth credentials are restored serially (aliases may share rotating
-    /// tokens), then all connections settle concurrently. Never starts interactive authorization.
+    /// tokens). Anonymous connections settle concurrently, outside the credential
+    /// transaction. Never starts interactive authorization.
     async fn initialize_servers(&self, names: &[String]) -> Result<(), String> {
         self.ensure_healthy()?;
         refresh::start(&self.inner);
@@ -2724,59 +2741,105 @@ impl McpRuntime {
             });
         // Unrelated transports do not depend on the OAuth credential store.
         if !other_records.is_empty() {
-            self.initialize_records(other_records, None).await?;
+            let staged = self.stage_initialization(&other_records).await;
+            self.publish_initialization(other_records, staged, None)
+                .await?;
         }
-        if !oauth_records.is_empty() {
-            // Restore and publication remain one transaction: clear cannot
-            // overtake an already-read token, including across aliases.
-            match self
-                .with_credential_manager(|manager| {
-                    self.initialize_records(oauth_records.clone(), Some(manager))
-                })
-                .await
-            {
-                Ok(result) => result?,
+        let mut anonymous_records = Vec::new();
+        let mut anonymous = StagedInitialization {
+            restore_started: machine::now(),
+            restores: Vec::new(),
+        };
+        for (name, record) in oauth_records {
+            let records = vec![(name.clone(), record.clone())];
+            let oauth = record.oauth.clone().unwrap_or_default();
+            let Some(resource) = record.url.as_deref() else {
+                continue;
+            };
+            let result = async {
+                loop {
+                    // Serialize rotations across aliases, without owning the backend.
+                    let (staged, snapshot) =
+                        credentials::with_refresh_lock(&self.inner.credential_storage, async {
+                            let staged = self.stage_initialization(&records).await;
+                            let snapshot = auth::credential_snapshot(
+                                resource,
+                                &oauth,
+                                &self.inner.credential_storage,
+                            )
+                            .await;
+                            (staged, snapshot)
+                        })
+                        .await
+                        .map_err(|error| error.to_string())?;
+                    // Anonymous and failed restores carry no token to fence. Their
+                    // potentially slow connects must not own the credential store.
+                    if !staged
+                        .restores
+                        .iter()
+                        .any(|(_, restore)| matches!(restore, Some(Ok(Some(_)))))
+                    {
+                        return Ok(Some(staged));
+                    }
+                    let snapshot = snapshot?;
+                    let published = self
+                        .with_credential_manager(|manager| async {
+                            let current = auth::credential_snapshot(
+                                resource,
+                                &oauth,
+                                &self.inner.credential_storage,
+                            )
+                            .await?;
+                            if current != snapshot {
+                                return Ok(false);
+                            }
+                            self.publish_initialization(records.clone(), staged, Some(manager))
+                                .await?;
+                            Ok::<_, String>(true)
+                        })
+                        .await
+                        .map_err(|error| error.to_string())??;
+                    if published {
+                        return Ok(None);
+                    }
+                    // Admission may have released the transaction while waiting.
+                    // A clear or rotation invalidates the entire staged restore;
+                    // refresh again outside the backend, never a stale token probe.
+                }
+            }
+            .await;
+            match result {
+                Ok(Some(staged)) => {
+                    anonymous_records.push((name, record));
+                    anonymous.restores.extend(staged.restores);
+                }
+                Ok(None) => {}
                 Err(error) => {
+                    self.ensure_healthy()?;
                     let mut servers = self.inner.servers.write().await;
-                    for (name, record) in oauth_records {
-                        if let Some(current) = servers.get_mut(&name)
-                            && current.fingerprint == record.fingerprint
-                            && matches!(current.status, ServerStatus::Uninitialized)
-                        {
-                            current.status = ServerStatus::Error(error.to_string());
-                        }
+                    if let Some(current) = servers.get_mut(&name)
+                        && current.fingerprint == record.fingerprint
+                        && matches!(current.status, ServerStatus::Uninitialized)
+                    {
+                        current.status = ServerStatus::Error(error);
                     }
                 }
             }
         }
+        if !anonymous_records.is_empty() {
+            self.publish_initialization(anonymous_records, anonymous, None)
+                .await?;
+        }
         Ok(())
     }
 
-    /// Called with the initialization guard, and (when restoring OAuth) the
-    /// credential transaction, held through backend and status publication.
-    async fn initialize_records<'a>(
-        &'a self,
-        records: Vec<(String, ServerRecord)>,
-        admitted_manager: Option<tokio::sync::MutexGuard<'a, McpServerManager>>,
-    ) -> Result<(), String> {
-        let expected_owners = {
-            let sessions = self.inner.oauth_sessions.lock().await;
-            let mut owners = BTreeMap::new();
-            for (name, _) in &records {
-                let owner = sessions.get(name).cloned();
-                if let Some(owner) = &owner {
-                    owner.check_usable().map_err(|error| error.to_string())?;
-                }
-                owners.insert(name.clone(), owner);
-            }
-            owners
-        };
+    async fn stage_initialization(
+        &self,
+        records: &[(String, ServerRecord)],
+    ) -> StagedInitialization {
         let restore_started = machine::now();
-        // The batch owns a credential transaction. Nested restores reuse that
-        // lock, so they must not run concurrently: aliases can rotate the same
-        // refresh token. Network connections below still settle concurrently.
         let mut restores = Vec::with_capacity(records.len());
-        for (name, record) in &records {
+        for (name, record) in records {
             let credential_storage = &self.inner.credential_storage;
             let restore = match record.url.as_deref() {
                 Some(resource_url)
@@ -2795,6 +2858,36 @@ impl McpRuntime {
             restores.push((name.clone(), restore));
         }
 
+        StagedInitialization {
+            restore_started,
+            restores,
+        }
+    }
+
+    /// Initialization ownership spans staging and publication. Restored tokens
+    /// additionally require a validated credential transaction through publication.
+    async fn publish_initialization<'a>(
+        &'a self,
+        records: Vec<(String, ServerRecord)>,
+        staged: StagedInitialization,
+        admitted_manager: Option<tokio::sync::MutexGuard<'a, McpServerManager>>,
+    ) -> Result<(), String> {
+        let expected_owners = {
+            let sessions = self.inner.oauth_sessions.lock().await;
+            let mut owners = BTreeMap::new();
+            for (name, _) in &records {
+                let owner = sessions.get(name).cloned();
+                if let Some(owner) = &owner {
+                    owner.check_usable().map_err(|error| error.to_string())?;
+                }
+                owners.insert(name.clone(), owner);
+            }
+            owners
+        };
+        let StagedInitialization {
+            restore_started,
+            restores,
+        } = staged;
         let mut connectable = Vec::new();
         let mut restored = BTreeMap::new();
         let mut failures = Vec::new();

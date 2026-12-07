@@ -321,6 +321,19 @@ fn same_identity(
         == interactive_identity(other_resource_url, other_config)?)
 }
 
+pub(super) async fn credential_snapshot(
+    resource_url: &str,
+    config: &Config,
+    storage: &CredentialStorage,
+) -> Result<super::credentials::Snapshot, String> {
+    super::credentials::snapshot(
+        storage,
+        &credential_identity(resource_url, config.interactive()?)?,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
 pub async fn restore(
     resource_url: &str,
     config: &Config,

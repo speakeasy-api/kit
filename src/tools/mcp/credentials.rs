@@ -52,6 +52,31 @@ pub(super) async fn with_refresh_lock<T>(
     Ok(REFRESH_LOCK.scope((storage.clone(), lock), operation).await)
 }
 
+/// A restore is publishable only while both its token record and logout epoch
+/// still match. Keep secrets zeroized and never expose them in diagnostics.
+#[derive(PartialEq, Eq)]
+pub(super) struct Snapshot {
+    generation: Option<Zeroizing<Vec<u8>>>,
+    credentials: Option<Zeroizing<Vec<u8>>>,
+}
+
+pub(super) async fn snapshot(
+    storage: &CredentialStorage,
+    identity: &str,
+) -> Result<Snapshot, AuthError> {
+    let lock = refresh_lock(storage).await?;
+    let epoch = storage.entry(EPOCH_NAMESPACE, identity);
+    let entry = storage.entry(NAMESPACE, identity);
+    blocking(move || {
+        let _lock = lock;
+        Ok(Snapshot {
+            generation: epoch.load()?,
+            credentials: entry.load()?,
+        })
+    })
+    .await
+}
+
 /// Report observed removal separately from restart durability.
 /// Errors before deletion completes remain outer errors.
 pub(super) async fn invalidate(
