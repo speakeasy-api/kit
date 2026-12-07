@@ -110,6 +110,7 @@ struct StagedSavedInitialization {
     oauth: auth::Config,
     snapshot: credentials::Snapshot,
     check_refresh_buffer: bool,
+    restaging_required: bool,
 }
 
 enum SavedInitializationAdmission<'a> {
@@ -2767,13 +2768,19 @@ impl McpRuntime {
             restores: Vec::new(),
         };
         let mut pending = BTreeMap::<String, Vec<(String, ServerRecord)>>::new();
+        let mut identity_order = Vec::new();
         for (name, record) in oauth_records {
             let oauth = record.oauth.clone().unwrap_or_default();
             let Some(resource) = record.url.as_deref() else {
                 continue;
             };
             match auth::interactive_identity(resource, &oauth) {
-                Ok(identity) => pending.entry(identity).or_default().push((name, record)),
+                Ok(identity) => {
+                    if !pending.contains_key(&identity) {
+                        identity_order.push(identity.clone());
+                    }
+                    pending.entry(identity).or_default().push((name, record));
+                }
                 Err(error) => {
                     anonymous_records.push((name.clone(), record));
                     anonymous.restores.push((name, Some(Err(error))));
@@ -2786,61 +2793,109 @@ impl McpRuntime {
             // One refresh per persisted identity, not per configured name.
             // Aliases load independent managers from that restored token without
             // repeating rmcp's proactive refresh for short-lived credentials.
-            for (identity, records) in std::mem::take(&mut pending) {
-                let Some((_, first)) = records.first() else {
+            // Preserve first-seen order: scope-specific identities can share a
+            // legacy key whose migration has order-dependent deletion effects.
+            for identity in &identity_order {
+                let Some(records) = pending.remove(identity) else {
+                    continue;
+                };
+                let Some((first_name, first)) = records.first() else {
                     continue;
                 };
                 let oauth = first.oauth.clone().unwrap_or_default();
                 let Some(resource) = first.url.clone() else {
                     continue;
                 };
-                let staged =
-                    credentials::with_refresh_lock(&self.inner.credential_storage, async {
-                        let Some((token, manager)) =
-                            auth::restore(&resource, &oauth, &self.inner.credential_storage)
-                                .await?
-                        else {
-                            return Ok(None);
-                        };
-                        // Capture before loading aliases: issuer discovery in a new
-                        // manager can discard credentials. Such a change must force
-                        // group revalidation, never bless the earlier token.
-                        let snapshot = auth::credential_snapshot(
-                            &resource,
-                            &oauth,
-                            &self.inner.credential_storage,
-                        )
-                        .await?;
-                        let check_refresh_buffer = !snapshot.needs_refresh();
-                        let mut first_manager = Some(manager);
-                        let mut restores = Vec::with_capacity(records.len());
-                        for (name, _) in &records {
-                            let manager = match first_manager.take() {
-                                Some(manager) => Ok(manager),
-                                None => {
-                                    auth::load_restored_manager(
-                                        &resource,
-                                        &oauth,
-                                        &self.inner.credential_storage,
-                                        &token,
-                                    )
-                                    .await
-                                }
+                let staged = async {
+                    let restored =
+                        credentials::with_refresh_lock(&self.inner.credential_storage, async {
+                            let Some((token, manager)) =
+                                auth::restore(&resource, &oauth, &self.inner.credential_storage)
+                                    .await?
+                            else {
+                                return Ok(None);
                             };
-                            restores.push((
-                                name.clone(),
-                                Some(manager.map(|manager| Some((token.clone(), manager)))),
-                            ));
-                        }
-                        Ok::<_, String>(Some((restores, snapshot, check_refresh_buffer)))
-                    })
-                    .await
-                    .map_err(|error| error.to_string())
-                    .and_then(|result| result);
+                            let snapshot = auth::credential_snapshot(
+                                &resource,
+                                &oauth,
+                                &self.inner.credential_storage,
+                            )
+                            .await?;
+                            let check_refresh_buffer = !snapshot.needs_refresh();
+                            Ok::<_, String>(Some((token, manager, snapshot, check_refresh_buffer)))
+                        })
+                        .await
+                        .map_err(|error| error.to_string())??;
+                    let Some((token, manager, snapshot, check_refresh_buffer)) = restored else {
+                        return Ok(None);
+                    };
+                    // Prepare only additional owners, outside the transaction.
+                    // No persisted store (and therefore no epoch) is attached yet.
+                    let mut prepared = Vec::with_capacity(records.len().saturating_sub(1));
+                    for (name, _) in records.iter().skip(1) {
+                        prepared.push((
+                            name.clone(),
+                            auth::prepare_restored_manager(&resource).await,
+                        ));
+                    }
+                    let first_restore =
+                        (first_name.clone(), Some(Ok(Some((token.clone(), manager)))));
+                    let (restores, restaging_required) = if prepared.is_empty() {
+                        (vec![first_restore], false)
+                    } else {
+                        credentials::with_refresh_lock(&self.inner.credential_storage, async {
+                            // Discovery may have outlived a clear or rotation.
+                            // Never attach a new epoch to the representative's old
+                            // token; even a later ABA must restage this whole group.
+                            let current = auth::credential_snapshot(
+                                &resource,
+                                &oauth,
+                                &self.inner.credential_storage,
+                            )
+                            .await?;
+                            if current != snapshot {
+                                return Ok((Vec::new(), true));
+                            }
+                            let mut restores = vec![first_restore];
+                            for (name, prepared) in prepared {
+                                let manager = match prepared {
+                                    Ok(manager) => {
+                                        auth::load_restored_manager(
+                                            manager,
+                                            &resource,
+                                            &oauth,
+                                            &self.inner.credential_storage,
+                                            &token,
+                                        )
+                                        .await
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                restores.push((
+                                    name,
+                                    Some(manager.map(|manager| Some((token.clone(), manager)))),
+                                ));
+                            }
+                            // Snapshot was captured before alias initialization:
+                            // issuer-driven store changes still invalidate the
+                            // group during final backend admission.
+                            Ok::<_, String>((restores, false))
+                        })
+                        .await
+                        .map_err(|error| error.to_string())??
+                    };
+                    Ok::<_, String>(Some((
+                        restores,
+                        snapshot,
+                        check_refresh_buffer,
+                        restaging_required,
+                    )))
+                }
+                .await;
                 match staged {
-                    Ok(Some((restores, snapshot, check_refresh_buffer))) => {
+                    Ok(Some((restores, snapshot, check_refresh_buffer, restaging_required))) => {
                         saved.insert(
-                            identity,
+                            identity.clone(),
                             StagedSavedInitialization {
                                 records,
                                 restores,
@@ -2848,6 +2903,7 @@ impl McpRuntime {
                                 oauth,
                                 snapshot,
                                 check_refresh_buffer,
+                                restaging_required,
                             },
                         );
                     }
@@ -2873,6 +2929,10 @@ impl McpRuntime {
                 .with_credential_manager(|manager| async {
                     let mut stale = Vec::new();
                     for (identity, entry) in &saved {
+                        if entry.restaging_required {
+                            stale.push((identity.clone(), None));
+                            continue;
+                        }
                         match auth::credential_snapshot(
                             &entry.resource,
                             &entry.oauth,

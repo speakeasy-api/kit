@@ -388,19 +388,44 @@ pub async fn restore(
     .map_err(|error| error.to_string())?
 }
 
-/// Give an alias its own manager over the already-restored credential record.
-/// Unlike restore, this must not call get_access_token: its proactive refresh
-/// would rotate short-lived credentials again merely to create another owner.
-/// The group caller holds the transaction through restore, snapshot and loading
-/// every alias; validate also checks that discovery did not replace the token.
+pub(super) struct PreparedRestoredManager(AuthorizationManager);
+
+/// Discover an alias manager without attaching persisted credentials or owning
+/// their transaction. Peer-controlled discovery must not block unrelated identities.
+pub(super) async fn prepare_restored_manager(
+    resource_url: &str,
+) -> Result<PreparedRestoredManager, String> {
+    let mut manager = AuthorizationManager::new(resource_url)
+        .await
+        .map_err(|error| format!("OAuth setup failed: {error}"))?;
+    let resolution = manager
+        .resolve_metadata()
+        .await
+        .map_err(|error| format!("could not discover OAuth metadata: {error}"))?;
+    manager.set_metadata(resolution.metadata);
+    Ok(PreparedRestoredManager(manager))
+}
+
+/// Attach an independently prepared alias to the group's restored credentials.
+/// The caller rechecks the representative snapshot under the same transaction
+/// before this captures the store epoch. Cached metadata keeps validation free
+/// of discovery; never call get_access_token here and proactively refresh again.
 pub(super) async fn load_restored_manager(
+    prepared: PreparedRestoredManager,
     resource_url: &str,
     config: &Config,
     credential_storage: &CredentialStorage,
     expected_token: &str,
 ) -> Result<AuthorizationManager, String> {
+    let PreparedRestoredManager(mut manager) = prepared;
     super::credentials::with_refresh_lock(credential_storage, async {
-        let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
+        super::credentials::configure(
+            credential_storage,
+            &mut manager,
+            &credential_identity(resource_url, config.interactive()?)?,
+        )
+        .await
+        .map_err(|error| format!("could not configure OAuth credentials: {error}"))?;
         validate(&mut manager, expected_token).await?;
         Ok(manager)
     })

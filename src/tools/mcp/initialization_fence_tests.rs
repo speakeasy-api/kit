@@ -27,10 +27,31 @@ async fn gated_peer(
 
 async fn peer_with_refresh(
     discovery: Option<Gate>,
+    initialize: Option<Gate>,
+    refresh: Vec<(Gate, u64, &'static str)>,
+    requests: mpsc::UnboundedSender<Option<String>>,
+    rotating_issued: Option<mpsc::UnboundedSender<String>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    peer_with_alias_discovery(
+        discovery,
+        initialize,
+        refresh,
+        requests,
+        rotating_issued,
+        None,
+    )
+    .await
+}
+
+// Armed by a real token exchange, not a metadata request count: subsequent
+// discovery belongs to an additional alias after representative restore.
+async fn peer_with_alias_discovery(
+    discovery: Option<Gate>,
     mut initialize: Option<Gate>,
     refresh: Vec<(Gate, u64, &'static str)>,
     requests: mpsc::UnboundedSender<Option<String>>,
     rotating_issued: Option<mpsc::UnboundedSender<String>>,
+    mut after_refresh: Option<Gate>,
 ) -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -111,6 +132,10 @@ async fn peer_with_refresh(
                     release.await.unwrap();
                     (expires_in, access_token.to_owned())
                 };
+                if let Some(next_discovery) = after_refresh.take() {
+                    assert!(gate.is_none());
+                    gate = Some(next_discovery);
+                }
                 ("200 OK", json!({"access_token":access_token,"refresh_token":"saved-refresh","token_type":"Bearer","expires_in":expires_in}).to_string())
             } else if path == "/mcp" {
                 ("405 Method Not Allowed", String::new())
@@ -602,4 +627,224 @@ async fn unrelated_runtime_refresh_finishes_during_admitted_saved_handshake() {
         saved_server.abort();
         other_server.abort();
     }).await.unwrap();
+}
+
+#[tokio::test]
+async fn first_seen_identity_imports_legacy_before_scoped_migration() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
+        let (base, server) = gated_peer(None, None, vec![], requests_tx).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        std::fs::write(&path, json!({"mcpServers":{
+            "a-default":{"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client","scopes":[]}},
+            "z-reader":{"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client","scopes":["read"]}}
+        }}).to_string()).unwrap();
+        let legacy = storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0"));
+        let default = storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"));
+        let reader = storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[\"read\"]"));
+        legacy.save(&saved_token("default-access")).unwrap();
+        reader.save(&saved_token("reader-access")).unwrap();
+        let runtime = connect_with_initialization(Some(path.as_path()), &[], true, storage, false).await.unwrap();
+        runtime.initialize_servers(&["a-default".into(), "z-reader".into()]).await.unwrap();
+        for name in ["a-default", "z-reader"] {
+            assert!(matches!(runtime.inner.servers.read().await[name].status, ServerStatus::Connected), "{name} did not connect");
+        }
+        let mut observed = BTreeSet::new();
+        while let Ok(authorization) = requests_rx.try_recv() {
+            observed.insert(authorization);
+        }
+        assert_eq!(observed, BTreeSet::from([Some("Bearer default-access".to_owned()), Some("Bearer reader-access".to_owned())]));
+        for (entry, expected) in [(default, "default-access"), (reader, "reader-access")] {
+            let persisted: Value = serde_json::from_slice(&entry.load().unwrap().unwrap()).unwrap();
+            assert_eq!(persisted["token_response"]["access_token"], expected);
+        }
+        assert!(legacy.load().unwrap().is_none());
+        server.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn unrelated_runtime_refresh_finishes_during_additional_alias_discovery() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (representative_tx, representative_rx) = oneshot::channel();
+        let (representative_release_tx, representative_release_rx) = oneshot::channel();
+        let (alias_tx, mut alias_rx) = mpsc::unbounded_channel();
+        let (base, server) = peer_with_alias_discovery(None, None,
+            vec![((representative_tx, representative_release_rx), 3600, "alias-access")],
+            alias_tx, None, Some((entered_tx, release_rx))).await;
+        let (refresh_tx, refresh_rx) = oneshot::channel();
+        let (refreshed_tx, refreshed_rx) = oneshot::channel();
+        let (other_tx, mut other_rx) = mpsc::unbounded_channel();
+        let (other_base, other_server) = gated_peer(None, None,
+            vec![((refresh_tx, refreshed_rx), 3600, "other-access")], other_tx).await;
+        let directory = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        let path = directory.path().join("aliases.json");
+        let other_path = directory.path().join("other.json");
+        let config = json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}});
+        std::fs::write(&path, json!({"mcpServers":{"alias-a":config,"alias-b":config}}).to_string()).unwrap();
+        std::fs::write(&other_path, json!({"mcpServers":{"other":{"url":format!("{other_base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}}}}).to_string()).unwrap();
+        for resource in [&base, &other_base] {
+            let mut expired: rmcp::transport::auth::StoredCredentials = serde_json::from_slice(&saved_token("expired-access")).unwrap();
+            expired.token_received_at = Some(0);
+            storage.entry("mcp-oauth", &format!("{resource}/mcp\0kit-client\0\0[]")).save(&serde_json::to_vec(&expired).unwrap()).unwrap();
+        }
+        let runtime = connect_with_initialization(Some(path.as_path()), &[], true, storage.clone(), false).await.unwrap();
+        let other = connect_with_initialization(Some(other_path.as_path()), &[], true, storage.clone(), false).await.unwrap();
+        let initializer = tokio::spawn({
+            let runtime = runtime.clone();
+            async move { runtime.initialize_servers(&["alias-a".into(), "alias-b".into()]).await }
+        });
+        representative_rx.await.unwrap();
+        representative_release_tx.send(()).unwrap();
+        entered_rx.await.unwrap();
+        assert!(alias_rx.try_recv().is_err(), "alias discovery precedes backend admission");
+        let refreshing = tokio::spawn({
+            let other = other.clone();
+            async move { other.initialize_servers(&["other".into()]).await }
+        });
+        refresh_rx.await.unwrap();
+        refreshed_tx.send(()).unwrap();
+        // Completing before releasing discovery proves the shared store is free.
+        refreshing.await.unwrap().unwrap();
+        assert!(matches!(other.inner.servers.read().await["other"].status, ServerStatus::Connected));
+        let mut observed = Vec::new();
+        while let Ok(authorization) = other_rx.try_recv() { observed.push(authorization); }
+        assert!(!observed.is_empty());
+        assert!(observed.iter().all(|authorization| authorization.as_deref() == Some("Bearer other-access")));
+        let persisted: Value = serde_json::from_slice(&storage.entry("mcp-oauth", &format!("{other_base}/mcp\0kit-client\0\0[]")).load().unwrap().unwrap()).unwrap();
+        assert_eq!(persisted["token_response"]["access_token"], "other-access");
+        release_tx.send(()).unwrap();
+        initializer.await.unwrap().unwrap();
+        for name in ["alias-a", "alias-b"] {
+            assert!(matches!(runtime.inner.servers.read().await[name].status, ServerStatus::Connected));
+        }
+        let mut observed = Vec::new();
+        while let Ok(authorization) = alias_rx.try_recv() { observed.push(authorization); }
+        assert!(!observed.is_empty());
+        assert!(observed.iter().all(|authorization| authorization.as_deref() == Some("Bearer alias-access")));
+        server.abort();
+        other_server.abort();
+    }).await.unwrap();
+}
+
+async fn invalidates_restore_during_alias_discovery(rotate: bool) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        let (refresh_tx, refresh_rx) = oneshot::channel();
+        let (refreshed_tx, refreshed_rx) = oneshot::channel();
+        let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
+        let (base, server) = peer_with_alias_discovery(
+            None,
+            None,
+            vec![((refresh_tx, refreshed_rx), 3600, "staged-access")],
+            requests_tx,
+            None,
+            Some((entered_tx, release_rx)),
+        )
+        .await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("aliases.json");
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        let config =
+            json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}});
+        std::fs::write(
+            &path,
+            json!({"mcpServers":{"alias-a":config,"alias-b":config}}).to_string(),
+        )
+        .unwrap();
+        let entry = storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"));
+        let mut expired: rmcp::transport::auth::StoredCredentials =
+            serde_json::from_slice(&saved_token("expired-access")).unwrap();
+        expired.token_received_at = Some(0);
+        entry.save(&serde_json::to_vec(&expired).unwrap()).unwrap();
+        let runtime =
+            connect_with_initialization(Some(path.as_path()), &[], true, storage.clone(), false)
+                .await
+                .unwrap();
+        let other =
+            connect_with_initialization(Some(path.as_path()), &[], true, storage.clone(), false)
+                .await
+                .unwrap();
+        let initializer = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .initialize_servers(&["alias-a".into(), "alias-b".into()])
+                    .await
+            }
+        });
+        refresh_rx.await.unwrap();
+        refreshed_tx.send(()).unwrap();
+        entered_rx.await.unwrap();
+        assert!(
+            requests_rx.try_recv().is_err(),
+            "mutation must precede backend admission"
+        );
+        if rotate {
+            // Model another credential writer using the actual store transaction.
+            let _transaction = storage.lock_refresh().await.unwrap();
+            entry.save(&saved_token("rotated-access")).unwrap();
+        } else {
+            let result = other
+                .authorize_action("alias-a", "session".into(), AuthAction::Clear)
+                .await
+                .unwrap();
+            assert_eq!(result["status"], "cleared");
+            assert!(entry.load().unwrap().is_none());
+        }
+        release_tx.send(()).unwrap();
+        initializer.await.unwrap().unwrap();
+        let mut observed = Vec::new();
+        while let Ok(authorization) = requests_rx.try_recv() {
+            observed.push(authorization);
+        }
+        assert!(!observed.is_empty(), "restaged aliases must connect");
+        for name in ["alias-a", "alias-b"] {
+            assert!(
+                matches!(
+                    runtime.inner.servers.read().await[name].status,
+                    ServerStatus::Connected
+                ),
+                "restaged {name} did not connect"
+            );
+        }
+        let expected = rotate.then(|| "Bearer rotated-access".to_owned());
+        assert!(
+            observed
+                .iter()
+                .all(|authorization| authorization == &expected),
+            "stale representative escaped alias discovery fence: {observed:?}"
+        );
+        if rotate {
+            let persisted: Value = serde_json::from_slice(&entry.load().unwrap().unwrap()).unwrap();
+            assert_eq!(
+                persisted["token_response"]["access_token"],
+                "rotated-access"
+            );
+        } else {
+            assert!(
+                entry.load().unwrap().is_none(),
+                "alias attachment resurrected cleared credentials"
+            );
+        }
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn cross_runtime_clear_invalidates_restore_during_alias_discovery() {
+    invalidates_restore_during_alias_discovery(false).await;
+}
+
+#[tokio::test]
+async fn cross_runtime_rotation_invalidates_restore_during_alias_discovery() {
+    invalidates_restore_during_alias_discovery(true).await;
 }
