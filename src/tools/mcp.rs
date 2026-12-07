@@ -103,7 +103,7 @@ const AGENTKIT_APPLY_AUTH_FAILED: &str = "applying auth resolution failed:";
 type InitializationRestore = Option<Result<Option<(String, AuthorizationManager)>, String>>;
 
 struct StagedInitialization {
-    restore_started: u64,
+    machine_deadlines: BTreeMap<String, machine::Deadlines>,
     restores: Vec<(String, InitializationRestore)>,
 }
 
@@ -740,12 +740,11 @@ impl OAuthSession {
             // The existing manager mutex and operation gate serialize acquisition.
             // Prepare completely before replacing; cancellation leaves the old pair
             // untouched, and BackendLease isolates interrupted publication.
-            let started = machine::now();
-            let (token, replacement) = machine::authenticate(url, config).await?;
-            let expires = machine::expiry(&replacement, started).await?;
-            *manager = replacement;
+            let acquired = machine::authenticate(url, config).await?;
+            let expires = machine::expiry(&acquired.manager, acquired.acquired_at).await?;
+            *manager = acquired.manager;
             self.machine_expires.store(expires, Ordering::Release);
-            Ok(token)
+            Ok(acquired.token)
         } else {
             auth::refresh(manager, storage, rejected)
                 .await
@@ -2765,7 +2764,7 @@ impl McpRuntime {
         let mut independent = Some(self.stage_initialization(&other_records));
         let mut anonymous_records = Vec::new();
         let mut anonymous = StagedInitialization {
-            restore_started: machine::now(),
+            machine_deadlines: BTreeMap::new(),
             restores: Vec::new(),
         };
         let mut pending = BTreeMap::<String, Vec<(String, ServerRecord)>>::new();
@@ -2790,6 +2789,7 @@ impl McpRuntime {
         }
         let mut saved = BTreeMap::<String, StagedSavedInitialization>::new();
         let mut retried = BTreeSet::new();
+        let mut machine_retried = BTreeSet::new();
         loop {
             // One refresh per persisted identity, not per configured name.
             // Aliases load independent managers from that restored token without
@@ -2839,14 +2839,23 @@ impl McpRuntime {
                             let restored = credentials::with_refresh_lock(
                                 &self.inner.credential_storage,
                                 async {
-                                    let Some((token, manager)) = auth::restore(
+                                    let (token, manager) = match auth::restore_prepared(
                                         &resource,
                                         &oauth,
                                         &self.inner.credential_storage,
+                                        prepare,
                                     )
                                     .await?
-                                    else {
-                                        return Ok(None);
+                                    {
+                                        auth::RestoreAdmission::PreparationNeeded => {
+                                            return Ok(auth::RestoreAdmission::PreparationNeeded);
+                                        }
+                                        auth::RestoreAdmission::Restored(None) => {
+                                            return Ok(auth::RestoreAdmission::Restored(None));
+                                        }
+                                        auth::RestoreAdmission::Restored(Some(restored)) => {
+                                            restored
+                                        }
                                     };
                                     let snapshot = auth::credential_snapshot(
                                         &resource,
@@ -2855,27 +2864,26 @@ impl McpRuntime {
                                     )
                                     .await?;
                                     let check_refresh_buffer = !snapshot.needs_refresh();
-                                    Ok::<_, String>(Some((
+                                    Ok::<_, String>(auth::RestoreAdmission::Restored(Some((
                                         token,
                                         manager,
                                         snapshot,
                                         check_refresh_buffer,
-                                    )))
+                                    ))))
                                 },
                             )
                             .await
                             .map_err(|error| error.to_string())??;
-                            let Some((token, manager, snapshot, check_refresh_buffer)) = restored
-                            else {
-                                return Ok(None);
+                            let (token, manager, snapshot, check_refresh_buffer) = match restored {
+                                auth::RestoreAdmission::PreparationNeeded => {
+                                    // Login won the gap after the miss. Release the store
+                                    // transaction and prepare owners before the first restore.
+                                    prepare = true;
+                                    continue;
+                                }
+                                auth::RestoreAdmission::Restored(None) => return Ok(None),
+                                auth::RestoreAdmission::Restored(Some(restored)) => restored,
                             };
-                            if !prepare {
-                                // Login won the gap after the miss. Prepare owners,
-                                // then restore again so discovery cannot age this token.
-                                // This retry occurs at most once; no alias is omitted.
-                                prepare = true;
-                                continue;
-                            }
                             let first_restore =
                                 (first_name.clone(), Some(Ok(Some((token.clone(), manager)))));
                             let (restores, restaging_required) =
@@ -2976,16 +2984,19 @@ impl McpRuntime {
             if let Some(independent) = independent.take() {
                 let (staged, ()) = futures_util::future::join(independent, stage_saved).await;
                 anonymous_records.extend(other_records.iter().cloned());
-                anonymous.restore_started = staged.restore_started;
+                anonymous.machine_deadlines = staged.machine_deadlines;
                 anonymous.restores.extend(staged.restores);
             } else {
                 stage_saved.await;
             }
-            if saved.is_empty() {
-                break;
-            }
-            let admitted = self
-                .with_credential_manager(|manager| async {
+            self.restage_expired_machines(&other_records, &mut anonymous, &mut machine_retried)
+                .await;
+            let admitted = if saved.is_empty() {
+                Ok(SavedInitializationAdmission::Ready(
+                    self.inner.manager.lock().await,
+                ))
+            } else {
+                self.with_credential_manager(|manager| async {
                     let mut stale = Vec::new();
                     for (identity, entry) in &saved {
                         if entry.restaging_required {
@@ -3027,9 +3038,20 @@ impl McpRuntime {
                 })
                 .await
                 .map_err(|error| error.to_string())
-                .and_then(|result| result);
+                .and_then(|result| result)
+            };
             match admitted {
                 Ok(SavedInitializationAdmission::Ready(manager)) => {
+                    // Backend wait (and saved-store validation) can age a machine
+                    // token. Drop admission before reacquiring over the network.
+                    if anonymous
+                        .machine_deadlines
+                        .values()
+                        .any(|deadline| deadline.expires_at <= machine::now())
+                    {
+                        drop(manager);
+                        continue;
+                    }
                     let mut records = std::mem::take(&mut anonymous_records);
                     let mut restores = std::mem::take(&mut anonymous.restores);
                     for (_, entry) in std::mem::take(&mut saved) {
@@ -3039,7 +3061,7 @@ impl McpRuntime {
                     self.publish_initialization(
                         records,
                         StagedInitialization {
-                            restore_started: anonymous.restore_started,
+                            machine_deadlines: std::mem::take(&mut anonymous.machine_deadlines),
                             restores,
                         },
                         Some(manager),
@@ -3075,13 +3097,10 @@ impl McpRuntime {
                             anonymous.restores.push((name, Some(Err(error.clone()))));
                         }
                     }
-                    break;
+                    // Retry admission without the failed saved groups; independent
+                    // peers still get freshness validation and one settled batch.
                 }
             }
-        }
-        if !anonymous_records.is_empty() {
-            self.publish_initialization(anonymous_records, anonymous, None)
-                .await?;
         }
         Ok(())
     }
@@ -3090,33 +3109,87 @@ impl McpRuntime {
         &self,
         records: &[(String, ServerRecord)],
     ) -> StagedInitialization {
-        let restore_started = machine::now();
-        // This stage is only used for the independent, nonpersistent partition.
-        // Interactive identities are restored serially under their credential fence.
-        let restores =
+        // Retain the receipt time from each actual machine token exchange,
+        // rather than charging metadata/worker latency against its lifetime.
+        let staged =
             futures_util::future::join_all(records.iter().map(|(name, record)| async move {
-                let credential_storage = &self.inner.credential_storage;
+                let storage = &self.inner.credential_storage;
+                let mut deadline = None;
                 let restore = match record.url.as_deref() {
-                    Some(resource_url)
-                        if !record.static_authorization
-                            && (credential_storage.is_persistent()
-                                || record
-                                    .oauth
-                                    .as_ref()
-                                    .is_some_and(|config| config.machine().is_some())) =>
-                    {
+                    Some(resource) if !record.static_authorization => {
                         let oauth = record.oauth.clone().unwrap_or_default();
-                        Some(auth::restore(resource_url, &oauth, credential_storage).await)
+                        if let Some(config) = oauth.machine() {
+                            let acquired = async {
+                                let acquired = machine::authenticate(resource, config).await?;
+                                deadline = Some(
+                                    machine::deadlines(&acquired.manager, acquired.acquired_at)
+                                        .await?,
+                                );
+                                Ok(Some((acquired.token, acquired.manager)))
+                            }
+                            .await;
+                            Some(acquired)
+                        } else if storage.is_persistent() {
+                            Some(auth::restore(resource, &oauth, storage).await)
+                        } else {
+                            None
+                        }
                     }
                     _ => None,
                 };
-                (name.clone(), restore)
+                (name.clone(), restore, deadline)
             }))
             .await;
-
+        let mut restores = Vec::with_capacity(staged.len());
+        let mut machine_deadlines = BTreeMap::new();
+        for (name, restore, deadline) in staged {
+            if let Some(deadline) = deadline {
+                machine_deadlines.insert(name.clone(), deadline);
+            }
+            restores.push((name, restore));
+        }
         StagedInitialization {
-            restore_started,
             restores,
+            machine_deadlines,
+        }
+    }
+
+    /// Reacquire outside both backend and credential guards. Bound churn per
+    /// machine, never discard healthy siblings or restart interactive identities.
+    async fn restage_expired_machines(
+        &self,
+        records: &[(String, ServerRecord)],
+        staged: &mut StagedInitialization,
+        retried: &mut BTreeSet<String>,
+    ) {
+        let expired = staged
+            .machine_deadlines
+            .iter()
+            .filter(|(_, deadline)| deadline.expires_at <= machine::now())
+            .map(|(name, _)| name.clone())
+            .collect::<BTreeSet<_>>();
+        let mut retry = Vec::new();
+        for name in &expired {
+            staged.machine_deadlines.remove(name);
+            if retried.insert(name.clone())
+                && let Some(record) = records.iter().find(|(candidate, _)| candidate == name)
+            {
+                retry.push(record.clone());
+            }
+        }
+        let replacement = self.stage_initialization(&retry).await;
+        let mut replacements = replacement.restores.into_iter().collect::<BTreeMap<_, _>>();
+        staged
+            .machine_deadlines
+            .extend(replacement.machine_deadlines);
+        for (name, restore) in &mut staged.restores {
+            if expired.contains(name) {
+                *restore = replacements.remove(name).unwrap_or_else(|| {
+                    Some(Err(
+                        "machine OAuth token expired repeatedly before backend admission".into(),
+                    ))
+                });
+            }
         }
     }
 
@@ -3141,7 +3214,7 @@ impl McpRuntime {
             owners
         };
         let StagedInitialization {
-            restore_started,
+            machine_deadlines,
             restores,
         } = staged;
         let mut connectable = Vec::new();
@@ -3248,12 +3321,10 @@ impl McpRuntime {
                         .cloned()
                         .zip(record.url.clone())
                         .map(|(config, url)| (url, config));
-                    if session.machine.is_some() {
-                        let manager = session.manager.lock().await;
-                        session.machine_expires.store(
-                            machine::expiry(&manager, restore_started).await?,
-                            Ordering::Release,
-                        );
+                    if let Some(deadline) = machine_deadlines.get(&name) {
+                        session
+                            .machine_expires
+                            .store(deadline.refresh_at, Ordering::Release);
                     }
                     Some(Arc::new(session))
                 } else {

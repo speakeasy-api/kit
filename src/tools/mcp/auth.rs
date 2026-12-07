@@ -372,6 +372,38 @@ pub(super) async fn has_restorable_credentials(
     .map_err(|error| format!("could not inspect OAuth credentials: {error}"))
 }
 
+pub(super) enum RestoreAdmission<T> {
+    PreparationNeeded,
+    Restored(Option<T>),
+}
+
+/// Admit a group restore only after its independent alias owners are prepared.
+/// Recheck a stale presence hint in the same transaction as restore, without
+/// migrating or refreshing credentials while discovery is still outstanding.
+pub(super) async fn restore_prepared(
+    resource_url: &str,
+    config: &Config,
+    storage: &CredentialStorage,
+    prepared: bool,
+) -> Result<RestoreAdmission<(String, AuthorizationManager)>, String> {
+    super::credentials::with_refresh_lock(storage, async {
+        if !prepared {
+            return Ok(
+                if has_restorable_credentials(resource_url, config, storage).await? {
+                    RestoreAdmission::PreparationNeeded
+                } else {
+                    RestoreAdmission::Restored(None)
+                },
+            );
+        }
+        restore(resource_url, config, storage)
+            .await
+            .map(RestoreAdmission::Restored)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub async fn restore(
     resource_url: &str,
     config: &Config,
@@ -384,7 +416,7 @@ pub async fn restore(
     if let Some(machine) = config.machine() {
         return super::machine::authenticate(resource_url, machine)
             .await
-            .map(Some);
+            .map(|acquired| Some((acquired.token, acquired.manager)));
     }
     config.interactive()?;
     if !credential_storage.is_persistent() {

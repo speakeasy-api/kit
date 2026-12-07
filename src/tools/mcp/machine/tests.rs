@@ -12,6 +12,7 @@ use super::*;
 struct Issuer {
     forms: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
     rejected: bool,
+    expires_in: Option<u64>,
 }
 
 impl OAuthHttpClient for Issuer {
@@ -48,7 +49,7 @@ impl OAuthHttpClient for Issuer {
                         )
                         .unwrap());
                 }
-                json!({"access_token":"test-access", "token_type":"Bearer", "expires_in":3600,"vendor_secret":"vendor-secret-canary"})
+                json!({"access_token":"test-access", "token_type":"Bearer", "expires_in":self.expires_in,"vendor_secret":"vendor-secret-canary"})
             } else {
                 return Err(format!("unexpected fake issuer endpoint: {path}").into());
             };
@@ -94,15 +95,19 @@ async fn secret_rotation_uses_client_credentials_and_preserves_parameters() {
     let issuer = Arc::new(Issuer {
         forms: Mutex::new(Vec::new()),
         rejected: false,
+        expires_in: Some(3600),
     });
     for secret in ["first-secret", "rotated-secret"] {
         std::fs::write(&path, format!("{secret}\n")).unwrap();
-        let (token, manager) =
-            authenticate_manager(manager(issuer.clone()).await, &config(&path, false))
-                .await
-                .unwrap();
+        let Acquisition {
+            token,
+            manager,
+            acquired_at,
+        } = authenticate_manager(manager(issuer.clone()).await, &config(&path, false))
+            .await
+            .unwrap();
         assert_eq!(token, "test-access");
-        assert!(expiry(&manager, now()).await.unwrap() > now());
+        assert!(expiry(&manager, acquired_at).await.unwrap() > now());
         let forms = issuer.forms.lock().unwrap();
         let form = forms.last().unwrap();
         assert_eq!(form["grant_type"], "client_credentials");
@@ -126,10 +131,12 @@ async fn jwt_assertion_has_explicit_audience_and_no_secret_fallback() {
     let issuer = Arc::new(Issuer {
         forms: Mutex::new(Vec::new()),
         rejected: false,
+        expires_in: Some(3600),
     });
-    let (token, _) = authenticate_manager(manager(issuer.clone()).await, &config(&path, true))
-        .await
-        .unwrap();
+    let Acquisition { token, .. } =
+        authenticate_manager(manager(issuer.clone()).await, &config(&path, true))
+            .await
+            .unwrap();
     assert_eq!(token, "test-access");
     let forms = issuer.forms.lock().unwrap();
     let form = forms.last().unwrap();
@@ -155,6 +162,7 @@ async fn issuer_mismatch_precedes_file_read_and_exchange() {
     let issuer = Arc::new(Issuer {
         forms: Mutex::new(Vec::new()),
         rejected: false,
+        expires_in: Some(3600),
     });
     let mut config = config(std::path::Path::new("/does/not/exist"), false);
     config.expected_issuer = "https://different.example".into();
@@ -174,6 +182,7 @@ async fn issuer_failure_does_not_expose_response_or_credentials() {
     let issuer = Arc::new(Issuer {
         forms: Mutex::new(Vec::new()),
         rejected: true,
+        expires_in: Some(3600),
     });
     let error = authenticate_manager(manager(issuer).await, &config(&path, false))
         .await
@@ -241,6 +250,7 @@ async fn vendor_token_fields_never_enter_debug_logs() {
         let issuer = Arc::new(Issuer {
             forms: Mutex::new(Vec::new()),
             rejected: false,
+            expires_in: Some(3600),
         });
         authenticate_manager(manager(issuer).await, &config(&path, false))
             .await
@@ -271,4 +281,129 @@ async fn provisioned_fifo_is_rejected_without_waiting_for_a_writer() {
         read_secret(&path).await.err().unwrap(),
         "machine OAuth credential must be a regular file"
     );
+}
+
+#[tokio::test]
+async fn machine_deadlines_distinguish_actual_expiry_from_refresh_buffer() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("secret");
+    std::fs::write(&path, "test-secret").unwrap();
+    for (lifetime, acquired_at, expires_at, refresh_at) in [
+        (Some(0), 100, 100, 100),
+        (Some(1), 100, 101, 100),
+        (Some(30), 100, 130, 100),
+        (Some(31), 100, 131, 101),
+        (Some(3600), 100, 3700, 3670),
+        (None, 100, u64::MAX, u64::MAX),
+        (Some(60), u64::MAX - 10, u64::MAX, u64::MAX),
+    ] {
+        let issuer = Arc::new(Issuer {
+            forms: Mutex::new(Vec::new()),
+            rejected: false,
+            expires_in: lifetime,
+        });
+        let Acquisition { manager, .. } =
+            authenticate_manager(manager(issuer).await, &config(&path, false))
+                .await
+                .unwrap();
+        let actual = deadlines(&manager, acquired_at).await.unwrap();
+        assert_eq!(actual.expires_at, expires_at, "lifetime {lifetime:?}");
+        assert_eq!(actual.refresh_at, refresh_at, "lifetime {lifetime:?}");
+        assert_eq!(expiry(&manager, acquired_at).await.unwrap(), refresh_at);
+    }
+}
+
+#[tokio::test]
+async fn acquisition_receipt_excludes_discovery_delay_and_renews_after_actual_expiry() {
+    use std::time::Duration;
+
+    struct GatedMetadata {
+        issuer: Arc<Issuer>,
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    impl OAuthHttpClient for GatedMetadata {
+        fn execute(&self, request: OAuthHttpRequest) -> OAuthHttpClientFuture<'_> {
+            Box::pin(async move {
+                if request
+                    .request
+                    .uri()
+                    .path()
+                    .contains("oauth-authorization-server")
+                {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+                self.issuer.execute(request).await
+            })
+        }
+    }
+
+    // Timeout guards deadlock only; no completion-speed budget is asserted.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("secret");
+        std::fs::write(&path, "test-secret").unwrap();
+        let issuer = Arc::new(Issuer {
+            forms: Mutex::new(Vec::new()),
+            rejected: false,
+            expires_in: Some(1),
+        });
+        let gate = Arc::new(GatedMetadata {
+            issuer: issuer.clone(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let first_manager = AuthorizationManager::new_with_oauth_http_client(
+            "https://mcp.example/mcp",
+            gate.clone(),
+        )
+        .await
+        .unwrap();
+        let config = config(&path, false);
+        let (first, released_at) =
+            tokio::join!(authenticate_manager(first_manager, &config), async {
+                gate.entered.notified().await;
+                let held_at = now();
+                // Cross a real timestamp boundary while discovery is blocked,
+                // making a pre-discovery acquisition timestamp observably wrong.
+                while now() <= held_at {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                let released_at = now();
+                gate.release.notify_one();
+                released_at
+            });
+        let first = first.unwrap();
+        assert_eq!(first.token, "test-access");
+        assert!(first.acquired_at >= released_at);
+        let first_deadlines = deadlines(&first.manager, first.acquired_at).await.unwrap();
+        assert_eq!(first_deadlines.expires_at, first.acquired_at + 1);
+
+        while now() < first_deadlines.expires_at {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Successful reacquisition through the same issuer HTTP boundary. This
+        // exercises the machine domain, not runtime/backend admission wiring.
+        let second = authenticate_manager(manager(issuer.clone()).await, &config)
+            .await
+            .unwrap();
+        assert_eq!(second.token, "test-access");
+        assert!(second.acquired_at >= first_deadlines.expires_at);
+        let second_deadlines = deadlines(&second.manager, second.acquired_at)
+            .await
+            .unwrap();
+        assert_eq!(second_deadlines.expires_at, second.acquired_at + 1);
+        assert!(second_deadlines.expires_at > first_deadlines.expires_at);
+        let forms = issuer.forms.lock().unwrap();
+        assert_eq!(forms.len(), 2);
+        assert!(
+            forms
+                .iter()
+                .all(|form| form["grant_type"] == "client_credentials")
+        );
+    })
+    .await
+    .expect("metadata release and successful short-token reacquisition must complete");
 }

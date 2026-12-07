@@ -89,6 +89,61 @@ async fn credential_presence_respects_legacy_scopes_and_logout_without_migration
     );
 }
 
+#[tokio::test]
+async fn restore_admission_rechecks_stale_miss_before_refresh_or_legacy_migration() {
+    for legacy_login in [false, true] {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        // Any attempt to restore would require discovery against an unavailable peer.
+        let resource = "http://127.0.0.1:1/mcp";
+        let config: auth::Config = serde_json::from_value(json!({"type":"oauth"})).unwrap();
+        let modern = storage.entry("mcp-oauth", &format!("{resource}\0\0\0[]"));
+        let legacy = storage.entry("mcp-oauth", &format!("{resource}\0\0"));
+        let hint = auth::has_restorable_credentials(resource, &config, &storage)
+            .await
+            .unwrap();
+        assert!(!hint);
+        assert!(matches!(
+            auth::restore_prepared(resource, &config, &storage, hint)
+                .await
+                .unwrap(),
+            auth::RestoreAdmission::Restored(None)
+        ));
+
+        // Model login winning between the advisory read and authoritative admission
+        // using the real store transaction, without a scheduling hook or spy.
+        let token = serde_json::from_value(json!({
+            "access_token":"expired-access", "refresh_token":"refresh-once",
+            "token_type":"Bearer", "expires_in":1
+        }))
+        .unwrap();
+        let mut credentials = rmcp::transport::auth::StoredCredentials::new(
+            "kit-client".into(),
+            Some(token),
+            vec![],
+            None,
+        );
+        credentials.token_received_at = Some(0);
+        let bytes = serde_json::to_vec(&credentials).unwrap();
+        credentials::with_refresh_lock(&storage, async {
+            let entry = if legacy_login { &legacy } else { &modern };
+            entry.save(&bytes).unwrap();
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            auth::restore_prepared(resource, &config, &storage, hint)
+                .await
+                .unwrap(),
+            auth::RestoreAdmission::PreparationNeeded
+        ));
+        let source = if legacy_login { &legacy } else { &modern };
+        let other = if legacy_login { &modern } else { &legacy };
+        assert_eq!(source.load().unwrap().unwrap().as_slice(), bytes.as_slice());
+        assert!(other.load().unwrap().is_none());
+    }
+}
+
 // Every metadata request waits behind a real HTTP gate, while public MCP
 // requests are served concurrently. Empty-store startup must not need that gate.
 async fn public_peer_with_gated_metadata() -> (

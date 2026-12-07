@@ -152,10 +152,13 @@ async fn read_secret(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>, Strin
     Ok(bytes)
 }
 
-pub async fn authenticate(
-    url: &str,
-    config: &Config,
-) -> Result<(String, AuthorizationManager), String> {
+pub struct Acquisition {
+    pub token: String,
+    pub manager: AuthorizationManager,
+    pub acquired_at: u64,
+}
+
+pub async fn authenticate(url: &str, config: &Config) -> Result<Acquisition, String> {
     config.validate()?;
     validate_transport_url(url)?;
     // rmcp 3.5.1's JWT exchange retains a non-Send form serializer across
@@ -197,7 +200,7 @@ pub async fn authenticate(
 async fn authenticate_manager(
     mut manager: AuthorizationManager,
     config: &Config,
-) -> Result<(String, AuthorizationManager), String> {
+) -> Result<Acquisition, String> {
     let resolution = manager
         .resolve_metadata()
         .await
@@ -231,6 +234,9 @@ async fn authenticate_manager(
         .with_subscriber(tracing::subscriber::NoSubscriber::default())
         .await
         .map_err(|_| "machine OAuth token exchange failed")?;
+    // Match the token receipt clock, excluding metadata discovery and worker
+    // queueing from the lifetime of a freshly issued credential.
+    let acquired_at = now();
     // Do not call get_access_token: it may choose refresh_token for short-lived
     // tokens. Machine sessions always reacquire with client_credentials.
     let (_, token) = manager
@@ -242,7 +248,11 @@ async fn authenticate_manager(
         serde_json::to_value(token).map_err(|_| "machine OAuth token unavailable")?,
     )
     .map_err(|_| "machine OAuth token unavailable")?;
-    Ok((token.access_token, manager))
+    Ok(Acquisition {
+        token: token.access_token,
+        manager,
+        acquired_at,
+    })
 }
 
 #[derive(Deserialize)]
@@ -251,7 +261,21 @@ pub struct Token {
     pub expires_in: Option<u64>,
 }
 
+pub struct Deadlines {
+    pub expires_at: u64,
+    pub refresh_at: u64,
+}
+
 pub async fn expiry(manager: &AuthorizationManager, acquired_at: u64) -> Result<u64, String> {
+    Ok(deadlines(manager, acquired_at).await?.refresh_at)
+}
+
+/// Admission uses actual expiry, not the proactive refresh buffer: a freshly
+/// issued short-lived token is still usable for its initial handshake.
+pub async fn deadlines(
+    manager: &AuthorizationManager,
+    acquired_at: u64,
+) -> Result<Deadlines, String> {
     let (_, token) = manager
         .get_credentials()
         .await
@@ -260,10 +284,16 @@ pub async fn expiry(manager: &AuthorizationManager, acquired_at: u64) -> Result<
         serde_json::to_value(token).map_err(|_| "machine OAuth token unavailable")?,
     )
     .map_err(|_| "machine OAuth token unavailable")?;
-    Ok(token
-        .expires_in
-        .map(|seconds| acquired_at.saturating_add(seconds.saturating_sub(30)))
-        .unwrap_or(u64::MAX))
+    Ok(Deadlines {
+        expires_at: token
+            .expires_in
+            .map(|seconds| acquired_at.saturating_add(seconds))
+            .unwrap_or(u64::MAX),
+        refresh_at: token
+            .expires_in
+            .map(|seconds| acquired_at.saturating_add(seconds.saturating_sub(30)))
+            .unwrap_or(u64::MAX),
+    })
 }
 
 pub fn now() -> u64 {
