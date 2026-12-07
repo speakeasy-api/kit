@@ -52,12 +52,45 @@ pub(super) async fn with_refresh_lock<T>(
     Ok(REFRESH_LOCK.scope((storage.clone(), lock), operation).await)
 }
 
-/// A restore is publishable only while both its token record and logout epoch
-/// still match. Keep secrets zeroized and never expose them in diagnostics.
+/// Capture token and logout epoch for the point-in-time backend admission check.
+/// Keep secrets zeroized and never expose them in diagnostics.
 #[derive(PartialEq, Eq)]
 pub(super) struct Snapshot {
     generation: Option<Zeroizing<Vec<u8>>>,
     credentials: Option<Zeroizing<Vec<u8>>>,
+    expiry: Option<(u64, u64)>,
+}
+
+impl Snapshot {
+    fn remaining(&self) -> Option<u64> {
+        let (received_at, expires_in) = self.expiry?;
+        // Match rmcp 3.9: wall-clock seconds and saturating elapsed time.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        Some(expires_in.saturating_sub(now.saturating_sub(received_at)))
+    }
+
+    pub(super) fn needs_refresh(&self) -> bool {
+        // rmcp 3.9 uses a strict 30-second proactive refresh buffer.
+        self.remaining().is_some_and(|remaining| remaining < 30)
+    }
+
+    pub(super) fn expired(&self) -> bool {
+        self.remaining() == Some(0)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct StoredExpiry {
+    token_received_at: Option<u64>,
+    token_response: Option<TokenExpiry>,
+}
+
+#[derive(serde::Deserialize)]
+struct TokenExpiry {
+    expires_in: Option<u64>,
 }
 
 pub(super) async fn snapshot(
@@ -67,14 +100,29 @@ pub(super) async fn snapshot(
     let lock = refresh_lock(storage).await?;
     let epoch = storage.entry(EPOCH_NAMESPACE, identity);
     let entry = storage.entry(NAMESPACE, identity);
-    blocking(move || {
+    let (generation, credentials) = blocking(move || {
         let _lock = lock;
-        Ok(Snapshot {
-            generation: epoch.load()?,
-            credentials: entry.load()?,
-        })
+        Ok((epoch.load()?, entry.load()?))
     })
-    .await
+    .await?;
+    let expiry = credentials
+        .as_ref()
+        .map(|bytes| {
+            serde_json::from_slice::<StoredExpiry>(bytes)
+                .map(|stored| {
+                    stored
+                        .token_received_at
+                        .zip(stored.token_response.and_then(|token| token.expires_in))
+                })
+                .map_err(|_| AuthError::InternalError("could not read OAuth token expiry".into()))
+        })
+        .transpose()?
+        .flatten();
+    Ok(Snapshot {
+        generation,
+        credentials,
+        expiry,
+    })
 }
 
 /// Report observed removal separately from restart durability.

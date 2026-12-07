@@ -287,17 +287,33 @@ pub async fn clear(
     .map_err(|error| format!("could not clear OAuth credentials: {error}"))
 }
 
-/// Check the manager's persisted generation before publishing an interactive result.
+/// Check the callback token against the persisted generation and current token.
 /// This is a point-in-time check, not a lease: callers must still serialize local
 /// publication against reset. It must not be used for machine/workload managers.
-pub async fn validate(manager: &mut AuthorizationManager) -> Result<(), String> {
+pub async fn validate(
+    manager: &mut AuthorizationManager,
+    expected_token: &str,
+) -> Result<(), String> {
     match manager.initialize_from_store().await {
-        Ok(true) => Ok(()),
+        Ok(true) => {}
         Ok(false) | Err(AuthError::AuthorizationRequired) => {
-            Err("OAuth authorization was cleared; sign in again".into())
+            return Err("OAuth authorization was cleared; sign in again".into());
         }
-        Err(error) => Err(format!("could not validate OAuth authorization: {error}")),
+        Err(error) => return Err(format!("could not validate OAuth authorization: {error}")),
     }
+    // Loading the epoch alone does not detect another writer rotating tokens
+    // without clearing the login. Read the current credentials without allowing
+    // get_access_token to refresh over the network while backend admission is held.
+    let (_, token) = manager
+        .get_credentials()
+        .await
+        .map_err(|error| format!("could not validate OAuth credentials: {error}"))?;
+    let token = serde_json::to_value(token)
+        .map_err(|error| format!("could not inspect OAuth credentials: {error}"))?;
+    if token["access_token"].as_str() != Some(expected_token) {
+        return Err("OAuth authorization changed before admission; sign in again".into());
+    }
+    Ok(())
 }
 
 /// Server names are not part of the persisted interactive credential identity.
@@ -1412,7 +1428,52 @@ mod tests {
             .unwrap()
             .1
             .unwrap();
-        let error = super::validate(&mut manager).await.unwrap_err();
+        let error = super::validate(&mut manager, "obsolete-access")
+            .await
+            .unwrap_err();
         assert!(error.contains("cleared"));
+    }
+
+    #[tokio::test]
+    async fn publication_validation_rejects_same_epoch_token_rotation_without_refresh() {
+        let store = InMemoryCredentialStore::new();
+        store
+            .save(refresh_credentials(
+                "callback-access",
+                "callback-refresh",
+                0,
+            ))
+            .await
+            .unwrap();
+        let mut manager = AuthorizationManager::new("https://validate-rotation.invalid/mcp")
+            .await
+            .unwrap();
+        manager.set_metadata(
+            serde_json::from_value(json!({
+                "authorization_endpoint": "https://validate-rotation.invalid/authorize",
+                "token_endpoint": "https://validate-rotation.invalid/token"
+            }))
+            .unwrap(),
+        );
+        manager.set_credential_store(store.clone());
+        super::validate(&mut manager, "callback-access")
+            .await
+            .unwrap();
+        // A normal token-store save advances credentials without clearing or
+        // changing the store epoch. Expiry is deliberately in the past: this
+        // admission check must never try to refresh at the invalid endpoint.
+        let rotated = refresh_credentials("rotated-access", "rotated-refresh", 0);
+        store.save(rotated.clone()).await.unwrap();
+        let error = super::validate(&mut manager, "callback-access")
+            .await
+            .unwrap_err();
+        assert!(error.contains("changed before admission"));
+        super::validate(&mut manager, "rotated-access")
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(store.load().await.unwrap().unwrap()).unwrap(),
+            serde_json::to_value(rotated).unwrap()
+        );
     }
 }

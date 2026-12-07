@@ -1799,3 +1799,6 @@ async fn token_only_rejection_refreshes_despite_historical_scope_hints() {
 
 #[path = "auth_initialization_tests.rs"]
 mod initialization;
+
+#[path = "auth_callback_admission_tests.rs"]
+mod callback_admission;
