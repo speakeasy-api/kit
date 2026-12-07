@@ -3121,7 +3121,7 @@ dependencies = [
 
 [[package]]
 name = "kit"
-version = "0.3.1"
+version = "0.3.2"
 dependencies = [
  "a2a-protocol-client",
  "a2a-protocol-server",
