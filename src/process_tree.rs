@@ -31,6 +31,30 @@ pub(crate) fn terminate_process_tree_with_pid(child: &mut Child, pid: u32) {
     let _ = child.wait();
 }
 
+/// Kills an isolated process tree when dropped, such as when the task that
+/// owns the child is cancelled at shutdown. `kill_on_drop` reaches only the
+/// direct child, and an isolated group misses group-directed signals sent to
+/// Kit. Disarm it once the leader is reaped: its PID may then be reused.
+pub(crate) struct ProcessTreeGuard(Option<u32>);
+
+impl ProcessTreeGuard {
+    pub(crate) fn new(pid: u32) -> Self {
+        Self(Some(pid))
+    }
+
+    pub(crate) fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0.take() {
+            kill_process_tree(pid);
+        }
+    }
+}
+
 /// Starts an asynchronous child as the leader of an isolated process tree.
 pub(crate) fn isolate_tokio_process_tree(command: &mut tokio::process::Command) {
     isolate_process_tree(command.as_std_mut());

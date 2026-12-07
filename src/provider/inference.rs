@@ -213,6 +213,9 @@ async fn run_command(argv: &[String]) -> Result<zeroize::Zeroizing<String>, Stri
         .spawn()
         .map_err(|_| failed("could not be started"))?;
     let pid = child.id().ok_or_else(|| failed("could not be started"))?;
+    // Declared after the child, so it drops first, while the leader is
+    // still unreaped and its PID still names this group.
+    let mut guard = crate::process_tree::ProcessTreeGuard::new(pid);
     let mut output = child
         .stdout
         .take()
@@ -232,17 +235,21 @@ async fn run_command(argv: &[String]) -> Result<zeroize::Zeroizing<String>, Stri
         if stdout.len() > MAX_COMMAND_OUTPUT {
             return Err(failed("printed more than a token"));
         }
-        child.wait().await.map_err(|_| failed("failed"))
+        let status = child.wait().await.map_err(|_| failed("failed"))?;
+        guard.disarm();
+        Ok(status)
     })
     .await;
     let status = match outcome {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
             crate::process_tree::terminate_tokio_process_tree(&mut child, pid).await;
+            guard.disarm();
             return Err(error);
         }
         Err(_) => {
             crate::process_tree::terminate_tokio_process_tree(&mut child, pid).await;
+            guard.disarm();
             return Err(failed("timed out"));
         }
     };
@@ -503,15 +510,81 @@ mod tests {
         assert_eq!(runs(&log), 1);
     }
 
+    /// A named pipe whose reading end reports end of file once every
+    /// writer has exited, whether or not anything has reaped them yet.
+    fn held_pipe(dir: &std::path::Path) -> (std::path::PathBuf, std::fs::File) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let fifo = dir.join("held");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+        // Opened first, without blocking, so a writer's open does not wait.
+        let reader = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        (fifo, reader)
+    }
+
+    fn wait_for_writers_to_exit(mut reader: std::fs::File) {
+        use std::io::Read as _;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut buffer = [0; 64];
+        loop {
+            match reader.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => panic!("{error}"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a descendant still holds the pipe"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn shutdown_takes_a_running_command_and_its_programs_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (fifo, reader) = held_pipe(dir.path());
+        let started = dir.path().join("started");
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let auth = command(&format!(
+                "exec 3>'{}'; sleep 30 & touch '{}'; wait",
+                fifo.display(),
+                started.display()
+            ));
+            // The caller stops waiting; the shared run stays in flight.
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                auth.authenticate(None),
+            )
+            .await;
+            while !started.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        // Shutting the runtime down drops the in-flight run.
+        drop(runtime);
+        wait_for_writers_to_exit(reader);
+    }
+
     #[tokio::test]
     async fn a_failed_command_takes_the_programs_it_started_with_it() {
         let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("pid");
-        // A wrapper that starts a long-lived program holding its output,
-        // then overflows the output limit.
+        let (fifo, reader) = held_pipe(dir.path());
+        // The wrapper opens the pipe, starts a long-lived program that
+        // inherits it, then overflows the output limit.
         let error = command(&format!(
-            "sleep 30 & echo $! > '{}'; yes token",
-            pidfile.display()
+            "exec 3>'{}'; sleep 30 & yes token",
+            fifo.display()
         ))
         .authenticate(None)
         .await
@@ -519,20 +592,9 @@ mod tests {
         .unwrap()
         .to_string();
         assert!(error.contains("more than a token"), "{error}");
-        let pid: i32 = std::fs::read_to_string(&pidfile)
-            .unwrap()
-            .trim()
-            .parse()
+        tokio::task::spawn_blocking(move || wait_for_writers_to_exit(reader))
+            .await
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        // SAFETY: signal 0 only checks that the process exists.
-        while unsafe { libc::kill(pid, 0) } == 0 {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "descendant {pid} survived"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
     }
 
     #[tokio::test]
