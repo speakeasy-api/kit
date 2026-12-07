@@ -52,10 +52,11 @@ pub(super) async fn with_refresh_lock<T>(
     Ok(REFRESH_LOCK.scope((storage.clone(), lock), operation).await)
 }
 
+/// Return saved-login provenance only after the entire invalidation has persisted.
 pub(super) async fn invalidate(
     storage: &CredentialStorage,
     identity: &str,
-) -> Result<(), AuthError> {
+) -> Result<bool, AuthError> {
     let mut generation = [0; 32];
     getrandom::fill(&mut generation).map_err(|error| {
         AuthError::InternalError(format!("could not create OAuth epoch: {error}"))
@@ -68,7 +69,7 @@ pub(super) async fn invalidate(
         let _lock = lock;
         // Fence first. A deletion failure reports an error but never re-enables old writers.
         epoch.save(&generation)?;
-        current.delete()?;
+        let removed = current.delete()?;
         // The filesystem facade can retain mutations in memory while disk is
         // unavailable. Logout may only claim restart durability after every
         // fence and tombstone has crossed the persistence barrier.
@@ -76,7 +77,7 @@ pub(super) async fn invalidate(
             epoch.require_disk()?;
             current.require_disk()?;
         }
-        Ok(())
+        Ok(removed)
     })
     .await
 }
@@ -233,6 +234,24 @@ mod tests {
 
     use super::McpCredentialStore;
     use crate::credentials::CredentialStorage;
+
+    #[tokio::test]
+    async fn invalidation_reports_only_credentials_removed_by_successful_transaction() {
+        let directory = tempfile::tempdir().unwrap();
+        for storage in [
+            CredentialStorage::Memory,
+            CredentialStorage::Filesystem(directory.path().to_path_buf()),
+        ] {
+            let identity = "removed-login";
+            assert!(!super::invalidate(&storage, identity).await.unwrap());
+            storage
+                .entry(super::NAMESPACE, identity)
+                .save(b"saved login")
+                .unwrap();
+            assert!(super::invalidate(&storage, identity).await.unwrap());
+            assert!(!super::invalidate(&storage, identity).await.unwrap());
+        }
+    }
 
     #[tokio::test]
     async fn legacy_identity_migration_is_idempotent_and_preserves_current_credentials() {

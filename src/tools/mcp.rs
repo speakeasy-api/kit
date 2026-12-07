@@ -3026,20 +3026,35 @@ impl McpRuntime {
             .as_deref()
             .ok_or_else(|| ToolError::InvalidInput(format!("MCP server {name} is not remote")))?;
         let oauth = record.oauth.unwrap_or_default();
-        let result = credentials::with_refresh_lock(&self.inner.credential_storage, async {
-            let storage_result = auth::clear(url, &oauth, &self.inner.credential_storage).await;
-            self.fence_authentication(&affected)
-                .await
-                .map(|publication| (publication, storage_result))
-        })
-        .await;
+        let result = loop {
+            let attempt = credentials::with_refresh_lock(&self.inner.credential_storage, async {
+                // Admit before durable mutation, without waiting for unrelated
+                // backend IO while holding the store-wide credential lock.
+                let Ok(manager) = self.inner.manager.try_lock() else {
+                    return None;
+                };
+                let storage_result = auth::clear(url, &oauth, &self.inner.credential_storage).await;
+                Some(
+                    self.fence_authentication(&affected, storage_result == Ok(true), manager)
+                        .await
+                        .map(|publication| (publication, storage_result.map(|_| ()))),
+                )
+            })
+            .await;
+            match attempt {
+                Ok(Some(result)) => break Ok(result),
+                Err(error) => break Err(error),
+                Ok(None) => drop(self.inner.manager.lock().await),
+            }
+        };
         let (publication, storage_result) = match result {
             Ok(result) => result?,
             Err(error) => {
                 // Failure to acquire the persistent lock must still revoke this
                 // runtime's owners. Never claim durable revocation in this case.
                 (
-                    self.fence_authentication(&affected).await?,
+                    self.fence_authentication(&affected, false, self.inner.manager.lock().await)
+                        .await?,
                     Err(error.to_string()),
                 )
             }
@@ -3054,14 +3069,18 @@ impl McpRuntime {
 
     /// Caller holds sorted alias operation writers, initialization, and auth_setup.
     /// Maps commit together before backend shutdown; drops occur outside map guards.
-    async fn fence_authentication(
-        &self,
+    async fn fence_authentication<'a>(
+        &'a self,
         affected: &[String],
-    ) -> Result<BackendPublication<'_>, ToolError> {
-        let publication = self
-            .begin_backend_publication()
-            .await
-            .map_err(ToolError::Unavailable)?;
+        removed_login: bool,
+        manager: tokio::sync::MutexGuard<'a, McpServerManager>,
+    ) -> Result<BackendPublication<'a>, ToolError> {
+        self.ensure_healthy().map_err(ToolError::Unavailable)?;
+        let publication = BackendPublication {
+            manager: Some(manager),
+            healthy: Arc::clone(&self.inner.healthy),
+            armed: true,
+        };
         // Commit retirement without awaits after acquiring the coordinated maps.
         let mut challenges = self.inner.challenges.lock().await;
         let mut pending = self.inner.pending.lock().await;
@@ -3071,14 +3090,15 @@ impl McpRuntime {
         // Aliases share this exact credential identity. Record that clearing it
         // retired an interactive login, without inferring OAuth from configuration
         // alone (public servers must remain public). This fact is config-scoped.
-        let known_login = affected.iter().any(|name| {
-            sessions.contains_key(name)
-                || pending.contains_key(name)
-                || challenges.contains_key(name)
-                || servers.get(name).is_some_and(|record| {
-                    record.cleared_interactive_login || !record.discovery_hints.is_empty()
-                })
-        });
+        let known_login = removed_login
+            || affected.iter().any(|name| {
+                sessions.contains_key(name)
+                    || pending.contains_key(name)
+                    || challenges.contains_key(name)
+                    || servers.get(name).is_some_and(|record| {
+                        record.cleared_interactive_login || !record.discovery_hints.is_empty()
+                    })
+            });
         let alias_hints = affected
             .iter()
             .filter_map(|name| servers.get(name))

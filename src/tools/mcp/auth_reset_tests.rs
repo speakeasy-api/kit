@@ -1552,6 +1552,33 @@ async fn clear_then_ordinary_auth_restores_tool_only_login_and_aliases() {
 }
 
 #[tokio::test]
+async fn lazy_clear_preserves_saved_login_provenance_for_all_aliases() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (base, _calls, server) = anonymous_oauth_peer(true, false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        let entry = json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}});
+        std::fs::write(&path, json!({"mcpServers":{"remote":entry,"alias":entry}}).to_string()).unwrap();
+        let token = serde_json::from_value(json!({"access_token":"saved-access","refresh_token":"saved-refresh","token_type":"Bearer","expires_in":3600})).unwrap();
+        let saved = rmcp::transport::auth::StoredCredentials::new("kit-client".into(), Some(token), vec![], None);
+        let credential = storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"));
+        credential.save(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let runtime = connect_with_initialization(Some(path.as_path()), &[], true, storage, false).await.unwrap();
+        assert!(runtime.inner.oauth_sessions.lock().await.is_empty());
+        let cleared = runtime.authorize_action("remote", "session".into(), AuthAction::Clear).await.unwrap();
+        assert_eq!(cleared["affected_servers"], json!(["alias", "remote"]));
+        assert!(credential.load().unwrap().is_none());
+        for name in ["alias", "remote"] {
+            let result = runtime.authorize(name, "session".into()).await.unwrap();
+            assert_eq!(result["status"], "pending", "saved login must not become anonymous for {name}");
+        }
+        runtime.authorize_action("remote", "session".into(), AuthAction::Clear).await.unwrap();
+        server.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn ordinary_auth_keeps_genuinely_public_server_connected() {
     let directory = tempfile::tempdir().unwrap();
     let peer = super::refresh_tests::Peer::with_protocol(vec![], false).await;

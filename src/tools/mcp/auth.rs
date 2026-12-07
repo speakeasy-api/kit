@@ -261,13 +261,14 @@ pub async fn begin(
 /// Forget interactive OAuth credentials, fencing managers and pending callbacks.
 /// Identical URL/config identities intentionally share credentials, even across server names.
 /// Machine and workload authentication do not persist interactive credentials.
+/// Returns whether a saved credential was removed, only after durable invalidation succeeds.
 pub async fn clear(
     resource_url: &str,
     config: &Config,
     credential_storage: &CredentialStorage,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let Config::Oauth(config) = config else {
-        return Ok(());
+        return Ok(false);
     };
     config.validate()?;
     // The legacy key omits scopes and can belong to another configured server.
