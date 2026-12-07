@@ -2045,6 +2045,35 @@ impl McpRuntime {
         })
     }
 
+    /// Acquire the persistent transaction before manager admission, but never
+    /// await a busy backend while owning the store-wide credential lock. The
+    /// operation is consumed only after both owners are held, before mutation.
+    async fn with_credential_manager<'a, T, F>(
+        &'a self,
+        operation: impl FnOnce(tokio::sync::MutexGuard<'a, McpServerManager>) -> F,
+    ) -> Result<T, rmcp::transport::auth::AuthError>
+    where
+        F: std::future::Future<Output = T>,
+    {
+        let mut operation = Some(operation);
+        loop {
+            let attempt = credentials::with_refresh_lock(&self.inner.credential_storage, async {
+                let Ok(manager) = self.inner.manager.try_lock() else {
+                    return None;
+                };
+                let operation = operation.take()?;
+                Some(operation(manager).await)
+            })
+            .await?;
+            if let Some(result) = attempt {
+                return Ok(result);
+            }
+            // Availability is a wakeup, not ownership transfer. Preserve order
+            // by dropping this guard before retrying the credential transaction.
+            drop(self.inner.manager.lock().await);
+        }
+    }
+
     fn new(
         manager: McpServerManager,
         servers: Arc<RwLock<BTreeMap<String, ServerRecord>>>,
@@ -2695,16 +2724,16 @@ impl McpRuntime {
             });
         // Unrelated transports do not depend on the OAuth credential store.
         if !other_records.is_empty() {
-            self.initialize_records(other_records).await?;
+            self.initialize_records(other_records, None).await?;
         }
         if !oauth_records.is_empty() {
             // Restore and publication remain one transaction: clear cannot
             // overtake an already-read token, including across aliases.
-            match credentials::with_refresh_lock(
-                &self.inner.credential_storage,
-                self.initialize_records(oauth_records.clone()),
-            )
-            .await
+            match self
+                .with_credential_manager(|manager| {
+                    self.initialize_records(oauth_records.clone(), Some(manager))
+                })
+                .await
             {
                 Ok(result) => result?,
                 Err(error) => {
@@ -2725,7 +2754,11 @@ impl McpRuntime {
 
     /// Called with the initialization guard, and (when restoring OAuth) the
     /// credential transaction, held through backend and status publication.
-    async fn initialize_records(&self, records: Vec<(String, ServerRecord)>) -> Result<(), String> {
+    async fn initialize_records<'a>(
+        &'a self,
+        records: Vec<(String, ServerRecord)>,
+        admitted_manager: Option<tokio::sync::MutexGuard<'a, McpServerManager>>,
+    ) -> Result<(), String> {
         let expected_owners = {
             let sessions = self.inner.oauth_sessions.lock().await;
             let mut owners = BTreeMap::new();
@@ -2776,7 +2809,17 @@ impl McpRuntime {
             }
         }
 
-        let mut publication = self.begin_backend_publication().await?;
+        let mut publication = match admitted_manager {
+            Some(manager) => {
+                self.ensure_healthy()?;
+                BackendPublication {
+                    manager: Some(manager),
+                    healthy: Arc::clone(&self.inner.healthy),
+                    armed: true,
+                }
+            }
+            None => self.begin_backend_publication().await?,
+        };
         let settled = {
             let manager = publication.backend()?;
             let mut to_connect = Vec::new();
@@ -3026,27 +3069,20 @@ impl McpRuntime {
             .as_deref()
             .ok_or_else(|| ToolError::InvalidInput(format!("MCP server {name} is not remote")))?;
         let oauth = record.oauth.unwrap_or_default();
-        let result = loop {
-            let attempt = credentials::with_refresh_lock(&self.inner.credential_storage, async {
-                // Admit before durable mutation, without waiting for unrelated
-                // backend IO while holding the store-wide credential lock.
-                let Ok(manager) = self.inner.manager.try_lock() else {
-                    return None;
-                };
-                let storage_result = auth::clear(url, &oauth, &self.inner.credential_storage).await;
-                Some(
-                    self.fence_authentication(&affected, storage_result == Ok(true), manager)
-                        .await
-                        .map(|publication| (publication, storage_result.map(|_| ()))),
-                )
+        let result = self
+            .with_credential_manager(|manager| async {
+                let (removed_login, storage_result) =
+                    match auth::clear(url, &oauth, &self.inner.credential_storage).await {
+                        Ok(outcome) => outcome,
+                        Err(error) => (false, Err(error)),
+                    };
+                // An accepted deletion is local login evidence even when its
+                // persistence barrier fails. Report durability after retirement.
+                self.fence_authentication(&affected, removed_login, manager)
+                    .await
+                    .map(|publication| (publication, storage_result))
             })
             .await;
-            match attempt {
-                Ok(Some(result)) => break Ok(result),
-                Err(error) => break Err(error),
-                Ok(None) => drop(self.inner.manager.lock().await),
-            }
-        };
         let (publication, storage_result) = match result {
             Ok(result) => result?,
             Err(error) => {
@@ -3315,8 +3351,8 @@ impl McpRuntime {
         let needs_sign_in = action == AuthAction::Reauthenticate
             || (record.cleared_interactive_login && expected_owner.is_none());
         let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
-        let request = match challenge {
-            Some(request) => request,
+        let (request, genuine_challenge) = match challenge {
+            Some(request) => (request, true),
             None => {
                 let mut publication = self
                     .begin_backend_publication()
@@ -3341,7 +3377,7 @@ impl McpRuntime {
                 match connected {
                     Ok(()) if needs_sign_in => {
                         publication.complete();
-                        connect_auth_request(name)
+                        (connect_auth_request(name), false)
                     }
                     Ok(()) => {
                         self.commit_auth_state(
@@ -3362,7 +3398,7 @@ impl McpRuntime {
                     }
                     Err(McpError::AuthRequired(request)) => {
                         publication.complete();
-                        *request
+                        (*request, true)
                     }
                     Err(error) => {
                         publication.complete();
@@ -3373,11 +3409,13 @@ impl McpRuntime {
                 }
             }
         };
+        // A successful anonymous probe supplies only a setup-local request.
+        // Do not turn failed OAuth discovery into evidence of a server challenge.
         self.commit_auth_state(
             name,
             &record.fingerprint,
             expected_owner.as_ref(),
-            Some(Some(request.clone())),
+            Some(genuine_challenge.then(|| request.clone())),
             ServerStatus::AuthenticationRequired,
             None,
         )
@@ -3577,147 +3615,112 @@ impl McpRuntime {
         let operation = self.operation_gate(&server).await;
         let _operation = operation.write().await;
         let _reload = self.inner.reload.lock().await;
-        let mut completion = Some((finished, request));
-        let result = loop {
-            let attempt = credentials::with_refresh_lock(&self.inner.credential_storage, async {
-                // Never queue behind network-controlled backend work while owning
-                // the store-wide lock. A busy manager consumes neither the callback
-                // completion nor a publication claim; waiting happens below instead.
-                let Ok(backend) = self.inner.manager.try_lock() else {
-                    return None;
-                };
-                Some(
-                    async {
-                        {
-                            let registrations = self.inner.pending.lock().await;
-                            let sessions = self.inner.oauth_sessions.lock().await;
-                            let servers = self.inner.servers.read().await;
-                            if !registrations.get(&server).is_some_and(|flow| {
-                                Arc::ptr_eq(&flow.identity, &identity)
-                                    && flow.fingerprint == fingerprint
-                            }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
-                                || servers
-                                    .get(&server)
-                                    .is_none_or(|record| record.fingerprint != fingerprint)
-                            {
-                                return Err("MCP authentication flow was superseded".to_string());
-                            }
-                            if let Some(session) = &expected {
-                                session.check_usable().map_err(|error| error.to_string())?;
-                            }
-                        }
-                        let completed = async {
-                            let (finished, request) = completion.take().ok_or_else(|| {
-                                "MCP callback completion already consumed".to_string()
-                            })?;
-                            let (token, mut manager) = finished?;
-                            // Callback token exchange may have finished before a reset in
-                            // another process. Loading verifies its captured store epoch;
-                            // hold the credential transaction until publication completes.
-                            auth::validate(&mut manager).await?;
-                            let publication = self
-                                .apply_credentials_with_manager(
-                                    &server,
-                                    request,
-                                    token.clone(),
-                                    backend,
-                                )
-                                .await?;
-                            Ok::<_, String>((
-                                Arc::new(OAuthSession::new(manager, token)),
-                                publication,
-                            ))
-                        }
-                        .await;
-                        let mut challenges = self.inner.challenges.lock().await;
-                        let mut registrations = self.inner.pending.lock().await;
-                        let mut sessions = self.inner.oauth_sessions.lock().await;
-                        let mut servers = self.inner.servers.write().await;
-                        if !registrations.get(&server).is_some_and(|flow| {
-                            Arc::ptr_eq(&flow.identity, &identity)
-                                && flow.fingerprint == fingerprint
-                        }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
-                        {
-                            return Err("MCP authentication flow changed before commit".into());
-                        }
-                        self.ensure_healthy()?;
-                        let tokens = expected
-                            .as_ref()
-                            .map(|session| session.lock_tokens())
-                            .transpose()
-                            .map_err(|error| error.to_string())?;
-                        let record = servers
-                            .get_mut(&server)
-                            .filter(|record| record.fingerprint == fingerprint)
-                            .ok_or_else(|| {
-                                "MCP configuration changed before authentication commit".to_string()
-                            })?;
-                        let mut next_challenges = challenges.clone();
-                        let mut next_registrations = registrations.clone();
-                        let mut next_sessions = sessions.clone();
-                        next_registrations.remove(&server);
-                        if let Ok((session, _)) = &completed {
-                            next_challenges.remove(&server);
-                            next_sessions.insert(server.clone(), Arc::clone(session));
-                        }
-                        let status = if completed.is_ok() {
-                            ServerStatus::Connected
-                        } else {
-                            ServerStatus::AuthenticationRequired
-                        };
-                        if completed.is_ok()
-                            && let Some(owner) = &expected
-                        {
-                            let state = owner.generation.load(Ordering::Acquire);
-                            owner
-                                .check_phase(state)
-                                .map_err(|error| error.to_string())?;
-                            owner
-                                .generation
-                                .compare_exchange(
-                                    state,
-                                    state | OAuthSession::ISOLATED,
-                                    Ordering::AcqRel,
-                                    Ordering::Acquire,
-                                )
-                                .map_err(|_| {
-                                    "MCP OAuth owner changed at authentication commit".to_string()
-                                })?;
-                        }
-                        let retired = (
-                            std::mem::replace(&mut *challenges, next_challenges),
-                            std::mem::replace(&mut *registrations, next_registrations),
-                            std::mem::replace(&mut *sessions, next_sessions),
-                            std::mem::replace(&mut record.status, status),
-                        );
-                        drop(tokens);
-                        drop(servers);
-                        drop(sessions);
-                        drop(registrations);
-                        drop(challenges);
-                        drop(retired);
-                        Ok(match completed {
-                            Ok((_, publication)) => {
-                                publication.complete();
-                                Ok(())
-                            }
-                            Err(error) => Err(error),
-                        })
+        let result = self
+            .with_credential_manager(|backend| async {
+                {
+                    let registrations = self.inner.pending.lock().await;
+                    let sessions = self.inner.oauth_sessions.lock().await;
+                    let servers = self.inner.servers.read().await;
+                    if !registrations.get(&server).is_some_and(|flow| {
+                        Arc::ptr_eq(&flow.identity, &identity) && flow.fingerprint == fingerprint
+                    }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
+                        || servers
+                            .get(&server)
+                            .is_none_or(|record| record.fingerprint != fingerprint)
+                    {
+                        return Err("MCP authentication flow was superseded".to_string());
                     }
-                    .await,
-                )
+                    if let Some(session) = &expected {
+                        session.check_usable().map_err(|error| error.to_string())?;
+                    }
+                }
+                let completed = async {
+                    let (token, mut manager) = finished?;
+                    // Callback token exchange may have finished before a reset in
+                    // another process. Loading verifies its captured store epoch;
+                    // hold the credential transaction until publication completes.
+                    auth::validate(&mut manager).await?;
+                    let publication = self
+                        .apply_credentials_with_manager(&server, request, token.clone(), backend)
+                        .await?;
+                    Ok::<_, String>((Arc::new(OAuthSession::new(manager, token)), publication))
+                }
+                .await;
+                let mut challenges = self.inner.challenges.lock().await;
+                let mut registrations = self.inner.pending.lock().await;
+                let mut sessions = self.inner.oauth_sessions.lock().await;
+                let mut servers = self.inner.servers.write().await;
+                if !registrations.get(&server).is_some_and(|flow| {
+                    Arc::ptr_eq(&flow.identity, &identity) && flow.fingerprint == fingerprint
+                }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
+                {
+                    return Err("MCP authentication flow changed before commit".into());
+                }
+                self.ensure_healthy()?;
+                let tokens = expected
+                    .as_ref()
+                    .map(|session| session.lock_tokens())
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+                let record = servers
+                    .get_mut(&server)
+                    .filter(|record| record.fingerprint == fingerprint)
+                    .ok_or_else(|| {
+                        "MCP configuration changed before authentication commit".to_string()
+                    })?;
+                let mut next_challenges = challenges.clone();
+                let mut next_registrations = registrations.clone();
+                let mut next_sessions = sessions.clone();
+                next_registrations.remove(&server);
+                if let Ok((session, _)) = &completed {
+                    next_challenges.remove(&server);
+                    next_sessions.insert(server.clone(), Arc::clone(session));
+                }
+                let status = if completed.is_ok() {
+                    ServerStatus::Connected
+                } else {
+                    ServerStatus::AuthenticationRequired
+                };
+                if completed.is_ok()
+                    && let Some(owner) = &expected
+                {
+                    let state = owner.generation.load(Ordering::Acquire);
+                    owner
+                        .check_phase(state)
+                        .map_err(|error| error.to_string())?;
+                    owner
+                        .generation
+                        .compare_exchange(
+                            state,
+                            state | OAuthSession::ISOLATED,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        )
+                        .map_err(|_| {
+                            "MCP OAuth owner changed at authentication commit".to_string()
+                        })?;
+                }
+                let retired = (
+                    std::mem::replace(&mut *challenges, next_challenges),
+                    std::mem::replace(&mut *registrations, next_registrations),
+                    std::mem::replace(&mut *sessions, next_sessions),
+                    std::mem::replace(&mut record.status, status),
+                );
+                drop(tokens);
+                drop(servers);
+                drop(sessions);
+                drop(registrations);
+                drop(challenges);
+                drop(retired);
+                Ok(match completed {
+                    Ok((_, publication)) => {
+                        publication.complete();
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                })
             })
             .await;
-            match attempt {
-                Ok(Some(result)) => break Ok(result),
-                Err(error) => break Err(error),
-                Ok(None) => {
-                    // Availability is only a wakeup, not ownership transfer. Drop
-                    // this guard before reacquiring credentials to preserve order.
-                    drop(self.inner.manager.lock().await);
-                }
-            }
-        };
         let result = match result {
             Ok(result) => result,
             Err(error) => {

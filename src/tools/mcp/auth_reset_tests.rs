@@ -1296,11 +1296,12 @@ async fn assert_repeated_reauth_hints(connect_metadata: Option<&'static str>) {
                 .unwrap();
             assert_eq!(result["status"], "pending");
             assert_anonymous_probe_retired(&runtime).await;
-            let fresh = runtime.inner.challenges.lock().await["remote"].clone();
-            assert!(matches!(fresh.operation, AuthOperation::McpConnect { .. }));
+            let fresh = runtime.inner.challenges.lock().await.get("remote").cloned();
             // Retained hints belong only to browser discovery, never to the
             // replayable challenge used to classify refresh versus consent.
             if let Some(metadata_path) = connect_metadata {
+                let fresh = fresh.unwrap();
+                assert!(matches!(fresh.operation, AuthOperation::McpConnect { .. }));
                 let header = fresh.challenge["www_authenticate"].as_str().unwrap();
                 assert!(header.contains("private.read"));
                 assert!(!header.contains("private.write"));
@@ -1310,7 +1311,7 @@ async fn assert_repeated_reauth_hints(connect_metadata: Option<&'static str>) {
                     assert!(header.contains(metadata_path));
                 }
             } else {
-                assert!(fresh.challenge.is_empty());
+                assert!(fresh.is_none(), "anonymous setup is not a server challenge");
             }
             let authorization = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
             let query = authorization.query_pairs().collect::<BTreeMap<_, _>>();
@@ -1579,6 +1580,56 @@ async fn lazy_clear_preserves_saved_login_provenance_for_all_aliases() {
 }
 
 #[tokio::test]
+async fn failed_durability_clear_preserves_saved_login_after_recovery_for_aliases() {
+    const CHILD: &str = "KIT_TEST_RESET_DURABILITY_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tools::mcp::auth_reset_tests::failed_durability_clear_preserves_saved_login_after_recovery_for_aliases", "--nocapture"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let blocked = Arc::new(AtomicBool::new(false));
+    let filesystem = crate::resilient_fs::Fs::new(Arc::new(credentials::test_support::Backend {
+        blocked: blocked.clone(),
+    }));
+    assert!(crate::resilient_fs::initialize_global(filesystem).is_ok());
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (base, _calls, server) = anonymous_oauth_peer(true, false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        let entry = json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}});
+        std::fs::write(&path, json!({"mcpServers":{"remote":entry,"alias":entry}}).to_string()).unwrap();
+        let token = serde_json::from_value(json!({"access_token":"saved-access","refresh_token":"saved-refresh","token_type":"Bearer","expires_in":3600})).unwrap();
+        let saved = rmcp::transport::auth::StoredCredentials::new("kit-client".into(), Some(token), vec![], None);
+        let credential = storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"));
+        credential.save(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let runtime = connect_with_initialization(Some(path.as_path()), &[], true, storage, false).await.unwrap();
+        assert!(runtime.inner.oauth_sessions.lock().await.is_empty());
+        blocked.store(true, Ordering::SeqCst);
+        let error = runtime.authorize_action("remote", "session".into(), AuthAction::Clear).await.unwrap_err();
+        assert!(error.to_string().contains("retained only in this process"));
+        assert!(credential.load().unwrap().is_none());
+        blocked.store(false, Ordering::SeqCst);
+        let cleared = runtime.authorize_action("remote", "session".into(), AuthAction::Clear).await.unwrap();
+        assert_eq!(cleared["affected_servers"], json!(["alias", "remote"]));
+        assert!(credential.load().unwrap().is_none());
+        for name in ["alias", "remote"] {
+            let result = runtime.authorize(name, "session".into()).await.unwrap();
+            assert_eq!(result["status"], "pending", "saved login must not become anonymous for {name}");
+        }
+        runtime.authorize_action("remote", "session".into(), AuthAction::Clear).await.unwrap();
+        server.abort();
+    }).await.unwrap();
+}
+
+#[tokio::test]
 async fn ordinary_auth_keeps_genuinely_public_server_connected() {
     let directory = tempfile::tempdir().unwrap();
     let peer = super::refresh_tests::Peer::with_protocol(vec![], false).await;
@@ -1600,6 +1651,84 @@ async fn ordinary_auth_keeps_genuinely_public_server_connected() {
     let result = runtime.authorize("remote", "session".into()).await.unwrap();
     assert_eq!(result["status"], "authenticated");
     assert!(runtime.inner.pending.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn clear_remembers_a_genuine_generic_bearer_challenge_without_discovery_hints() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            let _ = stream.read(&mut request).await;
+            let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+    });
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp.json");
+    std::fs::write(
+        &path,
+        json!({"mcpServers":{"remote":{"url":url}}}).to_string(),
+    )
+    .unwrap();
+    let runtime = connect_with_initialization(
+        Some(path.as_path()),
+        &[],
+        true,
+        CredentialStorage::Memory,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(runtime.authorize("remote", "session".into()).await.is_err());
+    assert!(runtime.inner.challenges.lock().await.contains_key("remote"));
+    assert!(
+        runtime.inner.servers.read().await["remote"]
+            .discovery_hints
+            .is_empty()
+    );
+    runtime
+        .authorize_action("remote", "session".into(), AuthAction::Clear)
+        .await
+        .unwrap();
+    assert!(runtime.inner.servers.read().await["remote"].cleared_interactive_login);
+    server.abort();
+}
+
+#[tokio::test]
+async fn failed_forced_sign_in_does_not_turn_public_server_into_oauth_server() {
+    let directory = tempfile::tempdir().unwrap();
+    let (base, _calls, server) = anonymous_oauth_peer(false, false).await;
+    let runtime = anonymous_runtime(&directory.path().join("mcp.json"), &base, false).await;
+    let path = directory.path().join("mcp.json");
+    let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    config["mcpServers"]["remote"]["auth"] = json!({"type":"oauth", "dynamicRegistration":true});
+    std::fs::write(&path, config.to_string()).unwrap();
+    runtime.reload_config().await.unwrap();
+    assert_eq!(
+        runtime.authorize("remote", "session".into()).await.unwrap()["status"],
+        "authenticated"
+    );
+    assert!(
+        runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .is_err()
+    );
+    assert!(
+        runtime.inner.challenges.lock().await.is_empty(),
+        "anonymous setup must not manufacture a server challenge"
+    );
+    runtime
+        .authorize_action("remote", "session".into(), AuthAction::Clear)
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.authorize("remote", "session".into()).await.unwrap()["status"],
+        "authenticated"
+    );
+    server.abort();
 }
 
 #[tokio::test]

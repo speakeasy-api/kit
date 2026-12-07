@@ -261,14 +261,14 @@ pub async fn begin(
 /// Forget interactive OAuth credentials, fencing managers and pending callbacks.
 /// Identical URL/config identities intentionally share credentials, even across server names.
 /// Machine and workload authentication do not persist interactive credentials.
-/// Returns whether a saved credential was removed, only after durable invalidation succeeds.
+/// Returns observed removal and durability separately, preserving removal on barrier failure.
 pub async fn clear(
     resource_url: &str,
     config: &Config,
     credential_storage: &CredentialStorage,
-) -> Result<bool, String> {
+) -> Result<(bool, Result<(), String>), String> {
     let Config::Oauth(config) = config else {
-        return Ok(false);
+        return Ok((false, Ok(())));
     };
     config.validate()?;
     // The legacy key omits scopes and can belong to another configured server.
@@ -278,6 +278,12 @@ pub async fn clear(
         &credential_identity(resource_url, config)?,
     )
     .await
+    .map(|(removed, durability)| {
+        (
+            removed,
+            durability.map_err(|error| format!("could not clear OAuth credentials: {error}")),
+        )
+    })
     .map_err(|error| format!("could not clear OAuth credentials: {error}"))
 }
 
@@ -1285,13 +1291,25 @@ mod tests {
         current.save(b"current").unwrap();
         other.save(b"dynamic").unwrap();
         legacy.save(b"legacy").unwrap();
-        super::clear(resource, &dynamic, &storage).await.unwrap();
+        super::clear(resource, &dynamic, &storage)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         assert!(other.load().unwrap().is_none());
         assert!(current.load().unwrap().is_some());
         assert!(legacy.load().unwrap().is_some());
         other.save(b"new dynamic").unwrap();
-        super::clear(resource, &default, &storage).await.unwrap();
-        super::clear(resource, &default, &storage).await.unwrap();
+        super::clear(resource, &default, &storage)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
+        super::clear(resource, &default, &storage)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         assert!(current.load().unwrap().is_none());
         assert!(legacy.load().unwrap().is_some());
         assert_eq!(other.load().unwrap().unwrap().as_slice(), b"new dynamic");
@@ -1315,7 +1333,11 @@ mod tests {
                 &super::legacy_credential_identity(resource, first.interactive().unwrap()),
             );
             legacy.save(b"shared legacy token").unwrap();
-            super::clear(resource, &first, &storage).await.unwrap();
+            super::clear(resource, &first, &storage)
+                .await
+                .unwrap()
+                .1
+                .unwrap();
             super::migrate_credentials(resource, first.interactive().unwrap(), &storage)
                 .await
                 .unwrap();
@@ -1372,7 +1394,11 @@ mod tests {
         let mut manager = super::manager(resource, config.interactive().unwrap(), &storage)
             .await
             .unwrap();
-        super::clear(resource, &config, &storage).await.unwrap();
+        super::clear(resource, &config, &storage)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         let error = super::validate(&mut manager).await.unwrap_err();
         assert!(error.contains("cleared"));
     }

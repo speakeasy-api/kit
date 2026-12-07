@@ -52,11 +52,12 @@ pub(super) async fn with_refresh_lock<T>(
     Ok(REFRESH_LOCK.scope((storage.clone(), lock), operation).await)
 }
 
-/// Return saved-login provenance only after the entire invalidation has persisted.
+/// Report observed removal separately from restart durability.
+/// Errors before deletion completes remain outer errors.
 pub(super) async fn invalidate(
     storage: &CredentialStorage,
     identity: &str,
-) -> Result<bool, AuthError> {
+) -> Result<(bool, Result<(), AuthError>), AuthError> {
     let mut generation = [0; 32];
     getrandom::fill(&mut generation).map_err(|error| {
         AuthError::InternalError(format!("could not create OAuth epoch: {error}"))
@@ -73,11 +74,13 @@ pub(super) async fn invalidate(
         // The filesystem facade can retain mutations in memory while disk is
         // unavailable. Logout may only claim restart durability after every
         // fence and tombstone has crossed the persistence barrier.
-        if require_disk {
-            epoch.require_disk()?;
-            current.require_disk()?;
+        let durability = if require_disk {
+            epoch.require_disk().and_then(|()| current.require_disk())
+        } else {
+            Ok(())
         }
-        Ok(removed)
+        .map_err(|error| AuthError::InternalError(error.to_string()));
+        Ok((removed, durability))
     })
     .await
 }
@@ -221,6 +224,55 @@ async fn blocking<T: Send + 'static>(
 }
 
 #[cfg(test)]
+pub(super) mod test_support {
+    use crate::resilient_fs as fs;
+    use std::{
+        io,
+        path::{Path, PathBuf},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    pub(crate) struct Backend {
+        pub(crate) blocked: Arc<AtomicBool>,
+    }
+
+    // Forward normal disk operations unchanged; only directory persistence
+    // fails, leaving accepted mutations queued by the production facade.
+    macro_rules! forward {
+        ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)+) => {
+            $(fn $name(&self, $($arg: $ty),*) -> io::Result<$out> {
+                fs::DiskBackend.$name($($arg),*)
+            })+
+        };
+    }
+    impl fs::Backend for Backend {
+        forward! {
+            open(path: &Path, options: &fs::DiskOpenOptions) -> Box<dyn fs::BackendFile>;
+            metadata(path: &Path, follow: bool) -> std::fs::Metadata;
+            read_dir(path: &Path) -> Vec<fs::DiskEntry>;
+            read_link(path: &Path) -> PathBuf;
+            canonicalize(path: &Path) -> PathBuf;
+            create_dir(path: &Path, private: bool) -> ();
+            remove_file(path: &Path) -> ();
+            remove_dir(path: &Path) -> ();
+            rename(from: &Path, to: &Path) -> ();
+            set_permissions(path: &Path, permissions: std::fs::Permissions) -> ();
+            acquire_lease(request: &fs::LeaseRequest) -> Box<dyn fs::BackendLease>;
+            open_beneath(root: &Path, relative: &Path) -> Box<dyn fs::BackendFile>;
+        }
+        fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            if self.blocked.load(Ordering::SeqCst) {
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            fs::DiskBackend.sync_directory(path)
+        }
+    }
+}
+
+#[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -243,14 +295,88 @@ mod tests {
             CredentialStorage::Filesystem(directory.path().to_path_buf()),
         ] {
             let identity = "removed-login";
-            assert!(!super::invalidate(&storage, identity).await.unwrap());
+            let (removed, durability) = super::invalidate(&storage, identity).await.unwrap();
+            assert!(!removed);
+            durability.unwrap();
             storage
                 .entry(super::NAMESPACE, identity)
                 .save(b"saved login")
                 .unwrap();
-            assert!(super::invalidate(&storage, identity).await.unwrap());
-            assert!(!super::invalidate(&storage, identity).await.unwrap());
+            let (removed, durability) = super::invalidate(&storage, identity).await.unwrap();
+            assert!(removed);
+            durability.unwrap();
+            let (removed, durability) = super::invalidate(&storage, identity).await.unwrap();
+            assert!(!removed);
+            durability.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn invalidation_preserves_removal_when_durability_fails() {
+        const CHILD: &str = "KIT_TEST_INVALIDATION_DURABILITY_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tools::mcp::credentials::tests::invalidation_preserves_removal_when_durability_fails",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        // Isolate the process-global facade; inject only at its real disk boundary.
+        let blocked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let filesystem =
+            crate::resilient_fs::Fs::new(std::sync::Arc::new(super::test_support::Backend {
+                blocked: blocked.clone(),
+            }));
+        assert!(crate::resilient_fs::initialize_global(filesystem).is_ok());
+        let directory = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(directory.path().to_path_buf());
+        let identity = "barrier-failure";
+        let stale = McpCredentialStore::new(&storage, identity).await.unwrap();
+        stale.save(credentials("saved login")).await.unwrap();
+        blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (removed, durability) = super::invalidate(&storage, identity).await.unwrap();
+        assert!(removed);
+        assert!(
+            durability
+                .unwrap_err()
+                .to_string()
+                .contains("retained only in this process")
+        );
+        assert!(matches!(
+            stale.load().await,
+            Err(rmcp::transport::auth::AuthError::AuthorizationRequired)
+        ));
+        let fresh = McpCredentialStore::new(&storage, identity).await.unwrap();
+        assert!(fresh.load().await.unwrap().is_none());
+        let (removed, durability) = super::invalidate(&storage, identity).await.unwrap();
+        assert!(!removed);
+        assert!(durability.is_err());
+        blocked.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (removed, durability) = super::invalidate(&storage, identity).await.unwrap();
+        assert!(!removed);
+        durability.unwrap();
+        assert!(
+            !storage
+                .entry(super::NAMESPACE, identity)
+                .filesystem_path()
+                .unwrap()
+                .exists()
+        );
+        fresh
+            .save(credentials("stale after retry"))
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
@@ -281,7 +407,11 @@ mod tests {
         ] {
             let identity = "migration-logout-current";
             let legacy_identity = "migration-logout-legacy";
-            super::invalidate(&storage, identity).await.unwrap();
+            super::invalidate(&storage, identity)
+                .await
+                .unwrap()
+                .1
+                .unwrap();
             // Models a legacy writer that does not understand the epoch, or a
             // legacy credential left behind by a partially failed deletion.
             let legacy = storage.entry(super::NAMESPACE, legacy_identity);
@@ -325,7 +455,11 @@ mod tests {
             });
             save_started.await.unwrap();
             clear_started.await.unwrap();
-            super::invalidate(&storage, identity).await.unwrap();
+            super::invalidate(&storage, identity)
+                .await
+                .unwrap()
+                .1
+                .unwrap();
             let fresh = McpCredentialStore::new(&storage, identity).await.unwrap();
             fresh.save(credentials("new login")).await.unwrap();
             (save, clear)
@@ -373,7 +507,11 @@ mod tests {
             .unwrap();
         other.save(credentials("unrelated")).await.unwrap();
 
-        super::invalidate(&storage, identity).await.unwrap();
+        super::invalidate(&storage, identity)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         assert!(legacy.load().unwrap().is_some());
         assert!(
             storage
@@ -398,7 +536,11 @@ mod tests {
         assert_eq!(other.load().await.unwrap().unwrap().client_id, "unrelated");
 
         // Repeated logout must also fence managers born after the previous logout.
-        super::invalidate(&storage, identity).await.unwrap();
+        super::invalidate(&storage, identity)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         assert!(fresh.save(credentials("late refresh")).await.is_err());
         let newest = McpCredentialStore::new(&storage, identity).await.unwrap();
         assert!(newest.load().await.unwrap().is_none());
@@ -450,7 +592,11 @@ mod tests {
         current.save(b"current").unwrap();
         legacy.save(b"legacy").unwrap();
         super::with_refresh_lock(&storage, async {
-            super::invalidate(&storage, "durable-logout").await.unwrap();
+            super::invalidate(&storage, "durable-logout")
+                .await
+                .unwrap()
+                .1
+                .unwrap();
         })
         .await
         .unwrap();
@@ -509,7 +655,11 @@ mod tests {
         );
 
         std::fs::remove_dir(path).unwrap();
-        super::invalidate(&storage, identity).await.unwrap();
+        super::invalidate(&storage, identity)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         assert!(!path.exists());
         let fresh = McpCredentialStore::new(&storage, identity).await.unwrap();
         assert!(fresh.load().await.unwrap().is_none());
@@ -537,7 +687,11 @@ mod tests {
         assert!(stale.save(credentials("late refresh")).await.is_err());
         let epoch = storage.entry(super::EPOCH_NAMESPACE, identity);
         std::fs::remove_dir(epoch.filesystem_path().unwrap()).unwrap();
-        super::invalidate(&storage, identity).await.unwrap();
+        super::invalidate(&storage, identity)
+            .await
+            .unwrap()
+            .1
+            .unwrap();
         assert!(matches!(
             stale.load().await,
             Err(rmcp::transport::auth::AuthError::AuthorizationRequired)
