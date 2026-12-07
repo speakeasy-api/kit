@@ -350,6 +350,28 @@ pub(super) async fn credential_snapshot(
     .map_err(|error| error.to_string())
 }
 
+/// Advisory presence check for staging interactive aliases. Restore remains the
+/// authoritative check because a login or logout may intervene after this read.
+pub(super) async fn has_restorable_credentials(
+    resource_url: &str,
+    config: &Config,
+    storage: &CredentialStorage,
+) -> Result<bool, String> {
+    let config = config.interactive()?;
+    if !storage.is_persistent() {
+        return Ok(false);
+    }
+    let legacy =
+        (!config.dynamic_registration).then(|| legacy_credential_identity(resource_url, config));
+    super::credentials::has_restorable_credentials(
+        storage,
+        &credential_identity(resource_url, config)?,
+        legacy.as_deref(),
+    )
+    .await
+    .map_err(|error| format!("could not inspect OAuth credentials: {error}"))
+}
+
 pub async fn restore(
     resource_url: &str,
     config: &Config,

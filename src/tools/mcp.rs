@@ -18,6 +18,8 @@ mod auth_lifecycle_tests;
     clippy::disallowed_macros
 )]
 mod auth_reset_tests;
+#[cfg(test)]
+mod credential_presence_tests;
 mod credentials;
 #[cfg(test)]
 #[allow(
@@ -2758,12 +2760,9 @@ impl McpRuntime {
                         .is_none_or(|config| matches!(config, auth::Config::Oauth(_)))
                     && self.inner.credential_storage.is_persistent()
             });
-        // Unrelated transports do not depend on the OAuth credential store.
-        if !other_records.is_empty() {
-            let staged = self.stage_initialization(&other_records).await;
-            self.publish_initialization(other_records, staged, None)
-                .await?;
-        }
+        // Acquire independent credentials alongside interactive staging, then
+        // connect every settled partition in one batch after saved admission.
+        let mut independent = Some(self.stage_initialization(&other_records));
         let mut anonymous_records = Vec::new();
         let mut anonymous = StagedInitialization {
             restore_started: machine::now(),
@@ -2797,136 +2796,190 @@ impl McpRuntime {
             // repeating rmcp's proactive refresh for short-lived credentials.
             // Preserve first-seen order: scope-specific identities can share a
             // legacy key whose migration has order-dependent deletion effects.
-            for identity in &identity_order {
-                let Some(records) = pending.remove(identity) else {
-                    continue;
-                };
-                let Some((first_name, first)) = records.first() else {
-                    continue;
-                };
-                let oauth = first.oauth.clone().unwrap_or_default();
-                let Some(resource) = first.url.clone() else {
-                    continue;
-                };
-                let staged = async {
-                    // Discover independent alias owners before refreshing the
-                    // representative: discovery must not consume a short-lived
-                    // token's lifetime. No persisted store or epoch is attached,
-                    // and slow metadata IO does not hold the store transaction.
-                    let prepared = futures_util::future::join_all(records.iter().skip(1).map(
-                        |(name, _)| async {
-                            (
-                                name.clone(),
-                                auth::prepare_restored_manager(&resource).await,
+            let stage_saved = async {
+                for identity in &identity_order {
+                    let Some(records) = pending.remove(identity) else {
+                        continue;
+                    };
+                    let Some((first_name, first)) = records.first() else {
+                        continue;
+                    };
+                    let oauth = first.oauth.clone().unwrap_or_default();
+                    let Some(resource) = first.url.clone() else {
+                        continue;
+                    };
+                    let staged = async {
+                        // A miss must not send signed-out public aliases through
+                        // OAuth discovery. Restore remains authoritative and may
+                        // observe a login after this short read-only transaction.
+                        let mut prepare = records.len() == 1
+                            || auth::has_restorable_credentials(
+                                &resource,
+                                &oauth,
+                                &self.inner.credential_storage,
                             )
-                        },
-                    ))
-                    .await;
-                    let restored =
-                        credentials::with_refresh_lock(&self.inner.credential_storage, async {
-                            let Some((token, manager)) =
-                                auth::restore(&resource, &oauth, &self.inner.credential_storage)
+                            .await?;
+                        loop {
+                            // Discover independent alias owners before refreshing the
+                            // representative: discovery must not consume a short-lived
+                            // token's lifetime. No persisted store or epoch is attached,
+                            // and slow metadata IO does not hold the store transaction.
+                            let prepared =
+                                futures_util::future::join_all(
+                                    records.iter().skip(1).filter(|_| prepare).map(
+                                        |(name, _)| async {
+                                            (
+                                                name.clone(),
+                                                auth::prepare_restored_manager(&resource).await,
+                                            )
+                                        },
+                                    ),
+                                )
+                                .await;
+                            let restored = credentials::with_refresh_lock(
+                                &self.inner.credential_storage,
+                                async {
+                                    let Some((token, manager)) = auth::restore(
+                                        &resource,
+                                        &oauth,
+                                        &self.inner.credential_storage,
+                                    )
                                     .await?
+                                    else {
+                                        return Ok(None);
+                                    };
+                                    let snapshot = auth::credential_snapshot(
+                                        &resource,
+                                        &oauth,
+                                        &self.inner.credential_storage,
+                                    )
+                                    .await?;
+                                    let check_refresh_buffer = !snapshot.needs_refresh();
+                                    Ok::<_, String>(Some((
+                                        token,
+                                        manager,
+                                        snapshot,
+                                        check_refresh_buffer,
+                                    )))
+                                },
+                            )
+                            .await
+                            .map_err(|error| error.to_string())??;
+                            let Some((token, manager, snapshot, check_refresh_buffer)) = restored
                             else {
                                 return Ok(None);
                             };
-                            let snapshot = auth::credential_snapshot(
-                                &resource,
-                                &oauth,
-                                &self.inner.credential_storage,
-                            )
-                            .await?;
-                            let check_refresh_buffer = !snapshot.needs_refresh();
-                            Ok::<_, String>(Some((token, manager, snapshot, check_refresh_buffer)))
-                        })
-                        .await
-                        .map_err(|error| error.to_string())??;
-                    let Some((token, manager, snapshot, check_refresh_buffer)) = restored else {
-                        return Ok(None);
-                    };
-                    let first_restore =
-                        (first_name.clone(), Some(Ok(Some((token.clone(), manager)))));
-                    let (restores, restaging_required) = if prepared.is_empty() {
-                        (vec![first_restore], false)
-                    } else {
-                        credentials::with_refresh_lock(&self.inner.credential_storage, async {
-                            // A clear or rotation may follow representative restore.
-                            // Never attach a new epoch to the representative's old
-                            // token; even a later ABA must restage this whole group.
-                            let current = auth::credential_snapshot(
-                                &resource,
-                                &oauth,
-                                &self.inner.credential_storage,
-                            )
-                            .await?;
-                            if current != snapshot {
-                                return Ok((Vec::new(), true));
+                            if !prepare {
+                                // Login won the gap after the miss. Prepare owners,
+                                // then restore again so discovery cannot age this token.
+                                // This retry occurs at most once; no alias is omitted.
+                                prepare = true;
+                                continue;
                             }
-                            let mut restores = vec![first_restore];
-                            for (name, prepared) in prepared {
-                                let manager = match prepared {
-                                    Ok(manager) => {
-                                        auth::load_restored_manager(
-                                            manager,
-                                            &resource,
-                                            &oauth,
-                                            &self.inner.credential_storage,
-                                            &token,
-                                        )
-                                        .await
-                                    }
-                                    Err(error) => Err(error),
+                            let first_restore =
+                                (first_name.clone(), Some(Ok(Some((token.clone(), manager)))));
+                            let (restores, restaging_required) =
+                                if prepared.is_empty() {
+                                    (vec![first_restore], false)
+                                } else {
+                                    credentials::with_refresh_lock(
+                                        &self.inner.credential_storage,
+                                        async {
+                                            // A clear or rotation may follow representative restore.
+                                            // Never attach a new epoch to the representative's old
+                                            // token; even a later ABA must restage this whole group.
+                                            let current = auth::credential_snapshot(
+                                                &resource,
+                                                &oauth,
+                                                &self.inner.credential_storage,
+                                            )
+                                            .await?;
+                                            if current != snapshot {
+                                                return Ok((Vec::new(), true));
+                                            }
+                                            let mut restores = vec![first_restore];
+                                            for (name, prepared) in prepared {
+                                                let manager = match prepared {
+                                                    Ok(manager) => {
+                                                        auth::load_restored_manager(
+                                                            manager,
+                                                            &resource,
+                                                            &oauth,
+                                                            &self.inner.credential_storage,
+                                                            &token,
+                                                        )
+                                                        .await
+                                                    }
+                                                    Err(error) => Err(error),
+                                                };
+                                                restores.push((
+                                                    name,
+                                                    Some(manager.map(|manager| {
+                                                        Some((token.clone(), manager))
+                                                    })),
+                                                ));
+                                            }
+                                            // Snapshot was captured before alias initialization:
+                                            // issuer-driven store changes still invalidate the
+                                            // group during final backend admission.
+                                            Ok::<_, String>((restores, false))
+                                        },
+                                    )
+                                    .await
+                                    .map_err(|error| error.to_string())??
                                 };
-                                restores.push((
-                                    name,
-                                    Some(manager.map(|manager| Some((token.clone(), manager)))),
-                                ));
-                            }
-                            // Snapshot was captured before alias initialization:
-                            // issuer-driven store changes still invalidate the
-                            // group during final backend admission.
-                            Ok::<_, String>((restores, false))
-                        })
-                        .await
-                        .map_err(|error| error.to_string())??
-                    };
-                    Ok::<_, String>(Some((
-                        restores,
-                        snapshot,
-                        check_refresh_buffer,
-                        restaging_required,
-                    )))
-                }
-                .await;
-                match staged {
-                    Ok(Some((restores, snapshot, check_refresh_buffer, restaging_required))) => {
-                        saved.insert(
-                            identity.clone(),
-                            StagedSavedInitialization {
-                                records,
+                            break Ok::<_, String>(Some((
                                 restores,
-                                resource,
-                                oauth,
                                 snapshot,
                                 check_refresh_buffer,
                                 restaging_required,
-                            },
-                        );
+                            )));
+                        }
                     }
-                    result => {
-                        let error = result.err();
-                        for (name, record) in records {
-                            anonymous_records.push((name.clone(), record));
-                            anonymous.restores.push((
-                                name,
-                                Some(match &error {
-                                    Some(error) => Err(error.clone()),
-                                    None => Ok(None),
-                                }),
-                            ));
+                    .await;
+                    match staged {
+                        Ok(Some((
+                            restores,
+                            snapshot,
+                            check_refresh_buffer,
+                            restaging_required,
+                        ))) => {
+                            saved.insert(
+                                identity.clone(),
+                                StagedSavedInitialization {
+                                    records,
+                                    restores,
+                                    resource,
+                                    oauth,
+                                    snapshot,
+                                    check_refresh_buffer,
+                                    restaging_required,
+                                },
+                            );
+                        }
+                        result => {
+                            let error = result.err();
+                            for (name, record) in records {
+                                anonymous_records.push((name.clone(), record));
+                                anonymous.restores.push((
+                                    name,
+                                    Some(match &error {
+                                        Some(error) => Err(error.clone()),
+                                        None => Ok(None),
+                                    }),
+                                ));
+                            }
                         }
                     }
                 }
+            };
+            if let Some(independent) = independent.take() {
+                let (staged, ()) = futures_util::future::join(independent, stage_saved).await;
+                anonymous_records.extend(other_records.iter().cloned());
+                anonymous.restore_started = staged.restore_started;
+                anonymous.restores.extend(staged.restores);
+            } else {
+                stage_saved.await;
             }
             if saved.is_empty() {
                 break;
@@ -2977,8 +3030,8 @@ impl McpRuntime {
                 .and_then(|result| result);
             match admitted {
                 Ok(SavedInitializationAdmission::Ready(manager)) => {
-                    let mut records = Vec::with_capacity(saved.len());
-                    let mut restores = Vec::with_capacity(saved.len());
+                    let mut records = std::mem::take(&mut anonymous_records);
+                    let mut restores = std::mem::take(&mut anonymous.restores);
                     for (_, entry) in std::mem::take(&mut saved) {
                         records.extend(entry.records);
                         restores.extend(entry.restores);
@@ -2986,7 +3039,7 @@ impl McpRuntime {
                     self.publish_initialization(
                         records,
                         StagedInitialization {
-                            restore_started: machine::now(),
+                            restore_started: anonymous.restore_started,
                             restores,
                         },
                         Some(manager),

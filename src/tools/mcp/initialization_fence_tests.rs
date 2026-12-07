@@ -268,6 +268,20 @@ async fn cross_runtime_rotation_invalidates_restore_waiting_for_backend() {
 
 #[tokio::test]
 async fn saved_login_peers_initialize_concurrently() {
+    mixed_login_peers_initialize_concurrently("saved").await;
+}
+
+#[tokio::test]
+async fn static_and_saved_login_peers_initialize_concurrently() {
+    mixed_login_peers_initialize_concurrently("static").await;
+}
+
+#[tokio::test]
+async fn anonymous_and_saved_login_peers_initialize_concurrently() {
+    mixed_login_peers_initialize_concurrently("anonymous").await;
+}
+
+async fn mixed_login_peers_initialize_concurrently(other_kind: &str) {
     // A timeout only guards against a serialized handshake deadlock. Both peers
     // must observe initialize before either is allowed to answer it.
     tokio::time::timeout(Duration::from_secs(30), async {
@@ -281,9 +295,15 @@ async fn saved_login_peers_initialize_concurrently() {
             let (release_tx, release_rx) = oneshot::channel();
             let (requests_tx, requests_rx) = mpsc::unbounded_channel();
             let (base, server) = gated_peer(None, Some((entered_tx, release_rx)), vec![], requests_tx).await;
-            config.insert(name.into(), json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}}));
-            storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"))
-                .save(&saved_token(name)).unwrap();
+            let mut record = json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}});
+            if name == "first" || other_kind == "saved" {
+                storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"))
+                    .save(&saved_token(name)).unwrap();
+            } else if other_kind == "static" {
+                record.as_object_mut().unwrap().remove("auth");
+                record["headers"] = json!({"Authorization":"Bearer second"});
+            }
+            config.insert(name.into(), record);
             peers.push((name, entered_rx, release_tx, requests_rx, server));
         }
         std::fs::write(&path, json!({"mcpServers":config}).to_string()).unwrap();
@@ -297,7 +317,12 @@ async fn saved_login_peers_initialize_concurrently() {
         }
         let mut servers = Vec::new();
         for (name, _, release, mut requests, server) in peers {
-            assert_eq!(requests.try_recv().unwrap(), Some(format!("Bearer {name}")));
+            let expected = if name == "second" && other_kind == "anonymous" {
+                None
+            } else {
+                Some(format!("Bearer {name}"))
+            };
+            assert_eq!(requests.try_recv().unwrap(), expected);
             release.send(()).unwrap();
             // Keep the observation channel alive through the full handshake.
             servers.push((name, requests, server));

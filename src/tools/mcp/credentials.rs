@@ -158,6 +158,32 @@ pub(super) async fn invalidate(
     .await
 }
 
+/// Read presence without migrating, refreshing, or contacting the OAuth peer.
+pub(super) async fn has_restorable_credentials(
+    storage: &CredentialStorage,
+    identity: &str,
+    legacy_identity: Option<&str>,
+) -> Result<bool, AuthError> {
+    let current = storage.entry(NAMESPACE, identity);
+    let epoch = storage.entry(EPOCH_NAMESPACE, identity);
+    let legacy = legacy_identity.map(|identity| storage.entry(NAMESPACE, identity));
+    let lock = refresh_lock(storage).await?;
+    blocking(move || {
+        let _lock = lock;
+        if current.load()?.is_some() {
+            return Ok(true);
+        }
+        if epoch.load()?.is_some() {
+            return Ok(false);
+        }
+        match legacy {
+            Some(entry) => Ok(entry.load()?.is_some()),
+            None => Ok(false),
+        }
+    })
+    .await
+}
+
 pub(super) async fn migrate_legacy(
     storage: &CredentialStorage,
     legacy_identity: &str,
