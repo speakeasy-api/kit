@@ -348,6 +348,103 @@ async fn aliases_restore_rotating_credentials_without_reusing_consumed_refresh_t
 }
 
 #[tokio::test]
+async fn clear_disconnect_does_not_block_another_runtimes_credential_refresh() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+        let (entered, deleting) = oneshot::channel();
+        let (release_delete, released) = oneshot::channel();
+        let peer = Peer::new(DisconnectGate {
+            entered,
+            release: released,
+        })
+        .await;
+        let remote = format!("{}/remote", peer.base);
+        let config = directory.path().join("reset.json");
+        std::fs::write(
+            &config,
+            json!({"mcpServers":{"remote":{"url":remote}}}).to_string(),
+        )
+        .unwrap();
+        let runtime = connect(Some(config.as_path()), &[], false, storage.clone())
+            .await
+            .unwrap();
+        runtime
+            .initialize_servers(&["remote".into()])
+            .await
+            .unwrap();
+        let retired = storage.entry("mcp-oauth", &format!("{remote}\0\0\0[]"));
+        retired.save(b"credential to retire").unwrap();
+
+        let (entered, refreshing) = oneshot::channel();
+        let (release_refresh, released) = oneshot::channel();
+        let oauth_peer = Peer::with_gates(
+            None,
+            Some(DisconnectGate {
+                entered,
+                release: released,
+            }),
+        )
+        .await;
+        let resource = format!("{}/mcp", oauth_peer.base);
+        let other_config = directory.path().join("restore.json");
+        std::fs::write(
+            &other_config,
+            json!({"mcpServers":{"other":{"url":resource}}}).to_string(),
+        )
+        .unwrap();
+        let current = storage.entry("mcp-oauth", &format!("{resource}\0\0\0[]"));
+        let token = serde_json::from_value(json!({
+            "access_token":"old-access", "refresh_token":"old-refresh",
+            "token_type":"Bearer", "expires_in":3600
+        }))
+        .unwrap();
+        let expired = rmcp::transport::auth::StoredCredentials::new(
+            "client".into(),
+            Some(token),
+            vec![],
+            Some(0),
+        );
+        current
+            .save(&serde_json::to_vec(&expired).unwrap())
+            .unwrap();
+        let other =
+            connect_with_initialization(Some(other_config.as_path()), &[], false, storage, false)
+                .await
+                .unwrap();
+        let clearing = tokio::spawn({
+            let runtime = runtime.clone();
+            async move {
+                runtime
+                    .authorize_action("remote", "reset-test".into(), AuthAction::Clear)
+                    .await
+            }
+        });
+        deleting.await.unwrap();
+        assert!(retired.load().unwrap().is_none());
+        let initializing = tokio::spawn({
+            let other = other.clone();
+            async move { other.initialize_servers(&["other".into()]).await }
+        });
+        // A separate runtime and identity must restore and rotate its credential
+        // in the same store while the first peer still withholds DELETE's reply.
+        refreshing.await.unwrap();
+        release_refresh.send(()).unwrap();
+        initializing.await.unwrap().unwrap();
+        call_server(&other, "other").await;
+        let persisted: Value = serde_json::from_slice(&current.load().unwrap().unwrap()).unwrap();
+        assert_eq!(persisted["token_response"]["refresh_token"], "new-refresh");
+        assert!(!clearing.is_finished());
+        release_delete.send(()).unwrap();
+        clearing.await.unwrap().unwrap();
+        runtime.ensure_healthy().unwrap();
+        other.ensure_healthy().unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn failed_clear_retires_matching_connections_and_preserves_other_server_calls() {
     tokio::time::timeout(Duration::from_secs(20), async {
         let directory = tempfile::tempdir().unwrap();

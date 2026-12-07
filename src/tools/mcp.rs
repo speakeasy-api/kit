@@ -209,6 +209,7 @@ struct ServerRecord {
     oauth: Option<auth::Config>,
     static_authorization: bool,
     fingerprint: Vec<u8>,
+    discovery_hints: auth::DiscoveryHints,
     plugin_owned: bool,
     catalog_stale: bool,
     catalog_error: Option<String>,
@@ -1002,7 +1003,7 @@ impl McpAuthResponder for AuthRecorder {
                     let mut challenges = self.challenges.lock().await;
                     let sessions = self.oauth_sessions.lock().await;
                     let mut active = self.active_replays.lock().await;
-                    let servers = self.servers.read().await;
+                    let mut servers = self.servers.write().await;
                     if !self.healthy.load(Ordering::Acquire) {
                         return Err(McpError::AuthResolution("MCP runtime is isolated".into()));
                     }
@@ -1032,8 +1033,17 @@ impl McpAuthResponder for AuthRecorder {
                     // await-free, allocation-free, and visible under all guards.
                     let mut next_challenges = challenges.clone();
                     let mut next_active = active.clone();
+                    let current = servers.get_mut(&server).ok_or_else(|| {
+                        McpError::AuthResolution(
+                            "MCP configuration changed before hint publication".into(),
+                        )
+                    })?;
+                    let hints = current
+                        .discovery_hints
+                        .merge(current.url.as_deref().unwrap_or(""), &request.challenge);
                     next_challenges.insert(server.clone(), request);
                     next_active.insert(server, generation);
+                    let retired_hints = std::mem::replace(&mut current.discovery_hints, hints);
                     let retired_challenges = std::mem::replace(&mut *challenges, next_challenges);
                     let retired_active = std::mem::replace(&mut *active, next_active);
                     drop(tokens);
@@ -1041,7 +1051,7 @@ impl McpAuthResponder for AuthRecorder {
                     drop(active);
                     drop(sessions);
                     drop(challenges);
-                    drop((retired_challenges, retired_active));
+                    drop((retired_challenges, retired_active, retired_hints));
                     return Ok(response);
                 }
                 Err(OAuthSessionError::RefreshFailed { generation, .. }) => {
@@ -1084,8 +1094,12 @@ impl McpAuthResponder for AuthRecorder {
                 .is_some_and(|prior| current.fingerprint == prior.fingerprint)
         {
             let mut next = challenges.clone();
+            let hints = current
+                .discovery_hints
+                .merge(current.url.as_deref().unwrap_or(""), &request.challenge);
             next.insert(server.clone(), request);
             Some((
+                std::mem::replace(&mut current.discovery_hints, hints),
                 std::mem::replace(&mut *challenges, next),
                 std::mem::replace(&mut current.status, ServerStatus::AuthenticationRequired),
             ))
@@ -1256,6 +1270,7 @@ fn prepare_server(
                     oauth: None,
                     static_authorization: false,
                     fingerprint,
+                    discovery_hints: Default::default(),
                     plugin_owned: false,
                     catalog_stale: false,
                     catalog_error: None,
@@ -1305,6 +1320,7 @@ fn prepare_server(
                     oauth: server.auth,
                     static_authorization,
                     fingerprint,
+                    discovery_hints: Default::default(),
                     plugin_owned: false,
                     catalog_stale: false,
                     catalog_error: None,
@@ -1591,6 +1607,7 @@ fn prepare_plugin_server(
             oauth: None,
             static_authorization,
             fingerprint,
+            discovery_hints: Default::default(),
             plugin_owned: true,
             catalog_stale: false,
             catalog_error: None,
@@ -2997,27 +3014,12 @@ impl McpRuntime {
             // Release all claims before retrying the newly published group.
         };
         let _setup = self.inner.auth_setup.lock().await;
-        // Retain discovery hints, never the old operation/request identity or
-        // replay lease. The alias writers and setup guard fence challenge writers.
-        let hints = self
-            .inner
-            .challenges
-            .lock()
-            .await
-            .get(name)
-            .map(|request| {
-                ["www_authenticate", "required_scope", "insufficient_scope"]
-                    .into_iter()
-                    .filter_map(|key| {
-                        request
-                            .challenge
-                            .get(key)
-                            .cloned()
-                            .map(|value| (key.into(), value))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+        // The configuration owns discovery inputs independently of pending auth.
+        // Reset retires operations and credentials, not this discovery context.
+        let mut hints = MetadataMap::new();
+        self.inner.servers.read().await[name]
+            .discovery_hints
+            .apply(&mut hints);
         let record = self.inner.servers.read().await[name].clone();
         let url = record
             .url
@@ -3026,31 +3028,37 @@ impl McpRuntime {
         let oauth = record.oauth.unwrap_or_default();
         let result = credentials::with_refresh_lock(&self.inner.credential_storage, async {
             let storage_result = auth::clear(url, &oauth, &self.inner.credential_storage).await;
-            self.retire_authentication(&affected, storage_result).await
+            self.fence_authentication(&affected)
+                .await
+                .map(|publication| (publication, storage_result))
         })
         .await;
-        match result {
+        let (publication, storage_result) = match result {
             Ok(result) => result?,
             Err(error) => {
                 // Failure to acquire the persistent lock must still revoke this
                 // runtime's owners. Never claim durable revocation in this case.
-                self.retire_authentication(&affected, Err(error.to_string()))
-                    .await?;
+                (
+                    self.fence_authentication(&affected).await?,
+                    Err(error.to_string()),
+                )
             }
-        }
+        };
+        // Durable invalidation and local fencing are complete. Keep the alias
+        // writers and publication claim, but never hold the store-wide refresh
+        // lock while a remote peer controls disconnect completion.
+        self.retire_authentication(&affected, publication, storage_result)
+            .await?;
         Ok((affected, operations, hints))
     }
 
     /// Caller holds sorted alias operation writers, initialization, and auth_setup.
     /// Maps commit together before backend shutdown; drops occur outside map guards.
-    async fn retire_authentication(
+    async fn fence_authentication(
         &self,
         affected: &[String],
-        storage_result: Result<(), String>,
-    ) -> Result<(), ToolError> {
-        // A persistence failure is reported after local retirement: it must
-        // not leave the targeted connection using credentials we meant to clear.
-        let mut publication = self
+    ) -> Result<BackendPublication<'_>, ToolError> {
+        let publication = self
             .begin_backend_publication()
             .await
             .map_err(ToolError::Unavailable)?;
@@ -3092,6 +3100,18 @@ impl McpRuntime {
             }
         }
         drop(retired);
+        Ok(publication)
+    }
+
+    /// Finish shutdown with the alias writers and publication claim still owned,
+    /// but outside the persistent credential transaction.
+    async fn retire_authentication(
+        &self,
+        affected: &[String],
+        mut publication: BackendPublication<'_>,
+        storage_result: Result<(), String>,
+    ) -> Result<(), ToolError> {
+        // Report persistence failure only after retiring the local connection.
         let manager = publication.backend().map_err(ToolError::Unavailable)?;
         let mut cleared = Ok(());
         for name in affected {
@@ -3243,7 +3263,7 @@ impl McpRuntime {
         }
 
         let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
-        let request = match challenge {
+        let mut request = match challenge {
             Some(request) => request,
             None => {
                 let mut publication = self
@@ -3303,6 +3323,12 @@ impl McpRuntime {
                 }
             }
         };
+        // Preserve the fresh operation while filling discovery gaps and combining
+        // scopes only within the same advertised resource metadata context.
+        let hints = record
+            .discovery_hints
+            .merge(&resource_url, &request.challenge);
+        hints.apply(&mut request.challenge);
         self.commit_auth_state(
             name,
             &record.fingerprint,
@@ -3724,6 +3750,14 @@ impl McpRuntime {
         record.status.check_available()?;
         let mut next_challenges = challenges.clone();
         let mut next_sessions = sessions.clone();
+        let next_hints = challenge
+            .as_ref()
+            .and_then(|value| value.as_ref())
+            .map(|request| {
+                record
+                    .discovery_hints
+                    .merge(record.url.as_deref().unwrap_or(""), &request.challenge)
+            });
         if let Some(challenge) = challenge {
             match challenge {
                 Some(request) => {
@@ -3757,11 +3791,18 @@ impl McpRuntime {
         let retired_challenges = std::mem::replace(&mut *challenges, next_challenges);
         let retired_sessions = std::mem::replace(&mut *sessions, next_sessions);
         let retired_status = std::mem::replace(&mut record.status, status);
+        let retired_hints =
+            next_hints.map(|hints| std::mem::replace(&mut record.discovery_hints, hints));
         drop(tokens);
         drop(servers);
         drop(sessions);
         drop(challenges);
-        drop((retired_challenges, retired_sessions, retired_status));
+        drop((
+            retired_challenges,
+            retired_sessions,
+            retired_status,
+            retired_hints,
+        ));
         self.inner.subscriptions.changed.notify_waiters();
         Ok(())
     }
@@ -5250,6 +5291,7 @@ mod tests {
             oauth: None,
             static_authorization: false,
             fingerprint: vec![1],
+            discovery_hints: Default::default(),
             plugin_owned: false,
             catalog_stale: false,
             catalog_error: None,
@@ -7369,6 +7411,7 @@ mod tests {
             oauth: None,
             static_authorization: false,
             fingerprint: vec![1],
+            discovery_hints: Default::default(),
             plugin_owned: false,
             catalog_stale: false,
             catalog_error: None,

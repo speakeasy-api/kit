@@ -12,6 +12,78 @@ use tokio::{
 
 use super::CredentialStorage;
 
+/// Discovery inputs, not an authorization grant or a replayable operation.
+/// Owned by a configuration-scoped ServerRecord; every use still goes through
+/// rmcp discovery, including resource/issuer validation. Never persist credentials,
+/// transient OAuth errors, request IDs, or replay leases here.
+#[derive(Clone, Default)]
+pub(super) struct DiscoveryHints {
+    metadata: Option<url::Url>,
+    scopes: std::collections::BTreeSet<String>,
+}
+
+impl DiscoveryHints {
+    pub(super) fn merge(&self, resource: &str, challenge: &super::MetadataMap) -> Self {
+        let Ok(base) = url::Url::parse(resource) else {
+            return Self::default();
+        };
+        let parsed = rmcp::transport::auth::WWWAuthenticateParams::parse(
+            challenge
+                .get("www_authenticate")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(""),
+            &base,
+        );
+        // A new explicit discovery location supersedes the old security context.
+        // Even two documents on one origin can name unrelated issuers/resources.
+        let compatible = parsed
+            .resource_metadata_url
+            .as_ref()
+            .is_none_or(|fresh| self.metadata.as_ref().is_some_and(|prior| fresh == prior));
+        let mut scopes = if compatible {
+            self.scopes.clone()
+        } else {
+            Default::default()
+        };
+        for scope in [
+            parsed.scope.as_deref(),
+            challenge
+                .get("required_scope")
+                .and_then(serde_json::Value::as_str),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            scopes.extend(scope.split_whitespace().map(str::to_owned));
+        }
+        Self {
+            metadata: parsed
+                .resource_metadata_url
+                .or_else(|| self.metadata.clone()),
+            scopes,
+        }
+    }
+
+    pub(super) fn apply(&self, challenge: &mut super::MetadataMap) {
+        if let Some(metadata) = &self.metadata {
+            // Serialize only the parsed metadata parameter; scope is passed
+            // separately to rmcp, never splice unparsed header fragments.
+            challenge.insert(
+                "www_authenticate".into(),
+                serde_json::Value::String(format!(r#"Bearer resource_metadata="{metadata}""#)),
+            );
+        }
+        if !self.scopes.is_empty() {
+            challenge.insert(
+                "required_scope".into(),
+                serde_json::Value::String(
+                    self.scopes.iter().cloned().collect::<Vec<_>>().join(" "),
+                ),
+            );
+        }
+    }
+}
+
 pub const FLOW_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Kit's published client ID metadata document. Servers that accept URL
 /// client IDs read Kit's name, site and logo from it; the others fall back
@@ -549,6 +621,79 @@ mod tests {
         Config, begin, credential_identity, has_query_param, parse_request_target, refresh, restore,
     };
     use crate::tools::mcp::CredentialStorage;
+
+    #[test]
+    fn discovery_hints_merge_parsed_scopes_only_for_compatible_metadata() {
+        let resource = "https://resource.example/mcp";
+        let challenge = |header: &str, scope: &str| {
+            super::super::MetadataMap::from_iter([
+                ("www_authenticate".into(), json!(header)),
+                ("required_scope".into(), json!(scope)),
+            ])
+        };
+        let retained = super::DiscoveryHints::default().merge(
+            resource,
+            &challenge(
+                r#"Bearer resource_metadata="/private-metadata", scope="tool.write""#,
+                "tool.extra",
+            ),
+        );
+        for fresh in [
+            r#"Bearer scope="connect.read""#,
+            r#"Bearer resource_metadata="https://resource.example/private-metadata", scope="connect.read""#,
+        ] {
+            let merged = retained.merge(resource, &challenge(fresh, "connect.extra"));
+            let mut output = super::super::MetadataMap::new();
+            merged.apply(&mut output);
+            assert_eq!(
+                output["www_authenticate"],
+                json!(r#"Bearer resource_metadata="https://resource.example/private-metadata""#)
+            );
+            assert_eq!(
+                output["required_scope"],
+                json!("connect.extra connect.read tool.extra tool.write")
+            );
+        }
+        let replaced = retained.merge(
+            resource,
+            &challenge(
+                r#"Bearer resource_metadata="/different-issuer", scope="new.read""#,
+                "new.extra",
+            ),
+        );
+        let mut output = super::super::MetadataMap::new();
+        replaced.apply(&mut output);
+        assert_eq!(
+            output["www_authenticate"],
+            json!(r#"Bearer resource_metadata="https://resource.example/different-issuer""#)
+        );
+        assert_eq!(output["required_scope"], json!("new.extra new.read"));
+    }
+
+    #[test]
+    fn discovery_hints_do_not_retain_transient_errors_or_replay_metadata() {
+        let challenge = super::super::MetadataMap::from_iter([
+            (
+                "www_authenticate".into(),
+                json!(
+                    r#"Bearer error="insufficient_scope", resource_metadata="/metadata", scope="read""#
+                ),
+            ),
+            ("insufficient_scope".into(), json!(true)),
+            ("flow_kind".into(), json!("http_bearer")),
+            ("request_id".into(), json!("old-tool")),
+        ]);
+        let hints =
+            super::DiscoveryHints::default().merge("https://resource.example/mcp", &challenge);
+        let mut output = super::super::MetadataMap::new();
+        hints.apply(&mut output);
+        assert_eq!(output.len(), 2);
+        assert_eq!(output["required_scope"], json!("read"));
+        assert_eq!(
+            output["www_authenticate"],
+            json!(r#"Bearer resource_metadata="https://resource.example/metadata""#)
+        );
+    }
 
     #[tokio::test]
     async fn callback_serves_html_for_success_and_failure() {
