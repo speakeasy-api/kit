@@ -388,6 +388,26 @@ pub async fn restore(
     .map_err(|error| error.to_string())?
 }
 
+/// Give an alias its own manager over the already-restored credential record.
+/// Unlike restore, this must not call get_access_token: its proactive refresh
+/// would rotate short-lived credentials again merely to create another owner.
+/// The group caller holds the transaction through restore, snapshot and loading
+/// every alias; validate also checks that discovery did not replace the token.
+pub(super) async fn load_restored_manager(
+    resource_url: &str,
+    config: &Config,
+    credential_storage: &CredentialStorage,
+    expected_token: &str,
+) -> Result<AuthorizationManager, String> {
+    super::credentials::with_refresh_lock(credential_storage, async {
+        let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
+        validate(&mut manager, expected_token).await?;
+        Ok(manager)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 pub async fn refresh(
     manager: &mut AuthorizationManager,
     credential_storage: &CredentialStorage,

@@ -152,15 +152,30 @@ async fn invalidates_staged_restore(rotate: bool) {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("mcp.json");
         let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
-        std::fs::write(&path, json!({"mcpServers":{"remote":{"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}}}}).to_string()).unwrap();
+        let config =
+            json!({"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}});
+        std::fs::write(
+            &path,
+            json!({"mcpServers":{"remote":config,"alias":config}}).to_string(),
+        )
+        .unwrap();
         let entry = storage.entry("mcp-oauth", &format!("{base}/mcp\0kit-client\0\0[]"));
         entry.save(&saved_token("staged-access")).unwrap();
-        let runtime = connect_with_initialization(Some(path.as_path()), &[], true, storage.clone(), false).await.unwrap();
-        let other = connect_with_initialization(Some(path.as_path()), &[], true, storage, false).await.unwrap();
+        let runtime =
+            connect_with_initialization(Some(path.as_path()), &[], true, storage.clone(), false)
+                .await
+                .unwrap();
+        let other = connect_with_initialization(Some(path.as_path()), &[], true, storage, false)
+            .await
+            .unwrap();
         let backend = runtime.inner.manager.lock().await;
         let initializer = tokio::spawn({
             let runtime = runtime.clone();
-            async move { runtime.initialize_servers(&["remote".into()]).await }
+            async move {
+                runtime
+                    .initialize_servers(&["remote".into(), "alias".into()])
+                    .await
+            }
         });
         entered_rx.await.unwrap();
         // Discovery runs inside staging's transaction. A mutation cannot finish
@@ -169,28 +184,53 @@ async fn invalidates_staged_restore(rotate: bool) {
             if rotate {
                 credentials::with_refresh_lock(&other.inner.credential_storage, async {
                     entry.save(&saved_token("rotated-access")).unwrap();
-                }).await.unwrap();
+                })
+                .await
+                .unwrap();
             } else {
-                let result = other.authorize_action("remote", "session".into(), AuthAction::Clear).await.unwrap();
+                let result = other
+                    .authorize_action("remote", "session".into(), AuthAction::Clear)
+                    .await
+                    .unwrap();
                 assert_eq!(result["status"], "cleared");
                 assert!(entry.load().unwrap().is_none());
             }
         });
         release_tx.send(()).unwrap();
         mutation.await.unwrap();
-        assert!(requests_rx.try_recv().is_err(), "backend must still be blocked");
+        assert!(
+            requests_rx.try_recv().is_err(),
+            "backend must still be blocked"
+        );
         drop(backend);
         initializer.await.unwrap().unwrap();
         let mut observed = Vec::new();
         while let Ok(authorization) = requests_rx.try_recv() {
             observed.push(authorization);
         }
-        assert!(!observed.is_empty(), "retry must actually connect to the peer");
+        assert!(
+            !observed.is_empty(),
+            "retry must actually connect to the peer"
+        );
         let expected = rotate.then(|| "Bearer rotated-access".to_owned());
-        assert!(observed.iter().all(|authorization| authorization == &expected), "staged credential escaped its snapshot fence: {observed:?}");
-        assert!(matches!(runtime.inner.servers.read().await["remote"].status, ServerStatus::Connected));
+        assert!(
+            observed
+                .iter()
+                .all(|authorization| authorization == &expected),
+            "staged credential escaped its snapshot fence: {observed:?}"
+        );
+        let servers = runtime.inner.servers.read().await;
+        for name in ["remote", "alias"] {
+            assert!(
+                matches!(servers[name].status, ServerStatus::Connected),
+                "{name} must connect after grouped restaging"
+            );
+        }
+        drop(servers);
         server.abort();
-    }).await.unwrap();
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -352,10 +392,10 @@ async fn freshly_refreshed_short_lived_token_connects_without_refresh_loop() {
 }
 
 #[tokio::test]
-async fn short_lived_alias_rotation_is_bounded_without_discarding_healthy_peers() {
+async fn short_lived_rotating_aliases_connect_with_independent_owners() {
     tokio::time::timeout(Duration::from_secs(30), async {
         // The provider rotates on every refresh, without prescribing how many
-        // exchanges the client may use or which alias survives admission.
+        // exchanges the client may use. Both aliases must converge and connect.
         let (issued_tx, mut issued_rx) = mpsc::unbounded_channel();
         let (alias_tx, mut alias_rx) = mpsc::unbounded_channel();
         let (alias_base, alias_server) = peer_with_refresh(None, None, vec![], alias_tx, Some(issued_tx)).await;
@@ -382,20 +422,9 @@ async fn short_lived_alias_rotation_is_bounded_without_discarding_healthy_peers(
         });
         initializer.await.unwrap().unwrap();
         let servers = runtime.inner.servers.read().await;
-        let mut saw_repeated_change = false;
-        let mut saw_connected_alias = false;
-        for name in ["alias-a", "alias-b"] {
-            match &servers[name].status {
-                ServerStatus::Error(error) => {
-                    assert!(error.contains("changed or expired repeatedly"), "unexpected alias failure: {error}");
-                    saw_repeated_change = true;
-                }
-                ServerStatus::Connected => saw_connected_alias = true,
-                _ => panic!("alias did not settle as connected or isolated error"),
-            }
+        for name in ["alias-a", "alias-b", "healthy"] {
+            assert!(matches!(servers[name].status, ServerStatus::Connected), "{name} did not connect");
         }
-        assert!(saw_repeated_change, "nonconvergent aliases must be isolated");
-        assert!(matches!(servers["healthy"].status, ServerStatus::Connected));
         drop(servers);
         let mut latest = None;
         while let Ok(token) = issued_rx.try_recv() {
@@ -406,9 +435,7 @@ async fn short_lived_alias_rotation_is_bounded_without_discarding_healthy_peers(
         while let Ok(authorization) = alias_rx.try_recv() {
             observed_alias.push(authorization);
         }
-        if saw_connected_alias {
-            assert!(!observed_alias.is_empty());
-        }
+        assert!(!observed_alias.is_empty());
         assert!(observed_alias.iter().all(|authorization| authorization.as_deref() == Some(expected_alias.as_str())), "stale credentials reached MCP: {observed_alias:?}");
         let mut observed_healthy = Vec::new();
         while let Ok(authorization) = healthy_rx.try_recv() {
@@ -416,6 +443,27 @@ async fn short_lived_alias_rotation_is_bounded_without_discarding_healthy_peers(
         }
         assert!(!observed_healthy.is_empty());
         assert!(observed_healthy.iter().all(|authorization| authorization.as_deref() == Some("Bearer healthy-access")));
+        // Saved credentials are shared, but refresh/retirement ownership is not.
+        // Clone under the registry lock and release it before reload acquires
+        // the coordinated registries and isolates the removed configuration.
+        let (alias_a, alias_b) = {
+            let sessions = runtime.inner.oauth_sessions.lock().await;
+            (sessions["alias-a"].clone(), sessions["alias-b"].clone())
+        };
+        assert!(!Arc::ptr_eq(&alias_a, &alias_b));
+        alias_a.check_usable().unwrap();
+        alias_b.check_usable().unwrap();
+        config.remove("alias-a");
+        std::fs::write(&path, json!({"mcpServers":config}).to_string()).unwrap();
+        runtime.reload_config().await.unwrap();
+        assert!(matches!(alias_a.check_usable(), Err(OAuthSessionError::Isolated)));
+        alias_b.check_usable().unwrap();
+        {
+            let sessions = runtime.inner.oauth_sessions.lock().await;
+            assert!(!sessions.contains_key("alias-a"));
+            assert!(Arc::ptr_eq(&alias_b, &sessions["alias-b"]));
+        }
+        assert!(matches!(runtime.inner.servers.read().await["alias-b"].status, ServerStatus::Connected));
         alias_server.abort();
         healthy_server.abort();
     }).await.unwrap();
