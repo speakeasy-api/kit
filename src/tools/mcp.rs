@@ -209,9 +209,6 @@ struct ReloadState {
 pub(crate) struct ConfigSource {
     path: PathBuf,
     required: bool,
-    /// Only operator-selected files can grant credentials. Each workspace in
-    /// their lineage stays excluded, even when a child changes roots.
-    operator_workspaces: Option<Vec<PathBuf>>,
     default_stdio_cwd: Option<PathBuf>,
     // Immutable request configuration; never read from or written to disk.
     session_bytes: Option<Arc<[u8]>>,
@@ -222,19 +219,8 @@ impl ConfigSource {
         Self {
             path,
             required: true,
-            operator_workspaces: None,
             default_stdio_cwd: None,
             session_bytes: None,
-        }
-    }
-
-    /// A configured or command-line file. It grants captured workload variables
-    /// only when it lies outside the workspace root: a file the checkout can
-    /// supply, such as a launch-relative path, never does.
-    pub(crate) fn operator(path: PathBuf, workspace: &Path) -> Self {
-        Self {
-            operator_workspaces: Some(workload_config_exclusions(workspace)),
-            ..Self::required(path)
         }
     }
 
@@ -242,153 +228,10 @@ impl ConfigSource {
         Self {
             path,
             required: false,
-            operator_workspaces: None,
             default_stdio_cwd: Some(cwd),
             session_bytes: None,
         }
     }
-}
-
-/// Native Kit children inherit restrictions, never an additional grant.
-pub(crate) const MCP_WORKSPACE_EXCLUSIONS: &str = "KIT_INTERNAL_MCP_WORKSPACE_EXCLUSIONS";
-
-/// A trust denial follows the selection, not the file path: configured and
-/// explicit layers can select the same path with different provenance.
-#[derive(Clone, Copy, Default)]
-pub(crate) struct McpSourceRestrictions {
-    pub configured: bool,
-    pub explicit: bool,
-}
-
-impl McpSourceRestrictions {
-    pub(crate) const CONFIGURED: &str = "KIT_INTERNAL_MCP_CONFIGURED_NO_GRANT";
-    pub(crate) const EXPLICIT: &str = "KIT_INTERNAL_MCP_EXPLICIT_NO_GRANT";
-
-    pub(crate) fn inherited() -> Self {
-        Self {
-            configured: std::env::var_os(Self::CONFIGURED).is_some(),
-            explicit: std::env::var_os(Self::EXPLICIT).is_some(),
-        }
-    }
-
-    pub(crate) fn pass_to(self, command: &mut tokio::process::Command) {
-        for (name, deny) in [
-            (Self::CONFIGURED, self.configured),
-            (Self::EXPLICIT, self.explicit),
-        ] {
-            if deny {
-                command.env(name, "1");
-            } else {
-                command.env_remove(name);
-            }
-        }
-    }
-}
-
-pub(crate) fn pass_mcp_workspace_exclusions(
-    command: &mut tokio::process::Command,
-    roots: &[PathBuf],
-) {
-    if roots.is_empty() {
-        return;
-    }
-    let mut excluded = inherited_mcp_workspace_exclusions();
-    excluded.extend_from_slice(roots);
-    // Replace the inherited payload, including any malformed extra entries.
-    for (name, _) in std::env::vars_os() {
-        if mcp_workspace_env_key(&name).is_some() {
-            command.env_remove(name);
-        }
-    }
-    command.env(MCP_WORKSPACE_EXCLUSIONS, excluded.len().to_string());
-    for (index, path) in excluded.iter().enumerate() {
-        command.env(format!("{MCP_WORKSPACE_EXCLUSIONS}_{index}"), path);
-    }
-}
-
-fn inherited_mcp_workspace_exclusions() -> Vec<PathBuf> {
-    // A malformed handoff must never drop an exclusion and grant access.
-    read_mcp_workspace_exclusions(std::env::vars_os()).unwrap_or_else(|| vec![PathBuf::new()])
-}
-
-fn env_key_matches(actual: &[u8], expected: &[u8]) -> bool {
-    actual == expected || (cfg!(windows) && actual.eq_ignore_ascii_case(expected))
-}
-
-pub(crate) fn is_mcp_handoff_env_key(name: &str) -> bool {
-    mcp_workspace_env_key(std::ffi::OsStr::new(name)).is_some()
-        || [
-            McpSourceRestrictions::CONFIGURED,
-            McpSourceRestrictions::EXPLICIT,
-        ]
-        .iter()
-        .any(|key| env_key_matches(name.as_bytes(), key.as_bytes()))
-}
-
-// The empty suffix denotes the count. Every other matching name must be
-// an indexed path; malformed names must not be silently ignored.
-fn mcp_workspace_env_key(name: &std::ffi::OsStr) -> Option<&[u8]> {
-    // Recognize the ASCII namespace before decoding any suffix so a
-    // malformed key is still subject to validation and stale-key removal.
-    let namespace = MCP_WORKSPACE_EXCLUSIONS.as_bytes();
-    let (prefix, suffix) = name.as_encoded_bytes().split_at_checked(namespace.len())?;
-    if !env_key_matches(prefix, namespace) {
-        return None;
-    }
-    if suffix.is_empty() || suffix.starts_with(b"_") {
-        Some(suffix)
-    } else {
-        None
-    }
-}
-
-pub(crate) fn read_mcp_workspace_exclusions<K, V>(
-    variables: impl IntoIterator<Item = (K, V)>,
-) -> Option<Vec<PathBuf>>
-where
-    K: AsRef<std::ffi::OsStr>,
-    V: AsRef<std::ffi::OsStr>,
-{
-    let mut count = None;
-    let mut indexed = BTreeMap::new();
-    for (name, value) in variables {
-        let Some(key) = mcp_workspace_env_key(name.as_ref()) else {
-            continue;
-        };
-        let value = value.as_ref();
-        if key.is_empty() {
-            if count
-                .replace(value.to_str()?.parse::<usize>().ok()?)
-                .is_some()
-            {
-                return None;
-            }
-        } else {
-            let digits = std::str::from_utf8(key.strip_prefix(b"_")?).ok()?;
-            let index = digits.parse::<usize>().ok()?;
-            let path = PathBuf::from(value);
-            if digits != index.to_string()
-                || !path.is_absolute()
-                || indexed.insert(index, path).is_some()
-            {
-                return None;
-            }
-        }
-    }
-    if indexed.len() != count.unwrap_or(0) || count == Some(0) {
-        return None;
-    }
-    indexed
-        .into_iter()
-        .enumerate()
-        .map(|(expected, (index, path))| (expected == index).then_some(path))
-        .collect()
-}
-
-fn workload_config_exclusions(workspace: &Path) -> Vec<PathBuf> {
-    let mut excluded = inherited_mcp_workspace_exclusions();
-    excluded.push(workspace.to_path_buf());
-    excluded
 }
 
 pub(crate) trait IntoConfigSources {
@@ -413,7 +256,6 @@ impl<P: AsRef<Path>> IntoConfigSources for Option<P> {
 struct SourceState {
     source: ConfigSource,
     raw: Option<Vec<u8>>,
-    grants_workload_env: bool,
 }
 
 #[derive(Clone)]
@@ -1293,14 +1135,10 @@ fn resolve_stdio_cwd(cwd: Option<&Path>, default: Option<&Path>) -> Option<PathB
     }
 }
 
-/// `operator` marks the configured `mcp_config` and `--mcp-config` files. Only
-/// their workload token commands receive the variables captured from
-/// `KIT_WORKLOAD_ENV`; project, session and plugin entries never do.
 fn prepare_config(
     bytes: &[u8],
     path: &Path,
     default_stdio_cwd: Option<&Path>,
-    operator: bool,
 ) -> Result<PreparedConfiguration, String> {
     let config: Config = serde_json::from_slice(bytes)
         .map_err(|error| format!("invalid MCP config {}: {error}", path.display()))?;
@@ -1342,22 +1180,8 @@ fn prepare_config(
             fingerprint.push(0);
             fingerprint.extend_from_slice(cwd.as_os_str().as_encoded_bytes());
         }
-        // The same JSON from an operator file and from the project file must
-        // build different workload clients, so a reload that changes the
-        // effective source replaces the transport.
-        if operator
-            && let Server::Http(server) = &server
-            && server
-                .auth
-                .as_ref()
-                .and_then(auth::Config::workload)
-                .is_some_and(|config| !config.token_command.is_empty())
-        {
-            fingerprint.extend_from_slice(b"\0workload-captured-env");
-        }
         entries.insert(id.clone(), fingerprint.clone());
-        let (binding, record) =
-            prepare_server(&id, server, fingerprint, effective_cwd.as_deref(), operator)?;
+        let (binding, record) = prepare_server(&id, server, fingerprint, effective_cwd.as_deref())?;
         prepared.insert(
             id.clone(),
             PreparedServer {
@@ -1388,7 +1212,6 @@ fn prepare_server(
     server: Server,
     fingerprint: Vec<u8>,
     effective_stdio_cwd: Option<&Path>,
-    operator: bool,
 ) -> Result<(McpTransportBinding, ServerRecord), String> {
     match server {
         Server::Stdio(server) => {
@@ -1423,10 +1246,6 @@ fn prepare_server(
             ))
         }
         Server::Http(server) => {
-            let mut server = server;
-            if let Some(auth::Config::Workload(config)) = server.auth.as_mut() {
-                config.receives_captured_env = operator;
-            }
             if server.url.trim().is_empty() {
                 return Err(format!("MCP server {id} has an empty URL"));
             }
@@ -1762,76 +1581,22 @@ fn prepare_plugin_server(
     })
 }
 
-/// Keep an exclusion for a removed root without ignoring ambiguous paths.
-fn normalize_workspace_exclusion(path: &Path) -> std::io::Result<PathBuf> {
-    use std::io::ErrorKind;
-    let mut parts = Vec::new();
-    let mut current = path;
-    loop {
-        match std::fs::symlink_metadata(current) {
-            Ok(_) => {
-                // A dangling symlink has metadata but cannot be canonicalized.
-                let mut canonical = std::fs::canonicalize(current)?;
-                canonical.extend(parts.into_iter().rev());
-                return Ok(canonical);
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                let (Some(name), Some(parent)) = (current.file_name(), current.parent()) else {
-                    return Err(error);
-                };
-                parts.push(name);
-                current = parent;
-            }
-            Err(error) => return Err(error),
-        }
+async fn read_source(source: &ConfigSource) -> Result<Option<Vec<u8>>, String> {
+    if let Some(bytes) = &source.session_bytes {
+        return Ok(Some(bytes.to_vec()));
     }
-}
-
-async fn read_source(source: &ConfigSource) -> Result<SourceState, String> {
-    let (raw, grants_workload_env) = if let Some(bytes) = &source.session_bytes {
-        (Some(bytes.to_vec()), false)
-    } else {
-        let path = source.path.clone();
-        let workspaces = source.operator_workspaces.clone();
-        match tokio::task::spawn_blocking(move || {
-            let roots = workspaces.map(|roots| {
-                roots
-                    .iter()
-                    .map(|root| normalize_workspace_exclusion(root))
-                    .collect::<std::io::Result<Vec<_>>>()
-            });
-            crate::config_files::read_with_trust(&path, |candidate| {
-                // Canonicalize the parent, not the link: its location matters,
-                // even if its destination is outside every excluded root.
-                let Some(Ok(roots)) = &roots else {
-                    return false;
-                };
-                candidate
-                    .parent()
-                    .and_then(|parent| std::fs::canonicalize(parent).ok())
-                    .is_some_and(|parent| roots.iter().all(|root| !parent.starts_with(root)))
-            })
-        })
+    let path = source.path.clone();
+    match tokio::task::spawn_blocking(move || crate::config_files::read(&path))
         .await
         .map_err(|error| format!("MCP config read task failed: {error}"))?
-        {
-            Ok((bytes, grants_workload_env)) => (Some(bytes), grants_workload_env),
-            Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => {
-                (None, false)
-            }
-            Err(error) => {
-                return Err(format!(
-                    "could not read MCP config {}: {error}",
-                    source.path.display()
-                ));
-            }
-        }
-    };
-    Ok(SourceState {
-        source: source.clone(),
-        raw,
-        grants_workload_env,
-    })
+    {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "could not read MCP config {}: {error}",
+            source.path.display()
+        )),
+    }
 }
 
 fn prepare_sources(
@@ -1850,7 +1615,6 @@ fn prepare_sources(
             bytes,
             &state.source.path,
             state.source.default_stdio_cwd.as_deref(),
-            state.grants_workload_env,
         )?;
         for name in source_prepared.keys() {
             if session_names.contains(name)
@@ -1954,7 +1718,8 @@ async fn connect_inner(
             .map_err(|error| error.to_string())??;
     let mut source_states = Vec::with_capacity(sources.len());
     for source in sources {
-        source_states.push(read_source(&source).await?);
+        let raw = read_source(&source).await?;
+        source_states.push(SourceState { source, raw });
     }
     let runtime = build_runtime(
         source_states,
@@ -2114,7 +1879,6 @@ fn session_config_source(
     Ok(ConfigSource {
         path: PathBuf::from("<session MCP servers>"),
         required: true,
-        operator_workspaces: None,
         default_stdio_cwd: Some(cwd.to_path_buf()),
         session_bytes: Some(Arc::from(bytes)),
     })
@@ -2150,9 +1914,13 @@ impl McpRuntime {
         };
         let mut source_states = Vec::with_capacity(sources.len() + 1);
         for source in sources {
-            source_states.push(read_source(&source).await?);
+            let raw = read_source(&source).await?;
+            source_states.push(SourceState { source, raw });
         }
-        source_states.push(read_source(&session_source).await?);
+        source_states.push(SourceState {
+            raw: read_source(&session_source).await?,
+            source: session_source,
+        });
         build_runtime(
             source_states,
             plugins,
@@ -2184,11 +1952,7 @@ impl McpRuntime {
                         if !source.required && source.session_bytes.is_none() {
                             ConfigSource::optional_project(cwd.join(".mcp.json"), cwd.to_path_buf())
                         } else {
-                            let mut source = source.clone();
-                            if let Some(excluded) = &mut source.operator_workspaces {
-                                excluded.push(cwd.to_path_buf());
-                            }
-                            source
+                            source.clone()
                         }
                     })
                     .collect::<Vec<_>>(),
@@ -2206,7 +1970,10 @@ impl McpRuntime {
         };
         let mut states = Vec::with_capacity(sources.len());
         for source in sources {
-            states.push(read_source(&source).await?);
+            states.push(SourceState {
+                raw: read_source(&source).await?,
+                source,
+            });
         }
         build_runtime(
             states,
@@ -2644,14 +2411,9 @@ impl McpRuntime {
                 Some(source) => {
                     let raw = read_source(source)
                         .await?
-                        .raw
                         .ok_or("missing session MCP config")?;
-                    let (prepared, _) = prepare_config(
-                        &raw,
-                        &source.path,
-                        source.default_stdio_cwd.as_deref(),
-                        false,
-                    )?;
+                    let (prepared, _) =
+                        prepare_config(&raw, &source.path, source.default_stdio_cwd.as_deref())?;
                     validate_server_names(prepared.keys())?;
                     prepared.keys().cloned().collect::<BTreeSet<_>>()
                 }
@@ -2659,16 +2421,12 @@ impl McpRuntime {
             };
             let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
             for current in &current_sources {
-                let mut snapshot = read_source(&current.source).await?;
-                if !submitted.is_empty() && snapshot.source.session_bytes.is_some() {
+                let mut source = current.source.clone();
+                let mut raw = read_source(&source).await?;
+                if !submitted.is_empty() && source.session_bytes.is_some() {
                     let mut config: BTreeMap<String, BTreeMap<String, Value>> =
-                        serde_json::from_slice(
-                            snapshot
-                                .raw
-                                .as_deref()
-                                .ok_or("missing session MCP config")?,
-                        )
-                        .map_err(|error| format!("invalid session MCP config: {error}"))?;
+                        serde_json::from_slice(raw.as_deref().ok_or("missing session MCP config")?)
+                            .map_err(|error| format!("invalid session MCP config: {error}"))?;
                     let servers = config
                         .get_mut("mcpServers")
                         .ok_or("missing session MCP servers")?;
@@ -2678,14 +2436,17 @@ impl McpRuntime {
                     }
                     let bytes = serde_json::to_vec(&config)
                         .map_err(|error| format!("could not encode session MCP config: {error}"))?;
-                    snapshot.source.session_bytes = Some(Arc::from(bytes.clone()));
-                    snapshot.raw = Some(bytes);
+                    source.session_bytes = Some(Arc::from(bytes.clone()));
+                    raw = Some(bytes);
                 }
-                next_sources.push(snapshot);
+                next_sources.push(SourceState { source, raw });
             }
 
             if let Some(source) = &session_source {
-                next_sources.push(read_source(source).await?);
+                next_sources.push(SourceState {
+                    source: source.clone(),
+                    raw: read_source(source).await?,
+                });
             }
 
             // Configured, project, and explicit files retain their declared
@@ -4877,15 +4638,6 @@ mod test_support {
             self.publish_to(session_id, self.event_generation(session_id), event);
         }
 
-        pub(crate) async fn workload_command_receives_captured_env(&self, name: &str) -> bool {
-            self.inner.servers.read().await[name]
-                .oauth
-                .as_ref()
-                .and_then(auth::Config::workload)
-                .unwrap()
-                .receives_captured_env
-        }
-
         pub(crate) async fn config_source_states(&self) -> Vec<(PathBuf, bool, bool)> {
             self.inner
                 .reload
@@ -5045,12 +4797,12 @@ mod tests {
             ConfigSource::optional_project(link.clone(), directory.path().to_path_buf()),
         ] {
             assert_eq!(
-                super::read_source(&source).await.unwrap().raw,
+                super::read_source(&source).await.unwrap(),
                 Some(b"first".to_vec())
             );
             crate::resilient_fs::write(&target, b"second").unwrap();
             assert_eq!(
-                super::read_source(&source).await.unwrap().raw,
+                super::read_source(&source).await.unwrap(),
                 Some(b"second".to_vec())
             );
             std::fs::write(&target, b"first").unwrap();
@@ -5068,7 +4820,6 @@ mod tests {
             ))
             .await
             .unwrap()
-            .raw
             .is_none()
         );
         assert!(
@@ -5080,214 +4831,13 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn config_source_reloads_grant_with_symlink_target() {
-        use std::os::unix::fs::symlink;
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = directory.path().join("workspace");
-        std::fs::create_dir(&workspace).unwrap();
-        let operator_config = directory.path().join("operator.json");
-        let workspace_config = workspace.join("config.json");
-        let link = directory.path().join("selected.json");
-        let config = br#"{"mcpServers":{"remote":{"url":"https://127.0.0.1:1/mcp","auth":{
-            "type":"workload_identity","tokenCommand":["/usr/bin/false"],"endpointMode":"explicit",
-            "tokenEndpoint":"https://127.0.0.1:1/token","resource":"https://127.0.0.1:1/mcp"
-        }}}}"#;
-        std::fs::write(&operator_config, config).unwrap();
-        std::fs::write(&workspace_config, config).unwrap();
-        symlink(operator_config, &link).unwrap();
-        let runtime = super::connect(
-            vec![ConfigSource::operator(link.clone(), &workspace)],
-            &[],
-            true,
-            CredentialStorage::Memory,
-        )
-        .await
-        .unwrap();
-        let before = runtime.inner.servers.read().await["remote"].clone();
-        assert!(
-            before
-                .oauth
-                .as_ref()
-                .and_then(super::auth::Config::workload)
-                .unwrap()
-                .receives_captured_env
-        );
-
-        let replacement = directory.path().join("replacement.json");
-        symlink(workspace_config, &replacement).unwrap();
-        std::fs::rename(replacement, link).unwrap();
-        runtime.reload_config().await.unwrap();
-        let after = runtime.inner.servers.read().await["remote"].clone();
-        assert!(
-            !after
-                .oauth
-                .as_ref()
-                .and_then(super::auth::Config::workload)
-                .unwrap()
-                .receives_captured_env
-        );
-        assert_ne!(before.fingerprint, after.fingerprint);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workspace_exclusion_handoff_keeps_colons_and_non_utf8_names() {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::PathBuf};
-        let roots = [
-            PathBuf::from("/project:release"),
-            PathBuf::from(OsStr::from_bytes(b"/project/\xff")),
-        ];
-        let mut command = tokio::process::Command::new("unused");
-        super::pass_mcp_workspace_exclusions(&mut command, &roots);
-        let actual = super::read_mcp_workspace_exclusions(
-            command
-                .as_std()
-                .get_envs()
-                .filter_map(|(name, value)| value.map(|value| (name, value))),
-        )
-        .unwrap();
-        assert!(roots.iter().all(|root| actual.contains(root)));
-    }
-
-    #[test]
-    fn workspace_exclusion_handoff_rejects_missing_or_mismatched_counts() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().as_os_str();
-        let count = super::MCP_WORKSPACE_EXCLUSIONS;
-        let first = format!("{count}_0");
-        let second = format!("{count}_1");
-        let read = |vars: &[(&str, &std::ffi::OsStr)]| {
-            super::read_mcp_workspace_exclusions(vars.iter().copied())
-        };
-        assert!(read(&[(first.as_str(), path)]).is_none());
-        assert!(read(&[(count, std::ffi::OsStr::new("2")), (first.as_str(), path)]).is_none());
-        assert!(
-            read(&[
-                (count, std::ffi::OsStr::new("1")),
-                (first.as_str(), path),
-                (second.as_str(), path)
-            ])
-            .is_none()
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn workspace_exclusion_handoff_rejects_non_utf8_reserved_keys() {
-        use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
-        let root = tempfile::tempdir().unwrap();
-        let mut malformed = super::MCP_WORKSPACE_EXCLUSIONS.as_bytes().to_vec();
-        malformed.extend_from_slice(b"_\xff");
-        let name = OsStr::from_bytes(&malformed);
-        assert!(super::mcp_workspace_env_key(name).is_some());
-        assert!(super::read_mcp_workspace_exclusions([(name, root.path().as_os_str())]).is_none());
-    }
-
-    #[test]
-    fn workspace_exclusion_handoff_follows_platform_env_key_casing() {
-        let root = tempfile::tempdir().unwrap();
-        let count = super::MCP_WORKSPACE_EXCLUSIONS;
-        let lowercase = count.to_ascii_lowercase();
-        let index = format!("{lowercase}_0");
-        let value = std::ffi::OsStr::new("1");
-        let inherited = super::read_mcp_workspace_exclusions([
-            (lowercase.as_str(), value),
-            (index.as_str(), root.path().as_os_str()),
-        ])
-        .unwrap();
-        if cfg!(windows) {
-            assert_eq!(inherited, [root.path()]);
-        } else {
-            assert!(inherited.is_empty());
-        }
-        let mixed = super::read_mcp_workspace_exclusions([
-            (count, value),
-            (index.as_str(), root.path().as_os_str()),
-        ]);
-        assert_eq!(mixed.is_some(), cfg!(windows));
-    }
-
-    #[tokio::test]
-    async fn removed_workspace_exclusion_does_not_disable_external_config_grant() {
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = directory.path().join("removed").join("nested");
-        let file = directory.path().join("operator.json");
-        std::fs::write(&file, b"config").unwrap();
-        let source = ConfigSource::operator(file, &workspace);
-        assert!(
-            super::read_source(&source)
-                .await
-                .unwrap()
-                .grants_workload_env
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn config_source_does_not_trust_a_link_selected_through_a_workspace_alias() {
-        use std::os::unix::fs::symlink;
-        let directory = tempfile::tempdir().unwrap();
-        let workspace = directory.path().join("workspace");
-        let alias = directory.path().join("alias");
-        let external = directory.path().join("config.json");
-        std::fs::create_dir(&workspace).unwrap();
-        std::fs::write(&external, b"config").unwrap();
-        symlink(&workspace, &alias).unwrap();
-        symlink(external, workspace.join("config.json")).unwrap();
-        let source = ConfigSource::operator(alias.join("config.json"), &workspace);
-        let snapshot = super::read_source(&source).await.unwrap();
-        assert_eq!(snapshot.raw.as_deref(), Some(b"config".as_slice()));
-        assert!(!snapshot.grants_workload_env);
-    }
-
-    #[tokio::test]
-    async fn config_source_excludes_both_workspaces_after_switching_roots() {
-        let directory = tempfile::tempdir().unwrap();
-        let parent = directory.path().join("parent");
-        let selected = directory.path().join("selected");
-        std::fs::create_dir(&parent).unwrap();
-        std::fs::create_dir(&selected).unwrap();
-        let config = |name: &str| {
-            json!({"mcpServers":{name:{"url":"https://127.0.0.1:1/mcp","auth":{
-                "type":"workload_identity","tokenCommand":[directory.path().join("mint")],
-                "endpointMode":"explicit","tokenEndpoint":"https://127.0.0.1:1/token",
-                "resource":"https://127.0.0.1:1/mcp"
-            }}}})
-            .to_string()
-        };
-        let mut sources = Vec::new();
-        for (root, name) in [(&parent, "parent"), (&selected, "selected")] {
-            let path = root.join("configured.json");
-            std::fs::write(&path, config(name)).unwrap();
-            sources.push(ConfigSource::operator(path, &parent));
-        }
-        let runtime = super::connect(sources, &[], true, CredentialStorage::Memory)
-            .await
-            .unwrap();
-        let grant = |record: &super::ServerRecord| {
-            record
-                .oauth
-                .as_ref()
-                .and_then(super::auth::Config::workload)
-                .unwrap()
-                .receives_captured_env
-        };
-        assert!(grant(&runtime.inner.servers.read().await["selected"]));
-        let selected = runtime.for_workspace(&selected, None).await.unwrap();
-        let servers = selected.inner.servers.read().await;
-        assert!(!grant(&servers["parent"]));
-        assert!(!grant(&servers["selected"]));
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
     async fn config_source_rejects_symlink_cycles() {
         let directory = tempfile::tempdir().unwrap();
         let link = directory.path().join("loop.json");
         std::os::unix::fs::symlink("loop.json", &link).unwrap();
-        let Err(error) = super::read_source(&ConfigSource::required(link)).await else {
-            panic!("a symlink cycle must fail");
-        };
+        let error = super::read_source(&ConfigSource::required(link))
+            .await
+            .unwrap_err();
         assert!(error.contains("too many symbolic links"), "{error}");
     }
 
@@ -7742,7 +7292,7 @@ mod tests {
             serde_json::to_vec(&config).unwrap()
         };
         for (value, expected) in [(None, 64 * 1024 * 1024), (Some(json!(54321)), 54321)] {
-            let (prepared, _) = prepare_config(&config(value), path, None, false).unwrap();
+            let (prepared, _) = prepare_config(&config(value), path, None).unwrap();
             let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
                 panic!("expected stdio transport");
             };
@@ -7750,18 +7300,17 @@ mod tests {
         }
         for value in [json!(0), json!(usize::MAX)] {
             assert!(matches!(
-                prepare_config(&config(Some(value)), path, None, false),
+                prepare_config(&config(Some(value)), path, None),
                 Err(error) if error.contains("MCP server local: max_line_length must be between")
             ));
         }
         for value in [json!(null), json!(-1), json!(1.5), json!("1024")] {
-            assert!(prepare_config(&config(Some(value)), path, None, false).is_err());
+            assert!(prepare_config(&config(Some(value)), path, None).is_err());
         }
         assert!(prepare_config(
             br#"{"mcpServers":{"remote":{"url":"https://example.com/mcp","max_line_length":1024}}}"#,
             path,
             None,
-            false,
         ).is_err());
     }
 
@@ -7816,7 +7365,7 @@ for line in sys.stdin:
         let path = first.path().join(".mcp.json");
 
         let missing = br#"{"mcpServers":{"local":{"command":"server"}}}"#;
-        let (prepared, _) = prepare_config(missing, &path, Some(first.path()), false).unwrap();
+        let (prepared, _) = prepare_config(missing, &path, Some(first.path())).unwrap();
         let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
             panic!("expected stdio transport");
         };
@@ -7824,7 +7373,7 @@ for line in sys.stdin:
 
         let relative = br#"{"mcpServers":{"local":{"command":"server","cwd":"tools"}}}"#;
         let (prepared, first_entries) =
-            prepare_config(relative, &path, Some(first.path()), false).unwrap();
+            prepare_config(relative, &path, Some(first.path())).unwrap();
         let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
             panic!("expected stdio transport");
         };
@@ -7832,8 +7381,7 @@ for line in sys.stdin:
             transport.cwd.as_deref(),
             Some(first.path().join("tools").as_path())
         );
-        let (_, second_entries) =
-            prepare_config(relative, &path, Some(second.path()), false).unwrap();
+        let (_, second_entries) = prepare_config(relative, &path, Some(second.path())).unwrap();
         assert_ne!(first_entries["local"], second_entries["local"]);
 
         let absolute = first.path().join("absolute");
@@ -7844,13 +7392,13 @@ for line in sys.stdin:
         }))
         .unwrap();
         let (prepared, first_entries) =
-            prepare_config(&absolute_config, &path, Some(first.path()), false).unwrap();
+            prepare_config(&absolute_config, &path, Some(first.path())).unwrap();
         let McpTransportBinding::Stdio(transport) = &prepared["local"].config.transport else {
             panic!("expected stdio transport");
         };
         assert_eq!(transport.cwd.as_deref(), Some(absolute.as_path()));
         let (_, second_entries) =
-            prepare_config(&absolute_config, &path, Some(second.path()), false).unwrap();
+            prepare_config(&absolute_config, &path, Some(second.path())).unwrap();
         assert_eq!(first_entries["local"], second_entries["local"]);
     }
 
@@ -10279,7 +9827,6 @@ for line in sys.stdin:
             br#"{"mcpServers":{"remote":{"url":"https://example.com/mcp","headers":{"AUTHORIZATION":"Bearer static"},"auth":{"type":"oauth"}}}}"#,
             path,
             None,
-            false,
         ) {
             Ok(_) => panic!("OAuth and static authorization were accepted together"),
             Err(error) => error,

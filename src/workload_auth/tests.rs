@@ -202,13 +202,8 @@ fn explicit_configuration_and_extensions_are_strict() {
 
 #[test]
 fn token_command_is_an_exclusive_absolute_source() {
-    let executable = std::env::current_exe()
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .to_owned();
     let mut candidate = config();
-    candidate.token_command = vec![executable.clone()];
+    candidate.token_command = vec!["/usr/bin/true".into()];
     assert!(candidate.validate().is_err(), "both sources configured");
     candidate.token_file = PathBuf::new();
     assert!(candidate.validate().is_ok());
@@ -216,25 +211,12 @@ fn token_command_is_an_exclusive_absolute_source() {
     assert!(candidate.validate().is_err(), "no source configured");
     for argv in [
         vec!["mint".to_string()],
-        vec![executable.clone(), "nul\0".into()],
-        vec![executable.clone(), "a".repeat(MAX_COMMAND_ARG_BYTES + 1)],
-        std::iter::repeat_n(executable, MAX_COMMAND_ARGS + 1).collect(),
+        vec!["/bin/mint".into(), "nul\0".into()],
+        vec!["/bin/mint".into(), "a".repeat(MAX_COMMAND_ARG_BYTES + 1)],
+        std::iter::repeat_n("/bin/mint".to_string(), MAX_COMMAND_ARGS + 1).collect(),
     ] {
         candidate.token_command = argv;
         assert!(candidate.validate().is_err());
-    }
-}
-
-#[test]
-fn command_env_names_are_restricted() {
-    for name in ["ACTIONS_ID_TOKEN_REQUEST_URL", "A1", "_X"] {
-        assert!(valid_env_name(name), "{name}");
-    }
-    for name in ["WorkloadSecret", "lower"] {
-        assert!(valid_env_name(name), "{name}");
-    }
-    for name in ["", "1A", "A-B", "A B", "A=B"] {
-        assert!(!valid_env_name(name), "{name}");
     }
 }
 
@@ -243,16 +225,8 @@ mod command {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    fn script(dir: &std::path::Path, body: &str) -> Vec<String> {
-        script_with_args(dir, body, &[])
-    }
-
     /// Paths reach the script as quoted arguments, never interpolated source.
-    fn script_with_args(
-        dir: &std::path::Path,
-        body: &str,
-        args: &[&std::path::Path],
-    ) -> Vec<String> {
+    fn script(dir: &std::path::Path, body: &str, args: &[&std::path::Path]) -> Vec<String> {
         let path = dir.join("mint");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -262,98 +236,55 @@ mod command {
             .collect()
     }
 
-    fn env(pairs: &[(&str, &str)]) -> Vec<(String, Zeroizing<String>)> {
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_owned(), Zeroizing::new((*v).to_owned())))
-            .collect()
-    }
-
     #[tokio::test]
-    async fn runs_for_every_assertion_with_only_allowed_environment() {
+    async fn runs_for_every_assertion() {
         let dir = tempfile::tempdir().unwrap();
         let counter = dir.path().join("assertion count");
-        // CARGO_MANIFEST_DIR is set for the test process; the command must not see it.
-        let argv = script_with_args(
+        let argv = script(
             dir.path(),
-            "n=$(($(cat \"$1\" 2>/dev/null || echo 0) + 1)); echo $n > \"$1\"\n\
-             printf 'n%s.%s.%s\\n' \"$n\" \"${GIVEN:-missing}\" \"${CARGO_MANIFEST_DIR:+leaked}x\"",
+            "n=$(($(cat \"$1\" 2>/dev/null || echo 0) + 1)); echo $n > \"$1\"\nprintf 'h.p%s.s\\n' \"$n\"",
             &[&counter],
         );
-        let given = env(&[("GIVEN", "yes")]);
-        let first = run_assertion_command(&argv, &given, MAX_BYTES)
-            .await
-            .unwrap();
-        let second = run_assertion_command(&argv, &given, MAX_BYTES)
-            .await
-            .unwrap();
-        assert_eq!(first.as_str(), "n1.yes.x");
-        assert_eq!(second.as_str(), "n2.yes.x");
-    }
-
-    #[tokio::test]
-    async fn command_may_finish_while_a_helper_holds_stdout_open() {
-        let dir = tempfile::tempdir().unwrap();
-        let argv = script(dir.path(), "sleep 60 &\nprintf h.p.s");
-        let assertion = run_assertion_command(&argv, &[], MAX_BYTES).await.unwrap();
-        assert_eq!(assertion.as_str(), "h.p.s");
-    }
-
-    #[tokio::test]
-    async fn command_may_finish_after_closing_stdout() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("cleanup complete");
-        let argv = script_with_args(
-            dir.path(),
-            "printf h.p.s\nexec 1>&-\nsleep 1\ntouch \"$1\"",
-            &[&marker],
-        );
         assert_eq!(
-            run_assertion_command(&argv, &[], MAX_BYTES)
+            run_assertion_command(&argv, MAX_BYTES)
                 .await
                 .unwrap()
                 .as_str(),
-            "h.p.s"
+            "h.p1.s"
         );
-        assert!(
-            marker.exists(),
-            "cleanup after closing stdout was interrupted"
+        assert_eq!(
+            run_assertion_command(&argv, MAX_BYTES)
+                .await
+                .unwrap()
+                .as_str(),
+            "h.p2.s"
         );
     }
 
     #[tokio::test]
     async fn failures_are_reported_without_output() {
         let dir = tempfile::tempdir().unwrap();
-        let cases = [
+        for (body, expected) in [
             (
                 "echo secret.token.value; exit 3",
                 "workload token command exited with status 3",
             ),
             ("echo not-a-jwt", "invalid workload assertion"),
             ("printf ''", "invalid workload assertion"),
-        ];
-        for (body, expected) in cases {
-            let argv = script(dir.path(), body);
-            let error = run_assertion_command(&argv, &[], MAX_BYTES)
-                .await
-                .err()
-                .unwrap();
-            assert_eq!(error, expected);
+            (
+                "head -c 20000 /dev/zero | tr '\\0' a",
+                "workload assertion exceeds size limit",
+            ),
+        ] {
+            let argv = script(dir.path(), body, &[]);
+            assert_eq!(
+                run_assertion_command(&argv, MAX_BYTES).await.err().unwrap(),
+                expected
+            );
         }
-        let argv = script(
-            dir.path(),
-            &format!("head -c {} /dev/zero | tr '\\0' a", MAX_BYTES + 1),
-        );
-        assert_eq!(
-            run_assertion_command(&argv, &[], MAX_BYTES)
-                .await
-                .err()
-                .unwrap(),
-            "workload assertion exceeds size limit"
-        );
         let missing = vec![dir.path().join("absent").to_string_lossy().into_owned()];
         assert_eq!(
-            run_assertion_command(&missing, &[], MAX_BYTES)
+            run_assertion_command(&missing, MAX_BYTES)
                 .await
                 .err()
                 .unwrap(),
@@ -362,169 +293,12 @@ mod command {
     }
 
     #[tokio::test]
-    async fn timeout_stops_the_command_and_its_helpers() {
+    async fn slow_commands_time_out() {
         let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("helper-finished");
-        let argv = script_with_args(
-            dir.path(),
-            "(sleep 12; touch \"$1\") &\nsleep 30",
-            &[&marker],
-        );
+        let argv = script(dir.path(), "exec sleep 30", &[]);
         assert_eq!(
-            run_assertion_command(&argv, &[], MAX_BYTES)
-                .await
-                .err()
-                .unwrap(),
+            run_assertion_command(&argv, MAX_BYTES).await.err().unwrap(),
             "workload token command timed out"
         );
-        // The helper would finish two seconds after the timeout if it survived.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(!marker.exists(), "helper outlived the timeout");
     }
-
-    #[tokio::test]
-    async fn cancellation_stops_the_command_and_its_helpers() {
-        let dir = tempfile::tempdir().unwrap();
-        let started = dir.path().join("started");
-        let marker = dir.path().join("helper-finished");
-        let argv = script_with_args(
-            dir.path(),
-            "(sleep 2; touch \"$2\") &\ntouch \"$1\"\nsleep 30",
-            &[&started, &marker],
-        );
-        let mut task =
-            tokio::spawn(async move { run_assertion_command(&argv, &[], MAX_BYTES).await });
-        let ready = tokio::time::timeout(Duration::from_secs(10), async {
-            while !started.exists() {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        });
-        tokio::select! {
-            result = ready => {
-                if result.is_err() {
-                    task.abort();
-                    panic!("token command never signalled readiness");
-                }
-            }
-            result = &mut task => panic!("token command finished before readiness: {result:?}"),
-        }
-        task.abort();
-        assert!(task.await.unwrap_err().is_cancelled());
-        // The helper would finish two seconds after starting if it survived.
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(!marker.exists(), "helper outlived cancellation");
-    }
-
-    #[tokio::test]
-    async fn helpers_are_stopped_when_the_command_fails() {
-        let dir = tempfile::tempdir().unwrap();
-        let marker = dir.path().join("helper-finished");
-        // The helper drops the stdout pipe, so Kit sees EOF while it keeps running.
-        let argv = script_with_args(
-            dir.path(),
-            "(exec >/dev/null; sleep 2; touch \"$1\") &\nexit 3",
-            &[&marker],
-        );
-        assert_eq!(
-            run_assertion_command(&argv, &[], MAX_BYTES)
-                .await
-                .err()
-                .unwrap(),
-            "workload token command exited with status 3"
-        );
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        assert!(!marker.exists(), "helper outlived the failed command");
-    }
-}
-
-#[test]
-fn children_receive_captured_names_and_values() {
-    let captured = vec![
-        ("A_URL".to_owned(), Zeroizing::new("https://a".to_owned())),
-        ("WorkloadSecret".to_owned(), Zeroizing::new("s".to_owned())),
-    ];
-    assert_eq!(
-        child_env_from(&captured),
-        [
-            ("A_URL".to_owned(), "https://a".to_owned()),
-            ("WorkloadSecret".to_owned(), "s".to_owned()),
-            (COMMAND_ENV.to_owned(), "A_URL,WorkloadSecret".to_owned()),
-        ]
-    );
-    assert!(child_env_from(&[]).is_empty());
-}
-
-/// Startup capture mutates the process environment, so it runs in a fresh
-/// copy of this test binary.
-#[cfg(unix)]
-#[test]
-fn startup_capture_hides_variables_from_children_but_not_token_commands() {
-    const CHILD: &str = "KIT_WORKLOAD_CAPTURE_TEST_CHILD";
-    if std::env::var_os(CHILD).is_some() {
-        // SAFETY: this child process runs only this test, before any thread uses the environment.
-        unsafe { capture_command_env() }.unwrap();
-        let inherited = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "printf %s \"${WorkloadSecret:-absent},${KIT_WORKLOAD_ENV:-absent}\"",
-            ])
-            .output()
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(inherited.stdout).unwrap(),
-            "absent,absent"
-        );
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let mint = dir.path().join("mint");
-        std::fs::write(&mint, "#!/bin/sh\nprintf 'h.%s.s' \"$WorkloadSecret\"\n").unwrap();
-        std::fs::set_permissions(
-            &mint,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o700),
-        )
-        .unwrap();
-        let argv = vec![mint.to_string_lossy().into_owned()];
-        let assertion = runtime
-            .block_on(run_assertion_command(&argv, captured_env(), MAX_BYTES))
-            .unwrap();
-        assert_eq!(assertion.as_str(), "h.secret.s");
-        return;
-    }
-    let run = |list: &str| {
-        std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "workload_auth::tests::startup_capture_hides_variables_from_children_but_not_token_commands",
-                "--nocapture",
-            ])
-            .env(CHILD, "1")
-            .env("WorkloadSecret", "secret")
-            .env(COMMAND_ENV, list)
-            .output()
-            .unwrap()
-    };
-    let captured = run(" WorkloadSecret ,");
-    assert!(
-        captured.status.success(),
-        "{}",
-        String::from_utf8_lossy(&captured.stdout)
-    );
-    // An invalid name fails startup instead of leaving the secret visible.
-    assert!(!run("WorkloadSecret,BAD-NAME").status.success());
-    use crate::tools::mcp::{MCP_WORKSPACE_EXCLUSIONS, McpSourceRestrictions};
-    for key in [
-        McpSourceRestrictions::CONFIGURED,
-        McpSourceRestrictions::EXPLICIT,
-        MCP_WORKSPACE_EXCLUSIONS,
-    ] {
-        let output = run(&format!("WorkloadSecret,{key}"));
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("reserved MCP variable name"));
-    }
-    let indexed = run(&format!("WorkloadSecret,{MCP_WORKSPACE_EXCLUSIONS}_0"));
-    assert!(!indexed.status.success());
-    assert!(String::from_utf8_lossy(&indexed.stderr).contains("reserved MCP variable name"));
 }

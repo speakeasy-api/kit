@@ -644,7 +644,7 @@ async fn handle(
                     return Err(Failure::root("session belongs to another project"));
                 }
             } else {
-                let entry = spawn(&root, &gateway.roots, &id, restore, force)
+                let entry = spawn(&root, &id, restore, force)
                     .map_err(|error| Failure::unavailable(error.to_string()))?;
                 let replaced = entries.insert(id.clone(), entry);
                 drop(entries);
@@ -745,14 +745,7 @@ struct Actor {
     journal_bytes: usize,
     replay_complete: bool,
 }
-fn child_command(
-    root: &Path,
-    roots: &[PathBuf],
-    id: &str,
-    restore: bool,
-    force: bool,
-    workload_env: Vec<(String, String)>,
-) -> io::Result<tokio::process::Command> {
+fn spawn(root: &Path, id: &str, restore: bool, force: bool) -> io::Result<Entry> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
     command
         .args(["acp", "--protocol-version", "2", "--root"])
@@ -769,29 +762,7 @@ fn child_command(
             command.arg("--force");
         }
     }
-    if !workload_env.is_empty() {
-        command.envs(workload_env);
-        crate::tools::mcp::pass_mcp_workspace_exclusions(&mut command, roots);
-    }
-    Ok(command)
-}
-
-fn spawn(
-    root: &Path,
-    roots: &[PathBuf],
-    id: &str,
-    restore: bool,
-    force: bool,
-) -> io::Result<Entry> {
-    let child = child_command(
-        root,
-        roots,
-        id,
-        restore,
-        force,
-        crate::workload_auth::child_command_env(),
-    )?
-    .spawn()?;
+    let child = command.spawn()?;
     let actor = Actor {
         id: id.to_owned(),
         root: root.to_owned(),

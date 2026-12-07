@@ -298,15 +298,6 @@ impl AcpHarnesses {
         } else {
             let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
             command.args(["acp", "--protocol-version", "2"]);
-            // This executable captures and removes them again at startup, then
-            // runs its own workload token commands. An `[acp.kit]` override may
-            // be a wrapper or an older Kit, so it never receives them.
-            command.envs(crate::workload_auth::child_command_env());
-            crate::tools::mcp::pass_mcp_workspace_exclusions(
-                &mut command,
-                &config.mcp_workspace_exclusions,
-            );
-            config.mcp_source_restrictions.pass_to(&mut command);
             command
         };
         let (id, resume) = persisted.ok_or("Kit harness requires a persistent session")?;
@@ -397,8 +388,6 @@ pub(crate) fn serve_command(
     resume: bool,
 ) -> std::io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
-    // The local backend is this executable, which captures these again.
-    command.envs(crate::workload_auth::child_command_env());
     command
         .arg("serve")
         .arg("--stdio-protocol-version")
@@ -438,8 +427,6 @@ pub(crate) struct ChildConfig {
     pub openrouter_api_key: Option<crate::provider::OpenRouterApiKey>,
     pub configured_mcp_config: Option<PathBuf>,
     pub configured_mcp_config_inherited: bool,
-    pub mcp_workspace_exclusions: Vec<PathBuf>,
-    pub mcp_source_restrictions: crate::tools::mcp::McpSourceRestrictions,
     pub legacy_mcp_config: bool,
     pub mcp_config: Option<PathBuf>,
     pub credential_storage: CredentialStorage,
@@ -470,9 +457,6 @@ impl ChildConfig {
             && path.is_relative()
         {
             *path = previous_root.join(&*path);
-        }
-        if previous_root != root && !self.mcp_workspace_exclusions.contains(&previous_root) {
-            self.mcp_workspace_exclusions.push(previous_root);
         }
         self.root = root;
         self
@@ -3059,8 +3043,6 @@ mod tests {
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3170,109 +3152,6 @@ mod tests {
     }
 
     #[test]
-    fn captured_workload_env_reaches_only_the_current_kit_executable() {
-        let fixture = crate::workload_auth::test_support::capture_fixture();
-        let sets = |command: &Command| {
-            command
-                .as_std()
-                .get_envs()
-                .any(|(name, value)| name == fixture && value.is_some())
-        };
-        let root = tempfile::tempdir().unwrap();
-        let config = |harnesses: AcpHarnesses| ChildConfig {
-            additional_directories: Vec::new(),
-            root: root.path().into(),
-            model: "model".into(),
-            provider: crate::ProviderKind::OpenRouter,
-            reasoning_effort: None,
-            openrouter_api_key: None,
-            configured_mcp_config: None,
-            configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
-            legacy_mcp_config: false,
-            mcp_config: None,
-            credential_storage: Default::default(),
-            telemetry: Default::default(),
-            harnesses,
-            default_harness: BUILTIN_HARNESS.into(),
-            parent_id: None,
-            parent_name: None,
-            tree_slots: None,
-            prompt_cache_key: None,
-            ahp_parent_event: None,
-        };
-        let native = AcpHarnesses::default();
-        let command = native
-            .kit_command(&config(native.clone()), Some(("session", false)), 1)
-            .unwrap();
-        assert!(sets(&command));
-        let other_workspace = tempfile::tempdir().unwrap();
-        let mut child = config(native.clone()).with_root(other_workspace.path().to_path_buf());
-        let filename = if cfg!(unix) {
-            "mcp:local.json"
-        } else {
-            "mcp-local.json"
-        };
-        let path = root.path().join(filename);
-        child.configured_mcp_config = Some(path.clone());
-        child.mcp_config = Some(path.clone());
-        child.mcp_source_restrictions.configured = true;
-        let command = native
-            .kit_command(&child, Some(("session", false)), 1)
-            .unwrap();
-        let variables = command.as_std().get_envs().collect::<BTreeMap<_, _>>();
-        let roots = crate::tools::mcp::read_mcp_workspace_exclusions(
-            command
-                .as_std()
-                .get_envs()
-                .filter_map(|(name, value)| value.map(|value| (name, value))),
-        )
-        .unwrap();
-        assert!(roots.iter().any(|path| path == root.path()));
-        use crate::tools::mcp::McpSourceRestrictions;
-        let forwarded = command
-            .as_std()
-            .get_args()
-            .filter(|arg| *arg == path.as_os_str())
-            .count();
-        assert_eq!(forwarded, 2);
-        assert_eq!(
-            variables[std::ffi::OsStr::new(McpSourceRestrictions::CONFIGURED)],
-            Some(std::ffi::OsStr::new("1"))
-        );
-        assert_eq!(
-            variables[std::ffi::OsStr::new(McpSourceRestrictions::EXPLICIT)],
-            None
-        );
-
-        let overridden = AcpHarnesses::new(BTreeMap::from([(
-            "kit".into(),
-            AcpHarnessProfile {
-                command: "/opt/wrappers/kit".into(),
-                args: vec!["acp".into(), "--protocol-version".into(), "2".into()],
-                permissions: AcpPermissionPolicy::Deny,
-            },
-        )]))
-        .unwrap();
-        let command = overridden
-            .kit_command(&config(overridden.clone()), Some(("session", false)), 1)
-            .unwrap();
-        assert!(!sets(&command));
-        let serve = serve_command(
-            root.path(),
-            "model",
-            crate::ProviderKind::OpenRouter,
-            None,
-            None,
-            "session",
-            false,
-        )
-        .unwrap();
-        assert!(sets(&serve));
-    }
-
-    #[test]
     fn openrouter_key_is_removed_from_external_acp_profiles() {
         let root = tempfile::tempdir().unwrap();
         let harnesses = AcpHarnesses::new(BTreeMap::from([(
@@ -3297,8 +3176,6 @@ mod tests {
                 openrouter_api_key,
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
-                mcp_workspace_exclusions: Vec::new(),
-                mcp_source_restrictions: Default::default(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -3680,8 +3557,6 @@ for line in sys.stdin:
                 openrouter_api_key: None,
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
-                mcp_workspace_exclusions: Vec::new(),
-                mcp_source_restrictions: Default::default(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -3771,8 +3646,6 @@ for line in sys.stdin:
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3840,8 +3713,6 @@ for line in sys.stdin:
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3904,8 +3775,6 @@ for line in sys.stdin:
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -3956,8 +3825,6 @@ for line in sys.stdin:
             openrouter_api_key: Some(crate::provider::OpenRouterApiKey::new("child-secret")),
             configured_mcp_config: Some(configured_mcp.clone()),
             configured_mcp_config_inherited: true,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: CredentialStorage::Filesystem(root.path().join("credentials")),
@@ -4102,8 +3969,6 @@ for line in sys.stdin:
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -4175,8 +4040,6 @@ for line in sys.stdin:
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -4259,8 +4122,6 @@ for line in sys.stdin:
                 openrouter_api_key: None,
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
-                mcp_workspace_exclusions: Vec::new(),
-                mcp_source_restrictions: Default::default(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -4428,8 +4289,6 @@ for line in sys.stdin:
                 openrouter_api_key: None,
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
-                mcp_workspace_exclusions: Vec::new(),
-                mcp_source_restrictions: Default::default(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -5294,8 +5153,6 @@ for line in sys.stdin:
                 openrouter_api_key: None,
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
-                mcp_workspace_exclusions: Vec::new(),
-                mcp_source_restrictions: Default::default(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -5398,8 +5255,6 @@ for line in sys.stdin:
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -5671,8 +5526,6 @@ for line in sys.stdin:
             openrouter_api_key: None,
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: false,
             mcp_config: None,
             credential_storage: Default::default(),
@@ -5806,8 +5659,6 @@ for line in sys.stdin:
                     openrouter_api_key: None,
                     configured_mcp_config: None,
                     configured_mcp_config_inherited: false,
-                    mcp_workspace_exclusions: Vec::new(),
-                    mcp_source_restrictions: Default::default(),
                     legacy_mcp_config: false,
                     mcp_config: None,
                     credential_storage: Default::default(),
@@ -5952,8 +5803,6 @@ for line in sys.stdin:
                 openrouter_api_key: None,
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
-                mcp_workspace_exclusions: Vec::new(),
-                mcp_source_restrictions: Default::default(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),
@@ -6418,8 +6267,6 @@ for line in sys.stdin:
                 openrouter_api_key: None,
                 configured_mcp_config: None,
                 configured_mcp_config_inherited: false,
-                mcp_workspace_exclusions: Vec::new(),
-                mcp_source_restrictions: Default::default(),
                 legacy_mcp_config: false,
                 mcp_config: None,
                 credential_storage: Default::default(),

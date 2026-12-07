@@ -61,38 +61,17 @@ an external rotation loop.
 
 `tokenCommand` is an argument array: an absolute executable path followed by at
 most 63 arguments. Kit runs it directly, never through a shell, with no standard
-input and a 10-second limit. Standard
-output must be one JWT, subject to the same size limit as `tokenFile`; trailing
+input and a 10-second limit. Standard output must be one JWT, subject to the same size limit as `tokenFile`; trailing
 newlines are trimmed and standard error is discarded. A non-zero exit, timeout, or
 malformed output stops the exchange without falling back to another credential.
-On Unix, Kit runs the command in its own process group. Once the command exits,
-and on timeout or cancellation, Kit stops processes still in that group; helpers
-that move to another group or session are not tracked. On other platforms Kit
-stops only the command itself.
 Configure exactly one of `tokenFile` and `tokenCommand`.
 
-The command starts with a cleared environment that keeps only `PATH`, `HOME`,
-`TMPDIR`, `LANG`, `LC_ALL`, and `SSL_CERT_FILE`. To give it credentials for
-requesting tokens without exposing them to the model, list their names in the
-`KIT_WORKLOAD_ENV` environment variable (comma-separated) when starting Kit. Kit
-captures and removes those variables at startup, so shell tools, MCP servers,
-hooks, and other ACP harnesses never inherit them. An invalid name stops Kit at
-startup rather than leaving a named variable visible.
-
-Only operator configuration grants the captured variables. For inference, use
-`~/.kit/config.toml`. For MCP, follow the [operator config path rules](mcp.md#request-a-fresh-assertion-with-a-command):
-relative configs load without access to the captured variables, and an absolute
-config and its selecting symlinks must be outside all excluded workspaces.
-Kit also forwards them to its own
-processes (built-in subagents, gateway sessions, and the TUI's local backend),
-which capture them the same way. An `[acp.kit]` executable override never receives
-them, because it may be a wrapper or an older Kit that would pass them on.
-
-Removing a variable does not change the initial environment block that the
-operating system keeps for the Kit process. Code running as the same OS user can
-still read it, for example through `/proc` on Linux. `KIT_WORKLOAD_ENV` keeps the
-credentials out of inherited environments; use a separate OS user when tools
-must not reach them at all.
+The command runs like any other Kit subprocess: it inherits Kit's environment,
+so a GitHub Actions job's `ACTIONS_ID_TOKEN_REQUEST_URL` and
+`ACTIONS_ID_TOKEN_REQUEST_TOKEN` reach it without extra configuration. Kit's
+tools inherit the same environment, so treat anything the command can request
+as available to the agent's tools too. Kit does not track processes the command
+starts; on timeout it stops only the command.
 
 For example, in a GitHub Actions job with `permissions: id-token: write`:
 
@@ -107,10 +86,6 @@ curl -fsS --get --max-time 4 \
   -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
   --data-urlencode "audience=$1" -o "$response" "$ACTIONS_ID_TOKEN_REQUEST_URL"
 jq -er .value "$response"
-```
-
-```sh
-KIT_WORKLOAD_ENV=ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN kit prompt ...
 ```
 
 ```toml

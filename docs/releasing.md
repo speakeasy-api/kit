@@ -58,15 +58,15 @@ renewals and built-in subagents), so each exchange presents an unused GitHub
 token. Speakeasy accepts each GitHub token only once, and GitHub tokens expire
 after about five minutes, so a token saved once at job start would not work.
 
-The Kit step sets
-`KIT_WORKLOAD_ENV=ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN`.
-Kit removes those variables from the environment its tools and MCP servers
-inherit and passes them only to the token script and its own subagents. They
-remain readable to code running as the runner user (GitHub Actions gives every
-step of a job the same request credentials), so they bound, rather than isolate,
-what a tool can do: request GitHub tokens for this job's subject until the job
-ends, which Speakeasy maps to the same agent Kit already acts as. The script, configuration, and responses
-live in a private runner temporary directory and are never uploaded.
+Kit and its tools run with the job's GitHub OIDC request credentials
+(`ACTIONS_ID_TOKEN_REQUEST_URL` and `_TOKEN`) in their environment, as any step
+of a job with `id-token: write` does. A tool, including one steered by a prompt
+injection, can therefore request GitHub tokens for this job's subject until the
+job ends. Speakeasy admits that subject only as the Kit release agent, so this
+grants nothing beyond the access the job already has. Keeping the credentials
+from Kit's tools would require running Kit as a separate OS user, which this
+workflow does not do. The script, configuration, and responses live in a private
+runner temporary directory and are never uploaded.
 
 ### Speakeasy setup
 

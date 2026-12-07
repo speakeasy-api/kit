@@ -141,19 +141,13 @@ async fn layered_relative_paths_use_captured_launch_cwd() {
     let launch = tempfile::tempdir().unwrap();
     let configured = launch.path().join("configured.json");
     let explicit = launch.path().join("explicit.json");
-    let actual_config = serde_json::json!({"mcpServers":{"relative":{"url":"https://127.0.0.1:1/mcp","auth":{
-        "type":"workload_identity","tokenCommand":[launch.path().join("mint")],
-        "endpointMode":"explicit","tokenEndpoint":"https://127.0.0.1:1/token",
-        "resource":"https://127.0.0.1:1/mcp"
-    }}}});
-    std::fs::write(&configured, actual_config.to_string()).unwrap();
-    let adjacent_operator = actual_config.to_string().replace("relative", "absolute");
-    std::fs::write(&explicit, adjacent_operator).unwrap();
+    std::fs::write(&configured, r#"{"mcpServers":{}}"#).unwrap();
+    std::fs::write(&explicit, r#"{"mcpServers":{}}"#).unwrap();
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let runtime = Runtime::with_mcp_sources_from_cwd(
         runtime,
         Some(std::path::Path::new("configured.json")),
-        Some(&explicit),
+        Some(std::path::Path::new("explicit.json")),
         launch.path(),
         Vec::new(),
         false,
@@ -161,22 +155,7 @@ async fn layered_relative_paths_use_captured_launch_cwd() {
     )
     .await
     .unwrap();
-    assert!(
-        !runtime
-            .mcp
-            .workload_command_receives_captured_env("relative")
-            .await
-    );
     let child = runtime.subagents.child_config();
-    assert!(
-        runtime
-            .mcp
-            .workload_command_receives_captured_env("absolute")
-            .await
-    );
-    assert!(child.mcp_source_restrictions.configured);
-    assert!(!child.mcp_source_restrictions.explicit);
-    assert!(child.mcp_workspace_exclusions.is_empty());
 
     assert_eq!(
         child.configured_mcp_config.as_deref(),
@@ -197,45 +176,6 @@ async fn layered_relative_paths_use_captured_launch_cwd() {
             (explicit, true, true),
         ]
     );
-}
-
-#[tokio::test]
-async fn absolute_mcp_override_keeps_grant_for_same_relative_file() {
-    let root = tempfile::tempdir().unwrap();
-    let launch = tempfile::tempdir().unwrap();
-    let filename = if cfg!(unix) {
-        "mcp:local.json"
-    } else {
-        "mcp-local.json"
-    };
-    let absolute = launch.path().join(filename);
-    let config = serde_json::json!({"mcpServers":{"shared":{"url":"https://127.0.0.1:1/mcp","auth":{
-        "type":"workload_identity","tokenCommand":[launch.path().join("mint")],
-        "endpointMode":"explicit","tokenEndpoint":"https://127.0.0.1:1/token",
-        "resource":"https://127.0.0.1:1/mcp"
-    }}}});
-    std::fs::write(&absolute, config.to_string()).unwrap();
-    let runtime = Runtime::with_mcp_sources_from_cwd(
-        Runtime::new(root.path(), "gpt-5.4").unwrap(),
-        Some(std::path::Path::new(filename)),
-        Some(&absolute),
-        launch.path(),
-        Vec::new(),
-        false,
-        crate::credentials::CredentialStorage::Memory,
-    )
-    .await
-    .unwrap();
-    assert!(
-        runtime
-            .mcp
-            .workload_command_receives_captured_env("shared")
-            .await
-    );
-    let child = runtime.subagents.child_config();
-    assert_eq!(child.mcp_config, child.configured_mcp_config);
-    assert!(child.mcp_source_restrictions.configured);
-    assert!(!child.mcp_source_restrictions.explicit);
 }
 
 #[tokio::test]

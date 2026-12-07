@@ -9,60 +9,6 @@ use super::*;
 use serde_json::json;
 use tempfile::TempDir;
 
-#[test]
-fn gateway_child_excludes_all_registered_workspaces() {
-    let primary = tempfile::tempdir().unwrap();
-    let sibling = tempfile::tempdir().unwrap();
-    let suffix = if cfg!(unix) {
-        "release:workspace"
-    } else {
-        "release-workspace"
-    };
-    let sibling_path = sibling.path().join(suffix);
-    std::fs::create_dir(&sibling_path).unwrap();
-    let roots = [primary.path().to_path_buf(), sibling_path];
-    let credentials = vec![("TEST_WORKLOAD_VALUE".into(), "fixture".into())];
-    let command =
-        child_command(primary.path(), &roots, "session", false, false, credentials).unwrap();
-    let exclusions = crate::tools::mcp::read_mcp_workspace_exclusions(
-        command
-            .as_std()
-            .get_envs()
-            .filter_map(|(name, value)| value.map(|value| (name, value))),
-    )
-    .unwrap();
-    assert!(roots.iter().all(|root| exclusions.contains(root)));
-}
-
-#[test]
-fn gateway_child_without_workload_credentials_omits_workspace_payload() {
-    let primary = tempfile::tempdir().unwrap();
-    let roots = (0..1000)
-        .map(|i| primary.path().join(i.to_string()))
-        .collect::<Vec<_>>();
-    let command =
-        child_command(primary.path(), &roots, "session", false, false, Vec::new()).unwrap();
-    let exclusions = crate::tools::mcp::read_mcp_workspace_exclusions(
-        command
-            .as_std()
-            .get_envs()
-            .filter_map(|(name, value)| value.map(|value| (name, value))),
-    )
-    .unwrap();
-    assert!(exclusions.is_empty());
-}
-
-#[cfg(target_os = "linux")]
-#[tokio::test]
-async fn large_workspace_exclusions_fit_in_linux_child_environment() {
-    let roots = (0..512)
-        .map(|i| PathBuf::from(format!("/root/{i}/{}", "x".repeat(233))))
-        .collect::<Vec<_>>();
-    let mut command = tokio::process::Command::new("/bin/true");
-    crate::tools::mcp::pass_mcp_workspace_exclusions(&mut command, &roots);
-    assert!(command.status().await.unwrap().success());
-}
-
 struct Harness {
     _directory: TempDir,
     client: reqwest::Client,

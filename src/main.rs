@@ -133,6 +133,14 @@ struct McpArgs {
 
 impl McpArgs {
     fn config_paths(&self, config: &Config) -> io::Result<(Option<PathBuf>, Option<PathBuf>)> {
+        fn launch_path(path: &Path) -> io::Result<PathBuf> {
+            if path.is_absolute() {
+                Ok(path.to_path_buf())
+            } else {
+                Ok(env::current_dir()?.join(path))
+            }
+        }
+
         if self.no_configured_mcp_config && self.configured_mcp_config.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -143,11 +151,15 @@ impl McpArgs {
             None
         } else {
             self.configured_mcp_config
-                .as_ref()
-                .or(config.mcp_config.as_ref())
-                .cloned()
+                .as_deref()
+                .or(config.mcp_config.as_deref())
+                .map(launch_path)
+                .transpose()?
         };
-        Ok((configured, self.mcp_config.clone()))
+        Ok((
+            configured,
+            self.mcp_config.as_deref().map(launch_path).transpose()?,
+        ))
     }
 }
 
@@ -2168,10 +2180,6 @@ async fn supervise_serve_with_trigger(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    // SAFETY: first statement of main, before the runtime or any other thread starts.
-    if let Err(error) = unsafe { kit::capture_workload_command_env() } {
-        return Err(error.into());
-    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
@@ -2401,13 +2409,6 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
             let (harnesses, default_harness) = config.harnesses()?;
             let runtime = kit::Runtime::with_acp_harnesses(runtime, harnesses, default_harness)?;
-            // The combined server can also accept ACP sessions in another
-            // workspace. Wait until discovery in the selected runtime.
-            let runtime = if !no_stdio || remote_acp {
-                kit::Runtime::with_lazy_mcp_initialization(runtime)?
-            } else {
-                runtime
-            };
             let runtime = if mcp.legacy_mcp_config {
                 kit::Runtime::with_mcp_config(
                     runtime,
@@ -2530,9 +2531,11 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = kit::Runtime::with_hook_parent_event(runtime, ahp_parent_event_id)?;
             let (harnesses, default_harness) = config.harnesses()?;
             let runtime = kit::Runtime::with_acp_harnesses(runtime, harnesses, default_harness)?;
-            // The session cwd is not known at ACP bootstrap. Connect only
-            // after the selected runtime has applied its MCP exclusions.
-            let runtime = kit::Runtime::with_lazy_mcp_initialization(runtime)?;
+            let runtime = if matches!(protocol_version, AcpProtocolVersion::V2) {
+                kit::Runtime::with_lazy_mcp_initialization(runtime)?
+            } else {
+                runtime
+            };
             let runtime = if mcp.legacy_mcp_config {
                 kit::Runtime::with_mcp_config(
                     runtime,

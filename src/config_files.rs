@@ -10,7 +10,6 @@ fn resolve_in(
     path: &Path,
     links: &mut usize,
     allow_missing: bool,
-    visit_link: &mut impl FnMut(&Path),
 ) -> io::Result<std::path::PathBuf> {
     use std::path::{Component, PathBuf};
 
@@ -49,7 +48,6 @@ fn resolve_in(
                         ));
                     }
                     *links += 1;
-                    visit_link(&resolved);
                     let target = filesystem.read_link(&resolved)?;
                     let target = if target.is_absolute() {
                         target
@@ -59,7 +57,7 @@ fn resolve_in(
                             .unwrap_or_else(|| Path::new("."))
                             .join(target)
                     };
-                    resolved = resolve_in(filesystem, &target, links, allow_missing, visit_link)?;
+                    resolved = resolve_in(filesystem, &target, links, allow_missing)?;
                 }
             }
         }
@@ -68,25 +66,11 @@ fn resolve_in(
 }
 
 pub fn read_in(filesystem: &crate::resilient_fs::Fs, path: &Path) -> io::Result<Vec<u8>> {
-    filesystem.read(resolve_in(filesystem, path, &mut 0, false, &mut |_| {})?)
+    filesystem.read(resolve_in(filesystem, path, &mut 0, false)?)
 }
 
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     read_in(crate::resilient_fs::global(), path)
-}
-
-/// Check the destination and every link selecting it before reading the snapshot.
-pub(crate) fn read_with_trust(
-    path: &Path,
-    mut trusted: impl FnMut(&Path) -> bool,
-) -> io::Result<(Vec<u8>, bool)> {
-    let filesystem = crate::resilient_fs::global();
-    let mut trusted_links = true;
-    let resolved = resolve_in(filesystem, path, &mut 0, false, &mut |link| {
-        trusted_links &= trusted(link);
-    })?;
-    let grants = trusted_links && trusted(&resolved);
-    Ok((filesystem.read(&resolved)?, grants))
 }
 
 pub fn read_to_string(path: &Path) -> io::Result<String> {
@@ -108,13 +92,7 @@ fn is_directory(
 
 /// Resolve links before replacing a config, allowing a new file or dangling target.
 pub(crate) fn resolve_for_write(path: &Path) -> io::Result<std::path::PathBuf> {
-    resolve_in(
-        crate::resilient_fs::global(),
-        path,
-        &mut 0,
-        true,
-        &mut |_| {},
-    )
+    resolve_in(crate::resilient_fs::global(), path, &mut 0, true)
 }
 
 #[cfg(test)]

@@ -768,26 +768,6 @@ struct McpInstallSources {
     explicit_path: Option<PathBuf>,
     legacy: bool,
     configured_inherited: bool,
-    restrictions: crate::tools::mcp::McpSourceRestrictions,
-}
-
-fn mcp_source_from_launch(
-    path: &Path,
-    launch_cwd: &Path,
-    workspace: &Path,
-    restrict: &mut bool,
-) -> (crate::tools::mcp::ConfigSource, PathBuf) {
-    use crate::tools::mcp::ConfigSource;
-    // Native children receive an absolute spelling but keep the restriction
-    // of this layer, independently of any other selection of the same file.
-    *restrict |= !path.is_absolute();
-    let absolute = launch_cwd.join(path);
-    let source = if *restrict {
-        ConfigSource::required(absolute.clone())
-    } else {
-        ConfigSource::operator(absolute.clone(), workspace)
-    };
-    (source, absolute)
 }
 
 #[derive(Debug)]
@@ -923,8 +903,6 @@ impl Runtime {
             openrouter_api_key: openrouter_api_key.clone(),
             configured_mcp_config: None,
             configured_mcp_config_inherited: false,
-            mcp_workspace_exclusions: Vec::new(),
-            mcp_source_restrictions: Default::default(),
             legacy_mcp_config: true,
             mcp_config: None,
             credential_storage: credential_storage.clone(),
@@ -1417,7 +1395,7 @@ impl Runtime {
     }
 
     /// Defer base MCP connections until discovery or invocation. Call before
-    /// installing MCP sources for ACP, whose sessions own isolated runtimes.
+    /// installing MCP sources for ACP v2, whose sessions own isolated runtimes.
     /// Other entrypoints retain eager initialization by default.
     pub fn with_lazy_mcp_initialization(runtime: Arc<Self>) -> Result<Arc<Self>, String> {
         let mut runtime = Arc::try_unwrap(runtime)
@@ -1438,22 +1416,16 @@ impl Runtime {
         if path.is_none() && plugin_mcps.is_empty() && runtime.plugin_runtime.is_none() {
             return Ok(runtime);
         }
-        let mut restrictions = crate::tools::mcp::McpSourceRestrictions::inherited();
-        let launch_cwd = std::env::current_dir().map_err(|error| error.to_string())?;
-        let source = path.map(|path| {
-            mcp_source_from_launch(path, &launch_cwd, &runtime.root, &mut restrictions.explicit)
-        });
-        let (sources, explicit_path) = match source {
-            Some((source, path)) => (vec![source], Some(path)),
-            None => (Vec::new(), None),
-        };
+        let sources = path
+            .map(|path| crate::tools::mcp::ConfigSource::required(path.to_path_buf()))
+            .into_iter()
+            .collect();
         Self::install_mcp(
             runtime,
             McpInstallSources {
                 sources,
                 configured_path: None,
-                explicit_path,
-                restrictions,
+                explicit_path: path.map(Path::to_path_buf),
                 legacy: true,
                 configured_inherited: false,
             },
@@ -1498,35 +1470,32 @@ impl Runtime {
         interactive_oauth_enabled: bool,
         credential_storage: crate::tools::mcp::CredentialStorage,
     ) -> Result<Arc<Self>, String> {
-        let mut restrictions = crate::tools::mcp::McpSourceRestrictions::inherited();
+        let resolve = |path: &Path| {
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                launch_cwd.join(path)
+            }
+        };
+        let configured_path = configured_path.map(resolve);
+        let explicit_path = explicit_path.map(resolve);
         let mut sources = Vec::new();
-        let configured_path = configured_path.map(|path| {
-            let (source, path) = mcp_source_from_launch(
-                path,
-                launch_cwd,
-                &runtime.root,
-                &mut restrictions.configured,
-            );
-            sources.push(source);
-            path
-        });
+        if let Some(path) = &configured_path {
+            sources.push(crate::tools::mcp::ConfigSource::required(path.clone()));
+        }
         sources.push(crate::tools::mcp::ConfigSource::optional_project(
             runtime.root.join(".mcp.json"),
             runtime.root.clone(),
         ));
-        let explicit_path = explicit_path.map(|path| {
-            let (source, path) =
-                mcp_source_from_launch(path, launch_cwd, &runtime.root, &mut restrictions.explicit);
-            sources.push(source);
-            path
-        });
+        if let Some(path) = &explicit_path {
+            sources.push(crate::tools::mcp::ConfigSource::required(path.clone()));
+        }
         Self::install_mcp(
             runtime,
             McpInstallSources {
                 sources,
                 configured_path,
                 explicit_path,
-                restrictions,
                 legacy: false,
                 configured_inherited: true,
             },
@@ -1601,8 +1570,6 @@ impl Runtime {
             openrouter_api_key: runtime.openrouter_api_key.clone(),
             configured_mcp_config: install.configured_path,
             configured_mcp_config_inherited: install.configured_inherited,
-            mcp_workspace_exclusions: previous.mcp_workspace_exclusions,
-            mcp_source_restrictions: install.restrictions,
             legacy_mcp_config: install.legacy,
             mcp_config: install.explicit_path,
             credential_storage,

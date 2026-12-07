@@ -116,7 +116,7 @@ jobs:
             fi
             # Notes and the announcement both run the candidate CLI. Reject
             # pre-federation candidates before building or publishing them.
-            if ! git grep -qF 'pub const COMMAND_ENV: &str = "KIT_WORKLOAD_ENV";' \
+            if ! git grep -qF 'pub token_command: Vec<String>,' \
                 "$release_sha" -- src/workload_auth.rs; then
               echo "::error::$current_tag predates Kit workload token commands. Rerun the failed publishing jobs from the original release workflow run for $source_sha."
               exit 1
@@ -456,8 +456,8 @@ jobs:
           path: dist
       # Kit runs github-oidc-token for every Speakeasy exchange (inference, MCP,
       # renewals and subagents), so each exchange presents an unused GitHub OIDC
-      # token. KIT_WORKLOAD_ENV on the Kit step hands the request credentials to
-      # that command only; Kit removes them from the environment its tools see.
+      # token. The request credentials stay in the job environment, as for any
+      # step with id-token: write; see docs/releasing.md for what that allows.
       - name: Configure Speakeasy workload identity
         env:
           ISSUER: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
@@ -505,7 +505,6 @@ jobs:
       - name: Generate release notes with the built Kit CLI
         env:
           GH_TOKEN: ${{ github.token }}
-          KIT_WORKLOAD_ENV: ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN
         shell: bash
         run: |
           mkdir -p release-kit
@@ -676,8 +675,8 @@ jobs:
           fi
       # Kit runs github-oidc-token for every Speakeasy exchange (inference, MCP,
       # renewals and subagents), so each exchange presents an unused GitHub OIDC
-      # token. KIT_WORKLOAD_ENV on the Kit step hands the request credentials to
-      # that command only; Kit removes them from the environment its tools see.
+      # token. The request credentials stay in the job environment, as for any
+      # step with id-token: write; see docs/releasing.md for what that allows.
       - name: Configure Speakeasy workload identity
         env:
           ISSUER: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
@@ -755,7 +754,6 @@ jobs:
       - name: Post and verify announcement with the released Kit CLI
         env:
           GH_TOKEN: ${{ github.token }}
-          KIT_WORKLOAD_ENV: ACTIONS_ID_TOKEN_REQUEST_URL,ACTIONS_ID_TOKEN_REQUEST_TOKEN
         shell: bash
         run: |
           out_dir=$(mktemp -d "$RUNNER_TEMP/kit-announce.XXXXXX")

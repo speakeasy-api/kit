@@ -57,8 +57,6 @@ fn config(root: &std::path::Path, mode: &str) -> ChildConfig {
         openrouter_api_key: None,
         configured_mcp_config: None,
         configured_mcp_config_inherited: false,
-        mcp_workspace_exclusions: Vec::new(),
-        mcp_source_restrictions: Default::default(),
         legacy_mcp_config: false,
         mcp_config: None,
         credential_storage: Default::default(),

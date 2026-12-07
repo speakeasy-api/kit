@@ -714,7 +714,7 @@ mod tests {
         });
         let server = serde_json::from_value(value.clone()).unwrap();
         let (binding, _) =
-            super::super::prepare_server("workload", server, Vec::new(), None, false).unwrap();
+            super::super::prepare_server("workload", server, Vec::new(), None).unwrap();
         let super::super::McpTransportBinding::StreamableHttp(transport) = binding else {
             panic!("expected workload authentication configuration")
         };
@@ -739,68 +739,8 @@ mod tests {
                 serde_json::json!("static")
             };
             let server = serde_json::from_value(conflict).unwrap();
-            assert!(
-                super::super::prepare_server("workload", server, Vec::new(), None, false).is_err()
-            );
+            assert!(super::super::prepare_server("workload", server, Vec::new(), None).is_err());
         }
-    }
-
-    #[tokio::test]
-    async fn only_operator_files_grant_captured_environment_to_token_commands() {
-        let executable = std::env::current_exe().unwrap();
-        let server = |name: &str| {
-            serde_json::json!({"mcpServers": {name: {
-                "url": "https://mcp.example/mcp",
-                "auth": {
-                    "type": "workload_identity",
-                    "tokenCommand": [executable],
-                    "endpointMode": "explicit",
-                    "tokenEndpoint": "https://issuer.example/token",
-                    "resource": "https://mcp.example/mcp"
-                }
-            }}})
-            .to_string()
-            .into_bytes()
-        };
-        use super::super::{ConfigSource, prepare_sources, read_source};
-
-        let directory = tempfile::tempdir().unwrap();
-        let project = directory.path().join("project");
-        std::fs::create_dir(&project).unwrap();
-        let operator_path = directory.path().join("mcp.json");
-        let project_path = project.join(".mcp.json");
-        std::fs::write(&operator_path, server("shared")).unwrap();
-        std::fs::write(&project_path, server("shared")).unwrap();
-
-        let project_source = read_source(&ConfigSource::optional_project(
-            project_path.clone(),
-            project.clone(),
-        ))
-        .await
-        .unwrap();
-        let operator_source = read_source(&ConfigSource::operator(operator_path, &project))
-            .await
-            .unwrap();
-        let checkout_source = read_source(&ConfigSource::operator(project_path, &project))
-            .await
-            .unwrap();
-        let shared = |sources: &[super::super::SourceState]| {
-            let (prepared, entries) =
-                prepare_sources(sources, &Default::default(), &Default::default()).unwrap();
-            let grant = prepared["shared"]
-                .record
-                .oauth
-                .as_ref()
-                .and_then(super::super::auth::Config::workload)
-                .unwrap()
-                .receives_captured_env;
-            (grant, entries["shared"].clone())
-        };
-        let (project_grant, project_identity) = shared(std::slice::from_ref(&project_source));
-        let (operator_grant, operator_identity) = shared(&[project_source, operator_source]);
-        assert!(operator_grant && !project_grant);
-        assert!(!shared(&[checkout_source]).0);
-        assert_ne!(operator_identity, project_identity);
     }
 
     #[tokio::test]
