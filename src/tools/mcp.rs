@@ -210,6 +210,9 @@ struct ServerRecord {
     static_authorization: bool,
     fingerprint: Vec<u8>,
     discovery_hints: auth::DiscoveryHints,
+    // A reset retired a known interactive identity. With no live OAuth owner,
+    // anonymous connect is discovery, not proof that sign-in is complete.
+    cleared_interactive_login: bool,
     plugin_owned: bool,
     catalog_stale: bool,
     catalog_error: Option<String>,
@@ -1271,6 +1274,7 @@ fn prepare_server(
                     static_authorization: false,
                     fingerprint,
                     discovery_hints: Default::default(),
+                    cleared_interactive_login: false,
                     plugin_owned: false,
                     catalog_stale: false,
                     catalog_error: None,
@@ -1321,6 +1325,7 @@ fn prepare_server(
                     static_authorization,
                     fingerprint,
                     discovery_hints: Default::default(),
+                    cleared_interactive_login: false,
                     plugin_owned: false,
                     catalog_stale: false,
                     catalog_error: None,
@@ -1608,6 +1613,7 @@ fn prepare_plugin_server(
             static_authorization,
             fingerprint,
             discovery_hints: Default::default(),
+            cleared_interactive_login: false,
             plugin_owned: true,
             catalog_stale: false,
             catalog_error: None,
@@ -2990,7 +2996,7 @@ impl McpRuntime {
     async fn clear_authentication(
         &self,
         name: &str,
-    ) -> Result<(Vec<String>, Vec<OwnedRwLockWriteGuard<()>>, MetadataMap), ToolError> {
+    ) -> Result<(Vec<String>, Vec<OwnedRwLockWriteGuard<()>>), ToolError> {
         let (affected, operations, _initialization) = loop {
             let affected = Self::authentication_group(name, &*self.inner.servers.read().await)?;
             let mut operations = Vec::with_capacity(affected.len());
@@ -3014,12 +3020,6 @@ impl McpRuntime {
             // Release all claims before retrying the newly published group.
         };
         let _setup = self.inner.auth_setup.lock().await;
-        // The configuration owns discovery inputs independently of pending auth.
-        // Reset retires operations and credentials, not this discovery context.
-        let mut hints = MetadataMap::new();
-        self.inner.servers.read().await[name]
-            .discovery_hints
-            .apply(&mut hints);
         let record = self.inner.servers.read().await[name].clone();
         let url = record
             .url
@@ -3049,7 +3049,7 @@ impl McpRuntime {
         // lock while a remote peer controls disconnect completion.
         self.retire_authentication(&affected, publication, storage_result)
             .await?;
-        Ok((affected, operations, hints))
+        Ok((affected, operations))
     }
 
     /// Caller holds sorted alias operation writers, initialization, and auth_setup.
@@ -3068,6 +3068,33 @@ impl McpRuntime {
         let mut sessions = self.inner.oauth_sessions.lock().await;
         let mut active = self.inner.active_replays.lock().await;
         let mut servers = self.inner.servers.write().await;
+        // Aliases share this exact credential identity. Record that clearing it
+        // retired an interactive login, without inferring OAuth from configuration
+        // alone (public servers must remain public). This fact is config-scoped.
+        let known_login = affected.iter().any(|name| {
+            sessions.contains_key(name)
+                || pending.contains_key(name)
+                || challenges.contains_key(name)
+                || servers.get(name).is_some_and(|record| {
+                    record.cleared_interactive_login || !record.discovery_hints.is_empty()
+                })
+        });
+        let alias_hints = affected
+            .iter()
+            .filter_map(|name| servers.get(name))
+            .find(|record| !record.discovery_hints.is_empty())
+            .map(|record| record.discovery_hints.clone());
+        // Fill only aliases with no discovery context of their own. Discovery
+        // still revalidates resource/issuer; no request or replay crosses aliases.
+        let mut prepared_hints = affected
+            .iter()
+            .filter_map(|name| {
+                servers
+                    .get(name)
+                    .filter(|record| record.discovery_hints.is_empty())
+                    .and_then(|_| alias_hints.clone().map(|hints| (name.clone(), hints)))
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut retired = Vec::with_capacity(affected.len());
         for name in affected {
             if let Some(owner) = sessions.get(name) {
@@ -3083,6 +3110,10 @@ impl McpRuntime {
                 active.remove(name),
             ));
             if let Some(record) = servers.get_mut(name) {
+                record.cleared_interactive_login |= known_login;
+                if let Some(hints) = prepared_hints.remove(name) {
+                    record.discovery_hints = hints;
+                }
                 record.status = ServerStatus::AuthenticationRequired;
                 record.catalog_stale = false;
                 record.catalog_error = None;
@@ -3179,8 +3210,7 @@ impl McpRuntime {
                 "interactive MCP authentication requires the tui, serve, or acp command".into(),
             ));
         }
-        let (affected_servers, _operations, discovery_hints) = if action == AuthAction::Authenticate
-        {
+        let (affected_servers, _operations) = if action == AuthAction::Authenticate {
             let operation = self.operation_gate(name).await;
             let guard = tokio::time::timeout(CONNECT_TIMEOUT, operation.write_owned())
                 .await
@@ -3189,7 +3219,7 @@ impl McpRuntime {
                         "timed out waiting for an in-flight MCP operation on {name}"
                     ))
                 })?;
-            (Vec::new(), vec![guard], MetadataMap::new())
+            (Vec::new(), vec![guard])
         } else {
             self.clear_authentication(name).await?
         };
@@ -3262,8 +3292,10 @@ impl McpRuntime {
             return Err(ToolError::InvalidInput("machine MCP authentication is managed by provisioned credential files, not interactive auth".into()));
         }
 
+        let needs_sign_in = action == AuthAction::Reauthenticate
+            || (record.cleared_interactive_login && expected_owner.is_none());
         let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
-        let mut request = match challenge {
+        let request = match challenge {
             Some(request) => request,
             None => {
                 let mut publication = self
@@ -3279,7 +3311,7 @@ impl McpRuntime {
                         .await
                         .map(|_| ())
                 };
-                if connected.is_ok() && action == AuthAction::Reauthenticate {
+                if connected.is_ok() && needs_sign_in {
                     // The probe is discovery only. Do not publish anonymous tools
                     // while setup/callback is pending or if either subsequently fails.
                     // Disconnect removes the handle even if transport close fails.
@@ -3287,11 +3319,9 @@ impl McpRuntime {
                 }
                 publication.release_backend();
                 match connected {
-                    Ok(()) if action == AuthAction::Reauthenticate => {
+                    Ok(()) if needs_sign_in => {
                         publication.complete();
-                        let mut request = connect_auth_request(name);
-                        request.challenge = discovery_hints;
-                        request
+                        connect_auth_request(name)
                     }
                     Ok(()) => {
                         self.commit_auth_state(
@@ -3323,12 +3353,6 @@ impl McpRuntime {
                 }
             }
         };
-        // Preserve the fresh operation while filling discovery gaps and combining
-        // scopes only within the same advertised resource metadata context.
-        let hints = record
-            .discovery_hints
-            .merge(&resource_url, &request.challenge);
-        hints.apply(&mut request.challenge);
         self.commit_auth_state(
             name,
             &record.fingerprint,
@@ -3339,16 +3363,6 @@ impl McpRuntime {
         )
         .await
         .map_err(ToolError::Unavailable)?;
-        let required_scope = request
-            .challenge
-            .get("required_scope")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let www_authenticate = request
-            .challenge
-            .get("www_authenticate")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         let oauth_session = if challenge_requires_interactive_authorization(&request.challenge) {
             None
         } else {
@@ -3398,12 +3412,25 @@ impl McpRuntime {
                 .check_usable()
                 .map_err(|error| ToolError::Unavailable(error.to_string()))?;
         }
+        // Historical scopes are browser-discovery inputs only. Preserve the raw
+        // challenge for refresh classification, pending state, and tool replay.
+        let hints = record
+            .discovery_hints
+            .merge(&resource_url, &request.challenge);
+        let mut browser_challenge = request.challenge.clone();
+        hints.apply(&mut browser_challenge);
+        let required_scope = browser_challenge
+            .get("required_scope")
+            .and_then(Value::as_str);
+        let www_authenticate = browser_challenge
+            .get("www_authenticate")
+            .and_then(Value::as_str);
         let pending = auth::begin(
             &resource_url,
             &oauth,
             &self.inner.credential_storage,
-            required_scope.as_deref(),
-            www_authenticate.as_deref(),
+            required_scope,
+            www_authenticate,
         )
         .await
         .map_err(ToolError::Unavailable)?;
@@ -3530,109 +3557,147 @@ impl McpRuntime {
         let operation = self.operation_gate(&server).await;
         let _operation = operation.write().await;
         let _reload = self.inner.reload.lock().await;
-        let result = credentials::with_refresh_lock(&self.inner.credential_storage, async {
-            {
-                let registrations = self.inner.pending.lock().await;
-                let sessions = self.inner.oauth_sessions.lock().await;
-                let servers = self.inner.servers.read().await;
-                if !registrations.get(&server).is_some_and(|flow| {
-                    Arc::ptr_eq(&flow.identity, &identity) && flow.fingerprint == fingerprint
-                }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
-                    || servers
-                        .get(&server)
-                        .is_none_or(|record| record.fingerprint != fingerprint)
-                {
-                    return Err("MCP authentication flow was superseded".to_string());
-                }
-                if let Some(session) = &expected {
-                    session.check_usable().map_err(|error| error.to_string())?;
-                }
-            }
-            let completed = async {
-                let (token, mut manager) = finished?;
-                // Callback token exchange may have finished before a reset in
-                // another process. Loading verifies its captured store epoch;
-                // hold the credential transaction until publication completes.
-                auth::validate(&mut manager).await?;
-                let publication = self
-                    .apply_credentials(&server, request, token.clone())
-                    .await?;
-                Ok::<_, String>((Arc::new(OAuthSession::new(manager, token)), publication))
-            }
-            .await;
-            let mut challenges = self.inner.challenges.lock().await;
-            let mut registrations = self.inner.pending.lock().await;
-            let mut sessions = self.inner.oauth_sessions.lock().await;
-            let mut servers = self.inner.servers.write().await;
-            if !registrations.get(&server).is_some_and(|flow| {
-                Arc::ptr_eq(&flow.identity, &identity) && flow.fingerprint == fingerprint
-            }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
-            {
-                return Err("MCP authentication flow changed before commit".into());
-            }
-            self.ensure_healthy()?;
-            let tokens = expected
-                .as_ref()
-                .map(|session| session.lock_tokens())
-                .transpose()
-                .map_err(|error| error.to_string())?;
-            let record = servers
-                .get_mut(&server)
-                .filter(|record| record.fingerprint == fingerprint)
-                .ok_or_else(|| {
-                    "MCP configuration changed before authentication commit".to_string()
-                })?;
-            let mut next_challenges = challenges.clone();
-            let mut next_registrations = registrations.clone();
-            let mut next_sessions = sessions.clone();
-            next_registrations.remove(&server);
-            if let Ok((session, _)) = &completed {
-                next_challenges.remove(&server);
-                next_sessions.insert(server.clone(), Arc::clone(session));
-            }
-            let status = if completed.is_ok() {
-                ServerStatus::Connected
-            } else {
-                ServerStatus::AuthenticationRequired
-            };
-            if completed.is_ok()
-                && let Some(owner) = &expected
-            {
-                let state = owner.generation.load(Ordering::Acquire);
-                owner
-                    .check_phase(state)
-                    .map_err(|error| error.to_string())?;
-                owner
-                    .generation
-                    .compare_exchange(
-                        state,
-                        state | OAuthSession::ISOLATED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
-                    .map_err(|_| "MCP OAuth owner changed at authentication commit".to_string())?;
-            }
-            let retired = (
-                std::mem::replace(&mut *challenges, next_challenges),
-                std::mem::replace(&mut *registrations, next_registrations),
-                std::mem::replace(&mut *sessions, next_sessions),
-                std::mem::replace(&mut record.status, status),
-            );
-            drop(tokens);
-            drop(servers);
-            drop(sessions);
-            drop(registrations);
-            drop(challenges);
-            drop(retired);
-            Ok(match completed {
-                Ok((_, publication)) => {
-                    publication.complete();
-                    Ok(())
-                }
-                Err(error) => Err(error),
+        let mut completion = Some((finished, request));
+        let result = loop {
+            let attempt = credentials::with_refresh_lock(&self.inner.credential_storage, async {
+                // Never queue behind network-controlled backend work while owning
+                // the store-wide lock. A busy manager consumes neither the callback
+                // completion nor a publication claim; waiting happens below instead.
+                let Ok(backend) = self.inner.manager.try_lock() else {
+                    return None;
+                };
+                Some(
+                    async {
+                        {
+                            let registrations = self.inner.pending.lock().await;
+                            let sessions = self.inner.oauth_sessions.lock().await;
+                            let servers = self.inner.servers.read().await;
+                            if !registrations.get(&server).is_some_and(|flow| {
+                                Arc::ptr_eq(&flow.identity, &identity)
+                                    && flow.fingerprint == fingerprint
+                            }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
+                                || servers
+                                    .get(&server)
+                                    .is_none_or(|record| record.fingerprint != fingerprint)
+                            {
+                                return Err("MCP authentication flow was superseded".to_string());
+                            }
+                            if let Some(session) = &expected {
+                                session.check_usable().map_err(|error| error.to_string())?;
+                            }
+                        }
+                        let completed = async {
+                            let (finished, request) = completion.take().ok_or_else(|| {
+                                "MCP callback completion already consumed".to_string()
+                            })?;
+                            let (token, mut manager) = finished?;
+                            // Callback token exchange may have finished before a reset in
+                            // another process. Loading verifies its captured store epoch;
+                            // hold the credential transaction until publication completes.
+                            auth::validate(&mut manager).await?;
+                            let publication = self
+                                .apply_credentials_with_manager(
+                                    &server,
+                                    request,
+                                    token.clone(),
+                                    backend,
+                                )
+                                .await?;
+                            Ok::<_, String>((
+                                Arc::new(OAuthSession::new(manager, token)),
+                                publication,
+                            ))
+                        }
+                        .await;
+                        let mut challenges = self.inner.challenges.lock().await;
+                        let mut registrations = self.inner.pending.lock().await;
+                        let mut sessions = self.inner.oauth_sessions.lock().await;
+                        let mut servers = self.inner.servers.write().await;
+                        if !registrations.get(&server).is_some_and(|flow| {
+                            Arc::ptr_eq(&flow.identity, &identity)
+                                && flow.fingerprint == fingerprint
+                        }) || !same_oauth_owner(sessions.get(&server), expected.as_ref())
+                        {
+                            return Err("MCP authentication flow changed before commit".into());
+                        }
+                        self.ensure_healthy()?;
+                        let tokens = expected
+                            .as_ref()
+                            .map(|session| session.lock_tokens())
+                            .transpose()
+                            .map_err(|error| error.to_string())?;
+                        let record = servers
+                            .get_mut(&server)
+                            .filter(|record| record.fingerprint == fingerprint)
+                            .ok_or_else(|| {
+                                "MCP configuration changed before authentication commit".to_string()
+                            })?;
+                        let mut next_challenges = challenges.clone();
+                        let mut next_registrations = registrations.clone();
+                        let mut next_sessions = sessions.clone();
+                        next_registrations.remove(&server);
+                        if let Ok((session, _)) = &completed {
+                            next_challenges.remove(&server);
+                            next_sessions.insert(server.clone(), Arc::clone(session));
+                        }
+                        let status = if completed.is_ok() {
+                            ServerStatus::Connected
+                        } else {
+                            ServerStatus::AuthenticationRequired
+                        };
+                        if completed.is_ok()
+                            && let Some(owner) = &expected
+                        {
+                            let state = owner.generation.load(Ordering::Acquire);
+                            owner
+                                .check_phase(state)
+                                .map_err(|error| error.to_string())?;
+                            owner
+                                .generation
+                                .compare_exchange(
+                                    state,
+                                    state | OAuthSession::ISOLATED,
+                                    Ordering::AcqRel,
+                                    Ordering::Acquire,
+                                )
+                                .map_err(|_| {
+                                    "MCP OAuth owner changed at authentication commit".to_string()
+                                })?;
+                        }
+                        let retired = (
+                            std::mem::replace(&mut *challenges, next_challenges),
+                            std::mem::replace(&mut *registrations, next_registrations),
+                            std::mem::replace(&mut *sessions, next_sessions),
+                            std::mem::replace(&mut record.status, status),
+                        );
+                        drop(tokens);
+                        drop(servers);
+                        drop(sessions);
+                        drop(registrations);
+                        drop(challenges);
+                        drop(retired);
+                        Ok(match completed {
+                            Ok((_, publication)) => {
+                                publication.complete();
+                                Ok(())
+                            }
+                            Err(error) => Err(error),
+                        })
+                    }
+                    .await,
+                )
             })
-        })
-        .await;
+            .await;
+            match attempt {
+                Ok(Some(result)) => break Ok(result),
+                Err(error) => break Err(error),
+                Ok(None) => {
+                    // Availability is only a wakeup, not ownership transfer. Drop
+                    // this guard before reacquiring credentials to preserve order.
+                    drop(self.inner.manager.lock().await);
+                }
+            }
+        };
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -3693,9 +3758,28 @@ impl McpRuntime {
         request: AuthRequest,
         token: String,
     ) -> Result<BackendPublication<'_>, String> {
+        let manager = self.inner.manager.lock().await;
+        self.apply_credentials_with_manager(server, request, token, manager)
+            .await
+    }
+
+    async fn apply_credentials_with_manager<'a>(
+        &'a self,
+        server: &str,
+        request: AuthRequest,
+        token: String,
+        manager: tokio::sync::MutexGuard<'a, McpServerManager>,
+    ) -> Result<BackendPublication<'a>, String> {
         let mut credentials = MetadataMap::new();
         credentials.insert("access_token".into(), Value::String(token));
-        let mut publication = self.begin_backend_publication().await?;
+        self.ensure_healthy()?;
+        // Allocation/validation and lock acquisition do not mutate the backend.
+        // Arm only when handing credentials to the mutating backend operation.
+        let mut publication = BackendPublication {
+            manager: Some(manager),
+            healthy: Arc::clone(&self.inner.healthy),
+            armed: true,
+        };
         let result = async {
             let manager = publication.backend()?;
             manager
@@ -5292,6 +5376,7 @@ mod tests {
             static_authorization: false,
             fingerprint: vec![1],
             discovery_hints: Default::default(),
+            cleared_interactive_login: false,
             plugin_owned: false,
             catalog_stale: false,
             catalog_error: None,
@@ -7412,6 +7497,7 @@ mod tests {
             static_authorization: false,
             fingerprint: vec![1],
             discovery_hints: Default::default(),
+            cleared_interactive_login: false,
             plugin_owned: false,
             catalog_stale: false,
             catalog_error: None,

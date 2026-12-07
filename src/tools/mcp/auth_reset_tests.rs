@@ -14,6 +14,7 @@ fn connected_record() -> ServerRecord {
         catalog_error: None,
         subscription: None,
         discovery_hints: auth::DiscoveryHints::default(),
+        cleared_interactive_login: false,
         status: ServerStatus::Connected,
     }
 }
@@ -921,6 +922,8 @@ async fn anonymous_oauth_peer_with_connect_challenge(
     let (calls, received) = tokio::sync::mpsc::unbounded_channel();
     let task = tokio::spawn(async move {
         let mut tool_challenged = false;
+        let mut reject_original_token = false;
+        let mut fail_refresh = false;
         loop {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut bytes = Vec::new();
@@ -957,10 +960,18 @@ async fn anonymous_oauth_peer_with_connect_challenge(
             let authenticated = header.lines().any(|line| {
                 line.split_once(':').is_some_and(|(key, value)| {
                     key.eq_ignore_ascii_case("authorization")
-                        && value.trim() == "Bearer fresh-token"
+                        && (value.trim() == "Bearer refreshed-token"
+                            || (value.trim() == "Bearer fresh-token" && !reject_original_token))
                 })
             });
-            let (status, extra, body) = if path == "/mcp"
+            let (status, extra, body) = if path == "/test/reject-token" {
+                reject_original_token = true;
+                fail_refresh = true;
+                ("200 OK", String::new(), "{}".into())
+            } else if path == "/test/recover-refresh" {
+                fail_refresh = false;
+                ("200 OK", String::new(), "{}".into())
+            } else if path == "/mcp"
                 && tool_challenged
                 && !authenticated
                 && let Some(metadata_path) = connect_metadata
@@ -980,6 +991,14 @@ async fn anonymous_oauth_peer_with_connect_challenge(
                     serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
                 let id = request.get("id");
                 match request["method"].as_str().unwrap() {
+                    "tools/call" if authenticated => {
+                        calls.send(request.clone()).unwrap();
+                        ("200 OK", String::new(), json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"protected success"}],"isError":false}}).to_string())
+                    }
+                    "tools/call" if reject_original_token => {
+                        calls.send(request).unwrap();
+                        ("401 Unauthorized", "WWW-Authenticate: Bearer error=\"invalid_token\"\r\n".into(), String::new())
+                    }
                     "tools/call" => {
                         tool_challenged = true;
                         calls.send(request).unwrap();
@@ -998,11 +1017,25 @@ async fn anonymous_oauth_peer_with_connect_challenge(
                 }
             } else if path == "/mcp" {
                 ("405 Method Not Allowed", String::new(), String::new())
+            } else if path == "/token"
+                && String::from_utf8_lossy(&bytes[header_end..header_end + length])
+                    .contains("grant_type=refresh_token")
+            {
+                calls.send(json!({"refresh": true})).unwrap();
+                if fail_refresh {
+                    (
+                        "503 Service Unavailable",
+                        String::new(),
+                        json!({"error":"temporarily_unavailable"}).to_string(),
+                    )
+                } else {
+                    ("200 OK", String::new(), json!({"access_token":"refreshed-token","token_type":"Bearer","expires_in":3600,"refresh_token":"fresh-refresh"}).to_string())
+                }
             } else if path == "/token" {
                 (
                     "200 OK",
                     String::new(),
-                    json!({"access_token":"fresh-token","token_type":"Bearer","expires_in":3600})
+                    json!({"access_token":"fresh-token","token_type":"Bearer","expires_in":3600,"refresh_token":"fresh-refresh"})
                         .to_string(),
                 )
             } else if metadata
@@ -1265,26 +1298,20 @@ async fn assert_repeated_reauth_hints(connect_metadata: Option<&'static str>) {
             assert_anonymous_probe_retired(&runtime).await;
             let fresh = runtime.inner.challenges.lock().await["remote"].clone();
             assert!(matches!(fresh.operation, AuthOperation::McpConnect { .. }));
-            if connect_metadata.is_none() {
-                // Only a synthetic challenge is restricted to retained hints;
-                // a real fresh HTTP challenge also carries transport metadata.
-                assert!(fresh.challenge.keys().all(|key| {
-                    ["www_authenticate", "required_scope", "insufficient_scope"]
-                        .contains(&key.as_str())
-                }));
-            }
-            let expected_metadata = if connect_metadata == Some("/replacement-resource") {
-                "/replacement-resource"
+            // Retained hints belong only to browser discovery, never to the
+            // replayable challenge used to classify refresh versus consent.
+            if let Some(metadata_path) = connect_metadata {
+                let header = fresh.challenge["www_authenticate"].as_str().unwrap();
+                assert!(header.contains("private.read"));
+                assert!(!header.contains("private.write"));
+                if metadata_path.is_empty() {
+                    assert!(!header.contains("resource_metadata"));
+                } else {
+                    assert!(header.contains(metadata_path));
+                }
             } else {
-                "/private-resource"
-            };
-            assert!(
-                fresh.challenge["www_authenticate"]
-                    .as_str()
-                    .unwrap()
-                    .contains(expected_metadata),
-                "fresh connection lost effective discovery metadata in cycle {cycle}"
-            );
+                assert!(fresh.challenge.is_empty());
+            }
             let authorization = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
             let query = authorization.query_pairs().collect::<BTreeMap<_, _>>();
             assert_eq!(
@@ -1418,6 +1445,196 @@ async fn config_reload_retains_discovery_hints_only_for_unchanged_fingerprint() 
         );
         assert!(!runtime.inner.pending.lock().await.contains_key("remote"));
         assert!(calls.try_recv().is_err(), "config reload replayed the tool");
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+async fn invoke_private(runtime: &McpRuntime, name: &str) -> String {
+    use agentkit_core::{SessionId, TurnId};
+    use agentkit_tools_core::{AllowAllPermissions, ToolExecutionScope};
+    let tool = McpTool::new(runtime.clone());
+    let scope = ToolExecutionScope {
+        executor: Arc::clone(&tool.executor),
+        session_id: SessionId::new("session"),
+        turn_id: TurnId::new("turn"),
+        permissions: Arc::new(AllowAllPermissions),
+        resources: Arc::new(()),
+        cancellation: None,
+    };
+    let context = scope.nested_context(MetadataMap::new());
+    let outcome = tool
+        .invoke_outcome(
+            ToolRequest::new(
+                "call",
+                "tool",
+                json!({"name":format!("mcp_{name}_private"),"args":{}}),
+                "session",
+                "turn",
+            ),
+            &mut context.borrowed(),
+        )
+        .await;
+    format!("{outcome:?}")
+}
+
+async fn finish_anonymous_callback(runtime: &McpRuntime, name: &str, result: &Value) {
+    assert_eq!(result["status"], "pending");
+    let authorization = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
+    let query = authorization.query_pairs().collect::<BTreeMap<_, _>>();
+    let flow = runtime.inner.pending.lock().await[name].clone();
+    let mut callback = url::Url::parse(&query["redirect_uri"]).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("code", "fresh-code")
+        .append_pair("state", &query["state"]);
+    let _ = reqwest::get(callback).await;
+    while !flow.abort.is_finished() {
+        tokio::task::yield_now().await;
+    }
+    assert!(matches!(
+        runtime.inner.servers.read().await[name].status,
+        ServerStatus::Connected
+    ));
+}
+
+#[tokio::test]
+async fn clear_then_ordinary_auth_restores_tool_only_login_and_aliases() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        for through_alias in [false, true] {
+            let (base, mut calls, server) = anonymous_oauth_peer(true, true).await;
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path().join("mcp.json");
+            let runtime = anonymous_runtime(&path, &base, false).await;
+            if through_alias {
+                let mut config: Value =
+                    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+                config["mcpServers"]["alias"] = config["mcpServers"]["remote"].clone();
+                std::fs::write(&path, config.to_string()).unwrap();
+                runtime.reload_config().await.unwrap();
+                runtime.initialize_servers(&["alias".into()]).await.unwrap();
+            }
+            let _ = invoke_private(&runtime, "remote").await;
+            assert_eq!(calls.recv().await.unwrap()["method"], "tools/call");
+            let initial = runtime
+                .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+                .await
+                .unwrap();
+            finish_anonymous_callback(&runtime, "remote", &initial).await;
+            assert!(
+                invoke_private(&runtime, "remote")
+                    .await
+                    .contains("protected success")
+            );
+            let _ = calls.recv().await.unwrap();
+            runtime
+                .authorize_action("remote", "session".into(), AuthAction::Clear)
+                .await
+                .unwrap();
+            let selected = if through_alias { "alias" } else { "remote" };
+            let result = runtime.authorize(selected, "session".into()).await.unwrap();
+            assert_eq!(
+                result["status"], "pending",
+                "cleared login must not authenticate anonymously"
+            );
+            finish_anonymous_callback(&runtime, selected, &result).await;
+            assert!(
+                invoke_private(&runtime, selected)
+                    .await
+                    .contains("protected success")
+            );
+            server.abort();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_auth_keeps_genuinely_public_server_connected() {
+    let directory = tempfile::tempdir().unwrap();
+    let peer = super::refresh_tests::Peer::with_protocol(vec![], false).await;
+    let path = directory.path().join("mcp.json");
+    let seed = super::refresh_tests::runtime(&path, &[("remote", &peer)]).await;
+    drop(seed);
+    let runtime =
+        connect_with_initialization(Some(&path), &[], true, CredentialStorage::Memory, false)
+            .await
+            .unwrap();
+    runtime
+        .initialize_servers(&["remote".into()])
+        .await
+        .unwrap();
+    runtime
+        .authorize_action("remote", "session".into(), AuthAction::Clear)
+        .await
+        .unwrap();
+    let result = runtime.authorize("remote", "session".into()).await.unwrap();
+    assert_eq!(result["status"], "authenticated");
+    assert!(runtime.inner.pending.lock().await.is_empty());
+}
+
+#[tokio::test]
+async fn token_only_rejection_refreshes_despite_historical_scope_hints() {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        let (base, mut calls, server) = anonymous_oauth_peer(true, true).await;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = anonymous_runtime(&directory.path().join("mcp.json"), &base, false).await;
+        let _ = invoke_private(&runtime, "remote").await;
+        let _ = calls.recv().await.unwrap();
+        let initial = runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        let url = url::Url::parse(initial["url"].as_str().unwrap()).unwrap();
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "scope" && value.contains("private.write"))
+        );
+        finish_anonymous_callback(&runtime, "remote", &initial).await;
+        reqwest::get(format!("{base}/test/reject-token"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert!(
+            !invoke_private(&runtime, "remote")
+                .await
+                .contains("protected success")
+        );
+        let challenge = runtime.inner.challenges.lock().await["remote"].clone();
+        assert_eq!(
+            challenge.challenge["www_authenticate"],
+            "Bearer error=\"invalid_token\""
+        );
+        assert!(!challenge.challenge.contains_key("required_scope"));
+        assert!(!challenge.challenge.contains_key("insufficient_scope"));
+        let mut saw_failed_refresh = false;
+        while let Ok(call) = calls.try_recv() {
+            saw_failed_refresh |= call["refresh"] == true;
+        }
+        assert!(
+            saw_failed_refresh,
+            "token-only rejection should attempt refresh before browser auth"
+        );
+        reqwest::get(format!("{base}/test/recover-refresh"))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        let result = runtime.authorize("remote", "session".into()).await.unwrap();
+        assert_eq!(
+            result["status"], "authenticated",
+            "historical scopes must not turn token rejection into consent"
+        );
+        assert!(runtime.inner.pending.lock().await.is_empty());
+        assert_eq!(calls.recv().await.unwrap()["refresh"], true);
+        assert!(
+            invoke_private(&runtime, "remote")
+                .await
+                .contains("protected success")
+        );
         server.abort();
     })
     .await

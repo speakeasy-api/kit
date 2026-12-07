@@ -23,6 +23,10 @@ pub(super) struct DiscoveryHints {
 }
 
 impl DiscoveryHints {
+    pub(super) fn is_empty(&self) -> bool {
+        self.metadata.is_none() && self.scopes.is_empty()
+    }
+
     pub(super) fn merge(&self, resource: &str, challenge: &super::MetadataMap) -> Self {
         let Ok(base) = url::Url::parse(resource) else {
             return Self::default();
