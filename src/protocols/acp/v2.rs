@@ -1013,7 +1013,9 @@ impl Server {
             wire::Implementation::new("kit", env!("CARGO_PKG_VERSION")),
         )
         .capabilities(capabilities)
-        .auth_methods(if self.runtime.supports_logout_authentication() {
+        // ACP v2 requires logout wherever it advertises sign-in, so both
+        // follow global logout, as with an explicit OpenRouter key.
+        .auth_methods(if self.runtime.supports_global_logout() {
             terminal_auth_methods(&request.capabilities, |provider| {
                 self.runtime.supports_terminal_authentication(provider)
             })

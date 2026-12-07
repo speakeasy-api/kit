@@ -1263,8 +1263,21 @@ impl Runtime {
         self.supports_terminal_authentication(ProviderKind::OpenRouter)
     }
 
+    /// Whether logging out of every provider would end Kit's access. A
+    /// subscription proxy authenticates through its own command, so clearing
+    /// Kit's credential store would not; signing in to other providers is
+    /// unaffected.
+    pub(crate) fn supports_global_logout(&self) -> bool {
+        self.supports_logout_authentication()
+            && self
+                .adapter
+                .inference()
+                .get(ProviderKind::OpenAiSubscription)
+                .is_none()
+    }
+
     pub(crate) fn logout_authentication(&self) -> Result<(), LogoutAuthenticationError> {
-        if !self.supports_logout_authentication() {
+        if !self.supports_global_logout() {
             return Err(LogoutAuthenticationError::CredentialStateUnchanged(
                 "authentication cannot be logged out while credentials are ephemeral or explicitly configured"
                     .into(),

@@ -69,6 +69,7 @@ async fn session_with_retries(endpoint: &str, max_retries: usize) -> OpenAiSubsc
         .unwrap()
         .to_owned();
     let config = subscription_responses_config(
+        endpoint,
         "gpt-5.4".into(),
         authentication,
         ResilienceConfig {
@@ -80,8 +81,7 @@ async fn session_with_retries(endpoint: &str, max_retries: usize) -> OpenAiSubsc
             max_backoff: Duration::ZERO,
         },
         Some(ReasoningEffort::High),
-    )
-    .with_endpoint(endpoint);
+    );
     let adapter = OpenAIResponsesAdapter::new(config).unwrap();
     OpenAiSubscriptionSession {
         inner: adapter
@@ -757,5 +757,50 @@ async fn subscription_websocket_reports_capacity_discovered_after_first_turn() {
         }
     }
     assert!(second_usage);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback error type.
+async fn subscription_proxy_socket_carries_only_the_proxy_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let endpoint = format!(
+        "http://{}/llm/openai/v1/responses",
+        listener.local_addr().unwrap()
+    );
+    listener.set_nonblocking(true).unwrap();
+    let peer = thread::spawn(move || {
+        let mut socket = tungstenite::accept_hdr(
+            accept(&listener),
+            |request: &tungstenite::handshake::server::Request, response| {
+                assert_eq!(request.uri().path(), "/llm/openai/v1/responses");
+                assert_eq!(request.headers()["authorization"], "Bearer proxy-token");
+                assert!(request.headers().get("chatgpt-account-id").is_none());
+                assert_eq!(request.headers()["originator"], "kit");
+                Ok(response)
+            },
+        )
+        .unwrap();
+        receive(&mut socket, false);
+        tool_success(&mut socket, "first");
+    });
+    // No OpenAI login exists: the proxy holds the accounts.
+    let mut adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort(
+        SubscriptionConfig::new("gpt-5.4".into()).unwrap(),
+        Some(ReasoningEffort::High),
+    )
+    .unwrap()
+    .with_proxy(&endpoint, Authentication::bearer("proxy-token"))
+    .unwrap();
+    // Its catalog is covered by catalog_tests; keep discovery off this socket.
+    let catalog = TcpListener::bind("127.0.0.1:0").unwrap();
+    adapter.catalog_client.endpoint = format!("http://{}/models", catalog.local_addr().unwrap());
+    let mut session = adapter
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    let mut turn = begin(&mut session, false).await;
+    let output = finished(&mut turn, "first", "first answer").await;
+    assert_continuations(&output, &session.authentication_binding);
     peer.join().unwrap();
 }

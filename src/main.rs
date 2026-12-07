@@ -4927,11 +4927,32 @@ future_option = true
             assert_eq!(config.inference_providers.len(), 1);
             let provider = config.provider.unwrap();
             let inference = config.inference_providers.get(provider.as_str()).unwrap();
-            inference.workload.validate().unwrap();
+            inference.workload.as_ref().unwrap().validate().unwrap();
             assert!(inference.endpoint.ends_with("/chat/completions"));
             count += 1;
         }
         assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn subscription_proxy_configuration_parses_documented_example() {
+        let docs = include_str!("../docs/user/subscription-proxy.md");
+        let mut count = 0;
+        for block in docs.split("```toml\n").skip(1) {
+            let example = block.split("```").next().unwrap();
+            if !example.contains("[inference_providers.") {
+                continue;
+            }
+            let config: Config = toml::from_str(example).unwrap();
+            let provider = config.provider.unwrap();
+            assert_eq!(provider.as_str(), "openai-subscription");
+            let inference = config.inference_providers.get(provider.as_str()).unwrap();
+            assert!(inference.workload.is_none());
+            assert!(inference.token_command.is_some());
+            assert!(inference.endpoint.ends_with("/responses"));
+            count += 1;
+        }
+        assert_eq!(count, 1);
     }
 
     #[test]

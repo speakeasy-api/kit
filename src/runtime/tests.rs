@@ -666,6 +666,45 @@ fn openrouter_keys_disable_openrouter_authentication_and_global_logout() {
 }
 
 #[test]
+fn subscription_proxy_disables_global_logout() {
+    let root = tempfile::tempdir().unwrap();
+    let credentials = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::new_with_provider_and_credentials(
+        root.path(),
+        "gpt-5.4",
+        crate::ProviderKind::OpenAiSubscription,
+        crate::credentials::CredentialStorage::Filesystem(credentials.path().to_path_buf()),
+    )
+    .unwrap();
+    Arc::get_mut(&mut runtime)
+        .unwrap()
+        .set_ambient_openrouter_api_key_for_test(false);
+    assert!(runtime.supports_global_logout());
+    let runtime = Runtime::with_inference_providers(
+        runtime,
+        std::collections::BTreeMap::from([(
+            "openai-subscription".into(),
+            crate::provider::inference::Config {
+                endpoint: "https://proxy.example/v1/responses".into(),
+                workload: None,
+                token_command: Some(vec!["proxy-cli".into()]),
+            },
+        )]),
+    )
+    .unwrap();
+    // Logging out of Kit's store would not end the command's access, but
+    // signing in to other providers stays available.
+    assert!(!runtime.supports_global_logout());
+    assert!(runtime.supports_logout_authentication());
+    assert!(!runtime.supports_terminal_authentication(crate::ProviderKind::OpenAiSubscription));
+    assert!(runtime.supports_terminal_authentication(crate::ProviderKind::Speakeasy));
+    assert!(matches!(
+        runtime.logout_authentication(),
+        Err(LogoutAuthenticationError::CredentialStateUnchanged(_))
+    ));
+}
+
+#[test]
 fn logout_attempts_all_providers_after_a_credential_removal_failure() {
     let root = tempfile::tempdir().unwrap();
     let credentials = tempfile::tempdir().unwrap();

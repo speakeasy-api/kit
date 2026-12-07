@@ -413,6 +413,12 @@ impl SelectableAdapter {
             config,
             None,
             self.openai_model_catalog.clone(),
+        )
+        .and_then(
+            |adapter| match self.inference.get(ProviderKind::OpenAiSubscription) {
+                Some(proxy) => adapter.with_proxy(&proxy.endpoint, proxy.authentication.clone()),
+                None => Ok(adapter),
+            },
         ) {
             Ok(adapter) => adapter,
             Err(_) => return DiscoveredModels::default(),
@@ -462,9 +468,19 @@ impl SelectableAdapter {
         let mut providers = available_catalog_providers(
             &self.credential_storage,
             self.openrouter_api_key.as_ref(),
+            self.inference
+                .get(ProviderKind::OpenAiSubscription)
+                .is_none(),
             |name| std::env::var(name),
         );
         providers.retain(|provider| self.inference.get(*provider).is_none());
+        if self
+            .inference
+            .get(ProviderKind::OpenAiSubscription)
+            .is_some()
+        {
+            providers.insert(0, ProviderKind::OpenAiSubscription);
+        }
         for provider in [ProviderKind::OpenRouter, ProviderKind::Speakeasy] {
             if self.inference.get(provider).is_some() {
                 providers.push(provider);
@@ -476,7 +492,11 @@ impl SelectableAdapter {
     /// False only on evidence: no credentials, or a successful listing that omits
     /// the model. A failed lookup proves nothing, so the selection is kept.
     pub(crate) async fn can_restore(&self, selection: &ModelSelection) -> bool {
-        if self.inference.get(selection.provider).is_some() {
+        // Workload providers have no catalog to consult; a subscription proxy
+        // lists its models like chatgpt.com does, so it is checked below.
+        if selection.provider != ProviderKind::OpenAiSubscription
+            && self.inference.get(selection.provider).is_some()
+        {
             return true;
         }
         if !self.catalog_providers().contains(&selection.provider) {
@@ -1158,6 +1178,15 @@ impl KitAdapter {
                 gemini_non_thinking,
             );
         };
+        if provider == ProviderKind::OpenAiSubscription {
+            let config =
+                SubscriptionConfig::new(model)?.with_credential_storage(credential_storage);
+            return OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
+                config, effort, catalog,
+            )?
+            .with_proxy(&instance.endpoint, instance.authentication.clone())
+            .map(Self::OpenAiSubscription);
+        }
         let mut config = OpenRouterConfig::new(instance.authentication.clone(), model)
             .with_base_url(&instance.endpoint);
         apply_openrouter_reasoning_effort(&mut config, effort);
@@ -2174,13 +2203,16 @@ pub async fn model_catalog(current: &ModelSelection) -> Vec<ModelGroup> {
 
 // Resolve credentials through the same stores and endpoint restrictions as inference.
 // Stored OAuth credentials count even when no API-key environment variable exists.
+/// `native_openai` is false when a subscription proxy replaces the native
+/// login, which then need not be read from the credential store.
 fn available_catalog_providers(
     storage: &crate::credentials::CredentialStorage,
     openrouter_api_key: Option<&OpenRouterApiKey>,
+    native_openai: bool,
     env: impl Fn(&str) -> Result<String, std::env::VarError>,
 ) -> Vec<ProviderKind> {
     let mut providers = Vec::new();
-    if super::openai_auth::has_credentials(storage).unwrap_or(false) {
+    if native_openai && super::openai_auth::has_credentials(storage).unwrap_or(false) {
         providers.push(ProviderKind::OpenAiSubscription);
     }
     if openrouter_config_from_env("openrouter/auto".into(), storage, openrouter_api_key, env)
@@ -2216,11 +2248,19 @@ async fn model_catalog_with_openai(
     inference: &super::inference::Instances,
     gemini_non_thinking: Option<&Arc<Mutex<GeminiThinkingCache>>>,
 ) -> Vec<ModelGroup> {
-    let available: Vec<_> =
-        available_catalog_providers(storage, openrouter_api_key, |name| std::env::var(name))
-            .into_iter()
-            .filter(|provider| inference.get(*provider).is_none())
-            .collect();
+    let mut available: Vec<_> = available_catalog_providers(
+        storage,
+        openrouter_api_key,
+        inference.get(ProviderKind::OpenAiSubscription).is_none(),
+        |name| std::env::var(name),
+    )
+    .into_iter()
+    .filter(|provider| inference.get(*provider).is_none())
+    .collect();
+    // A subscription proxy lists its models like chatgpt.com does.
+    if inference.get(ProviderKind::OpenAiSubscription).is_some() {
+        available.insert(0, ProviderKind::OpenAiSubscription);
+    }
     let openrouter_available = available.contains(&ProviderKind::OpenRouter);
     let speakeasy_available = available.contains(&ProviderKind::Speakeasy);
     let openai_catalog = async {
@@ -4142,14 +4182,14 @@ mod tests {
     fn catalog_availability_uses_stored_and_explicit_openrouter_credentials() {
         let directory = tempfile::tempdir().unwrap();
         let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
-        let unavailable = super::available_catalog_providers(&storage, None, |_| {
+        let unavailable = super::available_catalog_providers(&storage, None, true, |_| {
             Err(std::env::VarError::NotPresent)
         });
         assert!(!unavailable.contains(&ProviderKind::OpenRouter));
         assert!(!unavailable.contains(&ProviderKind::Speakeasy));
         assert!(!unavailable.contains(&ProviderKind::OpenAiSubscription));
         crate::provider::store_openrouter_test_credentials(&storage);
-        let stored = super::available_catalog_providers(&storage, None, |_| {
+        let stored = super::available_catalog_providers(&storage, None, true, |_| {
             Err(std::env::VarError::NotPresent)
         });
         assert!(stored.contains(&ProviderKind::OpenRouter));
@@ -4161,12 +4201,12 @@ mod tests {
             }
         };
         assert!(
-            !super::available_catalog_providers(&storage, None, custom_endpoint)
+            !super::available_catalog_providers(&storage, None, true, custom_endpoint)
                 .contains(&ProviderKind::OpenRouter)
         );
         let key = OpenRouterApiKey::new("explicit-key".to_string());
         assert!(
-            super::available_catalog_providers(&storage, Some(&key), custom_endpoint)
+            super::available_catalog_providers(&storage, Some(&key), true, custom_endpoint)
                 .contains(&ProviderKind::OpenRouter)
         );
     }
