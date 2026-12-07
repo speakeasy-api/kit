@@ -206,9 +206,13 @@ async fn run_command(argv: &[String]) -> Result<zeroize::Zeroizing<String>, Stri
         // A terminal client owns the screen; the command's messages would garble it.
         .stderr(std::process::Stdio::null())
         .kill_on_drop(true);
+    // Its own process group, so a timeout also ends programs it started
+    // that still hold its output open.
+    crate::process_tree::isolate_tokio_process_tree(&mut command);
     let mut child = command
         .spawn()
         .map_err(|_| failed("could not be started"))?;
+    let pid = child.id().ok_or_else(|| failed("could not be started"))?;
     let mut output = child
         .stdout
         .take()
@@ -234,11 +238,11 @@ async fn run_command(argv: &[String]) -> Result<zeroize::Zeroizing<String>, Stri
     let status = match outcome {
         Ok(Ok(status)) => status,
         Ok(Err(error)) => {
-            let _ = child.kill().await;
+            crate::process_tree::terminate_tokio_process_tree(&mut child, pid).await;
             return Err(error);
         }
         Err(_) => {
-            let _ = child.kill().await;
+            crate::process_tree::terminate_tokio_process_tree(&mut child, pid).await;
             return Err(failed("timed out"));
         }
     };
@@ -497,6 +501,38 @@ mod tests {
             .unwrap();
         assert_eq!(attempt.headers()["authorization"], "Bearer slow-token");
         assert_eq!(runs(&log), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_command_takes_the_programs_it_started_with_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        // A wrapper that starts a long-lived program holding its output,
+        // then overflows the output limit.
+        let error = command(&format!(
+            "sleep 30 & echo $! > '{}'; yes token",
+            pidfile.display()
+        ))
+        .authenticate(None)
+        .await
+        .err()
+        .unwrap()
+        .to_string();
+        assert!(error.contains("more than a token"), "{error}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // SAFETY: signal 0 only checks that the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "descendant {pid} survived"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     #[tokio::test]

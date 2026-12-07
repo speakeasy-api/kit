@@ -40,9 +40,12 @@ stay valid for at least 30 seconds. When the proxy refuses a token, Kit runs the
 command again once before it reports the failure. Error messages name the command
 but never include its output; run the command in a terminal to see why it failed.
 
-`tokenCommand` is valid only for `openai-subscription`, and that provider does not
-accept a `workload` exchange. For `openrouter` and `speakeasy`, use
-[workload identity for inference](workload-inference.md).
+This provider-level `tokenCommand` is valid only for `openai-subscription`, and
+that provider does not accept a `workload` exchange. It prints a bearer token that
+Kit sends to the proxy as is. For `openrouter` and `speakeasy`, use
+[workload identity for inference](workload-inference.md) instead. There, a
+`tokenCommand` nested under `workload` prints an assertion that Kit exchanges for
+a token.
 
 Model selection and request retries work as they do with chatgpt.com. `kit usage
 openai` still reports the quota of Kit's own ChatGPT login, if there is one, not
