@@ -471,11 +471,14 @@ mod tests {
     async fn a_caller_that_stops_waiting_does_not_cancel_the_command() {
         let dir = tempfile::tempdir().unwrap();
         let log = dir.path().join("runs");
+        let gate = dir.path().join("gate");
+        // The command cannot finish until the test opens the gate.
         let auth = command(&format!(
-            "echo run >> '{}'; sleep 0.3; echo slow-token",
-            log.display()
+            "echo run >> '{log}'; while [ ! -e '{gate}' ]; do sleep 0.01; done; echo slow-token",
+            log = log.display(),
+            gate = gate.display()
         ));
-        // Two callers give up before the command finishes.
+        // Two callers give up while the command is held.
         for _ in 0..2 {
             assert!(
                 tokio::time::timeout(
@@ -486,9 +489,12 @@ mod tests {
                 .is_err()
             );
         }
-        // The one shared run finishes and its token is cached.
-        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
-        let attempt = auth.authenticate(None).await.unwrap();
+        std::fs::write(&gate, b"").unwrap();
+        // The one shared run finishes and serves the next caller.
+        let attempt = tokio::time::timeout(COMMAND_TIMEOUT, auth.authenticate(None))
+            .await
+            .expect("the shared command run did not finish")
+            .unwrap();
         assert_eq!(attempt.headers()["authorization"], "Bearer slow-token");
         assert_eq!(runs(&log), 1);
     }
