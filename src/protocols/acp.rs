@@ -1223,7 +1223,7 @@ async fn logout_authentication(
     runtime: Arc<Runtime>,
     registry: &SessionRegistry,
 ) -> Result<(), AcpRuntimeError> {
-    if !runtime.supports_logout_authentication() {
+    if !runtime.supports_global_logout() {
         return Err(AcpRuntimeError::Loop(
             "authentication cannot be logged out while credentials are ephemeral or explicitly configured"
                 .into(),
@@ -1699,7 +1699,7 @@ impl Server {
                 .is_some_and(|value| value.form.is_some()),
             Ordering::Release,
         );
-        let logout_authentication = self.runtime.supports_logout_authentication();
+        let logout_authentication = self.runtime.supports_global_logout();
         InitializeResponse::new(agent_client_protocol::schema::ProtocolVersion::V1)
             .agent_capabilities(capabilities(logout_authentication))
             .auth_methods(terminal_auth_methods(

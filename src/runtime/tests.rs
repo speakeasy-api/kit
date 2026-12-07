@@ -679,7 +679,7 @@ fn subscription_proxy_disables_global_logout() {
     Arc::get_mut(&mut runtime)
         .unwrap()
         .set_ambient_openrouter_api_key_for_test(false);
-    assert!(runtime.supports_logout_authentication());
+    assert!(runtime.supports_global_logout());
     let runtime = Runtime::with_inference_providers(
         runtime,
         std::collections::BTreeMap::from([(
@@ -692,8 +692,12 @@ fn subscription_proxy_disables_global_logout() {
         )]),
     )
     .unwrap();
-    // Logging out of Kit's store would not end the command's access.
-    assert!(!runtime.supports_logout_authentication());
+    // Logging out of Kit's store would not end the command's access, but
+    // signing in to other providers stays available.
+    assert!(!runtime.supports_global_logout());
+    assert!(runtime.supports_logout_authentication());
+    assert!(!runtime.supports_terminal_authentication(crate::ProviderKind::OpenAiSubscription));
+    assert!(runtime.supports_terminal_authentication(crate::ProviderKind::Speakeasy));
     assert!(matches!(
         runtime.logout_authentication(),
         Err(LogoutAuthenticationError::CredentialStateUnchanged(_))
