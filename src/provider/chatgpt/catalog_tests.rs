@@ -175,3 +175,74 @@ async fn foreground_catalog_lookup_does_not_wait_out_background_discovery() {
     assert!(started.elapsed() < MODEL_CATALOG_AUTH_TIMEOUT * 2);
     drop(session);
 }
+
+#[tokio::test]
+async fn proxy_catalog_uses_the_sibling_models_url_and_only_the_proxy_token() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!(
+        "http://{}/llm/openai/v1/responses",
+        listener.local_addr().unwrap()
+    );
+    // No OpenAI login exists: the proxy holds the accounts.
+    let adapter =
+        OpenAiSubscriptionAdapter::new(SubscriptionConfig::new("gpt-5.4".into()).unwrap())
+            .unwrap()
+            .with_proxy(&endpoint, Authentication::bearer("proxy-token"))
+            .unwrap();
+    let lookup = tokio::spawn({
+        let adapter = adapter.clone();
+        async move { adapter.model_catalog().await }
+    });
+    let (mut stream, header) = tokio::time::timeout(WAIT, async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut header = Vec::new();
+        while !header.ends_with(b"\r\n\r\n") {
+            header.push(stream.read_u8().await.unwrap());
+            assert!(header.len() < 8192);
+        }
+        (
+            stream,
+            String::from_utf8(header).unwrap().to_ascii_lowercase(),
+        )
+    })
+    .await
+    .expect("catalog request did not arrive");
+    assert!(
+        header.starts_with("get /llm/openai/v1/models?client_version=0.169.0 http/1.1\r\n"),
+        "{header}"
+    );
+    assert!(header.contains("\r\nauthorization: bearer proxy-token\r\n"));
+    assert!(!header.contains("chatgpt-account-id"));
+    stream
+        .write_all(
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{CATALOG}",
+                CATALOG.len()
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let catalog = lookup.await.unwrap().unwrap();
+    assert_eq!(catalog.visible_models(), ["gpt-5.4"]);
+    // A session starts without an OpenAI login, bound to the proxy, and
+    // reads its capacity from the catalog already fetched.
+    let session = adapter
+        .start_session(SessionConfig::new("session"))
+        .await
+        .unwrap();
+    discovered(&session).await;
+    assert!(session.authentication_binding.ends_with(":proxy"));
+    assert!(!session.authentication_binding.contains("llm"));
+}
+
+#[test]
+fn proxy_endpoint_must_be_a_responses_url() {
+    let adapter =
+        OpenAiSubscriptionAdapter::new(SubscriptionConfig::new("gpt-5.4".into()).unwrap()).unwrap();
+    assert!(
+        adapter
+            .with_proxy("https://proxy.example/v1/chat", Authentication::bearer("t"))
+            .is_err()
+    );
+}

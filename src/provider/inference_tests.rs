@@ -574,13 +574,67 @@ async fn federation_speakeasy_explicit_jwt_bearer_contract_and_no_auth_replay() 
 fn workload_config(endpoint: &str) -> crate::provider::inference::Config {
     crate::provider::inference::Config {
         endpoint: endpoint.into(),
-        workload: Config {
+        token_command: None,
+        workload: Some(Config {
             token_file: PathBuf::from("/missing/projected-assertion"),
             token_endpoint: "https://issuer.example/token".into(),
             endpoint_mode: crate::workload_auth::EndpointMode::Explicit,
             resource: "urn:speakeasy:inference".into(),
             ..Default::default()
-        },
+        }),
+    }
+}
+
+fn proxy_config(endpoint: &str) -> crate::provider::inference::Config {
+    crate::provider::inference::Config {
+        endpoint: endpoint.into(),
+        workload: None,
+        token_command: Some(vec!["proxy-cli".into(), "token".into()]),
+    }
+}
+
+#[test]
+fn subscription_proxy_configuration_is_validated_and_provider_scoped() {
+    use crate::provider::inference::Instances;
+    let proxy = "https://proxy.example/llm/openai/v1/responses";
+    let instances = Instances::new(BTreeMap::from([(
+        "openai-subscription".into(),
+        proxy_config(proxy),
+    )]))
+    .unwrap();
+    assert!(instances.get(ProviderKind::OpenAiSubscription).is_some());
+    assert!(instances.get(ProviderKind::OpenRouter).is_none());
+    let adapter = SelectableAdapter::new(ProviderKind::OpenAiSubscription, "gpt-5.4")
+        .unwrap()
+        .with_inference(instances);
+    assert_eq!(
+        adapter.catalog_providers().first(),
+        Some(&ProviderKind::OpenAiSubscription)
+    );
+    let refused = [
+        // Not a Responses URL, so there is no sibling model catalog.
+        (
+            "openai-subscription",
+            proxy_config("https://proxy.example/v1/chat"),
+        ),
+        (
+            "openai-subscription",
+            proxy_config("http://proxy.example/v1/responses"),
+        ),
+        // A token command only stands in for a subscription login.
+        ("speakeasy", proxy_config(proxy)),
+        // A subscription proxy needs the command, not a workload exchange.
+        ("openai-subscription", workload_config(proxy)),
+        (
+            "openai-subscription",
+            crate::provider::inference::Config {
+                token_command: Some(Vec::new()),
+                ..proxy_config(proxy)
+            },
+        ),
+    ];
+    for (name, config) in refused {
+        assert!(Instances::new(BTreeMap::from([(name.into(), config)])).is_err());
     }
 }
 

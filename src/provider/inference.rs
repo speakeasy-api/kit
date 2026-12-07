@@ -8,7 +8,14 @@ use std::{collections::BTreeMap, sync::Arc};
 #[serde(deny_unknown_fields)]
 pub struct Config {
     pub endpoint: String,
-    pub workload: crate::workload_auth::Config,
+    /// Workload identity exchange, for `openrouter` and `speakeasy`.
+    #[serde(default)]
+    pub workload: Option<crate::workload_auth::Config>,
+    /// A program, with its arguments, that prints a bearer token for the
+    /// endpoint, for `openai-subscription` through a proxy that holds the
+    /// ChatGPT accounts. It is run without a shell.
+    #[serde(default, rename = "tokenCommand")]
+    pub token_command: Option<Vec<String>>,
 }
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -26,9 +33,6 @@ impl Instances {
     pub(crate) fn new(configs: BTreeMap<String, Config>) -> Result<Self, String> {
         let mut instances = BTreeMap::new();
         for (name, config) in configs {
-            if !matches!(name.as_str(), "openrouter" | "speakeasy") {
-                return Err("workload inference requires a supported completion provider".into());
-            }
             let url =
                 url::Url::parse(&config.endpoint).map_err(|_| "invalid inference endpoint")?;
             if url.scheme() != "https"
@@ -43,12 +47,39 @@ impl Instances {
                         .into(),
                 );
             }
-            let session = Arc::new(crate::workload_auth::Session::new(config.workload)?);
+            let authentication = match (name.as_str(), config.workload, config.token_command) {
+                ("openrouter" | "speakeasy", Some(workload), None) => {
+                    let session = Arc::new(crate::workload_auth::Session::new(workload)?);
+                    Authentication::new(WorkloadAuthentication(session))
+                }
+                ("openai-subscription", None, Some(command)) => {
+                    if !url.path().ends_with("/responses") {
+                        return Err(
+                            "openai-subscription inference endpoint must end in /responses".into(),
+                        );
+                    }
+                    Authentication::new(CommandAuthentication::new(command)?)
+                }
+                ("openrouter" | "speakeasy", ..) => {
+                    return Err("workload inference requires a workload exchange".into());
+                }
+                ("openai-subscription", ..) => {
+                    return Err(
+                        "openai-subscription inference requires a tokenCommand and no workload"
+                            .into(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "configured inference requires a supported completion provider".into(),
+                    );
+                }
+            };
             instances.insert(
                 name,
                 Instance {
                     endpoint: config.endpoint,
-                    authentication: Authentication::new(WorkloadAuthentication(session)),
+                    authentication,
                 },
             );
         }
@@ -80,6 +111,100 @@ impl AuthenticationProvider for WorkloadAuthentication {
             state.borrow_mut().acquisition = Some((self.0.clone(), token.clone()));
         });
         Authentication::bearer(token.token())
+            .authenticate(None)
+            .await
+    }
+}
+
+/// How long a token from a command is reused. Kept below the 30 seconds of
+/// validity token helpers such as `agent-machinery auth token` guarantee,
+/// so a reused token never expires in flight; a refusal runs the command
+/// again sooner.
+const COMMAND_TOKEN_REUSE: std::time::Duration = std::time::Duration::from_secs(20);
+const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const MAX_COMMAND_OUTPUT: usize = 16 * 1024;
+
+/// A bearer token printed by a local program, such as a proxy's CLI. The
+/// program owns sign-in and refresh; Kit only asks it for the current token.
+struct CommandAuthentication {
+    argv: Arc<[String]>,
+    cached: tokio::sync::Mutex<Option<(zeroize::Zeroizing<String>, tokio::time::Instant)>>,
+}
+
+impl CommandAuthentication {
+    fn new(argv: Vec<String>) -> Result<Self, String> {
+        if argv.is_empty()
+            || argv[0].trim().is_empty()
+            || argv.len() > 64
+            || argv
+                .iter()
+                .any(|arg| arg.len() > 4096 || arg.contains('\0'))
+        {
+            return Err("tokenCommand must name a program and at most 63 arguments".into());
+        }
+        Ok(Self {
+            argv: argv.into(),
+            cached: Default::default(),
+        })
+    }
+
+    async fn run(&self) -> Result<zeroize::Zeroizing<String>, String> {
+        let program = &self.argv[0];
+        let failed = |why: &str| {
+            format!("inference token command `{program}` {why}; run it in a terminal to see why")
+        };
+        let mut command = tokio::process::Command::new(program);
+        command
+            .args(&self.argv[1..])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            // A terminal client owns the screen; the command's messages would garble it.
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true);
+        let output = tokio::time::timeout(COMMAND_TIMEOUT, command.output())
+            .await
+            .map_err(|_| failed("timed out"))?
+            .map_err(|_| failed("could not be started"))?;
+        let stdout = zeroize::Zeroizing::new(output.stdout);
+        if !output.status.success() {
+            return Err(failed("failed"));
+        }
+        if stdout.len() > MAX_COMMAND_OUTPUT {
+            return Err(failed("printed more than a token"));
+        }
+        let token = std::str::from_utf8(&stdout)
+            .map(str::trim)
+            .map_err(|_| failed("printed something other than a token"))?;
+        if token.is_empty() || !token.bytes().all(|byte| byte.is_ascii_graphic()) {
+            return Err(failed("printed something other than a token"));
+        }
+        Ok(zeroize::Zeroizing::new(token.to_owned()))
+    }
+}
+
+#[async_trait]
+impl AuthenticationProvider for CommandAuthentication {
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, HttpError> {
+        let mut cached = self.cached.lock().await;
+        // A refusal asks the command again: the proxy refuses before any
+        // provider sees the request, so nothing billed is replayed.
+        let reuse = previous.is_none()
+            && cached
+                .as_ref()
+                .is_some_and(|(_, at)| at.elapsed() < COMMAND_TOKEN_REUSE);
+        if !reuse {
+            let token = self.run().await.map_err(HttpError::Other)?;
+            *cached = Some((token, tokio::time::Instant::now()));
+        }
+        let token = cached
+            .as_ref()
+            .map(|(token, _)| token.clone())
+            .ok_or_else(|| HttpError::Other("inference token is unavailable".into()))?;
+        drop(cached);
+        Authentication::bearer(token.as_str())
             .authenticate(None)
             .await
     }
@@ -175,5 +300,63 @@ pub(crate) mod test_support {
                 crate::workload_auth::test_support::session(config, client)?,
             )),
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    #![allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )]
+    use super::*;
+
+    fn command(script: &str) -> CommandAuthentication {
+        CommandAuthentication::new(vec!["sh".into(), "-c".into(), script.into()]).unwrap()
+    }
+
+    fn runs(log: &std::path::Path) -> usize {
+        std::fs::read_to_string(log)
+            .unwrap_or_default()
+            .lines()
+            .count()
+    }
+
+    #[tokio::test]
+    async fn command_tokens_are_reused_briefly_and_refreshed_on_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("runs");
+        let auth = command(&format!(
+            "echo run >> '{}'; printf ' proxy-token\\n'",
+            log.display()
+        ));
+        let first = auth.authenticate(None).await.unwrap();
+        assert_eq!(first.headers()["authorization"], "Bearer proxy-token");
+        auth.authenticate(None).await.unwrap();
+        assert_eq!(runs(&log), 1, "a fresh token is reused");
+        auth.authenticate(Some(&first)).await.unwrap();
+        assert_eq!(runs(&log), 2, "a refusal asks the command again");
+    }
+
+    #[tokio::test]
+    async fn command_failures_never_echo_output() {
+        for script in [
+            "printf leaked-secret; exit 3",
+            "printf 'two words-secret'",
+            "printf ''",
+        ] {
+            let error = command(script)
+                .authenticate(None)
+                .await
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(error.contains("`sh`"), "{error}");
+            assert!(!error.contains("secret"), "{error}");
+        }
+        assert!(CommandAuthentication::new(vec![" ".into()]).is_err());
     }
 }

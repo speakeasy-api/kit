@@ -413,6 +413,12 @@ impl SelectableAdapter {
             config,
             None,
             self.openai_model_catalog.clone(),
+        )
+        .and_then(
+            |adapter| match self.inference.get(ProviderKind::OpenAiSubscription) {
+                Some(proxy) => adapter.with_proxy(&proxy.endpoint, proxy.authentication.clone()),
+                None => Ok(adapter),
+            },
         ) {
             Ok(adapter) => adapter,
             Err(_) => return DiscoveredModels::default(),
@@ -465,6 +471,13 @@ impl SelectableAdapter {
             |name| std::env::var(name),
         );
         providers.retain(|provider| self.inference.get(*provider).is_none());
+        if self
+            .inference
+            .get(ProviderKind::OpenAiSubscription)
+            .is_some()
+        {
+            providers.insert(0, ProviderKind::OpenAiSubscription);
+        }
         for provider in [ProviderKind::OpenRouter, ProviderKind::Speakeasy] {
             if self.inference.get(provider).is_some() {
                 providers.push(provider);
@@ -1158,6 +1171,15 @@ impl KitAdapter {
                 gemini_non_thinking,
             );
         };
+        if provider == ProviderKind::OpenAiSubscription {
+            let config =
+                SubscriptionConfig::new(model)?.with_credential_storage(credential_storage);
+            return OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
+                config, effort, catalog,
+            )?
+            .with_proxy(&instance.endpoint, instance.authentication.clone())
+            .map(Self::OpenAiSubscription);
+        }
         let mut config = OpenRouterConfig::new(instance.authentication.clone(), model)
             .with_base_url(&instance.endpoint);
         apply_openrouter_reasoning_effort(&mut config, effort);
@@ -2216,11 +2238,15 @@ async fn model_catalog_with_openai(
     inference: &super::inference::Instances,
     gemini_non_thinking: Option<&Arc<Mutex<GeminiThinkingCache>>>,
 ) -> Vec<ModelGroup> {
-    let available: Vec<_> =
+    let mut available: Vec<_> =
         available_catalog_providers(storage, openrouter_api_key, |name| std::env::var(name))
             .into_iter()
             .filter(|provider| inference.get(*provider).is_none())
             .collect();
+    // A subscription proxy lists its models like chatgpt.com does.
+    if inference.get(ProviderKind::OpenAiSubscription).is_some() {
+        available.insert(0, ProviderKind::OpenAiSubscription);
+    }
     let openrouter_available = available.contains(&ProviderKind::OpenRouter);
     let speakeasy_available = available.contains(&ProviderKind::Speakeasy);
     let openai_catalog = async {

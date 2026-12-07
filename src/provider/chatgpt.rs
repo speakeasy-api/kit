@@ -170,8 +170,26 @@ impl SubscriptionConfig {
     }
 }
 
+/// Where subscription requests go.
+#[derive(Clone)]
+enum Route {
+    /// chatgpt.com, with Kit's own OpenAI login.
+    Native,
+    /// A proxy that holds the ChatGPT accounts, such as agent machinery,
+    /// and chooses one for each request. Kit holds only the proxy's token,
+    /// so no ChatGPT account ID is sent and sessions bind to the proxy.
+    Proxy(Arc<Proxy>),
+}
+
+struct Proxy {
+    endpoint: String,
+    authentication: Authentication,
+    binding: auth::CredentialBinding,
+}
+
 #[derive(Clone)]
 pub struct OpenAiSubscriptionAdapter {
+    route: Route,
     config: SubscriptionConfig,
     reasoning_effort: Option<super::adapter::ReasoningEffort>,
     catalog_client: ModelCatalogClient,
@@ -213,6 +231,7 @@ impl OpenAiSubscriptionAdapter {
         };
         let responses_client = agentkit_http::Http::new(ChatGptRetryHintsClient(client));
         Ok(Self {
+            route: Route::Native,
             config,
             reasoning_effort,
             catalog_client,
@@ -232,9 +251,61 @@ impl OpenAiSubscriptionAdapter {
             .await
     }
 
+    /// Sends requests through a proxy at `endpoint` (its Responses URL)
+    /// instead of chatgpt.com. The model catalog is the sibling `models` URL.
+    pub(crate) fn with_proxy(
+        mut self,
+        endpoint: &str,
+        authentication: Authentication,
+    ) -> Result<Self, String> {
+        let models = endpoint
+            .strip_suffix("/responses")
+            .map(|base| format!("{base}/models"))
+            .ok_or("subscription proxy endpoint must end in /responses")?;
+        self.catalog_client.endpoint = models;
+        self.route = Route::Proxy(Arc::new(Proxy {
+            endpoint: endpoint.to_owned(),
+            authentication,
+            binding: auth::CredentialBinding {
+                account_id: format!("proxy:{endpoint}"),
+                generation: "proxy".into(),
+            },
+        }));
+        Ok(self)
+    }
+
+    async fn catalog_through_proxy(
+        &self,
+        proxy: &Proxy,
+        timeout: Duration,
+    ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
+        self.model_catalog
+            .get_or_try_init(&proxy.binding, || async {
+                let attempt =
+                    tokio::time::timeout(timeout, proxy.authentication.authenticate(None))
+                        .await
+                        .map_err(|_| {
+                            LoopError::Provider("model catalog authentication timed out".into())
+                        })?
+                        .map_err(|error| LoopError::Provider(error.to_string()))?;
+                self.catalog_client
+                    .fetch_with(attempt.headers().clone(), timeout)
+                    .await
+            })
+            .await
+    }
+
     /// Foreground lookup: bounded as a whole, including waiting on a background
     /// discovery that is already initializing the shared cache.
     pub(crate) async fn model_catalog(&self) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
+        if let Route::Proxy(proxy) = &self.route {
+            return tokio::time::timeout(
+                MODEL_CATALOG_AUTH_TIMEOUT,
+                self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT),
+            )
+            .await
+            .map_err(|_| LoopError::Provider("OpenAI model catalog lookup timed out".into()))?;
+        }
         tokio::time::timeout(MODEL_CATALOG_AUTH_TIMEOUT, async {
             let credentials = load_credentials(
                 self.config.credential_storage.clone(),
@@ -262,6 +333,28 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
             return Err(protocol("session ID is outside canonical bounds"));
         }
         let resilience = subscription_resilience();
+        if let Route::Proxy(proxy) = &self.route {
+            let authentication_binding = binding_string(&proxy.binding);
+            let authentication = Authentication::new(ProxyAuthenticationProvider {
+                inner: proxy.authentication.clone(),
+                binding: authentication_binding.clone(),
+            });
+            let config = subscription_responses_config(
+                &proxy.endpoint,
+                self.config.model.clone(),
+                authentication,
+                resilience,
+                self.reasoning_effort,
+            );
+            let inner = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone())
+                .start_session(session)
+                .await?;
+            return Ok(OpenAiSubscriptionSession {
+                inner,
+                context_window: ContextWindowDiscovery::start_proxy(self.clone(), proxy.clone()),
+                authentication_binding,
+            });
+        }
         let credentials = load_credentials(
             self.config.credential_storage.clone(),
             auth_timeout(&resilience),
@@ -277,6 +370,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
             timeout: auth_timeout(&resilience),
         });
         let config = subscription_responses_config(
+            ENDPOINT,
             self.config.model.clone(),
             authentication,
             resilience,
@@ -299,13 +393,14 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
 
 // Keep subscription transport policy private; other providers retain their defaults.
 fn subscription_responses_config(
+    endpoint: &str,
     model: String,
     authentication: Authentication,
     resilience: ResilienceConfig,
     reasoning_effort: Option<super::adapter::ReasoningEffort>,
 ) -> OpenAIResponsesConfig {
     let mut config = OpenAIResponsesConfig::chatgpt_private(model, authentication)
-        .with_endpoint(ENDPOINT)
+        .with_endpoint(endpoint)
         .with_transport(OpenAIResponsesTransport::Auto)
         .with_websocket_no_proxy(true)
         .with_originator("kit")
@@ -387,6 +482,36 @@ impl ContextWindowDiscovery {
                         }
                     }
                 }
+            }
+        });
+        Arc::new(Self { value, worker })
+    }
+}
+
+impl ContextWindowDiscovery {
+    /// The proxy holds the credentials, so retries only back off.
+    fn start_proxy(adapter: OpenAiSubscriptionAdapter, proxy: Arc<Proxy>) -> Arc<Self> {
+        let value = Arc::new(OnceLock::new());
+        let published = Arc::clone(&value);
+        let worker = tokio::spawn(async move {
+            let mut delay = MODEL_CATALOG_RETRY_DELAY;
+            loop {
+                match adapter
+                    .catalog_through_proxy(&proxy, MODEL_CATALOG_BACKGROUND_TIMEOUT)
+                    .await
+                {
+                    Ok(catalog) => {
+                        if let Some(&window) = catalog.context_windows.get(&adapter.config.model) {
+                            let _ = published.set(window);
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::debug!(%error, "context capacity discovery failed; retrying");
+                    }
+                }
+                tokio::time::sleep(delay).await;
+                delay = (delay * 2).min(MODEL_CATALOG_MAX_RETRY_DELAY);
             }
         });
         Arc::new(Self { value, worker })
@@ -868,6 +993,26 @@ impl AuthenticationProvider for OpenAiAuthenticationProvider {
     }
 }
 
+/// The proxy's own authentication, bound to the proxy so continuations made
+/// through it are not sent to chatgpt.com directly and vice versa.
+struct ProxyAuthenticationProvider {
+    inner: Authentication,
+    binding: String,
+}
+
+#[async_trait]
+impl AuthenticationProvider for ProxyAuthenticationProvider {
+    async fn authenticate(
+        &self,
+        previous: Option<&AuthenticationAttempt>,
+    ) -> Result<AuthenticationAttempt, HttpError> {
+        self.inner
+            .authenticate(previous)
+            .await
+            .map(|attempt| attempt.with_binding(self.binding.clone()))
+    }
+}
+
 fn auth_timeout(config: &ResilienceConfig) -> Duration {
     config
         .attempt_timeout
@@ -1092,20 +1237,37 @@ impl ModelCatalogClient {
         credentials: &auth::TokenRecord,
         timeout: Duration,
     ) -> Result<SubscriptionModelCatalog, LoopError> {
+        let mut headers = HeaderMap::new();
+        let bearer = Zeroizing::new(format!("Bearer {}", credentials.access_token()));
+        let mut authorization = HeaderValue::from_str(&bearer)
+            .map_err(|_| LoopError::Provider("OpenAI credential is not a valid header".into()))?;
+        authorization.set_sensitive(true);
+        headers.insert("authorization", authorization);
+        if let Some(account_id) = credentials.account_id() {
+            let account = HeaderValue::from_str(account_id).map_err(|_| {
+                LoopError::Provider("OpenAI credential account is not a valid header".into())
+            })?;
+            headers.insert("ChatGPT-Account-ID", account);
+        }
+        self.fetch_with(headers, timeout).await
+    }
+
+    async fn fetch_with(
+        &self,
+        authentication: HeaderMap,
+        timeout: Duration,
+    ) -> Result<SubscriptionModelCatalog, LoopError> {
         let endpoint = format!(
             "{}?client_version={MODEL_CATALOG_CLIENT_VERSION}",
             self.endpoint
         );
-        let mut request = self
+        let request = self
             .client
             .get(endpoint)
-            .bearer_auth(credentials.access_token())
+            .headers(authentication)
             .header("originator", "kit")
             .header("Accept", "application/json")
             .timeout(timeout);
-        if let Some(account_id) = credentials.account_id() {
-            request = request.header("ChatGPT-Account-ID", account_id);
-        }
         let response = request
             .send()
             .await

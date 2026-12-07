@@ -148,6 +148,11 @@ For deployed workloads with projected identity tokens, use
 [workload identity for inference](workload-inference.md) instead of local API-key
 or browser authentication.
 
+### ChatGPT subscription through a proxy
+
+To send `openai-subscription` traffic through a proxy that holds the ChatGPT
+accounts, see [ChatGPT subscription through a proxy](subscription-proxy.md).
+
 ### TypeSafe API key
 
 TypeSafe authentication is BYOK (bring your own key). Create a key at
