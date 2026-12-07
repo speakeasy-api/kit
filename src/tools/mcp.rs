@@ -29,6 +29,8 @@ mod credentials;
 )]
 mod initialization_fence_tests;
 mod machine;
+#[cfg(test)]
+mod machine_initialization_tests;
 mod refresh;
 #[cfg(test)]
 #[allow(
@@ -2807,6 +2809,19 @@ impl McpRuntime {
                     continue;
                 };
                 let staged = async {
+                    // Discover independent alias owners before refreshing the
+                    // representative: discovery must not consume a short-lived
+                    // token's lifetime. No persisted store or epoch is attached,
+                    // and slow metadata IO does not hold the store transaction.
+                    let prepared = futures_util::future::join_all(records.iter().skip(1).map(
+                        |(name, _)| async {
+                            (
+                                name.clone(),
+                                auth::prepare_restored_manager(&resource).await,
+                            )
+                        },
+                    ))
+                    .await;
                     let restored =
                         credentials::with_refresh_lock(&self.inner.credential_storage, async {
                             let Some((token, manager)) =
@@ -2829,22 +2844,13 @@ impl McpRuntime {
                     let Some((token, manager, snapshot, check_refresh_buffer)) = restored else {
                         return Ok(None);
                     };
-                    // Prepare only additional owners, outside the transaction.
-                    // No persisted store (and therefore no epoch) is attached yet.
-                    let mut prepared = Vec::with_capacity(records.len().saturating_sub(1));
-                    for (name, _) in records.iter().skip(1) {
-                        prepared.push((
-                            name.clone(),
-                            auth::prepare_restored_manager(&resource).await,
-                        ));
-                    }
                     let first_restore =
                         (first_name.clone(), Some(Ok(Some((token.clone(), manager)))));
                     let (restores, restaging_required) = if prepared.is_empty() {
                         (vec![first_restore], false)
                     } else {
                         credentials::with_refresh_lock(&self.inner.credential_storage, async {
-                            // Discovery may have outlived a clear or rotation.
+                            // A clear or rotation may follow representative restore.
                             // Never attach a new epoch to the representative's old
                             // token; even a later ABA must restage this whole group.
                             let current = auth::credential_snapshot(
@@ -3032,25 +3038,28 @@ impl McpRuntime {
         records: &[(String, ServerRecord)],
     ) -> StagedInitialization {
         let restore_started = machine::now();
-        let mut restores = Vec::with_capacity(records.len());
-        for (name, record) in records {
-            let credential_storage = &self.inner.credential_storage;
-            let restore = match record.url.as_deref() {
-                Some(resource_url)
-                    if !record.static_authorization
-                        && (credential_storage.is_persistent()
-                            || record
-                                .oauth
-                                .as_ref()
-                                .is_some_and(|config| config.machine().is_some())) =>
-                {
-                    let oauth = record.oauth.clone().unwrap_or_default();
-                    Some(auth::restore(resource_url, &oauth, credential_storage).await)
-                }
-                _ => None,
-            };
-            restores.push((name.clone(), restore));
-        }
+        // This stage is only used for the independent, nonpersistent partition.
+        // Interactive identities are restored serially under their credential fence.
+        let restores =
+            futures_util::future::join_all(records.iter().map(|(name, record)| async move {
+                let credential_storage = &self.inner.credential_storage;
+                let restore = match record.url.as_deref() {
+                    Some(resource_url)
+                        if !record.static_authorization
+                            && (credential_storage.is_persistent()
+                                || record
+                                    .oauth
+                                    .as_ref()
+                                    .is_some_and(|config| config.machine().is_some())) =>
+                    {
+                        let oauth = record.oauth.clone().unwrap_or_default();
+                        Some(auth::restore(resource_url, &oauth, credential_storage).await)
+                    }
+                    _ => None,
+                };
+                (name.clone(), restore)
+            }))
+            .await;
 
         StagedInitialization {
             restore_started,
