@@ -2944,8 +2944,13 @@ impl McpRuntime {
         if oauth.machine().is_some() || oauth.workload().is_some() {
             return Err(ToolError::InvalidInput("machine MCP authentication is managed by provisioned credentials, not interactive auth".into()));
         }
+        let identity = auth::interactive_identity(url, &oauth).map_err(ToolError::InvalidInput)?;
         let mut affected = Vec::new();
         for (other_name, other) in servers {
+            if other_name == name {
+                affected.push(other_name.clone());
+                continue;
+            }
             let other_oauth = other.oauth.clone().unwrap_or_default();
             if other.static_authorization
                 || other_oauth.machine().is_some()
@@ -2954,8 +2959,8 @@ impl McpRuntime {
                 continue;
             }
             if let Some(other_url) = other.url.as_deref()
-                && auth::same_identity(url, &oauth, other_url, &other_oauth)
-                    .map_err(ToolError::InvalidInput)?
+                && auth::interactive_identity(other_url, &other_oauth)
+                    .is_ok_and(|other_identity| other_identity == identity)
             {
                 affected.push(other_name.clone());
             }
@@ -2968,7 +2973,7 @@ impl McpRuntime {
     async fn clear_authentication(
         &self,
         name: &str,
-    ) -> Result<(Vec<String>, Vec<OwnedRwLockWriteGuard<()>>), ToolError> {
+    ) -> Result<(Vec<String>, Vec<OwnedRwLockWriteGuard<()>>, MetadataMap), ToolError> {
         let (affected, operations, _initialization) = loop {
             let affected = Self::authentication_group(name, &*self.inner.servers.read().await)?;
             let mut operations = Vec::with_capacity(affected.len());
@@ -2992,6 +2997,27 @@ impl McpRuntime {
             // Release all claims before retrying the newly published group.
         };
         let _setup = self.inner.auth_setup.lock().await;
+        // Retain discovery hints, never the old operation/request identity or
+        // replay lease. The alias writers and setup guard fence challenge writers.
+        let hints = self
+            .inner
+            .challenges
+            .lock()
+            .await
+            .get(name)
+            .map(|request| {
+                ["www_authenticate", "required_scope", "insufficient_scope"]
+                    .into_iter()
+                    .filter_map(|key| {
+                        request
+                            .challenge
+                            .get(key)
+                            .cloned()
+                            .map(|value| (key.into(), value))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let record = self.inner.servers.read().await[name].clone();
         let url = record
             .url
@@ -3012,7 +3038,7 @@ impl McpRuntime {
                     .await?;
             }
         }
-        Ok((affected, operations))
+        Ok((affected, operations, hints))
     }
 
     /// Caller holds sorted alias operation writers, initialization, and auth_setup.
@@ -3133,7 +3159,8 @@ impl McpRuntime {
                 "interactive MCP authentication requires the tui, serve, or acp command".into(),
             ));
         }
-        let (affected_servers, _operations) = if action == AuthAction::Authenticate {
+        let (affected_servers, _operations, discovery_hints) = if action == AuthAction::Authenticate
+        {
             let operation = self.operation_gate(name).await;
             let guard = tokio::time::timeout(CONNECT_TIMEOUT, operation.write_owned())
                 .await
@@ -3142,7 +3169,7 @@ impl McpRuntime {
                         "timed out waiting for an in-flight MCP operation on {name}"
                     ))
                 })?;
-            (Vec::new(), vec![guard])
+            (Vec::new(), vec![guard], MetadataMap::new())
         } else {
             self.clear_authentication(name).await?
         };
@@ -3232,11 +3259,19 @@ impl McpRuntime {
                         .await
                         .map(|_| ())
                 };
+                if connected.is_ok() && action == AuthAction::Reauthenticate {
+                    // The probe is discovery only. Do not publish anonymous tools
+                    // while setup/callback is pending or if either subsequently fails.
+                    // Disconnect removes the handle even if transport close fails.
+                    let _ = manager.disconnect_server(&McpServerId::new(name)).await;
+                }
                 publication.release_backend();
                 match connected {
                     Ok(()) if action == AuthAction::Reauthenticate => {
                         publication.complete();
-                        connect_auth_request(name)
+                        let mut request = connect_auth_request(name);
+                        request.challenge = discovery_hints;
+                        request
                     }
                     Ok(()) => {
                         self.commit_auth_state(

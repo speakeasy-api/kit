@@ -890,3 +890,336 @@ async fn initialization_lock_failure_does_not_block_static_or_connected_servers(
     .await
     .unwrap();
 }
+
+// Anonymous discovery succeeds. Only tools/call supplies OAuth discovery hints.
+async fn anonymous_oauth_peer(
+    metadata: bool,
+    nondefault_only: bool,
+) -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_base = base.clone();
+    let (calls, received) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut bytes = Vec::new();
+            let header_end = loop {
+                let mut chunk = [0; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break None;
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break Some(end + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let header = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+            let path = header.split_whitespace().nth(1).unwrap();
+            let length = header
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while bytes.len() < header_end + length {
+                let mut chunk = [0; 4096];
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0);
+                bytes.extend_from_slice(&chunk[..n]);
+            }
+            let (status, extra, body) = if path == "/mcp" && header.starts_with("POST ") {
+                let request: Value =
+                    serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+                let id = request.get("id");
+                match request["method"].as_str().unwrap() {
+                    "tools/call" => {
+                        calls.send(request).unwrap();
+                        ("401 Unauthorized", format!("WWW-Authenticate: Bearer resource_metadata=\"{server_base}/private-resource\", scope=\"private.read private.write\"\r\n"), String::new())
+                    }
+                    "server/discover" => ("200 OK", String::new(), json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"legacy peer"}}).to_string()),
+                    "initialize" => ("200 OK", String::new(), json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"anonymous-auth-peer","version":"1"}}}).to_string()),
+                    "tools/list" => ("200 OK", String::new(), json!({"jsonrpc":"2.0","id":id,"result":{"tools":[{"name":"private","description":"Private operation","inputSchema":{"type":"object"}}]}}).to_string()),
+                    _ if id.is_none() => ("202 Accepted", String::new(), String::new()),
+                    _ => ("200 OK", String::new(), json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"unsupported"}}).to_string()),
+                }
+            } else if path == "/mcp" {
+                ("405 Method Not Allowed", String::new(), String::new())
+            } else if path == "/token" {
+                (
+                    "200 OK",
+                    String::new(),
+                    json!({"access_token":"fresh-token","token_type":"Bearer","expires_in":3600})
+                        .to_string(),
+                )
+            } else if metadata
+                && (path == "/private-resource"
+                    || (!nondefault_only && path.contains("oauth-protected-resource")))
+            {
+                ("200 OK", String::new(), json!({"resource":format!("{server_base}/mcp"),"authorization_servers":[server_base]}).to_string())
+            } else if metadata && path.contains("oauth-authorization-server") {
+                ("200 OK", String::new(), json!({"issuer":server_base,"authorization_endpoint":format!("{server_base}/authorize"),"token_endpoint":format!("{server_base}/token"),"response_types_supported":["code"],"code_challenge_methods_supported":["S256"]}).to_string())
+            } else {
+                ("404 Not Found", String::new(), String::new())
+            };
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+        }
+    });
+    (base, received, task)
+}
+
+async fn anonymous_runtime(path: &Path, base: &str, invalid_other: bool) -> McpRuntime {
+    let mut config = json!({"mcpServers":{"remote":{"url":format!("{base}/mcp"),"auth":{"type":"oauth","clientId":"kit-client"}}}});
+    if invalid_other {
+        config["mcpServers"]["invalid"] = json!({"url":format!("{base}/unrelated"),"auth":{"type":"oauth","clientId":"invalid-client","dynamicRegistration":true}});
+    }
+    std::fs::write(path, config.to_string()).unwrap();
+    let runtime =
+        connect_with_initialization(Some(path), &[], true, CredentialStorage::Memory, false)
+            .await
+            .unwrap();
+    let names = if invalid_other {
+        vec!["remote".into(), "invalid".into()]
+    } else {
+        vec!["remote".into()]
+    };
+    runtime.initialize_servers(&names).await.unwrap();
+    assert!(
+        runtime
+            .inner
+            .manager
+            .lock()
+            .await
+            .connected_server(&McpServerId::new("remote"))
+            .is_some()
+    );
+    runtime
+}
+
+async fn assert_anonymous_probe_retired(runtime: &McpRuntime) {
+    assert!(
+        runtime
+            .inner
+            .manager
+            .lock()
+            .await
+            .connected_server(&McpServerId::new("remote"))
+            .is_none()
+    );
+    let found = runtime.search("private").await.unwrap();
+    assert!(
+        found["servers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|server| { server["tools"].as_array().is_none_or(Vec::is_empty) }),
+        "retired anonymous tools remain searchable: {found}"
+    );
+}
+
+#[tokio::test]
+async fn successful_anonymous_reauth_probe_is_retired_during_pending_and_after_callback_failure() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (base, _calls, server) = anonymous_oauth_peer(true, false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = anonymous_runtime(&directory.path().join("mcp.json"), &base, false).await;
+        let result = runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "pending");
+        assert_anonymous_probe_retired(&runtime).await;
+        let flow = runtime.inner.pending.lock().await["remote"].clone();
+        let authorization = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
+        let query = authorization.query_pairs().collect::<BTreeMap<_, _>>();
+        let mut callback = url::Url::parse(&query["redirect_uri"]).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("error", "access_denied")
+            .append_pair("state", &query["state"]);
+        let _ = reqwest::get(callback).await;
+        while !flow.abort.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(!runtime.inner.pending.lock().await.contains_key("remote"));
+        assert_anonymous_probe_retired(&runtime).await;
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn successful_anonymous_reauth_probe_is_retired_after_setup_failure() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (base, _calls, server) = anonymous_oauth_peer(false, false).await;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mcp.json");
+        let runtime = anonymous_runtime(&path, &base, false).await;
+        // OAuth setup cannot discover metadata from this peer, even though
+        // MCP connects anonymously and advertises tools.
+        let mut config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        config["mcpServers"]["remote"]["auth"] =
+            json!({"type":"oauth", "dynamicRegistration":true});
+        std::fs::write(&path, config.to_string()).unwrap();
+        runtime.reload_config().await.unwrap();
+        runtime
+            .initialize_servers(&["remote".into()])
+            .await
+            .unwrap();
+        assert!(
+            runtime
+                .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+                .await
+                .is_err()
+        );
+        assert!(!runtime.inner.pending.lock().await.contains_key("remote"));
+        assert_anonymous_probe_retired(&runtime).await;
+        server.abort();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn reset_ignores_unrelated_invalid_interactive_oauth_configuration() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        for action in [AuthAction::Clear, AuthAction::Reauthenticate] {
+            let (base, _calls, server) = anonymous_oauth_peer(true, false).await;
+            let directory = tempfile::tempdir().unwrap();
+            let runtime = anonymous_runtime(&directory.path().join("mcp.json"), &base, true).await;
+            let error = runtime.inner.servers.read().await["invalid"]
+                .status
+                .error()
+                .unwrap()
+                .to_string();
+            let invalid_error = runtime
+                .authorize_action("invalid", "session".into(), AuthAction::Clear)
+                .await
+                .unwrap_err();
+            assert!(
+                invalid_error.to_string().contains("dynamicRegistration"),
+                "{invalid_error}"
+            );
+            let result = runtime
+                .authorize_action("remote", "session".into(), action)
+                .await
+                .unwrap();
+            assert_eq!(result["affected_servers"], json!(["remote"]));
+            assert_eq!(
+                result["status"],
+                if action == AuthAction::Clear {
+                    "cleared"
+                } else {
+                    "pending"
+                }
+            );
+            assert_eq!(
+                runtime.inner.servers.read().await["invalid"].status.error(),
+                Some(error.as_str())
+            );
+            assert_anonymous_probe_retired(&runtime).await;
+            runtime
+                .authorize_action("remote", "session".into(), AuthAction::Clear)
+                .await
+                .unwrap();
+            server.abort();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn forced_reauth_retains_tool_discovery_hints_without_replaying_tool() {
+    use agentkit_core::{SessionId, TurnId};
+    use agentkit_tools_core::{AllowAllPermissions, ToolExecutionScope};
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (base, mut calls, server) = anonymous_oauth_peer(true, true).await;
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = anonymous_runtime(&directory.path().join("mcp.json"), &base, false).await;
+        let tool = McpTool::new(runtime.clone());
+        let scope = ToolExecutionScope {
+            executor: Arc::clone(&tool.executor),
+            session_id: SessionId::new("session"),
+            turn_id: TurnId::new("turn"),
+            permissions: Arc::new(AllowAllPermissions),
+            resources: Arc::new(()),
+            cancellation: None,
+        };
+        let context = scope.nested_context(MetadataMap::new());
+        let _ = tool
+            .invoke_outcome(
+                ToolRequest::new(
+                    "call",
+                    "tool",
+                    json!({"name":"mcp_remote_private","args":{"value":"never replay"}}),
+                    "session",
+                    "turn",
+                ),
+                &mut context.borrowed(),
+            )
+            .await;
+        let original = calls.recv().await.unwrap();
+        assert_eq!(original["params"]["arguments"]["value"], "never replay");
+        let challenge = runtime.inner.challenges.lock().await["remote"].clone();
+        assert!(matches!(
+            challenge.operation,
+            AuthOperation::McpToolCall { .. }
+        ));
+        assert!(
+            challenge.challenge["www_authenticate"]
+                .as_str()
+                .unwrap()
+                .contains("/private-resource")
+        );
+        let result = runtime
+            .authorize_action("remote", "session".into(), AuthAction::Reauthenticate)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "pending");
+        assert_anonymous_probe_retired(&runtime).await;
+        let fresh = runtime.inner.challenges.lock().await["remote"].clone();
+        assert!(matches!(fresh.operation, AuthOperation::McpConnect { .. }));
+        assert!(fresh.challenge.keys().all(|key| {
+            ["www_authenticate", "required_scope", "insufficient_scope"].contains(&key.as_str())
+        }));
+        let authorization = url::Url::parse(result["url"].as_str().unwrap()).unwrap();
+        let query = authorization.query_pairs().collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            query["scope"].split_whitespace().collect::<BTreeSet<_>>(),
+            BTreeSet::from(["private.read", "private.write"])
+        );
+        let flow = runtime.inner.pending.lock().await["remote"].clone();
+        let mut callback = url::Url::parse(&query["redirect_uri"]).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("code", "fresh-code")
+            .append_pair("state", &query["state"]);
+        let _ = reqwest::get(callback).await;
+        while !flow.abort.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(matches!(
+            runtime.inner.servers.read().await["remote"].status,
+            ServerStatus::Connected
+        ));
+        assert!(
+            calls.try_recv().is_err(),
+            "forced sign-in replayed the challenged tool"
+        );
+        server.abort();
+    })
+    .await
+    .unwrap();
+}

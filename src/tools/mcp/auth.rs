@@ -219,19 +219,23 @@ pub async fn validate(manager: &mut AuthorizationManager) -> Result<(), String> 
 
 /// Server names are not part of the persisted interactive credential identity.
 /// Use this before resetting one alias while other configured aliases still exist.
-pub(super) fn same_identity(
+pub(super) fn interactive_identity(resource_url: &str, config: &Config) -> Result<String, String> {
+    let Config::Oauth(config) = config else {
+        return Err("credential identity requires interactive OAuth".into());
+    };
+    config.validate()?;
+    credential_identity(resource_url, config)
+}
+
+#[cfg(test)]
+fn same_identity(
     resource_url: &str,
     config: &Config,
     other_resource_url: &str,
     other_config: &Config,
 ) -> Result<bool, String> {
-    let (Config::Oauth(config), Config::Oauth(other_config)) = (config, other_config) else {
-        return Ok(false);
-    };
-    config.validate()?;
-    other_config.validate()?;
-    Ok(credential_identity(resource_url, config)?
-        == credential_identity(other_resource_url, other_config)?)
+    Ok(interactive_identity(resource_url, config)?
+        == interactive_identity(other_resource_url, other_config)?)
 }
 
 pub async fn restore(
