@@ -4309,17 +4309,19 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_limits_decoded_json_to_two_mib() {
-        let mut body = br#"{"data":[{"id":"org/model"}]}"#.to_vec();
-        body.resize(super::MAX_MODELS_BYTES, b' ');
-        let response = axum::http::Response::new(body.clone()).into();
-        let catalog = super::read_model_catalog(response).await.unwrap();
-        assert_eq!(catalog.models, ["org/model"]);
-
-        body.push(b' ');
-        let response = axum::http::Response::new(body).into();
-        assert!(
-            matches!(super::read_model_catalog(response).await, Err(error) if error == "model catalog exceeds 2 MiB")
-        );
+        const MIB: usize = 1024 * 1024;
+        for extra in [0, 1] {
+            let mut first = br#"{"data":[{"id":"org/model"}]}"#.to_vec();
+            first.resize(MIB, b' ');
+            let chunks = [first, vec![b' '; MIB + extra]].map(Ok::<_, std::io::Error>);
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+            let result = super::read_model_catalog(axum::http::Response::new(body).into()).await;
+            if extra == 0 {
+                assert_eq!(result.unwrap().models, ["org/model"]);
+            } else {
+                assert!(matches!(result, Err(error) if error == "model catalog exceeds 2 MiB"));
+            }
+        }
     }
 
     #[test]
