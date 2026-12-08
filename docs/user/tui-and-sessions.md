@@ -71,7 +71,7 @@ Use the `artifact` tool to read spilled output, including memory-only artifacts;
 | `Command+C` | Copy the drag selection when the terminal forwards the shortcut |
 | Click a fenced code block | Copy its contents without the backticks or language label |
 
-`Command` and `Shift+Enter` require a terminal with the Kitty keyboard protocol, such as Ghostty, Kitty, WezTerm, or recent iTerm2. The control-key alternatives work without that protocol.
+`Command` and `Shift+Enter` require a terminal with the Kitty keyboard protocol, such as Ghostty, Kitty, WezTerm, or recent iTerm2. The control-key alternatives work without that protocol. On Unix, Kit detects keyboard support by default (`KIT_KEYBOARD_PROTOCOL=auto`). If the TUI pauses at startup because your terminal does not answer the keyboard query, set `KIT_KEYBOARD_PROTOCOL=legacy` to skip the query and use the control-key alternatives. Set `KIT_KEYBOARD_PROTOCOL=kitty` to skip the query and enable enhanced shortcuts only if your terminal and any multiplexer support the protocol.
 
 Drag over the transcript to select text within Kit. A press on the scrollbar scrolls instead: drag its thumb, or click the track to jump there. `Command+C` copies that selection when the terminal forwards the shortcut through the Kitty keyboard protocol; if the terminal intercepts it for native Copy, use `Ctrl+Y` instead. Selection copying rejoins wrapped lines and removes code-block gutters. Shift-drag uses the terminal's own selection instead. While text is selected, the footer shows `Ctrl+Y` to copy; after Kit receives a `Command+C` keypress, it shows `⌘C` instead. Keyboard-protocol support alone cannot establish whether the terminal forwards that specific shortcut.
 
