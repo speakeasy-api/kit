@@ -2719,11 +2719,14 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
     if cfg!(test) {
         return Err("model catalog discovery is disabled in unit tests".into());
     }
-    fetch_model_ids_http(url).await
+    fetch_model_ids_http(url, reqwest::Client::builder()).await
 }
 
-async fn fetch_model_ids_http(url: &str) -> Result<DiscoveredModels, String> {
-    let client = reqwest::Client::builder()
+async fn fetch_model_ids_http(
+    url: &str,
+    builder: reqwest::ClientBuilder,
+) -> Result<DiscoveredModels, String> {
+    let client = builder
         // Bound wire bytes even when another dependency enables reqwest's decoders.
         .no_gzip()
         .no_brotli()
@@ -4334,7 +4337,7 @@ mod tests {
 
     #[tokio::test]
     async fn model_catalog_negotiates_gzip_and_bounds_wire_bytes() {
-        use std::io::{BufRead, BufReader};
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let json = br#"{"data":[{"id":"org/model","context_length":1234}]}"#;
         for (encoding, oversized) in [("gzip", false), ("X-GZip", false), ("gzip", true)] {
@@ -4349,30 +4352,34 @@ mod tests {
             let body = encoder.finish().unwrap();
             assert_eq!(body.len() > super::MAX_MODELS_BYTES, oversized);
 
-            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
             let url = format!("http://{}/models", listener.local_addr().unwrap());
-            let server = std::thread::spawn(move || {
-                let (mut stream, _) = listener.accept().unwrap();
-                let headers: Vec<_> = BufReader::new(&stream)
-                    .lines()
-                    .map(Result::unwrap)
-                    .take_while(|line| !line.is_empty())
-                    .collect();
-                assert!(
-                    headers
-                        .iter()
-                        .any(|line| line.eq_ignore_ascii_case("accept-encoding: gzip"))
-                );
-                write!(
-                    stream,
+            let server = async {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut lines = BufReader::new(&mut stream).lines();
+                let mut accepts_gzip = false;
+                while let Some(line) = lines.next_line().await.unwrap() {
+                    if line.is_empty() {
+                        break;
+                    }
+                    accepts_gzip |= line.eq_ignore_ascii_case("accept-encoding: gzip");
+                }
+                assert!(accepts_gzip);
+                let headers = format!(
                     "HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\n\r\n",
                     body.len()
-                )
-                .unwrap();
-                stream.write_all(&body).unwrap();
-            });
-            let result = super::fetch_model_ids_http(&url).await;
-            server.join().unwrap();
+                );
+                stream.write_all(headers.as_bytes()).await.unwrap();
+                stream.write_all(&body).await.unwrap();
+            };
+            let request = super::fetch_model_ids_http(&url, reqwest::Client::builder().no_proxy());
+            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                tokio::join!(request, server)
+            })
+            .await
+            .expect("loopback catalog exchange timed out");
             if oversized {
                 assert!(matches!(result, Err(error) if error.contains("exceeds")));
             } else {
