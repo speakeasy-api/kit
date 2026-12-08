@@ -2719,7 +2719,16 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
     if cfg!(test) {
         return Err("model catalog discovery is disabled in unit tests".into());
     }
+    fetch_model_ids_http(url).await
+}
+
+async fn fetch_model_ids_http(url: &str) -> Result<DiscoveredModels, String> {
     let client = reqwest::Client::builder()
+        // Bound wire bytes even when another dependency enables reqwest's decoders.
+        .no_gzip()
+        .no_brotli()
+        .no_deflate()
+        .no_zstd()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -2738,7 +2747,10 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
     let gzip = response
         .headers()
         .get(reqwest::header::CONTENT_ENCODING)
-        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
+        .is_some_and(|value| {
+            let encoding = value.as_bytes();
+            encoding.eq_ignore_ascii_case(b"gzip") || encoding.eq_ignore_ascii_case(b"x-gzip")
+        });
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -4318,6 +4330,57 @@ mod tests {
             Some(OPENROUTER_MODELS_URL)
         );
         assert_eq!(catalog_models_url(Some("https://example.com/custom")), None);
+    }
+
+    #[tokio::test]
+    async fn model_catalog_negotiates_gzip_and_bounds_wire_bytes() {
+        use std::io::{BufRead, BufReader};
+
+        let json = br#"{"data":[{"id":"org/model","context_length":1234}]}"#;
+        for (encoding, oversized) in [("gzip", false), ("X-GZip", false), ("gzip", true)] {
+            let mut catalog = json.to_vec();
+            if oversized {
+                // Valid JSON exactly at the decoded limit, but over it on the wire.
+                catalog.resize(super::MAX_MODELS_BYTES, b' ');
+            }
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+            encoder.write_all(&catalog).unwrap();
+            let body = encoder.finish().unwrap();
+            assert_eq!(body.len() > super::MAX_MODELS_BYTES, oversized);
+
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let url = format!("http://{}/models", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let headers: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .collect();
+                assert!(
+                    headers
+                        .iter()
+                        .any(|line| line.eq_ignore_ascii_case("accept-encoding: gzip"))
+                );
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(&body).unwrap();
+            });
+            let result = super::fetch_model_ids_http(&url).await;
+            server.join().unwrap();
+            if oversized {
+                assert!(matches!(result, Err(error) if error.contains("exceeds")));
+            } else {
+                let catalog = result.unwrap();
+                assert_eq!(catalog.models, ["org/model"]);
+                assert_eq!(catalog.context_windows["org/model"], 1234);
+            }
+        }
     }
 
     #[test]
