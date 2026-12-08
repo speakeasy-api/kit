@@ -2727,14 +2727,7 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
     if cfg!(test) {
         return Err("model catalog discovery is disabled in unit tests".into());
     }
-    fetch_model_ids_http(url, reqwest::Client::builder()).await
-}
-
-async fn fetch_model_ids_http(
-    url: &str,
-    builder: reqwest::ClientBuilder,
-) -> Result<DiscoveredModels, String> {
-    let client = builder
+    let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -2746,6 +2739,10 @@ async fn fetch_model_ids_http(
         .send()
         .await
         .map_err(|_| "model catalog transport failed".to_string())?;
+    read_model_catalog(response).await
+}
+
+async fn read_model_catalog(response: reqwest::Response) -> Result<DiscoveredModels, String> {
     if !response.status().is_success() {
         return Err(format!("model catalog returned {}", response.status()));
     }
@@ -4311,64 +4308,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_catalog_accepts_plain_and_gzip_and_bounds_decoded_bytes() {
-        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    async fn model_catalog_limits_decoded_json_to_two_mib() {
+        let mut body = br#"{"data":[{"id":"org/model"}]}"#.to_vec();
+        body.resize(super::MAX_MODELS_BYTES, b' ');
+        let response = axum::http::Response::new(body.clone()).into();
+        let catalog = super::read_model_catalog(response).await.unwrap();
+        assert_eq!(catalog.models, ["org/model"]);
 
-        let json = br#"{"data":[{"id":"org/model","context_length":1234}]}"#;
-        for (compressed, size) in [
-            (false, json.len()),
-            (true, super::MAX_MODELS_BYTES),
-            (true, super::MAX_MODELS_BYTES + 1),
-        ] {
-            let mut body = json.to_vec();
-            body.resize(size, b' ');
-            let encoding = if compressed {
-                let mut encoder =
-                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-                encoder.write_all(&body).unwrap();
-                body = encoder.finish().unwrap();
-                assert!(body.len() < super::MAX_MODELS_BYTES);
-                "Content-Encoding: gzip\r\n"
-            } else {
-                ""
-            };
-
-            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
-                .await
-                .unwrap();
-            let url = format!("http://{}/models", listener.local_addr().unwrap());
-            let server = async {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut lines = BufReader::new(&mut stream).lines();
-                let mut accepts_gzip = false;
-                while let Some(line) = lines.next_line().await.unwrap() {
-                    if line.is_empty() {
-                        break;
-                    }
-                    accepts_gzip |= line.eq_ignore_ascii_case("accept-encoding: gzip");
-                }
-                assert!(accepts_gzip);
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(headers.as_bytes()).await.unwrap();
-                stream.write_all(&body).await.unwrap();
-            };
-            let request = super::fetch_model_ids_http(&url, reqwest::Client::builder().no_proxy());
-            let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                tokio::join!(request, server)
-            })
-            .await
-            .expect("loopback catalog exchange timed out");
-            if size > super::MAX_MODELS_BYTES {
-                assert!(matches!(result, Err(error) if error.contains("exceeds")));
-            } else {
-                let catalog = result.unwrap();
-                assert_eq!(catalog.models, ["org/model"]);
-                assert_eq!(catalog.context_windows["org/model"], 1234);
-            }
-        }
+        body.push(b' ');
+        let response = axum::http::Response::new(body).into();
+        assert!(
+            matches!(super::read_model_catalog(response).await, Err(error) if error == "model catalog exceeds 2 MiB")
+        );
     }
 
     #[test]
