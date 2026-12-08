@@ -67,6 +67,11 @@ build, not redistribution of the entire upstream source archive or its unused
 Windows tooling. Non-Linux builds continue to use CPAL. The existing dependency
 notice baseline limitation below still applies.
 
+## HTTP gzip decoding
+
+`async-compression` 0.4.46, `compression-codecs` 0.4.41, and `compression-core`
+0.4.33 share the MIT license reproduced in `third_party/licenses/ASYNC-COMPRESSION-MIT.txt`.
+
 ## Cargo dependency notice baseline
 
 The clipboard dependency audit and table above are intentionally limited to the

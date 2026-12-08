@@ -34,6 +34,8 @@ fn client(remote: &super::Remote) -> Result<BoundedHttpClient, Box<dyn std::erro
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::AUTHORIZATION, authorization);
     let http = reqwest::Client::builder()
+        // Keep ACP response limits on the original stream.
+        .no_gzip()
         .default_headers(headers)
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())

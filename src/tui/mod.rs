@@ -3686,14 +3686,26 @@ fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
 }
 
+fn use_keyboard_enhancement() -> bool {
+    #[cfg(unix)]
+    match std::env::var("KIT_KEYBOARD_PROTOCOL").as_deref() {
+        Ok("legacy") => return false,
+        Ok("kitty") => return true,
+        _ => {}
+    }
+    crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+}
+
 fn enable_tui_modes() {
     let mut stdout = std::io::stdout();
     let _ = execute!(stdout, EnableBracketedPaste, EnableMouseCapture);
-    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
-        let _ = execute!(
+    if use_keyboard_enhancement()
+        && execute!(
             stdout,
             PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
-        );
+        )
+        .is_ok()
+    {
         ENHANCED.store(true, Ordering::Relaxed);
     }
 }

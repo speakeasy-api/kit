@@ -36,8 +36,7 @@ impl Drop for TestChild {
 }
 
 fn read_into_composer() {
-    crossterm::terminal::enable_raw_mode().unwrap();
-    super::enable_tui_modes();
+    let (terminal, _images) = super::enter().unwrap();
     let mut app = App::new(
         "/tmp".into(),
         "provider".into(),
@@ -57,12 +56,15 @@ fn read_into_composer() {
         assert!(matches!(action, Action::None));
     }
     assert_eq!(app.editor.text(), expected);
-    assert!(event::poll(Duration::from_secs(3)).unwrap());
-    let Event::Key(shortcut) = event::read().unwrap() else {
-        panic!("expected Command+V");
-    };
-    assert!(super::clipboard_paste_key(shortcut));
-    crossterm::terminal::disable_raw_mode().unwrap();
+    if std::env::var("KIT_KEYBOARD_PROTOCOL").as_deref() != Ok("legacy") {
+        assert!(event::poll(Duration::from_secs(3)).unwrap());
+        let Event::Key(shortcut) = event::read().unwrap() else {
+            panic!("expected Command+V");
+        };
+        assert!(super::clipboard_paste_key(shortcut));
+    }
+    drop(terminal);
+    assert!(!crossterm::terminal::is_raw_mode_enabled().unwrap());
 }
 
 #[test]
@@ -74,6 +76,14 @@ fn negotiated_shifted_characters_reach_composer() {
         return;
     }
 
+    run_pty(true, None);
+    run_pty(false, None);
+    for mode in ["auto", "unknown", "legacy", "kitty"] {
+        run_pty(true, Some(mode));
+    }
+}
+
+fn run_pty(controlling_terminal: bool, mode: Option<&str>) {
     let (mut master_fd, mut slave_fd) = (-1, -1);
     // SAFETY: openpty initializes the two descriptors; optional arguments are null.
     assert_eq!(
@@ -100,12 +110,19 @@ fn negotiated_shifted_characters_reach_composer() {
         .stdin(Stdio::from(slave.try_clone().unwrap()))
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave));
+    if let Some(mode) = mode {
+        command.env("KIT_KEYBOARD_PROTOCOL", mode);
+    } else {
+        command.env_remove("KIT_KEYBOARD_PROTOCOL");
+    }
     // SAFETY: only async-signal-safe system calls run between fork and exec.
-    // A controlling terminal ensures crossterm's /dev/tty query reaches our PTY,
-    // never the developer's terminal (including when launched from a real TTY).
+    // Start detached from the developer’s terminal. Exercise both an assigned
+    // controlling terminal and a PTY supplied only on the standard streams.
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+        command.pre_exec(move || {
+            if libc::setsid() == -1
+                || (controlling_terminal && libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1)
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -115,8 +132,10 @@ fn negotiated_shifted_characters_reach_composer() {
     drop(command); // Close the parent's copies of the slave descriptors.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut output = String::new();
+    let mut answered_image_query = false;
     let mut answered_query = false;
     let mut sent_keys = false;
+    let negotiate = !matches!(mode, Some("kitty" | "legacy"));
     loop {
         assert!(Instant::now() < deadline, "PTY child timed out: {output:?}");
         let mut fd = libc::pollfd {
@@ -135,19 +154,32 @@ fn negotiated_shifted_characters_reach_composer() {
             }
             panic!("poll: {error}");
         }
+        let mut eof = false;
         if ready > 0 {
             let mut bytes = [0; 4096];
             match master.read(&mut bytes) {
+                Ok(0) => eof = true,
                 Ok(n) => output.push_str(&String::from_utf8_lossy(&bytes[..n])),
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 // Linux PTYs report EIO after the slave closes; macOS returns EOF.
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => eof = true,
                 Err(error) => panic!("read PTY: {error}"),
             }
         }
-        if !answered_query && output.contains("\x1b[?u\x1b[c") {
+        if !answered_image_query && output.contains("\x1b[5n") {
+            master.write_all(b"\x1b[0n").unwrap();
+            answered_image_query = true;
+        }
+        if negotiate && !answered_query && output.contains("\x1b[?u\x1b[c") {
+            // Model a keyboard reply later than the image probe's 150 ms budget.
+            // Assert decoded keys, not elapsed wall time.
+            std::thread::sleep(Duration::from_millis(200));
             master.write_all(b"\x1b[?0u\x1b[?1;2c").unwrap();
             answered_query = true;
+        }
+        if !sent_keys && mode == Some("legacy") && output.contains("\x1b[?2004h") {
+            master.write_all(b"A!?Bb").unwrap();
+            sent_keys = true;
         }
         if !sent_keys
             && let Some((_, push)) = output.split_once("\x1b[>")
@@ -169,12 +201,17 @@ fn negotiated_shifted_characters_reach_composer() {
             master.write_all(shortcut).unwrap();
             sent_keys = true;
         }
-        if let Some(status) = child.0.try_wait().unwrap() {
+        if eof {
+            let status = child.0.wait().unwrap();
             assert!(status.success(), "PTY child failed ({status}): {output:?}");
-            assert!(
-                answered_query && sent_keys,
-                "child skipped negotiation: {output:?}"
-            );
+            assert!(sent_keys);
+            assert_eq!(output.contains("\x1b[?u"), negotiate);
+            assert_eq!(answered_query, negotiate);
+            let enhanced = usize::from(mode != Some("legacy"));
+            assert_eq!(output.matches("\x1b[>").count(), enhanced);
+            assert_eq!(output.matches("\x1b[<1u").count(), enhanced);
+            assert!(output.contains("\x1b[?2004l"));
+            assert!(output.contains("\x1b[?1049l"));
             break;
         }
     }

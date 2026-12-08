@@ -1537,9 +1537,17 @@ impl ModelAdapter for KitAdapter {
                     cached_non_thinking,
                 )
                 .map_err(LoopError::InvalidState)?;
-                let inner = GeminiAdapter::new(provider_config)
-                    .map_err(|error| LoopError::InvalidState(error.to_string()))?
-                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                // Gemini counts transport bytes as well as decoded events.
+                let client = reqwest::Client::builder()
+                    .no_gzip()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|error| LoopError::InvalidState(error.to_string()))?;
+                let inner =
+                    GeminiAdapter::with_client(provider_config, agentkit_http::Http::new(client))
+                        .with_resilience(
+                            crate::request_budget::RequestBudget::current().resilience(),
+                        );
                 inner
                     .start_session(config)
                     .await
@@ -2731,9 +2739,14 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
         .send()
         .await
         .map_err(|_| "model catalog transport failed".to_string())?;
+    read_model_catalog(response).await
+}
+
+async fn read_model_catalog(response: reqwest::Response) -> Result<DiscoveredModels, String> {
     if !response.status().is_success() {
         return Err(format!("model catalog returned {}", response.status()));
     }
+    // Reqwest decodes the response as it streams; cap what we pass to JSON.
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -4292,6 +4305,23 @@ mod tests {
             Some(OPENROUTER_MODELS_URL)
         );
         assert_eq!(catalog_models_url(Some("https://example.com/custom")), None);
+    }
+
+    #[tokio::test]
+    async fn model_catalog_limits_decoded_json_to_two_mib() {
+        const MIB: usize = 1024 * 1024;
+        for extra in [0, 1] {
+            let mut first = br#"{"data":[{"id":"org/model"}]}"#.to_vec();
+            first.resize(MIB, b' ');
+            let chunks = [first, vec![b' '; MIB + extra]].map(Ok::<_, std::io::Error>);
+            let body = reqwest::Body::wrap_stream(futures_util::stream::iter(chunks));
+            let result = super::read_model_catalog(axum::http::Response::new(body).into()).await;
+            if extra == 0 {
+                assert_eq!(result.unwrap().models, ["org/model"]);
+            } else {
+                assert!(matches!(result, Err(error) if error == "model catalog exceeds 2 MiB"));
+            }
+        }
     }
 
     #[test]
