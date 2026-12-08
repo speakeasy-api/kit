@@ -2016,10 +2016,6 @@ impl McpRuntime {
         let catalog = manager.source();
         let (oauth_sessions, active_replays, healthy) = oauth;
         let plugin_source = reload.plugin_source.clone();
-        let reload_flight = plugin_source.as_ref().map_or_else(
-            || Arc::new(Semaphore::new(1)),
-            crate::plugins::PluginRuntime::reload_flight,
-        );
         Self {
             inner: Arc::new(Inner {
                 healthy,
@@ -2036,7 +2032,7 @@ impl McpRuntime {
                 credential_storage,
                 plugin_source,
                 reload: Mutex::new(reload),
-                reload_flight,
+                reload_flight: Arc::new(Semaphore::new(1)),
                 reload_epoch: AtomicU64::new(0),
                 initialization: Mutex::new(()),
                 auth_setup: Mutex::new(()),
@@ -2393,6 +2389,12 @@ impl McpRuntime {
                     state.plugin_source.clone(),
                 )
             };
+            // Admission is private to this runtime. Only the stage that can
+            // actually publish must stay ordered with sibling plugin stages.
+            let plugin_permit = match &plugin_source {
+                Some(source) => Some(source.reload_permit().await?),
+                None => None,
+            };
             let staged_plugins = match &plugin_source {
                 Some(source) => Some(source.stage(policy).await?),
                 None => None,
@@ -2485,6 +2487,8 @@ impl McpRuntime {
             }
             if let Some(gate) = blocked {
                 drop(operation_guards);
+                drop(staged_plugins);
+                drop(plugin_permit);
                 let waited = tokio::time::timeout(CONNECT_TIMEOUT, gate.write_owned())
                     .await
                     .map_err(|_| "timed out waiting for an in-flight MCP operation".to_string())?;
@@ -2588,6 +2592,7 @@ impl McpRuntime {
                 transaction.complete();
             }
             drop(generation_writer);
+            drop(plugin_permit);
             drop(initialization_guard);
             drop(operation_guards);
             drop(gates);
@@ -6710,6 +6715,93 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sibling_refresh_completes_while_private_replacement_waits() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let package = directory.path().join("new-plugin");
+        std::fs::create_dir(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"new-plugin"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("mcp.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"live":{"type":"streamable-http","url":"https://example.com/new"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(&config, "").unwrap();
+        let plugins = PluginRuntime::new(
+            config.clone(),
+            directory.path().to_path_buf(),
+            directory.path().join("cache"),
+            directory.path().join("data"),
+            ResolvedPlugins::default(),
+        );
+        let base = super::connect_dynamic(
+            None::<&Path>,
+            plugins.clone(),
+            true,
+            CredentialStorage::Memory,
+        )
+        .await
+        .unwrap();
+        let sibling = base
+            .with_session_servers(vec![], directory.path())
+            .await
+            .unwrap();
+        let first = base
+            .with_session_servers(vec![session_http_server("Bearer first")], directory.path())
+            .await
+            .unwrap();
+        let gate = first.operation_gate("remote").await;
+        let call = gate.read().await;
+        let fingerprint = first.inner.servers.read().await["remote"]
+            .fingerprint
+            .clone();
+        let update = {
+            let first = first.clone();
+            let cwd = directory.path().to_path_buf();
+            tokio::spawn(async move {
+                first
+                    .update_session_servers(vec![session_http_server("Bearer second")], &cwd)
+                    .await
+            })
+        };
+        // With a reader still active, Tokio refuses another reader only
+        // once the replacement's writer is queued.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while gate.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            std::fs::write(
+                &config,
+                format!(
+                    "[plugins.new]\nsource = 'path'\npath = '{}'\n",
+                    package.display()
+                ),
+            )
+            .unwrap();
+            sibling.refresh().await.unwrap();
+        })
+        .await
+        .expect("sibling reload stalled behind a private replacement");
+        assert_eq!(
+            first.inner.servers.read().await["remote"].fingerprint,
+            fingerprint
+        );
+        assert!(sibling.inner.servers.read().await.contains_key("live"));
+        drop(call);
+        update.await.unwrap().unwrap();
+        assert!(first.inner.servers.read().await.contains_key("live"));
+        assert_eq!(plugins.snapshot().mcp_plugins.len(), 1);
+        assert_ne!(
+            first.inner.servers.read().await["remote"].fingerprint,
+            fingerprint
+        );
+    }
+
+    #[tokio::test]
     async fn overlay_reload_rereads_changes_after_base_staging() {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
@@ -6779,7 +6871,7 @@ mod tests {
         // The base is past staging and cannot publish until the lease drops.
         // Even though the overlay has independent server gates and a backend,
         // it cannot enter this shared publication window.
-        assert!(overlay.inner.reload_flight.try_acquire().is_err());
+        assert!(futures_util::poll!(Box::pin(plugins.reload_permit())).is_pending());
         let second = overlay.reload_config();
         tokio::pin!(second);
         assert!(futures_util::poll!(&mut second).is_pending());
