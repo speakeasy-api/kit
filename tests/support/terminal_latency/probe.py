@@ -65,10 +65,9 @@ def agent():
 
 
 QUERIES = [
-    (b"\x1b[?u", b"\x1b[?0u"),
     (b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", b"\x1b_Gi=31;ENOTSUP\x1b\\"),
-    (b"\x1b[c", b"\x1b[?1;2c"),
     (b"\x1b[16t", b"\x1b[6;16;8t"), (b"\x1b[5n", b"\x1b[0n"),
+    (b"\x1b[?u", b"\x1b[?0u"), (b"\x1b[c", b"\x1b[?1;2c"),
     (b"\x1b[6n", b"\x1b[1;1R"),
 ]
 # Strip terminal commands before looking for the deliberately unique uppercase glyph.

@@ -161,16 +161,17 @@ impl Picker {
                 Err(error) => panic!("PTY read: {error}"),
             }
         }
-        // Reply in query order; DSR marks the end of capability negotiation.
+        // Answer terminal capability probes in addition to keyboard negotiation.
+        // Otherwise the image probe can consume a later keyboard response.
         for (query, reply) in [
-            ("\x1b[?u", "\x1b[?0u"),
             (
                 "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\",
                 "\x1b_Gi=31;ENOTSUP\x1b\\",
             ),
-            ("\x1b[c", "\x1b[?1;2c"),
             ("\x1b[16t", "\x1b[6;16;8t"),
             ("\x1b[5n", "\x1b[0n"),
+            ("\x1b[?u", "\x1b[?0u"),
+            ("\x1b[c", "\x1b[?1;2c"),
         ] {
             while self.queries.contains(query) {
                 self.master.write_all(reply.as_bytes()).unwrap();

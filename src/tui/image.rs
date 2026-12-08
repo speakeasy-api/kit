@@ -49,18 +49,15 @@ pub(super) struct ImageRuntime {
 }
 
 impl ImageRuntime {
-    pub fn detect() -> (Self, bool) {
-        let (picker, keyboard) = image_query::detect();
-        (
-            Self {
-                picker,
-                cache: HashMap::new(),
-                decoded_backing_bytes: 0,
-                clock: 0,
-                loader: None,
-            },
-            keyboard,
-        )
+    pub fn detect() -> Self {
+        let picker = image_query::detect();
+        Self {
+            picker,
+            cache: HashMap::new(),
+            decoded_backing_bytes: 0,
+            clock: 0,
+            loader: None,
+        }
     }
 
     pub fn enabled(&self) -> bool {

@@ -7,7 +7,7 @@ use ratatui_image::{
 #[cfg(unix)]
 use std::time::Duration;
 
-pub(super) fn detect() -> (Option<Picker>, bool) {
+pub(super) fn detect() -> Option<Picker> {
     // The caller owns raw mode throughout this synchronous input interval.
     // Construct before probing so tmux passthrough is enabled on first entry.
     // The temporary default is for setup only, never evidence of a known font.
@@ -38,23 +38,14 @@ pub(super) fn detect() -> (Option<Picker>, bool) {
     // ConPTY does not reliably return replies. Preserve native iTerm2 environment
     // hints when window-size metadata supplies a font size, without mode changes.
     // As with the original picker fallback, no known font means no native images.
-    #[cfg(unix)]
-    let keyboard = detected.keyboard;
-    #[cfg(not(unix))]
-    let keyboard = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
-    let Some(size) = detected.font_size.or(fallback) else {
-        return (None, keyboard);
-    };
+    let size = detected.font_size.or(fallback)?;
     if (size.width, size.height) != (initial_size.width, initial_size.height) {
         picker = picker_with_font_size(size);
     }
     if let Some(protocol) = detected.protocol {
         picker.set_protocol_type(protocol);
     }
-    (
-        (picker.protocol_type() != ProtocolType::Halfblocks).then_some(picker),
-        keyboard,
-    )
+    (picker.protocol_type() != ProtocolType::Halfblocks).then_some(picker)
 }
 
 #[allow(deprecated)] // Query constructors spawn an unjoinable stdin reader.
@@ -79,8 +70,6 @@ fn terminal_font_size() -> Option<FontSize> {
 const MAX_QUERY_BYTES: usize = 4096;
 #[derive(Default)]
 struct Detection {
-    #[cfg(unix)]
-    keyboard: bool,
     font_size: Option<FontSize>,
     protocol: Option<ProtocolType>,
 }
@@ -97,11 +86,7 @@ fn query(terminal: &std::fs::File, tmux: bool, blacklist: bool, timeout: Duratio
     let fd = terminal.as_raw_fd();
     let mut terminal = terminal;
     let mut detected = Detection::default();
-    // Query the immediate terminal's keyboard protocol (including inside tmux).
-    // Only the image probes use passthrough. Their final status reply terminates
-    // the batch whether the immediate terminal reports keyboard support or not.
-    let mut query = String::from("\x1b[?u");
-    query.push_str(&Parser::query(
+    let query = Parser::query(
         tmux,
         QueryStdioOptions {
             timeout,
@@ -112,7 +97,7 @@ fn query(terminal: &std::fs::File, tmux: bool, blacklist: bool, timeout: Duratio
             },
             ..QueryStdioOptions::default()
         },
-    ));
+    );
     let mut output = query.as_bytes();
     while !output.is_empty() && ready(fd, libc::POLLOUT, deadline) {
         match terminal.write(output) {
@@ -130,7 +115,6 @@ fn query(terminal: &std::fs::File, tmux: bool, blacklist: bool, timeout: Duratio
         return detected;
     }
     let mut parser = Parser::new();
-    let mut keyboard_prefix = 0;
     // Bound parser allocation/work even on malformed, unterminated replies or
     // perpetually readable input. The absolute monotonic deadline never resets.
     // One-byte reads stop exactly at DSR, leaving subsequent input untouched.
@@ -164,19 +148,6 @@ fn query(terminal: &std::fs::File, tmux: bool, blacklist: bool, timeout: Duratio
             }
             Err(_) => break,
         }
-        // Match exactly ESC [ ? <decimal flags> u. Ordinary CSI-u key reports,
-        // device attributes, and partial responses do not establish support.
-        keyboard_prefix = match (keyboard_prefix, byte[0]) {
-            (_, 0x1b) => 1,
-            (1, b'[') => 2,
-            (2, b'?') => 3,
-            (3 | 4, b'0'..=b'9') => 4,
-            (4, b'u') => {
-                detected.keyboard = true;
-                0
-            }
-            _ => 0,
-        };
         for response in parser.push(char::from(byte[0])) {
             match response {
                 Response::Status => return detected,

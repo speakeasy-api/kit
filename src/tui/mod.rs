@@ -3686,10 +3686,10 @@ fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
 }
 
-fn enable_tui_modes(keyboard_enhancement: bool) {
+fn enable_tui_modes() {
     let mut stdout = std::io::stdout();
     let _ = execute!(stdout, EnableBracketedPaste, EnableMouseCapture);
-    if keyboard_enhancement {
+    if crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false) {
         let _ = execute!(
             stdout,
             PushKeyboardEnhancementFlags(keyboard_enhancement_flags())
@@ -3797,10 +3797,11 @@ fn prepare_terminal(terminal: &mut TerminalSession) -> std::io::Result<image::Im
     let resumed = (|| {
         crossterm::terminal::enable_raw_mode()?;
         execute!(std::io::stdout(), EnterAlternateScreen)?;
-        // Capability detection owns input until the Unix query batch finishes.
-        // Only then may Events take over as the sole terminal reader.
-        let (images, keyboard) = image::ImageRuntime::detect();
-        enable_tui_modes(keyboard);
+        // Image and synchronous keyboard-enhancement capability queries are
+        // setup-only readers. Both must finish before Events acquires input;
+        // steady-state UI code consumes only its queue, never crossterm locks.
+        let images = image::ImageRuntime::detect();
+        enable_tui_modes();
         // Initial entry has fresh Ratatui buffers and a fresh alternate screen.
         // Only resume needs clear(): it also queries the cursor position, which
         // ordinary startup must not require the terminal to report.
@@ -3842,8 +3843,10 @@ static ENHANCED: AtomicBool = AtomicBool::new(false);
 
 /// Turns off the terminal modes the client switched on.
 ///
-/// Remember what was pushed so cleanup never waits for a capability reply
-/// from a torn-down or unresponsive terminal.
+/// What was pushed is remembered rather than asked about on the way out:
+/// `supports_keyboard_enhancement` queries the terminal and waits for the
+/// reply, which on a torn-down or unresponsive terminal stalls the restore
+/// before mouse reporting is ever turned back off.
 fn restore_modes() {
     let mut stdout = std::io::stdout();
     if ENHANCED.swap(false, Ordering::Relaxed) {

@@ -47,10 +47,9 @@ fn terminal_pair() -> (File, File) {
 fn native_replies_preserve_following_input() {
     let (mut master, mut slave) = terminal_pair();
     master
-        .write_all(b"\x1b[?17u\x1b[?64;4c\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t\x1b[0nX")
+        .write_all(b"\x1b[?64;4c\x1b_Gi=31;OK\x1b\\\x1b[6;20;10t\x1b[0nX")
         .unwrap();
     let result = query(&slave, false, false, Duration::from_millis(150));
-    assert!(result.keyboard);
     assert_eq!(result.protocol, Some(ProtocolType::Kitty));
     assert_eq!(
         result.font_size.map(|s| (s.width, s.height)),
@@ -59,19 +58,6 @@ fn native_replies_preserve_following_input() {
     let mut next = [0];
     assert_eq!(slave.read(&mut next).unwrap(), 1);
     assert_eq!(next, *b"X");
-}
-
-#[test]
-fn unsupported_keyboard_leaves_input_after_status_unread() {
-    let (mut master, mut slave) = terminal_pair();
-    master
-        .write_all(b"\x1b[?1;2c\x1b[97;2u\x1b[?u\x1b[0nZ")
-        .unwrap();
-    let result = query(&slave, false, false, Duration::from_millis(150));
-    assert!(!result.keyboard);
-    let mut key = [0];
-    slave.read_exact(&mut key).unwrap();
-    assert_eq!(key, *b"Z");
 }
 
 #[test]
@@ -94,12 +80,11 @@ fn sixel_and_blacklisted_protocols() {
 
 #[test]
 fn unanswered_and_partial_queries_release_input_without_mode_changes() {
-    for reply in [b"".as_slice(), b"\x1b[6;20;", b"\x1b[?1"] {
+    for reply in [b"".as_slice(), b"\x1b[6;20;"] {
         let (mut master, mut slave) = terminal_pair();
         master.write_all(reply).unwrap();
         let result = query(&slave, false, false, Duration::from_millis(5));
         assert_eq!(result.protocol, None);
-        assert!(!result.keyboard);
         assert!(result.font_size.is_none());
         // No detached reader remains to consume subsequent keystrokes.
         master.write_all(b"X").unwrap();
@@ -147,7 +132,7 @@ fn tmux_query_uses_passthrough_wrapping() {
     let mut bytes = [0; 512];
     let count = master.read(&mut bytes).unwrap();
     let output = &bytes[..count];
-    assert!(output.starts_with(b"\x1b[?u\x1bPtmux;"));
+    assert!(output.starts_with(b"\x1bPtmux;"));
     assert!(output.ends_with(b"\x1b\\"));
     assert!(output.windows(6).any(|part| part == b"\x1b\x1b[16t"));
 }
@@ -195,7 +180,7 @@ fn actual_detect_queries_controlling_terminal_and_enables_images() {
     const TEST: &str = "tui::image::image_query::tests::actual_detect_queries_controlling_terminal_and_enables_images";
     if std::env::var_os(CHILD).is_some() {
         crossterm::terminal::enable_raw_mode().unwrap();
-        let (result, _) = detect();
+        let result = detect();
         crossterm::terminal::disable_raw_mode().unwrap();
         let picker = result.expect("actual detect must negotiate native images");
         assert_eq!(picker.protocol_type(), ProtocolType::Kitty);

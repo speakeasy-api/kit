@@ -36,9 +36,7 @@ impl Drop for TestChild {
 }
 
 fn read_into_composer() {
-    crossterm::terminal::enable_raw_mode().unwrap();
-    let (_, keyboard) = super::image::ImageRuntime::detect();
-    super::enable_tui_modes(keyboard);
+    let (_terminal, _images) = super::enter().unwrap();
     let mut app = App::new(
         "/tmp".into(),
         "provider".into(),
@@ -63,7 +61,6 @@ fn read_into_composer() {
         panic!("expected Command+V");
     };
     assert!(super::clipboard_paste_key(shortcut));
-    crossterm::terminal::disable_raw_mode().unwrap();
 }
 
 #[test]
@@ -75,6 +72,11 @@ fn negotiated_shifted_characters_reach_composer() {
         return;
     }
 
+    run_pty(true);
+    run_pty(false);
+}
+
+fn run_pty(controlling_terminal: bool) {
     let (mut master_fd, mut slave_fd) = (-1, -1);
     // SAFETY: openpty initializes the two descriptors; optional arguments are null.
     assert_eq!(
@@ -102,11 +104,13 @@ fn negotiated_shifted_characters_reach_composer() {
         .stdout(Stdio::from(slave.try_clone().unwrap()))
         .stderr(Stdio::from(slave));
     // SAFETY: only async-signal-safe system calls run between fork and exec.
-    // A controlling terminal ensures crossterm's /dev/tty query reaches our PTY,
-    // never the developer's terminal (including when launched from a real TTY).
+    // Start detached from the developer’s terminal. Exercise both an assigned
+    // controlling terminal and a PTY supplied only on the standard streams.
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+        command.pre_exec(move || {
+            if libc::setsid() == -1
+                || (controlling_terminal && libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1)
+            {
                 return Err(std::io::Error::last_os_error());
             }
             Ok(())
@@ -116,6 +120,7 @@ fn negotiated_shifted_characters_reach_composer() {
     drop(command); // Close the parent's copies of the slave descriptors.
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut output = String::new();
+    let mut answered_image_query = false;
     let mut answered_query = false;
     let mut sent_keys = false;
     loop {
@@ -146,9 +151,15 @@ fn negotiated_shifted_characters_reach_composer() {
                 Err(error) => panic!("read PTY: {error}"),
             }
         }
-        if !answered_query && output.contains("\x1b[5n") {
-            assert!(output.contains("\x1b[?u"));
-            master.write_all(b"\x1b[?0u\x1b[?1;2c\x1b[0n").unwrap();
+        if !answered_image_query && output.contains("\x1b[5n") {
+            master.write_all(b"\x1b[0n").unwrap();
+            answered_image_query = true;
+        }
+        if !answered_query && output.contains("\x1b[?u\x1b[c") {
+            // Model a keyboard reply later than the image probe's 150 ms budget.
+            // Assert decoded keys, not elapsed wall time.
+            std::thread::sleep(Duration::from_millis(200));
+            master.write_all(b"\x1b[?0u\x1b[?1;2c").unwrap();
             answered_query = true;
         }
         if !sent_keys
