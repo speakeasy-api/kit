@@ -22,7 +22,6 @@ mod schema;
 pub use schema::ToolSchema;
 
 pub use crate::credentials::CredentialStorage;
-use crate::plugins::RemoteRefPolicy;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -204,18 +203,6 @@ struct ReloadState {
     plugins: BTreeMap<String, PreparedServer>,
     plugin_entries: BTreeMap<String, Vec<u8>>,
     plugin_source: Option<crate::plugins::PluginRuntime>,
-}
-
-struct ReloadStage {
-    staged_plugins: Option<crate::plugins::StagedPlugins>,
-    plugin_source: Option<crate::plugins::PluginRuntime>,
-    plugin_prepared: PreparedServers,
-    plugin_entries: ServerFingerprints,
-    next_sources: Vec<SourceState>,
-    prepared: PreparedServers,
-    entries: ServerFingerprints,
-    changed: BTreeSet<String>,
-    gates: Vec<Arc<RwLock<()>>>,
 }
 
 #[derive(Clone)]
@@ -2007,13 +1994,7 @@ impl McpRuntime {
     }
 
     async fn begin_backend_publication(&self) -> Result<BackendPublication<'_>, String> {
-        self.backend_publication(self.inner.manager.lock().await)
-    }
-
-    fn backend_publication<'a>(
-        &self,
-        manager: tokio::sync::MutexGuard<'a, McpServerManager>,
-    ) -> Result<BackendPublication<'a>, String> {
+        let manager = self.inner.manager.lock().await;
         self.ensure_healthy()?;
         Ok(BackendPublication {
             manager: Some(manager),
@@ -2308,8 +2289,8 @@ impl McpRuntime {
         self.reload_config().await
     }
 
-    pub(crate) async fn refresh_for_skills(&self, policy: RemoteRefPolicy) -> Result<(), String> {
-        self.reload_config_with_policy(None, policy).await
+    pub(crate) async fn refresh_for_skill_poll(&self) -> Result<(), String> {
+        self.reload_config_with_policy(None, false).await
     }
 
     /// Add or update submitted request-scoped servers, retaining omitted servers.
@@ -2337,35 +2318,19 @@ impl McpRuntime {
         &self,
         session_source: Option<ConfigSource>,
     ) -> Result<(), String> {
-        self.reload_config_with_policy(session_source, RemoteRefPolicy::Probe)
-            .await
+        self.reload_config_with_policy(session_source, true).await
     }
 
     async fn reload_config_with_policy(
         &self,
         session_source: Option<ConfigSource>,
-        policy: RemoteRefPolicy,
+        refresh_remote: bool,
     ) -> Result<(), String> {
         self.ensure_healthy()?;
-        let admit = async {
-            let permit = Arc::clone(&self.inner.reload_flight)
-                .acquire_owned()
-                .await
-                .map_err(|_| "MCP config reload coordinator closed".to_string())?;
-            // Before shared admission a cancelled caller withdraws from both queues.
-            Ok::<_, String>((permit, self.plugin_reload_permit().await?))
-        };
-        let (permit, plugin_permit) = if matches!(policy, RemoteRefPolicy::ReuseVerified) {
-            use futures_util::FutureExt;
-            // A background poll can scan workspace skills against the last published
-            // plugins rather than queueing behind a sibling's remote probe.
-            let Some(admission) = admit.now_or_never() else {
-                return Ok(());
-            };
-            admission?
-        } else {
-            admit.await?
-        };
+        let permit = Arc::clone(&self.inner.reload_flight)
+            .acquire_owned()
+            .await
+            .map_err(|_| "MCP config reload coordinator closed".to_string())?;
         let current = self.inner.reload_epoch.load(Ordering::Acquire);
         let runtime = self.clone();
         tokio::spawn(async move {
@@ -2375,7 +2340,7 @@ impl McpRuntime {
             // inputs but before that reload publishes.
             let _permit = permit;
             let result = runtime
-                .reload_config_inner_with_policy(session_source, policy, plugin_permit)
+                .reload_config_inner_with_policy(session_source, refresh_remote)
                 .await
                 .map_err(crate::plugins::bounded_diagnostic);
             runtime
@@ -2389,187 +2354,122 @@ impl McpRuntime {
         .map_err(|error| format!("MCP config reload task failed: {error}"))?
     }
 
-    async fn plugin_reload_permit(
-        &self,
-    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, String> {
-        match &self.inner.plugin_source {
-            Some(source) => Ok(Some(source.reload_permit().await?)),
-            None => Ok(None),
-        }
-    }
-
     #[cfg(test)]
     async fn reload_config_inner(
         &self,
         session_source: Option<ConfigSource>,
     ) -> Result<(), String> {
-        self.reload_config_inner_with_policy(
-            session_source,
-            RemoteRefPolicy::Probe,
-            self.plugin_reload_permit().await?,
-        )
-        .await
-    }
-
-    async fn stage_reload(
-        &self,
-        session_source: Option<&ConfigSource>,
-        policy: RemoteRefPolicy,
-    ) -> Result<ReloadStage, String> {
-        // Snapshot the published generation, then perform all config reads,
-        // downloads, and package resolution without holding runtime locks.
-        let (
-            current_sources,
-            current_entries,
-            current_plugins,
-            current_plugin_entries,
-            plugin_source,
-        ) = {
-            let state = self.inner.reload.lock().await;
-            (
-                state.sources.clone(),
-                state.entries.clone(),
-                state.plugins.clone(),
-                state.plugin_entries.clone(),
-                state.plugin_source.clone(),
-            )
-        };
-        let staged_plugins = match &plugin_source {
-            Some(source) => Some(source.stage(policy).await?),
-            None => None,
-        };
-        let (plugin_prepared, plugin_entries) = match &staged_plugins {
-            Some(staged) => {
-                let plugins = staged.resolved.mcp_plugins.clone();
-                tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
-                    .await
-                    .map_err(|error| error.to_string())??
-            }
-            None => (current_plugins, current_plugin_entries),
-        };
-        // The reload-flight permit covers this snapshot/merge through publication.
-        // Never merge at admission: concurrent disjoint batches must see the
-        // preceding publication. Keep retained source cwd values unchanged.
-        let submitted = match session_source {
-            Some(source) => {
-                let raw = read_source(source)
-                    .await?
-                    .ok_or("missing session MCP config")?;
-                let (prepared, _) =
-                    prepare_config(&raw, &source.path, source.default_stdio_cwd.as_deref())?;
-                validate_server_names(prepared.keys())?;
-                prepared.keys().cloned().collect::<BTreeSet<_>>()
-            }
-            None => BTreeSet::new(),
-        };
-        let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
-        for current in &current_sources {
-            let mut source = current.source.clone();
-            let mut raw = read_source(&source).await?;
-            if !submitted.is_empty() && source.session_bytes.is_some() {
-                let mut config: BTreeMap<String, BTreeMap<String, Value>> =
-                    serde_json::from_slice(raw.as_deref().ok_or("missing session MCP config")?)
-                        .map_err(|error| format!("invalid session MCP config: {error}"))?;
-                let servers = config
-                    .get_mut("mcpServers")
-                    .ok_or("missing session MCP servers")?;
-                servers.retain(|name, _| !submitted.contains(name));
-                if servers.is_empty() {
-                    continue;
-                }
-                let bytes = serde_json::to_vec(&config)
-                    .map_err(|error| format!("could not encode session MCP config: {error}"))?;
-                source.session_bytes = Some(Arc::from(bytes.clone()));
-                raw = Some(bytes);
-            }
-            next_sources.push(SourceState { source, raw });
-        }
-
-        if let Some(source) = session_source {
-            next_sources.push(SourceState {
-                source: source.clone(),
-                raw: read_source(source).await?,
-            });
-        }
-
-        // Configured, project, and explicit files retain their declared
-        // precedence over the newly staged plugin baseline.
-        let (prepared, entries) =
-            prepare_sources(&next_sources, &plugin_prepared, &plugin_entries)?;
-        validate_server_names(prepared.keys())?;
-        let changed = current_entries
-            .keys()
-            .chain(entries.keys())
-            .filter(|name| current_entries.get(*name) != entries.get(*name))
-            .cloned()
-            .collect::<BTreeSet<_>>();
-
-        let gates = if changed.is_empty() {
-            Vec::new()
-        } else {
-            let mut gates = Vec::with_capacity(changed.len());
-            for name in &changed {
-                gates.push(self.operation_gate(name).await);
-            }
-            gates
-        };
-        Ok(ReloadStage {
-            staged_plugins,
-            plugin_source,
-            plugin_prepared,
-            plugin_entries,
-            next_sources,
-            prepared,
-            entries,
-            changed,
-            gates,
-        })
+        self.reload_config_inner_with_policy(session_source, true)
+            .await
     }
 
     async fn reload_config_inner_with_policy(
         &self,
         session_source: Option<ConfigSource>,
-        policy: RemoteRefPolicy,
-        mut first_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+        refresh_remote: bool,
     ) -> Result<(), String> {
-        let mut retry_deadline = None;
-        let contention_error = || "timed out waiting for MCP reload contention".to_string();
         loop {
-            let (plugin_permit, stage) = if let Some(deadline) = retry_deadline {
-                let permit = tokio::time::timeout_at(deadline, self.plugin_reload_permit())
-                    .await
-                    .map_err(|_| contention_error())??;
-                let runtime = self.clone();
-                let session_source = session_source.clone();
-                // Staging may run blocking cache work. On timeout its task keeps
-                // shared admission through cleanup, but has no path to publication.
-                let staging = tokio::spawn(async move {
-                    let stage = runtime
-                        .stage_reload(session_source.as_ref(), policy)
-                        .await?;
-                    Ok::<_, String>((permit, stage))
-                });
-                tokio::time::timeout_at(deadline, staging)
-                    .await
-                    .map_err(|_| contention_error())?
-                    .map_err(|e| e.to_string())??
-            } else {
+            // Snapshot the published generation, then perform all config reads,
+            // downloads, and package resolution without holding runtime locks.
+            let (
+                current_sources,
+                current_entries,
+                current_plugins,
+                current_plugin_entries,
+                plugin_source,
+            ) = {
+                let state = self.inner.reload.lock().await;
                 (
-                    first_permit.take(),
-                    self.stage_reload(session_source.as_ref(), policy).await?,
+                    state.sources.clone(),
+                    state.entries.clone(),
+                    state.plugins.clone(),
+                    state.plugin_entries.clone(),
+                    state.plugin_source.clone(),
                 )
             };
-            let ReloadStage {
-                staged_plugins,
-                plugin_source,
-                plugin_prepared,
-                plugin_entries,
-                next_sources,
-                mut prepared,
-                entries,
-                changed,
-                gates,
-            } = stage;
+            let staged_plugins = match &plugin_source {
+                Some(source) => Some(if refresh_remote {
+                    source.stage().await?
+                } else {
+                    source.stage_for_poll().await?
+                }),
+                None => None,
+            };
+            let (plugin_prepared, plugin_entries) = match &staged_plugins {
+                Some(staged) => {
+                    let plugins = staged.resolved.mcp_plugins.clone();
+                    tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
+                        .await
+                        .map_err(|error| error.to_string())??
+                }
+                None => (current_plugins, current_plugin_entries),
+            };
+            // The reload-flight permit covers this snapshot/merge through publication.
+            // Never merge at admission: concurrent disjoint batches must see the
+            // preceding publication. Keep retained source cwd values unchanged.
+            let submitted = match &session_source {
+                Some(source) => {
+                    let raw = read_source(source)
+                        .await?
+                        .ok_or("missing session MCP config")?;
+                    let (prepared, _) =
+                        prepare_config(&raw, &source.path, source.default_stdio_cwd.as_deref())?;
+                    validate_server_names(prepared.keys())?;
+                    prepared.keys().cloned().collect::<BTreeSet<_>>()
+                }
+                None => BTreeSet::new(),
+            };
+            let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
+            for current in &current_sources {
+                let mut source = current.source.clone();
+                let mut raw = read_source(&source).await?;
+                if !submitted.is_empty() && source.session_bytes.is_some() {
+                    let mut config: BTreeMap<String, BTreeMap<String, Value>> =
+                        serde_json::from_slice(raw.as_deref().ok_or("missing session MCP config")?)
+                            .map_err(|error| format!("invalid session MCP config: {error}"))?;
+                    let servers = config
+                        .get_mut("mcpServers")
+                        .ok_or("missing session MCP servers")?;
+                    servers.retain(|name, _| !submitted.contains(name));
+                    if servers.is_empty() {
+                        continue;
+                    }
+                    let bytes = serde_json::to_vec(&config)
+                        .map_err(|error| format!("could not encode session MCP config: {error}"))?;
+                    source.session_bytes = Some(Arc::from(bytes.clone()));
+                    raw = Some(bytes);
+                }
+                next_sources.push(SourceState { source, raw });
+            }
+
+            if let Some(source) = &session_source {
+                next_sources.push(SourceState {
+                    source: source.clone(),
+                    raw: read_source(source).await?,
+                });
+            }
+
+            // Configured, project, and explicit files retain their declared
+            // precedence over the newly staged plugin baseline.
+            let (mut prepared, entries) =
+                prepare_sources(&next_sources, &plugin_prepared, &plugin_entries)?;
+            validate_server_names(prepared.keys())?;
+            let changed = current_entries
+                .keys()
+                .chain(entries.keys())
+                .filter(|name| current_entries.get(*name) != entries.get(*name))
+                .cloned()
+                .collect::<BTreeSet<_>>();
+
+            let gates = if changed.is_empty() {
+                Vec::new()
+            } else {
+                let mut gates = Vec::with_capacity(changed.len());
+                for name in &changed {
+                    gates.push(self.operation_gate(name).await);
+                }
+                gates
+            };
             let mut operation_guards = Vec::with_capacity(gates.len());
             let mut blocked = None;
             for gate in &gates {
@@ -2583,67 +2483,20 @@ impl McpRuntime {
             }
             if let Some(gate) = blocked {
                 drop(operation_guards);
-                drop(staged_plugins);
-                drop(plugin_permit);
-                let deadline = *retry_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + CONNECT_TIMEOUT);
-                let waited = tokio::time::timeout_at(deadline, gate.write_owned())
+                let waited = tokio::time::timeout(CONNECT_TIMEOUT, gate.write_owned())
                     .await
                     .map_err(|_| "timed out waiting for an in-flight MCP operation".to_string())?;
                 drop(waited);
                 continue;
             }
-            // Neither private lock may monopolize shared staging admission while
-            // initialization or a credential update connects to a server.
-            let (initialization_guard, mut backend_publication) = if changed.is_empty() {
-                (None, None)
-            } else if plugin_permit.is_none() {
-                // No sibling can depend on this private admission. Queue in lock
-                // order rather than discarding a granted mutex and racing for it again.
-                let deadline = *retry_deadline
-                    .get_or_insert_with(|| tokio::time::Instant::now() + CONNECT_TIMEOUT);
-                let locks = async {
-                    let initialization = self.inner.initialization.lock().await;
-                    Ok::<_, String>((
-                        Some(initialization),
-                        Some(self.begin_backend_publication().await?),
-                    ))
-                };
-                tokio::time::timeout_at(deadline, locks)
-                    .await
-                    .map_err(|_| contention_error())??
+            let mut initialization_guard = None;
+            if !changed.is_empty() {
+                initialization_guard = Some(self.inner.initialization.lock().await);
+            }
+            let mut backend_publication = if changed.is_empty() {
+                None
             } else {
-                let Ok(initialization) = self.inner.initialization.try_lock() else {
-                    drop(operation_guards);
-                    drop(staged_plugins);
-                    drop(plugin_permit);
-                    let deadline = *retry_deadline
-                        .get_or_insert_with(|| tokio::time::Instant::now() + CONNECT_TIMEOUT);
-                    drop(
-                        tokio::time::timeout_at(deadline, self.inner.initialization.lock())
-                            .await
-                            .map_err(|_| contention_error())?,
-                    );
-                    continue;
-                };
-                let Ok(manager) = self.inner.manager.try_lock() else {
-                    drop(initialization);
-                    drop(operation_guards);
-                    drop(staged_plugins);
-                    drop(plugin_permit);
-                    let deadline = *retry_deadline
-                        .get_or_insert_with(|| tokio::time::Instant::now() + CONNECT_TIMEOUT);
-                    drop(
-                        tokio::time::timeout_at(deadline, self.inner.manager.lock())
-                            .await
-                            .map_err(|_| contention_error())?,
-                    );
-                    continue;
-                };
-                (
-                    Some(initialization),
-                    Some(self.backend_publication(manager)?),
-                )
+                Some(self.begin_backend_publication().await?)
             };
             if let Some(transaction) = &mut backend_publication {
                 let manager = transaction.backend()?;
@@ -2665,14 +2518,9 @@ impl McpRuntime {
             // The generation writer only covers publication. Staging and MCP
             // manager initialization above may await without hiding the last
             // published skill and MCP generation from readers.
-            let generation_writer = match (&plugin_source, &staged_plugins) {
-                (Some(source), Some(staged))
-                    if !changed.is_empty()
-                        || !Arc::ptr_eq(&source.snapshot(), &staged.resolved) =>
-                {
-                    Some(source.generation_writer().await)
-                }
-                _ => None,
+            let generation_writer = match &plugin_source {
+                Some(source) => Some(source.generation_writer().await),
+                None => None,
             };
             if !changed.is_empty() {
                 let mut challenges = self.inner.challenges.lock().await;
@@ -2738,7 +2586,6 @@ impl McpRuntime {
                 transaction.complete();
             }
             drop(generation_writer);
-            drop(plugin_permit);
             drop(initialization_guard);
             drop(operation_guards);
             drop(gates);
@@ -3331,8 +3178,7 @@ impl McpRuntime {
         let finished = auth::finish(pending).await;
         let operation = self.operation_gate(&server).await;
         let _operation = operation.write().await;
-        // The operation writer excludes replacement of this server. Credential
-        // application must not hold the configuration snapshot lock across I/O.
+        let _reload = self.inner.reload.lock().await;
         let result = async {
             {
                 let registrations = self.inner.pending.lock().await;
@@ -5217,61 +5063,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn oauth_completion_leaves_config_snapshot_available() {
-        let runtime = super::empty();
-        let record = connected_oauth_record();
-        let fingerprint = record.fingerprint.clone();
-        runtime
-            .inner
-            .servers
-            .write()
-            .await
-            .insert("remote".into(), record);
-        let gate = runtime.operation_gate("remote").await;
-        let pending = pending_authorization().await;
-        let auth_url = url::Url::parse(&pending.url).unwrap();
-        let callback = auth_url
-            .query_pairs()
-            .find(|(key, _)| key == "redirect_uri")
-            .unwrap()
-            .1;
-        let mut callback = url::Url::parse(&callback).unwrap();
-        callback.set_query(Some("error=access_denied"));
-        runtime
-            .start_authorization(
-                "remote".into(),
-                fingerprint,
-                tool_auth_request(),
-                pending,
-                "session".into(),
-            )
-            .await
-            .unwrap();
-        let registrations = runtime.inner.pending.lock().await;
-        tokio::time::timeout(Duration::from_secs(2), async {
-            reqwest::Client::builder()
-                .no_proxy()
-                .build()
-                .unwrap()
-                .get(callback)
-                .send()
-                .await
-                .unwrap();
-            // The callback worker owns this server and is waiting to validate
-            // its registration. An unrelated refresh can still snapshot config.
-            while gate.try_read().is_ok() {
-                tokio::task::yield_now().await;
-            }
-            runtime.refresh().await.unwrap();
-        })
-        .await
-        .unwrap();
-        drop(registrations);
-        drop(gate.read().await);
-        assert!(runtime.inner.pending.lock().await.is_empty());
-    }
-
-    #[tokio::test]
     async fn authorization_registration_rejects_stale_generation_before_publication() {
         let runtime = super::empty();
         let mut record = connected_oauth_record();
@@ -6890,242 +6681,34 @@ mod tests {
         .unwrap();
 
         let initialization = runtime.inner.initialization.lock().await;
-        let reloading = runtime.reload_config();
-        tokio::pin!(reloading);
-        assert!(futures_util::poll!(&mut reloading).is_pending());
-        // The admitted worker releases shared staging when it reaches the
-        // held initialization lock, without blocking generation readers.
-        drop(
-            tokio::time::timeout(Duration::from_secs(2), plugins.reload_permit())
-                .await
-                .unwrap()
-                .unwrap(),
-        );
+        let gate = runtime.operation_gate("live").await;
+        let reloading = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.reload_config().await })
+        };
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if gate.clone().try_read_owned().is_err() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reload did not reach the initialization guard");
+
         let generation =
             tokio::time::timeout(Duration::from_millis(100), plugins.generation_lease())
                 .await
                 .expect("plugin generation reads were blocked by MCP initialization");
         drop(generation);
         drop(initialization);
-        reloading.await.unwrap();
+        reloading.await.unwrap().unwrap();
         assert_eq!(plugins.snapshot().mcp_plugins.len(), 1);
     }
 
-    enum PrivateBlocker {
-        Operation,
-        Initialization,
-        Manager,
-    }
-
     #[tokio::test]
-    async fn sibling_refresh_completes_while_private_replacement_waits() {
-        for blocker in [
-            PrivateBlocker::Operation,
-            PrivateBlocker::Initialization,
-            PrivateBlocker::Manager,
-        ] {
-            check_sibling_refresh(blocker).await;
-        }
-    }
-
-    async fn check_sibling_refresh(blocker: PrivateBlocker) {
-        let directory = tempfile::tempdir().unwrap();
-        let config = directory.path().join("config.toml");
-        let package = directory.path().join("new-plugin");
-        std::fs::create_dir(&package).unwrap();
-        std::fs::write(
-            package.join("plugin.json"),
-            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"new-plugin"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            package.join("mcp.json"),
-            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"live":{"type":"streamable-http","url":"https://example.com/new"}}}"#,
-        )
-        .unwrap();
-        std::fs::write(&config, "").unwrap();
-        let plugins = PluginRuntime::new(
-            config.clone(),
-            directory.path().to_path_buf(),
-            directory.path().join("cache"),
-            directory.path().join("data"),
-            ResolvedPlugins::default(),
-        );
-        let base = super::connect_dynamic(
-            None::<&Path>,
-            plugins.clone(),
-            true,
-            CredentialStorage::Memory,
-        )
-        .await
-        .unwrap();
-        let sibling = base
-            .with_session_servers(vec![], directory.path())
-            .await
-            .unwrap();
-        let first = base
-            .with_session_servers(vec![session_http_server("Bearer first")], directory.path())
-            .await
-            .unwrap();
-        let gate = first.operation_gate("remote").await;
-        let operation = if matches!(blocker, PrivateBlocker::Operation) {
-            Some(gate.read().await)
-        } else {
-            None
-        };
-        let initialization = if matches!(blocker, PrivateBlocker::Initialization) {
-            Some(first.inner.initialization.lock().await)
-        } else {
-            None
-        };
-        let manager = if matches!(blocker, PrivateBlocker::Manager) {
-            Some(first.inner.manager.lock().await)
-        } else {
-            None
-        };
-        let fingerprint = first.inner.servers.read().await["remote"]
-            .fingerprint
-            .clone();
-        let update = first
-            .update_session_servers(vec![session_http_server("Bearer second")], directory.path());
-        tokio::pin!(update);
-        assert!(futures_util::poll!(&mut update).is_pending());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            // The update has shared admission. Wait for it to relinquish its
-            // original stage before introducing a change only a retry can see.
-            let permit = plugins.reload_permit().await.unwrap();
-            std::fs::write(
-                &config,
-                format!(
-                    "[plugins.new]\nsource = 'path'\npath = '{}'\n",
-                    package.display()
-                ),
-            )
-            .unwrap();
-            drop(permit);
-            sibling.refresh().await.unwrap();
-        })
-        .await
-        .expect("sibling reload stalled behind a private replacement");
-        assert_eq!(
-            first.inner.servers.read().await["remote"].fingerprint,
-            fingerprint
-        );
-        assert!(sibling.inner.servers.read().await.contains_key("live"));
-        drop((operation, initialization, manager));
-        update.await.unwrap();
-        assert!(first.inner.servers.read().await.contains_key("live"));
-        assert_eq!(plugins.snapshot().mcp_plugins.len(), 1);
-        assert_ne!(
-            first.inner.servers.read().await["remote"].fingerprint,
-            fingerprint
-        );
-    }
-
-    #[tokio::test]
-    async fn manager_contention_expires_and_releases_reload_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        let plugins = PluginRuntime::new(
-            dir.path().join("config.toml"),
-            dir.path().to_owned(),
-            dir.path().join("cache"),
-            dir.path().join("data"),
-            ResolvedPlugins::default(),
-        );
-        let runtime = super::connect_dynamic(
-            None::<&Path>,
-            plugins.clone(),
-            true,
-            CredentialStorage::Memory,
-        )
-        .await
-        .unwrap();
-        let overlay = runtime
-            .with_session_servers(vec![session_http_server("Bearer first")], dir.path())
-            .await
-            .unwrap();
-        let manager = overlay.inner.manager.lock().await;
-        let update =
-            overlay.update_session_servers(vec![session_http_server("Bearer second")], dir.path());
-        tokio::pin!(update);
-        assert!(futures_util::poll!(&mut update).is_pending());
-        // Shared admission returns only after the worker has staged and yielded
-        // to the contended manager. Advance the clock while it is still held.
-        drop(plugins.reload_permit().await.unwrap());
-        tokio::time::pause();
-        tokio::time::advance(super::CONNECT_TIMEOUT).await;
-        let error = tokio::time::timeout(super::CONNECT_TIMEOUT, update)
-            .await
-            .unwrap()
-            .unwrap_err();
-        assert!(error.contains("reload contention"), "{error}");
-        tokio::time::resume();
-        drop(manager);
-        overlay.refresh().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn private_manager_wait_releases_operation_gates_at_deadline() {
-        let dir = tempfile::tempdir().unwrap();
-        let base = super::connect(None::<&Path>, &[], true, CredentialStorage::Memory)
-            .await
-            .unwrap();
-        let overlay = base
-            .with_session_servers(vec![session_http_server("Bearer first")], dir.path())
-            .await
-            .unwrap();
-        let manager = overlay.inner.manager.lock().await;
-        let gate = overlay.operation_gate("remote").await;
-        let update =
-            overlay.update_session_servers(vec![session_http_server("Bearer second")], dir.path());
-        tokio::pin!(update);
-        assert!(futures_util::poll!(&mut update).is_pending());
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while gate.try_read().is_ok() {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-        tokio::time::pause();
-        tokio::time::advance(super::CONNECT_TIMEOUT).await;
-        assert!(update.await.unwrap_err().contains("reload contention"));
-        assert!(gate.try_read().is_ok());
-        tokio::time::resume();
-        drop(manager);
-        overlay.refresh().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cancelled_refresh_withdraws_before_shared_admission() {
-        let dir = tempfile::tempdir().unwrap();
-        let plugins = PluginRuntime::new(
-            dir.path().join("config.toml"),
-            dir.path().to_owned(),
-            dir.path().join("cache"),
-            dir.path().join("data"),
-            ResolvedPlugins::default(),
-        );
-        let runtime = super::connect_dynamic(
-            None::<&Path>,
-            plugins.clone(),
-            true,
-            CredentialStorage::Memory,
-        )
-        .await
-        .unwrap();
-        let shared = plugins.reload_permit().await.unwrap();
-        let mut refresh = Box::pin(runtime.refresh());
-        assert!(futures_util::poll!(&mut refresh).is_pending());
-        drop(refresh);
-        assert!(runtime.inner.reload_flight.try_acquire().is_ok());
-        drop(shared);
-        runtime.refresh().await.unwrap();
-        assert_eq!(runtime.inner.reload_epoch.load(Ordering::Acquire), 1);
-    }
-
-    #[tokio::test]
-    async fn overlay_reload_rereads_changes_after_base_staging() {
+    async fn queued_reload_rereads_changes_that_arrived_during_the_prior_reload() {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
         let package = directory.path().join("plugin");
@@ -7151,10 +6734,6 @@ mod tests {
         )
         .await
         .unwrap();
-        let overlay = runtime
-            .with_session_servers(vec![], directory.path())
-            .await
-            .unwrap();
         let write_mcp = |url: &str| {
             std::fs::write(
                 package.join("mcp.json"),
@@ -7191,35 +6770,19 @@ mod tests {
         .await
         .expect("first reload did not reach plugin publication");
 
-        // The base is past staging and cannot publish until the lease drops.
-        // Even though the overlay has independent server gates and a backend,
-        // it cannot enter this shared publication window.
-        assert!(futures_util::poll!(Box::pin(plugins.reload_permit())).is_pending());
-        let second = overlay.reload_config();
-        tokio::pin!(second);
-        assert!(futures_util::poll!(&mut second).is_pending());
         write_mcp("https://example.com/second");
+        let second = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move { runtime.reload_config().await })
+        };
         drop(generation);
         first.await.unwrap().unwrap();
-        second.await.unwrap();
+        second.await.unwrap().unwrap();
 
         assert_eq!(
-            overlay.inner.servers.read().await["live"].url.as_deref(),
+            runtime.inner.servers.read().await["live"].url.as_deref(),
             Some("https://example.com/second")
         );
-        let (published, _) = super::prepare_plugins(&plugins.snapshot().mcp_plugins).unwrap();
-        assert_eq!(
-            published["live"].record.url.as_deref(),
-            Some("https://example.com/second")
-        );
-
-        let before = plugins.snapshot();
-        let _reader = plugins.generation_lease().await;
-        tokio::time::timeout(Duration::from_secs(2), overlay.refresh())
-            .await
-            .expect("unchanged refresh blocked on a generation reader")
-            .unwrap();
-        assert!(Arc::ptr_eq(&before, &plugins.snapshot()));
     }
 
     #[tokio::test]

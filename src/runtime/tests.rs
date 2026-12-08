@@ -1392,65 +1392,6 @@ fn project_skills_take_precedence_over_plugin_skills() {
     assert!(!catalog.contains("Plugin version."));
 }
 
-#[tokio::test(start_paused = true)]
-async fn offline_plugin_is_reused_only_for_an_immediate_first_session_catalog() {
-    let root = tempfile::tempdir().unwrap();
-    let plugins = crate::plugins::offline_git_plugin(root.path()).await;
-    let runtime = || async {
-        let runtime = Runtime::with_plugin_runtime(
-            Runtime::new(root.path(), "test-model").unwrap(),
-            Some(plugins.clone()),
-        )
-        .unwrap();
-        Runtime::with_mcp_config(
-            runtime,
-            None,
-            vec![],
-            false,
-            crate::tools::mcp::CredentialStorage::Memory,
-        )
-        .await
-        .unwrap()
-    };
-    let expect_offline = |result: Result<super::CurrentSkills, String>| {
-        let error = result
-            .err()
-            .expect("unavailable remote must reject a fresh scan");
-        assert!(error.contains("revision probe"), "{error}");
-    };
-    let immediate = runtime().await;
-    let delayed = runtime().await;
-    let catalog = || immediate.refresh_skills(super::SkillRefresh::SessionCatalog);
-
-    // Even the first catalog cannot reuse a different requested revision.
-    let config = root.path().join("config.toml");
-    let original = std::fs::read_to_string(&config).unwrap();
-    std::fs::write(&config, format!("{original}rev = 'other'\n")).unwrap();
-    expect_offline(catalog().await);
-    std::fs::write(&config, original).unwrap();
-    assert!(
-        catalog()
-            .await
-            .unwrap()
-            .skills
-            .iter()
-            .any(|skill| skill.name == "live")
-    );
-    expect_offline(immediate.current_skills().await);
-    expect_offline(catalog().await);
-
-    // Admit a reload, then queue the first catalog before the reload worker runs.
-    let preceding = delayed.mcp.refresh();
-    tokio::pin!(preceding);
-    assert!(futures_util::poll!(preceding.as_mut()).is_pending());
-    let queued = delayed.refresh_skills(super::SkillRefresh::SessionCatalog);
-    tokio::pin!(queued);
-    assert!(futures_util::poll!(queued.as_mut()).is_pending());
-    tokio::time::advance(Duration::from_secs(60)).await;
-    assert!(preceding.await.is_err());
-    expect_offline(queued.await);
-}
-
 #[tokio::test]
 async fn initially_empty_live_plugin_skill_tool_becomes_actionable_and_tracks_changes() {
     let root = tempfile::tempdir().unwrap();
@@ -1511,23 +1452,14 @@ async fn initially_empty_live_plugin_skill_tool_becomes_actionable_and_tracks_ch
         ),
     )
     .unwrap();
-    // Editing config between plugin load and the first session must be visible
-    // in its display catalog. The catalog pins this generation during setup.
-    let catalog = runtime
-        .refresh_skills(super::SkillRefresh::SessionCatalog)
-        .await
-        .unwrap();
+    let refreshed = runtime.current_skills().await.unwrap();
     assert!(
-        catalog
+        refreshed
             .skills
             .iter()
             .any(|skill| skill.name == "live-skill")
     );
-    let writer = plugins.generation_writer();
-    tokio::pin!(writer);
-    assert!(futures_util::poll!(&mut writer).is_pending());
-    drop(catalog);
-    drop(writer.await);
+    drop(refreshed);
     assert!(
         tool.current_spec()
             .unwrap()
@@ -1609,12 +1541,7 @@ async fn initially_empty_live_plugin_skill_tool_becomes_actionable_and_tracks_ch
     assert!(format!("{:?}", second.result.output).contains("second body"));
 
     std::fs::write(&config, "").unwrap();
-    let next_session = runtime
-        .refresh_skills(super::SkillRefresh::SessionCatalog)
-        .await
-        .unwrap();
-    assert!(!next_session.skills.iter().any(|s| s.name == "live-skill"));
-    drop(next_session);
+    drop(runtime.current_skills().await.unwrap());
     assert!(!compose.specs()[0].description.contains("live-skill"));
     assert!(
         tool.invoke(invoke("removed"), &mut owned.borrowed())

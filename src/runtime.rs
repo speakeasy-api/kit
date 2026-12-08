@@ -38,7 +38,6 @@ use tracing::Instrument as _;
 use crate::{
     acp_child::{AcpHarnesses, BUILTIN_HARNESS, ChildConfig},
     ahp::{HookedAdapter, HookedSession, PromptHookBuilder as _},
-    plugins::RemoteRefPolicy,
     provider::{
         ModelSelection, ProviderKind, ReasoningEffort, SelectableAdapter, SelectableSession,
     },
@@ -236,48 +235,6 @@ mod test_support {
         tokio::time::advance(interval).await;
         let refreshed = runtime.polled_skills().await.unwrap();
         assert!(cached_test_skill_body(&refreshed).contains("second body"));
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn expired_skill_poll_reads_local_changes_while_sibling_holds_plugin_admission() {
-        let root = tempfile::tempdir().unwrap();
-        write_cached_test_skill(root.path(), "first body");
-        let plugins = crate::plugins::PluginRuntime::load(
-            root.path().join("config.toml"),
-            root.path().to_owned(),
-            root.path().join("cache"),
-            root.path().join("data"),
-        )
-        .await
-        .unwrap();
-        let runtime = Runtime::with_plugin_runtime(
-            Runtime::new(root.path(), "test-model").unwrap(),
-            Some(plugins.clone()),
-        )
-        .unwrap();
-        let runtime = Runtime::with_mcp_sources(
-            runtime,
-            None,
-            None,
-            vec![],
-            false,
-            crate::credentials::CredentialStorage::Memory,
-        )
-        .await
-        .unwrap();
-        let initial = runtime.polled_skills().await.unwrap();
-        assert!(cached_test_skill_body(&initial).contains("first body"));
-
-        // An overlay holds this same permit while its remote probe is in flight.
-        let _probe = plugins.reload_permit().await.unwrap();
-        write_cached_test_skill(root.path(), "second body");
-        tokio::time::advance(runtime.skill_poll_interval()).await;
-        tokio::time::resume();
-        let polled = tokio::time::timeout(Duration::from_secs(5), runtime.polled_skills())
-            .await
-            .expect("a catalog poll must not queue behind a sibling probe")
-            .unwrap();
-        assert!(cached_test_skill_body(&polled).contains("second body"));
     }
 
     #[tokio::test(start_paused = true)]
@@ -1846,33 +1803,25 @@ impl Runtime {
         {
             return Ok(skills.clone());
         }
-        let current = self.scan_skills(RemoteRefPolicy::ReuseVerified).await?;
+        let current = self.scan_skills(false).await?;
         *cache = Some((tokio::time::Instant::now(), current.skills.clone()));
         Ok(current.skills)
     }
 
     pub(crate) async fn current_skills(&self) -> Result<CurrentSkills, String> {
-        self.refresh_skills(SkillRefresh::Prompt).await
-    }
-
-    async fn refresh_skills(&self, reason: SkillRefresh) -> Result<CurrentSkills, String> {
         let mut cache = self.skill_scan.lock().await;
-        // Plugin loading already verified mutable refs. Reuse them for the first
-        // session's display catalog, but always reread config and local sources.
-        // Prompts and subsequent sessions must see remote changes as well.
-        let policy = if matches!(reason, SkillRefresh::SessionCatalog) && cache.is_none() {
-            RemoteRefPolicy::FirstSessionCatalog
-        } else {
-            RemoteRefPolicy::Probe
-        };
-        let current = self.scan_skills(policy).await?;
+        let current = self.scan_skills(true).await?;
         *cache = Some((tokio::time::Instant::now(), current.skills.clone()));
         Ok(current)
     }
 
-    async fn scan_skills(&self, policy: RemoteRefPolicy) -> Result<CurrentSkills, String> {
+    async fn scan_skills(&self, refresh_remote: bool) -> Result<CurrentSkills, String> {
         if self.plugin_runtime.is_some() {
-            self.mcp.refresh_for_skills(policy).await?;
+            if refresh_remote {
+                self.mcp.refresh().await?;
+            } else {
+                self.mcp.refresh_for_skill_poll().await?;
+            }
         }
         let _generation = match &self.plugin_runtime {
             Some(plugins) => Some(plugins.generation_lease().await),
@@ -2593,10 +2542,7 @@ impl Runtime {
         })
         .map_err(AcpRuntimeError::Loop)?;
         let override_observer = opened.observer.clone();
-        let current_skills = self
-            .refresh_skills(SkillRefresh::SessionCatalog)
-            .await
-            .map_err(AcpRuntimeError::Loop)?;
+        let current_skills = self.current_skills().await.map_err(AcpRuntimeError::Loop)?;
         let skills = self.fresh_skills();
         let skill_catalog = current_skills.skills;
         let compactor = self
@@ -2734,11 +2680,6 @@ impl Runtime {
             self.root.display(),
         )
     }
-}
-
-enum SkillRefresh {
-    SessionCatalog,
-    Prompt,
 }
 
 pub(crate) struct CurrentSkills {
