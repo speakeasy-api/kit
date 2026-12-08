@@ -82,7 +82,7 @@ opentelemetry-otlp = { version = "=0.32.0", default-features = false, features =
 opentelemetry_sdk = { version = "=0.32.1", default-features = false, features = ["experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio", "trace"] }
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"], optional = true }
 ratatui-image = { version = "=11.1.0", default-features = false, features = ["crossterm"], optional = true }
-reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "form", "rustls", "stream"] }
+reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "form", "gzip", "rustls", "stream"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["auth", "auth-client-credentials-jwt", "client"] }
 rpassword = "=7.5.4"
 serde = { version = "=1.0.229", features = ["derive"] }

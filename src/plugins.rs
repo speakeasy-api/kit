@@ -3538,6 +3538,8 @@ fn parse_sha256(value: &str) -> Result<[u8; 32], String> {
 fn download(url: &Url) -> Result<Vec<u8>, String> {
     let allow_loopback_http = url.scheme() == "http";
     let client = reqwest::blocking::Client::builder()
+        // Verify the SHA-256 of the original archive bytes.
+        .no_gzip()
         .connect_timeout(Duration::from_secs(20))
         .timeout(Duration::from_secs(120))
         .redirect(reqwest::redirect::Policy::custom(move |attempt| {
@@ -3940,9 +3942,14 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut request = [0u8; 1024];
             let _ = stream.read(&mut request).unwrap();
+            let encoding = if body.starts_with(&[0x1f, 0x8b]) {
+                "Content-Encoding: gzip\r\n"
+            } else {
+                ""
+            };
             write!(
                 stream,
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             )
             .unwrap();
@@ -6363,7 +6370,11 @@ mod tests {
 
     #[test]
     fn archive_resolution_checks_sha_and_reuses_cache() {
-        let bytes = tar_with_file("plugin/plugin.json", MANIFEST.as_bytes());
+        let mut archive = flate2::write::GzEncoder::new(Vec::new(), Default::default());
+        archive
+            .write_all(&tar_with_file("plugin/plugin.json", MANIFEST.as_bytes()))
+            .unwrap();
+        let bytes = archive.finish().unwrap();
         let digest = sha256_hex(&bytes);
         let cache = tempfile::tempdir().unwrap();
         let (url, server) = serve_once(bytes.clone());

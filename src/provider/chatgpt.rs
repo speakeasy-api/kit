@@ -219,6 +219,8 @@ impl OpenAiSubscriptionAdapter {
         model_catalog: SubscriptionModelCatalogCache,
     ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
+            // The Responses transport accounts for wire bytes before parsing SSE.
+            .no_gzip()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(10))

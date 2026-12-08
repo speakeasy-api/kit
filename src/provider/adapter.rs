@@ -1537,9 +1537,17 @@ impl ModelAdapter for KitAdapter {
                     cached_non_thinking,
                 )
                 .map_err(LoopError::InvalidState)?;
-                let inner = GeminiAdapter::new(provider_config)
-                    .map_err(|error| LoopError::InvalidState(error.to_string()))?
-                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                // Gemini counts transport bytes as well as decoded events.
+                let client = reqwest::Client::builder()
+                    .no_gzip()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .build()
+                    .map_err(|error| LoopError::InvalidState(error.to_string()))?;
+                let inner =
+                    GeminiAdapter::with_client(provider_config, agentkit_http::Http::new(client))
+                        .with_resilience(
+                            crate::request_budget::RequestBudget::current().resilience(),
+                        );
                 inner
                     .start_session(config)
                     .await
@@ -2727,11 +2735,6 @@ async fn fetch_model_ids_http(
     builder: reqwest::ClientBuilder,
 ) -> Result<DiscoveredModels, String> {
     let client = builder
-        // Bound wire bytes even when another dependency enables reqwest's decoders.
-        .no_gzip()
-        .no_brotli()
-        .no_deflate()
-        .no_zstd()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))
         .timeout(Duration::from_secs(10))
@@ -2740,20 +2743,13 @@ async fn fetch_model_ids_http(
         .map_err(|_| "could not build model catalog client".to_string())?;
     let response = client
         .get(url)
-        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         .send()
         .await
         .map_err(|_| "model catalog transport failed".to_string())?;
     if !response.status().is_success() {
         return Err(format!("model catalog returned {}", response.status()));
     }
-    let gzip = response
-        .headers()
-        .get(reqwest::header::CONTENT_ENCODING)
-        .is_some_and(|value| {
-            let encoding = value.as_bytes();
-            encoding.eq_ignore_ascii_case(b"gzip") || encoding.eq_ignore_ascii_case(b"x-gzip")
-        });
+    // Reqwest decodes the response as it streams; cap what we pass to JSON.
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -2763,27 +2759,6 @@ async fn fetch_model_ids_http(
         }
         body.extend_from_slice(&chunk);
     }
-    decode_model_catalog(body, gzip)
-}
-
-fn decode_model_catalog(body: Vec<u8>, gzip: bool) -> Result<DiscoveredModels, String> {
-    use std::io::Read as _;
-
-    // Bound decompressed data as well as the wire payload. Custom endpoints
-    // that ignore Accept-Encoding keep the original uncompressed path.
-    let body = if gzip {
-        let mut decoded = Vec::new();
-        flate2::read::MultiGzDecoder::new(body.as_slice())
-            .take(MAX_MODELS_BYTES as u64 + 1)
-            .read_to_end(&mut decoded)
-            .map_err(|_| "model catalog gzip decoding failed".to_string())?;
-        if decoded.len() > MAX_MODELS_BYTES {
-            return Err("model catalog exceeds 2 MiB".into());
-        }
-        decoded
-    } else {
-        body
-    };
     let value: Value =
         serde_json::from_slice(&body).map_err(|_| "model catalog is not valid JSON".to_string())?;
     parse_discovered_models(&value)
@@ -4336,21 +4311,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn model_catalog_negotiates_gzip_and_bounds_wire_bytes() {
+    async fn model_catalog_accepts_plain_and_gzip_and_bounds_decoded_bytes() {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
         let json = br#"{"data":[{"id":"org/model","context_length":1234}]}"#;
-        for (encoding, oversized) in [("gzip", false), ("X-GZip", false), ("gzip", true)] {
-            let mut catalog = json.to_vec();
-            if oversized {
-                // Valid JSON exactly at the decoded limit, but over it on the wire.
-                catalog.resize(super::MAX_MODELS_BYTES, b' ');
-            }
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
-            encoder.write_all(&catalog).unwrap();
-            let body = encoder.finish().unwrap();
-            assert_eq!(body.len() > super::MAX_MODELS_BYTES, oversized);
+        for (compressed, size) in [
+            (false, json.len()),
+            (true, super::MAX_MODELS_BYTES),
+            (true, super::MAX_MODELS_BYTES + 1),
+        ] {
+            let mut body = json.to_vec();
+            body.resize(size, b' ');
+            let encoding = if compressed {
+                let mut encoder =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                encoder.write_all(&body).unwrap();
+                body = encoder.finish().unwrap();
+                assert!(body.len() < super::MAX_MODELS_BYTES);
+                "Content-Encoding: gzip\r\n"
+            } else {
+                ""
+            };
 
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
                 .await
@@ -4368,7 +4349,7 @@ mod tests {
                 }
                 assert!(accepts_gzip);
                 let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Encoding: {encoding}\r\nContent-Length: {}\r\n\r\n",
+                    "HTTP/1.1 200 OK\r\n{encoding}Content-Length: {}\r\n\r\n",
                     body.len()
                 );
                 stream.write_all(headers.as_bytes()).await.unwrap();
@@ -4380,7 +4361,7 @@ mod tests {
             })
             .await
             .expect("loopback catalog exchange timed out");
-            if oversized {
+            if size > super::MAX_MODELS_BYTES {
                 assert!(matches!(result, Err(error) if error.contains("exceeds")));
             } else {
                 let catalog = result.unwrap();
@@ -4388,28 +4369,6 @@ mod tests {
                 assert_eq!(catalog.context_windows["org/model"], 1234);
             }
         }
-    }
-
-    #[test]
-    fn model_catalog_supports_plain_and_bounded_gzip_responses() {
-        use std::io::Write as _;
-        let gzip = |data: &[u8]| {
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-            encoder.write_all(data).unwrap();
-            encoder.finish().unwrap()
-        };
-        let body = br#"{"data":[{"id":"org/model","context_length":1234}]}"#;
-        for (bytes, compressed) in [(body.to_vec(), false), (gzip(body), true)] {
-            let parsed = super::decode_model_catalog(bytes, compressed).unwrap();
-            assert_eq!(parsed.models, ["org/model"]);
-            assert_eq!(parsed.context_windows.get("org/model"), Some(&1234));
-        }
-        assert!(super::decode_model_catalog(body.to_vec(), true).is_err());
-        let oversized = gzip(&vec![0; super::MAX_MODELS_BYTES + 1]);
-        assert!(
-            matches!(super::decode_model_catalog(oversized, true), Err(error) if error.contains("exceeds"))
-        );
     }
 
     #[test]
