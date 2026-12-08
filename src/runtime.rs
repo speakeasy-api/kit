@@ -239,6 +239,48 @@ mod test_support {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn expired_skill_poll_reads_local_changes_while_sibling_holds_plugin_admission() {
+        let root = tempfile::tempdir().unwrap();
+        write_cached_test_skill(root.path(), "first body");
+        let plugins = crate::plugins::PluginRuntime::load(
+            root.path().join("config.toml"),
+            root.path().to_owned(),
+            root.path().join("cache"),
+            root.path().join("data"),
+        )
+        .await
+        .unwrap();
+        let runtime = Runtime::with_plugin_runtime(
+            Runtime::new(root.path(), "test-model").unwrap(),
+            Some(plugins.clone()),
+        )
+        .unwrap();
+        let runtime = Runtime::with_mcp_sources(
+            runtime,
+            None,
+            None,
+            vec![],
+            false,
+            crate::credentials::CredentialStorage::Memory,
+        )
+        .await
+        .unwrap();
+        let initial = runtime.polled_skills().await.unwrap();
+        assert!(cached_test_skill_body(&initial).contains("first body"));
+
+        // An overlay holds this same permit while its remote probe is in flight.
+        let _probe = plugins.reload_permit().await.unwrap();
+        write_cached_test_skill(root.path(), "second body");
+        tokio::time::advance(runtime.skill_poll_interval()).await;
+        tokio::time::resume();
+        let polled = tokio::time::timeout(Duration::from_secs(5), runtime.polled_skills())
+            .await
+            .expect("a catalog poll must not queue behind a sibling probe")
+            .unwrap();
+        assert!(cached_test_skill_body(&polled).contains("second body"));
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn cancelled_skill_scan_preserves_snapshot_and_releases_scan_gate() {
         let root = tempfile::tempdir().unwrap();
         write_cached_test_skill(root.path(), "first body");
