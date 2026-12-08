@@ -128,6 +128,7 @@ struct PluginRuntimeInner {
     skill_cache_root: PathBuf,
     data_root: PathBuf,
     published: RwLock<PublishedPlugins>,
+    reload_flight: Arc<tokio::sync::Semaphore>,
     generation_barrier: Arc<tokio::sync::RwLock<()>>,
 }
 
@@ -353,6 +354,7 @@ impl PluginRuntime {
                     resolved: Arc::new(initial),
                     source_fingerprint: None,
                 }),
+                reload_flight: Arc::new(tokio::sync::Semaphore::new(1)),
                 generation_barrier: Arc::new(tokio::sync::RwLock::new(())),
             }),
         }
@@ -408,6 +410,13 @@ impl PluginRuntime {
         stage_with_skill_cache(&self.inner, &configs, self.published(), runner, policy)
             .await
             .map_err(bounded_diagnostic)
+    }
+
+    // Every MCP runtime publishing to this source must serialize from before
+    // staging through publication, including its own backend updates. Readers
+    // only need the generation barrier and never acquire the reload permit.
+    pub(crate) fn reload_flight(&self) -> Arc<tokio::sync::Semaphore> {
+        self.inner.reload_flight.clone()
     }
 
     pub(crate) async fn generation_lease(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {

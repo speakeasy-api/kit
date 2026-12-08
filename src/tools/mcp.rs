@@ -2016,6 +2016,10 @@ impl McpRuntime {
         let catalog = manager.source();
         let (oauth_sessions, active_replays, healthy) = oauth;
         let plugin_source = reload.plugin_source.clone();
+        let reload_flight = plugin_source.as_ref().map_or_else(
+            || Arc::new(Semaphore::new(1)),
+            crate::plugins::PluginRuntime::reload_flight,
+        );
         Self {
             inner: Arc::new(Inner {
                 healthy,
@@ -2032,7 +2036,7 @@ impl McpRuntime {
                 credential_storage,
                 plugin_source,
                 reload: Mutex::new(reload),
-                reload_flight: Arc::new(Semaphore::new(1)),
+                reload_flight,
                 reload_epoch: AtomicU64::new(0),
                 initialization: Mutex::new(()),
                 auth_setup: Mutex::new(()),
@@ -6706,7 +6710,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queued_reload_rereads_changes_that_arrived_during_the_prior_reload() {
+    async fn overlay_reload_rereads_changes_after_base_staging() {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
         let package = directory.path().join("plugin");
@@ -6732,6 +6736,10 @@ mod tests {
         )
         .await
         .unwrap();
+        let overlay = runtime
+            .with_session_servers(vec![], directory.path())
+            .await
+            .unwrap();
         let write_mcp = |url: &str| {
             std::fs::write(
                 package.join("mcp.json"),
@@ -6768,17 +6776,25 @@ mod tests {
         .await
         .expect("first reload did not reach plugin publication");
 
+        // The base is past staging and cannot publish until the lease drops.
+        // Even though the overlay has independent server gates and a backend,
+        // it cannot enter this shared publication window.
+        assert!(overlay.inner.reload_flight.try_acquire().is_err());
+        let second = overlay.reload_config();
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
         write_mcp("https://example.com/second");
-        let second = {
-            let runtime = runtime.clone();
-            tokio::spawn(async move { runtime.reload_config().await })
-        };
         drop(generation);
         first.await.unwrap().unwrap();
-        second.await.unwrap().unwrap();
+        second.await.unwrap();
 
         assert_eq!(
-            runtime.inner.servers.read().await["live"].url.as_deref(),
+            overlay.inner.servers.read().await["live"].url.as_deref(),
+            Some("https://example.com/second")
+        );
+        let (published, _) = super::prepare_plugins(&plugins.snapshot().mcp_plugins).unwrap();
+        assert_eq!(
+            published["live"].record.url.as_deref(),
             Some("https://example.com/second")
         );
     }
