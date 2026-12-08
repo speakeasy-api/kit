@@ -304,6 +304,12 @@ fn run_pty(case: &str) {
                 Err(error) => panic!("{case}: {error}"),
             }
         }
+        // Reply in wire order: the status report terminates the batch.
+        let query_count = output.matches("\x1b[?u").count();
+        while queries < query_count {
+            master.write_all(b"\x1b[?1u\x1b[?1;2c").unwrap();
+            queries += 1;
+        }
         // Timeout cases deliberately never complete the image query. Both
         // initial entry and resume must finish it before accepting keyboard
         // input or handing stdin to an authentication child.
@@ -326,11 +332,6 @@ fn run_pty(case: &str) {
         while cursor_queries < cursor_count {
             master.write_all(b"\x1b[1;1R").unwrap();
             cursor_queries += 1;
-        }
-        let query_count = output.matches("\x1b[?u").count();
-        while queries < query_count {
-            master.write_all(b"\x1b[?1u\x1b[?1;2c").unwrap();
-            queries += 1;
         }
         for (name, bytes) in [
             ("PRESSURE", vec![b'a'; 1024]),

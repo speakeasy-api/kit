@@ -37,7 +37,8 @@ impl Drop for TestChild {
 
 fn read_into_composer() {
     crossterm::terminal::enable_raw_mode().unwrap();
-    super::enable_tui_modes();
+    let (_, keyboard) = super::image::ImageRuntime::detect();
+    super::enable_tui_modes(keyboard);
     let mut app = App::new(
         "/tmp".into(),
         "provider".into(),
@@ -145,8 +146,9 @@ fn negotiated_shifted_characters_reach_composer() {
                 Err(error) => panic!("read PTY: {error}"),
             }
         }
-        if !answered_query && output.contains("\x1b[?u\x1b[c") {
-            master.write_all(b"\x1b[?0u\x1b[?1;2c").unwrap();
+        if !answered_query && output.contains("\x1b[5n") {
+            assert!(output.contains("\x1b[?u"));
+            master.write_all(b"\x1b[?0u\x1b[?1;2c\x1b[0n").unwrap();
             answered_query = true;
         }
         if !sent_keys

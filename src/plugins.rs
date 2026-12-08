@@ -105,6 +105,7 @@ pub struct PluginRuntime {
 }
 
 struct PluginRuntimeInner {
+    created_at: tokio::time::Instant,
     config_path: PathBuf,
     runtime_root: PathBuf,
     cache_root: PathBuf,
@@ -320,6 +321,7 @@ impl PluginRuntime {
         let skill_cache_root = cache_root.join("runtime-skill-generations").join(suffix);
         Self {
             inner: Arc::new(PluginRuntimeInner {
+                created_at: tokio::time::Instant::now(),
                 config_path,
                 runtime_root,
                 cache_root,
@@ -332,6 +334,12 @@ impl PluginRuntime {
                 generation_barrier: Arc::new(tokio::sync::RwLock::new(())),
             }),
         }
+    }
+
+    /// Bound startup reuse from before initial staging, not from the first
+    /// session or the last poll (which may itself have reused old revisions).
+    pub(crate) fn recently_loaded(&self) -> bool {
+        self.inner.created_at.elapsed() < Duration::from_secs(5)
     }
 
     pub fn snapshot(&self) -> Arc<ResolvedPlugins> {
@@ -3731,6 +3739,8 @@ fn select_package_root(extraction: &Path, subdir: Option<&Path>) -> Result<PathB
 
 #[cfg(test)]
 pub(crate) use test_support::make_tree_writable_for_test;
+#[cfg(test)]
+pub(crate) use tests::offline_git_plugin;
 
 #[cfg(test)]
 #[allow(
@@ -3856,6 +3866,8 @@ mod tests {
 
     // Route the fixture HTTPS remote to a real local Git subprocess only at
     // the transport boundary. URL validation and --get-url still run normally.
+    const FIXTURE_GIT_REMOTE: &str = "https://127.0.0.1:0/repository.git";
+
     struct RepositoryGitRunner {
         repository: PathBuf,
     }
@@ -3865,7 +3877,7 @@ mod tests {
             let mut args = LocalGitRunner::args(request.args);
             if !args.iter().any(|arg| arg == "--get-url") {
                 for arg in &mut args {
-                    if arg == "https://plugins.example/repository.git" {
+                    if arg == FIXTURE_GIT_REMOTE {
                         *arg = self.repository.as_os_str().to_owned();
                     }
                 }
@@ -4770,7 +4782,18 @@ mod tests {
         assert_mutable_runtime_generations(Some("refs/tags/stable")).await;
     }
 
-    async fn assert_mutable_runtime_generations(rev: Option<&str>) {
+    // Only the initial stage can reach the local repository; subsequent real
+    // refreshes use the unreachable loopback origin in config.
+    pub(crate) async fn offline_git_plugin(root: &Path) -> PluginRuntime {
+        let (_repository, runtime, runner) = mutable_git_fixture(root, None);
+        runtime.publish(runtime.stage_with_git_runner(runner).await.unwrap());
+        runtime
+    }
+
+    fn mutable_git_fixture(
+        root: &Path,
+        rev: Option<&str>,
+    ) -> (TestRepository, PluginRuntime, Arc<dyn GitRunner + Send>) {
         let repository = TestRepository::new();
         repository.commit_file("plugin.json", MANIFEST.as_bytes(), "manifest");
         repository.commit_file(
@@ -4785,26 +4808,30 @@ mod tests {
         let runner: Arc<dyn GitRunner + Send> = Arc::new(RepositoryGitRunner {
             repository: repository.path().to_path_buf(),
         });
-        let directory = tempfile::tempdir().unwrap();
-        let config = directory.path().join("config.toml");
+        let config = root.join("config.toml");
         let revision = rev
             .map(|rev| format!("rev = '{rev}'\n"))
             .unwrap_or_default();
         fs::write(
             &config,
-            format!(
-                "[plugins.live]\nsource = 'git'\nurl = 'https://plugins.example/repository.git'\n{revision}"
-            ),
+            format!("[plugins.live]\nsource = 'git'\nurl = '{FIXTURE_GIT_REMOTE}'\n{revision}"),
         )
         .unwrap();
         let runtime = PluginRuntime::new(
-            config.clone(),
-            directory.path().to_path_buf(),
-            directory.path().join("cache"),
-            directory.path().join("data"),
+            config,
+            root.to_path_buf(),
+            root.join("cache"),
+            root.join("data"),
             ResolvedPlugins::default(),
         );
 
+        (repository, runtime, runner)
+    }
+
+    async fn assert_mutable_runtime_generations(rev: Option<&str>) {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let (repository, runtime, runner) = mutable_git_fixture(directory.path(), rev);
         let first = runtime.stage_with_git_runner(runner.clone()).await.unwrap();
         assert_eq!(first.resolved.skills[0].body, "first");
         let first_fingerprint = first.source_fingerprint.clone();

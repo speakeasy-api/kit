@@ -2728,12 +2728,17 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
         .map_err(|_| "could not build model catalog client".to_string())?;
     let response = client
         .get(url)
+        .header(reqwest::header::ACCEPT_ENCODING, "gzip")
         .send()
         .await
         .map_err(|_| "model catalog transport failed".to_string())?;
     if !response.status().is_success() {
         return Err(format!("model catalog returned {}", response.status()));
     }
+    let gzip = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
@@ -2743,6 +2748,27 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
         }
         body.extend_from_slice(&chunk);
     }
+    decode_model_catalog(body, gzip)
+}
+
+fn decode_model_catalog(body: Vec<u8>, gzip: bool) -> Result<DiscoveredModels, String> {
+    use std::io::Read as _;
+
+    // Bound decompressed data as well as the wire payload. Custom endpoints
+    // that ignore Accept-Encoding keep the original uncompressed path.
+    let body = if gzip {
+        let mut decoded = Vec::new();
+        flate2::read::MultiGzDecoder::new(body.as_slice())
+            .take(MAX_MODELS_BYTES as u64 + 1)
+            .read_to_end(&mut decoded)
+            .map_err(|_| "model catalog gzip decoding failed".to_string())?;
+        if decoded.len() > MAX_MODELS_BYTES {
+            return Err("model catalog exceeds 2 MiB".into());
+        }
+        decoded
+    } else {
+        body
+    };
     let value: Value =
         serde_json::from_slice(&body).map_err(|_| "model catalog is not valid JSON".to_string())?;
     parse_discovered_models(&value)
@@ -4292,6 +4318,28 @@ mod tests {
             Some(OPENROUTER_MODELS_URL)
         );
         assert_eq!(catalog_models_url(Some("https://example.com/custom")), None);
+    }
+
+    #[test]
+    fn model_catalog_supports_plain_and_bounded_gzip_responses() {
+        use std::io::Write as _;
+        let gzip = |data: &[u8]| {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            encoder.write_all(data).unwrap();
+            encoder.finish().unwrap()
+        };
+        let body = br#"{"data":[{"id":"org/model","context_length":1234}]}"#;
+        for (bytes, compressed) in [(body.to_vec(), false), (gzip(body), true)] {
+            let parsed = super::decode_model_catalog(bytes, compressed).unwrap();
+            assert_eq!(parsed.models, ["org/model"]);
+            assert_eq!(parsed.context_windows.get("org/model"), Some(&1234));
+        }
+        assert!(super::decode_model_catalog(body.to_vec(), true).is_err());
+        let oversized = gzip(&vec![0; super::MAX_MODELS_BYTES + 1]);
+        assert!(
+            matches!(super::decode_model_catalog(oversized, true), Err(error) if error.contains("exceeds"))
+        );
     }
 
     #[test]

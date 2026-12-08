@@ -1809,8 +1809,21 @@ impl Runtime {
     }
 
     pub(crate) async fn current_skills(&self) -> Result<CurrentSkills, String> {
+        self.refresh_skills(SkillRefresh::Prompt).await
+    }
+
+    async fn refresh_skills(&self, reason: SkillRefresh) -> Result<CurrentSkills, String> {
         let mut cache = self.skill_scan.lock().await;
-        let current = self.scan_skills(true).await?;
+        // Plugin loading already verified mutable refs. Reuse them for the first
+        // session's display catalog, but always reread config and local sources.
+        // Prompts and subsequent sessions must see remote changes as well.
+        let reuse_startup = matches!(reason, SkillRefresh::SessionCatalog)
+            && cache.is_none()
+            && self
+                .plugin_runtime
+                .as_ref()
+                .is_some_and(|plugins| plugins.recently_loaded());
+        let current = self.scan_skills(!reuse_startup).await?;
         *cache = Some((tokio::time::Instant::now(), current.skills.clone()));
         Ok(current)
     }
@@ -2542,7 +2555,10 @@ impl Runtime {
         })
         .map_err(AcpRuntimeError::Loop)?;
         let override_observer = opened.observer.clone();
-        let current_skills = self.current_skills().await.map_err(AcpRuntimeError::Loop)?;
+        let current_skills = self
+            .refresh_skills(SkillRefresh::SessionCatalog)
+            .await
+            .map_err(AcpRuntimeError::Loop)?;
         let skills = self.fresh_skills();
         let skill_catalog = current_skills.skills;
         let compactor = self
@@ -2680,6 +2696,11 @@ impl Runtime {
             self.root.display(),
         )
     }
+}
+
+enum SkillRefresh {
+    SessionCatalog,
+    Prompt,
 }
 
 pub(crate) struct CurrentSkills {
