@@ -1995,7 +1995,13 @@ impl McpRuntime {
     }
 
     async fn begin_backend_publication(&self) -> Result<BackendPublication<'_>, String> {
-        let manager = self.inner.manager.lock().await;
+        self.backend_publication(self.inner.manager.lock().await)
+    }
+
+    fn backend_publication<'a>(
+        &self,
+        manager: tokio::sync::MutexGuard<'a, McpServerManager>,
+    ) -> Result<BackendPublication<'a>, String> {
         self.ensure_healthy()?;
         Ok(BackendPublication {
             manager: Some(manager),
@@ -2333,6 +2339,8 @@ impl McpRuntime {
             .acquire_owned()
             .await
             .map_err(|_| "MCP config reload coordinator closed".to_string())?;
+        // Before shared admission a cancelled caller withdraws from both queues.
+        let plugin_permit = self.plugin_reload_permit().await?;
         let current = self.inner.reload_epoch.load(Ordering::Acquire);
         let runtime = self.clone();
         tokio::spawn(async move {
@@ -2342,7 +2350,7 @@ impl McpRuntime {
             // inputs but before that reload publishes.
             let _permit = permit;
             let result = runtime
-                .reload_config_inner_with_policy(session_source, policy)
+                .reload_config_inner_with_policy(session_source, policy, plugin_permit)
                 .await
                 .map_err(crate::plugins::bounded_diagnostic);
             runtime
@@ -2356,21 +2364,39 @@ impl McpRuntime {
         .map_err(|error| format!("MCP config reload task failed: {error}"))?
     }
 
+    async fn plugin_reload_permit(
+        &self,
+    ) -> Result<Option<tokio::sync::OwnedSemaphorePermit>, String> {
+        match &self.inner.plugin_source {
+            Some(source) => Ok(Some(source.reload_permit().await?)),
+            None => Ok(None),
+        }
+    }
+
     #[cfg(test)]
     async fn reload_config_inner(
         &self,
         session_source: Option<ConfigSource>,
     ) -> Result<(), String> {
-        self.reload_config_inner_with_policy(session_source, RemoteRefPolicy::Probe)
-            .await
+        self.reload_config_inner_with_policy(
+            session_source,
+            RemoteRefPolicy::Probe,
+            self.plugin_reload_permit().await?,
+        )
+        .await
     }
 
     async fn reload_config_inner_with_policy(
         &self,
         session_source: Option<ConfigSource>,
         policy: RemoteRefPolicy,
+        mut first_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     ) -> Result<(), String> {
         loop {
+            let plugin_permit = match first_permit.take() {
+                Some(permit) => Some(permit),
+                None => self.plugin_reload_permit().await?,
+            };
             // Snapshot the published generation, then perform all config reads,
             // downloads, and package resolution without holding runtime locks.
             let (
@@ -2388,12 +2414,6 @@ impl McpRuntime {
                     state.plugin_entries.clone(),
                     state.plugin_source.clone(),
                 )
-            };
-            // Admission is private to this runtime. Only the stage that can
-            // actually publish must stay ordered with sibling plugin stages.
-            let plugin_permit = match &plugin_source {
-                Some(source) => Some(source.reload_permit().await?),
-                None => None,
             };
             let staged_plugins = match &plugin_source {
                 Some(source) => Some(source.stage(policy).await?),
@@ -2495,14 +2515,30 @@ impl McpRuntime {
                 drop(waited);
                 continue;
             }
-            let mut initialization_guard = None;
-            if !changed.is_empty() {
-                initialization_guard = Some(self.inner.initialization.lock().await);
-            }
-            let mut backend_publication = if changed.is_empty() {
-                None
+            // Neither private lock may monopolize shared staging admission while
+            // initialization or a credential update connects to a server.
+            let (initialization_guard, mut backend_publication) = if changed.is_empty() {
+                (None, None)
             } else {
-                Some(self.begin_backend_publication().await?)
+                let Ok(initialization) = self.inner.initialization.try_lock() else {
+                    drop(operation_guards);
+                    drop(staged_plugins);
+                    drop(plugin_permit);
+                    drop(self.inner.initialization.lock().await);
+                    continue;
+                };
+                let Ok(manager) = self.inner.manager.try_lock() else {
+                    drop(initialization);
+                    drop(operation_guards);
+                    drop(staged_plugins);
+                    drop(plugin_permit);
+                    drop(self.inner.manager.lock().await);
+                    continue;
+                };
+                (
+                    Some(initialization),
+                    Some(self.backend_publication(manager)?),
+                )
             };
             if let Some(transaction) = &mut backend_publication {
                 let manager = transaction.backend()?;
@@ -3185,7 +3221,8 @@ impl McpRuntime {
         let finished = auth::finish(pending).await;
         let operation = self.operation_gate(&server).await;
         let _operation = operation.write().await;
-        let _reload = self.inner.reload.lock().await;
+        // The operation writer excludes replacement of this server. Credential
+        // application must not hold the configuration snapshot lock across I/O.
         let result = async {
             {
                 let registrations = self.inner.pending.lock().await;
@@ -5070,6 +5107,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oauth_completion_leaves_config_snapshot_available() {
+        let runtime = super::empty();
+        let record = connected_oauth_record();
+        let fingerprint = record.fingerprint.clone();
+        runtime
+            .inner
+            .servers
+            .write()
+            .await
+            .insert("remote".into(), record);
+        let gate = runtime.operation_gate("remote").await;
+        let pending = pending_authorization().await;
+        let auth_url = url::Url::parse(&pending.url).unwrap();
+        let callback = auth_url
+            .query_pairs()
+            .find(|(key, _)| key == "redirect_uri")
+            .unwrap()
+            .1;
+        let mut callback = url::Url::parse(&callback).unwrap();
+        callback.set_query(Some("error=access_denied"));
+        runtime
+            .start_authorization(
+                "remote".into(),
+                fingerprint,
+                tool_auth_request(),
+                pending,
+                "session".into(),
+            )
+            .await
+            .unwrap();
+        let registrations = runtime.inner.pending.lock().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .get(callback)
+                .send()
+                .await
+                .unwrap();
+            // The callback worker owns this server and is waiting to validate
+            // its registration. An unrelated refresh can still snapshot config.
+            while gate.try_read().is_ok() {
+                tokio::task::yield_now().await;
+            }
+            runtime.refresh().await.unwrap();
+        })
+        .await
+        .unwrap();
+        drop(registrations);
+        drop(gate.read().await);
+        assert!(runtime.inner.pending.lock().await.is_empty());
+    }
+
+    #[tokio::test]
     async fn authorization_registration_rejects_stale_generation_before_publication() {
         let runtime = super::empty();
         let mut record = connected_oauth_record();
@@ -6688,34 +6780,45 @@ mod tests {
         .unwrap();
 
         let initialization = runtime.inner.initialization.lock().await;
-        let gate = runtime.operation_gate("live").await;
-        let reloading = {
-            let runtime = runtime.clone();
-            tokio::spawn(async move { runtime.reload_config().await })
-        };
-        tokio::time::timeout(Duration::from_secs(1), async {
-            loop {
-                if gate.clone().try_read_owned().is_err() {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("reload did not reach the initialization guard");
-
+        let reloading = runtime.reload_config();
+        tokio::pin!(reloading);
+        assert!(futures_util::poll!(&mut reloading).is_pending());
+        // The admitted worker releases shared staging when it reaches the
+        // held initialization lock, without blocking generation readers.
+        drop(
+            tokio::time::timeout(Duration::from_secs(2), plugins.reload_permit())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
         let generation =
             tokio::time::timeout(Duration::from_millis(100), plugins.generation_lease())
                 .await
                 .expect("plugin generation reads were blocked by MCP initialization");
         drop(generation);
         drop(initialization);
-        reloading.await.unwrap().unwrap();
+        reloading.await.unwrap();
         assert_eq!(plugins.snapshot().mcp_plugins.len(), 1);
+    }
+
+    enum PrivateBlocker {
+        Operation,
+        Initialization,
+        Manager,
     }
 
     #[tokio::test]
     async fn sibling_refresh_completes_while_private_replacement_waits() {
+        for blocker in [
+            PrivateBlocker::Operation,
+            PrivateBlocker::Initialization,
+            PrivateBlocker::Manager,
+        ] {
+            check_sibling_refresh(blocker).await;
+        }
+    }
+
+    async fn check_sibling_refresh(blocker: PrivateBlocker) {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
         let package = directory.path().join("new-plugin");
@@ -6755,25 +6858,32 @@ mod tests {
             .await
             .unwrap();
         let gate = first.operation_gate("remote").await;
-        let call = gate.read().await;
+        let operation = if matches!(blocker, PrivateBlocker::Operation) {
+            Some(gate.read().await)
+        } else {
+            None
+        };
+        let initialization = if matches!(blocker, PrivateBlocker::Initialization) {
+            Some(first.inner.initialization.lock().await)
+        } else {
+            None
+        };
+        let manager = if matches!(blocker, PrivateBlocker::Manager) {
+            Some(first.inner.manager.lock().await)
+        } else {
+            None
+        };
         let fingerprint = first.inner.servers.read().await["remote"]
             .fingerprint
             .clone();
-        let update = {
-            let first = first.clone();
-            let cwd = directory.path().to_path_buf();
-            tokio::spawn(async move {
-                first
-                    .update_session_servers(vec![session_http_server("Bearer second")], &cwd)
-                    .await
-            })
-        };
-        // With a reader still active, Tokio refuses another reader only
-        // once the replacement's writer is queued.
+        let update = first
+            .update_session_servers(vec![session_http_server("Bearer second")], directory.path());
+        tokio::pin!(update);
+        assert!(futures_util::poll!(&mut update).is_pending());
         tokio::time::timeout(Duration::from_secs(2), async {
-            while gate.try_read().is_ok() {
-                tokio::task::yield_now().await;
-            }
+            // The update has shared admission. Wait for it to relinquish its
+            // original stage before introducing a change only a retry can see.
+            let permit = plugins.reload_permit().await.unwrap();
             std::fs::write(
                 &config,
                 format!(
@@ -6782,6 +6892,7 @@ mod tests {
                 ),
             )
             .unwrap();
+            drop(permit);
             sibling.refresh().await.unwrap();
         })
         .await
@@ -6791,14 +6902,42 @@ mod tests {
             fingerprint
         );
         assert!(sibling.inner.servers.read().await.contains_key("live"));
-        drop(call);
-        update.await.unwrap().unwrap();
+        drop((operation, initialization, manager));
+        update.await.unwrap();
         assert!(first.inner.servers.read().await.contains_key("live"));
         assert_eq!(plugins.snapshot().mcp_plugins.len(), 1);
         assert_ne!(
             first.inner.servers.read().await["remote"].fingerprint,
             fingerprint
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_refresh_withdraws_before_shared_admission() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = PluginRuntime::new(
+            dir.path().join("config.toml"),
+            dir.path().to_owned(),
+            dir.path().join("cache"),
+            dir.path().join("data"),
+            ResolvedPlugins::default(),
+        );
+        let runtime = super::connect_dynamic(
+            None::<&Path>,
+            plugins.clone(),
+            true,
+            CredentialStorage::Memory,
+        )
+        .await
+        .unwrap();
+        let shared = plugins.reload_permit().await.unwrap();
+        let mut refresh = Box::pin(runtime.refresh());
+        assert!(futures_util::poll!(&mut refresh).is_pending());
+        drop(refresh);
+        assert!(runtime.inner.reload_flight.try_acquire().is_ok());
+        drop(shared);
+        runtime.refresh().await.unwrap();
+        assert_eq!(runtime.inner.reload_epoch.load(Ordering::Acquire), 1);
     }
 
     #[tokio::test]

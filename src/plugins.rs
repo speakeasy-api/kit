@@ -128,7 +128,7 @@ struct PluginRuntimeInner {
     skill_cache_root: PathBuf,
     data_root: PathBuf,
     published: RwLock<PublishedPlugins>,
-    reload_flight: tokio::sync::Semaphore,
+    reload_flight: Arc<tokio::sync::Semaphore>,
     generation_barrier: Arc<tokio::sync::RwLock<()>>,
 }
 
@@ -354,7 +354,7 @@ impl PluginRuntime {
                     resolved: Arc::new(initial),
                     source_fingerprint: None,
                 }),
-                reload_flight: tokio::sync::Semaphore::new(1),
+                reload_flight: Arc::new(tokio::sync::Semaphore::new(1)),
                 generation_barrier: Arc::new(tokio::sync::RwLock::new(())),
             }),
         }
@@ -415,10 +415,11 @@ impl PluginRuntime {
     // Every MCP runtime publishing to this source must serialize from before
     // staging through publication, including its own backend updates. Readers
     // only need the generation barrier and never acquire the reload permit.
-    pub(crate) async fn reload_permit(&self) -> Result<tokio::sync::SemaphorePermit<'_>, String> {
+    pub(crate) async fn reload_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, String> {
         self.inner
             .reload_flight
-            .acquire()
+            .clone()
+            .acquire_owned()
             .await
             .map_err(|_| "plugin reload coordinator closed".to_string())
     }
