@@ -22,6 +22,7 @@ mod schema;
 pub use schema::ToolSchema;
 
 pub use crate::credentials::CredentialStorage;
+use crate::plugins::RemoteRefPolicy;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -2289,8 +2290,8 @@ impl McpRuntime {
         self.reload_config().await
     }
 
-    pub(crate) async fn refresh_for_skill_poll(&self) -> Result<(), String> {
-        self.reload_config_with_policy(None, false).await
+    pub(crate) async fn refresh_for_skills(&self, policy: RemoteRefPolicy) -> Result<(), String> {
+        self.reload_config_with_policy(None, policy).await
     }
 
     /// Add or update submitted request-scoped servers, retaining omitted servers.
@@ -2318,13 +2319,14 @@ impl McpRuntime {
         &self,
         session_source: Option<ConfigSource>,
     ) -> Result<(), String> {
-        self.reload_config_with_policy(session_source, true).await
+        self.reload_config_with_policy(session_source, RemoteRefPolicy::Probe)
+            .await
     }
 
     async fn reload_config_with_policy(
         &self,
         session_source: Option<ConfigSource>,
-        refresh_remote: bool,
+        policy: RemoteRefPolicy,
     ) -> Result<(), String> {
         self.ensure_healthy()?;
         let permit = Arc::clone(&self.inner.reload_flight)
@@ -2340,7 +2342,7 @@ impl McpRuntime {
             // inputs but before that reload publishes.
             let _permit = permit;
             let result = runtime
-                .reload_config_inner_with_policy(session_source, refresh_remote)
+                .reload_config_inner_with_policy(session_source, policy)
                 .await
                 .map_err(crate::plugins::bounded_diagnostic);
             runtime
@@ -2359,14 +2361,14 @@ impl McpRuntime {
         &self,
         session_source: Option<ConfigSource>,
     ) -> Result<(), String> {
-        self.reload_config_inner_with_policy(session_source, true)
+        self.reload_config_inner_with_policy(session_source, RemoteRefPolicy::Probe)
             .await
     }
 
     async fn reload_config_inner_with_policy(
         &self,
         session_source: Option<ConfigSource>,
-        refresh_remote: bool,
+        policy: RemoteRefPolicy,
     ) -> Result<(), String> {
         loop {
             // Snapshot the published generation, then perform all config reads,
@@ -2388,11 +2390,7 @@ impl McpRuntime {
                 )
             };
             let staged_plugins = match &plugin_source {
-                Some(source) => Some(if refresh_remote {
-                    source.stage().await?
-                } else {
-                    source.stage_for_poll().await?
-                }),
+                Some(source) => Some(source.stage(policy).await?),
                 None => None,
             };
             let (plugin_prepared, plugin_entries) = match &staged_plugins {

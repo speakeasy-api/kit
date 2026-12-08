@@ -1439,12 +1439,16 @@ async fn offline_plugin_is_reused_only_for_an_immediate_first_session_catalog() 
     expect_offline(immediate.current_skills().await);
     expect_offline(catalog().await);
 
+    // Admit a reload, then queue the first catalog before the reload worker runs.
+    let preceding = delayed.mcp.refresh();
+    tokio::pin!(preceding);
+    assert!(futures_util::poll!(preceding.as_mut()).is_pending());
+    let queued = delayed.refresh_skills(super::SkillRefresh::SessionCatalog);
+    tokio::pin!(queued);
+    assert!(futures_util::poll!(queued.as_mut()).is_pending());
     tokio::time::advance(Duration::from_secs(60)).await;
-    expect_offline(
-        delayed
-            .refresh_skills(super::SkillRefresh::SessionCatalog)
-            .await,
-    );
+    assert!(preceding.await.is_err());
+    expect_offline(queued.await);
 }
 
 #[tokio::test]

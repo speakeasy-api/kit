@@ -38,6 +38,7 @@ use tracing::Instrument as _;
 use crate::{
     acp_child::{AcpHarnesses, BUILTIN_HARNESS, ChildConfig},
     ahp::{HookedAdapter, HookedSession, PromptHookBuilder as _},
+    plugins::RemoteRefPolicy,
     provider::{
         ModelSelection, ProviderKind, ReasoningEffort, SelectableAdapter, SelectableSession,
     },
@@ -1803,7 +1804,7 @@ impl Runtime {
         {
             return Ok(skills.clone());
         }
-        let current = self.scan_skills(false).await?;
+        let current = self.scan_skills(RemoteRefPolicy::ReuseVerified).await?;
         *cache = Some((tokio::time::Instant::now(), current.skills.clone()));
         Ok(current.skills)
     }
@@ -1817,24 +1818,19 @@ impl Runtime {
         // Plugin loading already verified mutable refs. Reuse them for the first
         // session's display catalog, but always reread config and local sources.
         // Prompts and subsequent sessions must see remote changes as well.
-        let reuse_startup = matches!(reason, SkillRefresh::SessionCatalog)
-            && cache.is_none()
-            && self
-                .plugin_runtime
-                .as_ref()
-                .is_some_and(|plugins| plugins.recently_loaded());
-        let current = self.scan_skills(!reuse_startup).await?;
+        let policy = if matches!(reason, SkillRefresh::SessionCatalog) && cache.is_none() {
+            RemoteRefPolicy::FirstSessionCatalog
+        } else {
+            RemoteRefPolicy::Probe
+        };
+        let current = self.scan_skills(policy).await?;
         *cache = Some((tokio::time::Instant::now(), current.skills.clone()));
         Ok(current)
     }
 
-    async fn scan_skills(&self, refresh_remote: bool) -> Result<CurrentSkills, String> {
+    async fn scan_skills(&self, policy: RemoteRefPolicy) -> Result<CurrentSkills, String> {
         if self.plugin_runtime.is_some() {
-            if refresh_remote {
-                self.mcp.refresh().await?;
-            } else {
-                self.mcp.refresh_for_skill_poll().await?;
-            }
+            self.mcp.refresh_for_skills(policy).await?;
         }
         let _generation = match &self.plugin_runtime {
             Some(plugins) => Some(plugins.generation_lease().await),

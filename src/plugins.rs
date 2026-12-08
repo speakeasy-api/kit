@@ -104,8 +104,24 @@ pub struct PluginRuntime {
     inner: Arc<PluginRuntimeInner>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum RemoteRefPolicy {
+    Probe,
+    ReuseVerified,
+    FirstSessionCatalog,
+}
+
+impl RemoteRefPolicy {
+    fn allows_reuse(self, verified_at: tokio::time::Instant) -> bool {
+        match self {
+            Self::Probe => false,
+            Self::ReuseVerified => true,
+            Self::FirstSessionCatalog => verified_at.elapsed() < Duration::from_secs(5),
+        }
+    }
+}
+
 struct PluginRuntimeInner {
-    created_at: tokio::time::Instant,
     config_path: PathBuf,
     runtime_root: PathBuf,
     cache_root: PathBuf,
@@ -128,6 +144,13 @@ struct PlannedGitRevision {
     commit_oid: String,
 }
 
+// Freshness is cache metadata, not part of the planned revision's identity.
+#[derive(Clone, Debug)]
+struct VerifiedGitRevision {
+    revision: PlannedGitRevision,
+    verified_at: tokio::time::Instant,
+}
+
 enum GitSourceRevision<'a> {
     Unplanned(&'a GitRevision),
     Planned(&'a PlannedGitRevision),
@@ -137,7 +160,7 @@ enum GitSourceRevision<'a> {
 struct SourceFingerprint {
     candidate: blake3::Hash,
     resolved: blake3::Hash,
-    remote_revisions: BTreeMap<(String, Option<String>), PlannedGitRevision>,
+    remote_revisions: BTreeMap<(String, Option<String>), VerifiedGitRevision>,
     loaded: BTreeSet<String>,
     complete: bool,
 }
@@ -150,7 +173,7 @@ struct PlannedPathSource {
 
 #[derive(Clone)]
 struct SourcePlan {
-    remote_revisions: BTreeMap<(String, Option<String>), PlannedGitRevision>,
+    remote_revisions: BTreeMap<(String, Option<String>), VerifiedGitRevision>,
     candidate_fingerprint: blake3::Hash,
     path_sources: BTreeMap<String, PlannedPathSource>,
     git_revisions: BTreeMap<String, PlannedGitRevision>,
@@ -288,7 +311,7 @@ impl PluginRuntime {
             data_root,
             ResolvedPlugins::default(),
         );
-        let staged = runtime.stage().await?;
+        let staged = runtime.stage(RemoteRefPolicy::Probe).await?;
         runtime.publish(staged);
         Ok(runtime)
     }
@@ -321,7 +344,6 @@ impl PluginRuntime {
         let skill_cache_root = cache_root.join("runtime-skill-generations").join(suffix);
         Self {
             inner: Arc::new(PluginRuntimeInner {
-                created_at: tokio::time::Instant::now(),
                 config_path,
                 runtime_root,
                 cache_root,
@@ -334,12 +356,6 @@ impl PluginRuntime {
                 generation_barrier: Arc::new(tokio::sync::RwLock::new(())),
             }),
         }
-    }
-
-    /// Bound startup reuse from before initial staging, not from the first
-    /// session or the last poll (which may itself have reused old revisions).
-    pub(crate) fn recently_loaded(&self) -> bool {
-        self.inner.created_at.elapsed() < Duration::from_secs(5)
     }
 
     pub fn snapshot(&self) -> Arc<ResolvedPlugins> {
@@ -356,27 +372,15 @@ impl PluginRuntime {
         }
     }
 
-    pub(crate) async fn stage(&self) -> Result<StagedPlugins, String> {
-        self.stage_with_git_runner(Arc::new(SystemGitRunner::default()))
-            .await
-    }
-
-    pub(crate) async fn stage_for_poll(&self) -> Result<StagedPlugins, String> {
-        self.stage_with_policy(Arc::new(SystemGitRunner::default()), false)
+    pub(crate) async fn stage(&self, policy: RemoteRefPolicy) -> Result<StagedPlugins, String> {
+        self.stage_with_git_runner(Arc::new(SystemGitRunner::default()), policy)
             .await
     }
 
     async fn stage_with_git_runner(
         &self,
         runner: Arc<dyn GitRunner + Send>,
-    ) -> Result<StagedPlugins, String> {
-        self.stage_with_policy(runner, true).await
-    }
-
-    async fn stage_with_policy(
-        &self,
-        runner: Arc<dyn GitRunner + Send>,
-        refresh_remote: bool,
+        policy: RemoteRefPolicy,
     ) -> Result<StagedPlugins, String> {
         let contents = match crate::config_files::read_to_string(&self.inner.config_path) {
             Ok(contents) => contents,
@@ -401,14 +405,7 @@ impl PluginRuntime {
                 .plugins
         };
         cleanup_runtime_skill_generations(&self.inner.skill_cache_root, &self.snapshot());
-        let mut published = self.published();
-        if refresh_remote {
-            // Clear only this private planning snapshot, not published state.
-            if let Some(fingerprint) = &mut published.source_fingerprint {
-                fingerprint.remote_revisions.clear();
-            }
-        }
-        stage_with_skill_cache(&self.inner, &configs, published, runner)
+        stage_with_skill_cache(&self.inner, &configs, self.published(), runner, policy)
             .await
             .map_err(bounded_diagnostic)
     }
@@ -521,6 +518,7 @@ async fn stage_with_skill_cache(
     configs: &BTreeMap<String, PluginConfig>,
     published: PublishedPlugins,
     runner: Arc<dyn GitRunner + Send>,
+    policy: RemoteRefPolicy,
 ) -> Result<StagedPlugins, String> {
     let configs = configs.clone();
     let runtime_root = inner.runtime_root.clone();
@@ -538,7 +536,12 @@ async fn stage_with_skill_cache(
             &runtime_root,
             &cache_root,
             runner.as_ref(),
-            cached.map(|fingerprint| &fingerprint.remote_revisions),
+            |key| {
+                cached?
+                    .remote_revisions
+                    .get(key)
+                    .filter(|verified| policy.allows_reuse(verified.verified_at))
+            },
             cached
                 .map(|fingerprint| fingerprint.loaded.clone())
                 .unwrap_or_default(),
@@ -1584,17 +1587,17 @@ fn source_plan(
         runtime_root,
         cache_root,
         runner,
-        None,
+        |_| None,
         BTreeSet::new(),
     )
 }
 
-fn source_plan_with_cached_revisions(
+fn source_plan_with_cached_revisions<'a>(
     configs: &BTreeMap<String, PluginConfig>,
     runtime_root: &Path,
     cache_root: &Path,
     runner: &dyn GitRunner,
-    cached: Option<&BTreeMap<(String, Option<String>), PlannedGitRevision>>,
+    cached_revision: impl Fn(&(String, Option<String>)) -> Option<&'a VerifiedGitRevision>,
     required: BTreeSet<String>,
 ) -> Result<SourcePlan, String> {
     let mut remote_revisions = BTreeMap::new();
@@ -1658,26 +1661,36 @@ fn source_plan_with_cached_revisions(
                         hash_fingerprint_field(&mut entry, &[]);
                     }
                     let key = (url.as_str().to_owned(), rev.clone());
-                    let planned = if let Some(planned) = cached.and_then(|cached| cached.get(&key))
-                    {
-                        planned.clone()
-                    } else {
-                        match &revision {
-                            GitRevision::Commit(oid) => PlannedGitRevision {
-                                fetch_revision: revision.clone(),
-                                raw_oid: oid.clone(),
-                                commit_oid: oid.clone(),
-                            },
-                            GitRevision::Ref(_) | GitRevision::DefaultBranch => probe_git_revision(
-                                OsStr::new(url.as_str()),
-                                &sha256_text(url.as_str()),
-                                &revision,
-                                cache_root,
-                                runner,
-                            )?,
+                    let planned = match &revision {
+                        GitRevision::Commit(oid) => PlannedGitRevision {
+                            fetch_revision: revision.clone(),
+                            raw_oid: oid.clone(),
+                            commit_oid: oid.clone(),
+                        },
+                        GitRevision::Ref(_) | GitRevision::DefaultBranch => {
+                            // Resolve a shared mutable ref only once in this plan.
+                            let verified = if let Some(previous) =
+                                remote_revisions.get(&key).or_else(|| cached_revision(&key))
+                            {
+                                previous.clone()
+                            } else {
+                                let revision = probe_git_revision(
+                                    OsStr::new(url.as_str()),
+                                    &sha256_text(url.as_str()),
+                                    &revision,
+                                    cache_root,
+                                    runner,
+                                )?;
+                                VerifiedGitRevision {
+                                    revision,
+                                    verified_at: tokio::time::Instant::now(),
+                                }
+                            };
+                            let planned = verified.revision.clone();
+                            remote_revisions.insert(key, verified);
+                            planned
                         }
                     };
-                    remote_revisions.insert(key, planned.clone());
                     entry.update(&[1]);
                     hash_fingerprint_field(&mut entry, planned.raw_oid.as_bytes());
                     hash_fingerprint_field(&mut entry, planned.commit_oid.as_bytes());
@@ -4290,7 +4303,7 @@ mod tests {
             directory.path().join("data"),
             ResolvedPlugins::default(),
         );
-        let staged = runtime.stage().await.unwrap();
+        let staged = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         let generation = staged.resolved.package_roots[0]
             .parent()
             .expect("snapshot package has a generation root");
@@ -4299,7 +4312,7 @@ mod tests {
         make_tree_writable(generation);
         fs::write(&cached_skill, "poisoned").unwrap();
 
-        let rebuilt = runtime.stage().await.unwrap();
+        let rebuilt = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert_eq!(rebuilt.resolved.skills[0].body, "body");
         assert!(!rebuilt.resolved.skills[0].body.contains("poisoned"));
         assert!(runtime.snapshot().skill_directories.is_empty());
@@ -4351,17 +4364,17 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(runtime.snapshot().package_roots.len(), 1);
-        let refreshed = runtime.stage().await.unwrap();
+        let refreshed = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert_eq!(refreshed.resolved.package_roots.len(), 1);
 
         write_plugin(&missing, "missing");
         write_plugin(&broken, "broken");
-        let staged = runtime.stage_for_poll().await.unwrap();
+        let staged = runtime.stage(RemoteRefPolicy::ReuseVerified).await.unwrap();
         assert_eq!(staged.resolved.package_roots.len(), 3);
         runtime.publish(staged);
 
         fs::write(broken.join("plugin.json"), "{").unwrap();
-        assert!(runtime.stage_for_poll().await.is_err());
+        assert!(runtime.stage(RemoteRefPolicy::ReuseVerified).await.is_err());
     }
 
     #[tokio::test]
@@ -4407,7 +4420,7 @@ mod tests {
         assert_eq!(published.len(), 1);
 
         write_plugin(&added);
-        let staged = runtime.stage_for_poll().await.unwrap();
+        let staged = runtime.stage(RemoteRefPolicy::ReuseVerified).await.unwrap();
         assert_eq!(staged.resolved.package_roots, published);
     }
 
@@ -4451,7 +4464,7 @@ mod tests {
         assert!(runtime.snapshot().mcp_plugins.is_empty());
 
         fs::remove_file(&data).unwrap();
-        let staged = runtime.stage_for_poll().await.unwrap();
+        let staged = runtime.stage(RemoteRefPolicy::ReuseVerified).await.unwrap();
         assert_eq!(staged.resolved.mcp_plugins.len(), 1);
     }
 
@@ -4491,7 +4504,7 @@ mod tests {
             ResolvedPlugins::default(),
         );
 
-        let staged = runtime.stage().await.unwrap();
+        let staged = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
 
         assert_eq!(staged.resolved.skills.len(), 1);
         assert_eq!(staged.resolved.skills[0].body, "body");
@@ -4543,7 +4556,7 @@ mod tests {
             "---\nname: local\ndescription: Local skill.\n---\nupdated workspace skill\n",
         )
         .unwrap();
-        let staged = selected.stage().await.unwrap();
+        let staged = selected.stage(RemoteRefPolicy::Probe).await.unwrap();
         selected.publish(staged);
         assert_eq!(
             selected.snapshot().skills[0].body.trim(),
@@ -4668,7 +4681,7 @@ mod tests {
         .await
         .unwrap();
         let published = runtime.snapshot();
-        let unchanged = runtime.stage().await.unwrap();
+        let unchanged = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert!(Arc::ptr_eq(&published, &unchanged.resolved));
 
         fs::write(
@@ -4676,12 +4689,12 @@ mod tests {
             "---\nname: live-skill\ndescription: Live skill.\n---\nsecond\n",
         )
         .unwrap();
-        let changed = runtime.stage().await.unwrap();
+        let changed = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert!(!Arc::ptr_eq(&published, &changed.resolved));
         assert_eq!(changed.resolved.skills[0].body, "second");
         runtime.publish(changed);
         let republished = runtime.snapshot();
-        let unchanged_again = runtime.stage().await.unwrap();
+        let unchanged_again = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert!(Arc::ptr_eq(&republished, &unchanged_again.resolved));
     }
 
@@ -4707,7 +4720,7 @@ mod tests {
         .unwrap();
         server.join().unwrap();
         let published = runtime.snapshot();
-        let unchanged = runtime.stage().await.unwrap();
+        let unchanged = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert!(Arc::ptr_eq(&published, &unchanged.resolved));
     }
 
@@ -4751,11 +4764,11 @@ mod tests {
             directory.path().join("data"),
             ResolvedPlugins::default(),
         );
-        let staged = runtime.stage().await.unwrap();
+        let staged = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert_eq!(staged.resolved.skills[0].body, "first");
         runtime.publish(staged);
         let published = runtime.snapshot();
-        let unchanged = runtime.stage().await.unwrap();
+        let unchanged = runtime.stage(RemoteRefPolicy::Probe).await.unwrap();
         assert!(Arc::ptr_eq(&published, &unchanged.resolved));
         assert_eq!(unchanged.resolved.skills[0].body, "first");
 
@@ -4767,8 +4780,101 @@ mod tests {
             ResolvedPlugins::default(),
         );
         assert_eq!(
-            fresh_runtime.stage().await.unwrap().resolved.skills[0].body,
+            fresh_runtime
+                .stage(RemoteRefPolicy::Probe)
+                .await
+                .unwrap()
+                .resolved
+                .skills[0]
+                .body,
             "first"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn first_catalog_refreshes_only_refs_that_aged_since_their_probe() {
+        struct SlowLateProbe(Arc<dyn GitRunner + Send>);
+
+        impl GitRunner for SlowLateProbe {
+            fn run(&self, request: GitRunRequest<'_>) -> Result<Vec<u8>, GitFailure> {
+                if request.args.iter().any(|arg| arg == "ls-remote")
+                    && request.args.iter().any(|arg| arg == "refs/heads/late")
+                {
+                    tokio::runtime::Handle::current()
+                        .block_on(tokio::time::advance(Duration::from_secs(6)));
+                }
+                self.0.run(request)
+            }
+
+            fn archive(
+                &self,
+                request: GitRunRequest<'_>,
+                destination: &Path,
+            ) -> Result<(), GitFailure> {
+                self.0.archive(request, destination)
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let (repository, runtime, runner) = mutable_git_fixture(directory.path(), None);
+        repository.commit_file(
+            "late/plugin.json",
+            MANIFEST.replace("test-plugin", "late-plugin").as_bytes(),
+            "late manifest",
+        );
+        let late_path = "late/skills/late/SKILL.md";
+        repository.commit_file(
+            late_path,
+            b"---\nname: late\ndescription: Late.\n---\nlate first\n",
+            "late skill",
+        );
+        repository.git(&["branch", "late"]);
+        fs::write(directory.path().join("config.toml"), format!(
+            "[plugins.early]\nsource = 'git'\nurl = '{FIXTURE_GIT_REMOTE}'\n\n[plugins.late]\nsource = 'git'\nurl = '{FIXTURE_GIT_REMOTE}'\nrev = 'refs/heads/late'\nsubdir = 'late'\n"
+        )).unwrap();
+        let initial = runtime
+            .stage_with_git_runner(
+                Arc::new(SlowLateProbe(runner.clone())),
+                RemoteRefPolicy::Probe,
+            )
+            .await
+            .unwrap();
+        assert_eq!(initial.resolved.skills.len(), 2);
+        runtime.publish(initial);
+        let original = runtime.snapshot();
+
+        // Move both refs: the catalog's skill bodies reveal which ref it refreshed.
+        repository.commit_file(
+            "skills/live/SKILL.md",
+            b"---\nname: live\ndescription: Live.\n---\nearly second\n",
+            "change early skill",
+        );
+        repository.commit_file(
+            late_path,
+            b"---\nname: late\ndescription: Late.\n---\nlate second\n",
+            "change late skill",
+        );
+        repository.git(&["branch", "-f", "late", "HEAD"]);
+        let poll = runtime
+            .stage_with_git_runner(Arc::new(TimeoutRunner), RemoteRefPolicy::ReuseVerified)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&original, &poll.resolved));
+        runtime.publish(poll);
+
+        let catalog = runtime
+            .stage_with_git_runner(runner, RemoteRefPolicy::FirstSessionCatalog)
+            .await
+            .unwrap();
+        let bodies: BTreeMap<_, _> = catalog
+            .resolved
+            .skills
+            .iter()
+            .map(|skill| (skill.name.as_str(), skill.body.as_str()))
+            .collect();
+        assert_eq!(
+            bodies,
+            BTreeMap::from([("live", "early second"), ("late", "late first")])
         );
     }
 
@@ -4786,7 +4892,12 @@ mod tests {
     // refreshes use the unreachable loopback origin in config.
     pub(crate) async fn offline_git_plugin(root: &Path) -> PluginRuntime {
         let (_repository, runtime, runner) = mutable_git_fixture(root, None);
-        runtime.publish(runtime.stage_with_git_runner(runner).await.unwrap());
+        runtime.publish(
+            runtime
+                .stage_with_git_runner(runner, RemoteRefPolicy::Probe)
+                .await
+                .unwrap(),
+        );
         runtime
     }
 
@@ -4832,12 +4943,18 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
         let (repository, runtime, runner) = mutable_git_fixture(directory.path(), rev);
-        let first = runtime.stage_with_git_runner(runner.clone()).await.unwrap();
+        let first = runtime
+            .stage_with_git_runner(runner.clone(), RemoteRefPolicy::Probe)
+            .await
+            .unwrap();
         assert_eq!(first.resolved.skills[0].body, "first");
         let first_fingerprint = first.source_fingerprint.clone();
         runtime.publish(first);
         let published = runtime.snapshot();
-        let unchanged = runtime.stage_with_git_runner(runner.clone()).await.unwrap();
+        let unchanged = runtime
+            .stage_with_git_runner(runner.clone(), RemoteRefPolicy::Probe)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&published, &unchanged.resolved));
         assert_eq!(
             unchanged.source_fingerprint.candidate,
@@ -4860,7 +4977,7 @@ mod tests {
         // An idle poll works even with an unavailable Git backend. It must
         // retain the last verified revision instead of probing the moved ref.
         let polled = runtime
-            .stage_with_policy(Arc::new(TimeoutRunner), false)
+            .stage_with_git_runner(Arc::new(TimeoutRunner), RemoteRefPolicy::ReuseVerified)
             .await
             .unwrap();
         assert!(Arc::ptr_eq(&published, &polled.resolved));
@@ -4889,7 +5006,7 @@ mod tests {
         )
         .unwrap();
         let added = runtime
-            .stage_with_policy(runner.clone(), false)
+            .stage_with_git_runner(runner.clone(), RemoteRefPolicy::ReuseVerified)
             .await
             .unwrap();
         assert!(
@@ -4909,7 +5026,7 @@ mod tests {
         runtime.publish(added);
         fs::write(&config, &original_config).unwrap();
         let removed = runtime
-            .stage_with_policy(runner.clone(), false)
+            .stage_with_git_runner(runner.clone(), RemoteRefPolicy::ReuseVerified)
             .await
             .unwrap();
         assert_eq!(removed.resolved.skills.len(), 1);
@@ -4920,13 +5037,16 @@ mod tests {
         // A failed fresh probe cannot overwrite the last verified generation.
         assert!(
             runtime
-                .stage_with_git_runner(Arc::new(TimeoutRunner))
+                .stage_with_git_runner(Arc::new(TimeoutRunner), RemoteRefPolicy::Probe)
                 .await
                 .is_err()
         );
         assert!(Arc::ptr_eq(&published, &runtime.snapshot()));
         // The config is unchanged: only the remote mutable revision moved.
-        let changed = runtime.stage_with_git_runner(runner.clone()).await.unwrap();
+        let changed = runtime
+            .stage_with_git_runner(runner.clone(), RemoteRefPolicy::Probe)
+            .await
+            .unwrap();
         assert_ne!(
             changed.source_fingerprint.candidate,
             first_fingerprint.candidate
@@ -4944,7 +5064,10 @@ mod tests {
         runtime.publish(changed);
         let republished = runtime.snapshot();
         assert!(!Arc::ptr_eq(&published, &republished));
-        let unchanged_again = runtime.stage_with_git_runner(runner).await.unwrap();
+        let unchanged_again = runtime
+            .stage_with_git_runner(runner, RemoteRefPolicy::Probe)
+            .await
+            .unwrap();
         assert!(Arc::ptr_eq(&republished, &unchanged_again.resolved));
         assert_eq!(
             unchanged_again.source_fingerprint.candidate,
