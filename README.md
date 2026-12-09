@@ -49,7 +49,7 @@ Fewer model round trips repeat less context and complete more work in each reque
 curl -fsSL https://raw.githubusercontent.com/speakeasy-api/kit/main/install.sh | sh
 ```
 
-The installation script downloads the release archive. It verifies the archive against `SHA256SUMS` and installs Kit in `~/.local/bin`. Set `KIT_VERSION=v0.1.108` to select a release. Set `KIT_INSTALL_DIR` to change the destination.
+The installation script downloads the release archive. It verifies the archive against `SHA256SUMS` and installs Kit in `~/.local/bin`. Set `KIT_VERSION` to a release tag that has an archive for your platform to pin a version. Set `KIT_INSTALL_DIR` to change the destination.
 
 ### Update Kit
 
