@@ -16,7 +16,7 @@ kit --version
 kit --help
 ```
 
-A version can be pinned with a mise package such as `github:speakeasy-api/kit@0.1.83`. The examples below invoke the installed binary directly; they do not use `cargo run`.
+A version can be pinned with `github:speakeasy-api/kit@VERSION`, where `VERSION` is a release that has an archive for your platform. The examples below invoke the installed binary directly; they do not use `cargo run`.
 
 ### Linux runtime libraries
 
