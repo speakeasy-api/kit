@@ -12,6 +12,7 @@ import unittest
 SCRIPT = Path(__file__).resolve().parents[1] / "generate-agent-manifest.py"
 TARGETS = {
     "darwin-aarch64": "aarch64-apple-darwin",
+    "linux-aarch64": "aarch64-unknown-linux-gnu",
     "linux-x86_64": "x86_64-unknown-linux-gnu",
 }
 

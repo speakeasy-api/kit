@@ -25,8 +25,8 @@ arch=$(uname -m)
 case "$os/$arch" in
   Darwin/arm64) target="aarch64-apple-darwin" ;;
   Linux/x86_64) target="x86_64-unknown-linux-gnu" ;;
+  Linux/aarch64|Linux/arm64) target="aarch64-unknown-linux-gnu" ;;
   Darwin/x86_64) die "no prebuilt Intel macOS binary yet; use 'cargo install --git https://github.com/$REPO' or Rosetta is not supported" ;;
-  Linux/aarch64|Linux/arm64) die "no prebuilt linux/arm64 tarball yet; use the ghcr.io/$REPO container image (linux/arm64 is published) or 'cargo install --git https://github.com/$REPO'" ;;
   *) die "unsupported platform: $os/$arch" ;;
 esac
 

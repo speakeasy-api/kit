@@ -6,6 +6,7 @@
 /.kit-codesign-identity
 /macos/Config/Version.xcconfig
 /.env
+/.playwright-mcp/
 .DS_Store
 
 scripts/readme-media/out/
