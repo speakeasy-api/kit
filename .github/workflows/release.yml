@@ -184,9 +184,19 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  linux-x64:
+  linux:
+    name: Build Linux CLI (${{ matrix.arch }})
     needs: verify
-    runs-on: blacksmith-8vcpu-ubuntu-2404
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-unknown-linux-gnu
+            runner: blacksmith-8vcpu-ubuntu-2404
+          - arch: arm64
+            target: aarch64-unknown-linux-gnu
+            runner: blacksmith-8vcpu-ubuntu-2404-arm
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
     steps:
@@ -200,26 +210,26 @@ jobs:
       - uses: jdx/mise-action@v4
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-linux-x64
+          shared-key: release-linux-${{ matrix.arch }}
       - run: mise run setup:linux
       - name: Build and package
         shell: bash
         run: |
           version=$RELEASE_VERSION
-          KIT_RELEASE_BINARY=1 mise run build:release -- --target x86_64-unknown-linux-gnu
+          KIT_RELEASE_BINARY=1 mise run build:release -- --target ${{ matrix.target }}
           mkdir -p stage dist
-          cp target/x86_64-unknown-linux-gnu/release/kit stage/kit
+          cp target/${{ matrix.target }}/release/kit stage/kit
           mise run test:linux-no-audio -- stage/kit
           stage/kit --version
           cp LICENSE THIRD_PARTY_NOTICES.md stage/
           mkdir -p stage/third_party
           cp -R third_party/licenses stage/third_party/licenses
           stage/kit --version
-          tar -C stage -czf "dist/kit-v${version}-x86_64-unknown-linux-gnu.tar.gz" \
+          tar -C stage -czf "dist/kit-v${version}-${{ matrix.target }}.tar.gz" \
             kit LICENSE THIRD_PARTY_NOTICES.md third_party/licenses
       - uses: actions/upload-artifact@v4
         with:
-          name: kit-linux-x64
+          name: kit-linux-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
@@ -433,7 +443,7 @@ jobs:
           if-no-files-found: error
 
   release-notes:
-    needs: [verify, linux-x64]
+    needs: [verify, linux]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: kit-release-notes
     permissions:
@@ -529,7 +539,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [verify, linux-x64, macos-cli-arm64, macos-app-arm64, container-build, release-notes]
+    needs: [verify, linux, macos-cli-arm64, macos-app-arm64, container-build, release-notes]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write

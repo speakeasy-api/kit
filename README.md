@@ -43,7 +43,7 @@ Fewer model round trips repeat less context and complete more work in each reque
 
 ## Install
 
-### Install script (macOS arm64, Linux x86-64)
+### Install script (macOS arm64, Linux x86-64 and arm64)
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/speakeasy-api/kit/main/install.sh | sh
