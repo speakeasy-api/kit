@@ -211,6 +211,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-linux-${{ matrix.arch }}
+      # Blacksmith's arm64 image preinstalls an OSS shim that conflicts with libasound2.
+      - name: Remove conflicting ALSA shim
+        if: matrix.arch == 'arm64'
+        run: sudo apt-get remove -y liboss4-salsa-asound2
       - run: mise run setup:linux
       - name: Build and package
         shell: bash
