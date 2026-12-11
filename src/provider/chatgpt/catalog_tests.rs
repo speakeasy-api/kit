@@ -43,7 +43,7 @@ pub(super) async fn request(listener: &TcpListener) -> TcpStream {
         }
         let header = String::from_utf8(header).unwrap();
         assert!(
-            header.starts_with("GET /models?client_version=0.169.0 HTTP/1.1\r\n"),
+            header.starts_with("GET /models?client_version=0.177.1 HTTP/1.1\r\n"),
             "{header}"
         );
         stream
@@ -208,7 +208,7 @@ async fn proxy_catalog_uses_the_sibling_models_url_and_only_the_proxy_token() {
     .await
     .expect("catalog request did not arrive");
     assert!(
-        header.starts_with("get /llm/openai/v1/models?client_version=0.169.0 http/1.1\r\n"),
+        header.starts_with("get /llm/openai/v1/models?client_version=0.177.1 http/1.1\r\n"),
         "{header}"
     );
     assert!(header.contains("\r\nauthorization: bearer proxy-token\r\n"));
