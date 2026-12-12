@@ -348,6 +348,17 @@ fn keychain_optin_contains(identity: &str) -> bool {
     map.values().any(|digests| digests.contains(&digest))
 }
 
+fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
+    use std::io::Write;
+    atomicwrites::AtomicFile::new(path, atomicwrites::AllowOverwrite)
+        .write(|file| file.write_all(bytes))
+        .map_err(|error| {
+            AuthError::CredentialStore(format!(
+                "could not atomically write keychain OAuth opt-in marker: {error}"
+            ))
+        })
+}
+
 fn keychain_optin_record_blocking(hook_id: &str, identity: &str) -> Result<(), AuthError> {
     let path = keychain_optin_path().ok_or_else(|| {
         AuthError::CredentialStore(
@@ -355,7 +366,11 @@ fn keychain_optin_record_blocking(hook_id: &str, identity: &str) -> Result<(), A
         )
     })?;
     let mut map: HashMap<String, BTreeSet<String>> = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
+            AuthError::CredentialStore(format!(
+                "could not decode keychain OAuth opt-in marker: {error}"
+            ))
+        })?,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
         Err(error) => {
             return Err(AuthError::CredentialStore(format!(
@@ -380,11 +395,7 @@ fn keychain_optin_record_blocking(hook_id: &str, identity: &str) -> Result<(), A
                 "could not encode keychain OAuth opt-in marker: {error}"
             ))
         })?;
-        std::fs::write(&path, bytes).map_err(|error| {
-            AuthError::CredentialStore(format!(
-                "could not write keychain OAuth opt-in marker: {error}"
-            ))
-        })?;
+        write_file_atomically(&path, &bytes)?;
     }
     Ok(())
 }
@@ -402,7 +413,7 @@ fn keychain_optin_clear_blocking(hook_id: &str) {
     if map.remove(hook_id).is_some()
         && let Ok(updated) = serde_json::to_vec(&map)
     {
-        let _ = std::fs::write(&path, updated);
+        let _ = write_file_atomically(&path, &updated);
     }
 }
 
