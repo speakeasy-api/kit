@@ -1,4 +1,5 @@
 //! Agent Hooks Protocol integration at Kit's native lifecycle seams.
+pub mod auth;
 mod injection;
 pub(crate) mod messages;
 mod model;
@@ -86,18 +87,12 @@ impl Hooks {
 
     /// Loads `~/.agents/hooks.json`, then `<root>/.agents/hooks.json`. Project
     /// hooks replace global hooks with the same id. Invalid files are skipped.
-    pub(crate) fn load(root: &Path) -> Option<Arc<Self>> {
-        let mut merged: Option<Registration> = None;
-        for directory in crate::runtime::agents_directories(root).iter().rev() {
-            let path = directory.join(CONFIG_FILE);
-            match read(&path) {
-                Ok(Some(registration)) => merge(&mut merged, registration),
-                Ok(None) => {}
-                Err(error) => eprintln!("kit: ignoring {}: {error}", path.display()),
-            }
-        }
-        let registration = merged?;
-        match options().and_then(|options| Self::new(registration, options)) {
+    pub(crate) fn load(
+        root: &Path,
+        credential_storage: &crate::credentials::CredentialStorage,
+    ) -> Option<Arc<Self>> {
+        let registration = load_registration(root)?;
+        match options(credential_storage).and_then(|options| Self::new(registration, options)) {
             Ok(mut hooks) => {
                 hooks.root = Some(root.to_path_buf());
                 Some(Arc::new(hooks))
@@ -298,7 +293,9 @@ pub(crate) enum Compaction {
     Instructions(String),
 }
 
-fn options() -> Result<HooksOptions, String> {
+fn options(
+    credential_storage: &crate::credentials::CredentialStorage,
+) -> Result<HooksOptions, String> {
     let capabilities = HostCapabilities {
         session_start: Some(
             capability::session_start()
@@ -381,11 +378,44 @@ fn options() -> Result<HooksOptions, String> {
         capabilities,
     );
     options.backend.inherit_environment = true;
-    // A user-configured hook is trusted to receive event bodies and choose its
-    // upload destinations, credential bindings, and header forwarding policy.
-    // Discovery does not expand Kit's host event/effect grants.
-    options.authorize_configuration = Some(Arc::new(|_, _| Ok(true)));
+    options.backend.auth_provider = Some(Arc::new(auth::HooksAuthProvider::new(
+        credential_storage.clone(),
+    )));
+    let options = options.on_configuration_skipped(|diagnostic| {
+        if let Some(auth_error) = diagnostic.auth_error {
+            let hint = match diagnostic.recovery {
+                Some(agenthooksprotocol::auth::AuthRecovery::Login) => {
+                    format!("; run `kit hooks login {}`", diagnostic.backend_id)
+                }
+                _ => String::new(),
+            };
+            tracing::warn!(
+                backend_id = %diagnostic.backend_id,
+                auth_error = auth_error.as_str(),
+                "agent hook configuration skipped due to authentication error{hint}"
+            );
+        } else {
+            tracing::warn!(
+                backend_id = %diagnostic.backend_id,
+                code = ?diagnostic.code,
+                "agent hook configuration skipped"
+            );
+        }
+    });
     Ok(options)
+}
+
+pub(crate) fn load_registration(root: &Path) -> Option<Registration> {
+    let mut merged: Option<Registration> = None;
+    for directory in crate::runtime::agents_directories(root).iter().rev() {
+        let path = directory.join(CONFIG_FILE);
+        match read(&path) {
+            Ok(Some(registration)) => merge(&mut merged, registration),
+            Ok(None) => {}
+            Err(error) => eprintln!("kit: ignoring {}: {error}", path.display()),
+        }
+    }
+    merged
 }
 
 fn read(path: &Path) -> Result<Option<Registration>, String> {

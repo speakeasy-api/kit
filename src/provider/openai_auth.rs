@@ -1675,7 +1675,7 @@ fn emit_auth_url(url: &str, format: OutputFormat) -> Result<(), AuthError> {
 }
 
 #[cfg(not(windows))]
-pub(super) fn open_browser_bounded(url: &str) {
+pub(crate) fn open_browser_bounded(url: &str) {
     let mut command = Command::new(if cfg!(target_os = "macos") {
         "open"
     } else {
@@ -1700,7 +1700,7 @@ pub(super) fn open_browser_bounded(url: &str) {
 }
 
 #[cfg(windows)]
-pub(super) fn open_browser_bounded(url: &str) {
+pub(crate) fn open_browser_bounded(url: &str) {
     use std::os::windows::ffi::OsStrExt as _;
     use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
 

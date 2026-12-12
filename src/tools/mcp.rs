@@ -1,12 +1,12 @@
 mod admission;
-mod auth;
+pub(crate) mod auth;
 mod credentials;
 mod event_auth;
 mod event_search;
 mod event_wire;
 mod events;
 mod login;
-mod machine;
+pub(crate) mod machine;
 mod refresh;
 #[cfg(test)]
 #[allow(

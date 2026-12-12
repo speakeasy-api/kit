@@ -114,7 +114,7 @@ impl Config {
     }
 }
 
-async fn read_secret(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>, String> {
+pub(crate) async fn read_secret(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>, String> {
     use tokio::io::AsyncReadExt;
     // Provisioning may rotate symlinks; check both the path and opened handle.
     // Nonblocking open also rejects a FIFO substituted between those checks.

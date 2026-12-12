@@ -20,7 +20,7 @@ pub const FLOW_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Kit's published client ID metadata document. Servers that accept URL
 /// client IDs read Kit's name, site and logo from it; the others fall back
 /// to dynamic registration.
-const CLIENT_METADATA_URL: &str = "https://kitagent.dev/oauth/client.json";
+pub(crate) const CLIENT_METADATA_URL: &str = "https://kitagent.dev/oauth/client.json";
 const MAX_CALLBACK_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Deserialize)]
@@ -380,7 +380,7 @@ async fn wait_for_callback(
     }
 }
 
-async fn request_target(stream: &mut TcpStream) -> Result<String, String> {
+pub(crate) async fn request_target(stream: &mut TcpStream) -> Result<String, String> {
     let mut bytes = Vec::new();
     loop {
         if bytes.len() >= MAX_CALLBACK_BYTES {
@@ -402,7 +402,7 @@ async fn request_target(stream: &mut TcpStream) -> Result<String, String> {
     parse_request_target(&bytes)
 }
 
-fn has_query_param(target: &str, name: &str) -> bool {
+pub(crate) fn has_query_param(target: &str, name: &str) -> bool {
     target
         .split_once('?')
         .map(|(_, query)| {
@@ -472,7 +472,7 @@ fn callback_page(success: bool, description: Option<&str>) -> String {
         .replace("{detail}", &detail)
 }
 
-async fn respond(stream: &mut TcpStream, success: bool, description: Option<&str>) {
+pub(crate) async fn respond(stream: &mut TcpStream, success: bool, description: Option<&str>) {
     let status = if success { "200 OK" } else { "400 Bad Request" };
     let body = callback_page(success, description);
     let response = format!(

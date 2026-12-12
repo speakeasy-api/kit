@@ -1200,7 +1200,7 @@ impl Runtime {
     pub fn with_hooks(runtime: Arc<Self>) -> Result<Arc<Self>, String> {
         let mut runtime = Arc::try_unwrap(runtime)
             .map_err(|_| "could not configure agent hooks after runtime was shared".to_string())?;
-        runtime.hooks = crate::ahp::Hooks::load(&runtime.root);
+        runtime.hooks = crate::ahp::Hooks::load(&runtime.root, &runtime.credential_storage);
         runtime.hooks_enabled = true;
         Ok(Arc::new(runtime))
     }
@@ -1682,7 +1682,7 @@ impl Runtime {
             skill_package_roots: self.skill_package_roots.clone(),
             skill_directories: self.skill_directories.clone(),
             hooks: if self.hooks_enabled {
-                crate::ahp::Hooks::load(&root)
+                crate::ahp::Hooks::load(&root, &self.credential_storage)
             } else {
                 None
             },

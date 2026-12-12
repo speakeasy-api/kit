@@ -1,0 +1,786 @@
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Instant,
+};
+
+use agenthooksprotocol::{
+    adapters::registered::{AuthChallenge, AuthContext, AuthProvider, AuthPurpose},
+    auth::{AuthErrorCode, CredentialStore, StoredCredentials},
+};
+use axum::{
+    Json, Router,
+    extract::State,
+    http::StatusCode,
+    response::IntoResponse,
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+    sync::Mutex,
+};
+use tokio_rustls::{TlsAcceptor, rustls};
+
+use super::{
+    HookLoginOptions, HooksAuthProvider, KitCredentialStore, credential_identity,
+    hook_login_with_handler, hook_logout, hook_status, list_hooks, resolve_secret_ref,
+};
+use crate::credentials::CredentialStorage;
+
+const TEST_CA: &[u8] = include_bytes!("../../fixtures/workload-auth/ca.pem");
+const TEST_CERT: &[u8] = include_bytes!("../../fixtures/workload-auth/server.der");
+const TEST_KEY: &[u8] = include_bytes!("../../fixtures/workload-auth/server-key.der");
+
+fn write_hooks_json(root: &std::path::Path, hooks: Value) {
+    let dir = root.join(".agents");
+    std::fs::create_dir_all(&dir).unwrap();
+    let payload = json!({
+        "protocolVersion": "draft",
+        "hooks": hooks,
+    });
+    std::fs::write(dir.join("hooks.json"), payload.to_string()).unwrap();
+}
+
+#[derive(Clone)]
+struct MockOAuthState {
+    issuer: String,
+    resource: String,
+    cimd_supported: bool,
+    registered_clients: Arc<Mutex<Vec<Value>>>,
+    token_requests: Arc<Mutex<Vec<String>>>,
+    token_counter: Arc<AtomicUsize>,
+}
+
+async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAuthState) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let origin = format!("http://{addr}");
+    let resource = format!("{origin}/hooks");
+    let state = MockOAuthState {
+        issuer: origin.clone(),
+        resource,
+        cimd_supported,
+        registered_clients: Arc::new(Mutex::new(Vec::new())),
+        token_requests: Arc::new(Mutex::new(Vec::new())),
+        token_counter: Arc::new(AtomicUsize::new(0)),
+    };
+
+    let app = Router::new()
+        .route(
+            "/hooks",
+            get(|State(state): State<MockOAuthState>| async move {
+                let header = format!(
+                    "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/hooks\"",
+                    state.issuer
+                );
+                (
+                    StatusCode::UNAUTHORIZED,
+                    [("www-authenticate", header)],
+                    "unauthorized",
+                )
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource/hooks",
+            get(|State(state): State<MockOAuthState>| async move {
+                Json(json!({
+                    "resource": state.resource,
+                    "authorization_servers": [state.issuer],
+                    "scopes_supported": ["hooks:read", "hooks:write"]
+                }))
+            }),
+        )
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(|State(state): State<MockOAuthState>| async move {
+                Json(json!({
+                    "issuer": state.issuer,
+                    "authorization_endpoint": format!("{}/authorize", state.issuer),
+                    "token_endpoint": format!("{}/token", state.issuer),
+                    "registration_endpoint": format!("{}/register", state.issuer),
+                    "code_challenge_methods_supported": ["S256"],
+                    "client_id_metadata_document_supported": state.cimd_supported,
+                    "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"]
+                }))
+            }),
+        )
+        .route(
+            "/register",
+            post(|State(state): State<MockOAuthState>, Json(body): Json<Value>| async move {
+                state.registered_clients.lock().await.push(body);
+                (
+                    StatusCode::CREATED,
+                    Json(json!({
+                        "client_id": "dcr-client-123",
+                        "token_endpoint_auth_method": "none"
+                    })),
+                )
+            }),
+        )
+        .route(
+            "/token",
+            post(|State(state): State<MockOAuthState>, body: String| async move {
+                state.token_requests.lock().await.push(body.clone());
+                let seq = state.token_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                Json(json!({
+                    "access_token": format!("access-token-{seq}"),
+                    "token_type": "Bearer",
+                    "refresh_token": format!("refresh-token-{seq}"),
+                    "expires_in": 3600,
+                    "scope": "hooks:read hooks:write"
+                }))
+                .into_response()
+            }),
+        )
+        .with_state(state.clone());
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    (origin, state)
+}
+
+struct HttpsTestServer {
+    origin: String,
+    token_calls: Arc<AtomicUsize>,
+    last_token_body: Arc<Mutex<Option<String>>>,
+    last_token_auth_header: Arc<Mutex<Option<String>>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for HttpsTestServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl HttpsTestServer {
+    fn client() -> reqwest::Client {
+        let cert = reqwest::Certificate::from_pem(TEST_CA).unwrap();
+        reqwest::Client::builder()
+            .tls_certs_only([cert])
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap()
+    }
+
+    async fn start() -> Self {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(TEST_CERT.to_vec())],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(TEST_KEY.to_vec()).into(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("https://{}", listener.local_addr().unwrap());
+        let token_calls = Arc::new(AtomicUsize::new(0));
+        let last_token_body = Arc::new(Mutex::new(None));
+        let last_token_auth_header = Arc::new(Mutex::new(None));
+
+        let origin_clone = origin.clone();
+        let token_calls_clone = Arc::clone(&token_calls);
+        let last_body_clone = Arc::clone(&last_token_body);
+        let last_auth_clone = Arc::clone(&last_token_auth_header);
+
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let acceptor = acceptor.clone();
+                let origin = origin_clone.clone();
+                let token_calls = Arc::clone(&token_calls_clone);
+                let last_body = Arc::clone(&last_body_clone);
+                let last_auth = Arc::clone(&last_auth_clone);
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(socket).await else {
+                        return;
+                    };
+                    let mut buf = Vec::new();
+                    let (header_end, content_length) = loop {
+                        let mut chunk = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let headers = std::str::from_utf8(&buf[..end]).unwrap_or("");
+                            let len = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            break (end + 4, len);
+                        }
+                    };
+                    while buf.len() < header_end + content_length {
+                        let mut chunk = [0u8; 4096];
+                        let Ok(n) = stream.read(&mut chunk).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let headers_str = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
+                    let request_line = headers_str.lines().next().unwrap_or("");
+                    let path = request_line.split_whitespace().nth(1).unwrap_or("/");
+                    let auth_header = headers_str.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("authorization")
+                            .then(|| v.trim().to_owned())
+                    });
+                    let body = std::str::from_utf8(&buf[header_end..header_end + content_length])
+                        .unwrap_or("")
+                        .to_owned();
+
+                    let (status, resp_body) = if path == "/.well-known/oauth-authorization-server" {
+                        (
+                            "200 OK",
+                            json!({
+                                "issuer": origin,
+                                "authorization_endpoint": format!("{origin}/authorize"),
+                                "token_endpoint": format!("{origin}/token"),
+                                "code_challenge_methods_supported": ["S256"],
+                                "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"]
+                            })
+                            .to_string(),
+                        )
+                    } else if path == "/token" {
+                        *last_body.lock().await = Some(body);
+                        *last_auth.lock().await = auth_header;
+                        let seq = token_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                        (
+                            "200 OK",
+                            json!({
+                                "access_token": format!("machine-token-{seq}"),
+                                "token_type": "Bearer",
+                                "expires_in": 3600,
+                                "scope": "hooks:write"
+                            })
+                            .to_string(),
+                        )
+                    } else {
+                        ("404 Not Found", "{}".to_owned())
+                    };
+
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        Self {
+            origin,
+            token_calls,
+            last_token_body,
+            last_token_auth_header,
+            task,
+        }
+    }
+}
+
+#[tokio::test]
+async fn credential_store_roundtrip_filesystem_and_memory() {
+    let dir = tempfile::tempdir().unwrap();
+    for storage in [
+        CredentialStorage::Memory,
+        CredentialStorage::Filesystem(dir.path().join("creds")),
+    ] {
+        let store = KitCredentialStore::new(&storage, "test-hook-identity");
+        assert!(store.load().await.unwrap().is_none());
+
+        let creds = StoredCredentials {
+            client_id: "client-1".into(),
+            client_secret: None,
+            access_token: Some("tok-123".into()),
+            refresh_token: Some("ref-456".into()),
+            expires_at: Some(9_999_999_999),
+            scope: Some("hooks:read".into()),
+            issuer: Some("https://issuer.example".into()),
+            resource: Some("https://hook.example/ahp".into()),
+        };
+        store.save(creds.clone()).await.unwrap();
+        assert_eq!(store.load().await.unwrap(), Some(creds));
+
+        store.clear().await.unwrap();
+        assert!(store.load().await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn resolve_secret_ref_supports_file_and_rejects_invalid_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret_file = dir.path().join("client.secret");
+    std::fs::write(&secret_file, "super-secret-value\n").unwrap();
+
+    let resolved = resolve_secret_ref(&format!("file:{}", secret_file.display()))
+        .await
+        .unwrap();
+    assert_eq!(resolved.as_str(), "super-secret-value");
+
+    assert!(
+        resolve_secret_ref("file:relative/secret.txt")
+            .await
+            .is_err()
+    );
+    assert!(resolve_secret_ref("env:123INVALID").await.is_err());
+    assert!(resolve_secret_ref("unsupported://foo").await.is_err());
+}
+
+#[test]
+fn credential_identity_distinguishes_fields() {
+    let a = credential_identity(
+        "org.example.a",
+        AuthPurpose::Event,
+        "https://hook.example/a",
+        Some("https://issuer.example"),
+        Some("cid"),
+        &["read".into()],
+    )
+    .unwrap();
+    let b = credential_identity(
+        "org.example.a",
+        AuthPurpose::Upload,
+        "https://hook.example/a",
+        Some("https://issuer.example"),
+        Some("cid"),
+        &["read".into()],
+    )
+    .unwrap();
+    let c = credential_identity(
+        "org.example.a",
+        AuthPurpose::Event,
+        "https://hook.example/a",
+        Some("https://issuer.example"),
+        Some("cid"),
+        &["write".into()],
+    )
+    .unwrap();
+    assert_ne!(a, b);
+    assert_ne!(a, c);
+}
+
+#[tokio::test]
+async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
+    let (origin, state) = start_mock_oauth_http_server(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = format!("{origin}/hooks");
+    write_hooks_json(
+        dir.path(),
+        json!([
+            {
+                "id": "org.example.cimd",
+                "transport": { "type": "http", "url": hook_url },
+                "subscriptions": []
+            }
+        ]),
+    );
+
+    // Before login: status reports not signed in, provider yields None.
+    let status_before = hook_status(dir.path(), Some("org.example.cimd"), &storage)
+        .await
+        .unwrap();
+    assert!(status_before.contains("not signed in"), "{status_before}");
+
+    let provider = HooksAuthProvider::new(storage.clone());
+    let ctx = AuthContext {
+        backend_id: "org.example.cimd".into(),
+        authentication: None,
+        destination: hook_url.clone(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
+
+    // Drive interactive login via loopback callback (simulating browser redirect).
+    let login_output = hook_login_with_handler(
+        dir.path(),
+        "org.example.cimd",
+        &storage,
+        HookLoginOptions::default(),
+        None,
+        |authorize_url| async move {
+            let parsed = url::Url::parse(&authorize_url).unwrap();
+            let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(
+                params.get("client_id").map(String::as_str),
+                Some(crate::tools::mcp::auth::CLIENT_METADATA_URL)
+            );
+            assert_eq!(
+                params.get("code_challenge_method").map(String::as_str),
+                Some("S256")
+            );
+            assert!(params.contains_key("code_challenge"));
+            assert_eq!(
+                params.get("resource").map(String::as_str),
+                Some(hook_url.as_str())
+            );
+            let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let state_param = params.get("state").unwrap().clone();
+            tokio::spawn(async move {
+                let callback = format!("{redirect_uri}?code=auth-code-xyz&state={state_param}");
+                let resp = reqwest::get(&callback).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+            });
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        login_output.contains("Authenticated hook `org.example.cimd`"),
+        "{login_output}"
+    );
+    // CIMD was used, so DCR endpoint was NOT called.
+    assert!(state.registered_clients.lock().await.is_empty());
+
+    // Provider now returns the persisted Bearer token.
+    let cred = provider.credential(ctx.clone()).await.unwrap().unwrap();
+    assert_eq!(cred.token, "access-token-1");
+
+    // Status shows signed in with issuer and scopes.
+    let status_after = list_hooks(dir.path(), &storage).await.unwrap();
+    assert!(status_after.contains("signed in"), "{status_after}");
+    assert!(
+        status_after.contains("hooks:read hooks:write"),
+        "{status_after}"
+    );
+
+    // Logout clears credentials.
+    let logout_msg = hook_logout(dir.path(), "org.example.cimd", &storage)
+        .await
+        .unwrap();
+    assert!(
+        logout_msg.contains("Cleared OAuth credentials"),
+        "{logout_msg}"
+    );
+    assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
+
+    // 401 challenge after logout reports InteractionRequired.
+    let challenge_err = provider
+        .challenge(
+            ctx,
+            AuthChallenge {
+                status: 401,
+                headers: BTreeMap::new(),
+                attempt_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        challenge_err.auth_code(),
+        Some(AuthErrorCode::InteractionRequired)
+    );
+}
+
+#[tokio::test]
+async fn interactive_unbound_hook_falls_back_to_dcr_when_cimd_unsupported() {
+    let (origin, state) = start_mock_oauth_http_server(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = format!("{origin}/hooks");
+    write_hooks_json(
+        dir.path(),
+        json!([
+            {
+                "id": "org.example.dcr",
+                "transport": { "type": "http", "url": hook_url },
+                "subscriptions": []
+            }
+        ]),
+    );
+
+    hook_login_with_handler(
+        dir.path(),
+        "org.example.dcr",
+        &storage,
+        HookLoginOptions::default(),
+        None,
+        |authorize_url| async move {
+            let parsed = url::Url::parse(&authorize_url).unwrap();
+            let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
+            assert_eq!(
+                params.get("client_id").map(String::as_str),
+                Some("dcr-client-123")
+            );
+            let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let state_param = params.get("state").unwrap().clone();
+            tokio::spawn(async move {
+                let callback = format!("{redirect_uri}?code=dcr-code&state={state_param}");
+                let resp = reqwest::get(&callback).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+            });
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(state.registered_clients.lock().await.len(), 1);
+    let provider = HooksAuthProvider::new(storage);
+    let cred = provider
+        .credential(AuthContext {
+            backend_id: "org.example.dcr".into(),
+            authentication: None,
+            destination: hook_url,
+            purpose: AuthPurpose::Event,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cred.token, "access-token-1");
+}
+
+#[tokio::test]
+async fn expired_interactive_token_refreshes_automatically_on_credential_and_401() {
+    let (origin, state) = start_mock_oauth_http_server(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = format!("{origin}/hooks");
+
+    let identity = credential_identity(
+        "org.example.refresh",
+        AuthPurpose::Event,
+        &hook_url,
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    let store = KitCredentialStore::new(&storage, &identity);
+    store
+        .save(StoredCredentials {
+            client_id: "client-refresh".into(),
+            client_secret: None,
+            access_token: Some("expired-token".into()),
+            refresh_token: Some("stored-refresh-token".into()),
+            expires_at: Some(1), // already expired
+            scope: Some("hooks:read".into()),
+            issuer: Some(origin.clone()),
+            resource: Some(hook_url.clone()),
+        })
+        .await
+        .unwrap();
+
+    let provider = HooksAuthProvider::new(storage.clone());
+    let ctx = AuthContext {
+        backend_id: "org.example.refresh".into(),
+        authentication: None,
+        destination: hook_url,
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+
+    // Automatic refresh on expired token.
+    let cred = provider.credential(ctx.clone()).await.unwrap().unwrap();
+    assert_eq!(cred.token, "access-token-1");
+    assert_eq!(state.token_counter.load(Ordering::SeqCst), 1);
+
+    // 401 challenge triggers another refresh and returns Ok(()).
+    provider
+        .challenge(
+            ctx.clone(),
+            AuthChallenge {
+                status: 401,
+                headers: BTreeMap::new(),
+                attempt_id: Some(cred.attempt_id),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.token_counter.load(Ordering::SeqCst), 2);
+    let refreshed = provider.credential(ctx).await.unwrap().unwrap();
+    assert_eq!(refreshed.token, "access-token-2");
+}
+
+#[tokio::test]
+async fn client_credentials_acquires_token_without_touching_persistent_store() {
+    let server = HttpsTestServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let cred_dir = dir.path().join("creds");
+    let storage = CredentialStorage::Filesystem(cred_dir.clone());
+    let secret_file = dir.path().join("cc.secret");
+    std::fs::write(&secret_file, "my-machine-secret\n").unwrap();
+
+    let provider =
+        HooksAuthProvider::with_http_client(storage.clone(), Some(HttpsTestServer::client()));
+    let resource = format!("{}/hooks", server.origin);
+    let ctx = AuthContext {
+        backend_id: "org.example.machine".into(),
+        authentication: Some(json!({
+            "type": "oauth",
+            "flow": "client_credentials",
+            "issuer": server.origin,
+            "resource": resource,
+            "clientId": "svc-client",
+            "clientSecretRef": format!("file:{}", secret_file.display()),
+            "scopes": ["hooks:write"]
+        })),
+        destination: resource.clone(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+
+    let cred = provider.credential(ctx.clone()).await.unwrap().unwrap();
+    assert_eq!(cred.token, "machine-token-1");
+    assert_eq!(server.token_calls.load(Ordering::SeqCst), 1);
+    let token_body = server.last_token_body.lock().await.clone().unwrap();
+    assert!(
+        token_body.contains("grant_type=client_credentials"),
+        "{token_body}"
+    );
+    assert!(token_body.contains("scope=hooks%3Awrite"), "{token_body}");
+    assert!(server.last_token_auth_header.lock().await.is_some());
+
+    // Subsequent call reuses cached in-memory token without hitting /token again.
+    let cached = provider.credential(ctx.clone()).await.unwrap().unwrap();
+    assert_eq!(cached.token, "machine-token-1");
+    assert_eq!(server.token_calls.load(Ordering::SeqCst), 1);
+
+    // Persistent credential directory was never written to.
+    assert!(!cred_dir.exists());
+
+    // 401 challenge forces re-acquisition of a fresh machine token.
+    provider
+        .challenge(
+            ctx.clone(),
+            AuthChallenge {
+                status: 401,
+                headers: BTreeMap::new(),
+                attempt_id: Some(cached.attempt_id),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(server.token_calls.load(Ordering::SeqCst), 2);
+    let rotated = provider.credential(ctx).await.unwrap().unwrap();
+    assert_eq!(rotated.token, "machine-token-2");
+}
+
+#[tokio::test]
+async fn static_bearer_and_403_insufficient_scope_behave_as_expected() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret_file = dir.path().join("bearer.token");
+    std::fs::write(&secret_file, "static-secret-token\n").unwrap();
+
+    let provider = HooksAuthProvider::new(CredentialStorage::Memory);
+    let bearer_ctx = AuthContext {
+        backend_id: "org.example.bearer".into(),
+        authentication: Some(json!({
+            "type": "bearer",
+            "tokenRef": format!("file:{}", secret_file.display())
+        })),
+        destination: "https://hooks.example/events".into(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    let cred = provider.credential(bearer_ctx).await.unwrap().unwrap();
+    assert_eq!(cred.token, "static-secret-token");
+
+    // 403 insufficient_scope on an unbound hook parses required scopes.
+    let mut headers = BTreeMap::new();
+    headers.insert(
+        "www-authenticate".into(),
+        "Bearer error=\"insufficient_scope\", scope=\"hooks:admin hooks:write\"".into(),
+    );
+    let unbound_ctx = AuthContext {
+        backend_id: "org.example.unbound".into(),
+        authentication: None,
+        destination: "https://hooks.example/events".into(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    let err = provider
+        .challenge(
+            unbound_ctx,
+            AuthChallenge {
+                status: 403,
+                headers,
+                attempt_id: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.auth_code(), Some(AuthErrorCode::InteractionRequired));
+    assert_eq!(err.required_scopes(), &["hooks:admin", "hooks:write"]);
+}
+
+#[tokio::test]
+async fn interactive_login_rejects_client_credentials_and_stdio_hooks() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    write_hooks_json(
+        dir.path(),
+        json!([
+            {
+                "id": "org.example.stdio",
+                "transport": { "type": "stdio", "command": "/bin/true", "lifecycle": "persistent" },
+                "subscriptions": []
+            },
+            {
+                "id": "org.example.cc",
+                "transport": { "type": "http", "url": "https://hooks.example/events" },
+                "authentication": {
+                    "type": "oauth",
+                    "flow": "client_credentials",
+                    "issuer": "https://auth.example",
+                    "resource": "https://hooks.example/events",
+                    "clientId": "svc"
+                },
+                "subscriptions": []
+            }
+        ]),
+    );
+
+    let err_stdio = hook_login_with_handler(
+        dir.path(),
+        "org.example.stdio",
+        &storage,
+        HookLoginOptions::default(),
+        None,
+        |_| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(err_stdio.contains("stdio"), "{err_stdio}");
+
+    let err_cc = hook_login_with_handler(
+        dir.path(),
+        "org.example.cc",
+        &storage,
+        HookLoginOptions::default(),
+        None,
+        |_| async { Ok(()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(err_cc.contains("client_credentials"), "{err_cc}");
+}
