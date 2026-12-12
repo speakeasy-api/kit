@@ -221,11 +221,16 @@ pub async fn restore(
     }
 }
 
-pub async fn refresh(
+pub(super) enum Refreshed {
+    Exchanged(String),
+    FromStore(String),
+}
+
+pub(super) async fn refresh(
     manager: &mut AuthorizationManager,
     credential_storage: &CredentialStorage,
     rejected_access_token: &str,
-) -> Result<String, AuthError> {
+) -> Result<Refreshed, AuthError> {
     let _refresh_lock = credential_storage.lock_refresh().await.map_err(|error| {
         AuthError::InternalError(format!("could not lock MCP credential refresh: {error}"))
     })?;
@@ -234,10 +239,10 @@ pub async fn refresh(
     }
     let current_access_token = manager.get_access_token().await?;
     if current_access_token != rejected_access_token {
-        return Ok(current_access_token);
+        return Ok(Refreshed::FromStore(current_access_token));
     }
     manager.refresh_token().await?;
-    manager.get_access_token().await
+    manager.get_access_token().await.map(Refreshed::Exchanged)
 }
 
 async fn manager(
@@ -489,7 +494,8 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        Config, begin, credential_identity, has_query_param, parse_request_target, refresh, restore,
+        Config, Refreshed, begin, credential_identity, has_query_param, parse_request_target,
+        refresh, restore,
     };
     use crate::tools::mcp::CredentialStorage;
 
@@ -609,16 +615,12 @@ mod tests {
         waiting_manager.set_credential_store(store);
 
         let storage = CredentialStorage::Memory;
-        assert_eq!(
-            refresh(&mut manager, &storage, "old-access").await.unwrap(),
-            "new-access"
+        assert!(
+            matches!(refresh(&mut manager, &storage, "old-access").await.unwrap(),Refreshed::Exchanged(token) if token=="new-access")
         );
         server.await.unwrap();
-        assert_eq!(
-            refresh(&mut waiting_manager, &storage, "old-access")
-                .await
-                .unwrap(),
-            "new-access"
+        assert!(
+            matches!(refresh(&mut waiting_manager, &storage, "old-access").await.unwrap(),Refreshed::FromStore(token) if token=="new-access")
         );
     }
 

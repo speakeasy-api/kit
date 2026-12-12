@@ -35,12 +35,14 @@ impl Drop for Worker {
 #[derive(Debug, Default)]
 pub(super) struct Delivery {
     live: AtomicBool,
+    grant: Option<Arc<AtomicBool>>,
     pending: AtomicBool,
 }
 impl Delivery {
-    pub(super) fn for_events() -> Self {
+    pub(super) fn for_grant(grant: Option<Arc<AtomicBool>>) -> Self {
         Self {
             live: AtomicBool::new(true),
+            grant,
             ..Self::default()
         }
     }
@@ -49,6 +51,10 @@ impl Delivery {
     }
     pub(super) fn is_live(&self) -> bool {
         self.live.load(Ordering::Acquire)
+            && self
+                .grant
+                .as_ref()
+                .is_none_or(|grant| grant.load(Ordering::Acquire))
     }
     pub(super) fn consume(&self) -> bool {
         self.pending.store(false, Ordering::Release);
@@ -623,7 +629,7 @@ async fn run(weak: Weak<Inner>, server: String, mut commands: mpsc::Receiver<Com
                         snapshot: Snapshot {
                             generation: command.generation,
                             filter: Arc::new(command.filter),
-                            delivery: Arc::new(Delivery::for_events()),
+                            delivery: Arc::new(Delivery::for_grant(None)),
                         },
                         acknowledged,
                     };

@@ -389,14 +389,25 @@ struct OAuthSession {
 }
 
 struct OAuthSessionTokens {
+    // Only a verified exchange may carry event cursors across token changes.
+    event_grant: Arc<AtomicBool>,
+    event_token: Option<Arc<zeroize::Zeroizing<String>>>,
     applied: String,
     pending: Option<PendingRefresh>,
 }
 
 enum PendingRefresh {
-    Refreshing { generation: u64, cancelled: bool },
-    Ready { generation: u64, token: String },
-    Failed { generation: u64 },
+    Refreshing {
+        generation: u64,
+        cancelled: bool,
+    },
+    Ready {
+        generation: u64,
+        token: auth::Refreshed,
+    },
+    Failed {
+        generation: u64,
+    },
 }
 
 enum OpportunisticRefresh {
@@ -598,6 +609,8 @@ impl OAuthSession {
             machine_expires: AtomicU64::new(0),
             manager: Mutex::new(manager),
             tokens: std::sync::Mutex::new(OAuthSessionTokens {
+                event_grant: Arc::new(AtomicBool::new(true)),
+                event_token: None,
                 applied: access_token,
                 pending: None,
             }),
@@ -691,7 +704,7 @@ impl OAuthSession {
         manager: &mut AuthorizationManager,
         storage: &CredentialStorage,
         rejected: &str,
-    ) -> Result<String, String> {
+    ) -> Result<auth::Refreshed, String> {
         if let Some((url, config)) = &self.machine {
             // The existing manager mutex and operation gate serialize acquisition.
             // Prepare completely before replacing; cancellation leaves the old pair
@@ -701,7 +714,7 @@ impl OAuthSession {
             let expires = machine::expiry(&replacement, started).await?;
             *manager = replacement;
             self.machine_expires.store(expires, Ordering::Release);
-            Ok(token)
+            Ok(auth::Refreshed::Exchanged(token))
         } else {
             auth::refresh(manager, storage, rejected)
                 .await
@@ -727,8 +740,8 @@ impl OAuthSession {
                 .await
                 .map_err(|error| error.to_string());
             let mut tokens = self.lock_tokens()?;
-            let token = refreshed?;
-            tokens.applied = token.clone();
+            tokens.apply(refreshed?);
+            let token = tokens.applied.clone();
             tokens.pending = None;
             Ok(token)
         }
@@ -785,10 +798,14 @@ impl OAuthSession {
                         return Err(OAuthSessionError::GenerationRetired);
                     }
                     match refreshed {
-                        Ok(token) => {
+                        Ok(refreshed) => {
+                            let token = match &refreshed {
+                                auth::Refreshed::Exchanged(token)
+                                | auth::Refreshed::FromStore(token) => token.clone(),
+                            };
                             tokens.pending = Some(PendingRefresh::Ready {
                                 generation,
-                                token: token.clone(),
+                                token: refreshed,
                             });
                             Ok(OpportunisticRefresh::Apply { token, generation })
                         }
@@ -842,7 +859,7 @@ impl OAuthSession {
             PendingRefresh::Failed { generation } => generation,
             PendingRefresh::Ready { generation, token } => {
                 if commit {
-                    tokens.applied = token;
+                    tokens.apply(token);
                 }
                 generation
             }
@@ -4994,6 +5011,16 @@ mod tests {
         tokio::task::JoinHandle<()>,
         oneshot::Receiver<()>,
     ) {
+        oauth_session_with_response_gate(None).await
+    }
+
+    async fn oauth_session_with_response_gate(
+        resume: Option<oneshot::Receiver<()>>,
+    ) -> (
+        Arc<OAuthSession>,
+        tokio::task::JoinHandle<()>,
+        oneshot::Receiver<()>,
+    ) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let (request_seen_tx, request_seen_rx) = oneshot::channel();
@@ -5002,7 +5029,11 @@ mod tests {
             let mut request = [0; 4096];
             assert!(stream.read(&mut request).await.unwrap() > 0);
             let _ = request_seen_tx.send(());
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if let Some(resume) = resume {
+                resume.await.unwrap();
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
             let body = r#"{"access_token":"new-access","token_type":"Bearer","refresh_token":"new-refresh","expires_in":3600}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5352,6 +5383,66 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn event_exchange_does_not_need_the_operation_gate_and_preserves_the_grant() {
+        let runtime = super::empty();
+        let (resume, paused) = oneshot::channel();
+        let (session, issuer, seen) = oauth_session_with_response_gate(Some(paused)).await;
+        assert!(
+            session
+                .manager
+                .lock()
+                .await
+                .initialize_from_store()
+                .await
+                .unwrap()
+        );
+        runtime
+            .inner
+            .oauth_sessions
+            .lock()
+            .await
+            .insert("remote".into(), session.clone());
+        let grant = session.lock_tokens().unwrap().event_grant.clone();
+        let gate = runtime.operation_gate("remote").await;
+        let writer = gate.write().await;
+        // Server removal need not wait for an exchange, even when it reaches
+        // the token endpoint. No SDK transport publication takes place here.
+        let renewal = runtime.renew_event_auth("remote", &session, &grant, "old-access");
+        tokio::pin!(renewal);
+        tokio::select! {
+            result=&mut renewal=>panic!("unexpected early renewal: {result:?}"),
+            result=seen=>result.unwrap(),
+        }
+        let replay = session.opportunistic_refresh(&CredentialStorage::Memory);
+        tokio::pin!(replay);
+        // Reserve the replay before the issuer releases the rotated token.
+        tokio::select! {
+            biased;
+            _=&mut replay=>panic!("unexpected early replay"),
+            ()=std::future::ready(())=>{},
+        }
+        assert!(session.lock_tokens().unwrap().pending.is_some());
+        resume.send(()).unwrap();
+        renewal.await.unwrap();
+        drop(writer);
+        issuer.await.unwrap();
+        {
+            let tokens = session.lock_tokens().unwrap();
+            assert_eq!(tokens.applied, "old-access");
+            assert_eq!(tokens.event_bearer(), "new-access");
+        }
+        let OpportunisticRefresh::Apply { token, generation } = replay.await.unwrap() else {
+            panic!("expected tool replay")
+        };
+        assert_eq!(token, "new-access");
+        session.finish_replay(generation, true).unwrap();
+        assert!(Arc::ptr_eq(
+            &grant,
+            &session.lock_tokens().unwrap().event_grant
+        ));
     }
 
     #[tokio::test]
