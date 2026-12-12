@@ -11,7 +11,24 @@ pub(super) struct Poll {
     reply: oneshot::Sender<Value>,
 }
 
+fn assert_metadata(params: &Value, header: &str) {
+    let meta = &params["_meta"];
+    assert_eq!(
+        header_value(header, "mcp-protocol-version"),
+        Some("2026-07-28")
+    );
+    assert_eq!(
+        meta["io.modelcontextprotocol/protocolVersion"],
+        "2026-07-28"
+    );
+    assert_eq!(
+        meta["io.modelcontextprotocol/clientCapabilities"]["extensions"][EXTENSION],
+        json!({})
+    );
+}
+
 pub(super) fn list(request: &Value, header: &str) -> Value {
+    assert_metadata(&request["params"], header);
     assert_eq!(header_value(header, "mcp-method"), Some("events/list"));
     assert_eq!(header_value(header, "mcp-name"), None);
     match request["params"]["cursor"].as_str() {
@@ -31,6 +48,7 @@ pub(super) async fn poll(
     params: Value,
     header: &str,
 ) -> Option<Value> {
+    assert_metadata(&params, header);
     let (reply, response) = oneshot::channel();
     sender
         .send(Poll {
@@ -40,7 +58,10 @@ pub(super) async fn poll(
         })
         .ok()?;
     tokio::select! {
-        response = response => response.ok(),
+        response = response => match response.ok()? {
+            Value::Null=> { super::response(stream,"503 Service Unavailable",None).await;None }
+            value=>Some(value)
+        },
         _ = stream.read_u8() => None,
     }
 }
@@ -195,13 +216,6 @@ async fn event_watches_resume_and_stop_with_session_isolation() {
         .reply
         .send(batch("middle", vec![repeated.clone()], false, true))
         .unwrap();
-    let first_delivery = tokio::time::timeout(Duration::from_secs(15), alice.recv())
-        .await
-        .expect("first event did not wake the session")
-        .unwrap()
-        .message;
-    assert!(first_delivery.contains("first payload marker"));
-    assert!(!first_delivery.contains("</system-reminder>"));
     let second = next_poll(&mut polls, "first", json!("middle")).await;
     second
         .reply
@@ -212,6 +226,16 @@ async fn event_watches_resume_and_stop_with_session_isolation() {
             true,
         ))
         .unwrap();
+    let first_delivery = tokio::time::timeout(Duration::from_secs(15), alice.recv())
+        .await
+        .expect("first event did not wake the session")
+        .unwrap();
+    // A Stop before ACP commits the first batch must not reorder the second.
+    assert!(first_delivery.is_batch());
+    alice.retry(first_delivery);
+    let first_delivery = alice.recv().await.unwrap().message;
+    assert!(first_delivery.contains("first payload marker"));
+    assert!(!first_delivery.contains("</system-reminder>"));
     let received = tokio::time::timeout(Duration::from_secs(15), alice.recv())
         .await
         .expect("second event did not wake the session")
@@ -308,4 +332,125 @@ async fn retired_routes_reject_inflight_admission_and_cancel_queued_batches() {
     .await
     .unwrap();
     assert!(current.recv().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn retry_bootstrap_and_retire_unread_payload_on_server_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp.json");
+    let (peer, mut polls) = event_peer().await;
+    let (replacement, _) = event_peer().await;
+    let runtime = runtime(&path, &[("remote", &peer)]).await;
+    let mut route = runtime.subscribe("alice".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    let (result, ()) = tokio::join!(
+        invoke_as(
+            &tool,
+            "alice",
+            json!({"operation":"subscribe","server":"remote","events":[{"name":NAME,"arguments":{"repo":"first"}}]})
+        ),
+        async {
+            next_poll(&mut polls, "first", Value::Null)
+                .await
+                .reply
+                .send(Value::Null)
+                .unwrap();
+        }
+    );
+    assert_eq!(result.unwrap()["subscriptions"][0]["state"], "retrying");
+    next_poll(&mut polls, "first", Value::Null)
+        .await
+        .reply
+        .send(batch("start", vec![], false, true))
+        .unwrap();
+    next_poll(&mut polls, "first", json!("start"))
+        .await
+        .reply
+        .send(batch(
+            "cursor",
+            vec![event("evt", "from old tenant")],
+            false,
+            true,
+        ))
+        .unwrap();
+    let mut inflight = next_poll(&mut polls, "first", json!("cursor")).await;
+    config(&path, &[("remote", &replacement)]);
+    runtime.reload_config().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(15), inflight.reply.closed())
+        .await
+        .unwrap();
+    let watches = status(&tool, "alice", None).await;
+    assert_eq!(watches[0]["state"], "stopped");
+    assert!(watches[0]["reason"].as_str().unwrap().contains("changed"));
+    assert!(route.recv().now_or_never().is_none());
+}
+
+#[tokio::test]
+async fn combined_status_and_unsubscribe_do_not_wait_for_the_server_gate() {
+    let directory = tempfile::tempdir().unwrap();
+    let (peer, mut polls) = event_peer().await;
+    let runtime = runtime(&directory.path().join("mcp.json"), &[("remote", &peer)]).await;
+    let _route = runtime.subscribe("alice".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    invoke_as(&tool,"alice",json!({"operation":"subscribe","server":"remote","notifications":{"toolsListChanged":true}})).await.unwrap();
+    subscribe(&tool, "alice", "remote", "first", &mut polls).await;
+    let mut inflight = next_poll(&mut polls, "first", json!("start")).await;
+    let gate = runtime.operation_gate("remote").await;
+    let _writer = tokio::time::timeout(Duration::from_secs(15), gate.write_owned())
+        .await
+        .unwrap();
+    let all = invoke_as(&tool, "alice", json!({"operation":"status"}))
+        .await
+        .unwrap();
+    assert_eq!(all["notifications"][0]["server"], "remote");
+    assert_eq!(all["subscriptions"][0]["name"], NAME);
+    invoke_as(
+        &tool,
+        "alice",
+        json!({"operation":"unsubscribe","server":"remote"}),
+    )
+    .await
+    .unwrap();
+    let none = invoke_as(&tool, "alice", json!({"operation":"status"}))
+        .await
+        .unwrap();
+    assert_eq!(none["notifications"], json!([]));
+    assert_eq!(none["subscriptions"], json!([]));
+    tokio::time::timeout(Duration::from_secs(15), inflight.reply.closed())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn unsubscribe_fences_inflight_event_admission() {
+    let directory = tempfile::tempdir().unwrap();
+    let (peer, mut polls) = event_peer().await;
+    let runtime = runtime(&directory.path().join("mcp.json"), &[("remote", &peer)]).await;
+    let _route = runtime.subscribe("alice".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    let (result, ()) = tokio::join!(
+        invoke_as(
+            &tool,
+            "alice",
+            json!({"operation":"subscribe","server":"remote","events":[{"name":NAME,"arguments":{"repo":"pending"}}]})
+        ),
+        async {
+            let pending = next_poll(&mut polls, "pending", Value::Null).await;
+            invoke_as(
+                &tool,
+                "alice",
+                json!({"operation":"unsubscribe","server":"remote"}),
+            )
+            .await
+            .unwrap();
+            pending
+                .reply
+                .send(batch("start", vec![], false, false))
+                .unwrap();
+        }
+    );
+    assert!(result.is_err());
+    assert!(status(&tool, "alice", None).await.is_empty());
+    subscribe(&tool, "alice", "remote", "later", &mut polls).await;
+    assert_eq!(status(&tool, "alice", None).await.len(), 1);
 }

@@ -10,7 +10,10 @@ use super::object;
 use agentkit_mcp::{McpHttpClient, StreamableHttpTransportConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
-use reqwest::header::{HeaderName, HeaderValue};
+use reqwest::{
+    StatusCode,
+    header::{AUTHORIZATION, HOST, HeaderName, HeaderValue},
+};
 use rmcp::{
     model::{ClientJsonRpcMessage, ServerJsonRpcMessage},
     transport::streamable_http_client::{
@@ -23,18 +26,21 @@ use serde_json::Value;
 const MAX_PAGES: usize = 32;
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
 const MAX_EVENTS: usize = 50;
+const MAX_BATCH_BYTES: usize = 64 * 1024;
+const MAX_REDIRECTS: usize = 10;
+const PROTOCOL_VERSION: &str = "2026-07-28";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct Endpoint {
     uri: Arc<str>,
     transport: Transport,
+    headers: HashMap<HeaderName, HeaderValue>,
 }
 
 enum Transport {
     Static {
         client: reqwest::Client,
         token: Option<String>,
-        headers: HashMap<HeaderName, HeaderValue>,
     },
     Custom(Arc<dyn McpHttpClient>),
 }
@@ -44,8 +50,22 @@ pub(super) struct Client(Arc<Endpoint>);
 
 #[derive(Debug)]
 pub(super) enum Failure {
+    Auth,
     Retry,
+    RetryAfter(Duration),
     Stop(String),
+}
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Auth => formatter.write_str("MCP Events request is not authorized"),
+            Self::Retry | Self::RetryAfter(_) => {
+                formatter.write_str("MCP Events request temporarily unavailable")
+            }
+            Self::Stop(message) => formatter.write_str(message),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -65,6 +85,11 @@ struct Page {
     next_cursor: Option<String>,
 }
 
+enum Response {
+    Value(Value),
+    TooLarge,
+}
+
 impl Client {
     pub(super) fn new(config: &StreamableHttpTransportConfig) -> Result<Self, String> {
         let url = url::Url::parse(&config.url).map_err(|_| "invalid MCP Events endpoint")?;
@@ -80,44 +105,68 @@ impl Client {
         } else {
             Transport::Static {
                 client: reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
+                    .redirect(same_origin_redirects())
                     .build()
                     .map_err(|_| "could not build the MCP Events HTTP client")?,
                 token: config.bearer_token.clone(),
-                headers: config
-                    .headers
-                    .iter()
-                    .filter(|(name, _)| !reserved_header(name))
-                    .cloned()
-                    .collect(),
             }
         };
+        let headers = config
+            .headers
+            .iter()
+            .filter(|(name, _)| {
+                !reserved_header(name)
+                    && !(config.http_client.is_some() && (*name == AUTHORIZATION || *name == HOST))
+            })
+            .cloned()
+            .collect();
         Ok(Self(Arc::new(Endpoint {
             uri: Arc::from(config.url.as_str()),
             transport,
+            headers,
         })))
     }
 
-    pub(super) async fn list(&self) -> Result<Vec<Value>, String> {
+    pub(super) async fn list(&self) -> Result<Vec<Value>, Failure> {
+        self.catalog(None).await
+    }
+
+    pub(super) async fn lookup(&self, names: &[&str]) -> Result<Vec<Value>, Failure> {
+        self.catalog(Some(names.iter().copied().collect())).await
+    }
+
+    async fn catalog(&self, mut remaining: Option<HashSet<&str>>) -> Result<Vec<Value>, Failure> {
         let mut events = Vec::new();
         let mut cursor = None;
         let mut seen = HashSet::new();
         let mut bytes = 0;
         for _ in 0..MAX_PAGES {
+            if remaining.as_ref().is_some_and(HashSet::is_empty) {
+                return Ok(events);
+            }
             let params = cursor.map_or_else(
                 || object([]),
                 |cursor| object([("cursor", Value::String(cursor))]),
             );
-            let value = self
-                .request("events/list", params, HashMap::new())
-                .await
-                .map_err(|failure| match failure {
-                    Failure::Retry => "MCP event catalog temporarily unavailable".into(),
-                    Failure::Stop(message) => message,
-                })?;
+            let Response::Value(value) =
+                self.request("events/list", params, HashMap::new()).await?
+            else {
+                return Err(Failure::Stop(
+                    "MCP event catalog exceeds the size limit".into(),
+                ));
+            };
             let page: Page = serde_json::from_value(value)
-                .map_err(|_| "invalid events/list result".to_owned())?;
+                .map_err(|_| Failure::Stop("invalid events/list result".into()))?;
             for event in page.events {
+                let Some(name) = event.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                if remaining
+                    .as_ref()
+                    .is_some_and(|names| !names.contains(name))
+                {
+                    continue;
+                }
                 let Some(schema) = event.get("inputSchema") else {
                     continue;
                 };
@@ -127,23 +176,37 @@ impl Client {
                 }
                 bytes += event.to_string().len();
                 if bytes > MAX_CATALOG_BYTES {
-                    return Err("MCP event catalog exceeds the size limit".into());
+                    return Err(Failure::Stop(
+                        "MCP event catalog exceeds the size limit".into(),
+                    ));
+                }
+                if let Some(names) = &mut remaining {
+                    names.remove(name);
                 }
                 events.push(event);
+                if remaining.as_ref().is_some_and(HashSet::is_empty) {
+                    return Ok(events);
+                }
             }
             let Some(next_cursor) = page.next_cursor else {
                 return Ok(events);
             };
             bytes += next_cursor.len();
             if bytes > MAX_CATALOG_BYTES {
-                return Err("MCP event catalog exceeds the size limit".into());
+                return Err(Failure::Stop(
+                    "MCP event catalog exceeds the size limit".into(),
+                ));
             }
             if !seen.insert(next_cursor.clone()) {
-                return Err("MCP event catalog repeated a pagination cursor".into());
+                return Err(Failure::Stop(
+                    "MCP event catalog repeated a pagination cursor".into(),
+                ));
             }
             cursor = Some(next_cursor);
         }
-        Err("MCP event catalog exceeds the page limit".into())
+        Err(Failure::Stop(
+            "MCP event catalog exceeds the page limit".into(),
+        ))
     }
 
     pub(super) async fn poll(
@@ -158,33 +221,54 @@ impl Client {
             HeaderName::from_static("mcp-name"),
             routing_value(name).map_err(Failure::Stop)?,
         );
-        let value = self
-            .request(
-                "events/poll",
-                object([
-                    ("name", name.into()),
-                    ("arguments", arguments.clone()),
-                    ("cursor", cursor.into()),
-                    ("maxEvents", MAX_EVENTS.into()),
-                ]),
-                headers,
-            )
-            .await?;
-        if value.to_string().len() > 64 * 1024 {
-            return Err(Failure::Stop("MCP event batch exceeds 64 KiB".into()));
-        }
+        // Shrink a large page without advancing its cursor. A server that honors
+        // maxEvents will return the remaining occurrences on subsequent polls.
+        let mut max_events = MAX_EVENTS;
+        let value = loop {
+            let reply = self
+                .request(
+                    "events/poll",
+                    object([
+                        ("name", name.into()),
+                        ("arguments", arguments.clone()),
+                        ("cursor", cursor.into()),
+                        ("maxEvents", max_events.into()),
+                    ]),
+                    headers.clone(),
+                )
+                .await?;
+            let count = match reply {
+                Response::Value(value) => {
+                    let count = value["events"].as_array().map_or(0, Vec::len);
+                    if count > max_events {
+                        return Err(Failure::Stop(
+                            "events/poll exceeded the requested maximum count".into(),
+                        ));
+                    }
+                    if value.to_string().len() <= MAX_BATCH_BYTES {
+                        break value;
+                    }
+                    count
+                }
+                Response::TooLarge => max_events,
+            };
+            if count < 2 {
+                return Err(Failure::Stop(
+                    "A single MCP event or its poll metadata exceeds 64 KiB".into(),
+                ));
+            }
+            max_events = count / 2;
+        };
         let batch: Batch = serde_json::from_value(value)
             .map_err(|_| Failure::Stop("invalid events/poll result".into()))?;
-        if batch.events.len() > MAX_EVENTS
-            || batch.events.iter().any(|event| {
-                event.get("name").and_then(Value::as_str) != Some(name)
-                    || !event["eventId"]
-                        .as_str()
-                        .is_some_and(|id| !id.is_empty() && id.len() <= 1024)
-                    || !event.get("timestamp").is_some_and(Value::is_string)
-                    || !event.get("data").is_some_and(Value::is_object)
-            })
-        {
+        if batch.events.iter().any(|event| {
+            event.get("name").and_then(Value::as_str) != Some(name)
+                || !event["eventId"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty() && id.len() <= 1024)
+                || !event.get("timestamp").is_some_and(Value::is_string)
+                || !event.get("data").is_some_and(Value::is_object)
+        }) {
             return Err(Failure::Stop("invalid events/poll event batch".into()));
         }
         Ok(batch)
@@ -195,14 +279,27 @@ impl Client {
         method: &'static str,
         mut params: Value,
         mut routing_headers: HashMap<HeaderName, HeaderValue>,
-    ) -> Result<Value, Failure> {
-        params["_meta"] = object([(
-            "io.modelcontextprotocol/clientCapabilities",
-            object([(
-                "extensions",
-                object([(super::event_search::EXTENSION, object([]))]),
-            )]),
-        )]);
+    ) -> Result<Response, Failure> {
+        params["_meta"] = object([
+            (
+                "io.modelcontextprotocol/protocolVersion",
+                PROTOCOL_VERSION.into(),
+            ),
+            (
+                "io.modelcontextprotocol/clientInfo",
+                object([
+                    ("name", "kit".into()),
+                    ("version", env!("CARGO_PKG_VERSION").into()),
+                ]),
+            ),
+            (
+                "io.modelcontextprotocol/clientCapabilities",
+                object([(
+                    "extensions",
+                    object([(super::event_search::EXTENSION, object([]))]),
+                )]),
+            ),
+        ]);
         let mut id = [0u8; 16];
         getrandom::fill(&mut id)
             .map_err(|_| Failure::Stop("could not generate an MCP request ID".into()))?;
@@ -220,28 +317,30 @@ impl Client {
         );
         routing_headers.insert(
             HeaderName::from_static("mcp-protocol-version"),
-            HeaderValue::from_static("2026-07-28"),
+            HeaderValue::from_static(PROTOCOL_VERSION),
         );
+        let mut headers = self.0.headers.clone();
+        headers.extend(routing_headers);
         tokio::time::timeout(REQUEST_TIMEOUT, async {
             let response = match &self.0.transport {
-                Transport::Static {
-                    client,
-                    token,
-                    headers,
-                } => {
-                    let mut headers = headers.clone();
-                    headers.extend(routing_headers);
+                Transport::Static { client, token } => {
                     client
                         .post_message(self.0.uri.clone(), message, None, token.clone(), headers)
                         .await
                 }
                 Transport::Custom(client) => {
                     client
-                        .post_message(self.0.uri.clone(), message, None, None, routing_headers)
+                        .post_message(self.0.uri.clone(), message, None, None, headers)
                         .await
                 }
-            }
-            .map_err(transport_failure)?;
+            };
+            let response = match response {
+                Err(StreamableHttpError::ResponseBodyTooLarge { .. }) => {
+                    return Ok(Response::TooLarge);
+                }
+                Err(error) => return Err(transport_failure(error)),
+                Ok(response) => response,
+            };
             let response = match response {
                 StreamableHttpPostResponse::Json(response, _) => response,
                 StreamableHttpPostResponse::Sse(mut stream, _) => {
@@ -267,11 +366,33 @@ impl Client {
                     return Err(Failure::Stop("MCP Events response was empty".into()));
                 }
             };
-            result(response, &id)
+            result(response, &id).map(Response::Value)
         })
         .await
         .unwrap_or(Err(Failure::Retry))
     }
+}
+
+// Preserve the ordinary MCP client's same-origin, POST-preserving redirect
+// behavior. Never forward routing or credential headers across origins.
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let preserves_body = matches!(
+            attempt.status(),
+            StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+        );
+        let same_origin = attempt
+            .previous()
+            .first()
+            .is_some_and(|url| url.origin() == attempt.url().origin());
+        if !preserves_body || !same_origin {
+            attempt.stop()
+        } else if attempt.previous().len() > MAX_REDIRECTS {
+            attempt.error("MCP Events redirect limit exceeded")
+        } else {
+            attempt.follow()
+        }
+    })
 }
 
 fn reserved_header(name: &HeaderName) -> bool {
@@ -313,13 +434,39 @@ fn result(response: ServerJsonRpcMessage, id: &str) -> Result<Value, Failure> {
 
 fn transport_failure(error: StreamableHttpError<reqwest::Error>) -> Failure {
     match error {
-        StreamableHttpError::AuthRequired(_) | StreamableHttpError::InsufficientScope(_) => {
+        StreamableHttpError::AuthRequired(_) => Failure::Auth,
+        // rmcp 3.9.0 keeps a bare 401 as an UnexpectedServerResponse. The
+        // transport puts its status before the body; never surface the body.
+        StreamableHttpError::UnexpectedServerResponse(message)
+            if message.starts_with("HTTP 401 Unauthorized:") =>
+        {
+            Failure::Auth
+        }
+        StreamableHttpError::HttpStatus(status) if status.status == 401 => Failure::Auth,
+        StreamableHttpError::Client(error) if error.status() == Some(StatusCode::UNAUTHORIZED) => {
+            Failure::Auth
+        }
+        StreamableHttpError::InsufficientScope(_) => {
             Failure::Stop("MCP Events request is not authorized".into())
         }
         StreamableHttpError::HttpStatus(status) if status.status == 429 || status.status >= 500 => {
-            Failure::Retry
+            status
+                .retry_after
+                .as_deref()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .map_or(Failure::Retry, |seconds| {
+                    Failure::RetryAfter(Duration::from_secs(seconds))
+                })
         }
-        StreamableHttpError::Client(error) if error.is_timeout() || error.is_connect() => {
+        StreamableHttpError::Client(error)
+            if error.is_timeout()
+                || error.is_connect()
+                || error.is_request()
+                || error.is_body()
+                // reqwest bytes_stream maps interrupted frames to Decode. rmcp
+                // parses complete JSON separately as UnexpectedServerResponse.
+                || error.is_decode() =>
+        {
             Failure::Retry
         }
         StreamableHttpError::Io(_) | StreamableHttpError::UnexpectedEndOfStream => Failure::Retry,
@@ -364,7 +511,10 @@ fn param_headers(
             let value = match argument {
                 Some(Value::String(value)) if kind == Some("string") => Some(routing_value(value)?),
                 Some(Value::Number(value))
-                    if kind == Some("integer") && (value.is_i64() || value.is_u64()) =>
+                    if kind == Some("integer")
+                        && (value.is_i64()
+                            || value.is_u64()
+                            || value.as_f64().is_some_and(|n| n.fract() == 0.0)) =>
                 {
                     Some(routing_value(&value.to_string())?)
                 }
@@ -386,9 +536,8 @@ fn param_headers(
             Value::Object(object) => {
                 for (key, child) in object {
                     match key.as_str() {
-                        "default" | "const" | "examples" | "enum" => {}
                         "properties" | "$defs" | "definitions" | "dependentSchemas"
-                        | "patternProperties" => {
+                        | "patternProperties" | "dependencies" => {
                             if let Some(properties) = child.as_object() {
                                 let direct = key == "properties" && on_chain;
                                 pending.extend(properties.iter().map(|(key, value)| {
@@ -401,7 +550,25 @@ fn param_headers(
                                 }));
                             }
                         }
-                        _ => pending.push((child, None, false, false)),
+                        "additionalProperties"
+                        | "unevaluatedProperties"
+                        | "propertyNames"
+                        | "allOf"
+                        | "anyOf"
+                        | "oneOf"
+                        | "not"
+                        | "if"
+                        | "then"
+                        | "else"
+                        | "items"
+                        | "prefixItems"
+                        | "additionalItems"
+                        | "unevaluatedItems"
+                        | "contains"
+                        | "contentSchema" => pending.push((child, None, false, false)),
+                        // A non-schema keyword may carry arbitrary data, including
+                        // properties literally named `x-mcp-header`.
+                        _ => {}
                     }
                 }
             }
@@ -413,3 +580,7 @@ fn param_headers(
     }
     Ok(headers)
 }
+
+#[cfg(test)]
+#[allow(clippy::disallowed_macros, clippy::disallowed_methods)]
+mod tests;

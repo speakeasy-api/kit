@@ -1,5 +1,6 @@
 mod auth;
 mod credentials;
+mod event_auth;
 mod event_search;
 mod event_wire;
 mod events;
@@ -78,6 +79,8 @@ pub(crate) struct EventRoute {
     sender: mpsc::UnboundedSender<McpEvent>,
     batches: mpsc::Sender<McpEvent>,
     watches: Vec<events::Watch>,
+    notification_interests: BTreeMap<String, subscriptions::Interest>,
+    admissions: BTreeMap<String, Weak<()>>,
 }
 type EventRoutes = Arc<std::sync::Mutex<BTreeMap<String, EventRoute>>>;
 type OAuthSessions = Arc<Mutex<BTreeMap<String, Arc<OAuthSession>>>>;
@@ -859,13 +862,28 @@ impl OAuthSession {
 pub(crate) struct McpEvent {
     pub message: String,
     delivery: Option<Arc<subscriptions::Delivery>>,
+    batch: bool,
 }
 
 impl McpEvent {
+    // The actor is the only consumer. Its acquire-load claims the event for
+    // synchronous input submission. Retirement before this point suppresses
+    // delivery; retirement after it cannot revoke an already admitted input.
+    pub(crate) fn claim(&self) -> bool {
+        self.is_live()
+    }
+    fn is_live(&self) -> bool {
+        self.delivery.as_ref().is_none_or(|d| d.is_live())
+    }
+    pub(crate) fn is_batch(&self) -> bool {
+        self.batch
+    }
+
     pub(crate) fn notification(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             delivery: None,
+            batch: false,
         }
     }
 }
@@ -876,22 +894,41 @@ pub(crate) struct McpSubscription {
     routes: EventRoutes,
     receiver: mpsc::UnboundedReceiver<McpEvent>,
     batches: mpsc::Receiver<McpEvent>,
+    retry: Option<McpEvent>,
+    prefer_batch: bool,
     changed: Arc<tokio::sync::Notify>,
 }
 
 impl McpSubscription {
+    // ACP owns a dequeued occurrence until input commit. A Stop racing that
+    // commit returns it here before we take another batch from the queue.
+    pub(crate) fn retry(&mut self, event: McpEvent) {
+        if event.is_batch() && event.is_live() {
+            self.retry = Some(event);
+        }
+    }
+
     pub(crate) async fn recv(&mut self) -> Option<McpEvent> {
-        while let Some(event) = std::future::poll_fn(|cx| match self.receiver.poll_recv(cx) {
-            std::task::Poll::Pending => self.batches.poll_recv(cx),
-            ready => ready,
+        if let Some(event) = self.retry.take().filter(McpEvent::is_live) {
+            return Some(event);
+        }
+        while let Some(event) = std::future::poll_fn(|cx| {
+            if self.prefer_batch {
+                if let std::task::Poll::Ready(event) = self.batches.poll_recv(cx) {
+                    return std::task::Poll::Ready(event);
+                }
+                self.receiver.poll_recv(cx)
+            } else {
+                if let std::task::Poll::Ready(event) = self.receiver.poll_recv(cx) {
+                    return std::task::Poll::Ready(event);
+                }
+                self.batches.poll_recv(cx)
+            }
         })
         .await
         {
-            if event
-                .delivery
-                .as_ref()
-                .is_none_or(|delivery| delivery.consume())
-            {
+            self.prefer_batch = !event.is_batch();
+            if event.delivery.as_ref().is_none_or(|d| d.consume()) {
                 return Some(event);
             }
         }
@@ -2265,6 +2302,8 @@ impl McpRuntime {
             routes,
             receiver,
             batches: incoming,
+            retry: None,
+            prefer_batch: false,
             changed: self.inner.subscriptions.changed.clone(),
         };
         let retired = {
@@ -2279,6 +2318,8 @@ impl McpRuntime {
                     sender,
                     batches,
                     watches: Vec::new(),
+                    notification_interests: BTreeMap::new(),
+                    admissions: BTreeMap::new(),
                 },
             )
         };
@@ -2519,6 +2560,11 @@ impl McpRuntime {
             let mut initialization_guard = None;
             if !changed.is_empty() {
                 initialization_guard = Some(self.inner.initialization.lock().await);
+            }
+            // Admission revalidates under the same operation gate. Invalidate
+            // queued payloads before the old endpoint is disconnected.
+            for name in &changed {
+                self.retire_event_server(name);
             }
             let mut backend_publication = if changed.is_empty() {
                 None
@@ -2877,13 +2923,7 @@ impl McpRuntime {
         for (name, connection) in connections {
             if let Some(record) = records.get_mut(&name) {
                 record.subscription = refresh::subscription_status(&connection).await;
-                if include_events
-                    && record.url.is_some()
-                    && connection
-                        .wire_capabilities()
-                        .and_then(|capabilities| capabilities.extensions)
-                        .is_some_and(|extensions| extensions.contains_key(event_search::EXTENSION))
-                {
+                if include_events && record.url.is_some() && events::supported(&connection) {
                     event_servers.push(name);
                 }
             }
@@ -3306,6 +3346,7 @@ impl McpRuntime {
             drop(registrations);
             drop(challenges);
             drop(retired);
+            self.retire_event_server(&server);
             Ok(match completed {
                 Ok((_, publication)) => {
                     publication.complete();
@@ -3440,6 +3481,9 @@ impl McpRuntime {
         drop(sessions);
         drop(challenges);
         drop((retired_challenges, retired_sessions, retired_status));
+        if replacement.is_some() {
+            self.retire_event_server(name);
+        }
         self.inner.subscriptions.changed.notify_waiters();
         Ok(())
     }
@@ -9601,6 +9645,7 @@ for line in sys.stdin:
             generation,
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "still owned".into(),
             },
         );
@@ -9629,6 +9674,7 @@ for line in sys.stdin:
             Some(generation),
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "fenced".into(),
             },
         );
@@ -9708,6 +9754,7 @@ for line in sys.stdin:
             stale,
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "stale".into(),
             },
         );
@@ -9720,6 +9767,7 @@ for line in sys.stdin:
             runtime.event_generation("session"),
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "replacement".into(),
             },
         );
@@ -9738,6 +9786,7 @@ for line in sys.stdin:
             runtime.event_generation("first"),
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "connected".into(),
             },
         );
@@ -9756,6 +9805,7 @@ for line in sys.stdin:
             generation,
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "stale callback".into(),
             },
         );

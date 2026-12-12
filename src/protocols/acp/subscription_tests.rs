@@ -266,3 +266,45 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
     actor.await.unwrap();
     drain.abort();
 }
+
+#[tokio::test]
+async fn autonomous_selection_services_ready_tasks_during_mcp_traffic() {
+    let (mcp_tx, mut mcp) = mpsc::channel(3);
+    let (task_tx, mut task) = mpsc::channel(2);
+    for value in [1, 2, 3] {
+        mcp_tx.send(value).await.unwrap();
+    }
+    for value in [false, true] {
+        task_tx.send(value).await.unwrap();
+    }
+    let mut prefer_task = false;
+    for expected in [
+        Either::Left(Some(1)),
+        Either::Right(Some(false)),
+        Either::Left(Some(2)),
+        Either::Right(Some(true)),
+        Either::Left(Some(3)),
+    ] {
+        let event = select_autonomous(
+            std::pin::pin!(mcp.recv()),
+            std::pin::pin!(task.recv()),
+            &mut prefer_task,
+        )
+        .await;
+        match (event, expected) {
+            (Either::Left(actual), Either::Left(expected)) => assert_eq!(actual, expected),
+            (Either::Right(actual), Either::Right(expected)) => assert_eq!(actual, expected),
+            _ => panic!("selected wrong autonomous source"),
+        }
+    }
+
+    // A preferred but idle task queue cannot block a ready MCP source.
+    mcp_tx.send(4).await.unwrap();
+    let event = select_autonomous(
+        std::pin::pin!(mcp.recv()),
+        std::pin::pin!(task.recv()),
+        &mut prefer_task,
+    )
+    .await;
+    assert!(matches!(event, Either::Left(Some(4))));
+}
