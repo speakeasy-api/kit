@@ -98,13 +98,14 @@ async fn renew(
         // Leave the ordinary SDK transport and its expiry paired.
         machine::authenticate(url, config).await?.0
     } else {
-        let _refresh = storage
+        let refresh = storage
             .lock_refresh()
             .await
             .map_err(|_| "could not lock MCP credential storage".to_string())?;
         owner.check_usable().map_err(|e| e.to_string())?;
         lease.armed = true;
-        let result = renew_bound_token(&mut lease.manager, rejected).await;
+        let result =
+            credentials::with_lease(refresh, renew_bound_token(&mut lease.manager, rejected)).await;
         lease.armed = false;
         result?
     };

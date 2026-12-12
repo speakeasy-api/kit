@@ -1,8 +1,23 @@
 use async_trait::async_trait;
 use rmcp::transport::auth::{AuthError, AuthorizationManager, CredentialStore, StoredCredentials};
+use std::sync::Arc;
 use zeroize::Zeroizing;
 
 use crate::credentials::{CredentialEntry, CredentialStorage, CredentialStoreError};
+
+// The SDK calls the credential adapter in the exchange future. A blocking
+// store operation can outlive that future on timeout or cancellation. Pass
+// the actual lease across the thread boundary before dispatching the work.
+tokio::task_local! {
+    static REFRESH: Arc<crate::credentials::CredentialRefreshLock>;
+}
+
+pub(super) async fn with_lease<T>(
+    lease: crate::credentials::CredentialRefreshLock,
+    operation: impl Future<Output = T>,
+) -> T {
+    REFRESH.scope(Arc::new(lease), operation).await
+}
 
 const NAMESPACE: &str = "mcp-oauth";
 
@@ -90,12 +105,14 @@ impl CredentialStore for McpCredentialStore {
 async fn blocking<T: Send + 'static>(
     operation: impl FnOnce() -> Result<T, CredentialStoreError> + Send + 'static,
 ) -> Result<T, AuthError> {
-    tokio::task::spawn_blocking(operation)
-        .await
-        .map_err(|value| {
-            AuthError::InternalError(format!("credential storage task failed: {value}"))
-        })?
-        .map_err(|value| AuthError::InternalError(value.to_string()))
+    let lease = REFRESH.try_with(Arc::clone).ok();
+    tokio::task::spawn_blocking(move || {
+        let _lease = lease;
+        operation()
+    })
+    .await
+    .map_err(|value| AuthError::InternalError(format!("credential storage task failed: {value}")))?
+    .map_err(|value| AuthError::InternalError(value.to_string()))
 }
 
 #[cfg(test)]
@@ -112,6 +129,37 @@ mod tests {
 
     use super::{McpCredentialStore, Source};
     use crate::credentials::CredentialStorage;
+
+    #[tokio::test]
+    async fn cancelled_exchange_keeps_the_lock_until_its_store_write_finishes() {
+        let storage = CredentialStorage::Memory;
+        let lease = storage.lock_refresh().await.unwrap();
+        let entry = storage.entry("mcp-oauth", "cancelled-exchange");
+        let target = entry.clone();
+        let (started, writing) = tokio::sync::oneshot::channel();
+        let (resume, paused) = std::sync::mpsc::channel();
+        let task = tokio::spawn(super::with_lease(
+            lease,
+            super::blocking(move || {
+                started.send(()).unwrap();
+                paused.recv().unwrap();
+                target.save(b"replacement")
+            }),
+        ));
+        writing.await.unwrap();
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        let next = storage.lock_refresh();
+        tokio::pin!(next);
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("refresh entered during detached write"),
+            () = std::future::ready(()) => {},
+        }
+        resume.send(()).unwrap();
+        let _held = next.await.unwrap();
+        assert_eq!(entry.load().unwrap().unwrap().as_slice(), b"replacement");
+    }
 
     #[tokio::test]
     async fn legacy_identity_migration_is_idempotent_and_preserves_current_credentials() {
