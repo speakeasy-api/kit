@@ -224,6 +224,13 @@ impl KitCredentialStore {
                         ));
                     }
                 }
+                if require_disk
+                    && persistent
+                    && storage.directory().is_none()
+                    && let Some(ref id) = hook_id
+                {
+                    keychain_optin_record_blocking(id, &identity)?;
+                }
                 entry
                     .save(&bytes)
                     .map_err(|error| AuthError::CredentialStore(error.to_string()))?;
@@ -234,12 +241,6 @@ impl KitCredentialStore {
                 }
                 if let Some(index_entry) = index_entry {
                     let _ = record_hook_identity_blocking(&index_entry, &identity);
-                }
-                if persistent
-                    && storage.directory().is_none()
-                    && let Some(ref id) = hook_id
-                {
-                    keychain_optin_record_blocking(id, &identity);
                 }
                 Ok::<(), AuthError>(())
             })
@@ -347,26 +348,45 @@ fn keychain_optin_contains(identity: &str) -> bool {
     map.values().any(|digests| digests.contains(&digest))
 }
 
-fn keychain_optin_record_blocking(hook_id: &str, identity: &str) {
-    let Some(path) = keychain_optin_path() else {
-        return;
+fn keychain_optin_record_blocking(hook_id: &str, identity: &str) -> Result<(), AuthError> {
+    let path = keychain_optin_path().ok_or_else(|| {
+        AuthError::CredentialStore(
+            "could not determine user data directory for keychain OAuth opt-in marker".into(),
+        )
+    })?;
+    let mut map: HashMap<String, BTreeSet<String>> = match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_default(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(error) => {
+            return Err(AuthError::CredentialStore(format!(
+                "could not read keychain OAuth opt-in marker: {error}"
+            )));
+        }
     };
-    let mut map: HashMap<String, BTreeSet<String>> = std::fs::read(&path)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
     if map
         .entry(hook_id.to_owned())
         .or_default()
         .insert(identity_digest(identity))
     {
         if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+            std::fs::create_dir_all(parent).map_err(|error| {
+                AuthError::CredentialStore(format!(
+                    "could not create keychain OAuth opt-in directory: {error}"
+                ))
+            })?;
         }
-        if let Ok(bytes) = serde_json::to_vec(&map) {
-            let _ = std::fs::write(&path, bytes);
-        }
+        let bytes = serde_json::to_vec(&map).map_err(|error| {
+            AuthError::CredentialStore(format!(
+                "could not encode keychain OAuth opt-in marker: {error}"
+            ))
+        })?;
+        std::fs::write(&path, bytes).map_err(|error| {
+            AuthError::CredentialStore(format!(
+                "could not write keychain OAuth opt-in marker: {error}"
+            ))
+        })?;
     }
+    Ok(())
 }
 
 fn keychain_optin_clear_blocking(hook_id: &str) {
@@ -1472,7 +1492,6 @@ async fn refresh_interactive_token(
             && matches!(error, AuthError::TokenRefreshFailed(msg) if msg.to_ascii_lowercase().contains("invalid_client"))
             && supports_client_secret_post(&discovered_meta)
         {
-            active_method = Some("client_secret_post");
             let post_meta = ClientMetadata {
                 client_id: Some(current.credentials.client_id.clone()),
                 client_secret: resolved_secret.as_ref().map(|s| s.to_string()),
@@ -1483,10 +1502,14 @@ async fn refresh_interactive_token(
                 .register_client(post_meta)
                 .await
                 .map_err(map_auth_error)?;
-            refresh_result = manager.refresh_token().await;
+            let post_result = manager.refresh_token().await;
+            if post_result.is_ok() {
+                active_method = Some("client_secret_post");
+            }
+            refresh_result = post_result;
         }
 
-        let preserved_auth_method = active_method
+        let succeeded_auth_method = active_method
             .map(str::to_owned)
             .or_else(|| current.token_endpoint_auth_method.clone());
 
@@ -1496,15 +1519,16 @@ async fn refresh_interactive_token(
                 if client_secret_ref.is_some() {
                     refreshed.client_secret = None;
                 }
-                let grant = StoredHookGrant::with_auth_method(refreshed, preserved_auth_method);
+                let grant = StoredHookGrant::with_auth_method(refreshed, succeeded_auth_method);
                 save_grant_holding_lock(store, Arc::clone(&lock), grant.clone(), false)
                     .await
                     .map_err(map_auth_error)?;
                 Ok(grant)
             }
             Err(error) => {
-                // Retire the rejected access token while preserving refresh material so
-                // subsequent requests don't keep replaying the rejected unexpired token.
+                // Retire the rejected access token while preserving refresh material
+                // and the original stored auth method preference (never overwriting a
+                // working preference with a failed fallback).
                 if from_challenge
                     && rejected_attempt_id == Some(current.generation.as_str())
                     && current.credentials.access_token.is_some()
@@ -1515,7 +1539,10 @@ async fn refresh_interactive_token(
                     let _ = save_grant_holding_lock(
                         store,
                         Arc::clone(&lock),
-                        StoredHookGrant::with_auth_method(retired, preserved_auth_method),
+                        StoredHookGrant::with_auth_method(
+                            retired,
+                            current.token_endpoint_auth_method.clone(),
+                        ),
                         false,
                     )
                     .await;
