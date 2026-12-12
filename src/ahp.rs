@@ -92,7 +92,10 @@ impl Hooks {
         credential_storage: &crate::credentials::CredentialStorage,
     ) -> Option<Arc<Self>> {
         let registration = load_registration(root)?;
-        match options(credential_storage).and_then(|options| Self::new(registration, options)) {
+        let interactive_ids = auth::interactive_login_backend_ids(&registration);
+        match options_with_interactive_ids(credential_storage, interactive_ids)
+            .and_then(|options| Self::new(registration, options))
+        {
             Ok(mut hooks) => {
                 hooks.root = Some(root.to_path_buf());
                 Some(Arc::new(hooks))
@@ -293,8 +296,16 @@ pub(crate) enum Compaction {
     Instructions(String),
 }
 
+#[cfg(test)]
 fn options(
     credential_storage: &crate::credentials::CredentialStorage,
+) -> Result<HooksOptions, String> {
+    options_with_interactive_ids(credential_storage, std::collections::HashSet::new())
+}
+
+fn options_with_interactive_ids(
+    credential_storage: &crate::credentials::CredentialStorage,
+    interactive_login_ids: std::collections::HashSet<String>,
 ) -> Result<HooksOptions, String> {
     let capabilities = HostCapabilities {
         session_start: Some(
@@ -381,28 +392,81 @@ fn options(
     options.backend.auth_provider = Some(Arc::new(auth::HooksAuthProvider::new(
         credential_storage.clone(),
     )));
-    let options = options.on_configuration_skipped(|diagnostic| {
-        if let Some(auth_error) = diagnostic.auth_error {
-            let hint = match diagnostic.recovery {
-                Some(agenthooksprotocol::auth::AuthRecovery::Login) => {
-                    format!("; run `kit hooks login {}`", diagnostic.backend_id)
-                }
-                _ => String::new(),
-            };
-            tracing::warn!(
-                backend_id = %diagnostic.backend_id,
-                auth_error = auth_error.as_str(),
-                "agent hook configuration skipped due to authentication error{hint}"
-            );
-        } else {
-            tracing::warn!(
-                backend_id = %diagnostic.backend_id,
-                code = ?diagnostic.code,
-                "agent hook configuration skipped"
-            );
+    let seen_diagnostics = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<(
+        String,
+        &'static str,
+        Option<&'static str>,
+    )>::new()));
+    let options = options.on_configuration_skipped(move |diagnostic| {
+        let key = (
+            diagnostic.backend_id.clone(),
+            diagnostic.code.as_str(),
+            diagnostic.auth_error.map(|e| e.as_str()),
+        );
+        let first_time = seen_diagnostics
+            .lock()
+            .map(|mut seen| seen.insert(key))
+            .unwrap_or(true);
+        let interactive = interactive_login_ids.contains(&diagnostic.backend_id);
+        let message = format_configuration_skipped_diagnostic(diagnostic, interactive);
+        tracing::warn!(
+            backend_id = %diagnostic.backend_id,
+            code = diagnostic.code.as_str(),
+            auth_error = diagnostic.auth_error.map(|e| e.as_str()),
+            "{message}"
+        );
+        if first_time {
+            eprintln!("kit: {message}");
         }
     });
     Ok(options)
+}
+
+pub(crate) fn format_configuration_skipped_diagnostic(
+    diagnostic: &agenthooksprotocol::hooks::ConfigurationDiagnostic,
+    interactive_login_supported: bool,
+) -> String {
+    format_configuration_skipped_fields(
+        &diagnostic.backend_id,
+        diagnostic.code,
+        diagnostic.auth_error,
+        diagnostic.recovery,
+        interactive_login_supported,
+    )
+}
+
+pub(crate) fn format_configuration_skipped_fields(
+    backend_id: &str,
+    code: agenthooksprotocol::hooks::ConfigurationSkipCode,
+    auth_error: Option<agenthooksprotocol::auth::AuthErrorCode>,
+    recovery: Option<agenthooksprotocol::auth::AuthRecovery>,
+    interactive_login_supported: bool,
+) -> String {
+    if code == agenthooksprotocol::hooks::ConfigurationSkipCode::LocalSecret {
+        return format!(
+            "agent hook `{backend_id}` configuration skipped: discovered upload authentication references a local secret (such as `tokenEnv`), which is no longer trusted from remote discovery; move the upload credential binding and subscriptions into local `hooks.json` registration"
+        );
+    }
+    if let Some(auth_error) = auth_error {
+        let hint = match recovery {
+            Some(agenthooksprotocol::auth::AuthRecovery::Login) if interactive_login_supported => {
+                format!("; run `kit hooks login {backend_id}`")
+            }
+            Some(agenthooksprotocol::auth::AuthRecovery::Configure) => {
+                "; check the hook authentication configuration in `hooks.json`".to_owned()
+            }
+            _ => String::new(),
+        };
+        format!(
+            "agent hook `{backend_id}` configuration skipped due to authentication error ({}){hint}",
+            auth_error.as_str()
+        )
+    } else {
+        format!(
+            "agent hook `{backend_id}` configuration skipped ({})",
+            code.as_str()
+        )
+    }
 }
 
 pub(crate) fn load_registration(root: &Path) -> Option<Registration> {

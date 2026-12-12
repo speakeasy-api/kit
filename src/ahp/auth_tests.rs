@@ -27,8 +27,10 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, rustls};
 
 use super::{
-    HookLoginOptions, HooksAuthProvider, KitCredentialStore, credential_identity,
-    hook_login_with_handler, hook_logout, hook_status, list_hooks, resolve_secret_ref,
+    CallbackOutcome, HookLoginOptions, HooksAuthProvider, KitCredentialStore, credential_identity,
+    hook_login_with_handler, hook_logout, hook_status, list_hooks, map_auth_error,
+    parse_callback_query, resolve_effective_scopes, resolve_secret_ref, safe_endpoint_label,
+    validate_as_metadata, validate_cimd_url, validate_oauth_endpoint, validate_prm_resource,
 };
 use crate::credentials::CredentialStorage;
 
@@ -73,7 +75,7 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
     let app = Router::new()
         .route(
             "/hooks",
-            get(|State(state): State<MockOAuthState>| async move {
+            post(|State(state): State<MockOAuthState>| async move {
                 let header = format!(
                     "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/hooks\"",
                     state.issuer
@@ -353,36 +355,124 @@ async fn resolve_secret_ref_supports_file_and_rejects_invalid_paths() {
 }
 
 #[test]
-fn credential_identity_distinguishes_fields() {
+fn credential_identity_distinguishes_fields_and_normalizes_destination_and_scopes() {
+    let read = vec!["read".to_owned()];
+    let write = vec!["write".to_owned()];
+    let ab = vec!["a".to_owned(), "b".to_owned()];
+    let ba = vec!["b".to_owned(), "a".to_owned()];
+    let empty: Vec<String> = Vec::new();
+
     let a = credential_identity(
         "org.example.a",
         AuthPurpose::Event,
         "https://hook.example/a",
+        "https://hook.example/a",
         Some("https://issuer.example"),
         Some("cid"),
-        &["read".into()],
+        Some(&read),
     )
     .unwrap();
     let b = credential_identity(
         "org.example.a",
         AuthPurpose::Upload,
         "https://hook.example/a",
+        "https://hook.example/a",
         Some("https://issuer.example"),
         Some("cid"),
-        &["read".into()],
+        Some(&read),
     )
     .unwrap();
     let c = credential_identity(
         "org.example.a",
         AuthPurpose::Event,
         "https://hook.example/a",
+        "https://hook.example/a",
         Some("https://issuer.example"),
         Some("cid"),
-        &["write".into()],
+        Some(&write),
+    )
+    .unwrap();
+    let different_dest = credential_identity(
+        "org.example.a",
+        AuthPurpose::Event,
+        "https://evil.example/a",
+        "https://hook.example/a",
+        Some("https://issuer.example"),
+        Some("cid"),
+        Some(&read),
     )
     .unwrap();
     assert_ne!(a, b);
     assert_ne!(a, c);
+    assert_ne!(a, different_dest);
+
+    // Origin-only URL canonicalizes identically with or without trailing slash.
+    let no_slash = credential_identity(
+        "org.example.u",
+        AuthPurpose::Event,
+        "https://hooks.example",
+        "https://hooks.example/",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let with_slash = credential_identity(
+        "org.example.u",
+        AuthPurpose::Event,
+        "https://hooks.example/",
+        "https://hooks.example/",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(no_slash, with_slash);
+
+    // Unordered scope sets normalize to the same key; absent vs explicit empty differ.
+    let s1 = credential_identity(
+        "org.example.s",
+        AuthPurpose::Event,
+        "https://hook.example/s",
+        "https://hook.example/s",
+        None,
+        None,
+        Some(&ab),
+    )
+    .unwrap();
+    let s2 = credential_identity(
+        "org.example.s",
+        AuthPurpose::Event,
+        "https://hook.example/s",
+        "https://hook.example/s",
+        None,
+        None,
+        Some(&ba),
+    )
+    .unwrap();
+    assert_eq!(s1, s2);
+
+    let absent = credential_identity(
+        "org.example.s",
+        AuthPurpose::Event,
+        "https://hook.example/s",
+        "https://hook.example/s",
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let explicit_empty = credential_identity(
+        "org.example.s",
+        AuthPurpose::Event,
+        "https://hook.example/s",
+        "https://hook.example/s",
+        None,
+        None,
+        Some(&empty),
+    )
+    .unwrap();
+    assert_ne!(absent, explicit_empty);
 }
 
 #[tokio::test]
@@ -570,9 +660,10 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
         "org.example.refresh",
         AuthPurpose::Event,
         &hook_url,
+        &hook_url,
         None,
         None,
-        &[],
+        None,
     )
     .unwrap();
     let store = KitCredentialStore::new(&storage, &identity);
@@ -783,4 +874,358 @@ async fn interactive_login_rejects_client_credentials_and_stdio_hooks() {
     .await
     .unwrap_err();
     assert!(err_cc.contains("client_credentials"), "{err_cc}");
+}
+
+#[test]
+fn endpoint_issuer_prm_cimd_and_scope_validations() {
+    // Endpoint validation: rejects remote HTTP, fragments, userinfo.
+    assert!(validate_oauth_endpoint("https://auth.example/token?a=1", "token").is_ok());
+    assert!(validate_oauth_endpoint("http://auth.example/token", "token").is_err());
+    assert!(validate_oauth_endpoint("https://auth.example/token#frag", "token").is_err());
+    assert!(validate_oauth_endpoint("https://user:pass@auth.example/token", "token").is_err());
+
+    // Exact issuer match: rejects trailing-slash difference.
+    let meta = agenthooksprotocol::auth::AuthorizationMetadata {
+        issuer: "https://auth.example/".into(),
+        authorization_endpoint: Some("https://auth.example/authorize".into()),
+        token_endpoint: "https://auth.example/token".into(),
+        registration_endpoint: None,
+        jwks_uri: None,
+        scopes_supported: None,
+        response_types_supported: None,
+        grant_types_supported: None,
+        token_endpoint_auth_methods_supported: None,
+        code_challenge_methods_supported: None,
+        client_id_metadata_document_supported: None,
+    };
+    assert!(validate_as_metadata("https://auth.example", &meta, true).is_err());
+    assert!(validate_as_metadata("https://auth.example/", &meta, true).is_ok());
+
+    // PRM resource must match expected resource.
+    let prm = agenthooksprotocol::auth::ProtectedResourceMetadata {
+        resource: "https://other.example/hooks".into(),
+        authorization_servers: vec!["https://auth.example".into()],
+        scopes_supported: None,
+        bearer_methods_supported: None,
+        resource_name: None,
+        resource_documentation: None,
+    };
+    assert!(validate_prm_resource("https://hooks.example/hooks", &prm).is_err());
+    assert!(validate_prm_resource("https://other.example/hooks", &prm).is_ok());
+
+    // CIMD URL validation: rejects dot segments, root path, non-HTTPS, fragment, userinfo.
+    assert!(validate_cimd_url("https://kitagent.dev/oauth/client.json").is_ok());
+    assert!(validate_cimd_url("https://kitagent.dev/").is_err());
+    assert!(validate_cimd_url("http://kitagent.dev/oauth/client.json").is_err());
+    assert!(validate_cimd_url("https://kitagent.dev/oauth/../client.json").is_err());
+    assert!(validate_cimd_url("https://kitagent.dev/oauth/./client.json").is_err());
+    assert!(validate_cimd_url("https://kitagent.dev/oauth/client.json#frag").is_err());
+    assert!(validate_cimd_url("https://u:p@kitagent.dev/oauth/client.json").is_err());
+
+    // Scope resolution: enforces preset and RFC 6749 §3.3 grammar.
+    let preset = vec!["hooks:read".to_owned(), "hooks:write".to_owned()];
+    assert_eq!(
+        resolve_effective_scopes(Some(&preset), &["hooks:write".into(), "hooks:read".into()])
+            .unwrap(),
+        preset
+    );
+    assert!(resolve_effective_scopes(Some(&preset), &["hooks:admin".into()]).is_err());
+    assert!(resolve_effective_scopes(Some(&[]), &["hooks:read".into()]).is_err());
+    assert!(resolve_effective_scopes(None, &["bad scope".into()]).is_err());
+
+    // Safe endpoint label omits path, query, userinfo, fragment.
+    assert_eq!(
+        safe_endpoint_label("https://user:pass@hooks.example:8443/secret/path?token=xyz#frag"),
+        "https://hooks.example:8443"
+    );
+
+    // Transient 503/transport errors map to retryable ProviderFailed.
+    let err_503 = map_auth_error(agenthooksprotocol::auth::AuthError::TokenExchangeFailed(
+        "Unexpected status: 503 Service Unavailable".into(),
+    ));
+    assert_eq!(err_503.auth_code(), Some(AuthErrorCode::ProviderFailed));
+}
+
+#[test]
+fn callback_query_parser_validates_state_duplicates_and_rfc9207_iss() {
+    // Valid code + state + iss when iss supported.
+    assert!(matches!(
+        parse_callback_query(
+            "code=abc&state=s1&iss=https%3A%2F%2Fauth.example",
+            "s1",
+            "https://auth.example",
+            true,
+        ),
+        CallbackOutcome::Code(c) if c == "abc"
+    ));
+    // Missing iss when supported -> Ignore.
+    assert!(matches!(
+        parse_callback_query("code=abc&state=s1", "s1", "https://auth.example", true),
+        CallbackOutcome::Ignore
+    ));
+    // Mismatched iss -> Ignore.
+    assert!(matches!(
+        parse_callback_query(
+            "code=abc&state=s1&iss=https%3A%2F%2Fevil.example",
+            "s1",
+            "https://auth.example",
+            false,
+        ),
+        CallbackOutcome::Ignore
+    ));
+    // Wrong state on error -> Ignore (must not abort pending login).
+    assert!(matches!(
+        parse_callback_query(
+            "error=access_denied&state=wrong",
+            "s1",
+            "https://auth.example",
+            false,
+        ),
+        CallbackOutcome::Ignore
+    ));
+    // Matching state on error -> Error.
+    assert!(matches!(
+        parse_callback_query(
+            "error=access_denied&state=s1",
+            "s1",
+            "https://auth.example",
+            false,
+        ),
+        CallbackOutcome::Error { code, .. } if code == "access_denied"
+    ));
+    // Repeated state or both code & error -> Ignore.
+    assert!(matches!(
+        parse_callback_query(
+            "code=abc&state=s1&state=s2",
+            "s1",
+            "https://auth.example",
+            false,
+        ),
+        CallbackOutcome::Ignore
+    ));
+    assert!(matches!(
+        parse_callback_query(
+            "code=abc&error=access_denied&state=s1",
+            "s1",
+            "https://auth.example",
+            false,
+        ),
+        CallbackOutcome::Ignore
+    ));
+}
+
+#[tokio::test]
+async fn expired_unbound_grant_without_refresh_requires_login_instead_of_guest() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = "https://hooks.example/events";
+    let identity = credential_identity(
+        "org.example.expired",
+        AuthPurpose::Event,
+        hook_url,
+        hook_url,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let store = KitCredentialStore::for_hook(&storage, "org.example.expired", &identity);
+    store
+        .save(StoredCredentials {
+            client_id: "cid".into(),
+            client_secret: None,
+            access_token: Some("expired-tok".into()),
+            refresh_token: None,
+            expires_at: Some(1),
+            scope: None,
+            issuer: Some("https://auth.example".into()),
+            resource: Some(hook_url.into()),
+        })
+        .await
+        .unwrap();
+
+    let provider = HooksAuthProvider::new(storage);
+    let Err(err) = provider
+        .credential(AuthContext {
+            backend_id: "org.example.expired".into(),
+            authentication: None,
+            destination: hook_url.into(),
+            purpose: AuthPurpose::Event,
+            deadline: Instant::now() + std::time::Duration::from_secs(30),
+        })
+        .await
+    else {
+        panic!("expected InteractionRequired error");
+    };
+    assert_eq!(err.auth_code(), Some(AuthErrorCode::InteractionRequired));
+}
+
+#[tokio::test]
+async fn staged_login_preserves_existing_grant_on_abort_and_logout_clears_retired_grants() {
+    let (origin, _state) = start_mock_oauth_http_server(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = format!("{origin}/hooks");
+    write_hooks_json(
+        dir.path(),
+        json!([
+            {
+                "id": "org.example.staged",
+                "transport": { "type": "http", "url": hook_url },
+                "subscriptions": []
+            }
+        ]),
+    );
+
+    // Seed an existing working grant.
+    let identity = credential_identity(
+        "org.example.staged",
+        AuthPurpose::Event,
+        &hook_url,
+        &hook_url,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let store = KitCredentialStore::for_hook(&storage, "org.example.staged", &identity);
+    store
+        .save(StoredCredentials {
+            client_id: "original-client".into(),
+            client_secret: None,
+            access_token: Some("working-token".into()),
+            refresh_token: Some("working-refresh".into()),
+            expires_at: Some(9_999_999_999),
+            scope: None,
+            issuer: Some(origin.clone()),
+            resource: Some(hook_url.clone()),
+        })
+        .await
+        .unwrap();
+
+    // Start a DCR re-login and abort before consent.
+    let err = hook_login_with_handler(
+        dir.path(),
+        "org.example.staged",
+        &storage,
+        HookLoginOptions::default(),
+        None,
+        |_auth_url| async { Err("user canceled login".into()) },
+    )
+    .await
+    .unwrap_err();
+    assert!(err.contains("user canceled"), "{err}");
+
+    // Existing working grant must be completely untouched.
+    let preserved = store.load().await.unwrap().unwrap();
+    assert_eq!(preserved.client_id, "original-client");
+    assert_eq!(preserved.access_token.as_deref(), Some("working-token"));
+
+    // Change the hook URL in hooks.json; logout must still clear the retired grant.
+    write_hooks_json(
+        dir.path(),
+        json!([
+            {
+                "id": "org.example.staged",
+                "transport": { "type": "http", "url": format!("{origin}/hooks-v2") },
+                "subscriptions": []
+            }
+        ]),
+    );
+    let msg = hook_logout(dir.path(), "org.example.staged", &storage)
+        .await
+        .unwrap();
+    assert!(msg.contains("Cleared OAuth credentials"), "{msg}");
+    assert!(store.load().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn list_hooks_continues_past_corrupt_grant_and_redacts_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let corrupt_url = "https://corrupt.example/secret-webhook?api_key=leak";
+    write_hooks_json(
+        dir.path(),
+        json!([
+            {
+                "id": "org.example.corrupt",
+                "transport": { "type": "http", "url": corrupt_url },
+                "subscriptions": []
+            },
+            {
+                "id": "org.example.healthy",
+                "transport": { "type": "stdio", "command": "/bin/true", "lifecycle": "persistent" },
+                "subscriptions": []
+            }
+        ]),
+    );
+    let identity = credential_identity(
+        "org.example.corrupt",
+        AuthPurpose::Event,
+        corrupt_url,
+        corrupt_url,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    storage
+        .entry("ahp-oauth", &identity)
+        .save(b"not-valid-json")
+        .unwrap();
+
+    // Untargeted list continues past the corrupt hook and redacts secret URL path/query.
+    let output = list_hooks(dir.path(), &storage).await.unwrap();
+    assert!(output.contains("org.example.healthy"), "{output}");
+    assert!(output.contains("credential store error"), "{output}");
+    assert!(output.contains("https://corrupt.example"), "{output}");
+    assert!(!output.contains("secret-webhook"), "{output}");
+    assert!(!output.contains("api_key=leak"), "{output}");
+
+    // Targeted status still returns an error for the corrupt hook.
+    assert!(
+        hook_status(dir.path(), Some("org.example.corrupt"), &storage)
+            .await
+            .is_err()
+    );
+}
+
+#[test]
+fn configuration_skipped_diagnostics_cover_local_secret_and_client_credentials() {
+    use agenthooksprotocol::{
+        auth::{AuthErrorCode, AuthRecovery},
+        hooks::ConfigurationSkipCode,
+    };
+    let local_secret_msg = crate::ahp::format_configuration_skipped_fields(
+        "org.example.legacy",
+        ConfigurationSkipCode::LocalSecret,
+        None,
+        None,
+        true,
+    );
+    assert!(
+        local_secret_msg.contains("local `hooks.json`"),
+        "{local_secret_msg}"
+    );
+
+    let cc_msg = crate::ahp::format_configuration_skipped_fields(
+        "org.example.cc",
+        ConfigurationSkipCode::Unavailable,
+        Some(AuthErrorCode::InteractionRequired),
+        Some(AuthRecovery::Login),
+        false,
+    );
+    assert!(!cc_msg.contains("kit hooks login"), "{cc_msg}");
+
+    let pkce_msg = crate::ahp::format_configuration_skipped_fields(
+        "org.example.pkce",
+        ConfigurationSkipCode::Unavailable,
+        Some(AuthErrorCode::InteractionRequired),
+        Some(AuthRecovery::Login),
+        true,
+    );
+    assert!(
+        pkce_msg.contains("kit hooks login org.example.pkce"),
+        "{pkce_msg}"
+    );
 }
