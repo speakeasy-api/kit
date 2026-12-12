@@ -46,6 +46,7 @@ use crate::{
 const NAMESPACE: &str = "ahp-oauth";
 const INDEX_NAMESPACE: &str = "ahp-oauth-index";
 const LOGOUT_REV_NAMESPACE: &str = "ahp-oauth-logout-rev";
+const KEYCHAIN_OPTIN_FILE: &str = "ahp-oauth-keychain-optin.json";
 const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -234,6 +235,12 @@ impl KitCredentialStore {
                 if let Some(index_entry) = index_entry {
                     let _ = record_hook_identity_blocking(&index_entry, &identity);
                 }
+                if persistent
+                    && storage.directory().is_none()
+                    && let Some(ref id) = hook_id
+                {
+                    keychain_optin_record_blocking(id, &identity);
+                }
                 Ok::<(), AuthError>(())
             })
             .await
@@ -284,9 +291,10 @@ impl KitCredentialStore {
     }
 
     /// Returns `true` when this binding has an existing grant file on disk
-    /// (even if corrupt or unreadable) or is recorded in the hook's OAuth index,
-    /// allowing a fresh process to fail closed on unreadable credentials without
-    /// breaking anonymous HTTP hooks that have never opted into OAuth.
+    /// (even if corrupt or unreadable), is recorded in the hook's OAuth index,
+    /// or (for Keychain storage) is recorded in the non-secret Keychain opt-in
+    /// marker, allowing a fresh process to fail closed on unreadable credentials
+    /// without breaking anonymous HTTP hooks that have never opted into OAuth.
     fn has_recorded_grant(&self) -> bool {
         if let Some(path) = self.entry.filesystem_path()
             && path.exists()
@@ -300,7 +308,81 @@ impl KitCredentialStore {
         {
             return true;
         }
+        if self.storage.is_persistent()
+            && self.storage.directory().is_none()
+            && keychain_optin_contains(&self.identity)
+        {
+            return true;
+        }
         false
+    }
+}
+
+fn keychain_optin_path() -> Option<std::path::PathBuf> {
+    crate::credentials::os_user_data_dir().map(|dir| dir.join("kit").join(KEYCHAIN_OPTIN_FILE))
+}
+
+fn identity_digest(identity: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let hash = Sha256::digest(identity.as_bytes());
+    let mut out = String::with_capacity(64);
+    for byte in hash {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn keychain_optin_contains(identity: &str) -> bool {
+    let Some(path) = keychain_optin_path() else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return false;
+    };
+    let Ok(map) = serde_json::from_slice::<HashMap<String, BTreeSet<String>>>(&bytes) else {
+        return false;
+    };
+    let digest = identity_digest(identity);
+    map.values().any(|digests| digests.contains(&digest))
+}
+
+fn keychain_optin_record_blocking(hook_id: &str, identity: &str) {
+    let Some(path) = keychain_optin_path() else {
+        return;
+    };
+    let mut map: HashMap<String, BTreeSet<String>> = std::fs::read(&path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    if map
+        .entry(hook_id.to_owned())
+        .or_default()
+        .insert(identity_digest(identity))
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec(&map) {
+            let _ = std::fs::write(&path, bytes);
+        }
+    }
+}
+
+fn keychain_optin_clear_blocking(hook_id: &str) {
+    let Some(path) = keychain_optin_path() else {
+        return;
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return;
+    };
+    let Ok(mut map) = serde_json::from_slice::<HashMap<String, BTreeSet<String>>>(&bytes) else {
+        return;
+    };
+    if map.remove(hook_id).is_some()
+        && let Ok(updated) = serde_json::to_vec(&map)
+    {
+        let _ = std::fs::write(&path, updated);
     }
 }
 
@@ -478,6 +560,9 @@ async fn clear_indexed_hook_identities(
             rev_entry.save(new_rev.as_bytes())?;
             if persistent {
                 rev_entry.require_disk()?;
+                if storage.directory().is_none() {
+                    keychain_optin_clear_blocking(&hook_id);
+                }
             }
             Ok::<_, crate::credentials::CredentialStoreError>(any_deleted)
         })
@@ -914,6 +999,7 @@ impl reqwest::dns::Resolve for PolicyDnsResolver {
 fn default_oauth_http_client() -> Result<reqwest::Client, AuthError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .connect_timeout(OAUTH_CONNECT_TIMEOUT)
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .dns_resolver(Arc::new(PolicyDnsResolver))
@@ -1150,7 +1236,7 @@ async fn retire_matching_access_token(
         let _ = save_grant_holding_lock(
             store,
             Arc::clone(&lock),
-            StoredHookGrant::new(retired),
+            StoredHookGrant::with_auth_method(retired, current.token_endpoint_auth_method.clone()),
             false,
         )
         .await;
@@ -1345,7 +1431,10 @@ async fn refresh_interactive_token(
                 let _ = save_grant_holding_lock(
                     store,
                     Arc::clone(&lock),
-                    StoredHookGrant::new(retired),
+                    StoredHookGrant::with_auth_method(
+                        retired,
+                        current.token_endpoint_auth_method.clone(),
+                    ),
                     false,
                 )
                 .await;
@@ -1362,7 +1451,8 @@ async fn refresh_interactive_token(
             staged_creds.client_secret = Some(secret.to_string());
         }
         staged_store.set(staged_creds).await;
-        if let Some(method) = auth_method {
+        let mut active_method = auth_method;
+        if let Some(method) = active_method {
             let client_meta = ClientMetadata {
                 client_id: Some(current.credentials.client_id.clone()),
                 client_secret: resolved_secret.as_ref().map(|s| s.to_string()),
@@ -1378,10 +1468,11 @@ async fn refresh_interactive_token(
 
         let mut refresh_result = manager.refresh_token().await;
         if let Err(ref error) = refresh_result
-            && auth_method == Some("client_secret_basic")
+            && active_method == Some("client_secret_basic")
             && matches!(error, AuthError::TokenRefreshFailed(msg) if msg.to_ascii_lowercase().contains("invalid_client"))
             && supports_client_secret_post(&discovered_meta)
         {
+            active_method = Some("client_secret_post");
             let post_meta = ClientMetadata {
                 client_id: Some(current.credentials.client_id.clone()),
                 client_secret: resolved_secret.as_ref().map(|s| s.to_string()),
@@ -1395,13 +1486,17 @@ async fn refresh_interactive_token(
             refresh_result = manager.refresh_token().await;
         }
 
+        let preserved_auth_method = active_method
+            .map(str::to_owned)
+            .or_else(|| current.token_endpoint_auth_method.clone());
+
         return match refresh_result {
             Ok(mut refreshed) => {
                 // Never persist a secret that came from a local `clientSecretRef`.
                 if client_secret_ref.is_some() {
                     refreshed.client_secret = None;
                 }
-                let grant = StoredHookGrant::new(refreshed);
+                let grant = StoredHookGrant::with_auth_method(refreshed, preserved_auth_method);
                 save_grant_holding_lock(store, Arc::clone(&lock), grant.clone(), false)
                     .await
                     .map_err(map_auth_error)?;
@@ -1420,7 +1515,7 @@ async fn refresh_interactive_token(
                     let _ = save_grant_holding_lock(
                         store,
                         Arc::clone(&lock),
-                        StoredHookGrant::new(retired),
+                        StoredHookGrant::with_auth_method(retired, preserved_auth_method),
                         false,
                     )
                     .await;

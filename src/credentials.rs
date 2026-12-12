@@ -279,7 +279,7 @@ fn keychain_refresh_lock_path() -> Result<PathBuf, CredentialStoreError> {
 }
 
 #[cfg(unix)]
-fn os_user_data_dir() -> Option<PathBuf> {
+pub(crate) fn os_user_data_dir() -> Option<PathBuf> {
     use std::{ffi::CStr, os::unix::ffi::OsStrExt};
 
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
@@ -305,7 +305,7 @@ fn os_user_data_dir() -> Option<PathBuf> {
 }
 
 #[cfg(windows)]
-fn os_user_data_dir() -> Option<PathBuf> {
+pub(crate) fn os_user_data_dir() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::{
         System::Com::CoTaskMemFree,
