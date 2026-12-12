@@ -3150,12 +3150,27 @@ impl McpRuntime {
         }
         let authority = auth::authority(resource_url, &oauth, &self.inner.credential_storage)
             .map_err(ToolError::Unavailable)?;
+        let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
         if outcome.claim.is_none()
             && let Some((_, seconds)) = authority.pending().await.map_err(ToolError::Unavailable)?
         {
-            return Ok(login::external_pending(name, seconds));
+            // An upgrade elsewhere leaves the current grant usable. Only a
+            // challenged or unauthenticated connection needs to wait for it.
+            let usable = match expected_owner
+                .as_ref()
+                .and_then(|owner| owner.login.as_ref())
+            {
+                Some(login)
+                    if challenge.is_none() && matches!(record.status, ServerStatus::Connected) =>
+                {
+                    login.valid().await.map_err(ToolError::Unavailable)?
+                }
+                _ => false,
+            };
+            if !usable {
+                return Ok(login::external_pending(name, seconds));
+            }
         }
-        let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
         let mut request = match challenge {
             Some(request) => request,
             None if action == AuthAction::Reauthenticate => connect_auth_request(name),

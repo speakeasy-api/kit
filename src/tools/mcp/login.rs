@@ -214,6 +214,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn healthy_login_remains_authenticated_during_external_scope_upgrade() {
+        let (_dir, _peer, runtime) = fixture(true).await;
+        let authority = authority(&runtime).await;
+        let active = claim(&authority).await;
+        active.commit(credentials(None)).await.unwrap();
+        runtime.search("remote").await.unwrap();
+        let Claim::Owned(upgrade) = authority
+            .claim(credentials::Intent::Challenge(Some(&active)))
+            .await
+            .unwrap()
+        else {
+            panic!("expected an upgrade claim");
+        };
+        let result = runtime
+            .authorize("remote", "test".into(), AuthAction::Authenticate)
+            .await
+            .unwrap();
+        assert_eq!(result["status"], "authenticated");
+        assert!(upgrade.remaining().await.is_ok());
+    }
+
+    #[tokio::test]
     async fn discovery_does_not_reattempt_an_unchanged_unusable_grant() {
         let (_dir, _peer, runtime) = fixture(true).await;
         let authority = authority(&runtime).await;
