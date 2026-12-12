@@ -4,7 +4,7 @@
 use super::*;
 use event_search::EXTENSION;
 use event_wire::{Batch, Client, Failure};
-use serde_json::json;
+
 use subscriptions::Delivery;
 
 pub(super) const LIMIT: usize = 32;
@@ -38,10 +38,14 @@ impl Drop for Watch {
 
 impl Watch {
     fn status(&self) -> Value {
-        json!({
-            "id": self.id, "server": self.server, "name": self.name,
-            "arguments": self.arguments, "state": self.state, "lastEventAt": self.last
-        })
+        object([
+            ("id", self.id.clone().into()),
+            ("server", self.server.clone().into()),
+            ("name", self.name.clone().into()),
+            ("arguments", self.arguments.clone()),
+            ("state", self.state.into()),
+            ("lastEventAt", self.last.clone().into()),
+        ])
     }
 }
 
@@ -233,10 +237,14 @@ impl McpRuntime {
                 task,
             });
         }
-        let result = json!({
-            "server": server, "watching": true,
-            "subscriptions": watches.iter().map(Watch::status).collect::<Vec<_>>()
-        });
+        let result = object([
+            ("server", server.into()),
+            ("watching", true.into()),
+            (
+                "subscriptions",
+                Value::Array(watches.iter().map(Watch::status).collect()),
+            ),
+        ]);
         {
             let mut routes = self
                 .inner
@@ -355,10 +363,13 @@ impl Poller {
                         return;
                     };
                     if batch.truncated || !batch.events.is_empty() {
-                        let data = json!({
-                            "server": self.server, "subscriptionId": self.id, "name": self.name,
-                            "truncated": batch.truncated, "events": batch.events
-                        });
+                        let data = object([
+                            ("server", self.server.clone().into()),
+                            ("subscriptionId", self.id.clone().into()),
+                            ("name", self.name.clone().into()),
+                            ("truncated", batch.truncated.into()),
+                            ("events", Value::Array(batch.events)),
+                        ]);
                         // Notification adapters wrap the message in markup. Keep payloads inside it.
                         let data = data
                             .to_string()

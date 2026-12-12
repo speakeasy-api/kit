@@ -19,6 +19,7 @@ mod subscriptions;
 pub(crate) use skills::RemoteSkill;
 #[cfg(test)]
 pub(crate) use skills::SkillMetadata;
+use subscriptions::object;
 mod workload;
 pub use subscriptions::McpSubscriptionTool;
 mod schema;
@@ -880,10 +881,12 @@ pub(crate) struct McpSubscription {
 
 impl McpSubscription {
     pub(crate) async fn recv(&mut self) -> Option<McpEvent> {
-        while let Some(event) = tokio::select! {
-            event=self.receiver.recv()=>event,
-            event=self.batches.recv()=>event,
-        } {
+        while let Some(event) = std::future::poll_fn(|cx| match self.receiver.poll_recv(cx) {
+            std::task::Poll::Pending => self.batches.poll_recv(cx),
+            ready => ready,
+        })
+        .await
+        {
             if event
                 .delivery
                 .as_ref()
@@ -3593,27 +3596,11 @@ impl ToolSearch {
                         ),
                         (
                             "events".into(),
-                            serde_json::json!({
-                                "type": "array",
-                                "maxItems": SEARCH_RESULT_LIMIT,
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "server": {"type": "string"},
-                                        "name": {"type": "string"},
-                                        "title": {"type": "string"},
-                                        "description": {"type": "string"},
-                                        "inputSchema": {},
-                                        "payloadSchema": {},
-                                        "delivery": {"type": "array", "items": {"type": "string"}}
-                                    },
-                                    "required": ["server", "name"]
-                                }
-                            }),
+                            event_search::result_schema(),
                         ),
                         (
                             "events_truncated".into(),
-                            serde_json::json!({"type": "boolean"}),
+                            object([("type", "boolean".into())]),
                         ),
                         (
                             "total_matched".into(),

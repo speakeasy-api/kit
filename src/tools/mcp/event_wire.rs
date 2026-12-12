@@ -6,6 +6,7 @@ use std::{
     time::Duration,
 };
 
+use super::object;
 use agentkit_mcp::{McpHttpClient, StreamableHttpTransportConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
@@ -17,7 +18,7 @@ use rmcp::{
     },
 };
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::Value;
 
 const MAX_PAGES: usize = 32;
 const MAX_CATALOG_BYTES: usize = 4 * 1024 * 1024;
@@ -103,7 +104,10 @@ impl Client {
         let mut seen = HashSet::new();
         let mut bytes = 0;
         for _ in 0..MAX_PAGES {
-            let params = cursor.map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
+            let params = cursor.map_or_else(
+                || object([]),
+                |cursor| object([("cursor", Value::String(cursor))]),
+            );
             let value = self
                 .request("events/list", params, HashMap::new())
                 .await
@@ -157,12 +161,12 @@ impl Client {
         let value = self
             .request(
                 "events/poll",
-                json!({
-                    "name": name,
-                    "arguments": arguments,
-                    "cursor": cursor,
-                    "maxEvents": MAX_EVENTS,
-                }),
+                object([
+                    ("name", name.into()),
+                    ("arguments", arguments.clone()),
+                    ("cursor", cursor.into()),
+                    ("maxEvents", MAX_EVENTS.into()),
+                ]),
                 headers,
             )
             .await?;
@@ -192,18 +196,23 @@ impl Client {
         mut params: Value,
         mut routing_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<Value, Failure> {
-        params["_meta"] = json!({
-            "io.modelcontextprotocol/clientCapabilities": {
-                "extensions": { "io.modelcontextprotocol/events": {} },
-            },
-        });
+        params["_meta"] = object([(
+            "io.modelcontextprotocol/clientCapabilities",
+            object([(
+                "extensions",
+                object([(super::event_search::EXTENSION, object([]))]),
+            )]),
+        )]);
         let mut id = [0u8; 16];
         getrandom::fill(&mut id)
             .map_err(|_| Failure::Stop("could not generate an MCP request ID".into()))?;
         let id = STANDARD.encode(id);
-        let message: ClientJsonRpcMessage = serde_json::from_value(json!({
-            "jsonrpc": "2.0", "id": id, "method": method, "params": params,
-        }))
+        let message: ClientJsonRpcMessage = serde_json::from_value(object([
+            ("jsonrpc", "2.0".into()),
+            ("id", id.clone().into()),
+            ("method", method.into()),
+            ("params", params),
+        ]))
         .map_err(|_| Failure::Stop("could not construct the MCP Events request".into()))?;
         routing_headers.insert(
             HeaderName::from_static("mcp-method"),

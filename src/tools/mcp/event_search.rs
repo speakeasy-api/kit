@@ -1,8 +1,9 @@
 //! SEP-3415 discovery results are descriptors, never executable MCP tools.
 use std::time::Duration;
 
+use super::object;
 use futures_util::{StreamExt, stream};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use super::{McpRuntime, PreparedQuery, PreparedText, SEARCH_RESULT_BYTE_CAP, SEARCH_RESULT_LIMIT};
 
@@ -87,7 +88,7 @@ fn project(query: &PreparedQuery, server: &str, mut entry: Value) -> Option<(usi
     let score = usize::from(event_name.normalized == query.0.normalized) * 1000
         + name_hits * 10
         + context_hits;
-    let mut result = json!({ "server": server, "name": name });
+    let mut result = object([("server", server.into()), ("name", name.into())]);
     for field in [
         "title",
         "description",
@@ -147,4 +148,39 @@ impl Matches {
         response["events"] = Value::Array(events);
         response
     }
+}
+
+pub(super) fn result_schema() -> Value {
+    object([
+        ("type", "array".into()),
+        ("maxItems", SEARCH_RESULT_LIMIT.into()),
+        (
+            "items",
+            object([
+                ("type", "object".into()),
+                (
+                    "properties",
+                    object([
+                        ("server", object([("type", "string".into())])),
+                        ("name", object([("type", "string".into())])),
+                        ("title", object([("type", "string".into())])),
+                        ("description", object([("type", "string".into())])),
+                        ("inputSchema", object([])),
+                        ("payloadSchema", object([])),
+                        (
+                            "delivery",
+                            object([
+                                ("type", "array".into()),
+                                ("items", object([("type", "string".into())])),
+                            ]),
+                        ),
+                    ]),
+                ),
+                (
+                    "required",
+                    Value::Array(vec!["server".into(), "name".into()]),
+                ),
+            ]),
+        ),
+    ])
 }
