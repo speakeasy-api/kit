@@ -39,20 +39,13 @@ impl Drop for Watch {
 
 impl Watch {
     fn status(&self) -> Value {
-        let retired = !self.delivery.is_live();
-        let state = if retired { "stopped" } else { self.state };
-        let reason = if retired {
-            Some(REPLACED)
-        } else {
-            self.reason.as_deref()
-        };
         object([
             ("id", self.id.clone().into()),
             ("server", self.server.clone().into()),
             ("name", self.name.clone().into()),
             ("arguments", self.arguments.clone()),
-            ("state", state.into()),
-            ("reason", reason.into()),
+            ("state", self.state.into()),
+            ("reason", self.reason.clone().into()),
             ("lastEventAt", self.last.clone().into()),
         ])
     }
@@ -79,7 +72,6 @@ struct Endpoint {
     connection: Weak<agentkit_mcp::McpConnection>,
     owner: Option<Arc<OAuthSession>>,
     epoch: u64,
-    grant: Option<Arc<AtomicBool>>,
     bearer: Option<Arc<zeroize::Zeroizing<String>>>,
 }
 
@@ -111,17 +103,9 @@ impl Endpoint {
         }
         let changed = if let Some(owner) = &self.owner {
             let tokens = owner.lock_tokens().map_err(unavailable)?;
-            if !self
-                .grant
+            self.bearer
                 .as_ref()
-                .is_some_and(|grant| Arc::ptr_eq(grant, &tokens.event_grant))
-            {
-                return Err(unavailable(REPLACED));
-            }
-            !self
-                .bearer
-                .as_ref()
-                .is_some_and(|token| token.as_str() == tokens.event_bearer())
+                .is_none_or(|bearer| bearer.as_str() != tokens.event_bearer())
         } else {
             false
         };
@@ -129,31 +113,20 @@ impl Endpoint {
             if self.owner.is_none() {
                 return Err(unavailable(REPLACED));
             }
-            let next = runtime.event_client(server).await?;
-            if !self
-                .grant
-                .as_ref()
-                .is_some_and(|grant| grant.load(Ordering::Acquire))
-            {
-                return Err(unavailable(REPLACED));
-            }
-            *self = next;
+            *self = runtime.event_client(server).await?;
         }
         Ok(gate)
     }
 
-    async fn renew(&mut self, runtime: &McpRuntime, server: &str) -> Result<(), ToolError> {
-        let owner = self.owner.as_ref().ok_or_else(|| unavailable(AUTH))?;
-        runtime
-            .renew_event_auth(
-                server,
-                owner,
-                self.grant.as_ref().ok_or_else(|| unavailable(AUTH))?,
-                self.bearer.as_ref().ok_or_else(|| unavailable(AUTH))?,
-            )
-            .await
-            .map_err(|_| unavailable(AUTH))?;
-        drop(self.revalidate(runtime, server).await?);
+    async fn renew(&mut self, runtime: &McpRuntime, server: &str) -> Result<(), Failure> {
+        let owner = self.owner.as_ref().ok_or(Failure::Auth)?;
+        let bearer = self.bearer.as_ref().ok_or(Failure::Auth)?;
+        runtime.renew_event_auth(server, owner, bearer).await?;
+        drop(
+            self.revalidate(runtime, server)
+                .await
+                .map_err(|_| Failure::Stop(REPLACED.into()))?,
+        );
         Ok(())
     }
 }
@@ -208,20 +181,18 @@ impl McpRuntime {
         // The manager retains the original transport config across OAuth reconnects.
         // Bind this snapshot to the same connection epoch as its applied credentials.
         let session = self.inner.oauth_sessions.lock().await.get(server).cloned();
-        let (grant, bearer) = if let Some(session) = &session {
-            let tokens = session.lock_tokens().map_err(unavailable)?;
-            config.bearer_token = Some(tokens.event_bearer().to_owned());
-            (
-                Some(tokens.event_grant.clone()),
-                Some(Arc::new(zeroize::Zeroizing::new(
-                    tokens.event_bearer().to_owned(),
-                ))),
-            )
+        let bearer = if let Some(session) = &session {
+            let token = session
+                .lock_tokens()
+                .map_err(unavailable)?
+                .event_bearer()
+                .to_owned();
+            config.bearer_token = Some(token.clone());
+            Some(Arc::new(zeroize::Zeroizing::new(token)))
         } else {
-            (None, None)
+            None
         };
         Ok(Endpoint {
-            grant,
             bearer,
             client: Client::new(&config).map_err(unavailable)?,
             connection: Arc::downgrade(&conn),
@@ -252,7 +223,7 @@ impl McpRuntime {
                     return Ok((endpoint, catalog));
                 }
                 Err(Failure::Auth) if !renewed => {
-                    endpoint.renew(self, server).await?;
+                    endpoint.renew(self, server).await.map_err(unavailable)?;
                     renewed = true;
                 }
                 Err(Failure::Auth) => return Err(unavailable(AUTH)),
@@ -373,7 +344,7 @@ impl McpRuntime {
             let arguments = Value::Object(event.arguments);
             let schema = descriptor["inputSchema"].clone();
             let id = format!("sub_{}", NEXT.fetch_add(1, Ordering::Relaxed));
-            let delivery = Arc::new(Delivery::for_grant(endpoint.grant.clone()));
+            let delivery = Arc::new(Delivery::for_events());
             let mut poller = Poller {
                 inner: Arc::downgrade(&self.inner),
                 session: session.into(),
@@ -504,10 +475,7 @@ impl Poller {
                 .poll(&self.name, &self.arguments, cursor, &self.schema)
                 .await;
             if matches!(result, Err(Failure::Auth)) && !renewed {
-                self.endpoint
-                    .renew(&runtime, &self.server)
-                    .await
-                    .map_err(|_| Failure::Stop(AUTH.into()))?;
+                self.endpoint.renew(&runtime, &self.server).await?;
                 renewed = true;
                 continue;
             }

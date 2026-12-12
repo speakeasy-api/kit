@@ -389,25 +389,17 @@ struct OAuthSession {
 }
 
 struct OAuthSessionTokens {
-    // Only a verified exchange may carry event cursors across token changes.
-    event_grant: Arc<AtomicBool>,
-    event_token: Option<Arc<zeroize::Zeroizing<String>>>,
+    // A stateless Events request can renew without reconnecting the SDK.
+    // Publishing a token to the SDK supersedes this session-local override.
+    event_token: Option<zeroize::Zeroizing<String>>,
     applied: String,
     pending: Option<PendingRefresh>,
 }
 
 enum PendingRefresh {
-    Refreshing {
-        generation: u64,
-        cancelled: bool,
-    },
-    Ready {
-        generation: u64,
-        token: auth::Refreshed,
-    },
-    Failed {
-        generation: u64,
-    },
+    Refreshing { generation: u64, cancelled: bool },
+    Ready { generation: u64, token: String },
+    Failed { generation: u64 },
 }
 
 enum OpportunisticRefresh {
@@ -609,7 +601,6 @@ impl OAuthSession {
             machine_expires: AtomicU64::new(0),
             manager: Mutex::new(manager),
             tokens: std::sync::Mutex::new(OAuthSessionTokens {
-                event_grant: Arc::new(AtomicBool::new(true)),
                 event_token: None,
                 applied: access_token,
                 pending: None,
@@ -704,7 +695,7 @@ impl OAuthSession {
         manager: &mut AuthorizationManager,
         storage: &CredentialStorage,
         rejected: &str,
-    ) -> Result<auth::Refreshed, String> {
+    ) -> Result<String, String> {
         if let Some((url, config)) = &self.machine {
             // The existing manager mutex and operation gate serialize acquisition.
             // Prepare completely before replacing; cancellation leaves the old pair
@@ -714,7 +705,7 @@ impl OAuthSession {
             let expires = machine::expiry(&replacement, started).await?;
             *manager = replacement;
             self.machine_expires.store(expires, Ordering::Release);
-            Ok(auth::Refreshed::Exchanged(token))
+            Ok(token)
         } else {
             auth::refresh(manager, storage, rejected)
                 .await
@@ -740,8 +731,9 @@ impl OAuthSession {
                 .await
                 .map_err(|error| error.to_string());
             let mut tokens = self.lock_tokens()?;
-            tokens.apply(refreshed?);
-            let token = tokens.applied.clone();
+            let token = refreshed?;
+            tokens.applied = token.clone();
+            tokens.event_token = None;
             tokens.pending = None;
             Ok(token)
         }
@@ -798,14 +790,10 @@ impl OAuthSession {
                         return Err(OAuthSessionError::GenerationRetired);
                     }
                     match refreshed {
-                        Ok(refreshed) => {
-                            let token = match &refreshed {
-                                auth::Refreshed::Exchanged(token)
-                                | auth::Refreshed::FromStore(token) => token.clone(),
-                            };
+                        Ok(token) => {
                             tokens.pending = Some(PendingRefresh::Ready {
                                 generation,
-                                token: refreshed,
+                                token: token.clone(),
                             });
                             Ok(OpportunisticRefresh::Apply { token, generation })
                         }
@@ -859,7 +847,8 @@ impl OAuthSession {
             PendingRefresh::Failed { generation } => generation,
             PendingRefresh::Ready { generation, token } => {
                 if commit {
-                    tokens.apply(token);
+                    tokens.applied = token;
+                    tokens.event_token = None;
                 }
                 generation
             }
@@ -5006,7 +4995,7 @@ mod tests {
         }
     }
 
-    async fn refreshable_oauth_session() -> (
+    pub(super) async fn refreshable_oauth_session() -> (
         Arc<OAuthSession>,
         tokio::task::JoinHandle<()>,
         oneshot::Receiver<()>,
@@ -5386,7 +5375,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_exchange_does_not_need_the_operation_gate_and_preserves_the_grant() {
+    async fn event_renewal_and_tool_replay_share_one_session_without_the_server_gate() {
         let runtime = super::empty();
         let (resume, paused) = oneshot::channel();
         let (session, issuer, seen) = oauth_session_with_response_gate(Some(paused)).await;
@@ -5405,17 +5394,23 @@ mod tests {
             .lock()
             .await
             .insert("remote".into(), session.clone());
-        let grant = session.lock_tokens().unwrap().event_grant.clone();
         let gate = runtime.operation_gate("remote").await;
         let writer = gate.write().await;
         // Server removal need not wait for an exchange, even when it reaches
         // the token endpoint. No SDK transport publication takes place here.
-        let renewal = runtime.renew_event_auth("remote", &session, &grant, "old-access");
+        let renewal = runtime.renew_event_auth("remote", &session, "old-access");
         tokio::pin!(renewal);
         tokio::select! {
             result=&mut renewal=>panic!("unexpected early renewal: {result:?}"),
             result=seen=>result.unwrap(),
         }
+        // The issuer is paused and the OAuth manager is still occupied.
+        assert!(matches!(
+            runtime
+                .renew_event_auth("remote", &session, "old-access")
+                .await,
+            Err(super::event_wire::Failure::Retry)
+        ));
         let replay = session.opportunistic_refresh(&CredentialStorage::Memory);
         tokio::pin!(replay);
         // Reserve the replay before the issuer releases the rotated token.
@@ -5438,11 +5433,14 @@ mod tests {
             panic!("expected tool replay")
         };
         assert_eq!(token, "new-access");
-        session.finish_replay(generation, true).unwrap();
-        assert!(Arc::ptr_eq(
-            &grant,
-            &session.lock_tokens().unwrap().event_grant
+        assert!(matches!(
+            runtime
+                .renew_event_auth("remote", &session, "old-access")
+                .await,
+            Err(super::event_wire::Failure::Retry)
         ));
+        session.finish_replay(generation, true).unwrap();
+        assert_eq!(session.lock_tokens().unwrap().event_bearer(), "new-access");
     }
 
     #[tokio::test]

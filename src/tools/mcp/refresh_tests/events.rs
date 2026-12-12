@@ -335,6 +335,75 @@ async fn retired_routes_reject_inflight_admission_and_cancel_queued_batches() {
 }
 
 #[tokio::test]
+async fn watch_survives_refresh_but_not_authorization_session_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let (peer, mut polls) = event_peer().await;
+    let runtime = runtime(&directory.path().join("mcp.json"), &[("remote", &peer)]).await;
+    let fingerprint = runtime.inner.servers.read().await["remote"]
+        .fingerprint
+        .clone();
+    let (owner, issuer, _seen) = super::super::tests::refreshable_oauth_session().await;
+    runtime
+        .commit_auth_state(
+            "remote",
+            &fingerprint,
+            None,
+            None,
+            ServerStatus::Connected,
+            Some(owner.clone()),
+        )
+        .await
+        .unwrap();
+    let mut route = runtime.subscribe("alice".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    subscribe(&tool, "alice", "remote", "first", &mut polls).await;
+    let poll = next_poll(&mut polls, "first", json!("start")).await;
+    assert_eq!(
+        header_value(&poll.header, "authorization"),
+        Some("Bearer old-access")
+    );
+    owner.refresh(&CredentialStorage::Memory).await.unwrap();
+    issuer.await.unwrap();
+    poll.reply
+        .send(batch(
+            "cursor",
+            vec![event("evt", "before replacement")],
+            false,
+            true,
+        ))
+        .unwrap();
+    let mut next = next_poll(&mut polls, "first", json!("cursor")).await;
+    assert_eq!(
+        header_value(&next.header, "authorization"),
+        Some("Bearer new-access")
+    );
+    // Even a new session with the same bearer retires the old watch.
+    let manager = AuthorizationManager::new("http://127.0.0.1:1/mcp")
+        .await
+        .unwrap();
+    let replacement = Arc::new(OAuthSession::new(manager, "new-access".into()));
+    {
+        let _writer = runtime.operation_gate("remote").await.write_owned().await;
+        runtime
+            .commit_auth_state(
+                "remote",
+                &fingerprint,
+                Some(&owner),
+                None,
+                ServerStatus::Connected,
+                Some(replacement),
+            )
+            .await
+            .unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(15), next.reply.closed())
+        .await
+        .unwrap();
+    assert_eq!(status(&tool, "alice", None).await[0]["state"], "stopped");
+    assert!(route.recv().now_or_never().is_none());
+}
+
+#[tokio::test]
 async fn retry_bootstrap_and_retire_unread_payload_on_server_replacement() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("mcp.json");

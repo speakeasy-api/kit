@@ -351,7 +351,7 @@ The call returns subscription IDs after the initial poll attempt. If that attemp
 
 ### Check or stop watches
 
-- `{"operation":"status"}` lists event subscriptions and resource or catalog filters across servers. Add `"server":"github"` to check one server. Event entries include the ID, arguments, state, and last event timestamp. Kit retries temporary failures. A stopped watch includes a `reason`. If you change the server address or sign in to a different account, remove the stopped watch and subscribe again. If a single occurrence exceeds the 64 KiB batch limit, reduce the payload at the source before resubscribing.
+- `{"operation":"status"}` lists event subscriptions and resource or catalog filters across servers. Add `"server":"github"` to check one server. Event entries include the ID, arguments, state, and last event timestamp. Kit retries temporary failures. A stopped watch includes a `reason`. A normal OAuth token refresh keeps the watch running. Changing the server address or replacing the MCP authorization session stops it. Remove the stopped watch and subscribe again. If a single occurrence exceeds the 64 KiB batch limit, reduce the payload at the source before resubscribing.
 - `{"operation":"unsubscribe","id":"sub_1"}` stops one event watch. Use the ID from `subscribe` or `status`.
 - `{"operation":"unsubscribe","server":"github"}` stops all watches for that server in this session, including resource and catalog notifications.
 

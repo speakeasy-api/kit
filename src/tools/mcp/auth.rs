@@ -10,7 +10,7 @@ use tokio::{
     time::timeout,
 };
 
-use super::{CredentialStorage, credentials::with_lease};
+use super::CredentialStorage;
 
 pub const FLOW_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Kit's published client ID metadata document. Servers that accept URL
@@ -111,7 +111,6 @@ pub struct PendingAuthorization {
     pub url: String,
     listener: TcpListener,
     session: AuthorizationSession,
-    storage: CredentialStorage,
 }
 
 pub async fn begin(
@@ -126,11 +125,8 @@ pub async fn begin(
         .lock_refresh()
         .await
         .map_err(|error| format!("could not lock MCP credential migration: {error}"))?;
-    with_lease(
-        migration_lock,
-        migrate_credentials(resource_url, config.interactive()?, credential_storage),
-    )
-    .await?;
+    migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
+    drop(migration_lock);
     let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
     let config = config.interactive()?;
     let metadata = manager
@@ -139,12 +135,8 @@ pub async fn begin(
         .map_err(|error| format!("OAuth discovery failed: {error}"))?;
     manager.set_metadata(metadata.metadata);
     if config.client_id.is_some() {
-        // Issuer changes can make initialization clear or rewrite the store.
-        let lease = credential_storage
-            .lock_refresh()
-            .await
-            .map_err(|error| format!("could not lock MCP credential refresh: {error}"))?;
-        with_lease(lease, manager.initialize_from_store())
+        manager
+            .initialize_from_store()
             .await
             .map_err(|error| format!("could not restore OAuth client: {error}"))?;
     }
@@ -188,7 +180,6 @@ pub async fn begin(
         url: session.get_authorization_url().to_string(),
         listener,
         session,
-        storage: credential_storage.clone(),
     })
 }
 
@@ -210,54 +201,43 @@ pub async fn restore(
     if !credential_storage.is_persistent() {
         return Ok(None);
     }
-    let lease = credential_storage
+    let _refresh_lock = credential_storage
         .lock_refresh()
         .await
         .map_err(|error| format!("could not lock MCP credential refresh: {error}"))?;
-    with_lease(lease, async {
-        migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
-        let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
-        if !manager
-            .initialize_from_store()
-            .await
-            .map_err(|error| format!("could not restore OAuth credentials: {error}"))?
-        {
-            return Ok(None);
-        }
-        match manager.get_access_token().await {
-            Ok(token) => Ok(Some((token, manager))),
-            Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => Ok(None),
-            Err(error) => Err(format!("could not restore OAuth access token: {error}")),
-        }
-    })
-    .await
+    migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
+    let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
+    if !manager
+        .initialize_from_store()
+        .await
+        .map_err(|error| format!("could not restore OAuth credentials: {error}"))?
+    {
+        return Ok(None);
+    }
+    match manager.get_access_token().await {
+        Ok(token) => Ok(Some((token, manager))),
+        Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => Ok(None),
+        Err(error) => Err(format!("could not restore OAuth access token: {error}")),
+    }
 }
 
-pub(super) enum Refreshed {
-    Exchanged(String),
-    FromStore(String),
-}
-
-pub(super) async fn refresh(
+pub async fn refresh(
     manager: &mut AuthorizationManager,
     credential_storage: &CredentialStorage,
     rejected_access_token: &str,
-) -> Result<Refreshed, AuthError> {
-    let lease = credential_storage.lock_refresh().await.map_err(|error| {
+) -> Result<String, AuthError> {
+    let _refresh_lock = credential_storage.lock_refresh().await.map_err(|error| {
         AuthError::InternalError(format!("could not lock MCP credential refresh: {error}"))
     })?;
-    with_lease(lease, async {
-        if !manager.initialize_from_store().await? {
-            return Err(AuthError::AuthorizationRequired);
-        }
-        let current_access_token = manager.get_access_token().await?;
-        if current_access_token != rejected_access_token {
-            return Ok(Refreshed::FromStore(current_access_token));
-        }
-        manager.refresh_token().await?;
-        manager.get_access_token().await.map(Refreshed::Exchanged)
-    })
-    .await
+    if !manager.initialize_from_store().await? {
+        return Err(AuthError::AuthorizationRequired);
+    }
+    let current_access_token = manager.get_access_token().await?;
+    if current_access_token != rejected_access_token {
+        return Ok(current_access_token);
+    }
+    manager.refresh_token().await?;
+    manager.get_access_token().await
 }
 
 async fn manager(
@@ -325,55 +305,25 @@ fn credential_identity(resource_url: &str, config: &InteractiveConfig) -> Result
 pub async fn finish(
     pending: PendingAuthorization,
 ) -> Result<(String, AuthorizationManager), String> {
-    let token = timeout(
+    timeout(
         FLOW_TIMEOUT,
-        wait_for_callback(&pending.listener, &pending.session, &pending.storage),
+        wait_for_callback(&pending.listener, &pending.session),
     )
     .await
     .map_err(|_| "OAuth callback timed out".to_string())??;
+    let token = pending
+        .session
+        .auth_manager
+        .get_access_token()
+        .await
+        .map_err(|error| format!("OAuth token was unavailable: {error}"))?;
     Ok((token, pending.session.auth_manager))
-}
-
-#[derive(Debug)]
-enum CallbackError {
-    Rejected(AuthError),
-    Terminal(String),
-}
-
-// The SDK saves credentials inside handle_callback_url. Serialize that save
-// and the token read with both tool and Events refreshes, which may read the
-// same store multiple times. Never hold this lock waiting for the browser.
-async fn exchange_callback(
-    session: &AuthorizationSession,
-    storage: &CredentialStorage,
-    callback_url: &str,
-) -> Result<String, CallbackError> {
-    let lease = storage.lock_refresh().await.map_err(|error| {
-        CallbackError::Terminal(format!("could not lock MCP credential refresh: {error}"))
-    })?;
-    with_lease(lease, async {
-        session
-            .handle_callback_url(callback_url)
-            .await
-            .map_err(CallbackError::Rejected)?;
-        // The authorization code has been consumed. Waiting for another
-        // browser request cannot recover a failed credential read.
-        session
-            .auth_manager
-            .get_access_token()
-            .await
-            .map_err(|error| {
-                CallbackError::Terminal(format!("OAuth token was unavailable: {error}"))
-            })
-    })
-    .await
 }
 
 async fn wait_for_callback(
     listener: &TcpListener,
     session: &AuthorizationSession,
-    storage: &CredentialStorage,
-) -> Result<String, String> {
+) -> Result<(), String> {
     let address = listener
         .local_addr()
         .map_err(|error| format!("could not inspect OAuth callback: {error}"))?;
@@ -398,7 +348,7 @@ async fn wait_for_callback(
         };
         let explicit_error = has_query_param(&target, "error");
         let callback_url = format!("http://{address}{target}");
-        let result = exchange_callback(session, storage, &callback_url).await;
+        let result = session.handle_callback_url(&callback_url).await;
         let description = if explicit_error && result.is_err() {
             url::Url::parse(&callback_url).ok().and_then(|url| {
                 url.query_pairs()
@@ -409,14 +359,12 @@ async fn wait_for_callback(
             None
         };
         respond(&mut stream, result.is_ok(), description.as_deref()).await;
-        match result {
-            Ok(token) => return Ok(token),
-            Err(CallbackError::Terminal(error)) => return Err(error),
-            Err(CallbackError::Rejected(error)) if explicit_error => {
-                return Err(format!("OAuth callback was rejected: {error}"));
-            }
-            Err(CallbackError::Rejected(_)) => continue,
+        if result.is_err() && !explicit_error {
+            continue;
         }
+        return result
+            .map(|_| ())
+            .map_err(|error| format!("OAuth callback was rejected: {error}"));
     }
 }
 
@@ -541,8 +489,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
-        Config, Refreshed, begin, credential_identity, has_query_param, parse_request_target,
-        refresh, restore,
+        Config, begin, credential_identity, has_query_param, parse_request_target, refresh, restore,
     };
     use crate::tools::mcp::CredentialStorage;
 
@@ -569,73 +516,6 @@ mod tests {
             );
             let (headers, body) = response.split_once("\r\n\r\n").unwrap();
             assert!(headers.contains(&format!("Content-Length: {}", body.len())));
-        }
-    }
-
-    #[tokio::test]
-    async fn interactive_exchange_waits_for_the_refresh_owner() {
-        for expiry in [3600, 0] {
-            let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", issuer.local_addr().unwrap());
-            let mut manager = AuthorizationManager::new(&format!("{base}/mcp"))
-                .await
-                .unwrap();
-            manager.set_metadata(
-                serde_json::from_value(json!({
-                    "authorization_endpoint":format!("{base}/authorize"),
-                    "token_endpoint":format!("{base}/token")
-                }))
-                .unwrap(),
-            );
-            let redirect = "http://127.0.0.1:4242/callback";
-            manager
-                .configure_client(super::OAuthClientConfig::new("client", redirect))
-                .unwrap();
-            manager.set_credential_store(InMemoryCredentialStore::new());
-            let url = manager.get_authorization_url(&[]).await.unwrap();
-            let state = url::Url::parse(&url)
-                .unwrap()
-                .query_pairs()
-                .find(|(k, _)| k == "state")
-                .unwrap()
-                .1
-                .into_owned();
-            let session = super::AuthorizationSession::for_scope_upgrade(manager, url, redirect);
-            let callback = format!("{redirect}?code=approved&state={state}");
-            let storage = CredentialStorage::Memory;
-            let held = storage.lock_refresh().await.unwrap();
-            let exchange = super::exchange_callback(&session, &storage, &callback);
-            tokio::pin!(exchange);
-            tokio::select! {
-                biased;
-                _=&mut exchange=>panic!("callback completed during refresh"),
-                ()=std::future::ready(())=>{},
-            }
-            // The callback must queue on the same lock ahead of the next refresh.
-            let next = storage.lock_refresh();
-            tokio::pin!(next);
-            tokio::select! {biased; _=&mut next=>panic!("lock not held"), ()=std::future::ready(())=>{}}
-            drop(held);
-            let serve = async {
-                let (mut stream, _) = issuer.accept().await.unwrap();
-                let mut request = [0; 4096];
-                assert!(stream.read(&mut request).await.unwrap() > 0);
-                let body =
-                    json!({"access_token":"signed-in","token_type":"Bearer","expires_in":expiry})
-                        .to_string();
-                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-            };
-            tokio::select! {
-                biased;
-                _=&mut next=>panic!("refresh overtook callback"),
-                (result, ()) = async { tokio::join!(exchange, serve) } => {
-                    if expiry == 0 {
-                        assert!(matches!(result, Err(super::CallbackError::Terminal(_))));
-                    } else {
-                        assert_eq!(result.unwrap(), "signed-in");
-                    }
-                }
-            }
         }
     }
 
@@ -729,12 +609,16 @@ mod tests {
         waiting_manager.set_credential_store(store);
 
         let storage = CredentialStorage::Memory;
-        assert!(
-            matches!(refresh(&mut manager, &storage, "old-access").await.unwrap(),Refreshed::Exchanged(token) if token=="new-access")
+        assert_eq!(
+            refresh(&mut manager, &storage, "old-access").await.unwrap(),
+            "new-access"
         );
         server.await.unwrap();
-        assert!(
-            matches!(refresh(&mut waiting_manager, &storage, "old-access").await.unwrap(),Refreshed::FromStore(token) if token=="new-access")
+        assert_eq!(
+            refresh(&mut waiting_manager, &storage, "old-access")
+                .await
+                .unwrap(),
+            "new-access"
         );
     }
 
