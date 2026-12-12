@@ -121,6 +121,7 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
                     "registration_endpoint": format!("{}/register", state.issuer),
                     "code_challenge_methods_supported": ["S256"],
                     "client_id_metadata_document_supported": state.cimd_supported,
+                    "authorization_response_iss_parameter_supported": state.cimd_supported,
                     "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"]
                 }))
             }),
@@ -522,6 +523,7 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
     };
     assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
 
+    let origin_for_cb = origin.clone();
     // Drive interactive login via loopback callback (simulating browser redirect).
     let login_output = hook_login_with_handler(
         dir.path(),
@@ -529,7 +531,7 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
         &storage,
         HookLoginOptions::default(),
         None,
-        |authorize_url| async move {
+        move |authorize_url| async move {
             let parsed = url::Url::parse(&authorize_url).unwrap();
             let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
             assert_eq!(
@@ -549,8 +551,12 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
             let parsed_redirect = url::Url::parse(&redirect_uri).unwrap();
             assert_eq!(parsed_redirect.path(), "/callback");
             let state_param = params.get("state").unwrap().clone();
+            let iss_encoded: String =
+                url::form_urlencoded::byte_serialize(origin_for_cb.as_bytes()).collect();
             tokio::spawn(async move {
-                let callback = format!("{redirect_uri}?code=auth-code-xyz&state={state_param}");
+                let callback = format!(
+                    "{redirect_uri}?code=auth-code-xyz&state={state_param}&iss={iss_encoded}"
+                );
                 let resp = reqwest::get(&callback).await.unwrap();
                 assert_eq!(resp.status(), StatusCode::OK);
             });
@@ -1325,6 +1331,7 @@ async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
 
     let root_for_cb = dir.path().to_path_buf();
     let storage_for_cb = storage.clone();
+    let origin_for_cb = origin.clone();
     let cb_status = Arc::new(Mutex::new(None::<(StatusCode, String)>));
     let cb_status_clone = Arc::clone(&cb_status);
 
@@ -1346,8 +1353,12 @@ async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
             let parsed_redirect = url::Url::parse(&redirect_uri).unwrap();
             assert_eq!(parsed_redirect.path(), "/callback");
             let state_param = params.get("state").unwrap().clone();
+            let iss_encoded: String =
+                url::form_urlencoded::byte_serialize(origin_for_cb.as_bytes()).collect();
             tokio::spawn(async move {
-                let callback = format!("{redirect_uri}?code=auth-code-xyz&state={state_param}");
+                let callback = format!(
+                    "{redirect_uri}?code=auth-code-xyz&state={state_param}&iss={iss_encoded}"
+                );
                 let resp = reqwest::get(&callback).await.unwrap();
                 let status = resp.status();
                 let body = resp.text().await.unwrap();
@@ -1481,8 +1492,32 @@ async fn delayed_401_does_not_refresh_newer_grant_and_retires_unrenewable_token(
 #[tokio::test]
 async fn anonymous_unbound_hook_survives_unreadable_store_while_known_oauth_fails_closed() {
     let dir = tempfile::tempdir().unwrap();
-    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
     let hook_url = "https://anon.example/events";
+
+    // 1. Fresh anonymous hook whose credential directory is a regular file (unreadable store,
+    //    no recorded grant exists) -> proceeds anonymously (Ok(None)).
+    let blocked_dir = dir.path().join("not-a-dir");
+    std::fs::write(&blocked_dir, b"file-blocking-dir").unwrap();
+    let broken_storage = CredentialStorage::Filesystem(blocked_dir);
+    let anon_provider = HooksAuthProvider::new(broken_storage);
+    let ctx = AuthContext {
+        backend_id: "org.example.anon".into(),
+        authentication: None,
+        destination: hook_url.into(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    assert!(
+        anon_provider
+            .credential(ctx.clone())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Previously authenticated hook in a FRESH process whose existing grant file
+    //    is corrupt/unreadable -> fails closed (Err).
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
     let identity = credential_identity(
         "org.example.anon",
         AuthPurpose::Event,
@@ -1493,34 +1528,10 @@ async fn anonymous_unbound_hook_survives_unreadable_store_while_known_oauth_fail
         None,
     )
     .unwrap();
-    // Corrupt the credential entry so load_grant fails.
     storage
         .entry("ahp-oauth", &identity)
         .save(b"not-json")
         .unwrap();
-
-    let provider = HooksAuthProvider::new(storage);
-    let ctx = AuthContext {
-        backend_id: "org.example.anon".into(),
-        authentication: None,
-        destination: hook_url.into(),
-        purpose: AuthPurpose::Event,
-        deadline: Instant::now() + std::time::Duration::from_secs(30),
-    };
-
-    // Never opted into OAuth -> proceeds anonymously (Ok(None)).
-    assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
-
-    // Once a 401 challenge marks this binding as requiring OAuth, storage errors fail closed.
-    let _ = provider
-        .challenge(
-            ctx.clone(),
-            AuthChallenge {
-                status: 401,
-                headers: BTreeMap::new(),
-                attempt_id: None,
-            },
-        )
-        .await;
-    assert!(provider.credential(ctx).await.is_err());
+    let fresh_provider = HooksAuthProvider::new(storage);
+    assert!(fresh_provider.credential(ctx).await.is_err());
 }
