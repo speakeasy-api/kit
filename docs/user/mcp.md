@@ -371,9 +371,22 @@ Matching notifications wake an idle ACP session; busy sessions receive them afte
 
 Servers that reject modern `subscriptions/listen` with Method Not Found can still provide ordinary tools. Resource subscription requests fail explicitly rather than silently succeeding.
 
+## Switch accounts or clear a server’s sign-in
+
+Ask the agent to re-authenticate or clear authentication for the exact server name from `tool_search({ query: "mcp" })`.
+
+- To sign in again, use `auth({ name: "projects", action: "reauthenticate" })`. Kit clears the local login first and returns a fresh sign-in URL, even if the server is connected. Open the URL to finish signing in.
+- To disconnect without starting another sign-in, use `auth({ name: "projects", action: "clear" })`. Kit returns `cleared`. To sign in later, use `auth({ name: "projects" })`.
+
+Both actions cancel any pending sign-in for the same login and keep the server configuration. Server names that share the URL, OAuth client settings, scopes, registration mode and credential store share one login. `affected_servers` lists the local names that Kit disconnects. Other Kit processes that use the same store reject the old login before their next authenticated request. Requests already in progress can finish. Run `tool_search` again after a change of account.
+
+If `auth` returns `pending` without a URL, another session owns the sign-in. Finish there, wait for expiry, or use `reauthenticate` to replace it. Only the current sign-in link can save credentials.
+
+These actions apply to interactive OAuth, not static tokens or machine credentials. Clearing local credentials does not revoke the provider’s grant or sign you out of your browser. If the browser selects the same account automatically, open the sign-in URL in a different browser profile.
+
 ## Interactive OAuth availability
 
-Interactive browser authentication is enabled in the long-lived `kit tui`, `kit serve`, and `kit acp` runtimes. It is disabled in the one-shot `kit prompt` command. A challenged server still appears as `authentication_required` so the cause is preserved, while calling `auth` reports `interactive MCP authentication requires the tui, serve, or acp command`.
+Interactive browser authentication is enabled in the long-lived `kit tui`, `kit serve`, and `kit acp` runtimes. It is disabled in the one-shot `kit prompt` command. A challenged server still appears as `authentication_required` so the cause is preserved, while starting a sign-in with `auth` reports `interactive MCP authentication requires the tui, serve, or acp command`.
 
 `kit prompt` can still use OAuth credentials restored from a persistent store. Authenticate first in a long-lived runtime using the same MCP configuration and credential store, then run the prompt with those settings. The OAuth redirect listener binds a temporary `127.0.0.1` port, so the browser must be able to reach the local callback.
 
@@ -436,7 +449,7 @@ credential_store = "file"
 credential_dir = "/path/to/private/credentials"
 ```
 
-Persistent stores restore OpenAI credentials when Kit starts and restore MCP OAuth credentials during the background server initialization at startup—or when a later reload adds the server and the next `tool_search` or `auth` call initializes it; either path may refresh access tokens. This also works for the inferred default OAuth identity of a remote server with no `auth` block. Reuse the same backend, directory, and MCP server identity across commands. Processes sharing a credential backend coordinate token refreshes, so you can reuse the same store across Kit commands.
+Persistent stores restore OpenAI credentials when Kit starts and restore MCP OAuth credentials during the background server initialization at startup—or when a later reload adds the server and the next `tool_search` or `auth` call initializes it; either path may refresh access tokens. This also works for the inferred default OAuth identity of a remote server with no `auth` block. Reuse the same backend, directory, URL, and OAuth settings across commands. Upgrade all Kit processes that share credentials together. Older versions cannot read the shared login state or enforce sign-out. Processes sharing a credential backend coordinate token refreshes, so you can reuse the same store across Kit commands.
 
 ## Security guidance
 

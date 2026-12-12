@@ -1,9 +1,11 @@
+mod admission;
 mod auth;
 mod credentials;
 mod event_auth;
 mod event_search;
 mod event_wire;
 mod events;
+mod login;
 mod machine;
 mod refresh;
 #[cfg(test)]
@@ -35,7 +37,7 @@ use std::{
         Arc, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use agentkit_core::{MetadataMap, ToolOutput, ToolResultPart};
@@ -211,6 +213,25 @@ struct ServerRecord {
     status: ServerStatus,
 }
 
+impl ServerRecord {
+    fn interactive_oauth(&self, name: &str) -> Result<(&str, auth::Config), String> {
+        let url = self
+            .url
+            .as_deref()
+            .ok_or_else(|| format!("MCP server {name} is not remote"))?;
+        if self.static_authorization {
+            return Err(format!(
+                "MCP server {name} uses static authorization; update or remove that credential before starting OAuth"
+            ));
+        }
+        let oauth = self.oauth.clone().unwrap_or_default();
+        if oauth.machine().is_some() || oauth.workload().is_some() {
+            return Err("machine MCP authentication is managed by provisioned credential files, not interactive auth".into());
+        }
+        Ok((url, oauth))
+    }
+}
+
 struct ReloadState {
     sources: Vec<SourceState>,
     entries: BTreeMap<String, Vec<u8>>,
@@ -370,14 +391,15 @@ impl ServerStatus {
 
 #[derive(Clone)]
 struct PendingRecord {
+    login: credentials::Lease,
     identity: Arc<AuthFlowState>,
     url: String,
-    expires: Instant,
     fingerprint: Vec<u8>,
     abort: tokio::task::AbortHandle,
 }
 
 struct OAuthSession {
+    login: Option<credentials::Lease>,
     machine: Option<(String, machine::Config)>,
     machine_expires: AtomicU64,
     manager: Mutex<AuthorizationManager>,
@@ -597,6 +619,7 @@ impl From<&str> for OAuthSessionError {
 impl OAuthSession {
     fn new(manager: AuthorizationManager, access_token: String) -> Self {
         Self {
+            login: None,
             machine: None,
             machine_expires: AtomicU64::new(0),
             manager: Mutex::new(manager),
@@ -1038,7 +1061,10 @@ impl McpAuthResponder for AuthRecorder {
                 Ok(OpportunisticRefresh::Apply { token, generation }) => {
                     // Prepare the returned credential object before publishing ownership.
                     let mut credentials = MetadataMap::new();
-                    credentials.insert("access_token".into(), Value::String(token));
+                    credentials.insert(
+                        "access_token".into(),
+                        Value::String(admission::bearer(session.login.as_ref(), token)),
+                    );
                     let response = AuthResolution::provided(request.clone(), credentials);
                     let mut challenges = self.challenges.lock().await;
                     let sessions = self.oauth_sessions.lock().await;
@@ -1809,7 +1835,8 @@ fn build_runtime(
     let mut manager = McpServerManager::new();
     let mut records = BTreeMap::new();
 
-    for (id, server) in prepared {
+    for (id, mut server) in prepared {
+        server.guard_transport(&credential_storage)?;
         let PreparedServer { config, record } = server;
         manager.register_server_with_options(
             config,
@@ -2364,7 +2391,9 @@ impl McpRuntime {
     }
 
     pub(crate) async fn refresh_for_skill_poll(&self) -> Result<(), String> {
-        self.reload_config_with_policy(None, false).await
+        self.reload_config_with_policy(None, false, login::Reload::ConfigOnly)
+            .await
+            .map(drop)
     }
 
     /// Add or update submitted request-scoped servers, retaining omitted servers.
@@ -2392,14 +2421,17 @@ impl McpRuntime {
         &self,
         session_source: Option<ConfigSource>,
     ) -> Result<(), String> {
-        self.reload_config_with_policy(session_source, true).await
+        self.reload_config_with_policy(session_source, true, login::Reload::ConfigOnly)
+            .await
+            .map(drop)
     }
 
     async fn reload_config_with_policy(
         &self,
         session_source: Option<ConfigSource>,
         refresh_remote: bool,
-    ) -> Result<(), String> {
+        login: login::Reload,
+    ) -> Result<login::Reset, String> {
         self.ensure_healthy()?;
         let permit = Arc::clone(&self.inner.reload_flight)
             .acquire_owned()
@@ -2414,7 +2446,7 @@ impl McpRuntime {
             // inputs but before that reload publishes.
             let _permit = permit;
             let result = runtime
-                .reload_config_inner_with_policy(session_source, refresh_remote)
+                .reload_config_inner_with_policy(session_source, refresh_remote, login)
                 .await
                 .map_err(crate::plugins::bounded_diagnostic);
             runtime
@@ -2433,15 +2465,17 @@ impl McpRuntime {
         &self,
         session_source: Option<ConfigSource>,
     ) -> Result<(), String> {
-        self.reload_config_inner_with_policy(session_source, true)
+        self.reload_config_inner_with_policy(session_source, true, login::Reload::ConfigOnly)
             .await
+            .map(drop)
     }
 
     async fn reload_config_inner_with_policy(
         &self,
         session_source: Option<ConfigSource>,
         refresh_remote: bool,
-    ) -> Result<(), String> {
+        login: login::Reload,
+    ) -> Result<login::Reset, String> {
         loop {
             // Snapshot the published generation, then perform all config reads,
             // downloads, and package resolution without holding runtime locks.
@@ -2528,13 +2562,32 @@ impl McpRuntime {
             let (mut prepared, entries) =
                 prepare_sources(&next_sources, &plugin_prepared, &plugin_entries)?;
             validate_server_names(prepared.keys())?;
-            let changed = current_entries
+            let mut changed = current_entries
                 .keys()
                 .chain(entries.keys())
                 .filter(|name| current_entries.get(*name) != entries.get(*name))
                 .cloned()
                 .collect::<BTreeSet<_>>();
 
+            let storage = &self.inner.credential_storage;
+            let mut outcome = login::Reset::default();
+            let target = if let login::Reload::Reset(name, action) = &login {
+                let (authority, aliases) = login::aliases(&prepared, storage, name)?;
+                changed.extend(aliases.iter().cloned());
+                outcome.affected = aliases;
+                outcome.fingerprint = prepared[name].record.fingerprint.clone();
+                Some((authority, *action))
+            } else {
+                if matches!(login, login::Reload::Discover) {
+                    changed.extend(self.stale_logins(&prepared).await);
+                }
+                None
+            };
+            for name in &changed {
+                if let Some(server) = prepared.get_mut(name) {
+                    server.guard_transport(storage)?;
+                }
+            }
             let gates = if changed.is_empty() {
                 Vec::new()
             } else {
@@ -2566,6 +2619,11 @@ impl McpRuntime {
             let mut initialization_guard = None;
             if !changed.is_empty() {
                 initialization_guard = Some(self.inner.initialization.lock().await);
+            }
+            // Commit once under the store lock. Retire every local alias under
+            // its operation gate, without keeping the store locked across I/O.
+            if let Some((authority, action)) = target {
+                outcome.claim = login::reset(authority, action).await?;
             }
             // Admission revalidates under the same operation gate. Invalidate
             // queued payloads before the old endpoint is disconnected.
@@ -2676,7 +2734,8 @@ impl McpRuntime {
                 .lock()
                 .await
                 .retain(|_, gate| gate.strong_count() > 0);
-            return self.ensure_healthy();
+            self.ensure_healthy()?;
+            return Ok(outcome);
         }
     }
 
@@ -2737,14 +2796,7 @@ impl McpRuntime {
             let credential_storage = self.inner.credential_storage.clone();
             async move {
                 let restore = match record.url.as_deref() {
-                    Some(resource_url)
-                        if !record.static_authorization
-                            && (credential_storage.is_persistent()
-                                || record
-                                    .oauth
-                                    .as_ref()
-                                    .is_some_and(|config| config.machine().is_some())) =>
-                    {
+                    Some(resource_url) if !record.static_authorization => {
                         let oauth = record.oauth.clone().unwrap_or_default();
                         Some(auth::restore(resource_url, &oauth, &credential_storage).await)
                     }
@@ -2761,8 +2813,8 @@ impl McpRuntime {
         for (name, restore) in restores {
             match restore {
                 None | Some(Ok(None)) => connectable.push(name),
-                Some(Ok(Some((token, oauth_manager)))) => {
-                    restored.insert(name.clone(), (token, oauth_manager));
+                Some(Ok(Some(login))) => {
+                    restored.insert(name.clone(), login);
                     connectable.push(name);
                 }
                 Some(Err(error)) => failures.push((name, error)),
@@ -2774,9 +2826,12 @@ impl McpRuntime {
             let manager = publication.backend()?;
             let mut to_connect = Vec::new();
             for name in connectable {
-                if let Some((token, _)) = restored.get(&name) {
+                if let Some((token, _, lease)) = restored.get(&name) {
                     let mut credentials = MetadataMap::new();
-                    credentials.insert("access_token".into(), Value::String(token.clone()));
+                    credentials.insert(
+                        "access_token".into(),
+                        Value::String(admission::bearer(lease.as_ref(), token.clone())),
+                    );
                     if let Err(error) = manager
                         .resolve_auth(AuthResolution::provided(
                             connect_auth_request(&name),
@@ -2840,8 +2895,9 @@ impl McpRuntime {
         }
         for (name, record) in records {
             if let Some((status, challenge)) = outcomes.remove(&name) {
-                let replacement = if let Some((token, manager)) = restored.remove(&name) {
+                let replacement = if let Some((token, manager, lease)) = restored.remove(&name) {
                     let mut session = OAuthSession::new(manager, token);
+                    session.login = lease;
                     session.machine = record
                         .oauth
                         .as_ref()
@@ -2904,7 +2960,9 @@ impl McpRuntime {
     // Read-only snapshot: preserve existing lock order (servers released before manager),
     // and never retain guards across rendering, artifact I/O, or an await.
     async fn discovery_catalog(&self, include_events: bool) -> Result<SearchCatalog, ToolError> {
-        self.reload_config().await.map_err(ToolError::Unavailable)?;
+        self.reload_config_with_policy(None, true, login::Reload::Discover)
+            .await
+            .map_err(ToolError::Unavailable)?;
         self.initialize_uninitialized()
             .await
             .map_err(ToolError::Unavailable)?;
@@ -2942,8 +3000,50 @@ impl McpRuntime {
         })
     }
 
-    async fn authorize(&self, name: &str, session_id: String) -> Result<Value, ToolError> {
-        self.reload_config().await.map_err(ToolError::Unavailable)?;
+    async fn authorize(
+        &self,
+        name: &str,
+        session_id: String,
+        action: AuthAction,
+    ) -> Result<Value, ToolError> {
+        if action != AuthAction::Clear && !self.inner.interactive_oauth_enabled {
+            return Err(ToolError::Unavailable(
+                "interactive MCP authentication requires the tui, serve, or acp command".into(),
+            ));
+        }
+        let reset = if action == AuthAction::Authenticate {
+            login::Reload::Discover
+        } else {
+            login::Reload::Reset(name.to_owned(), action)
+        };
+        let outcome = self
+            .reload_config_with_policy(None, true, reset)
+            .await
+            .map_err(ToolError::Unavailable)?;
+        if action == AuthAction::Clear {
+            return Ok(Value::Object(Map::from_iter([
+                ("server".into(), Value::from(name)),
+                ("status".into(), Value::from("cleared")),
+                ("affected_servers".into(), Value::from(outcome.affected)),
+            ])));
+        }
+        // A definitive refresh rejection leaves the saved grant in place but
+        // produces no live session. Remember which login we are about to try so
+        // that its challenge cannot replace a concurrent successful sign-in.
+        let restoring = self
+            .inner
+            .servers
+            .read()
+            .await
+            .get(name)
+            .filter(|record| {
+                matches!(record.status, ServerStatus::Uninitialized) && outcome.claim.is_none()
+            })
+            .and_then(|record| record.authority(&self.inner.credential_storage));
+        let attempted = match restoring {
+            Some(authority) => authority.active().await.map_err(ToolError::Unavailable)?,
+            None => None,
+        };
         self.initialize_uninitialized()
             .await
             .map_err(ToolError::Unavailable)?;
@@ -2955,22 +3055,18 @@ impl McpRuntime {
                     "timed out waiting for an in-flight MCP operation on {name}"
                 ))
             })?;
+        self.initialize_servers(&[name.to_string()])
+            .await
+            .map_err(ToolError::Unavailable)?;
         let expected_owner = self.inner.oauth_sessions.lock().await.get(name).cloned();
         if let Some(session) = &expected_owner {
             session
                 .check_usable()
                 .map_err(|error| ToolError::Unavailable(error.to_string()))?;
         }
-        if !self.inner.interactive_oauth_enabled {
-            return Err(ToolError::Unavailable(
-                "interactive MCP authentication requires the tui, serve, or acp command".into(),
-            ));
-        }
-        self.initialize_servers(&[name.to_string()])
-            .await
-            .map_err(ToolError::Unavailable)?;
         let _setup = self.inner.auth_setup.lock().await;
-        if let Some(pending) = self.inner.pending.lock().await.get(name).cloned() {
+        let local_pending = self.inner.pending.lock().await.get(name).cloned();
+        if let Some(pending) = local_pending {
             self.ensure_healthy().map_err(ToolError::Unavailable)?;
             pending.identity.check().map_err(ToolError::Unavailable)?;
             if let Some(owner) = &expected_owner {
@@ -2978,16 +3074,11 @@ impl McpRuntime {
                     .check_usable()
                     .map_err(|error| ToolError::Unavailable(error.to_string()))?;
             }
-            if pending.expires <= Instant::now() {
-                return Err(ToolError::Unavailable(
-                    "MCP authentication flow expired; replace its configuration before reuse"
-                        .into(),
-                ));
-            }
             let remaining = pending
-                .expires
-                .saturating_duration_since(Instant::now())
-                .as_secs();
+                .login
+                .remaining()
+                .await
+                .map_err(ToolError::Unavailable)?;
             return Ok(Value::Object(Map::from_iter([
                 ("server".into(), Value::from(name.to_owned())),
                 ("status".into(), Value::from("pending")),
@@ -3003,23 +3094,25 @@ impl McpRuntime {
             .get(name)
             .cloned()
             .ok_or_else(|| ToolError::InvalidInput(format!("unknown MCP server: {name}")))?;
-        let resource_url = record
-            .url
-            .clone()
-            .ok_or_else(|| ToolError::InvalidInput(format!("MCP server {name} is not remote")))?;
-        if record.static_authorization {
-            return Err(ToolError::InvalidInput(format!(
-                "MCP server {name} uses static authorization; update or remove that credential before starting OAuth"
-            )));
+        let (resource_url, oauth) = record
+            .interactive_oauth(name)
+            .map_err(ToolError::InvalidInput)?;
+        if outcome.claim.is_some() && outcome.fingerprint != record.fingerprint {
+            return Err(ToolError::Unavailable(
+                "MCP configuration changed; retry sign-in".into(),
+            ));
         }
-        let oauth = record.oauth.clone().unwrap_or_default();
-        if oauth.machine().is_some() || oauth.workload().is_some() {
-            return Err(ToolError::InvalidInput("machine MCP authentication is managed by provisioned credential files, not interactive auth".into()));
+        let authority = auth::authority(resource_url, &oauth, &self.inner.credential_storage)
+            .map_err(ToolError::Unavailable)?;
+        if outcome.claim.is_none()
+            && let Some((_, seconds)) = authority.pending().await.map_err(ToolError::Unavailable)?
+        {
+            return Ok(login::external_pending(name, seconds));
         }
-
         let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
         let request = match challenge {
             Some(request) => request,
+            None if action == AuthAction::Reauthenticate => connect_auth_request(name),
             None => {
                 let mut publication = self
                     .begin_backend_publication()
@@ -3086,7 +3179,9 @@ impl McpRuntime {
             .get("www_authenticate")
             .and_then(Value::as_str)
             .map(str::to_string);
-        let oauth_session = if challenge_requires_interactive_authorization(&request.challenge) {
+        let oauth_session = if action == AuthAction::Reauthenticate
+            || challenge_requires_interactive_authorization(&request.challenge)
+        {
             None
         } else {
             self.inner.oauth_sessions.lock().await.get(name).cloned()
@@ -3109,7 +3204,19 @@ impl McpRuntime {
             None => None,
         };
         let applied = match refreshed {
-            Some(token) => Some(self.apply_credentials(name, request.clone(), token).await),
+            Some(token) => Some(
+                self.apply_credentials(
+                    name,
+                    request.clone(),
+                    admission::bearer(
+                        expected_owner
+                            .as_ref()
+                            .and_then(|session| session.login.as_ref()),
+                        token,
+                    ),
+                )
+                .await,
+            ),
             None => None,
         };
         if let Some(Ok(publication)) = applied {
@@ -3135,23 +3242,46 @@ impl McpRuntime {
                 .check_usable()
                 .map_err(|error| ToolError::Unavailable(error.to_string()))?;
         }
+        let claim = match outcome.claim {
+            Some(claim) => claim,
+            None => match authority
+                .claim(credentials::Intent::Challenge(
+                    expected_owner
+                        .as_ref()
+                        .and_then(|owner| owner.login.as_ref())
+                        .or(attempted.as_ref()),
+                ))
+                .await
+                .map_err(ToolError::Unavailable)?
+            {
+                credentials::Claim::Pending(seconds) => {
+                    return Ok(login::external_pending(name, seconds));
+                }
+                credentials::Claim::Owned(lease) => lease,
+            },
+        };
         let pending = auth::begin(
-            &resource_url,
+            resource_url,
             &oauth,
-            &self.inner.credential_storage,
+            claim,
             required_scope.as_deref(),
             www_authenticate.as_deref(),
         )
         .await
         .map_err(ToolError::Unavailable)?;
-        self.start_authorization(
-            name.to_string(),
-            record.fingerprint,
-            request,
-            pending,
-            session_id,
-        )
-        .await
+        let mut response = self
+            .start_authorization(
+                name.to_string(),
+                record.fingerprint,
+                request,
+                pending,
+                session_id,
+            )
+            .await?;
+        if !outcome.affected.is_empty() {
+            response["affected_servers"] = Value::from(outcome.affected);
+        }
+        Ok(response)
     }
 
     async fn start_authorization(
@@ -3164,15 +3294,14 @@ impl McpRuntime {
     ) -> Result<Value, ToolError> {
         let expected = self.inner.oauth_sessions.lock().await.get(&name).cloned();
         let identity = Arc::new(AuthFlowState::new());
+        let login = pending.claim.0.clone();
+        let remaining = login.remaining().await.map_err(ToolError::Unavailable)?;
         let url = pending.url.clone();
         let response = Value::Object(Map::from_iter([
             ("server".into(), Value::from(name.clone())),
             ("status".into(), Value::from("pending")),
             ("url".into(), Value::from(url.clone())),
-            (
-                "expires_in_seconds".into(),
-                Value::from(auth::FLOW_TIMEOUT.as_secs()),
-            ),
+            ("expires_in_seconds".into(), Value::from(remaining)),
         ]));
         let mut registrations = self.inner.pending.lock().await;
         let sessions = self.inner.oauth_sessions.lock().await;
@@ -3225,9 +3354,9 @@ impl McpRuntime {
         next.insert(
             name,
             PendingRecord {
+                login,
                 identity: Arc::clone(&identity),
                 url,
-                expires: Instant::now() + auth::FLOW_TIMEOUT,
                 fingerprint,
                 abort: task.abort_handle(),
             },
@@ -3258,8 +3387,8 @@ impl McpRuntime {
             identity,
             expected,
         } = attempt;
-        let finished = auth::finish(pending).await;
         let operation = self.operation_gate(&server).await;
+        let finished = auth::finish(pending).await;
         let _operation = operation.write().await;
         let _reload = self.inner.reload.lock().await;
         let result = async {
@@ -3281,11 +3410,17 @@ impl McpRuntime {
                 }
             }
             let completed = async {
-                let (token, manager) = finished?;
+                let (token, manager, lease) = finished?;
                 let publication = self
-                    .apply_credentials(&server, request, token.clone())
+                    .apply_credentials(
+                        &server,
+                        request,
+                        admission::bearer(Some(&lease), token.clone()),
+                    )
                     .await?;
-                Ok::<_, String>((Arc::new(OAuthSession::new(manager, token)), publication))
+                let mut session = OAuthSession::new(manager, token);
+                session.login = Some(lease);
+                Ok::<_, String>((Arc::new(session), publication))
             }
             .await;
             let mut challenges = self.inner.challenges.lock().await;
@@ -3724,21 +3859,27 @@ impl AuthTool {
             runtime,
             spec: ToolSpec::new(
                 ToolName::new("auth"),
-                "Reload the MCP config and start OAuth for a configured remote server. Return the URL to the user. Browser completion connects the server and notifies the originating ACP session automatically.",
+                "Manage a remote MCP login by exact server name. authenticate (default) reuses a login; reauthenticate replaces it with a fresh browser sign-in; clear signs out without opening a browser. Both reset actions apply to all aliases sharing that login. Return any URL to the user. Pending without a URL means another session owns the flow. Browser completion notifies the originating session.",
                 Value::Object(Map::from_iter([
                     ("type".into(), Value::from("object")),
                     (
                         "properties".into(),
-                        Value::Object(Map::from_iter([(
-                            "name".into(),
-                            Value::Object(Map::from_iter([
-                                ("type".into(), Value::from("string")),
-                                (
-                                    "description".into(),
-                                    Value::from("Exact server name returned by tool_search."),
-                                ),
-                            ])),
-                        )])),
+                        Value::Object(Map::from_iter([
+                            (
+                                "name".into(),
+                                Value::Object(Map::from_iter([
+                                    ("type".into(), Value::from("string")),
+                                    ("description".into(), Value::from("Exact server name returned by tool_search.")),
+                                ])),
+                            ),
+                            (
+                                "action".into(),
+                                Value::Object(Map::from_iter([
+                                    ("type".into(), Value::from("string")),
+                                    ("enum".into(), Value::from(vec!["authenticate", "reauthenticate", "clear"])),
+                                ])),
+                            ),
+                        ])),
                     ),
                     ("required".into(), Value::Array(vec![Value::from("name")])),
                     ("additionalProperties".into(), Value::from(false)),
@@ -3753,6 +3894,17 @@ impl AuthTool {
 #[serde(deny_unknown_fields)]
 struct AuthInput {
     name: String,
+    #[serde(default)]
+    action: AuthAction,
+}
+
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+enum AuthAction {
+    #[default]
+    Authenticate,
+    Reauthenticate,
+    Clear,
 }
 
 #[async_trait]
@@ -3770,7 +3922,7 @@ impl Tool for AuthTool {
             .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
         let result = self
             .runtime
-            .authorize(&input.name, request.session_id.to_string())
+            .authorize(&input.name, request.session_id.to_string(), input.action)
             .await?;
         Ok(ToolResult::new(ToolResultPart::success(
             request.call_id,
@@ -5101,10 +5253,20 @@ mod tests {
         }))
         .unwrap();
         let challenge = format!(r#"Bearer resource_metadata="{base}/resource-metadata""#);
+        let authority =
+            super::auth::authority(&format!("{base}/mcp"), &config, &CredentialStorage::Memory)
+                .unwrap();
+        let super::credentials::Claim::Owned(lease) = authority
+            .claim(super::credentials::Intent::Replace)
+            .await
+            .unwrap()
+        else {
+            panic!("expected fresh claim")
+        };
         let pending = super::auth::begin(
             &format!("{base}/mcp"),
             &config,
-            &CredentialStorage::Memory,
+            lease,
             None,
             Some(&challenge),
         )
@@ -7059,7 +7221,7 @@ mod tests {
         replacement.block_on(async {
             assert!(
                 runtime
-                    .authorize("remote", "session".into())
+                    .authorize("remote", "session".into(), super::AuthAction::Authenticate)
                     .await
                     .unwrap_err()
                     .to_string()
@@ -9555,7 +9717,7 @@ for line in sys.stdin:
         assert_eq!(results["servers"][0]["name"], "linear");
         assert_eq!(results["servers"][0]["status"], "error");
         let error = runtime
-            .authorize("local", "session".into())
+            .authorize("local", "session".into(), super::AuthAction::Authenticate)
             .await
             .unwrap_err();
         assert!(
@@ -10005,8 +10167,17 @@ for line in sys.stdin:
                     .unwrap()
                     .contains("rejected its configured static authorization")
             );
-            let error = runtime.authorize(name, "session".into()).await.unwrap_err();
-            assert!(error.to_string().contains("uses static authorization"));
+            for action in [
+                super::AuthAction::Authenticate,
+                super::AuthAction::Clear,
+                super::AuthAction::Reauthenticate,
+            ] {
+                let error = runtime
+                    .authorize(name, "session".into(), action)
+                    .await
+                    .unwrap_err();
+                assert!(error.to_string().contains("uses static authorization"));
+            }
         }
     }
 

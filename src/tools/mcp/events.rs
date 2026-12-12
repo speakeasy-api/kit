@@ -187,7 +187,10 @@ impl McpRuntime {
                 .map_err(unavailable)?
                 .event_bearer()
                 .to_owned();
-            config.bearer_token = Some(token.clone());
+            config.bearer_token = Some(super::admission::bearer(
+                session.login.as_ref(),
+                token.clone(),
+            ));
             Some(Arc::new(zeroize::Zeroizing::new(token)))
         } else {
             None

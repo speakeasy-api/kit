@@ -77,6 +77,62 @@ async fn lookup_follows_same_origin_post_redirect_and_skips_later_pages() {
     peer.abort();
 }
 
+#[tokio::test]
+async fn interactive_events_forward_only_the_current_wire_bearer() {
+    use crate::{
+        credentials::CredentialStorage,
+        tools::mcp::{
+            admission,
+            credentials::{Authority, Claim},
+        },
+    };
+    use rmcp::transport::auth::StoredCredentials;
+
+    let (origin, peer) = peer(|path, headers, request| {
+        assert_eq!(headers["authorization"], "Bearer event-token");
+        assert_eq!(headers["x-tenant"], "tenant-a");
+        if path == "/redirect" {
+            return (StatusCode::PERMANENT_REDIRECT, [("location", "/mcp")]).into_response();
+        }
+        assert_eq!(path, "/mcp");
+        rpc(&request, json!({"resultType":"complete","events":[]}))
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(directory.path().to_owned());
+    let authority = Authority::new(&storage, "interactive-events".into(), None);
+    let Claim::Owned(lease) = authority
+        .claim(crate::tools::mcp::credentials::Intent::Challenge(None))
+        .await
+        .unwrap()
+    else {
+        panic!("expected to own the login claim");
+    };
+    let token = serde_json::from_value(json!({"access_token":"event-token","token_type":"Bearer"}))
+        .unwrap();
+    lease
+        .commit(StoredCredentials::new(
+            "client".into(),
+            Some(token),
+            vec![],
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut config = StreamableHttpTransportConfig::new(format!("{origin}/redirect"))
+        .with_bearer_token(admission::bearer(Some(&lease), "event-token".into()))
+        .with_header("x-tenant", "tenant-a")
+        .unwrap();
+    admission::install(&mut config, authority.clone()).unwrap();
+    let client = Client::new(&config).unwrap();
+    assert!(client.list().await.unwrap().is_empty());
+    authority.clear().await.unwrap();
+    assert!(
+        matches!(client.list().await, Err(Failure::Stop(message)) if message.contains("rediscover"))
+    );
+    peer.abort();
+}
+
 struct CustomTransport(reqwest::Client);
 
 #[async_trait]
