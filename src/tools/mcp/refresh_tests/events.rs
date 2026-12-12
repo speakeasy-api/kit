@@ -342,7 +342,8 @@ async fn watch_survives_refresh_but_not_authorization_session_replacement() {
     let fingerprint = runtime.inner.servers.read().await["remote"]
         .fingerprint
         .clone();
-    let (owner, issuer, _seen) = super::super::tests::refreshable_oauth_session().await;
+    let (mut owner, issuer, _seen) = super::super::tests::refreshable_oauth_session().await;
+    Arc::get_mut(&mut owner).unwrap().login = Some(peer_login(&peer, "old-access").await);
     runtime
         .commit_auth_state(
             "remote",

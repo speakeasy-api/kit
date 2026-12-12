@@ -68,12 +68,103 @@ async fn lookup_follows_same_origin_post_redirect_and_skips_later_pages() {
         .with_bearer_token("example-token")
         .with_header("x-tenant", "tenant-a")
         .unwrap();
-    let client = Client::new(&config).unwrap();
+    let client = Client::new(&config, false).unwrap();
     assert_eq!(
         client.lookup(&["issue.opened"]).await.unwrap()[0]["name"],
         "issue.opened"
     );
     assert!(matches!(client.list().await, Err(Failure::Retry)));
+    peer.abort();
+}
+
+#[tokio::test]
+async fn anonymous_admission_client_preserves_configured_events_host() {
+    use crate::{
+        credentials::CredentialStorage,
+        tools::mcp::{admission, credentials::Authority},
+    };
+
+    let (origin, peer) = peer(|_, headers, request| {
+        assert_eq!(headers["host"], "events.example");
+        assert!(!headers.contains_key("authorization"));
+        rpc(&request, json!({"resultType":"complete","events":[]}))
+    })
+    .await;
+    let authority = Authority::new(
+        &CredentialStorage::Memory,
+        "anonymous-events-host".into(),
+        None,
+    );
+    let mut config = StreamableHttpTransportConfig::new(origin)
+        .with_header("host", "events.example")
+        .unwrap();
+    admission::install(&mut config, authority).unwrap();
+    let client = Client::new(&config, true).unwrap();
+    assert!(client.list().await.unwrap().is_empty());
+    peer.abort();
+}
+
+#[tokio::test]
+async fn interactive_events_retry_store_errors_and_stop_on_confirmed_retirement() {
+    use crate::{
+        credentials::CredentialStorage,
+        tools::mcp::{
+            admission,
+            credentials::{Authority, Claim},
+        },
+    };
+    use rmcp::transport::auth::StoredCredentials;
+
+    let (origin, peer) = peer(|path, headers, request| {
+        assert_eq!(headers["authorization"], "Bearer event-token");
+        assert_eq!(headers["x-tenant"], "tenant-a");
+        if path == "/redirect" {
+            return (StatusCode::PERMANENT_REDIRECT, [("location", "/mcp")]).into_response();
+        }
+        assert_eq!(path, "/mcp");
+        rpc(&request, json!({"resultType":"complete","events":[]}))
+    })
+    .await;
+    let directory = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(directory.path().to_owned());
+    let authority = Authority::new(&storage, "interactive-events".into(), None);
+    let Claim::Owned(lease) = authority
+        .claim(crate::tools::mcp::credentials::Intent::Challenge(None))
+        .await
+        .unwrap()
+    else {
+        panic!("expected to own the login claim");
+    };
+    let token = serde_json::from_value(json!({"access_token":"event-token","token_type":"Bearer"}))
+        .unwrap();
+    lease
+        .commit(StoredCredentials::new(
+            "client".into(),
+            Some(token),
+            vec![],
+            None,
+        ))
+        .await
+        .unwrap();
+    let mut config = StreamableHttpTransportConfig::new(format!("{origin}/redirect"))
+        .with_bearer_token(admission::bearer(Some(&lease), "event-token".into()))
+        .with_header("x-tenant", "tenant-a")
+        .unwrap();
+    admission::install(&mut config, authority.clone()).unwrap();
+    let client = Client::new(&config, true).unwrap();
+    assert!(client.list().await.unwrap().is_empty());
+
+    let entry = storage.entry("mcp-oauth", authority.identity());
+    let saved = entry.load().unwrap().unwrap();
+    entry.save(b"{").unwrap();
+    assert!(matches!(client.list().await, Err(Failure::Retry)));
+    entry.save(&saved).unwrap();
+    assert!(client.list().await.unwrap().is_empty());
+
+    authority.clear().await.unwrap();
+    assert!(
+        matches!(client.list().await, Err(Failure::Stop(message)) if message.contains("rediscover"))
+    );
     peer.abort();
 }
 
@@ -153,7 +244,7 @@ async fn poll_shrinks_oversized_pages_without_advancing_cursor() {
         .with_header("mcp-name", "incorrect")
         .unwrap()
         .with_http_client(Arc::new(CustomTransport(reqwest::Client::new())));
-    let client = Client::new(&config).unwrap();
+    let client = Client::new(&config, false).unwrap();
     let schema = json!({"type":"object","properties":{"number":{"type":"integer","x-mcp-header":"Number"}},
         "dependentRequired":{"x-mcp-header":["number"]}});
     let batch = client
@@ -179,7 +270,7 @@ async fn rate_limit_preserves_both_retry_after_formats() {
             (StatusCode::TOO_MANY_REQUESTS, [("retry-after", value)]).into_response()
         })
         .await;
-        let client = Client::new(&StreamableHttpTransportConfig::new(origin)).unwrap();
+        let client = Client::new(&StreamableHttpTransportConfig::new(origin), false).unwrap();
         let result = client.list().await;
         server.abort();
         match value {
@@ -197,7 +288,7 @@ async fn rate_limit_preserves_both_retry_after_formats() {
 #[tokio::test]
 async fn auth_rejection_is_distinct_from_a_retryable_interrupted_response() {
     let (origin, peer) = peer(|_, _, _| StatusCode::UNAUTHORIZED.into_response()).await;
-    let client = Client::new(&StreamableHttpTransportConfig::new(origin)).unwrap();
+    let client = Client::new(&StreamableHttpTransportConfig::new(origin), false).unwrap();
     assert!(matches!(client.list().await, Err(Failure::Auth)));
     peer.abort();
 
@@ -221,7 +312,7 @@ async fn auth_rejection_is_distinct_from_a_retryable_interrupted_response() {
         stream.read_exact(&mut vec![0; len]).await.unwrap();
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 200\r\nConnection: close\r\n\r\n{").await.unwrap();
     });
-    let client = Client::new(&StreamableHttpTransportConfig::new(origin)).unwrap();
+    let client = Client::new(&StreamableHttpTransportConfig::new(origin), false).unwrap();
     assert!(matches!(client.list().await, Err(Failure::Retry)));
     peer.await.unwrap();
 }

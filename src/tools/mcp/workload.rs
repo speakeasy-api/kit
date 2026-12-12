@@ -757,15 +757,13 @@ mod tests {
         assert!(config.machine().is_none());
         let storage = super::super::CredentialStorage::Memory;
         assert!(
-            super::super::auth::restore("https://mcp.example/mcp", &config, &storage)
+            super::super::auth::restore("https://mcp.example/mcp", &config, &storage, &mut None)
                 .await
                 .unwrap()
                 .is_none()
         );
         assert!(
-            super::super::auth::begin("https://mcp.example/mcp", &config, &storage, None, None)
-                .await
-                .is_err()
+            super::super::auth::authority("https://mcp.example/mcp", &config, &storage).is_err()
         );
         value["clientId"] = serde_json::json!("not-supported");
         assert!(serde_json::from_value::<super::super::auth::Config>(value).is_err());

@@ -10,7 +10,11 @@ use tokio::{
     time::timeout,
 };
 
-use super::CredentialStorage;
+use super::{
+    CredentialStorage,
+    credentials::{self, Authority, BrowserClaim, Lease},
+};
+use rmcp::transport::auth::{CredentialStore, InMemoryCredentialStore};
 
 pub const FLOW_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Kit's published client ID metadata document. Servers that accept URL
@@ -107,40 +111,47 @@ impl Config {
     }
 }
 
-pub struct PendingAuthorization {
+pub(super) fn authority(
+    resource_url: &str,
+    config: &Config,
+    storage: &CredentialStorage,
+) -> Result<Authority, String> {
+    let config = config.interactive()?;
+    Ok(Authority::new(
+        storage,
+        credential_identity(resource_url, config)?,
+        (!config.dynamic_registration).then(|| legacy_credential_identity(resource_url, config)),
+    ))
+}
+
+pub(super) struct PendingAuthorization {
+    pub claim: BrowserClaim,
+    staged: InMemoryCredentialStore,
     pub url: String,
     listener: TcpListener,
     session: AuthorizationSession,
 }
 
-pub async fn begin(
+pub(super) async fn begin(
     resource_url: &str,
     config: &Config,
-    credential_storage: &CredentialStorage,
+    claim: BrowserClaim,
     required_scope: Option<&str>,
     www_authenticate: Option<&str>,
 ) -> Result<PendingAuthorization, String> {
-    config.interactive()?;
-    let migration_lock = credential_storage
-        .lock_refresh()
+    // The SDK can write during registration and token exchange. Neither
+    // operation can publish to the shared store until the claim commits.
+    let staged = InMemoryCredentialStore::new();
+    let mut manager = AuthorizationManager::new(resource_url)
         .await
-        .map_err(|error| format!("could not lock MCP credential migration: {error}"))?;
-    migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
-    drop(migration_lock);
-    let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
+        .map_err(|error| format!("OAuth setup failed: {error}"))?;
+    manager.set_credential_store(staged.clone());
     let config = config.interactive()?;
     let metadata = manager
         .resolve_metadata_from_challenge(www_authenticate)
         .await
         .map_err(|error| format!("OAuth discovery failed: {error}"))?;
     manager.set_metadata(metadata.metadata);
-    if config.client_id.is_some() {
-        manager
-            .initialize_from_store()
-            .await
-            .map_err(|error| format!("could not restore OAuth client: {error}"))?;
-    }
-
     let defaults = config.scopes.iter().map(String::as_str).collect::<Vec<_>>();
     let scopes = manager.select_scopes(required_scope, &defaults);
     let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
@@ -177,17 +188,20 @@ pub async fn begin(
             .map_err(|(_, error)| format!("OAuth client registration failed: {error}"))?
     };
     Ok(PendingAuthorization {
+        claim,
+        staged,
         url: session.get_authorization_url().to_string(),
         listener,
         session,
     })
 }
 
-pub async fn restore(
+pub(super) async fn restore(
     resource_url: &str,
     config: &Config,
     credential_storage: &CredentialStorage,
-) -> Result<Option<(String, AuthorizationManager)>, String> {
+    attempted: &mut Option<Lease>,
+) -> Result<Option<(String, AuthorizationManager, Option<Lease>)>, String> {
     if config.workload().is_some() {
         // Workload acquisition belongs to the HTTP client, never the credential store.
         return Ok(None);
@@ -195,28 +209,35 @@ pub async fn restore(
     if let Some(machine) = config.machine() {
         return super::machine::authenticate(resource_url, machine)
             .await
-            .map(Some);
+            .map(|(token, manager)| Some((token, manager, None)));
     }
-    config.interactive()?;
-    if !credential_storage.is_persistent() {
-        return Ok(None);
-    }
-    let _refresh_lock = credential_storage
-        .lock_refresh()
-        .await
-        .map_err(|error| format!("could not lock MCP credential refresh: {error}"))?;
-    migrate_credentials(resource_url, config.interactive()?, credential_storage).await?;
-    let mut manager = manager(resource_url, config.interactive()?, credential_storage).await?;
-    if !manager
-        .initialize_from_store()
-        .await
-        .map_err(|error| format!("could not restore OAuth credentials: {error}"))?
-    {
-        return Ok(None);
-    }
-    match manager.get_access_token().await {
-        Ok(token) => Ok(Some((token, manager))),
-        Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => Ok(None),
+    let authority = authority(resource_url, config, credential_storage)?;
+    // Record the generation even if the issuer refuses the grant. Only the
+    // SDK can retire it during restore, while this refresh lock is held.
+    let result = credentials::with_refresh_lock(credential_storage, async {
+        *attempted = authority.active().await.map_err(AuthError::InternalError)?;
+        let Some(lease) = attempted.clone() else {
+            return Ok(None);
+        };
+        let mut manager = AuthorizationManager::new(resource_url).await?;
+        manager.set_credential_store(lease.clone());
+        if !manager.initialize_from_store().await? {
+            // A changed issuer can clear a nonportable client registration.
+            *attempted = authority
+                .snapshot()
+                .await
+                .map_err(AuthError::InternalError)?;
+            return Ok(None);
+        }
+        let token = manager.get_access_token().await?;
+        Ok(Some((token, manager, Some(lease))))
+    })
+    .await;
+    match result {
+        Ok(Some(login)) => Ok(Some(login)),
+        Ok(None) | Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => {
+            Ok(None)
+        }
         Err(error) => Err(format!("could not restore OAuth access token: {error}")),
     }
 }
@@ -226,54 +247,18 @@ pub async fn refresh(
     credential_storage: &CredentialStorage,
     rejected_access_token: &str,
 ) -> Result<String, AuthError> {
-    let _refresh_lock = credential_storage.lock_refresh().await.map_err(|error| {
-        AuthError::InternalError(format!("could not lock MCP credential refresh: {error}"))
-    })?;
-    if !manager.initialize_from_store().await? {
-        return Err(AuthError::AuthorizationRequired);
-    }
-    let current_access_token = manager.get_access_token().await?;
-    if current_access_token != rejected_access_token {
-        return Ok(current_access_token);
-    }
-    manager.refresh_token().await?;
-    manager.get_access_token().await
-}
-
-async fn manager(
-    resource_url: &str,
-    config: &InteractiveConfig,
-    credential_storage: &CredentialStorage,
-) -> Result<AuthorizationManager, String> {
-    let mut manager = AuthorizationManager::new(resource_url)
-        .await
-        .map_err(|error| format!("OAuth setup failed: {error}"))?;
-    super::credentials::configure(
-        credential_storage,
-        &mut manager,
-        &credential_identity(resource_url, config)?,
-    );
-    Ok(manager)
-}
-
-async fn migrate_credentials(
-    resource_url: &str,
-    config: &InteractiveConfig,
-    credential_storage: &CredentialStorage,
-) -> Result<(), String> {
-    // Credentials saved before scopes were part of the key are shared by
-    // both modes' older key; they belong to the default mode. Opting out
-    // only uses credentials saved under its own key.
-    if config.dynamic_registration {
-        return Ok(());
-    }
-    super::credentials::migrate_legacy(
-        credential_storage,
-        &legacy_credential_identity(resource_url, config),
-        &credential_identity(resource_url, config)?,
-    )
+    credentials::with_refresh_lock(credential_storage, async {
+        if !manager.initialize_from_store().await? {
+            return Err(AuthError::AuthorizationRequired);
+        }
+        let current_access_token = manager.get_access_token().await?;
+        if current_access_token != rejected_access_token {
+            return Ok(current_access_token);
+        }
+        manager.refresh_token().await?;
+        manager.get_access_token().await
+    })
     .await
-    .map_err(|error| format!("could not migrate OAuth credentials: {error}"))
 }
 
 fn legacy_credential_identity(resource_url: &str, config: &InteractiveConfig) -> String {
@@ -302,28 +287,53 @@ fn credential_identity(resource_url: &str, config: &InteractiveConfig) -> Result
     })
 }
 
-pub async fn finish(
-    pending: PendingAuthorization,
-) -> Result<(String, AuthorizationManager), String> {
-    timeout(
-        FLOW_TIMEOUT,
+pub(super) async fn finish(
+    mut pending: PendingAuthorization,
+) -> Result<(String, AuthorizationManager, Lease), String> {
+    let mut stream = timeout(
+        Duration::from_secs(pending.claim.remaining().await?),
         wait_for_callback(&pending.listener, &pending.session),
     )
     .await
     .map_err(|_| "OAuth callback timed out".to_string())??;
-    let token = pending
-        .session
-        .auth_manager
-        .get_access_token()
-        .await
-        .map_err(|error| format!("OAuth token was unavailable: {error}"))?;
-    Ok((token, pending.session.auth_manager))
+    let lease = pending.claim.0.clone();
+    let result = async {
+        let token = pending
+            .session
+            .auth_manager
+            .get_access_token()
+            .await
+            .map_err(|error| format!("OAuth token was unavailable: {error}"))?;
+        let credentials = pending
+            .staged
+            .load()
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("OAuth exchange returned no credentials")?;
+        lease.commit(credentials).await?;
+        pending
+            .session
+            .auth_manager
+            .set_credential_store(lease.clone());
+        Ok::<_, String>((token, pending.session.auth_manager, lease))
+    }
+    .await;
+    respond(
+        &mut stream,
+        result.is_ok(),
+        result
+            .as_ref()
+            .err()
+            .map(|_| "Sign-in expired, was replaced, or could not be saved."),
+    )
+    .await;
+    result
 }
 
 async fn wait_for_callback(
     listener: &TcpListener,
     session: &AuthorizationSession,
-) -> Result<(), String> {
+) -> Result<TcpStream, String> {
     let address = listener
         .local_addr()
         .map_err(|error| format!("could not inspect OAuth callback: {error}"))?;
@@ -358,13 +368,15 @@ async fn wait_for_callback(
         } else {
             None
         };
-        respond(&mut stream, result.is_ok(), description.as_deref()).await;
-        if result.is_err() && !explicit_error {
-            continue;
+        match result {
+            Ok(_) => return Ok(stream),
+            Err(error) => {
+                respond(&mut stream, false, description.as_deref()).await;
+                if explicit_error {
+                    return Err(format!("OAuth callback was rejected: {error}"));
+                }
+            }
         }
-        return result
-            .map(|_| ())
-            .map_err(|error| format!("OAuth callback was rejected: {error}"));
     }
 }
 
@@ -486,6 +498,19 @@ mod tests {
         InMemoryCredentialStore, OAuthTokenResponse, StoredCredentials,
     };
     use serde_json::json;
+
+    async fn test_claim(resource: &str) -> super::BrowserClaim {
+        let authority =
+            super::authority(resource, &Config::default(), &CredentialStorage::Memory).unwrap();
+        let super::credentials::Claim::Owned(lease) = authority
+            .claim(super::credentials::Intent::Replace)
+            .await
+            .unwrap()
+        else {
+            panic!("expected fresh claim")
+        };
+        lease
+    }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     use super::{
@@ -725,7 +750,7 @@ mod tests {
                 serde_json::to_vec(&refresh_credentials("old-access", "old-refresh", 0)).unwrap();
             entry.save(&original).unwrap();
 
-            let result = restore(&resource, &config, &storage).await;
+            let result = restore(&resource, &config, &storage, &mut None).await;
             server.await.unwrap();
             if reauthorize {
                 assert!(matches!(result, Ok(None)), "{status}: {body}");
@@ -738,9 +763,15 @@ mod tests {
                         .contains("could not restore OAuth access token")
                 );
             }
+            let active = super::authority(&resource, &config, &storage)
+                .unwrap()
+                .active()
+                .await
+                .unwrap()
+                .unwrap();
             assert_eq!(
-                entry.load().unwrap().unwrap().as_slice(),
-                original.as_slice(),
+                serde_json::to_vec(&active.load().await.unwrap().unwrap()).unwrap(),
+                original,
                 "{status}: {body}"
             );
         }
@@ -825,7 +856,7 @@ mod tests {
         let pending = begin(
             &format!("{base}/mcp"),
             &config,
-            &CredentialStorage::Memory,
+            test_claim(&base).await,
             None,
             Some(&challenge),
         )
@@ -918,7 +949,7 @@ mod tests {
         let pending = begin(
             &format!("{base}/mcp"),
             &config,
-            &CredentialStorage::Memory,
+            test_claim(&base).await,
             None,
             Some(&challenge),
         )
@@ -976,7 +1007,7 @@ mod tests {
         let error = begin(
             "http://127.0.0.1:9/mcp",
             &config,
-            &CredentialStorage::Memory,
+            test_claim("http://127.0.0.1:9/mcp").await,
             None,
             None,
         )
@@ -1013,32 +1044,30 @@ mod tests {
             |value: serde_json::Value| -> Config { serde_json::from_value(value).unwrap() };
         let default = config(serde_json::json!({"type":"oauth"}));
         let opt_out = config(serde_json::json!({"type":"oauth", "dynamicRegistration": true}));
-        let (default, opt_out) = (
-            default.interactive().unwrap(),
-            opt_out.interactive().unwrap(),
-        );
         let storage = CredentialStorage::Memory;
-        let at = |config: &super::InteractiveConfig| {
-            storage.entry(
-                "mcp-oauth",
-                &credential_identity(&resource, config).unwrap(),
-            )
-        };
-        storage
-            .entry(
-                "mcp-oauth",
-                &super::legacy_credential_identity(&resource, default),
-            )
-            .save(b"legacy")
+        let key = super::legacy_credential_identity(&resource, default.interactive().unwrap());
+        let entry = storage.entry("mcp-oauth", &key);
+        entry
+            .save(&serde_json::to_vec(&refresh_credentials("access", "refresh", 0)).unwrap())
             .unwrap();
-        super::migrate_credentials(&resource, opt_out, &storage)
-            .await
-            .unwrap();
-        assert!(at(opt_out).load().unwrap().is_none());
-        super::migrate_credentials(&resource, default, &storage)
-            .await
-            .unwrap();
-        assert_eq!(at(default).load().unwrap().unwrap().as_slice(), b"legacy");
+        assert!(
+            super::authority(&resource, &opt_out, &storage)
+                .unwrap()
+                .active()
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(entry.load().unwrap().is_some());
+        assert!(
+            super::authority(&resource, &default, &storage)
+                .unwrap()
+                .active()
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(entry.load().unwrap().is_none());
     }
 
     #[test]

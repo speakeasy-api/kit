@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use super::object;
+use super::{admission::StaleLogin, object};
 use agentkit_mcp::{McpHttpClient, StreamableHttpTransportConfig};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::StreamExt;
@@ -42,7 +42,10 @@ enum Transport {
         client: reqwest::Client,
         token: Option<String>,
     },
-    Custom(Arc<dyn McpHttpClient>),
+    Custom {
+        client: Arc<dyn McpHttpClient>,
+        auth_header: Option<String>,
+    },
 }
 
 #[derive(Clone)]
@@ -91,7 +94,10 @@ enum Response {
 }
 
 impl Client {
-    pub(super) fn new(config: &StreamableHttpTransportConfig) -> Result<Self, String> {
+    pub(super) fn new(
+        config: &StreamableHttpTransportConfig,
+        allow_custom_host: bool,
+    ) -> Result<Self, String> {
         let url = url::Url::parse(&config.url).map_err(|_| "invalid MCP Events endpoint")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -101,7 +107,10 @@ impl Client {
             return Err("invalid MCP Events endpoint".into());
         }
         let transport = if let Some(client) = &config.http_client {
-            Transport::Custom(client.clone())
+            Transport::Custom {
+                client: client.clone(),
+                auth_header: config.bearer_token.clone(),
+            }
         } else {
             Transport::Static {
                 client: reqwest::Client::builder()
@@ -116,7 +125,8 @@ impl Client {
             .iter()
             .filter(|(name, _)| {
                 !reserved_header(name)
-                    && !(config.http_client.is_some() && (*name == AUTHORIZATION || *name == HOST))
+                    && !(config.http_client.is_some()
+                        && (*name == AUTHORIZATION || (*name == HOST && !allow_custom_host)))
             })
             .cloned()
             .collect();
@@ -328,9 +338,18 @@ impl Client {
                         .post_message(self.0.uri.clone(), message, None, token.clone(), headers)
                         .await
                 }
-                Transport::Custom(client) => {
+                Transport::Custom {
+                    client,
+                    auth_header,
+                } => {
                     client
-                        .post_message(self.0.uri.clone(), message, None, None, headers)
+                        .post_message(
+                            self.0.uri.clone(),
+                            message,
+                            None,
+                            auth_header.clone(),
+                            headers,
+                        )
                         .await
                 }
             };
@@ -470,6 +489,13 @@ fn transport_failure(error: StreamableHttpError<reqwest::Error>) -> Failure {
                 || error.is_decode() =>
         {
             Failure::Retry
+        }
+        StreamableHttpError::Io(error)
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<StaleLogin>()) =>
+        {
+            Failure::Stop(StaleLogin.to_string())
         }
         StreamableHttpError::Io(_) | StreamableHttpError::UnexpectedEndOfStream => Failure::Retry,
         _ => Failure::Stop("MCP Events HTTP request failed".into()),

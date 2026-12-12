@@ -41,7 +41,7 @@ struct SkillsFixture {
 }
 
 pub(crate) struct Peer {
-    url: String,
+    pub(super) url: String,
     state: Arc<Mutex<PeerState>>,
     notifications: broadcast::Sender<String>,
     connected: Arc<Notify>,
@@ -172,6 +172,47 @@ async fn serve(
         assert!(bytes.len() < 65_536, "oversized HTTP headers");
     };
     let header = String::from_utf8(bytes[..header_end].to_vec()).unwrap();
+    let path = header.split_whitespace().nth(1).unwrap();
+    let origin = format!("http://{}", stream.local_addr().unwrap());
+    let metadata = match path {
+        // Public initialization does not advertise a 401 challenge. Allow
+        // restore to discover its issuer through the standard resource URL.
+        "/.well-known/oauth-protected-resource/mcp" => Some(json!({
+            "resource":format!("{origin}/mcp"), "authorization_servers":[origin]
+        })),
+        "/resource-metadata" => Some(json!({
+            "resource":format!("{origin}/private"), "authorization_servers":[origin]
+        })),
+        "/.well-known/oauth-authorization-server" => Some(json!({
+            "issuer":origin, "authorization_endpoint":format!("{origin}/authorize"),
+            "token_endpoint":format!("{origin}/token"), "response_types_supported":["code"],
+            "code_challenge_methods_supported":["S256"]
+        })),
+        "/token" => {
+            let gate = state.lock().await.gates.pop_front();
+            if let Some((release, started)) = gate {
+                let _ = started.send(());
+                let _ = release.await;
+            }
+            Some(json!({"access_token":"test-login", "token_type":"Bearer", "expires_in":3600}))
+        }
+        "/private"
+            if !header
+                .to_ascii_lowercase()
+                .contains("authorization: bearer test-login") =>
+        {
+            let challenge = format!(
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"{origin}/resource-metadata\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(challenge.as_bytes()).await;
+            return;
+        }
+        _ => None,
+    };
+    if metadata.is_some() {
+        response(&mut stream, "200 OK", metadata).await;
+        return;
+    }
     if header.starts_with("GET ") {
         if state.lock().await.modern {
             response(&mut stream, "405 Method Not Allowed", None).await;
@@ -707,6 +748,248 @@ async fn invoke_as(tool: &dyn Tool, session: &str, input: Value) -> Result<Value
 }
 
 #[tokio::test]
+async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp.json");
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    let private = json!({"url":peer.url.replace("/mcp", "/private"), "auth":{"type":"oauth", "clientId":"kit-client"}});
+    let mut other = private.clone();
+    other["auth"]["clientId"] = json!("separate-client");
+    let config = json!({"mcpServers":{"remote":private,"alias":private,"other":other}}).to_string();
+    std::fs::write(&path, &config).unwrap();
+    let storage = CredentialStorage::Filesystem(directory.path().join("oauth"));
+    let runtime = connect(Some(&path), &[], true, storage.clone())
+        .await
+        .unwrap();
+    let auth = AuthTool::new(runtime.clone());
+    let callback = |pending: &Value| {
+        let url = url::Url::parse(pending["url"].as_str().unwrap()).unwrap();
+        let params = url.query_pairs().collect::<BTreeMap<_, _>>();
+        let mut callback = url::Url::parse(&params["redirect_uri"]).unwrap();
+        callback
+            .query_pairs_mut()
+            .append_pair("state", &params["state"])
+            .append_pair("code", "test-code");
+        callback
+    };
+    let login = async |name: &str, action: &str| {
+        let pending = invoke_discovery(&auth, json!({"name":name,"action":action}))
+            .await
+            .unwrap();
+        assert_eq!(pending["status"], "pending");
+        if action == "reauthenticate" {
+            let url = url::Url::parse(pending["url"].as_str().unwrap()).unwrap();
+            assert!(url.query_pairs().any(|(key, value)| {
+                key == "scope"
+                    && value
+                        .split_whitespace()
+                        .any(|scope| scope == "projects.read")
+            }));
+        }
+        let registration = runtime.inner.pending.lock().await[name].clone();
+        let gate = runtime.operation_gate(name).await;
+        let busy = gate.read().await;
+        reqwest::get(callback(&pending))
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            registration.response(name).await.unwrap(),
+            json!({"server":name,"status":"pending","connecting":true})
+        );
+        drop(busy);
+        eventually(async || {
+            matches!(
+                runtime.inner.servers.read().await[name].status,
+                ServerStatus::Connected
+            )
+        })
+        .await;
+    };
+    login("remote", "authenticate").await;
+    login("other", "authenticate").await;
+    let other = runtime.inner.oauth_sessions.lock().await["other"].clone();
+    let old = runtime.inner.oauth_sessions.lock().await["remote"].clone();
+    assert_eq!(
+        invoke_discovery(&auth, json!({"name":"remote"}))
+            .await
+            .unwrap()["status"],
+        "authenticated"
+    );
+    let mut protected = connect_auth_request("remote");
+    protected
+        .challenge
+        .insert("required_scope".into(), json!("projects.read"));
+    runtime
+        .inner
+        .challenges
+        .lock()
+        .await
+        .insert("remote".into(), protected);
+    login("remote", "reauthenticate").await;
+    assert!(!old.login.as_ref().unwrap().valid().await.unwrap());
+    runtime.search("mcp").await.unwrap();
+    assert!(
+        runtime
+            .inner
+            .oauth_sessions
+            .lock()
+            .await
+            .contains_key("alias")
+    );
+    let clear = json!({"name":"remote","action":"clear"});
+    // A failed delete must leave the current connection and owner usable.
+    let current = runtime.inner.oauth_sessions.lock().await["remote"].clone();
+    let store = directory.path().join("oauth");
+    let backup = directory.path().join("saved-store");
+    std::fs::rename(&store, &backup).unwrap();
+    std::fs::write(&store, "not a directory").unwrap();
+    assert!(invoke_discovery(&auth, clear.clone()).await.is_err());
+    assert!(current.check_usable().is_ok());
+    assert!(
+        runtime
+            .inner
+            .manager
+            .lock()
+            .await
+            .connected_server(&McpServerId::new("remote"))
+            .is_some()
+    );
+    std::fs::remove_file(&store).unwrap();
+    std::fs::rename(&backup, &store).unwrap();
+
+    // An admitted alias operation can finish, but cannot delay sign-out in
+    // another process. Release its gate only after the shared grant is gone.
+    let gate = runtime.operation_gate("alias").await;
+    let busy = gate.read().await;
+    let (cleared, ()) = tokio::join!(invoke_discovery(&auth, clear.clone()), async {
+        eventually(async || !current.login.as_ref().unwrap().valid().await.unwrap()).await;
+        drop(busy);
+    });
+    assert_eq!(
+        cleared.unwrap(),
+        json!({"server":"remote","status":"cleared","affected_servers":["alias", "remote"]})
+    );
+    assert!(
+        runtime
+            .inner
+            .manager
+            .lock()
+            .await
+            .connected_server(&McpServerId::new("remote"))
+            .is_none()
+    );
+    assert!(
+        !runtime
+            .inner
+            .oauth_sessions
+            .lock()
+            .await
+            .contains_key("remote")
+    );
+    assert!(Arc::ptr_eq(
+        &other,
+        &runtime.inner.oauth_sessions.lock().await["other"]
+    ));
+    runtime.initialize_uninitialized().await.unwrap();
+    assert!(matches!(
+        runtime.inner.servers.read().await["remote"].status,
+        ServerStatus::AuthenticationRequired
+    ));
+    // A saved registration without a usable token must still permit ordinary
+    // sign-in after the anonymous probe returns a challenge.
+    let authority = runtime.inner.servers.read().await["remote"]
+        .authority(&storage)
+        .unwrap();
+    let credentials::Claim::Owned(expired) =
+        authority.claim(credentials::Intent::Replace).await.unwrap()
+    else {
+        panic!("expected pending claim")
+    };
+    expired
+        .commit(rmcp::transport::auth::StoredCredentials::new(
+            "kit-client".into(),
+            None,
+            vec![],
+            None,
+        ))
+        .await
+        .unwrap();
+    let pending = invoke_discovery(&auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    assert_eq!(pending["status"], "pending");
+    let flow = runtime.inner.pending.lock().await["remote"]
+        .identity
+        .clone();
+    invoke_discovery(&auth, clear.clone()).await.unwrap();
+    eventually(async || flow.check().is_err()).await;
+    assert!(
+        !runtime
+            .inner
+            .oauth_sessions
+            .lock()
+            .await
+            .contains_key("alias")
+    );
+    assert!(!runtime.inner.pending.lock().await.contains_key("remote"));
+    // A second runtime sees only the pending claim, never the first
+    // browser URL. It can replace that flow or clear during an exchange.
+    let second = connect(Some(&path), &[], true, storage.clone())
+        .await
+        .unwrap();
+    let second_auth = AuthTool::new(second.clone());
+    let pending = invoke_discovery(&auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    let elsewhere = invoke_discovery(&second_auth, json!({"name":"alias"}))
+        .await
+        .unwrap();
+    assert_eq!(elsewhere["status"], "pending");
+    assert_eq!(elsewhere["owned_by_current_runtime"], false);
+    assert!(elsewhere.get("url").is_none());
+    let replacement = invoke_discovery(
+        &second_auth,
+        json!({"name":"alias","action":"reauthenticate"}),
+    )
+    .await
+    .unwrap();
+    assert_ne!(pending["url"], replacement["url"]);
+    let rejected = reqwest::get(callback(&pending)).await.unwrap();
+    assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+    let still_pending = invoke_discovery(&second_auth, json!({"name":"alias"}))
+        .await
+        .unwrap();
+    assert_eq!(still_pending["url"], replacement["url"]);
+    let (release, started) = peer.block_next().await;
+    let browser = tokio::spawn(reqwest::get(callback(&replacement)));
+    tokio::time::timeout(Duration::from_secs(10), started)
+        .await
+        .unwrap()
+        .unwrap();
+    invoke_discovery(&auth, clear).await.unwrap();
+    release.send(()).unwrap();
+    assert_eq!(
+        browser.await.unwrap().unwrap().status(),
+        reqwest::StatusCode::BAD_REQUEST
+    );
+    drop(second_auth);
+    drop(second);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), config);
+    drop(auth);
+    drop(runtime);
+    let restarted = connect(Some(&path), &[], true, storage).await.unwrap();
+    restarted.initialize_uninitialized().await.unwrap();
+    let servers = restarted.inner.servers.read().await;
+    assert!(matches!(
+        servers["remote"].status,
+        ServerStatus::AuthenticationRequired
+    ));
+    assert!(matches!(servers["other"].status, ServerStatus::Connected));
+}
+
+#[tokio::test]
 async fn schema_reference_is_invalidated_by_a_live_catalog_change() {
     let directory = tempfile::tempdir().unwrap();
     let mut original = tool("inspect", "string");
@@ -746,6 +1029,33 @@ async fn schema_reference_is_invalidated_by_a_live_catalog_change() {
         .unwrap();
 }
 
+// Tests that drive SDK reconnects directly still need a real login generation.
+async fn peer_login(peer: &Peer, token: &str) -> credentials::Lease {
+    let authority = auth::authority(
+        &peer.url,
+        &auth::Config::default(),
+        &CredentialStorage::Memory,
+    )
+    .unwrap();
+    let credentials::Claim::Owned(claim) =
+        authority.claim(credentials::Intent::Replace).await.unwrap()
+    else {
+        panic!("expected a new login")
+    };
+    let response =
+        serde_json::from_value(json!({"access_token":token,"token_type":"Bearer"})).unwrap();
+    claim
+        .commit(rmcp::transport::auth::StoredCredentials::new(
+            "client".into(),
+            Some(response),
+            vec![],
+            None,
+        ))
+        .await
+        .unwrap();
+    claim.0.clone()
+}
+
 #[tokio::test]
 async fn authentication_reconnect_fences_the_old_connection_epoch() {
     let directory = tempfile::tempdir().unwrap();
@@ -770,7 +1080,11 @@ async fn authentication_reconnect_fences_the_old_connection_epoch() {
     peer.requested().await;
     peer.state.lock().await.tools = vec![tool("authenticated", "boolean")];
     let mut credentials = MetadataMap::new();
-    credentials.insert("access_token".into(), json!("replacement-token"));
+    let login = peer_login(&peer, "replacement-token").await;
+    credentials.insert(
+        "access_token".into(),
+        Value::String(admission::bearer(Some(&login), "replacement-token".into())),
+    );
     tokio::time::timeout(
         Duration::from_secs(15),
         connection.resolve_auth(AuthResolution::provided(
@@ -1101,8 +1415,13 @@ async fn mcp_skill_inventory_filters_out_old_oauth_transport_epochs() {
     }
     // The normal auth application path reconnects the underlying transport
     // even though the manager continues to point at the same connection Arc.
+    let login = peer_login(&peer, "oauth-token").await;
     runtime
-        .apply_credentials("peer", connect_auth_request("peer"), "oauth-token".into())
+        .apply_credentials(
+            "peer",
+            connect_auth_request("peer"),
+            admission::bearer(Some(&login), "oauth-token".into()),
+        )
         .await
         .unwrap()
         .complete();
