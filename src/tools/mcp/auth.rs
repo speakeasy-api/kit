@@ -139,8 +139,12 @@ pub async fn begin(
         .map_err(|error| format!("OAuth discovery failed: {error}"))?;
     manager.set_metadata(metadata.metadata);
     if config.client_id.is_some() {
-        manager
-            .initialize_from_store()
+        // Issuer changes can make initialization clear or rewrite the store.
+        let lease = credential_storage
+            .lock_refresh()
+            .await
+            .map_err(|error| format!("could not lock MCP credential refresh: {error}"))?;
+        with_lease(lease, manager.initialize_from_store())
             .await
             .map_err(|error| format!("could not restore OAuth client: {error}"))?;
     }
@@ -330,6 +334,12 @@ pub async fn finish(
     Ok((token, pending.session.auth_manager))
 }
 
+#[derive(Debug)]
+enum CallbackError {
+    Rejected(AuthError),
+    Terminal(String),
+}
+
 // The SDK saves credentials inside handle_callback_url. Serialize that save
 // and the token read with both tool and Events refreshes, which may read the
 // same store multiple times. Never hold this lock waiting for the browser.
@@ -337,13 +347,24 @@ async fn exchange_callback(
     session: &AuthorizationSession,
     storage: &CredentialStorage,
     callback_url: &str,
-) -> Result<String, AuthError> {
+) -> Result<String, CallbackError> {
     let lease = storage.lock_refresh().await.map_err(|error| {
-        AuthError::InternalError(format!("could not lock MCP credential refresh: {error}"))
+        CallbackError::Terminal(format!("could not lock MCP credential refresh: {error}"))
     })?;
     with_lease(lease, async {
-        session.handle_callback_url(callback_url).await?;
-        session.auth_manager.get_access_token().await
+        session
+            .handle_callback_url(callback_url)
+            .await
+            .map_err(CallbackError::Rejected)?;
+        // The authorization code has been consumed. Waiting for another
+        // browser request cannot recover a failed credential read.
+        session
+            .auth_manager
+            .get_access_token()
+            .await
+            .map_err(|error| {
+                CallbackError::Terminal(format!("OAuth token was unavailable: {error}"))
+            })
     })
     .await
 }
@@ -388,10 +409,14 @@ async fn wait_for_callback(
             None
         };
         respond(&mut stream, result.is_ok(), description.as_deref()).await;
-        if result.is_err() && !explicit_error {
-            continue;
+        match result {
+            Ok(token) => return Ok(token),
+            Err(CallbackError::Terminal(error)) => return Err(error),
+            Err(CallbackError::Rejected(error)) if explicit_error => {
+                return Err(format!("OAuth callback was rejected: {error}"));
+            }
+            Err(CallbackError::Rejected(_)) => continue,
         }
-        return result.map_err(|error| format!("OAuth callback was rejected: {error}"));
     }
 }
 
@@ -549,58 +574,68 @@ mod tests {
 
     #[tokio::test]
     async fn interactive_exchange_waits_for_the_refresh_owner() {
-        let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", issuer.local_addr().unwrap());
-        let mut manager = AuthorizationManager::new(&format!("{base}/mcp"))
-            .await
-            .unwrap();
-        manager.set_metadata(
-            serde_json::from_value(json!({
-                "authorization_endpoint":format!("{base}/authorize"),
-                "token_endpoint":format!("{base}/token")
-            }))
-            .unwrap(),
-        );
-        let redirect = "http://127.0.0.1:4242/callback";
-        manager
-            .configure_client(super::OAuthClientConfig::new("client", redirect))
-            .unwrap();
-        manager.set_credential_store(InMemoryCredentialStore::new());
-        let url = manager.get_authorization_url(&[]).await.unwrap();
-        let state = url::Url::parse(&url)
-            .unwrap()
-            .query_pairs()
-            .find(|(k, _)| k == "state")
-            .unwrap()
-            .1
-            .into_owned();
-        let session = super::AuthorizationSession::for_scope_upgrade(manager, url, redirect);
-        let callback = format!("{redirect}?code=approved&state={state}");
-        let storage = CredentialStorage::Memory;
-        let held = storage.lock_refresh().await.unwrap();
-        let exchange = super::exchange_callback(&session, &storage, &callback);
-        tokio::pin!(exchange);
-        tokio::select! {
-            biased;
-            _=&mut exchange=>panic!("callback completed during refresh"),
-            ()=std::future::ready(())=>{},
-        }
-        // The callback must queue on the same lock ahead of the next refresh.
-        let next = storage.lock_refresh();
-        tokio::pin!(next);
-        tokio::select! {biased; _=&mut next=>panic!("lock not held"), ()=std::future::ready(())=>{}}
-        drop(held);
-        let serve = async {
-            let (mut stream, _) = issuer.accept().await.unwrap();
-            let mut request = [0; 4096];
-            assert!(stream.read(&mut request).await.unwrap() > 0);
-            let body = r#"{"access_token":"signed-in","token_type":"Bearer","expires_in":3600}"#;
-            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
-        };
-        tokio::select! {
-            biased;
-            _=&mut next=>panic!("refresh overtook callback"),
-            (result,())=async {tokio::join!(exchange,serve)}=>assert_eq!(result.unwrap(),"signed-in"),
+        for expiry in [3600, 0] {
+            let issuer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", issuer.local_addr().unwrap());
+            let mut manager = AuthorizationManager::new(&format!("{base}/mcp"))
+                .await
+                .unwrap();
+            manager.set_metadata(
+                serde_json::from_value(json!({
+                    "authorization_endpoint":format!("{base}/authorize"),
+                    "token_endpoint":format!("{base}/token")
+                }))
+                .unwrap(),
+            );
+            let redirect = "http://127.0.0.1:4242/callback";
+            manager
+                .configure_client(super::OAuthClientConfig::new("client", redirect))
+                .unwrap();
+            manager.set_credential_store(InMemoryCredentialStore::new());
+            let url = manager.get_authorization_url(&[]).await.unwrap();
+            let state = url::Url::parse(&url)
+                .unwrap()
+                .query_pairs()
+                .find(|(k, _)| k == "state")
+                .unwrap()
+                .1
+                .into_owned();
+            let session = super::AuthorizationSession::for_scope_upgrade(manager, url, redirect);
+            let callback = format!("{redirect}?code=approved&state={state}");
+            let storage = CredentialStorage::Memory;
+            let held = storage.lock_refresh().await.unwrap();
+            let exchange = super::exchange_callback(&session, &storage, &callback);
+            tokio::pin!(exchange);
+            tokio::select! {
+                biased;
+                _=&mut exchange=>panic!("callback completed during refresh"),
+                ()=std::future::ready(())=>{},
+            }
+            // The callback must queue on the same lock ahead of the next refresh.
+            let next = storage.lock_refresh();
+            tokio::pin!(next);
+            tokio::select! {biased; _=&mut next=>panic!("lock not held"), ()=std::future::ready(())=>{}}
+            drop(held);
+            let serve = async {
+                let (mut stream, _) = issuer.accept().await.unwrap();
+                let mut request = [0; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                let body =
+                    json!({"access_token":"signed-in","token_type":"Bearer","expires_in":expiry})
+                        .to_string();
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            };
+            tokio::select! {
+                biased;
+                _=&mut next=>panic!("refresh overtook callback"),
+                (result, ()) = async { tokio::join!(exchange, serve) } => {
+                    if expiry == 0 {
+                        assert!(matches!(result, Err(super::CallbackError::Terminal(_))));
+                    } else {
+                        assert_eq!(result.unwrap(), "signed-in");
+                    }
+                }
+            }
         }
     }
 
