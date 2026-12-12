@@ -31,7 +31,7 @@ use super::{
     extract_bearer_resource_metadata_url, hook_login_with_handler, hook_logout, hook_status,
     list_hooks, map_auth_error, parse_callback_query, resolve_effective_scopes, resolve_secret_ref,
     safe_endpoint_label, validate_as_metadata, validate_cimd_url, validate_oauth_endpoint,
-    validate_prm_resource,
+    validate_prm_resource, validate_resolved_ips,
 };
 use crate::credentials::CredentialStorage;
 
@@ -546,6 +546,8 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
                 Some(hook_url.as_str())
             );
             let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let parsed_redirect = url::Url::parse(&redirect_uri).unwrap();
+            assert_eq!(parsed_redirect.path(), "/callback");
             let state_param = params.get("state").unwrap().clone();
             tokio::spawn(async move {
                 let callback = format!("{redirect_uri}?code=auth-code-xyz&state={state_param}");
@@ -635,6 +637,12 @@ async fn interactive_unbound_hook_falls_back_to_dcr_when_cimd_unsupported() {
                 Some("dcr-client-123")
             );
             let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let parsed_redirect = url::Url::parse(&redirect_uri).unwrap();
+            assert!(
+                parsed_redirect.path().starts_with("/callback/"),
+                "{}",
+                parsed_redirect.path()
+            );
             let state_param = params.get("state").unwrap().clone();
             tokio::spawn(async move {
                 let callback = format!("{redirect_uri}?code=dcr-code&state={state_param}");
@@ -900,6 +908,13 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
     assert!(validate_oauth_endpoint("https://10.0.0.1/token", "token").is_err());
     assert!(validate_oauth_endpoint("https://169.254.169.254/token", "token").is_err());
     assert!(validate_oauth_endpoint("https://internal.local/token", "token").is_err());
+
+    // Resolved-IP destination policy rejects private/loopback/link-local/empty and allows public IPs.
+    assert!(validate_resolved_ips(&[], "token").is_err());
+    assert!(validate_resolved_ips(&["127.0.0.1:443".parse().unwrap()], "token").is_err());
+    assert!(validate_resolved_ips(&["169.254.169.254:443".parse().unwrap()], "token").is_err());
+    assert!(validate_resolved_ips(&["10.0.0.1:443".parse().unwrap()], "token").is_err());
+    assert!(validate_resolved_ips(&["93.184.216.34:443".parse().unwrap()], "token").is_ok());
 
     // Cross-origin token_endpoint is rejected.
     let cross_origin_meta = agenthooksprotocol::auth::AuthorizationMetadata {
@@ -1328,6 +1343,8 @@ async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
             let parsed = url::Url::parse(&authorize_url).unwrap();
             let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
             let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let parsed_redirect = url::Url::parse(&redirect_uri).unwrap();
+            assert_eq!(parsed_redirect.path(), "/callback");
             let state_param = params.get("state").unwrap().clone();
             tokio::spawn(async move {
                 let callback = format!("{redirect_uri}?code=auth-code-xyz&state={state_param}");

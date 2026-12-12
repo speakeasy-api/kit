@@ -534,6 +534,65 @@ pub(crate) fn validate_oauth_endpoint(raw: &str, label: &str) -> Result<url::Url
     Ok(parsed)
 }
 
+/// Validates resolved IP addresses against the OAuth destination policy,
+/// rejecting private, loopback, link-local, unspecified, broadcast, documentation,
+/// and multicast addresses.
+pub(crate) fn validate_resolved_ips(
+    addrs: &[std::net::SocketAddr],
+    label: &str,
+) -> Result<(), String> {
+    if addrs.is_empty() {
+        return Err(format!("{label} host resolved to no IP addresses"));
+    }
+    for addr in addrs {
+        if is_disallowed_ip(addr.ip()) {
+            return Err(format!("{label} URL resolves to a disallowed IP address"));
+        }
+    }
+    Ok(())
+}
+
+/// Validates an OAuth endpoint URL syntactically and verifies that its DNS-resolved
+/// addresses satisfy Kit's destination policy before connecting (in non-test builds).
+pub(crate) async fn validate_oauth_endpoint_resolved(
+    raw: &str,
+    label: &str,
+) -> Result<url::Url, String> {
+    let parsed = validate_oauth_endpoint(raw, label)?;
+    let is_test_loopback = cfg!(test)
+        && matches!(
+            parsed.host_str(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        );
+    if !is_test_loopback && let Some(url::Host::Domain(domain)) = parsed.host() {
+        let port = parsed.port_or_known_default().unwrap_or(443);
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, port))
+            .await
+            .map_err(|error| format!("could not resolve {label} host: {error}"))?
+            .collect();
+        validate_resolved_ips(&addrs, label)?;
+    }
+    Ok(parsed)
+}
+
+/// Validates RFC 8414 / OIDC Authorization Server Metadata (including DNS-resolved
+/// destination policy on all advertised endpoints).
+async fn validate_as_metadata_resolved(
+    expected_issuer: &str,
+    meta: &AuthorizationMetadata,
+    require_authorization_endpoint: bool,
+) -> Result<(), String> {
+    validate_as_metadata(expected_issuer, meta, require_authorization_endpoint)?;
+    validate_oauth_endpoint_resolved(&meta.issuer, "OAuth issuer").await?;
+    validate_oauth_endpoint_resolved(&meta.token_endpoint, "OAuth token endpoint").await?;
+    if let Some(auth_ep) = meta.authorization_endpoint.as_deref() {
+        validate_oauth_endpoint_resolved(auth_ep, "OAuth authorization endpoint").await?;
+    }
+    if let Some(reg_ep) = meta.registration_endpoint.as_deref() {
+        validate_oauth_endpoint_resolved(reg_ep, "OAuth registration endpoint").await?;
+    }
+    Ok(())
+}
 /// Validates RFC 8414 / OIDC Authorization Server Metadata:
 /// - Exact issuer match (no trailing-slash stripping per RFC 8414 §3.3)
 /// - HTTPS + destination policy + no fragment/userinfo on all advertised endpoints
@@ -922,14 +981,16 @@ async fn discover_and_validate_as_metadata(
     require_auth_endpoint: bool,
     http_client: Option<&reqwest::Client>,
 ) -> Result<(AuthorizationManager, AuthorizationMetadata), HookError> {
-    validate_oauth_endpoint(issuer, "OAuth issuer")
+    validate_oauth_endpoint_resolved(issuer, "OAuth issuer")
+        .await
         .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
     let manager = build_manager(resource, http_client).map_err(map_auth_error)?;
     let meta = manager
         .discover_metadata(Some(issuer))
         .await
         .map_err(map_auth_error)?;
-    validate_as_metadata(issuer, &meta, require_auth_endpoint)
+    validate_as_metadata_resolved(issuer, &meta, require_auth_endpoint)
+        .await
         .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
     Ok((manager, meta))
 }
@@ -984,7 +1045,8 @@ async fn refresh_interactive_token(
         // so we NEVER perform network discovery while holding `storage.lock_refresh()`.
         let staged_store = SharedMemoryCredentialStore::new();
         let (manager, discovered_meta, discovered_issuer) = if let Some(issuer) = effective_issuer {
-            validate_oauth_endpoint(&issuer, "OAuth issuer")
+            validate_oauth_endpoint_resolved(&issuer, "OAuth issuer")
+                .await
                 .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
             let manager = build_manager(resource, http_client)
                 .map_err(map_auth_error)?
@@ -993,7 +1055,8 @@ async fn refresh_interactive_token(
                 .discover_metadata(Some(&issuer))
                 .await
                 .map_err(map_auth_error)?;
-            validate_as_metadata(&issuer, &meta, false)
+            validate_as_metadata_resolved(&issuer, &meta, false)
+                .await
                 .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
             (manager, meta, issuer)
         } else {
@@ -1013,7 +1076,8 @@ async fn refresh_interactive_token(
                 .await
                 .ok_or_else(|| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
             let issuer = meta.issuer.clone();
-            validate_as_metadata(&issuer, &meta, false)
+            validate_as_metadata_resolved(&issuer, &meta, false)
+                .await
                 .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
             (manager, meta, issuer)
         };
@@ -2356,7 +2420,7 @@ where
 
     let canonical_dest = canonical_destination(url)?;
     let resource = configured_resource.unwrap_or(&canonical_dest);
-    validate_oauth_endpoint(&canonical_dest, "hook destination")?;
+    validate_oauth_endpoint_resolved(&canonical_dest, "hook destination").await?;
 
     // Resolve and validate scopes before discovery/consent.
     let effective_scopes = resolve_effective_scopes(configured_scopes, &options.scopes)?;
@@ -2419,19 +2483,11 @@ where
     .await
     .map_err(|_| "OAuth discovery timed out".to_owned())??;
 
-    // 2. Bind per-attempt ephemeral loopback callback listener with a unique
-    //    issuer-bound callback path (RFC 8252 §7.3 & RFC 9700 §4.4.2.2 mix-up defense).
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|error| format!("could not bind OAuth callback listener: {error}"))?;
-    let callback_addr = listener
-        .local_addr()
-        .map_err(|error| format!("could not inspect OAuth callback listener: {error}"))?;
-    let callback_path = format!("/callback/{}", next_generation());
-    let redirect_uri = format!("http://{callback_addr}{callback_path}");
-
-    // 3. Register or configure client following MCP 2025-11-25 precedence:
-    //    pre-registered -> CIMD (when AS advertises support) -> RFC 7591 DCR.
+    // 2. Determine client registration mode (pre-registered -> CIMD -> RFC 7591 DCR)
+    //    BEFORE choosing the callback path:
+    //    - CIMD (`https://kitagent.dev/oauth/client.json`) and pre-registered clients
+    //      register the fixed path `/callback` (RFC 8252 §§7.3, 8.4: only port varies).
+    //    - DCR registers a per-attempt issuer-bound path `/callback/<nonce>` (RFC 9700 §4.4.2.2).
     let explicit_client_id = configured_client_id
         .map(str::to_owned)
         .or_else(|| options.client_id.clone());
@@ -2445,6 +2501,19 @@ where
     } else {
         None
     };
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|error| format!("could not bind OAuth callback listener: {error}"))?;
+    let callback_addr = listener
+        .local_addr()
+        .map_err(|error| format!("could not inspect OAuth callback listener: {error}"))?;
+    let callback_path = if registration_client_id.is_none() {
+        format!("/callback/{}", next_generation())
+    } else {
+        "/callback".to_owned()
+    };
+    let redirect_uri = format!("http://{callback_addr}{callback_path}");
 
     let token_auth_method = if resolved_secret.is_some() {
         select_confidential_auth_method(&as_metadata)?
@@ -2478,7 +2547,7 @@ where
         .get_authorization_url(&scope_refs, &redirect_uri)
         .await
         .map_err(|error| format!("could not create OAuth authorization URL: {error}"))?;
-    validate_oauth_endpoint(&auth_url.url, "OAuth authorization URL")?;
+    validate_oauth_endpoint_resolved(&auth_url.url, "OAuth authorization URL").await?;
 
     on_authorize_url(auth_url.url).await?;
 
@@ -2546,12 +2615,12 @@ async fn discover_login_as_metadata(
     http_client: &reqwest::Client,
 ) -> Result<(AuthorizationMetadata, bool), String> {
     if let Some(issuer) = configured_issuer {
-        validate_oauth_endpoint(issuer, "OAuth issuer")?;
+        validate_oauth_endpoint_resolved(issuer, "OAuth issuer").await?;
         let meta = manager
             .discover_metadata(Some(issuer))
             .await
             .map_err(|error| format!("OAuth metadata discovery failed: {error}"))?;
-        validate_as_metadata(issuer, &meta, true)?;
+        validate_as_metadata_resolved(issuer, &meta, true).await?;
         let iss_supported = fetch_iss_parameter_supported(http_client, issuer).await;
         return Ok((meta, iss_supported));
     }
@@ -2561,7 +2630,7 @@ async fn discover_login_as_metadata(
     let www_auth = probe_www_authenticate(canonical_dest, non_auth_headers, http_client).await;
     let prm = if let Some(header) = www_auth.as_deref() {
         if let Some(rm_url) = extract_bearer_resource_metadata_url(header) {
-            validate_oauth_endpoint(&rm_url, "OAuth protected resource metadata")?;
+            validate_oauth_endpoint_resolved(&rm_url, "OAuth protected resource metadata").await?;
             manager
                 .discover_protected_resource_metadata(Some(&rm_url))
                 .await
@@ -2588,12 +2657,12 @@ async fn discover_login_as_metadata(
     // Try policy-valid authorization servers in order until one yields valid metadata.
     let mut last_error = String::from("no usable authorization server found");
     for candidate in &prm.authorization_servers {
-        if let Err(error) = validate_oauth_endpoint(candidate, "OAuth issuer") {
+        if let Err(error) = validate_oauth_endpoint_resolved(candidate, "OAuth issuer").await {
             last_error = error;
             continue;
         }
         match manager.discover_metadata(Some(candidate)).await {
-            Ok(meta) => match validate_as_metadata(candidate, &meta, true) {
+            Ok(meta) => match validate_as_metadata_resolved(candidate, &meta, true).await {
                 Ok(()) => {
                     let iss_supported = fetch_iss_parameter_supported(http_client, candidate).await;
                     return Ok((meta, iss_supported));
