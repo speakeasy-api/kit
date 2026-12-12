@@ -75,7 +75,20 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
     let app = Router::new()
         .route(
             "/hooks",
-            post(|State(state): State<MockOAuthState>| async move {
+            post(|State(state): State<MockOAuthState>, Json(body): Json<Value>| async move {
+                if body.get("method").and_then(|v| v.as_str()) != Some("hooks/configuration")
+                    || body
+                        .get("params")
+                        .and_then(|p| p.get("protocolVersion"))
+                        .and_then(|v| v.as_str())
+                        != Some(agenthooksprotocol::PROTOCOL_VERSION)
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        [("www-authenticate", String::new())],
+                        "invalid configuration request",
+                    );
+                }
                 let header = format!(
                     "Bearer resource_metadata=\"{}/.well-known/oauth-protected-resource/hooks\"",
                     state.issuer
@@ -1228,4 +1241,83 @@ fn configuration_skipped_diagnostics_cover_local_secret_and_client_credentials()
         pkce_msg.contains("kit hooks login org.example.pkce"),
         "{pkce_msg}"
     );
+}
+
+#[tokio::test]
+async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
+    let (origin, _state) = start_mock_oauth_http_server(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = format!("{origin}/hooks");
+    write_hooks_json(
+        dir.path(),
+        json!([
+            {
+                "id": "org.example.firstlogin",
+                "transport": { "type": "http", "url": hook_url },
+                "subscriptions": []
+            }
+        ]),
+    );
+
+    let root_for_cb = dir.path().to_path_buf();
+    let storage_for_cb = storage.clone();
+    let cb_status = Arc::new(Mutex::new(None::<(StatusCode, String)>));
+    let cb_status_clone = Arc::clone(&cb_status);
+
+    let result = hook_login_with_handler(
+        dir.path(),
+        "org.example.firstlogin",
+        &storage,
+        HookLoginOptions::default(),
+        None,
+        move |authorize_url| async move {
+            // Run logout while first login is paused at consent (no grant exists yet).
+            hook_logout(&root_for_cb, "org.example.firstlogin", &storage_for_cb)
+                .await
+                .unwrap();
+
+            let parsed = url::Url::parse(&authorize_url).unwrap();
+            let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
+            let redirect_uri = params.get("redirect_uri").unwrap().clone();
+            let state_param = params.get("state").unwrap().clone();
+            tokio::spawn(async move {
+                let callback = format!("{redirect_uri}?code=auth-code-xyz&state={state_param}");
+                let resp = reqwest::get(&callback).await.unwrap();
+                let status = resp.status();
+                let body = resp.text().await.unwrap();
+                *cb_status_clone.lock().await = Some((status, body));
+            });
+            Ok(())
+        },
+    )
+    .await;
+
+    let err = result.unwrap_err();
+    assert!(err.contains("logout occurred"), "{err}");
+
+    // Grant must NOT be saved after logout.
+    let identity = credential_identity(
+        "org.example.firstlogin",
+        AuthPurpose::Event,
+        &hook_url,
+        &hook_url,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let store = KitCredentialStore::for_hook(&storage, "org.example.firstlogin", &identity);
+    assert!(store.load().await.unwrap().is_none());
+
+    // Wait briefly for callback HTTP response to be recorded and verify it was NOT 200 OK.
+    for _ in 0..20 {
+        if cb_status.lock().await.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    let (status, body) = cb_status.lock().await.clone().unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!body.contains("Authentication successful"), "{body}");
 }

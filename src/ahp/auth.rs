@@ -45,6 +45,7 @@ use crate::{
 
 const NAMESPACE: &str = "ahp-oauth";
 const INDEX_NAMESPACE: &str = "ahp-oauth-index";
+const LOGOUT_REV_NAMESPACE: &str = "ahp-oauth-logout-rev";
 const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -137,14 +138,27 @@ impl KitCredentialStore {
         Ok(self.load_grant().await?.map(|grant| grant.credentials))
     }
 
+    pub(crate) async fn load_logout_revision(&self) -> Result<Option<String>, AuthError> {
+        let Some(hook_id) = self.hook_id.as_deref() else {
+            return Ok(None);
+        };
+        let rev_entry = self.storage.entry(LOGOUT_REV_NAMESPACE, hook_id);
+        let raw = tokio::task::spawn_blocking(move || rev_entry.load())
+            .await
+            .map_err(|error| AuthError::CredentialStore(format!("storage task failed: {error}")))?
+            .map_err(|error| AuthError::CredentialStore(error.to_string()))?;
+        Ok(raw.and_then(|b| String::from_utf8(b.to_vec()).ok()))
+    }
+
     /// Commits a grant under `storage.lock_refresh()`, keeping lock ownership
     /// inside a non-cancellable spawned task through completion of the blocking
-    /// write. When `expected_generation` is `Some(expected)`, verifies the
-    /// currently stored grant still matches before overwriting.
+    /// write. When `expected_state` is `Some((expected_generation, expected_logout_rev))`,
+    /// verifies neither a concurrent login nor a concurrent logout occurred before
+    /// committing.
     pub(crate) async fn save_grant_checked(
         &self,
         grant: StoredHookGrant,
-        expected_generation: Option<Option<String>>,
+        expected_state: Option<(Option<String>, Option<String>)>,
         require_disk: bool,
     ) -> Result<(), AuthError> {
         let storage = self.storage.clone();
@@ -165,9 +179,12 @@ impl KitCredentialStore {
             let index_entry = hook_id
                 .as_deref()
                 .map(|id| storage.entry(INDEX_NAMESPACE, id));
+            let rev_entry = hook_id
+                .as_deref()
+                .map(|id| storage.entry(LOGOUT_REV_NAMESPACE, id));
 
             tokio::task::spawn_blocking(move || {
-                if let Some(expected) = expected_generation {
+                if let Some((expected_gen, expected_rev)) = expected_state {
                     let current_gen = match entry
                         .load()
                         .map_err(|error| AuthError::CredentialStore(error.to_string()))?
@@ -175,10 +192,22 @@ impl KitCredentialStore {
                         Some(raw) => StoredHookGrant::decode(&raw).ok().map(|g| g.generation),
                         None => None,
                     };
-                    if current_gen != expected {
+                    if current_gen != expected_gen {
                         return Err(AuthError::CredentialStore(
                             "OAuth credentials changed concurrently during login; retry sign-in"
                                 .into(),
+                        ));
+                    }
+                    let current_rev = match rev_entry.as_ref() {
+                        Some(rev) => rev
+                            .load()
+                            .map_err(|error| AuthError::CredentialStore(error.to_string()))?
+                            .and_then(|b| String::from_utf8(b.to_vec()).ok()),
+                        None => None,
+                    };
+                    if current_rev != expected_rev {
+                        return Err(AuthError::CredentialStore(
+                            "logout occurred while sign-in was in progress; retry sign-in".into(),
                         ));
                     }
                 }
@@ -309,6 +338,8 @@ async fn clear_indexed_hook_identities(
             .await
             .map_err(|error| AuthError::CredentialStore(error.to_string()))?;
         let index_entry = storage.entry(INDEX_NAMESPACE, &hook_id);
+        let rev_entry = storage.entry(LOGOUT_REV_NAMESPACE, &hook_id);
+        let new_rev = next_generation();
         tokio::task::spawn_blocking(move || {
             let mut identities: BTreeSet<String> = match index_entry.load()? {
                 Some(raw) => serde_json::from_slice(&raw).unwrap_or_default(),
@@ -330,6 +361,12 @@ async fn clear_indexed_hook_identities(
             let _ = index_entry.delete();
             if persistent {
                 index_entry.require_disk()?;
+            }
+            // Always advance the logout revision even when no grant existed so
+            // any in-flight first login cannot commit after logout.
+            rev_entry.save(new_rev.as_bytes())?;
+            if persistent {
+                rev_entry.require_disk()?;
             }
             Ok::<_, crate::credentials::CredentialStoreError>(any_deleted)
         })
@@ -798,165 +835,111 @@ async fn refresh_interactive_token(
     from_challenge: bool,
     http_client: Option<&reqwest::Client>,
 ) -> Result<StoredHookGrant, HookError> {
-    // Peek at stored grant outside the lock to determine the issuer for discovery.
-    let initial = store
-        .load_grant()
-        .await
-        .map_err(map_auth_error)?
-        .ok_or_else(|| HookError::authentication(AuthErrorCode::InteractionRequired))?;
-
-    if !from_challenge && initial.credentials.has_valid_token() {
-        return Ok(initial);
-    }
-    if from_challenge
-        && initial.credentials.has_valid_token()
-        && let Some(rejected) = rejected_attempt_id
-        && initial.generation != rejected
-    {
-        return Ok(initial);
-    }
-
-    let effective_issuer = initial
-        .credentials
-        .issuer
-        .as_deref()
-        .or(issuer_hint)
-        .map(str::to_owned);
-
-    // Discover and validate AS metadata OUTSIDE the shared refresh lock.
-    let (discovered_meta, discovered_issuer) = if let Some(issuer) = effective_issuer {
-        let (_, meta) =
-            discover_and_validate_as_metadata(resource, &issuer, false, http_client).await?;
-        (meta, issuer)
-    } else {
-        let probe_manager = build_manager(resource, http_client).map_err(map_auth_error)?;
-        probe_manager
-            .handle_unauthorized(www_auth)
+    for _attempt in 0..2 {
+        // Peek at stored grant outside the lock to determine the issuer for discovery.
+        let initial = store
+            .load_grant()
             .await
-            .map_err(map_auth_error)?;
-        if let Some(prm) = probe_manager.protected_resource_metadata().await {
-            validate_prm_resource(resource, &prm)
-                .map_err(|_| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
+            .map_err(map_auth_error)?
+            .ok_or_else(|| HookError::authentication(AuthErrorCode::InteractionRequired))?;
+
+        if !from_challenge && initial.credentials.has_valid_token() {
+            return Ok(initial);
         }
-        let meta = probe_manager
-            .authorization_metadata()
-            .await
-            .ok_or_else(|| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
-        let issuer = meta.issuer.clone();
-        validate_as_metadata(&issuer, &meta, false)
-            .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-        (meta, issuer)
-    };
-
-    // Resolve confidential PKCE client secret fresh if configured.
-    let resolved_secret = match client_secret_ref {
-        Some(reference) => Some(
-            resolve_secret_ref(reference)
-                .await
-                .map_err(|_| HookError::authentication(AuthErrorCode::CredentialUnavailable))?,
-        ),
-        None => None,
-    };
-    let auth_method = if resolved_secret.is_some() {
-        Some(
-            select_confidential_auth_method(&discovered_meta)
-                .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?,
-        )
-    } else {
-        None
-    };
-
-    // Acquire the shared refresh lock for recheck + exchange + commit.
-    let _lock = storage
-        .lock_refresh()
-        .await
-        .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?;
-
-    let current = store
-        .load_grant()
-        .await
-        .map_err(map_auth_error)?
-        .ok_or_else(|| HookError::authentication(AuthErrorCode::InteractionRequired))?;
-
-    // If a valid token is already stored and wasn't the rejected generation, reuse it.
-    if current.credentials.has_valid_token() {
-        if !from_challenge {
-            return Ok(current);
-        }
-        match rejected_attempt_id {
-            None => return Ok(current),
-            Some(rejected) if current.generation != rejected => return Ok(current),
-            Some(_) => {}
-        }
-    }
-
-    if current.credentials.refresh_token.is_none() {
-        // Retire the rejected access token if this was a matching 401.
         if from_challenge
-            && rejected_attempt_id == Some(current.generation.as_str())
-            && current.credentials.access_token.is_some()
+            && initial.credentials.has_valid_token()
+            && let Some(rejected) = rejected_attempt_id
+            && initial.generation != rejected
         {
-            let mut retired = current.credentials.clone();
-            retired.access_token = None;
-            retired.expires_at = None;
-            let _ = store
-                .save_grant_unlocked(StoredHookGrant::new(retired), false)
-                .await;
+            return Ok(initial);
         }
-        return Err(HookError::authentication(
-            AuthErrorCode::InteractionRequired,
-        ));
-    }
 
-    // Stage the refresh using InMemoryCredentialStore with the current credentials
-    // (injecting the freshly resolved confidential secret if configured).
-    let mut staged_creds = current.credentials.clone();
-    if let Some(secret) = &resolved_secret {
-        staged_creds.client_secret = Some(secret.to_string());
-    }
-    let staged_store = Arc::new(InMemoryCredentialStore::with_credentials(staged_creds));
-    let mut manager = build_manager(resource, http_client)
-        .map_err(map_auth_error)?
-        .with_credential_store(staged_store);
-    if let Some(secret) = &resolved_secret {
-        manager = manager
-            .with_client_credentials(&current.credentials.client_id, Some(secret.to_string()));
-    }
-    let meta = manager
-        .discover_metadata(Some(&discovered_issuer))
-        .await
-        .map_err(map_auth_error)?;
-    validate_as_metadata(&discovered_issuer, &meta, false)
-        .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-    if let Some(method) = auth_method {
-        let client_meta = ClientMetadata {
-            client_id: Some(current.credentials.client_id.clone()),
-            client_secret: resolved_secret.as_ref().map(|s| s.to_string()),
-            token_endpoint_auth_method: Some(method.to_owned()),
-            ..ClientMetadata::default()
-        };
-        manager
-            .register_client(client_meta)
-            .await
-            .map_err(map_auth_error)?;
-    }
+        let effective_issuer = initial
+            .credentials
+            .issuer
+            .as_deref()
+            .or(issuer_hint)
+            .map(str::to_owned);
 
-    match manager.refresh_token().await {
-        Ok(mut refreshed) => {
-            // Never persist a secret that came from a local `clientSecretRef`.
-            if client_secret_ref.is_some() {
-                refreshed.client_secret = None;
-            }
-            let grant = StoredHookGrant::new(refreshed);
-            store
-                .save_grant_unlocked(grant.clone(), false)
+        // Discover and validate AS metadata OUTSIDE the shared refresh lock.
+        let (discovered_meta, discovered_issuer) = if let Some(issuer) = effective_issuer {
+            let (_, meta) =
+                discover_and_validate_as_metadata(resource, &issuer, false, http_client).await?;
+            (meta, issuer)
+        } else {
+            let probe_manager = build_manager(resource, http_client).map_err(map_auth_error)?;
+            probe_manager
+                .handle_unauthorized(www_auth)
                 .await
                 .map_err(map_auth_error)?;
-            Ok(grant)
+            if let Some(prm) = probe_manager.protected_resource_metadata().await {
+                validate_prm_resource(resource, &prm)
+                    .map_err(|_| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
+            }
+            let meta = probe_manager
+                .authorization_metadata()
+                .await
+                .ok_or_else(|| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
+            let issuer = meta.issuer.clone();
+            validate_as_metadata(&issuer, &meta, false)
+                .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
+            (meta, issuer)
+        };
+
+        // Resolve confidential PKCE client secret fresh if configured.
+        let resolved_secret =
+            match client_secret_ref {
+                Some(reference) => Some(resolve_secret_ref(reference).await.map_err(|_| {
+                    HookError::authentication(AuthErrorCode::CredentialUnavailable)
+                })?),
+                None => None,
+            };
+        let auth_method = if resolved_secret.is_some() {
+            Some(
+                select_confidential_auth_method(&discovered_meta)
+                    .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?,
+            )
+        } else {
+            None
+        };
+
+        // Acquire the shared refresh lock for recheck + exchange + commit.
+        let _lock = storage
+            .lock_refresh()
+            .await
+            .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?;
+
+        let current = store
+            .load_grant()
+            .await
+            .map_err(map_auth_error)?
+            .ok_or_else(|| HookError::authentication(AuthErrorCode::InteractionRequired))?;
+
+        // If a valid token is already stored and wasn't the rejected generation, reuse it.
+        if current.credentials.has_valid_token() {
+            if !from_challenge {
+                return Ok(current);
+            }
+            match rejected_attempt_id {
+                None => return Ok(current),
+                Some(rejected) if current.generation != rejected => return Ok(current),
+                Some(_) => {}
+            }
         }
-        Err(error) => {
-            // Retire the rejected access token while preserving refresh material so
-            // subsequent requests don't keep replaying the rejected unexpired token.
+
+        // If a concurrent re-login replaced the grant with a different issuer
+        // while we were discovering metadata outside the lock, drop the lock
+        // and restart discovery for the replacement grant's issuer so we never
+        // send the replacement refresh token or client secret to the old issuer.
+        if current.generation != initial.generation
+            && current.credentials.issuer.as_deref() != Some(discovered_issuer.as_str())
+        {
+            drop(_lock);
+            continue;
+        }
+
+        if current.credentials.refresh_token.is_none() {
+            // Retire the rejected access token if this was a matching 401.
             if from_challenge
                 && rejected_attempt_id == Some(current.generation.as_str())
                 && current.credentials.access_token.is_some()
@@ -968,9 +951,77 @@ async fn refresh_interactive_token(
                     .save_grant_unlocked(StoredHookGrant::new(retired), false)
                     .await;
             }
-            Err(map_auth_error(error))
+            return Err(HookError::authentication(
+                AuthErrorCode::InteractionRequired,
+            ));
         }
+
+        // Stage the refresh using InMemoryCredentialStore with the current credentials
+        // (injecting the freshly resolved confidential secret if configured).
+        let mut staged_creds = current.credentials.clone();
+        if let Some(secret) = &resolved_secret {
+            staged_creds.client_secret = Some(secret.to_string());
+        }
+        let staged_store = Arc::new(InMemoryCredentialStore::with_credentials(staged_creds));
+        let mut manager = build_manager(resource, http_client)
+            .map_err(map_auth_error)?
+            .with_credential_store(staged_store);
+        if let Some(secret) = &resolved_secret {
+            manager = manager
+                .with_client_credentials(&current.credentials.client_id, Some(secret.to_string()));
+        }
+        let meta = manager
+            .discover_metadata(Some(&discovered_issuer))
+            .await
+            .map_err(map_auth_error)?;
+        validate_as_metadata(&discovered_issuer, &meta, false)
+            .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
+        if let Some(method) = auth_method {
+            let client_meta = ClientMetadata {
+                client_id: Some(current.credentials.client_id.clone()),
+                client_secret: resolved_secret.as_ref().map(|s| s.to_string()),
+                token_endpoint_auth_method: Some(method.to_owned()),
+                ..ClientMetadata::default()
+            };
+            manager
+                .register_client(client_meta)
+                .await
+                .map_err(map_auth_error)?;
+        }
+
+        return match manager.refresh_token().await {
+            Ok(mut refreshed) => {
+                // Never persist a secret that came from a local `clientSecretRef`.
+                if client_secret_ref.is_some() {
+                    refreshed.client_secret = None;
+                }
+                let grant = StoredHookGrant::new(refreshed);
+                store
+                    .save_grant_unlocked(grant.clone(), false)
+                    .await
+                    .map_err(map_auth_error)?;
+                Ok(grant)
+            }
+            Err(error) => {
+                // Retire the rejected access token while preserving refresh material so
+                // subsequent requests don't keep replaying the rejected unexpired token.
+                if from_challenge
+                    && rejected_attempt_id == Some(current.generation.as_str())
+                    && current.credentials.access_token.is_some()
+                {
+                    let mut retired = current.credentials.clone();
+                    retired.access_token = None;
+                    retired.expires_at = None;
+                    let _ = store
+                        .save_grant_unlocked(StoredHookGrant::new(retired), false)
+                        .await;
+                }
+                Err(map_auth_error(error))
+            }
+        };
     }
+
+    Err(HookError::authentication(AuthErrorCode::ProviderFailed))
 }
 
 #[derive(Default)]
@@ -2066,13 +2117,18 @@ where
     )?;
     let store = KitCredentialStore::for_hook(storage, hook_id, &identity);
 
-    // Record the existing grant's generation so committing at the end cannot
-    // silently undo a concurrent logout or overwrite a newer sign-in.
+    // Record the existing grant's generation and logout revision so committing
+    // at the end cannot silently undo a concurrent logout (even on first login)
+    // or overwrite a newer sign-in.
     let initial_generation = store
         .load_grant()
         .await
         .map_err(|error| error.to_string())?
         .map(|grant| grant.generation);
+    let initial_logout_rev = store
+        .load_logout_revision()
+        .await
+        .map_err(|error| error.to_string())?;
 
     let effective_http = match http_client {
         Some(client) => client,
@@ -2162,8 +2218,10 @@ where
 
     on_authorize_url(auth_url.url).await?;
 
-    // 5. Wait for loopback callback (validating state & RFC 9207 `iss`) and exchange code.
-    let mut creds = timeout_at(
+    // 5. Wait for loopback callback (validating state & RFC 9207 `iss`), exchange code,
+    //    and hold the callback stream open until the durable commit succeeds so the browser
+    //    never sees "Authentication successful" for a failed or superseded commit.
+    let (mut creds, mut callback_stream) = timeout_at(
         deadline,
         wait_and_exchange(
             &listener,
@@ -2182,15 +2240,25 @@ where
     }
 
     // 6. Commit the completed grant atomically under `storage.lock_refresh()` with
-    //    generation checking and the CLI durability barrier.
-    store
+    //    generation & logout-revision checking and the CLI durability barrier.
+    if let Err(error) = store
         .save_grant_checked(
             StoredHookGrant::new(creds.clone()),
-            Some(initial_generation),
+            Some((initial_generation, initial_logout_rev)),
             true,
         )
         .await
-        .map_err(|error| format!("could not save OAuth credentials: {error}"))?;
+    {
+        respond(
+            &mut callback_stream,
+            false,
+            Some("Sign-in expired, was rejected, or could not be saved."),
+        )
+        .await;
+        return Err(format!("could not save OAuth credentials: {error}"));
+    }
+
+    respond(&mut callback_stream, true, None).await;
 
     let expiry = format_expiry(creds.expires_at);
     Ok(format!(
@@ -2311,18 +2379,22 @@ async fn fetch_iss_parameter_supported(http_client: &reqwest::Client, issuer: &s
     false
 }
 
-/// Probes an AHP HTTP hook endpoint using an AHP JSON-RPC POST request with the
-/// hook's configured non-auth headers, inspecting all `WWW-Authenticate` header
-/// values in field order for a Bearer challenge.
+/// Probes an AHP HTTP hook endpoint using the AHP `hooks/configuration` JSON-RPC
+/// POST request with `params.protocolVersion` and the hook's configured non-auth
+/// headers, inspecting all `WWW-Authenticate` header values in field order.
 async fn probe_www_authenticate(
     url: &str,
     non_auth_headers: &[(String, String)],
     http_client: &reqwest::Client,
 ) -> Option<String> {
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":"configuration-probe","method":"hooks/configuration","params":{{"protocolVersion":"{}"}}}}"#,
+        agenthooksprotocol::PROTOCOL_VERSION
+    );
     let mut request = http_client
         .post(url)
         .header("content-type", "application/json")
-        .body(r#"{"jsonrpc":"2.0","id":1,"method":"ahp/configure","params":{}}"#);
+        .body(body);
     for (name, value) in non_auth_headers {
         if !name.eq_ignore_ascii_case("authorization") {
             request = request.header(name, value);
@@ -2463,7 +2535,7 @@ async fn wait_and_exchange(
     expected_state: &str,
     expected_issuer: &str,
     iss_param_supported: bool,
-) -> Result<StoredCredentials, String> {
+) -> Result<(StoredCredentials, tokio::net::TcpStream), String> {
     loop {
         let (mut stream, _) = listener
             .accept()
@@ -2501,8 +2573,7 @@ async fn wait_and_exchange(
             CallbackOutcome::Code(code) => {
                 match manager.exchange_code_for_token(&code, expected_state).await {
                     Ok(creds) => {
-                        respond(&mut stream, true, None).await;
-                        return Ok(creds);
+                        return Ok((creds, stream));
                     }
                     Err(error) => {
                         respond(
