@@ -757,7 +757,7 @@ mod tests {
         assert!(config.machine().is_none());
         let storage = super::super::CredentialStorage::Memory;
         assert!(
-            super::super::auth::restore("https://mcp.example/mcp", &config, &storage)
+            super::super::auth::restore("https://mcp.example/mcp", &config, &storage, &mut None)
                 .await
                 .unwrap()
                 .is_none()

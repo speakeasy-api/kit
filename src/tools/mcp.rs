@@ -210,6 +210,7 @@ struct ServerRecord {
     catalog_stale: bool,
     catalog_error: Option<String>,
     subscription: Option<Value>,
+    attempted_login: Option<credentials::Lease>,
     status: ServerStatus,
 }
 
@@ -396,6 +397,28 @@ struct PendingRecord {
     url: String,
     fingerprint: Vec<u8>,
     abort: tokio::task::AbortHandle,
+}
+
+impl PendingRecord {
+    async fn response(&self, name: &str) -> Result<Value, ToolError> {
+        let mut response = Map::from_iter([
+            ("server".into(), Value::from(name)),
+            ("status".into(), Value::from("pending")),
+        ]);
+        match self.login.remaining().await {
+            Ok(seconds) => {
+                response.insert("url".into(), Value::from(self.url.clone()));
+                response.insert("expires_in_seconds".into(), Value::from(seconds));
+            }
+            // Browser consent completed while the callback waited for the
+            // operation gate. The URL is spent; publication is still pending.
+            Err(_) if self.login.valid().await.map_err(ToolError::Unavailable)? => {
+                response.insert("connecting".into(), Value::Bool(true));
+            }
+            Err(error) => return Err(ToolError::Unavailable(error)),
+        }
+        Ok(Value::Object(response))
+    }
 }
 
 struct OAuthSession {
@@ -1327,6 +1350,7 @@ fn prepare_server(
                     catalog_stale: false,
                     catalog_error: None,
                     subscription: None,
+                    attempted_login: None,
                     status: ServerStatus::Uninitialized,
                 },
             ))
@@ -1376,6 +1400,7 @@ fn prepare_server(
                     catalog_stale: false,
                     catalog_error: None,
                     subscription: None,
+                    attempted_login: None,
                     status: ServerStatus::Uninitialized,
                 },
             ))
@@ -1662,6 +1687,7 @@ fn prepare_plugin_server(
             catalog_stale: false,
             catalog_error: None,
             subscription: None,
+            attempted_login: None,
             status: ServerStatus::Uninitialized,
         },
     })
@@ -2476,6 +2502,7 @@ impl McpRuntime {
         refresh_remote: bool,
         login: login::Reload,
     ) -> Result<login::Reset, String> {
+        let mut outcome = login::Reset::default();
         loop {
             // Snapshot the published generation, then perform all config reads,
             // downloads, and package resolution without holding runtime locks.
@@ -2570,13 +2597,19 @@ impl McpRuntime {
                 .collect::<BTreeSet<_>>();
 
             let storage = &self.inner.credential_storage;
-            let mut outcome = login::Reset::default();
             let target = if let login::Reload::Reset(name, action) = &login {
                 let (authority, aliases) = login::aliases(&prepared, storage, name)?;
                 changed.extend(aliases.iter().cloned());
                 outcome.affected = aliases;
-                outcome.fingerprint = prepared[name].record.fingerprint.clone();
-                Some((authority, *action))
+                let fingerprint = &prepared[name].record.fingerprint;
+                if outcome.fingerprint.is_none() {
+                    outcome.fingerprint = Some(fingerprint.clone());
+                    Some((authority, *action))
+                } else if outcome.fingerprint.as_ref() != Some(fingerprint) {
+                    return Err("MCP configuration changed after sign-out; retry auth".into());
+                } else {
+                    None
+                }
             } else {
                 if matches!(login, login::Reload::Discover) {
                     changed.extend(self.stale_logins(&prepared).await);
@@ -2587,6 +2620,11 @@ impl McpRuntime {
                 if let Some(server) = prepared.get_mut(name) {
                     server.guard_transport(storage)?;
                 }
+            }
+            // Invalidate the shared login before waiting for admitted requests.
+            // Gate retries must not reset a newer login from another process.
+            if let Some((authority, action)) = target {
+                outcome.claim = login::reset(authority, action).await?;
             }
             let gates = if changed.is_empty() {
                 Vec::new()
@@ -2612,18 +2650,19 @@ impl McpRuntime {
                 drop(operation_guards);
                 let waited = tokio::time::timeout(CONNECT_TIMEOUT, gate.write_owned())
                     .await
-                    .map_err(|_| "timed out waiting for an in-flight MCP operation".to_string())?;
+                    .map_err(|_| {
+                        if outcome.fingerprint.is_some() {
+                            "MCP login invalidated, but local operations are still running; retry auth".to_string()
+                        } else {
+                            "timed out waiting for an in-flight MCP operation".to_string()
+                        }
+                    })?;
                 drop(waited);
                 continue;
             }
             let mut initialization_guard = None;
             if !changed.is_empty() {
                 initialization_guard = Some(self.inner.initialization.lock().await);
-            }
-            // Commit once under the store lock. Retire every local alias under
-            // its operation gate, without keeping the store locked across I/O.
-            if let Some((authority, action)) = target {
-                outcome.claim = login::reset(authority, action).await?;
             }
             // Admission revalidates under the same operation gate. Invalidate
             // queued payloads before the old endpoint is disconnected.
@@ -2673,7 +2712,22 @@ impl McpRuntime {
                 let mut next_servers = servers.clone();
                 let mut retired_workers = Vec::new();
                 for name in &changed {
-                    next_challenges.remove(name);
+                    if let Some(previous) = next_challenges.remove(name)
+                        && let login::Reload::Reset(target, AuthAction::Reauthenticate) = &login
+                        && target == name
+                        && servers.get(name).is_some_and(|old| {
+                            Some(&old.fingerprint) == outcome.fingerprint.as_ref()
+                        })
+                    {
+                        // Keep discovery hints, never the old protected operation.
+                        for key in ["required_scope", "www_authenticate"] {
+                            if let Some(Value::String(value)) = previous.challenge.get(key) {
+                                outcome
+                                    .hints
+                                    .insert(key.into(), Value::String(value.clone()));
+                            }
+                        }
+                    }
                     if let Some(worker) = next_pending.remove(name) {
                         retired_workers.push(worker);
                     }
@@ -2795,14 +2849,16 @@ impl McpRuntime {
         let restores = futures_util::future::join_all(records.iter().map(|(name, record)| {
             let credential_storage = self.inner.credential_storage.clone();
             async move {
+                let mut attempted = None;
                 let restore = match record.url.as_deref() {
                     Some(resource_url) if !record.static_authorization => {
                         let oauth = record.oauth.clone().unwrap_or_default();
-                        Some(auth::restore(resource_url, &oauth, &credential_storage).await)
+                        auth::restore(resource_url, &oauth, &credential_storage, &mut attempted)
+                            .await
                     }
-                    _ => None,
+                    _ => Ok(None),
                 };
-                (name.clone(), restore)
+                (name.clone(), attempted, restore)
             }
         }))
         .await;
@@ -2810,14 +2866,18 @@ impl McpRuntime {
         let mut connectable = Vec::new();
         let mut restored = BTreeMap::new();
         let mut failures = Vec::new();
-        for (name, restore) in restores {
+        let mut attempted_logins = BTreeMap::new();
+        for (name, attempted, restore) in restores {
+            if let Some(attempted) = attempted {
+                attempted_logins.insert(name.clone(), attempted);
+            }
             match restore {
-                None | Some(Ok(None)) => connectable.push(name),
-                Some(Ok(Some(login))) => {
+                Ok(None) => connectable.push(name),
+                Ok(Some(login)) => {
                     restored.insert(name.clone(), login);
                     connectable.push(name);
                 }
-                Some(Err(error)) => failures.push((name, error)),
+                Err(error) => failures.push((name, error)),
             }
         }
 
@@ -2916,6 +2976,19 @@ impl McpRuntime {
                 } else {
                     None
                 };
+                // Reload holds the initialization lock when replacing a registration.
+                // Set the attempted generation before publishing an initialized status;
+                // discovery does not reconcile registrations that are still initializing.
+                {
+                    let mut servers = self.inner.servers.write().await;
+                    let current = servers
+                        .get_mut(&name)
+                        .filter(|current| current.fingerprint == record.fingerprint)
+                        .ok_or_else(|| {
+                            "MCP configuration changed during initialization".to_string()
+                        })?;
+                    current.attempted_login = attempted_logins.remove(&name);
+                }
                 let expected = expected_owners.get(&name).and_then(Option::as_ref);
                 self.commit_auth_state(
                     &name,
@@ -3027,23 +3100,6 @@ impl McpRuntime {
                 ("affected_servers".into(), Value::from(outcome.affected)),
             ])));
         }
-        // A definitive refresh rejection leaves the saved grant in place but
-        // produces no live session. Remember which login we are about to try so
-        // that its challenge cannot replace a concurrent successful sign-in.
-        let restoring = self
-            .inner
-            .servers
-            .read()
-            .await
-            .get(name)
-            .filter(|record| {
-                matches!(record.status, ServerStatus::Uninitialized) && outcome.claim.is_none()
-            })
-            .and_then(|record| record.authority(&self.inner.credential_storage));
-        let attempted = match restoring {
-            Some(authority) => authority.active().await.map_err(ToolError::Unavailable)?,
-            None => None,
-        };
         self.initialize_uninitialized()
             .await
             .map_err(ToolError::Unavailable)?;
@@ -3074,17 +3130,7 @@ impl McpRuntime {
                     .check_usable()
                     .map_err(|error| ToolError::Unavailable(error.to_string()))?;
             }
-            let remaining = pending
-                .login
-                .remaining()
-                .await
-                .map_err(ToolError::Unavailable)?;
-            return Ok(Value::Object(Map::from_iter([
-                ("server".into(), Value::from(name.to_owned())),
-                ("status".into(), Value::from("pending")),
-                ("url".into(), Value::from(pending.url.clone())),
-                ("expires_in_seconds".into(), Value::from(remaining)),
-            ])));
+            return pending.response(name).await;
         }
         let record = self
             .inner
@@ -3097,7 +3143,7 @@ impl McpRuntime {
         let (resource_url, oauth) = record
             .interactive_oauth(name)
             .map_err(ToolError::InvalidInput)?;
-        if outcome.claim.is_some() && outcome.fingerprint != record.fingerprint {
+        if outcome.claim.is_some() && outcome.fingerprint.as_ref() != Some(&record.fingerprint) {
             return Err(ToolError::Unavailable(
                 "MCP configuration changed; retry sign-in".into(),
             ));
@@ -3110,7 +3156,7 @@ impl McpRuntime {
             return Ok(login::external_pending(name, seconds));
         }
         let challenge = { self.inner.challenges.lock().await.get(name).cloned() };
-        let request = match challenge {
+        let mut request = match challenge {
             Some(request) => request,
             None if action == AuthAction::Reauthenticate => connect_auth_request(name),
             None => {
@@ -3159,6 +3205,9 @@ impl McpRuntime {
                 }
             }
         };
+        for (key, value) in outcome.hints {
+            request.challenge.entry(key).or_insert(value);
+        }
         self.commit_auth_state(
             name,
             &record.fingerprint,
@@ -3249,7 +3298,7 @@ impl McpRuntime {
                     expected_owner
                         .as_ref()
                         .and_then(|owner| owner.login.as_ref())
-                        .or(attempted.as_ref()),
+                        .or(record.attempted_login.as_ref()),
                 ))
                 .await
                 .map_err(ToolError::Unavailable)?
@@ -3859,7 +3908,7 @@ impl AuthTool {
             runtime,
             spec: ToolSpec::new(
                 ToolName::new("auth"),
-                "Manage a remote MCP login by exact server name. authenticate (default) reuses a login; reauthenticate replaces it with a fresh browser sign-in; clear signs out without opening a browser. Both reset actions apply to all aliases sharing that login. Return any URL to the user. Pending without a URL means another session owns the flow. Browser completion notifies the originating session.",
+                "Manage a remote MCP login by exact server name. authenticate (default) reuses a login; reauthenticate replaces it with a fresh browser sign-in; clear signs out without opening a browser. Both reset actions apply to all aliases sharing that login. Return any URL to the user. For pending without a URL, connecting means wait for connection; owned_by_current_runtime=false means finish sign-in in the other session. Browser completion notifies the originating session.",
                 Value::Object(Map::from_iter([
                     ("type".into(), Value::from("object")),
                     (
@@ -5126,6 +5175,7 @@ mod tests {
             catalog_stale: false,
             catalog_error: None,
             subscription: None,
+            attempted_login: None,
             status: ServerStatus::Connected,
         }
     }
@@ -7338,6 +7388,7 @@ mod tests {
             catalog_stale: false,
             catalog_error: None,
             subscription: None,
+            attempted_login: None,
             status,
         }
     }

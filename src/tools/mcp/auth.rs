@@ -200,6 +200,7 @@ pub(super) async fn restore(
     resource_url: &str,
     config: &Config,
     credential_storage: &CredentialStorage,
+    attempted: &mut Option<Lease>,
 ) -> Result<Option<(String, AuthorizationManager, Option<Lease>)>, String> {
     if config.workload().is_some() {
         // Workload acquisition belongs to the HTTP client, never the credential store.
@@ -211,22 +212,29 @@ pub(super) async fn restore(
             .map(|(token, manager)| Some((token, manager, None)));
     }
     let authority = authority(resource_url, config, credential_storage)?;
-    let Some(lease) = authority.active().await? else {
-        return Ok(None);
-    };
-    let mut manager = AuthorizationManager::new(resource_url)
-        .await
-        .map_err(|error| format!("OAuth setup failed: {error}"))?;
-    manager.set_credential_store(lease.clone());
+    // Record the generation even if the issuer refuses the grant. Only the
+    // SDK can retire it during restore, while this refresh lock is held.
     let result = credentials::with_refresh_lock(credential_storage, async {
+        *attempted = authority.active().await.map_err(AuthError::InternalError)?;
+        let Some(lease) = attempted.clone() else {
+            return Ok(None);
+        };
+        let mut manager = AuthorizationManager::new(resource_url).await?;
+        manager.set_credential_store(lease.clone());
         if !manager.initialize_from_store().await? {
+            // A changed issuer can clear a nonportable client registration.
+            *attempted = authority
+                .snapshot()
+                .await
+                .map_err(AuthError::InternalError)?;
             return Ok(None);
         }
-        manager.get_access_token().await.map(Some)
+        let token = manager.get_access_token().await?;
+        Ok(Some((token, manager, Some(lease))))
     })
     .await;
     match result {
-        Ok(Some(token)) => Ok(Some((token, manager, Some(lease)))),
+        Ok(Some(login)) => Ok(Some(login)),
         Ok(None) | Err(AuthError::AuthorizationRequired | AuthError::TokenRefreshRejected(_)) => {
             Ok(None)
         }
@@ -742,7 +750,7 @@ mod tests {
                 serde_json::to_vec(&refresh_credentials("old-access", "old-refresh", 0)).unwrap();
             entry.save(&original).unwrap();
 
-            let result = restore(&resource, &config, &storage).await;
+            let result = restore(&resource, &config, &storage, &mut None).await;
             server.await.unwrap();
             if reauthorize {
                 assert!(matches!(result, Ok(None)), "{status}: {body}");

@@ -41,7 +41,7 @@ struct SkillsFixture {
 }
 
 pub(crate) struct Peer {
-    url: String,
+    pub(super) url: String,
     state: Arc<Mutex<PeerState>>,
     notifications: broadcast::Sender<String>,
     connected: Arc<Notify>,
@@ -175,6 +175,11 @@ async fn serve(
     let path = header.split_whitespace().nth(1).unwrap();
     let origin = format!("http://{}", stream.local_addr().unwrap());
     let metadata = match path {
+        // Public initialization does not advertise a 401 challenge. Allow
+        // restore to discover its issuer through the standard resource URL.
+        "/.well-known/oauth-protected-resource/mcp" => Some(json!({
+            "resource":format!("{origin}/mcp"), "authorization_servers":[origin]
+        })),
         "/resource-metadata" => Some(json!({
             "resource":format!("{origin}/private"), "authorization_servers":[origin]
         })),
@@ -772,11 +777,28 @@ async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
             .await
             .unwrap();
         assert_eq!(pending["status"], "pending");
+        if action == "reauthenticate" {
+            let url = url::Url::parse(pending["url"].as_str().unwrap()).unwrap();
+            assert!(url.query_pairs().any(|(key, value)| {
+                key == "scope"
+                    && value
+                        .split_whitespace()
+                        .any(|scope| scope == "projects.read")
+            }));
+        }
+        let registration = runtime.inner.pending.lock().await[name].clone();
+        let gate = runtime.operation_gate(name).await;
+        let busy = gate.read().await;
         reqwest::get(callback(&pending))
             .await
             .unwrap()
             .error_for_status()
             .unwrap();
+        assert_eq!(
+            registration.response(name).await.unwrap(),
+            json!({"server":name,"status":"pending","connecting":true})
+        );
+        drop(busy);
         eventually(async || {
             matches!(
                 runtime.inner.servers.read().await[name].status,
@@ -795,6 +817,16 @@ async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
             .unwrap()["status"],
         "authenticated"
     );
+    let mut protected = connect_auth_request("remote");
+    protected
+        .challenge
+        .insert("required_scope".into(), json!("projects.read"));
+    runtime
+        .inner
+        .challenges
+        .lock()
+        .await
+        .insert("remote".into(), protected);
     login("remote", "reauthenticate").await;
     assert!(!old.login.as_ref().unwrap().valid().await.unwrap());
     runtime.search("mcp").await.unwrap();
@@ -827,8 +859,16 @@ async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
     std::fs::remove_file(&store).unwrap();
     std::fs::rename(&backup, &store).unwrap();
 
+    // An admitted alias operation can finish, but cannot delay sign-out in
+    // another process. Release its gate only after the shared grant is gone.
+    let gate = runtime.operation_gate("alias").await;
+    let busy = gate.read().await;
+    let (cleared, ()) = tokio::join!(invoke_discovery(&auth, clear.clone()), async {
+        eventually(async || !current.login.as_ref().unwrap().valid().await.unwrap()).await;
+        drop(busy);
+    });
     assert_eq!(
-        invoke_discovery(&auth, clear.clone()).await.unwrap(),
+        cleared.unwrap(),
         json!({"server":"remote","status":"cleared","affected_servers":["alias", "remote"]})
     );
     assert!(

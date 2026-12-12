@@ -94,7 +94,10 @@ enum Response {
 }
 
 impl Client {
-    pub(super) fn new(config: &StreamableHttpTransportConfig) -> Result<Self, String> {
+    pub(super) fn new(
+        config: &StreamableHttpTransportConfig,
+        allow_custom_host: bool,
+    ) -> Result<Self, String> {
         let url = url::Url::parse(&config.url).map_err(|_| "invalid MCP Events endpoint")?;
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -122,7 +125,8 @@ impl Client {
             .iter()
             .filter(|(name, _)| {
                 !reserved_header(name)
-                    && !(config.http_client.is_some() && (*name == AUTHORIZATION || *name == HOST))
+                    && !(config.http_client.is_some()
+                        && (*name == AUTHORIZATION || (*name == HOST && !allow_custom_host)))
             })
             .cloned()
             .collect();

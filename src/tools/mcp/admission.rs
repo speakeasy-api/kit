@@ -12,7 +12,7 @@ use reqwest::{
     redirect::Policy,
 };
 use rmcp::transport::streamable_http_client::{
-    StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
+    InsufficientScopeError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
 
 use super::credentials::{Authority, Lease};
@@ -100,9 +100,12 @@ impl Client {
             .and_then(|tagged| tagged.split_once(':'))
             .filter(|(generation, token)| !generation.is_empty() && !token.is_empty())
             .ok_or_else(denied)?;
-        match self.authority.active().await {
+        match self.authority.snapshot().await {
             Ok(Some(lease)) if lease.generation() == generation => Ok(Some(token.to_owned())),
-            _ => Err(denied()),
+            Ok(_) => Err(denied()),
+            Err(_) => Err(Error::Io(io::Error::other(
+                "could not check the current MCP login in credential storage",
+            ))),
         }
     }
 }
@@ -144,7 +147,18 @@ impl McpHttpClient for Client {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<McpSseStream, Error> {
-        let bearer = self.admit(auth_header).await?;
+        let bearer = self.admit(auth_header).await.map_err(|error| match error {
+            // rmcp retries I/O failures on SSE reconnect. Its scope error is
+            // terminal and carries no upgrade scope, so this login is never retried.
+            Error::Io(ref cause)
+                if cause
+                    .get_ref()
+                    .is_some_and(|cause| cause.is::<StaleLogin>()) =>
+            {
+                Error::InsufficientScope(InsufficientScopeError::new(StaleLogin.to_string(), None))
+            }
+            error => error,
+        })?;
         self.http
             .get_stream(uri, session_id, last_event_id, bearer, custom_headers)
             .await
@@ -244,18 +258,23 @@ mod tests {
                 .await
                 .is_ok()
         );
-        assert!(
-            client
-                .post_message(
-                    uri.clone(),
-                    message(),
-                    Some(session.clone()),
-                    snapshot.clone(),
-                    headers.clone()
-                )
-                .await
-                .is_ok()
-        );
+        // Issuer refresh holds this store-wide lock over network I/O.
+        // Admission must still reach the MCP server while the lock is held.
+        let refresh = storage.lock_refresh().await.unwrap();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            client.post_message(
+                uri.clone(),
+                message(),
+                Some(session.clone()),
+                snapshot.clone(),
+                headers.clone(),
+            ),
+        )
+        .await
+        .expect("admission must not wait for issuer refresh")
+        .unwrap();
+        drop(refresh);
         let mut stream = client
             .get_stream(
                 uri.clone(),
@@ -298,19 +317,18 @@ mod tests {
                 .unwrap(),
         );
         complete_login(&other, "access:two").await;
-        assert_denied(
-            client
-                .get_stream(
-                    uri.clone(),
-                    Some(session.clone()),
-                    None,
-                    snapshot.clone(),
-                    headers.clone(),
-                )
-                .await
-                .err()
-                .unwrap(),
-        );
+        let resume = client
+            .get_stream(
+                uri.clone(),
+                Some(session.clone()),
+                Some("previous".into()),
+                snapshot.clone(),
+                headers.clone(),
+            )
+            .await;
+        assert!(matches!(resume, Err(Error::InsufficientScope(error))
+            if error.www_authenticate_header == StaleLogin.to_string()
+                && error.required_scope.is_none()));
         assert_denied(
             client
                 .delete_session(uri.clone(), session, snapshot, headers.clone())

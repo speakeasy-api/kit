@@ -25,15 +25,43 @@ enum Record {
     Active {
         generation: String,
         credentials: Box<StoredCredentials>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upgrade: Option<PendingUpgrade>,
     },
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingUpgrade {
+    generation: String,
+    expires_at_ms: u64,
+}
+
 impl Record {
+    fn pending(&self) -> Option<(&str, u64)> {
+        match self {
+            Self::Pending {
+                generation,
+                expires_at_ms,
+            }
+            | Self::Active {
+                upgrade:
+                    Some(PendingUpgrade {
+                        generation,
+                        expires_at_ms,
+                    }),
+                ..
+            } => Some((generation, *expires_at_ms)),
+            Self::SignedOut | Self::Active { upgrade: None, .. } => None,
+        }
+    }
+
     fn into_active(self, expected: &str) -> Option<StoredCredentials> {
         match self {
             Self::Active {
                 generation,
                 credentials,
+                ..
             } if generation == expected => Some(*credentials),
             _ => None,
         }
@@ -105,7 +133,8 @@ impl Authority {
     pub(crate) async fn clear(&self) -> Result<(), String> {
         self.run(|authority| {
             authority.write(&Record::SignedOut)?;
-            authority.remove_legacy()
+            authority.cleanup_legacy();
+            Ok(())
         })
         .await
     }
@@ -117,21 +146,26 @@ impl Authority {
         };
         self.run(move |authority| {
             let now = epoch_millis()?;
-            if !force {
-                match authority.read()? {
-                    Record::Pending { expires_at_ms, .. } if expires_at_ms > now => {
-                        return Ok(Claim::Pending((expires_at_ms - now).div_ceil(1_000)));
-                    }
-                    Record::Active { generation, .. }
-                        if Some(generation.as_str()) == expected.as_deref() => {}
-                    Record::SignedOut | Record::Pending { .. } if expected.is_none() => {}
-                    _ => {
-                        return Err(
-                            "MCP login changed during authentication; rediscover the server".into(),
-                        );
-                    }
+            let mut current = if force {
+                Record::SignedOut
+            } else {
+                let current = authority.read()?;
+                if let Some((_, expires_at_ms)) = current.pending()
+                    && let Some(seconds) = remaining_seconds(expires_at_ms, now)
+                {
+                    return Ok(Claim::Pending(seconds));
                 }
-            }
+                let active_generation = match &current {
+                    Record::Active { generation, .. } => Some(generation.as_str()),
+                    Record::SignedOut | Record::Pending { .. } => None,
+                };
+                if active_generation != expected.as_deref() {
+                    return Err(
+                        "MCP login changed during authentication; rediscover the server".into(),
+                    );
+                }
+                current
+            };
             let generation = new_generation()?;
             let expires_at_ms = now.saturating_add(super::auth::FLOW_TIMEOUT.as_secs() * 1_000);
             // Return the guard from the blocking task itself: if the waiter
@@ -140,12 +174,20 @@ impl Authority {
                 authority: Arc::new(authority.clone()),
                 generation,
             });
-            authority.write(&Record::Pending {
-                generation: claim.generation.clone(),
-                expires_at_ms,
-            })?;
+            if let Record::Active { upgrade, .. } = &mut current {
+                *upgrade = Some(PendingUpgrade {
+                    generation: claim.generation.clone(),
+                    expires_at_ms,
+                });
+            } else {
+                current = Record::Pending {
+                    generation: claim.generation.clone(),
+                    expires_at_ms,
+                };
+            }
+            authority.write(&current)?;
             if force {
-                authority.remove_legacy()?;
+                authority.cleanup_legacy();
             }
             Ok(Claim::Owned(claim))
         })
@@ -154,28 +196,38 @@ impl Authority {
 
     pub(crate) async fn pending(&self) -> Result<Option<(String, u64)>, String> {
         self.run(|authority| {
-            let Record::Pending {
-                generation,
-                expires_at_ms,
-            } = authority.read()?
-            else {
+            let record = authority.read()?;
+            let Some((generation, expires_at_ms)) = record.pending() else {
                 return Ok(None);
             };
             Ok(remaining_seconds(expires_at_ms, epoch_millis()?)
-                .map(|seconds| (generation, seconds)))
+                .map(|seconds| (generation.to_owned(), seconds)))
         })
         .await
     }
 
     pub(crate) async fn active(&self) -> Result<Option<Lease>, String> {
-        self.run(|authority| match authority.read()? {
-            Record::Active { generation, .. } => Ok(Some(Lease {
-                authority: Arc::new(authority.clone()),
+        self.run(|authority| Ok(authority.lease(authority.read()?)))
+            .await
+    }
+
+    // Admission checks one complete record without waiting for issuer I/O or
+    // migrating a legacy entry. Only the locked path may mutate credentials.
+    pub(crate) async fn snapshot(&self) -> Result<Option<Lease>, String> {
+        let authority = self.clone();
+        tokio::task::spawn_blocking(move || Ok(authority.lease(authority.read_for_lease()?)))
+            .await
+            .map_err(|error| format!("credential storage task failed: {error}"))?
+    }
+
+    fn lease(&self, record: Record) -> Option<Lease> {
+        match record {
+            Record::Active { generation, .. } => Some(Lease {
+                authority: Arc::new(self.clone()),
                 generation,
-            })),
-            Record::SignedOut | Record::Pending { .. } => Ok(None),
-        })
-        .await
+            }),
+            Record::SignedOut | Record::Pending { .. } => None,
+        }
     }
 
     // Every read/modify/write (including migration and SDK callbacks) uses the
@@ -215,9 +267,10 @@ impl Authority {
         let record = Record::Active {
             generation: new_generation()?,
             credentials,
+            upgrade: None,
         };
         self.write(&record)?;
-        self.remove_legacy()?;
+        self.cleanup_legacy();
         Ok(record)
     }
 
@@ -254,19 +307,29 @@ impl Authority {
     }
 
     fn write(&self, record: &Record) -> Result<(), String> {
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(record)
-                .map_err(|error| format!("could not encode OAuth credentials: {error}"))?,
-        );
-        self.current
-            .save(&bytes)
-            .map_err(|error| error.to_string())?;
+        self.save(record)?;
         if self.storage.is_persistent() {
             self.current
                 .require_disk()
                 .map_err(|error| error.to_string())?;
         }
         Ok(())
+    }
+
+    // State transitions need disk durability. Same-generation SDK saves
+    // can accept a token rotation kept in the guarded recovery buffer.
+    fn save(&self, record: &Record) -> Result<(), String> {
+        let bytes = Zeroizing::new(
+            serde_json::to_vec(record)
+                .map_err(|error| format!("could not encode OAuth credentials: {error}"))?,
+        );
+        self.current.save(&bytes).map_err(|error| error.to_string())
+    }
+
+    fn cleanup_legacy(&self) {
+        if let Err(error) = self.remove_legacy() {
+            tracing::warn!(%error, "could not remove obsolete MCP OAuth credentials");
+        }
     }
 
     fn remove_legacy(&self) -> Result<(), String> {
@@ -315,36 +378,43 @@ impl Lease {
     }
 
     pub(crate) async fn valid(&self) -> Result<bool, String> {
-        let expected = self.generation.clone();
-        self.authority
-            .run(move |authority| Ok(authority.read_for_lease()?.into_active(&expected).is_some()))
-            .await
+        Ok(self
+            .authority
+            .snapshot()
+            .await?
+            .is_some_and(|lease| lease.generation == self.generation))
     }
 
     pub(crate) async fn abandon(&self) -> Result<(), String> {
         let expected = self.generation.clone();
-        self.authority.run(move |authority| {
-            if matches!(authority.read_for_lease()?, Record::Pending { generation, .. } if generation == expected) {
-                authority.write(&Record::SignedOut)?;
-            }
-            Ok(())
-        }).await
+        self.authority
+            .run(move |authority| {
+                let mut record = authority.read_for_lease()?;
+                if record.pending().is_some_and(|(id, _)| id == expected) {
+                    if let Record::Active { upgrade, .. } = &mut record {
+                        *upgrade = None;
+                    } else {
+                        record = Record::SignedOut;
+                    }
+                    authority.write(&record)?;
+                }
+                Ok(())
+            })
+            .await
     }
 
     pub(crate) async fn commit(&self, credentials: StoredCredentials) -> Result<(), String> {
         let expected = self.generation.clone();
         self.authority
             .run(move |authority| {
-                if let Record::Pending {
-                    generation,
-                    expires_at_ms,
-                } = authority.read_for_lease()?
+                if let Some((generation, expires_at_ms)) = authority.read_for_lease()?.pending()
                     && generation == expected
                     && expires_at_ms > epoch_millis()?
                 {
                     return authority.write(&Record::Active {
-                        generation,
+                        generation: expected,
                         credentials: Box::new(credentials),
+                        upgrade: None,
                     });
                 }
                 Err("MCP authorization claim expired or was replaced".into())
@@ -365,13 +435,25 @@ impl CredentialStore for Lease {
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
         let expected = self.generation.clone();
-        let saved = self.authority.run(move |authority| {
-            if matches!(authority.read_for_lease()?, Record::Active { generation, .. } if generation == expected) {
-                authority.write(&Record::Active { generation: expected, credentials: Box::new(credentials) })?;
-                return Ok(true);
-            }
-            Ok(false)
-        }).await.map_err(AuthError::InternalError)?;
+        let saved = self
+            .authority
+            .run(move |authority| {
+                let mut record = authority.read_for_lease()?;
+                if let Record::Active {
+                    generation,
+                    credentials: active,
+                    ..
+                } = &mut record
+                    && *generation == expected
+                {
+                    **active = credentials;
+                    authority.save(&record)?;
+                    return Ok(true);
+                }
+                Ok(false)
+            })
+            .await
+            .map_err(AuthError::InternalError)?;
         if saved {
             Ok(())
         } else {
@@ -381,12 +463,33 @@ impl CredentialStore for Lease {
 
     async fn clear(&self) -> Result<(), AuthError> {
         let expected = self.generation.clone();
-        self.authority.run(move |authority| {
-            if matches!(authority.read_for_lease()?, Record::Active { generation, .. } if generation == expected) {
-                authority.write(&Record::SignedOut)?;
-            }
-            Ok(())
-        }).await.map_err(AuthError::InternalError)
+        self.authority
+            .run(move |authority| {
+                if let Record::Active {
+                    generation,
+                    upgrade,
+                    ..
+                } = authority.read_for_lease()?
+                    && generation == expected
+                {
+                    // SDK clear retires its grant (e.g. on issuer mismatch),
+                    // but does not cancel a browser claim owned separately.
+                    let record = match upgrade {
+                        Some(PendingUpgrade {
+                            generation,
+                            expires_at_ms,
+                        }) => Record::Pending {
+                            generation,
+                            expires_at_ms,
+                        },
+                        None => Record::SignedOut,
+                    };
+                    authority.write(&record)?;
+                }
+                Ok(())
+            })
+            .await
+            .map_err(AuthError::InternalError)
     }
 }
 

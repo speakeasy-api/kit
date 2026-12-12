@@ -380,7 +380,10 @@ Ask the agent to re-authenticate or clear authentication for the exact server na
 
 Both actions cancel any pending sign-in for the same login and keep the server configuration. Server names that share the URL, OAuth client settings, scopes, registration mode and credential store share one login. `affected_servers` lists the local names that Kit disconnects. Other Kit processes that use the same store reject the old login before their next authenticated request. Requests already in progress can finish. Run `tool_search` again after a change of account.
 
-If `auth` returns `pending` without a URL, another session owns the sign-in. Finish there, wait for expiry, or use `reauthenticate` to replace it. Only the current sign-in link can save credentials.
+If `auth` returns `pending` without a URL, check these fields:
+
+- `connecting: true`: Browser sign-in succeeded. Wait for Kit to connect, then run `tool_search` again.
+- `owned_by_current_runtime: false`: Another session owns the sign-in. Finish there, wait for expiry, or use `reauthenticate` to replace it. Only the current sign-in link can save credentials.
 
 These actions apply to interactive OAuth, not static tokens or machine credentials. Clearing local credentials does not revoke the provider’s grant or sign you out of your browser. If the browser selects the same account automatically, open the sign-in URL in a different browser profile.
 

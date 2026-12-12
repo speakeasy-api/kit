@@ -155,16 +155,16 @@ impl McpRuntime {
 
     async fn event_client(&self, server: &str) -> Result<Endpoint, ToolError> {
         self.ensure_healthy().map_err(unavailable)?;
-        if !self
-            .inner
-            .servers
-            .read()
-            .await
-            .get(server)
-            .is_some_and(|r| matches!(r.status, ServerStatus::Connected))
-        {
-            return Err(unavailable("MCP server is not connected"));
-        }
+        let allow_custom_host = {
+            let servers = self.inner.servers.read().await;
+            let record = servers
+                .get(server)
+                .filter(|record| matches!(record.status, ServerStatus::Connected))
+                .ok_or_else(|| unavailable("MCP server is not connected"))?;
+            // The interactive admission client preserves ordinary HTTP routing.
+            // Workload clients still must not receive a configured Host override.
+            record.interactive_oauth(server).is_ok()
+        };
         let (conn, mut config) = {
             let manager = self.inner.manager.lock().await;
             let handle = manager
@@ -197,7 +197,7 @@ impl McpRuntime {
         };
         Ok(Endpoint {
             bearer,
-            client: Client::new(&config).map_err(unavailable)?,
+            client: Client::new(&config, allow_custom_host).map_err(unavailable)?,
             connection: Arc::downgrade(&conn),
             owner: session,
             epoch: conn.connection_epoch(),

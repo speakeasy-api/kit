@@ -23,6 +23,17 @@ async fn owned(authority: &Authority, force: bool) -> BrowserClaim {
     }
 }
 
+async fn upgrade(authority: &Authority, active: &Lease) -> BrowserClaim {
+    let Claim::Owned(claim) = authority
+        .claim(Intent::Challenge(Some(active)))
+        .await
+        .unwrap()
+    else {
+        panic!("expected to own the scope upgrade");
+    };
+    claim
+}
+
 #[tokio::test]
 async fn migrates_plain_current_or_legacy_once_and_masks_old_credentials_after_sign_out() {
     for plain_current in [false, true] {
@@ -42,6 +53,8 @@ async fn migrates_plain_current_or_legacy_once_and_masks_old_credentials_after_s
                 .save(&serde_json::to_vec(&credentials("current")).unwrap())
                 .unwrap();
         }
+        assert!(authority.snapshot().await.unwrap().is_none());
+        assert_eq!(legacy.load().unwrap().unwrap().as_slice(), old);
         let active = authority.active().await.unwrap().unwrap();
         let expected = if plain_current { "current" } else { "old" };
         assert_eq!(active.load().await.unwrap().unwrap().client_id, expected);
@@ -79,6 +92,7 @@ async fn current_discriminator_cannot_fall_back_to_a_legacy_decode() {
         .current
         .save(&serde_json::to_vec(&mixed).unwrap())
         .unwrap();
+    assert!(authority.snapshot().await.is_err());
     assert!(authority.active().await.is_err());
     authority.clear().await.unwrap();
     assert!(authority.active().await.unwrap().is_none());
@@ -124,15 +138,10 @@ async fn forced_claim_fences_pending_and_active_writers() {
             .is_err()
     );
     assert!(replacement.valid().await.unwrap());
-    let Claim::Owned(next) = authority
-        .claim(Intent::Challenge(Some(&replacement)))
-        .await
-        .unwrap()
-    else {
-        panic!("a challenge can replace its own active login")
-    };
-    assert!(replacement.load().await.unwrap().is_none());
+    let next = upgrade(&authority, &replacement).await;
+    assert!(replacement.valid().await.unwrap());
     replacement.clear().await.unwrap();
+    assert!(!replacement.valid().await.unwrap());
     assert_eq!(
         authority.pending().await.unwrap().unwrap().0,
         next.generation()
@@ -149,6 +158,14 @@ async fn forced_claim_fences_pending_and_active_writers() {
     );
     next.clear().await.unwrap();
     assert!(!next.valid().await.unwrap());
+    assert!(
+        authority
+            .claim(Intent::Challenge(Some(&next)))
+            .await
+            .is_err()
+    );
+    // The caller that observed the SDK retirement may retry without its old lease.
+    assert!(owned(&authority, false).await.remaining().await.is_ok());
 }
 
 #[tokio::test]
@@ -171,6 +188,107 @@ async fn expired_claim_cannot_commit_and_can_be_replaced() {
     assert_ne!(next.generation(), expired.generation());
     expired.abandon().await.unwrap();
     next.commit(credentials("active")).await.unwrap();
+}
+
+#[tokio::test]
+async fn ordinary_upgrade_keeps_latest_grant_until_commit() {
+    let authority = memory();
+    let active = owned(&authority, false).await;
+    active.commit(credentials("original")).await.unwrap();
+
+    let canceled = upgrade(&authority, &active).await;
+    assert!(matches!(
+        authority
+            .claim(Intent::Challenge(Some(&active)))
+            .await
+            .unwrap(),
+        Claim::Pending(_)
+    ));
+    assert_eq!(
+        authority.active().await.unwrap().unwrap().generation(),
+        active.generation()
+    );
+    assert!(active.valid().await.unwrap());
+    active.save(credentials("rotated")).await.unwrap();
+    assert!(canceled.remaining().await.is_ok());
+    canceled.abandon().await.unwrap();
+    assert!(authority.pending().await.unwrap().is_none());
+    assert_eq!(active.load().await.unwrap().unwrap().client_id, "rotated");
+
+    let expired = upgrade(&authority, &active).await;
+    authority
+        .run(|authority| {
+            let mut record = authority.read_for_lease()?;
+            let Record::Active {
+                upgrade: Some(upgrade),
+                ..
+            } = &mut record
+            else {
+                panic!("expected active credentials with a pending scope upgrade");
+            };
+            upgrade.expires_at_ms = 0;
+            authority.write(&record)
+        })
+        .await
+        .unwrap();
+    assert!(authority.pending().await.unwrap().is_none());
+    assert!(expired.commit(credentials("expired")).await.is_err());
+    assert_eq!(active.load().await.unwrap().unwrap().client_id, "rotated");
+
+    let next = upgrade(&authority, &active).await;
+    expired.abandon().await.unwrap();
+    assert!(next.remaining().await.is_ok());
+    next.commit(credentials("upgraded")).await.unwrap();
+    assert!(authority.pending().await.unwrap().is_none());
+    assert!(!active.valid().await.unwrap());
+    assert_eq!(next.load().await.unwrap().unwrap().client_id, "upgraded");
+}
+
+#[tokio::test]
+async fn legacy_cleanup_failure_does_not_fail_committed_reset() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+    let authority = Authority::new(&storage, "current".into(), Some("legacy".into()));
+    let active = owned(&authority, false).await;
+    active.commit(credentials("original")).await.unwrap();
+    let legacy = authority.legacy.as_ref().unwrap();
+    let path = legacy.filesystem_path().unwrap();
+    std::fs::create_dir(path).unwrap();
+
+    let forced = owned(&authority, true).await;
+    assert!(!active.valid().await.unwrap());
+    assert!(forced.remaining().await.is_ok());
+    forced.commit(credentials("replacement")).await.unwrap();
+    authority.clear().await.unwrap();
+    assert!(!forced.valid().await.unwrap());
+    assert!(path.is_dir());
+
+    std::fs::remove_dir(path).unwrap();
+    legacy
+        .save(&serde_json::to_vec(&credentials("legacy")).unwrap())
+        .unwrap();
+    assert!(authority.active().await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn snapshots_and_lease_validation_ignore_store_wide_refresh_lock() {
+    let directory = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(directory.path().join("credentials"));
+    let healthy = Authority::new(&storage, "healthy".into(), None);
+    let active = owned(&healthy, false).await;
+    active.commit(credentials("healthy")).await.unwrap();
+
+    // Hold the raw lock without a task-local scope that could allow reentry.
+    let _lock = storage.lock_refresh().await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        assert_eq!(
+            healthy.snapshot().await.unwrap().unwrap().generation(),
+            active.generation()
+        );
+        assert!(active.valid().await.unwrap());
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -208,6 +326,7 @@ async fn canceled_refresh_scope_retains_lock_until_blocking_mutation_finishes() 
                     authority.write(&Record::Active {
                         generation: new_generation()?,
                         credentials: Box::new(credentials("completed")),
+                        upgrade: None,
                     })
                 })
                 .await
@@ -237,8 +356,13 @@ async fn filesystem_claim_and_stale_writers_across_processes() {
             "cross-process".into(),
             None,
         );
+        let active = authority.snapshot().await.unwrap().unwrap();
+        assert_eq!(active.load().await.unwrap().unwrap().client_id, "parent");
         assert!(matches!(
-            authority.claim(Intent::Challenge(None)).await.unwrap(),
+            authority
+                .claim(Intent::Challenge(Some(&active)))
+                .await
+                .unwrap(),
             Claim::Pending(_)
         ));
         owned(&authority, true)
@@ -254,7 +378,7 @@ async fn filesystem_claim_and_stale_writers_across_processes() {
     let authority = Authority::new(&storage, "cross-process".into(), None);
     let active = owned(&authority, false).await;
     active.commit(credentials("parent")).await.unwrap();
-    let pending = owned(&authority, true).await;
+    let pending = upgrade(&authority, &active).await;
     let module = module_path!().split_once("::").unwrap().1;
     let name = format!("{module}::filesystem_claim_and_stale_writers_across_processes");
     let output = std::process::Command::new(std::env::current_exe().unwrap())
