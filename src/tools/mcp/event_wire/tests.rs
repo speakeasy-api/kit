@@ -173,6 +173,28 @@ async fn poll_shrinks_oversized_pages_without_advancing_cursor() {
 }
 
 #[tokio::test]
+async fn rate_limit_preserves_both_retry_after_formats() {
+    for value in ["90", "Thu, 01 Jan 2099 00:00:00 GMT", "invalid"] {
+        let (origin, server) = peer(move |_, _, _| {
+            (StatusCode::TOO_MANY_REQUESTS, [("retry-after", value)]).into_response()
+        })
+        .await;
+        let client = Client::new(&StreamableHttpTransportConfig::new(origin)).unwrap();
+        let result = client.list().await;
+        server.abort();
+        match value {
+            "90" => assert!(
+                matches!(result, Err(Failure::RetryAfter(delay)) if delay == Duration::from_secs(90))
+            ),
+            "invalid" => assert!(matches!(result, Err(Failure::Retry))),
+            _ => assert!(
+                matches!(result, Err(Failure::RetryAfter(delay)) if delay > Duration::from_secs(60))
+            ),
+        }
+    }
+}
+
+#[tokio::test]
 async fn auth_rejection_is_distinct_from_a_retryable_interrupted_response() {
     let (origin, peer) = peer(|_, _, _| StatusCode::UNAUTHORIZED.into_response()).await;
     let client = Client::new(&StreamableHttpTransportConfig::new(origin)).unwrap();

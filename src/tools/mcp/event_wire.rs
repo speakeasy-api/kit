@@ -453,10 +453,12 @@ fn transport_failure(error: StreamableHttpError<reqwest::Error>) -> Failure {
             status
                 .retry_after
                 .as_deref()
-                .and_then(|s| s.trim().parse::<u64>().ok())
-                .map_or(Failure::Retry, |seconds| {
-                    Failure::RetryAfter(Duration::from_secs(seconds))
+                .and_then(|value| {
+                    let mut headers = reqwest::header::HeaderMap::new();
+                    headers.insert(reqwest::header::RETRY_AFTER, value.trim().parse().ok()?);
+                    agentkit_http::retry_hint(&headers)
                 })
+                .map_or(Failure::Retry, Failure::RetryAfter)
         }
         StreamableHttpError::Client(error)
             if error.is_timeout()
