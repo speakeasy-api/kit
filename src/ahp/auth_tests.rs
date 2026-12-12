@@ -28,9 +28,10 @@ use tokio_rustls::{TlsAcceptor, rustls};
 
 use super::{
     CallbackOutcome, HookLoginOptions, HooksAuthProvider, KitCredentialStore, credential_identity,
-    hook_login_with_handler, hook_logout, hook_status, list_hooks, map_auth_error,
-    parse_callback_query, resolve_effective_scopes, resolve_secret_ref, safe_endpoint_label,
-    validate_as_metadata, validate_cimd_url, validate_oauth_endpoint, validate_prm_resource,
+    extract_bearer_resource_metadata_url, hook_login_with_handler, hook_logout, hook_status,
+    list_hooks, map_auth_error, parse_callback_query, resolve_effective_scopes, resolve_secret_ref,
+    safe_endpoint_label, validate_as_metadata, validate_cimd_url, validate_oauth_endpoint,
+    validate_prm_resource,
 };
 use crate::credentials::CredentialStorage;
 
@@ -891,11 +892,45 @@ async fn interactive_login_rejects_client_credentials_and_stdio_hooks() {
 
 #[test]
 fn endpoint_issuer_prm_cimd_and_scope_validations() {
-    // Endpoint validation: rejects remote HTTP, fragments, userinfo.
+    // Endpoint validation: rejects remote HTTP, fragments, userinfo, private IPs, and .local.
     assert!(validate_oauth_endpoint("https://auth.example/token?a=1", "token").is_ok());
     assert!(validate_oauth_endpoint("http://auth.example/token", "token").is_err());
     assert!(validate_oauth_endpoint("https://auth.example/token#frag", "token").is_err());
     assert!(validate_oauth_endpoint("https://user:pass@auth.example/token", "token").is_err());
+    assert!(validate_oauth_endpoint("https://10.0.0.1/token", "token").is_err());
+    assert!(validate_oauth_endpoint("https://169.254.169.254/token", "token").is_err());
+    assert!(validate_oauth_endpoint("https://internal.local/token", "token").is_err());
+
+    // Cross-origin token_endpoint is rejected.
+    let cross_origin_meta = agenthooksprotocol::auth::AuthorizationMetadata {
+        issuer: "https://auth.example".into(),
+        authorization_endpoint: Some("https://auth.example/authorize".into()),
+        token_endpoint: "https://evil.example/token".into(),
+        registration_endpoint: None,
+        jwks_uri: None,
+        scopes_supported: None,
+        response_types_supported: None,
+        grant_types_supported: None,
+        token_endpoint_auth_methods_supported: None,
+        code_challenge_methods_supported: None,
+        client_id_metadata_document_supported: None,
+    };
+    assert!(validate_as_metadata("https://auth.example", &cross_origin_meta, true).is_err());
+
+    // RFC 9110 WWW-Authenticate Bearer-scoped resource_metadata extraction.
+    assert_eq!(
+        extract_bearer_resource_metadata_url(
+            r#"Basic realm="x", resource_metadata="https://evil.example/rm""#
+        ),
+        None
+    );
+    assert_eq!(
+        extract_bearer_resource_metadata_url(
+            r#"Basic realm="x", Bearer realm="ahp", resource_metadata="https://hooks.example/.well-known/oauth-protected-resource""#
+        )
+        .as_deref(),
+        Some("https://hooks.example/.well-known/oauth-protected-resource")
+    );
 
     // Exact issuer match: rejects trailing-slash difference.
     let meta = agenthooksprotocol::auth::AuthorizationMetadata {
@@ -952,11 +987,24 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
         "https://hooks.example:8443"
     );
 
-    // Transient 503/transport errors map to retryable ProviderFailed.
+    // Transient 503/transport/parse errors map to retryable ProviderFailed;
+    // confirmed OAuth server rejections stay RefreshRejected / AccessDenied.
     let err_503 = map_auth_error(agenthooksprotocol::auth::AuthError::TokenExchangeFailed(
-        "Unexpected status: 503 Service Unavailable".into(),
+        "HTTP status server error (503 Service Unavailable)".into(),
     ));
     assert_eq!(err_503.auth_code(), Some(AuthErrorCode::ProviderFailed));
+    let err_req = map_auth_error(agenthooksprotocol::auth::AuthError::TokenRefreshFailed(
+        "Request failed: connection reset".into(),
+    ));
+    assert_eq!(err_req.auth_code(), Some(AuthErrorCode::ProviderFailed));
+    let err_invalid_grant =
+        map_auth_error(agenthooksprotocol::auth::AuthError::TokenRefreshFailed(
+            "Server returned error response: invalid_grant".into(),
+        ));
+    assert_eq!(
+        err_invalid_grant.auth_code(),
+        Some(AuthErrorCode::RefreshRejected)
+    );
 }
 
 #[test]
@@ -1320,4 +1368,142 @@ async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
     let (status, body) = cb_status.lock().await.clone().unwrap();
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert!(!body.contains("Authentication successful"), "{body}");
+}
+
+#[tokio::test]
+async fn delayed_401_does_not_refresh_newer_grant_and_retires_unrenewable_token() {
+    let (origin, state) = start_mock_oauth_http_server(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = format!("{origin}/hooks");
+    let identity = credential_identity(
+        "org.example.delayed",
+        AuthPurpose::Event,
+        &hook_url,
+        &hook_url,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    let store = KitCredentialStore::for_hook(&storage, "org.example.delayed", &identity);
+    store
+        .save(StoredCredentials {
+            client_id: "cid".into(),
+            client_secret: None,
+            access_token: Some("fresh-token".into()),
+            refresh_token: Some("refresh-1".into()),
+            expires_at: Some(9_999_999_999),
+            scope: None,
+            issuer: Some(origin.clone()),
+            resource: Some(hook_url.clone()),
+        })
+        .await
+        .unwrap();
+
+    let provider = HooksAuthProvider::new(storage.clone());
+    let ctx = AuthContext {
+        backend_id: "org.example.delayed".into(),
+        authentication: None,
+        destination: hook_url.clone(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+
+    // Delayed 401 with an older attempt_id must NOT trigger a refresh.
+    provider
+        .challenge(
+            ctx.clone(),
+            AuthChallenge {
+                status: 401,
+                headers: BTreeMap::new(),
+                attempt_id: Some("stale-generation".into()),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(state.token_counter.load(Ordering::SeqCst), 0);
+
+    // Unexpired grant without refresh_token: 401 with matching attempt_id must retire access_token.
+    store
+        .save(StoredCredentials {
+            client_id: "cid".into(),
+            client_secret: None,
+            access_token: Some("unrenewable-token".into()),
+            refresh_token: None,
+            expires_at: Some(9_999_999_999),
+            scope: None,
+            issuer: Some(origin),
+            resource: Some(hook_url),
+        })
+        .await
+        .unwrap();
+    let cred = provider.credential(ctx.clone()).await.unwrap().unwrap();
+    let err = provider
+        .challenge(
+            ctx.clone(),
+            AuthChallenge {
+                status: 401,
+                headers: BTreeMap::new(),
+                attempt_id: Some(cred.attempt_id),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.auth_code(), Some(AuthErrorCode::InteractionRequired));
+    // Next credential() call must NOT reuse the retired token.
+    let Err(next_err) = provider.credential(ctx).await else {
+        panic!("expected InteractionRequired after token retirement");
+    };
+    assert_eq!(
+        next_err.auth_code(),
+        Some(AuthErrorCode::InteractionRequired)
+    );
+}
+
+#[tokio::test]
+async fn anonymous_unbound_hook_survives_unreadable_store_while_known_oauth_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
+    let hook_url = "https://anon.example/events";
+    let identity = credential_identity(
+        "org.example.anon",
+        AuthPurpose::Event,
+        hook_url,
+        hook_url,
+        None,
+        None,
+        None,
+    )
+    .unwrap();
+    // Corrupt the credential entry so load_grant fails.
+    storage
+        .entry("ahp-oauth", &identity)
+        .save(b"not-json")
+        .unwrap();
+
+    let provider = HooksAuthProvider::new(storage);
+    let ctx = AuthContext {
+        backend_id: "org.example.anon".into(),
+        authentication: None,
+        destination: hook_url.into(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+
+    // Never opted into OAuth -> proceeds anonymously (Ok(None)).
+    assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
+
+    // Once a 401 challenge marks this binding as requiring OAuth, storage errors fail closed.
+    let _ = provider
+        .challenge(
+            ctx.clone(),
+            AuthChallenge {
+                status: 401,
+                headers: BTreeMap::new(),
+                attempt_id: None,
+            },
+        )
+        .await;
+    assert!(provider.credential(ctx).await.is_err());
 }

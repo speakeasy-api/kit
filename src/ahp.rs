@@ -92,6 +92,7 @@ impl Hooks {
         credential_storage: &crate::credentials::CredentialStorage,
     ) -> Option<Arc<Self>> {
         let registration = load_registration(root)?;
+        auth::warn_unsupported_interactive_upload_bindings(&registration);
         let interactive_ids = auth::interactive_login_backend_ids(&registration);
         match options_with_interactive_ids(credential_storage, interactive_ids)
             .and_then(|options| Self::new(registration, options))
@@ -450,7 +451,9 @@ pub(crate) fn format_configuration_skipped_fields(
     if let Some(auth_error) = auth_error {
         let hint = match recovery {
             Some(agenthooksprotocol::auth::AuthRecovery::Login) if interactive_login_supported => {
-                format!("; run `kit hooks login {backend_id}`")
+                format!(
+                    "; run `kit hooks login {backend_id}` (restart running sessions if using keychain storage)"
+                )
             }
             Some(agenthooksprotocol::auth::AuthRecovery::Configure) => {
                 "; check the hook authentication configuration in `hooks.json`".to_owned()

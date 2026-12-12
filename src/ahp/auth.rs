@@ -231,40 +231,6 @@ impl KitCredentialStore {
         .map_err(|error| AuthError::CredentialStore(format!("storage task panicked: {error}")))?
     }
 
-    /// Saves a grant while the caller already holds `storage.lock_refresh()`.
-    /// Uses a non-cancellable blocking task; only enforces `require_disk` when
-    /// requested (CLI mutations yes, background refresh no).
-    async fn save_grant_unlocked(
-        &self,
-        grant: StoredHookGrant,
-        require_disk: bool,
-    ) -> Result<(), AuthError> {
-        let bytes = Zeroizing::new(
-            serde_json::to_vec(&grant)
-                .map_err(|error| AuthError::CredentialStore(format!("encode failed: {error}")))?,
-        );
-        let entry = self.entry.clone();
-        let persistent = self.storage.is_persistent();
-        let index_entry = self
-            .hook_id
-            .as_deref()
-            .map(|id| self.storage.entry(INDEX_NAMESPACE, id));
-        let identity = self.identity.clone();
-        tokio::task::spawn_blocking(move || {
-            entry.save(&bytes)?;
-            if require_disk && persistent {
-                entry.require_disk()?;
-            }
-            if let Some(index_entry) = index_entry {
-                let _ = record_hook_identity_blocking(&index_entry, &identity);
-            }
-            Ok::<_, crate::credentials::CredentialStoreError>(())
-        })
-        .await
-        .map_err(|error| AuthError::CredentialStore(format!("storage task failed: {error}")))?
-        .map_err(|error| AuthError::CredentialStore(error.to_string()))
-    }
-
     pub(crate) async fn clear_credentials(&self) -> Result<bool, AuthError> {
         let storage = self.storage.clone();
         let entry = self.entry.clone();
@@ -304,6 +270,82 @@ impl KitCredentialStore {
             .unwrap_or(0);
         mtime_nanos ^ meta.len().rotate_left(17)
     }
+}
+
+/// In-memory credential store backed by a shared `RwLock` so a pre-discovered
+/// `AuthorizationManager` can be seeded with reloaded credentials inside
+/// `storage.lock_refresh()` without repeating network discovery under the lock.
+#[derive(Clone, Default)]
+struct SharedMemoryCredentialStore {
+    inner: Arc<RwLock<Option<StoredCredentials>>>,
+}
+
+impl SharedMemoryCredentialStore {
+    fn new() -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    async fn set(&self, credentials: StoredCredentials) {
+        *self.inner.write().await = Some(credentials);
+    }
+}
+
+impl CredentialStore for SharedMemoryCredentialStore {
+    fn load(&self) -> LocalFuture<'_, Result<Option<StoredCredentials>, AuthError>> {
+        Box::pin(async move { Ok(self.inner.read().await.clone()) })
+    }
+
+    fn save(&self, credentials: StoredCredentials) -> LocalFuture<'_, Result<(), AuthError>> {
+        Box::pin(async move {
+            *self.inner.write().await = Some(credentials);
+            Ok(())
+        })
+    }
+
+    fn clear(&self) -> LocalFuture<'_, Result<(), AuthError>> {
+        Box::pin(async move {
+            *self.inner.write().await = None;
+            Ok(())
+        })
+    }
+}
+
+/// Saves a grant while holding an `Arc<CredentialRefreshLock>` inside the
+/// blocking worker so even if the caller's future is canceled/dropped, the lock
+/// cannot be released before the blocking write finishes.
+async fn save_grant_holding_lock(
+    store: &KitCredentialStore,
+    lock: Arc<crate::credentials::CredentialRefreshLock>,
+    grant: StoredHookGrant,
+    require_disk: bool,
+) -> Result<(), AuthError> {
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(&grant)
+            .map_err(|error| AuthError::CredentialStore(format!("encode failed: {error}")))?,
+    );
+    let entry = store.entry.clone();
+    let persistent = store.storage.is_persistent();
+    let index_entry = store
+        .hook_id
+        .as_deref()
+        .map(|id| store.storage.entry(INDEX_NAMESPACE, id));
+    let identity = store.identity.clone();
+    tokio::task::spawn_blocking(move || {
+        let _hold_lock = lock;
+        entry.save(&bytes)?;
+        if require_disk && persistent {
+            entry.require_disk()?;
+        }
+        if let Some(index_entry) = index_entry {
+            let _ = record_hook_identity_blocking(&index_entry, &identity);
+        }
+        Ok::<_, crate::credentials::CredentialStoreError>(())
+    })
+    .await
+    .map_err(|error| AuthError::CredentialStore(format!("storage task failed: {error}")))?
+    .map_err(|error| AuthError::CredentialStore(error.to_string()))
 }
 
 fn record_hook_identity_blocking(
@@ -408,8 +450,8 @@ fn purpose_key(purpose: AuthPurpose) -> &'static str {
 /// Canonicalizes an HTTP hook destination URL using the same `url::Url` parser
 /// that AHP uses at runtime so CLI and delivery keys always match.
 pub(crate) fn canonical_destination(raw: &str) -> Result<String, String> {
-    let parsed = url::Url::parse(raw)
-        .map_err(|error| format!("invalid hook destination URL `{raw}`: {error}"))?;
+    let parsed =
+        url::Url::parse(raw).map_err(|error| format!("invalid hook destination URL: {error}"))?;
     Ok(parsed.to_string())
 }
 
@@ -422,10 +464,34 @@ pub(crate) fn safe_endpoint_label(raw: &str) -> String {
     }
 }
 
+fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_broadcast()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_documentation()
+        }
+        std::net::IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
 /// Validates an OAuth endpoint URL (authorization, token, registration, or issuer).
 ///
-/// Enforces HTTPS (with loopback HTTP permitted only in `#[cfg(test)]`),
-/// rejects userinfo and fragments under RFC 6749 §§3.1–3.2.
+/// Enforces:
+/// - HTTPS scheme (loopback HTTP permitted only in `#[cfg(test)]`)
+/// - No userinfo and no fragment (RFC 6749 §§3.1–3.2)
+/// - Destination policy rejecting private, link-local, loopback, unspecified,
+///   and multicast IP literals (and `localhost`/`.local` hostnames) in non-test builds
 pub(crate) fn validate_oauth_endpoint(raw: &str, label: &str) -> Result<url::Url, String> {
     let parsed = url::Url::parse(raw).map_err(|error| format!("invalid {label} URL: {error}"))?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -436,20 +502,43 @@ pub(crate) fn validate_oauth_endpoint(raw: &str, label: &str) -> Result<url::Url
     }
     let is_https = parsed.scheme() == "https";
     let is_test_loopback = cfg!(test)
-        && parsed.scheme() == "http"
         && matches!(
             parsed.host_str(),
             Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
         );
-    if !is_https && !is_test_loopback {
+    if !is_https && !(is_test_loopback && parsed.scheme() == "http") {
         return Err(format!("{label} URL must use HTTPS"));
+    }
+    if !is_test_loopback {
+        match parsed.host() {
+            Some(url::Host::Ipv4(v4)) if is_disallowed_ip(std::net::IpAddr::V4(v4)) => {
+                return Err(format!("{label} URL targets a disallowed IP address"));
+            }
+            Some(url::Host::Ipv6(v6)) if is_disallowed_ip(std::net::IpAddr::V6(v6)) => {
+                return Err(format!("{label} URL targets a disallowed IP address"));
+            }
+            Some(url::Host::Domain(domain)) => {
+                let lower = domain.to_ascii_lowercase();
+                if lower == "localhost"
+                    || lower.ends_with(".localhost")
+                    || lower.ends_with(".local")
+                    || lower.ends_with(".internal")
+                {
+                    return Err(format!("{label} URL targets a disallowed local host"));
+                }
+            }
+            None => return Err(format!("{label} URL is missing a host")),
+            _ => {}
+        }
     }
     Ok(parsed)
 }
 
 /// Validates RFC 8414 / OIDC Authorization Server Metadata:
 /// - Exact issuer match (no trailing-slash stripping per RFC 8414 §3.3)
-/// - HTTPS + no fragment/userinfo on token, authorization, and registration endpoints
+/// - HTTPS + destination policy + no fragment/userinfo on all advertised endpoints
+/// - Same-origin enforcement on credential-bearing endpoints (`token_endpoint`,
+///   `registration_endpoint`) relative to the validated issuer
 pub(crate) fn validate_as_metadata(
     expected_issuer: &str,
     meta: &AuthorizationMetadata,
@@ -461,15 +550,27 @@ pub(crate) fn validate_as_metadata(
             meta.issuer
         ));
     }
-    validate_oauth_endpoint(&meta.issuer, "OAuth issuer")?;
-    validate_oauth_endpoint(&meta.token_endpoint, "OAuth token endpoint")?;
+    let issuer_url = validate_oauth_endpoint(&meta.issuer, "OAuth issuer")?;
+    let token_url = validate_oauth_endpoint(&meta.token_endpoint, "OAuth token endpoint")?;
+    if token_url.origin() != issuer_url.origin() {
+        return Err(
+            "OAuth token_endpoint must share the same origin as the authorization server issuer"
+                .into(),
+        );
+    }
     if let Some(auth_ep) = meta.authorization_endpoint.as_deref() {
         validate_oauth_endpoint(auth_ep, "OAuth authorization endpoint")?;
     } else if require_authorization_endpoint {
         return Err("OAuth metadata is missing authorization_endpoint".into());
     }
     if let Some(reg_ep) = meta.registration_endpoint.as_deref() {
-        validate_oauth_endpoint(reg_ep, "OAuth registration endpoint")?;
+        let reg_url = validate_oauth_endpoint(reg_ep, "OAuth registration endpoint")?;
+        if reg_url.origin() != issuer_url.origin() {
+            return Err(
+                "OAuth registration_endpoint must share the same origin as the authorization server issuer"
+                    .into(),
+            );
+        }
     }
     Ok(())
 }
@@ -692,22 +793,39 @@ pub(crate) fn map_auth_error(error: AuthError) -> HookError {
 
 fn is_transient_token_error(msg: &str) -> bool {
     let lower = msg.to_ascii_lowercase();
-    lower.contains("requesterror")
+    // An OAuth 2.0 server error response (e.g. `invalid_grant`, `invalid_client`)
+    // is a confirmed rejection unless the error code itself is transient.
+    if lower.contains("server returned error response") {
+        return lower.contains("temporarily_unavailable") || lower.contains("server_error");
+    }
+    // `oauth2::RequestTokenError::Request(...)` formats as "Request failed",
+    // non-JSON 5xx/proxy bodies as "Failed to parse server response", and
+    // HTTP 5xx/429 errors as "HTTP status server error" / status codes.
+    lower.contains("request failed")
+        || lower.contains("requesterror")
+        || lower.contains("failed to parse server response")
+        || lower.contains("http status server error")
         || lower.contains("timed out")
         || lower.contains("timeout")
         || lower.contains("connection")
-        || lower.contains("status: 500")
-        || lower.contains("status: 502")
-        || lower.contains("status: 503")
-        || lower.contains("status: 504")
-        || lower.contains("status: 429")
-        || lower.contains("500 internal server error")
-        || lower.contains("502 bad gateway")
-        || lower.contains("503 service unavailable")
-        || lower.contains("504 gateway timeout")
-        || lower.contains("429 too many requests")
+        || lower.contains("500")
+        || lower.contains("502")
+        || lower.contains("503")
+        || lower.contains("504")
+        || lower.contains("429")
         || lower.contains("temporarily_unavailable")
         || lower.contains("server_error")
+}
+
+fn supports_client_secret_post(meta: &AuthorizationMetadata) -> bool {
+    match meta.token_endpoint_auth_methods_supported.as_deref() {
+        None => true,
+        Some(supported) => supported.iter().any(|m| m == "client_secret_post"),
+    }
+}
+
+fn is_invalid_client_error(error: &AuthError) -> bool {
+    matches!(error, AuthError::TokenExchangeFailed(msg) if msg.to_ascii_lowercase().contains("invalid_client"))
 }
 
 struct KitBearerResolver;
@@ -861,29 +979,43 @@ async fn refresh_interactive_token(
             .or(issuer_hint)
             .map(str::to_owned);
 
-        // Discover and validate AS metadata OUTSIDE the shared refresh lock.
-        let (discovered_meta, discovered_issuer) = if let Some(issuer) = effective_issuer {
-            let (_, meta) =
-                discover_and_validate_as_metadata(resource, &issuer, false, http_client).await?;
-            (meta, issuer)
+        // Discover and validate AS metadata OUTSIDE the shared refresh lock,
+        // binding the pre-discovered manager to a `SharedMemoryCredentialStore`
+        // so we NEVER perform network discovery while holding `storage.lock_refresh()`.
+        let staged_store = SharedMemoryCredentialStore::new();
+        let (manager, discovered_meta, discovered_issuer) = if let Some(issuer) = effective_issuer {
+            validate_oauth_endpoint(&issuer, "OAuth issuer")
+                .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
+            let manager = build_manager(resource, http_client)
+                .map_err(map_auth_error)?
+                .with_credential_store(Arc::new(staged_store.clone()));
+            let meta = manager
+                .discover_metadata(Some(&issuer))
+                .await
+                .map_err(map_auth_error)?;
+            validate_as_metadata(&issuer, &meta, false)
+                .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
+            (manager, meta, issuer)
         } else {
-            let probe_manager = build_manager(resource, http_client).map_err(map_auth_error)?;
-            probe_manager
+            let manager = build_manager(resource, http_client)
+                .map_err(map_auth_error)?
+                .with_credential_store(Arc::new(staged_store.clone()));
+            manager
                 .handle_unauthorized(www_auth)
                 .await
                 .map_err(map_auth_error)?;
-            if let Some(prm) = probe_manager.protected_resource_metadata().await {
+            if let Some(prm) = manager.protected_resource_metadata().await {
                 validate_prm_resource(resource, &prm)
                     .map_err(|_| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
             }
-            let meta = probe_manager
+            let meta = manager
                 .authorization_metadata()
                 .await
                 .ok_or_else(|| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
             let issuer = meta.issuer.clone();
             validate_as_metadata(&issuer, &meta, false)
                 .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-            (meta, issuer)
+            (manager, meta, issuer)
         };
 
         // Resolve confidential PKCE client secret fresh if configured.
@@ -904,10 +1036,14 @@ async fn refresh_interactive_token(
         };
 
         // Acquire the shared refresh lock for recheck + exchange + commit.
-        let _lock = storage
-            .lock_refresh()
-            .await
-            .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?;
+        // Wrap in `Arc` so blocking mutations hold the lock through completion
+        // even if this future is canceled.
+        let lock = Arc::new(
+            storage
+                .lock_refresh()
+                .await
+                .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?,
+        );
 
         let current = store
             .load_grant()
@@ -934,7 +1070,7 @@ async fn refresh_interactive_token(
         if current.generation != initial.generation
             && current.credentials.issuer.as_deref() != Some(discovered_issuer.as_str())
         {
-            drop(_lock);
+            drop(lock);
             continue;
         }
 
@@ -947,35 +1083,26 @@ async fn refresh_interactive_token(
                 let mut retired = current.credentials.clone();
                 retired.access_token = None;
                 retired.expires_at = None;
-                let _ = store
-                    .save_grant_unlocked(StoredHookGrant::new(retired), false)
-                    .await;
+                let _ = save_grant_holding_lock(
+                    store,
+                    Arc::clone(&lock),
+                    StoredHookGrant::new(retired),
+                    false,
+                )
+                .await;
             }
             return Err(HookError::authentication(
                 AuthErrorCode::InteractionRequired,
             ));
         }
 
-        // Stage the refresh using InMemoryCredentialStore with the current credentials
-        // (injecting the freshly resolved confidential secret if configured).
+        // Seed the pre-discovered manager's in-memory store with the reloaded grant
+        // (zero network discovery inside `storage.lock_refresh()`).
         let mut staged_creds = current.credentials.clone();
         if let Some(secret) = &resolved_secret {
             staged_creds.client_secret = Some(secret.to_string());
         }
-        let staged_store = Arc::new(InMemoryCredentialStore::with_credentials(staged_creds));
-        let mut manager = build_manager(resource, http_client)
-            .map_err(map_auth_error)?
-            .with_credential_store(staged_store);
-        if let Some(secret) = &resolved_secret {
-            manager = manager
-                .with_client_credentials(&current.credentials.client_id, Some(secret.to_string()));
-        }
-        let meta = manager
-            .discover_metadata(Some(&discovered_issuer))
-            .await
-            .map_err(map_auth_error)?;
-        validate_as_metadata(&discovered_issuer, &meta, false)
-            .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
+        staged_store.set(staged_creds).await;
         if let Some(method) = auth_method {
             let client_meta = ClientMetadata {
                 client_id: Some(current.credentials.client_id.clone()),
@@ -983,6 +1110,7 @@ async fn refresh_interactive_token(
                 token_endpoint_auth_method: Some(method.to_owned()),
                 ..ClientMetadata::default()
             };
+            // Pre-registered client_id: updates in-memory state only (no network I/O).
             manager
                 .register_client(client_meta)
                 .await
@@ -996,8 +1124,7 @@ async fn refresh_interactive_token(
                     refreshed.client_secret = None;
                 }
                 let grant = StoredHookGrant::new(refreshed);
-                store
-                    .save_grant_unlocked(grant.clone(), false)
+                save_grant_holding_lock(store, Arc::clone(&lock), grant.clone(), false)
                     .await
                     .map_err(map_auth_error)?;
                 Ok(grant)
@@ -1012,9 +1139,13 @@ async fn refresh_interactive_token(
                     let mut retired = current.credentials.clone();
                     retired.access_token = None;
                     retired.expires_at = None;
-                    let _ = store
-                        .save_grant_unlocked(StoredHookGrant::new(retired), false)
-                        .await;
+                    let _ = save_grant_holding_lock(
+                        store,
+                        Arc::clone(&lock),
+                        StoredHookGrant::new(retired),
+                        false,
+                    )
+                    .await;
                 }
                 Err(map_auth_error(error))
             }
@@ -1030,6 +1161,7 @@ struct MachineTokenState {
     expires_at: Option<u64>,
     generation: Option<String>,
     metadata: Option<AuthorizationMetadata>,
+    preferred_auth_method: Option<&'static str>,
 }
 
 impl MachineTokenState {
@@ -1166,12 +1298,16 @@ impl OAuthBackendProvider {
             )
         };
 
-        let auth_method = select_confidential_auth_method(&meta)
-            .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?;
+        let initial_method = match state.preferred_auth_method {
+            Some(method) => method,
+            None => select_confidential_auth_method(&meta)
+                .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?,
+        };
+        let mut active_method = initial_method;
         let client_meta = ClientMetadata {
             client_id: Some(client_id.to_owned()),
             client_secret: Some(secret.to_string()),
-            token_endpoint_auth_method: Some(auth_method.to_owned()),
+            token_endpoint_auth_method: Some(active_method.to_owned()),
             ..ClientMetadata::default()
         };
         manager
@@ -1180,7 +1316,30 @@ impl OAuthBackendProvider {
             .map_err(map_auth_error)?;
 
         let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
-        match manager.request_client_credentials_token(&scope_refs).await {
+        let mut exchange_result = manager.request_client_credentials_token(&scope_refs).await;
+
+        // If `client_secret_basic` failed with `invalid_client` and the issuer
+        // also supports `client_secret_post`, retry once with `client_secret_post`.
+        if let Err(ref error) = exchange_result
+            && active_method == "client_secret_basic"
+            && is_invalid_client_error(error)
+            && supports_client_secret_post(&meta)
+        {
+            active_method = "client_secret_post";
+            let post_meta = ClientMetadata {
+                client_id: Some(client_id.to_owned()),
+                client_secret: Some(secret.to_string()),
+                token_endpoint_auth_method: Some(active_method.to_owned()),
+                ..ClientMetadata::default()
+            };
+            manager
+                .register_client(post_meta)
+                .await
+                .map_err(map_auth_error)?;
+            exchange_result = manager.request_client_credentials_token(&scope_refs).await;
+        }
+
+        match exchange_result {
             Ok(creds) => {
                 let token = creds
                     .access_token
@@ -1190,6 +1349,7 @@ impl OAuthBackendProvider {
                 state.expires_at = creds.expires_at;
                 state.generation = Some(generation.clone());
                 state.metadata = Some(meta);
+                state.preferred_auth_method = Some(active_method);
                 self.bump_preparation(cache_key);
                 Ok(BearerCredential {
                     token,
@@ -1437,6 +1597,11 @@ struct UnboundOAuthProvider {
     storage: CredentialStorage,
     http_client: Option<reqwest::Client>,
     preparations: Mutex<HashMap<String, u64>>,
+    /// Tracks unbound bindings known to require OAuth (either a stored grant
+    /// was previously loaded or a 401/403 challenge was observed) so storage
+    /// errors fail closed for known-authenticated hooks without breaking
+    /// anonymous hooks.
+    known_oauth_bindings: Mutex<HashSet<String>>,
 }
 
 impl UnboundOAuthProvider {
@@ -1445,7 +1610,21 @@ impl UnboundOAuthProvider {
             storage,
             http_client,
             preparations: Mutex::new(HashMap::new()),
+            known_oauth_bindings: Mutex::new(HashSet::new()),
         }
+    }
+
+    fn mark_known_oauth(&self, key: &str) {
+        if let Ok(mut set) = self.known_oauth_bindings.lock() {
+            set.insert(key.to_owned());
+        }
+    }
+
+    fn is_known_oauth(&self, key: &str) -> bool {
+        self.known_oauth_bindings
+            .lock()
+            .map(|set| set.contains(key))
+            .unwrap_or(false)
     }
 
     fn bump_preparation(&self, key: &str) {
@@ -1490,12 +1669,16 @@ impl AuthProvider for UnboundOAuthProvider {
             let stored = match store.load_grant().await {
                 Ok(grant) => grant,
                 Err(error) => {
-                    // Unbound hooks may be anonymous; do not break anonymous
-                    // delivery when the credential store is unavailable.
+                    if self.is_known_oauth(&identity) {
+                        return Err(map_auth_error(error));
+                    }
+                    // Unbound hooks that have never opted into OAuth may be
+                    // anonymous; do not break anonymous delivery when the
+                    // credential store is unavailable.
                     tracing::warn!(
                         backend_id = target.backend_id(),
                         error = %error,
-                        "unable to read credential store for unbound HTTP hook; proceeding without credentials"
+                        "unable to read credential store for anonymous unbound HTTP hook; proceeding without credentials"
                     );
                     return Ok(None);
                 }
@@ -1503,6 +1686,7 @@ impl AuthProvider for UnboundOAuthProvider {
             let Some(grant) = stored else {
                 return Ok(None);
             };
+            self.mark_known_oauth(&identity);
             if grant.credentials.has_valid_token()
                 && let Some(token) = grant.credentials.access_token
             {
@@ -1574,24 +1758,50 @@ impl AuthProvider for UnboundOAuthProvider {
             )
             .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?;
             let store = KitCredentialStore::for_hook(&self.storage, target.backend_id(), &identity);
+            self.mark_known_oauth(&identity);
             let stored = store.load_grant().await.map_err(map_auth_error)?;
-            if let Some(grant) = stored
-                && grant.credentials.refresh_token.is_some()
-            {
-                refresh_interactive_token(
-                    &self.storage,
-                    &store,
-                    destination,
-                    grant.credentials.issuer.as_deref(),
-                    None,
-                    www_auth,
-                    challenge.attempt_id.as_deref(),
-                    true,
-                    self.http_client.as_ref(),
-                )
-                .await?;
-                self.bump_preparation(&identity);
-                return Ok(());
+            if let Some(grant) = stored {
+                if grant.credentials.refresh_token.is_some() {
+                    refresh_interactive_token(
+                        &self.storage,
+                        &store,
+                        destination,
+                        grant.credentials.issuer.as_deref(),
+                        None,
+                        www_auth,
+                        challenge.attempt_id.as_deref(),
+                        true,
+                        self.http_client.as_ref(),
+                    )
+                    .await?;
+                    self.bump_preparation(&identity);
+                    return Ok(());
+                }
+                // Retire a rejected unexpired access token that has no refresh token
+                // so subsequent requests don't keep replaying the rejected token.
+                if challenge.attempt_id.as_deref() == Some(grant.generation.as_str())
+                    && grant.credentials.access_token.is_some()
+                {
+                    let lock =
+                        Arc::new(self.storage.lock_refresh().await.map_err(|_| {
+                            HookError::authentication(AuthErrorCode::ProviderFailed)
+                        })?);
+                    if let Ok(Some(current)) = store.load_grant().await
+                        && current.generation == grant.generation
+                        && current.credentials.access_token.is_some()
+                    {
+                        let mut retired = current.credentials.clone();
+                        retired.access_token = None;
+                        retired.expires_at = None;
+                        let _ = save_grant_holding_lock(
+                            &store,
+                            Arc::clone(&lock),
+                            StoredHookGrant::new(retired),
+                            false,
+                        )
+                        .await;
+                    }
+                }
             }
             Err(HookError::authentication(
                 AuthErrorCode::InteractionRequired,
@@ -1634,6 +1844,39 @@ pub(crate) fn interactive_login_backend_ids(registration: &Registration) -> Hash
         })
         .map(|backend| backend.id.to_string())
         .collect()
+}
+
+/// Checks whether `backend` declares an interactive `authorization_code_pkce`
+/// upload authentication binding in any subscription.
+pub(crate) fn has_unsupported_interactive_upload_binding(backend: &Backend) -> bool {
+    let Ok(val) = serde_json::to_value(backend) else {
+        return false;
+    };
+    val.get("subscriptions")
+        .and_then(|s| s.as_array())
+        .is_some_and(|subs| {
+            subs.iter().any(|sub| {
+                let auth = sub.get("upload").and_then(|u| u.get("auth"));
+                auth.and_then(|a| a.get("type")).and_then(|t| t.as_str()) == Some("oauth")
+                    && auth.and_then(|a| a.get("flow")).and_then(|f| f.as_str())
+                        == Some("authorization_code_pkce")
+            })
+        })
+}
+
+/// Emits an actionable admission diagnostic for any backend configuring an
+/// unsupported interactive PKCE upload binding.
+pub(crate) fn warn_unsupported_interactive_upload_bindings(registration: &Registration) {
+    for backend in &registration.hooks {
+        if has_unsupported_interactive_upload_binding(backend) {
+            let msg = format!(
+                "agent hook `{}` configures an interactive `authorization_code_pkce` upload binding, which is unsupported by `kit hooks login`; configure `client_credentials` or `bearer` for upload bindings instead",
+                backend.id.as_str()
+            );
+            tracing::warn!(backend_id = %backend.id.as_str(), "{msg}");
+            eprintln!("kit: {msg}");
+        }
+    }
 }
 
 /// Options for interactive `kit hooks login <hook-id>`.
@@ -1853,9 +2096,10 @@ pub async fn hook_status(
             }
             HookAuthDescriptor::OAuthClientCredentials { url, oauth } => {
                 let endpoint = safe_endpoint_label(url);
+                let issuer = safe_endpoint_label(&oauth.issuer);
                 lines.push(format!(
-                    "{id}: http (oauth client_credentials, issuer={}, client_id={}, endpoint={endpoint})",
-                    oauth.issuer, oauth.client_id
+                    "{id}: http (oauth client_credentials, issuer={issuer}, client_id={}, endpoint={endpoint})",
+                    oauth.client_id
                 ));
             }
             HookAuthDescriptor::OAuthInteractive {
@@ -1903,21 +2147,35 @@ pub async fn hook_status(
                         } else {
                             "expired (re-login required)".into()
                         };
-                        let issuer_display =
-                            creds.issuer.as_deref().or(issuer).unwrap_or("unknown");
+                        let issuer_display = creds
+                            .issuer
+                            .as_deref()
+                            .or(issuer)
+                            .map(safe_endpoint_label)
+                            .unwrap_or_else(|| "unknown".into());
                         let scope_display = creds
                             .scope
                             .as_deref()
                             .filter(|s| !s.is_empty())
                             .map(|s| format!(", scopes={s}"))
                             .unwrap_or_default();
+                        let upload_note = if has_unsupported_interactive_upload_binding(backend) {
+                            " [warning: interactive PKCE upload binding unsupported; use client_credentials or bearer]"
+                        } else {
+                            ""
+                        };
                         lines.push(format!(
-                            "{id}: {mode} — signed in ({status}, issuer={issuer_display}, endpoint={endpoint}{scope_display})"
+                            "{id}: {mode} — signed in ({status}, issuer={issuer_display}, endpoint={endpoint}{scope_display}){upload_note}"
                         ));
                     }
                     Ok(None) => {
+                        let upload_note = if has_unsupported_interactive_upload_binding(backend) {
+                            " [warning: interactive PKCE upload binding unsupported; use client_credentials or bearer]"
+                        } else {
+                            ""
+                        };
                         lines.push(format!(
-                            "{id}: {mode} — not signed in (endpoint={endpoint})"
+                            "{id}: {mode} — not signed in (endpoint={endpoint}){upload_note}"
                         ));
                     }
                     Err(error) => {
@@ -1945,6 +2203,7 @@ pub async fn hook_logout(
     hook_id: &str,
     storage: &CredentialStorage,
 ) -> Result<String, String> {
+    let mut non_interactive = false;
     let current_identity = if let Some(registration) = super::load_registration(root)
         && let Ok(backend) = find_backend(&registration, hook_id)
     {
@@ -1970,9 +2229,8 @@ pub async fn hook_logout(
                 )?)
             }
             _ => {
-                return Err(format!(
-                    "hook `{hook_id}` does not use interactive OAuth credentials"
-                ));
+                non_interactive = true;
+                None
             }
         }
     } else {
@@ -1984,6 +2242,10 @@ pub async fn hook_logout(
         .map_err(|error| error.to_string())?;
     if existed {
         Ok(format!("Cleared OAuth credentials for hook `{hook_id}`.\n"))
+    } else if non_interactive {
+        Err(format!(
+            "hook `{hook_id}` does not use interactive OAuth credentials"
+        ))
     } else {
         Ok(format!(
             "No stored OAuth credentials found for hook `{hook_id}`.\n"
@@ -2157,14 +2419,16 @@ where
     .await
     .map_err(|_| "OAuth discovery timed out".to_owned())??;
 
-    // 2. Bind per-attempt ephemeral loopback callback listener (RFC 8252 §7.3).
+    // 2. Bind per-attempt ephemeral loopback callback listener with a unique
+    //    issuer-bound callback path (RFC 8252 §7.3 & RFC 9700 §4.4.2.2 mix-up defense).
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .map_err(|error| format!("could not bind OAuth callback listener: {error}"))?;
     let callback_addr = listener
         .local_addr()
         .map_err(|error| format!("could not inspect OAuth callback listener: {error}"))?;
-    let redirect_uri = format!("http://{callback_addr}/callback");
+    let callback_path = format!("/callback/{}", next_generation());
+    let redirect_uri = format!("http://{callback_addr}{callback_path}");
 
     // 3. Register or configure client following MCP 2025-11-25 precedence:
     //    pre-registered -> CIMD (when AS advertises support) -> RFC 7591 DCR.
@@ -2225,6 +2489,7 @@ where
         deadline,
         wait_and_exchange(
             &listener,
+            &callback_path,
             &manager,
             &auth_url.state,
             &as_metadata.issuer,
@@ -2261,9 +2526,14 @@ where
     respond(&mut callback_stream, true, None).await;
 
     let expiry = format_expiry(creds.expires_at);
+    let issuer_label = safe_endpoint_label(creds.issuer.as_deref().unwrap_or(&as_metadata.issuer));
+    let restart_note = if storage.directory().is_none() {
+        " Restart any running Kit sessions to apply new credentials."
+    } else {
+        ""
+    };
     Ok(format!(
-        "Authenticated hook `{hook_id}` (issuer={}, {expiry}).\n",
-        creds.issuer.as_deref().unwrap_or(&as_metadata.issuer)
+        "Authenticated hook `{hook_id}` (issuer={issuer_label}, {expiry}).{restart_note}\n"
     ))
 }
 
@@ -2290,7 +2560,7 @@ async fn discover_login_as_metadata(
     // inspecting all WWW-Authenticate headers in order before well-known fallback.
     let www_auth = probe_www_authenticate(canonical_dest, non_auth_headers, http_client).await;
     let prm = if let Some(header) = www_auth.as_deref() {
-        if let Some(rm_url) = extract_resource_metadata_url(header) {
+        if let Some(rm_url) = extract_bearer_resource_metadata_url(header) {
             validate_oauth_endpoint(&rm_url, "OAuth protected resource metadata")?;
             manager
                 .discover_protected_resource_metadata(Some(&rm_url))
@@ -2409,30 +2679,153 @@ async fn probe_www_authenticate(
         let Ok(raw) = value.to_str() else {
             continue;
         };
-        if extract_resource_metadata_url(raw).is_some() {
+        if extract_bearer_resource_metadata_url(raw).is_some() {
             return Some(raw.to_owned());
         }
-        if first_bearer.is_none() && raw.to_ascii_lowercase().contains("bearer") {
+        if first_bearer.is_none() && has_bearer_challenge(raw) {
             first_bearer = Some(raw.to_owned());
         }
     }
     first_bearer
 }
 
-fn extract_resource_metadata_url(www_authenticate: &str) -> Option<String> {
-    let lower = www_authenticate.to_ascii_lowercase();
-    let idx = lower.find("resource_metadata=")?;
-    let rest = &www_authenticate[idx + "resource_metadata=".len()..];
-    if let Some(quoted) = rest.strip_prefix('"') {
-        let end = quoted.find('"')?;
-        Some(quoted[..end].to_owned())
-    } else {
-        let end = rest
-            .find(|c: char| c == ',' || c.is_ascii_whitespace())
-            .unwrap_or(rest.len());
-        let val = &rest[..end];
-        (!val.is_empty()).then(|| val.to_owned())
+/// Splits a `WWW-Authenticate` header value into challenge segments per RFC 9110 §11.6.1,
+/// respecting quoted strings, and extracts `resource_metadata` ONLY from a `Bearer` challenge.
+pub(crate) fn extract_bearer_resource_metadata_url(www_authenticate: &str) -> Option<String> {
+    for challenge in split_www_authenticate_challenges(www_authenticate) {
+        let trimmed = challenge.trim();
+        let Some(rest) = strip_bearer_scheme(trimmed) else {
+            continue;
+        };
+        if let Some(url) = extract_param_value(rest, "resource_metadata") {
+            return Some(url);
+        }
     }
+    None
+}
+
+fn has_bearer_challenge(www_authenticate: &str) -> bool {
+    split_www_authenticate_challenges(www_authenticate)
+        .into_iter()
+        .any(|challenge| strip_bearer_scheme(challenge.trim()).is_some())
+}
+
+fn strip_bearer_scheme(challenge: &str) -> Option<&str> {
+    if challenge.len() < 6 || !challenge[..6].eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let rest = &challenge[6..];
+    if rest.is_empty() {
+        Some("")
+    } else if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+fn split_www_authenticate_challenges(header: &str) -> Vec<&str> {
+    let mut challenges = Vec::new();
+    let bytes = header.as_bytes();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            // Check whether the next non-space token starts a new auth-scheme
+            // (a token followed by whitespace or end-of-input, NOT `=`).
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            let tok_start = j;
+            while j < bytes.len()
+                && !bytes[j].is_ascii_whitespace()
+                && bytes[j] != b'='
+                && bytes[j] != b','
+            {
+                j += 1;
+            }
+            if j > tok_start && (j >= bytes.len() || bytes[j] != b'=') {
+                challenges.push(&header[start..i]);
+                start = tok_start;
+                i = tok_start;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    if start < header.len() {
+        challenges.push(&header[start..]);
+    }
+    challenges
+}
+
+fn extract_param_value(params: &str, name: &str) -> Option<String> {
+    let mut rest = params.trim_start();
+    while !rest.is_empty() {
+        let key_end = rest.find(['=', ',', ' ', '\t']).unwrap_or(rest.len());
+        let key = &rest[..key_end];
+        rest = rest[key_end..].trim_start();
+        if !rest.starts_with('=') {
+            // Skip past next comma
+            if let Some(comma) = rest.find(',') {
+                rest = rest[comma + 1..].trim_start();
+                continue;
+            }
+            break;
+        }
+        rest = rest[1..].trim_start();
+        let (value, after) = if let Some(quoted) = rest.strip_prefix('"') {
+            let mut val = String::new();
+            let mut escaped = false;
+            let mut end_idx = quoted.len();
+            for (idx, ch) in quoted.char_indices() {
+                if escaped {
+                    val.push(ch);
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    end_idx = idx + 1;
+                    break;
+                } else {
+                    val.push(ch);
+                }
+            }
+            (val, &quoted[end_idx..])
+        } else {
+            let val_end = rest.find([',', ' ', '\t']).unwrap_or(rest.len());
+            (rest[..val_end].to_owned(), &rest[val_end..])
+        };
+        if key.eq_ignore_ascii_case(name) && !value.is_empty() {
+            return Some(value);
+        }
+        rest = after.trim_start();
+        if let Some(stripped) = rest.strip_prefix(',') {
+            rest = stripped.trim_start();
+        }
+    }
+    None
 }
 
 enum CallbackOutcome {
@@ -2505,14 +2898,15 @@ fn parse_callback_query(
         return CallbackOutcome::Ignore;
     }
 
-    // Enforce RFC 9207 issuer identification.
+    // Enforce RFC 9207 issuer identification:
+    // - When issuer advertises support, require an exact matching `iss`.
+    // - When issuer does not advertise support, discard unexpected `iss` by default
+    //   and rely on the per-attempt issuer-bound redirect URI path (RFC 9700 §4.4.2.2).
     if iss_param_supported {
         if iss.as_deref() != Some(expected_issuer) {
             return CallbackOutcome::Ignore;
         }
-    } else if let Some(actual_iss) = iss.as_deref()
-        && actual_iss != expected_issuer
-    {
+    } else if iss.is_some() {
         return CallbackOutcome::Ignore;
     }
 
@@ -2531,6 +2925,7 @@ fn parse_callback_query(
 
 async fn wait_and_exchange(
     listener: &TcpListener,
+    expected_callback_path: &str,
     manager: &AuthorizationManager,
     expected_state: &str,
     expected_issuer: &str,
@@ -2553,7 +2948,7 @@ async fn wait_and_exchange(
             respond(&mut stream, false, None).await;
             continue;
         };
-        if path != "/callback" {
+        if path != expected_callback_path {
             respond(&mut stream, false, None).await;
             continue;
         }
