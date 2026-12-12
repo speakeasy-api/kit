@@ -915,11 +915,15 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
     assert!(validate_oauth_endpoint("https://169.254.169.254/token", "token").is_err());
     assert!(validate_oauth_endpoint("https://internal.local/token", "token").is_err());
 
-    // Resolved-IP destination policy rejects private/loopback/link-local/empty and allows public IPs.
+    // Resolved-IP destination policy rejects private/loopback/link-local/IPv4-mapped-IPv6/empty and allows public IPs.
     assert!(validate_resolved_ips(&[], "token").is_err());
     assert!(validate_resolved_ips(&["127.0.0.1:443".parse().unwrap()], "token").is_err());
     assert!(validate_resolved_ips(&["169.254.169.254:443".parse().unwrap()], "token").is_err());
     assert!(validate_resolved_ips(&["10.0.0.1:443".parse().unwrap()], "token").is_err());
+    assert!(validate_resolved_ips(&["[::ffff:127.0.0.1]:443".parse().unwrap()], "token").is_err());
+    assert!(
+        validate_resolved_ips(&["[::ffff:169.254.169.254]:443".parse().unwrap()], "token").is_err()
+    );
     assert!(validate_resolved_ips(&["93.184.216.34:443".parse().unwrap()], "token").is_ok());
 
     // Cross-origin token_endpoint is rejected.

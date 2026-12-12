@@ -68,6 +68,8 @@ fn next_generation() -> String {
 pub(crate) struct StoredHookGrant {
     pub(crate) generation: String,
     pub(crate) credentials: StoredCredentials,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token_endpoint_auth_method: Option<String>,
 }
 
 impl StoredHookGrant {
@@ -75,6 +77,15 @@ impl StoredHookGrant {
         Self {
             generation: next_generation(),
             credentials,
+            token_endpoint_auth_method: None,
+        }
+    }
+
+    fn with_auth_method(credentials: StoredCredentials, auth_method: Option<String>) -> Self {
+        Self {
+            generation: next_generation(),
+            credentials,
+            token_endpoint_auth_method: auth_method,
         }
     }
 
@@ -89,6 +100,7 @@ impl StoredHookGrant {
         Ok(Self {
             generation,
             credentials,
+            token_endpoint_auth_method: None,
         })
     }
 }
@@ -533,6 +545,9 @@ fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
                 || v4.is_documentation()
         }
         std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_disallowed_ip(std::net::IpAddr::V4(v4));
+            }
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
@@ -907,7 +922,35 @@ fn default_oauth_http_client() -> Result<reqwest::Client, AuthError> {
 }
 
 fn select_confidential_auth_method(meta: &AuthorizationMetadata) -> Result<&'static str, String> {
-    let Some(supported) = meta.token_endpoint_auth_methods_supported.as_deref() else {
+    select_confidential_auth_method_with_preference(meta, None)
+}
+
+fn select_confidential_auth_method_with_preference(
+    meta: &AuthorizationMetadata,
+    preferred: Option<&str>,
+) -> Result<&'static str, String> {
+    let supported = meta.token_endpoint_auth_methods_supported.as_deref();
+    if let Some(pref) = preferred {
+        let canonical = match pref {
+            "client_secret_basic" => "client_secret_basic",
+            "client_secret_post" => "client_secret_post",
+            other => {
+                return Err(format!(
+                    "unsupported `--token-auth-method` `{other}`; use `client_secret_basic` or `client_secret_post`"
+                ));
+            }
+        };
+        if let Some(list) = supported
+            && !list.iter().any(|m| m == canonical)
+        {
+            return Err(format!(
+                "authorization server does not support requested token auth method `{canonical}` (supported: {})",
+                list.join(", ")
+            ));
+        }
+        return Ok(canonical);
+    }
+    let Some(supported) = supported else {
         return Ok("client_secret_basic");
     };
     if supported.iter().any(|m| m == "client_secret_basic") {
@@ -1235,10 +1278,18 @@ async fn refresh_interactive_token(
             None => None,
         };
         let auth_method = if resolved_secret.is_some() {
-            Some(
-                select_confidential_auth_method(&discovered_meta)
-                    .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?,
-            )
+            let preferred = initial.token_endpoint_auth_method.as_deref();
+            match select_confidential_auth_method_with_preference(&discovered_meta, preferred) {
+                Ok(method) => Some(method),
+                Err(_) => {
+                    if from_challenge {
+                        retire_matching_access_token(storage, store, rejected_attempt_id).await;
+                    }
+                    return Err(HookError::authentication(
+                        AuthErrorCode::InvalidConfiguration,
+                    ));
+                }
+            }
         } else {
             None
         };
@@ -1877,7 +1928,14 @@ impl AuthProvider for UnboundOAuthProvider {
             let stored = match store.load_grant().await {
                 Ok(grant) => grant,
                 Err(error) => {
-                    if self.is_known_oauth(&identity) || store.has_recorded_grant() {
+                    let is_corrupt_grant = matches!(
+                        &error,
+                        AuthError::CredentialStore(msg) if msg.contains("invalid OAuth credentials")
+                    );
+                    if is_corrupt_grant
+                        || self.is_known_oauth(&identity)
+                        || store.has_recorded_grant()
+                    {
                         return Err(map_auth_error(error));
                     }
                     // Unbound hooks that have never opted into OAuth may be
@@ -2094,6 +2152,7 @@ pub struct HookLoginOptions {
     pub client_metadata_url: Option<String>,
     pub dynamic_registration: bool,
     pub scopes: Vec<String>,
+    pub token_auth_method: Option<String>,
     pub no_browser: bool,
 }
 
@@ -2109,6 +2168,13 @@ impl HookLoginOptions {
         }
         if let Some(url) = self.client_metadata_url.as_deref() {
             validate_cimd_url(url)?;
+        }
+        if let Some(method) = self.token_auth_method.as_deref()
+            && !matches!(method, "client_secret_basic" | "client_secret_post")
+        {
+            return Err(format!(
+                "unsupported `--token-auth-method` `{method}`; use `client_secret_basic` or `client_secret_post`"
+            ));
         }
         for scope in &self.scopes {
             validate_scope_token(scope)?;
@@ -2671,7 +2737,10 @@ where
     let redirect_uri = format!("http://{callback_addr}{callback_path}");
 
     let token_auth_method = if resolved_secret.is_some() {
-        select_confidential_auth_method(&as_metadata)?
+        select_confidential_auth_method_with_preference(
+            &as_metadata,
+            options.token_auth_method.as_deref(),
+        )?
     } else {
         "none"
     };
@@ -2730,9 +2799,12 @@ where
 
     // 6. Commit the completed grant atomically under `storage.lock_refresh()` with
     //    generation & logout-revision checking and the CLI durability barrier.
+    let persisted_auth_method = resolved_secret
+        .is_some()
+        .then(|| token_auth_method.to_owned());
     if let Err(error) = store
         .save_grant_checked(
-            StoredHookGrant::new(creds.clone()),
+            StoredHookGrant::with_auth_method(creds.clone(), persisted_auth_method),
             Some((initial_generation, initial_logout_rev)),
             true,
         )

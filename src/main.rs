@@ -503,6 +503,14 @@ impl HooksAction {
                         .help("OAuth scope to request (repeatable)"),
                 )
                 .arg(
+                    clap::Arg::new("token_auth_method")
+                        .long("token-auth-method")
+                        .value_name("METHOD")
+                        .value_parser(clap::value_parser!(String))
+                        .action(clap::ArgAction::Set)
+                        .help("Token endpoint auth method for confidential clients (`client_secret_basic` or `client_secret_post`)"),
+                )
+                .arg(
                     clap::Arg::new("no_browser")
                         .long("no-browser")
                         .action(clap::ArgAction::SetTrue)
@@ -548,6 +556,7 @@ impl HooksAction {
                         .get_many::<String>("scope")
                         .map(|values| values.cloned().collect())
                         .unwrap_or_default(),
+                    token_auth_method: optional_arg(matches, "token_auth_method")?,
                     no_browser: required_arg(matches, "no_browser")?,
                 },
             }),
