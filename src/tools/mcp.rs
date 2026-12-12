@@ -1,5 +1,9 @@
 mod auth;
 mod credentials;
+mod event_auth;
+mod event_search;
+mod event_wire;
+mod events;
 mod machine;
 mod refresh;
 #[cfg(test)]
@@ -16,6 +20,7 @@ mod subscriptions;
 pub(crate) use skills::RemoteSkill;
 #[cfg(test)]
 pub(crate) use skills::SkillMetadata;
+use subscriptions::object;
 mod workload;
 pub use subscriptions::McpSubscriptionTool;
 mod schema;
@@ -68,7 +73,16 @@ const AGENTKIT_REPLAY_REJECTED: &str = "MCP auth challenge unresolved after retr
 const AGENTKIT_RESPONDER_FAILED: &str = "auth responder failed:";
 const AGENTKIT_APPLY_AUTH_FAILED: &str = "applying auth resolution failed:";
 
-type EventRoutes = Arc<std::sync::Mutex<BTreeMap<String, (u64, mpsc::UnboundedSender<McpEvent>)>>>;
+#[derive(Debug)]
+pub(crate) struct EventRoute {
+    generation: u64,
+    sender: mpsc::UnboundedSender<McpEvent>,
+    batches: mpsc::Sender<McpEvent>,
+    watches: Vec<events::Watch>,
+    notification_interests: BTreeMap<String, subscriptions::Interest>,
+    admissions: BTreeMap<String, Weak<()>>,
+}
+type EventRoutes = Arc<std::sync::Mutex<BTreeMap<String, EventRoute>>>;
 type OAuthSessions = Arc<Mutex<BTreeMap<String, Arc<OAuthSession>>>>;
 type ActiveReplays = Arc<Mutex<BTreeMap<String, u64>>>;
 type PreparedServers = BTreeMap<String, PreparedServer>;
@@ -375,6 +389,9 @@ struct OAuthSession {
 }
 
 struct OAuthSessionTokens {
+    // A stateless Events request can renew without reconnecting the SDK.
+    // Publishing a token to the SDK supersedes this session-local override.
+    event_token: Option<zeroize::Zeroizing<String>>,
     applied: String,
     pending: Option<PendingRefresh>,
 }
@@ -584,6 +601,7 @@ impl OAuthSession {
             machine_expires: AtomicU64::new(0),
             manager: Mutex::new(manager),
             tokens: std::sync::Mutex::new(OAuthSessionTokens {
+                event_token: None,
                 applied: access_token,
                 pending: None,
             }),
@@ -715,6 +733,7 @@ impl OAuthSession {
             let mut tokens = self.lock_tokens()?;
             let token = refreshed?;
             tokens.applied = token.clone();
+            tokens.event_token = None;
             tokens.pending = None;
             Ok(token)
         }
@@ -829,6 +848,7 @@ impl OAuthSession {
             PendingRefresh::Ready { generation, token } => {
                 if commit {
                     tokens.applied = token;
+                    tokens.event_token = None;
                 }
                 generation
             }
@@ -848,13 +868,28 @@ impl OAuthSession {
 pub(crate) struct McpEvent {
     pub message: String,
     delivery: Option<Arc<subscriptions::Delivery>>,
+    batch: bool,
 }
 
 impl McpEvent {
+    // The actor is the only consumer. Its acquire-load claims the event for
+    // synchronous input submission. Retirement before this point suppresses
+    // delivery; retirement after it cannot revoke an already admitted input.
+    pub(crate) fn claim(&self) -> bool {
+        self.is_live()
+    }
+    fn is_live(&self) -> bool {
+        self.delivery.as_ref().is_none_or(|d| d.is_live())
+    }
+    pub(crate) fn is_batch(&self) -> bool {
+        self.batch
+    }
+
     pub(crate) fn notification(message: impl Into<String>) -> Self {
         Self {
             message: message.into(),
             delivery: None,
+            batch: false,
         }
     }
 }
@@ -864,17 +899,42 @@ pub(crate) struct McpSubscription {
     generation: u64,
     routes: EventRoutes,
     receiver: mpsc::UnboundedReceiver<McpEvent>,
+    batches: mpsc::Receiver<McpEvent>,
+    retry: Option<McpEvent>,
+    prefer_batch: bool,
     changed: Arc<tokio::sync::Notify>,
 }
 
 impl McpSubscription {
+    // ACP owns a dequeued occurrence until input commit. A Stop racing that
+    // commit returns it here before we take another batch from the queue.
+    pub(crate) fn retry(&mut self, event: McpEvent) {
+        if event.is_batch() && event.is_live() {
+            self.retry = Some(event);
+        }
+    }
+
     pub(crate) async fn recv(&mut self) -> Option<McpEvent> {
-        while let Some(event) = self.receiver.recv().await {
-            if event
-                .delivery
-                .as_ref()
-                .is_none_or(|delivery| delivery.consume())
-            {
+        if let Some(event) = self.retry.take().filter(McpEvent::is_live) {
+            return Some(event);
+        }
+        while let Some(event) = std::future::poll_fn(|cx| {
+            if self.prefer_batch {
+                if let std::task::Poll::Ready(event) = self.batches.poll_recv(cx) {
+                    return std::task::Poll::Ready(event);
+                }
+                self.receiver.poll_recv(cx)
+            } else {
+                if let std::task::Poll::Ready(event) = self.receiver.poll_recv(cx) {
+                    return std::task::Poll::Ready(event);
+                }
+                self.batches.poll_recv(cx)
+            }
+        })
+        .await
+        {
+            self.prefer_batch = !event.is_batch();
+            if event.delivery.as_ref().is_none_or(|d| d.consume()) {
                 return Some(event);
             }
         }
@@ -889,7 +949,7 @@ impl Drop for McpSubscription {
         let retired = if let Ok(mut routes) = self.routes.lock() {
             if routes
                 .get(&self.session_id)
-                .is_some_and(|(generation, _)| *generation == self.generation)
+                .is_some_and(|route| route.generation == self.generation)
             {
                 routes.remove_entry(&self.session_id)
             } else {
@@ -2232,6 +2292,7 @@ impl McpRuntime {
         let route_key = session_id.clone();
         let routes = Arc::clone(&self.inner.event_routes);
         let (sender, receiver) = mpsc::unbounded_channel();
+        let (batches, incoming) = mpsc::channel(32);
         let generation = self
             .inner
             .next_event_route
@@ -2246,6 +2307,9 @@ impl McpRuntime {
             generation,
             routes,
             receiver,
+            batches: incoming,
+            retry: None,
+            prefer_batch: false,
             changed: self.inner.subscriptions.changed.clone(),
         };
         let retired = {
@@ -2253,7 +2317,17 @@ impl McpRuntime {
                 .routes
                 .lock()
                 .map_err(|_| "MCP event routes are poisoned".to_string())?;
-            routes.insert(route_key, (generation, sender))
+            routes.insert(
+                route_key,
+                EventRoute {
+                    generation,
+                    sender,
+                    batches,
+                    watches: Vec::new(),
+                    notification_interests: BTreeMap::new(),
+                    admissions: BTreeMap::new(),
+                },
+            )
         };
         // Dropping a sender can wake a receiver. Never do it under the map lock.
         drop(retired);
@@ -2268,7 +2342,7 @@ impl McpRuntime {
             .event_routes
             .lock()
             .ok()
-            .and_then(|routes| routes.get(session_id).map(|(generation, _)| *generation))
+            .and_then(|routes| routes.get(session_id).map(|route| route.generation))
     }
 
     fn publish_to(&self, session_id: &str, generation: Option<u64>, event: McpEvent) {
@@ -2278,7 +2352,7 @@ impl McpRuntime {
         let sender = self.inner.event_routes.lock().ok().and_then(|routes| {
             routes
                 .get(session_id)
-                .and_then(|(current, sender)| (*current == generation).then(|| sender.clone()))
+                .and_then(|route| (route.generation == generation).then(|| route.sender.clone()))
         });
         if let Some(sender) = sender {
             let _ = sender.send(event);
@@ -2492,6 +2566,11 @@ impl McpRuntime {
             let mut initialization_guard = None;
             if !changed.is_empty() {
                 initialization_guard = Some(self.inner.initialization.lock().await);
+            }
+            // Admission revalidates under the same operation gate. Invalidate
+            // queued payloads before the old endpoint is disconnected.
+            for name in &changed {
+                self.retire_event_server(name);
             }
             let mut backend_publication = if changed.is_empty() {
                 None
@@ -2811,9 +2890,12 @@ impl McpRuntime {
         let prepared = PreparedQuery::new(query).ok_or_else(|| {
             ToolError::InvalidInput("query must contain a letter or number".into())
         })?;
-        let (records, available) = self.discovery_catalog().await?;
+        let include_events = prepared.0.normalized != "mcp";
+        let catalog = self.discovery_catalog(include_events).await?;
+        let events = event_search::discover(self, &prepared, catalog.event_servers).await;
         tokio::task::spawn_blocking(move || {
-            render_search_scoped(&prepared, &records, &available, &scope)
+            render_search_scoped(&prepared, &catalog.records, &catalog.tools, &scope)
+                .map(|response| events.append(response))
         })
         .await
         .map_err(|error| ToolError::ExecutionFailed(error.to_string()))?
@@ -2821,15 +2903,7 @@ impl McpRuntime {
 
     // Read-only snapshot: preserve existing lock order (servers released before manager),
     // and never retain guards across rendering, artifact I/O, or an await.
-    async fn discovery_catalog(
-        &self,
-    ) -> Result<
-        (
-            BTreeMap<String, ServerRecord>,
-            BTreeMap<String, Vec<ToolSpec>>,
-        ),
-        ToolError,
-    > {
+    async fn discovery_catalog(&self, include_events: bool) -> Result<SearchCatalog, ToolError> {
         self.reload_config().await.map_err(ToolError::Unavailable)?;
         self.initialize_uninitialized()
             .await
@@ -2851,12 +2925,21 @@ impl McpRuntime {
             .map(|handle| (handle.server_id().to_string(), handle.connection()))
             .collect::<Vec<_>>();
         drop(manager);
+        let mut event_servers = Vec::new();
         for (name, connection) in connections {
             if let Some(record) = records.get_mut(&name) {
                 record.subscription = refresh::subscription_status(&connection).await;
+                if include_events && record.url.is_some() && events::supported(&connection) {
+                    event_servers.push(name);
+                }
             }
         }
-        Ok((records, available))
+        event_servers.sort_unstable();
+        Ok(SearchCatalog {
+            records,
+            tools: available,
+            event_servers,
+        })
     }
 
     async fn authorize(&self, name: &str, session_id: String) -> Result<Value, ToolError> {
@@ -3269,6 +3352,7 @@ impl McpRuntime {
             drop(registrations);
             drop(challenges);
             drop(retired);
+            self.retire_event_server(&server);
             Ok(match completed {
                 Ok((_, publication)) => {
                     publication.complete();
@@ -3403,9 +3487,18 @@ impl McpRuntime {
         drop(sessions);
         drop(challenges);
         drop((retired_challenges, retired_sessions, retired_status));
+        if replacement.is_some() {
+            self.retire_event_server(name);
+        }
         self.inner.subscriptions.changed.notify_waiters();
         Ok(())
     }
+}
+
+struct SearchCatalog {
+    records: BTreeMap<String, ServerRecord>,
+    tools: BTreeMap<String, Vec<ToolSpec>>,
+    event_servers: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -3422,7 +3515,7 @@ impl ToolSearch {
             artifact_root,
             spec: ToolSpec::new(
                 ToolName::new("tool_search"),
-                "Reload the MCP config, finish connecting any servers still initializing, then rank every connected server's tools globally and return at most 5 precise matches, grouped by server with match counts. Oversized definitions return schema_incomplete and a session-scoped schema_ref; use tool_schema to walk their canonical input schema. Long descriptions have bounded previews and description_artifact references readable with artifact. Strongly matching servers that need authentication or failed to connect are listed without tools. The exact query `mcp` instead returns a compact status list, with omission counts if the response cap excludes tail entries.",
+                "Reload the MCP config, finish connecting any servers still initializing, then rank every connected server's tools globally and return at most 5 precise matches, grouped by server with match counts. Up to 5 separately ranked event descriptors from SEP-3415 servers appear in events; use mcp_subscription to subscribe to events supporting poll delivery. Oversized tool definitions return schema_incomplete and a session-scoped schema_ref; use tool_schema to walk their canonical input schema. Long descriptions have bounded previews and description_artifact references readable with artifact. Strongly matching servers that need authentication or failed to connect are listed without tools. The exact query `mcp` instead returns a compact status list, with omission counts if the response cap excludes tail entries.",
                 Value::Object(Map::from_iter([
                     ("type".into(), Value::from("object")),
                     (
@@ -3434,7 +3527,7 @@ impl ToolSearch {
                                 (
                                     "description".into(),
                                     Value::from(
-                                        "Capability, product, server, or tool keywords. The exact query `mcp` lists configured server statuses, subject to the reported response cap.",
+                                        "Capability, product, server, tool, or event keywords. The exact query `mcp` lists configured server statuses, subject to the reported response cap.",
                                     ),
                                 ),
                             ])),
@@ -3550,6 +3643,14 @@ impl ToolSearch {
                                     ])),
                                 ),
                             ])),
+                        ),
+                        (
+                            "events".into(),
+                            event_search::result_schema(),
+                        ),
+                        (
+                            "events_truncated".into(),
+                            object([("type", "boolean".into())]),
                         ),
                         (
                             "total_matched".into(),
@@ -4894,7 +4995,17 @@ mod tests {
         }
     }
 
-    async fn refreshable_oauth_session() -> (
+    pub(super) async fn refreshable_oauth_session() -> (
+        Arc<OAuthSession>,
+        tokio::task::JoinHandle<()>,
+        oneshot::Receiver<()>,
+    ) {
+        oauth_session_with_response_gate(None).await
+    }
+
+    async fn oauth_session_with_response_gate(
+        resume: Option<oneshot::Receiver<()>>,
+    ) -> (
         Arc<OAuthSession>,
         tokio::task::JoinHandle<()>,
         oneshot::Receiver<()>,
@@ -4907,7 +5018,11 @@ mod tests {
             let mut request = [0; 4096];
             assert!(stream.read(&mut request).await.unwrap() > 0);
             let _ = request_seen_tx.send(());
-            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            if let Some(resume) = resume {
+                resume.await.unwrap();
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
             let body = r#"{"access_token":"new-access","token_type":"Bearer","refresh_token":"new-refresh","expires_in":3600}"#;
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -5257,6 +5372,75 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn event_renewal_and_tool_replay_share_one_session_without_the_server_gate() {
+        let runtime = super::empty();
+        let (resume, paused) = oneshot::channel();
+        let (session, issuer, seen) = oauth_session_with_response_gate(Some(paused)).await;
+        assert!(
+            session
+                .manager
+                .lock()
+                .await
+                .initialize_from_store()
+                .await
+                .unwrap()
+        );
+        runtime
+            .inner
+            .oauth_sessions
+            .lock()
+            .await
+            .insert("remote".into(), session.clone());
+        let gate = runtime.operation_gate("remote").await;
+        let writer = gate.write().await;
+        // Server removal need not wait for an exchange, even when it reaches
+        // the token endpoint. No SDK transport publication takes place here.
+        let renewal = runtime.renew_event_auth("remote", &session, "old-access");
+        tokio::pin!(renewal);
+        tokio::select! {
+            result=&mut renewal=>panic!("unexpected early renewal: {result:?}"),
+            result=seen=>result.unwrap(),
+        }
+        // The issuer is paused and the OAuth manager is still occupied.
+        assert!(matches!(
+            runtime
+                .renew_event_auth("remote", &session, "old-access")
+                .await,
+            Err(super::event_wire::Failure::Retry)
+        ));
+        let replay = session.opportunistic_refresh(&CredentialStorage::Memory);
+        tokio::pin!(replay);
+        // Reserve the replay before the issuer releases the rotated token.
+        tokio::select! {
+            biased;
+            _=&mut replay=>panic!("unexpected early replay"),
+            ()=std::future::ready(())=>{},
+        }
+        assert!(session.lock_tokens().unwrap().pending.is_some());
+        resume.send(()).unwrap();
+        renewal.await.unwrap();
+        drop(writer);
+        issuer.await.unwrap();
+        {
+            let tokens = session.lock_tokens().unwrap();
+            assert_eq!(tokens.applied, "old-access");
+            assert_eq!(tokens.event_bearer(), "new-access");
+        }
+        let OpportunisticRefresh::Apply { token, generation } = replay.await.unwrap() else {
+            panic!("expected tool replay")
+        };
+        assert_eq!(token, "new-access");
+        assert!(matches!(
+            runtime
+                .renew_event_auth("remote", &session, "old-access")
+                .await,
+            Err(super::event_wire::Failure::Retry)
+        ));
+        session.finish_replay(generation, true).unwrap();
+        assert_eq!(session.lock_tokens().unwrap().event_bearer(), "new-access");
     }
 
     #[tokio::test]
@@ -9550,6 +9734,7 @@ for line in sys.stdin:
             generation,
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "still owned".into(),
             },
         );
@@ -9578,6 +9763,7 @@ for line in sys.stdin:
             Some(generation),
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "fenced".into(),
             },
         );
@@ -9593,8 +9779,8 @@ for line in sys.stdin:
             .lock()
             .unwrap_err()
             .into_inner();
-        assert_eq!(routes["session"].0, generation);
-        assert!(routes["session"].1.is_closed());
+        assert_eq!(routes["session"].generation, generation);
+        assert!(routes["session"].sender.is_closed());
     }
 
     #[test]
@@ -9657,6 +9843,7 @@ for line in sys.stdin:
             stale,
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "stale".into(),
             },
         );
@@ -9669,6 +9856,7 @@ for line in sys.stdin:
             runtime.event_generation("session"),
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "replacement".into(),
             },
         );
@@ -9687,6 +9875,7 @@ for line in sys.stdin:
             runtime.event_generation("first"),
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "connected".into(),
             },
         );
@@ -9705,6 +9894,7 @@ for line in sys.stdin:
             generation,
             super::McpEvent {
                 delivery: None,
+                batch: false,
                 message: "stale callback".into(),
             },
         );

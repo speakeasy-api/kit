@@ -2394,6 +2394,32 @@ struct SessionActor<S: ModelSession> {
     mcp_events: crate::tools::mcp::McpSubscription,
 }
 
+// Alternate between ready autonomous sources, without delaying a lone source.
+// Callers still give commands (and ACP v2 Stop/prompt admission) priority.
+async fn select_autonomous<M, T>(
+    mcp: M,
+    task: T,
+    prefer_task: &mut bool,
+) -> Either<M::Output, T::Output>
+where
+    M: std::future::Future + Unpin,
+    T: std::future::Future + Unpin,
+{
+    let selected = if *prefer_task {
+        match select(task, mcp).await {
+            Either::Left((event, _)) => Either::Right(event),
+            Either::Right((event, _)) => Either::Left(event),
+        }
+    } else {
+        match select(mcp, task).await {
+            Either::Left((event, _)) => Either::Left(event),
+            Either::Right((event, _)) => Either::Right(event),
+        }
+    };
+    *prefer_task = matches!(selected, Either::Left(_));
+    selected
+}
+
 async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
     let SessionActor {
         client,
@@ -2416,27 +2442,29 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
     } = actor;
     let mut binding = Some(binding);
     let mut model_switch = model_switch::Guard::default();
+    let mut prefer_task = false;
+    let mut mcp_blocked = false;
     loop {
-        // Poll in command > MCP > task order. In particular, queued cancellation
-        // must prevent an autonomous continuation from starting.
+        // A queued cancellation must prevent an autonomous continuation from starting.
         let event = {
             let command = std::pin::pin!(commands.recv());
             let mcp = std::pin::pin!(async {
-                match mcp_events.recv().await {
-                    Some(event) => event,
-                    None => std::future::pending().await,
+                if !mcp_blocked && let Some(event) = mcp_events.recv().await {
+                    event
+                } else {
+                    std::future::pending().await
                 }
             });
             let task = std::pin::pin!(tasks.next_event());
-            let work = std::pin::pin!(select(mcp, task));
+            let work = std::pin::pin!(select_autonomous(mcp, task, &mut prefer_task));
             match select(command, work).await {
-                Either::Left((command, _pending)) => Either::Left(command),
-                Either::Right((work, _pending)) => Either::Right(match work {
-                    Either::Left((event, _pending)) => Either::Left(event),
-                    Either::Right((event, _pending)) => Either::Right(event),
-                }),
+                Either::Left((command, _)) => Either::Left(command),
+                Either::Right((work, _)) => Either::Right(work),
             }
         }; // Drop the owning futures before handlers reborrow receivers/driver.
+        if !matches!(&event, Either::Right(Either::Left(_))) {
+            mcp_blocked = false;
+        }
         match event {
             Either::Left(command) => match command {
                 Some(Command::Prompt { request, reply }) => {
@@ -2720,14 +2748,23 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                 }
             },
             Either::Right(Either::Left(event)) => {
-                let result = driver
-                    .submit_input(vec![Item::notification(event.message)])
-                    .map_err(|error| AcpRuntimeError::Loop(error.to_string()));
-                let result = match result {
+                if !event.claim() {
+                    continue;
+                }
+                let result = match driver
+                    .submit_input(vec![Item::notification(event.message.clone())])
+                {
                     Ok(()) => {
                         drive_unsolicited(&session_id, &integration, &mut driver, &activity).await
                     }
-                    Err(error) => Err(error),
+                    Err(error) => {
+                        if event.is_batch() {
+                            mcp_events.retry(event);
+                            // Rejection requires driver progress before another attempt.
+                            mcp_blocked = true;
+                        }
+                        Err(AcpRuntimeError::Loop(error.to_string()))
+                    }
                 };
                 if let Err(error) = result {
                     eprintln!("autonomous MCP continuation failed for {session_id}: {error}");

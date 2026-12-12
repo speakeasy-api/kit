@@ -9,6 +9,8 @@ use tokio::{
     task::JoinSet,
 };
 
+mod events;
+
 // The mutex owns a complete response snapshot and the queue of response gates.
 // Only test controls write tools/fail; handlers only pop a gate and clone a
 // snapshot. No guard survives socket IO or a gate wait. Cancellation can discard
@@ -22,6 +24,7 @@ struct PeerState {
     capabilities: Value,
     listen_requests: usize,
     skills: SkillsFixture,
+    events: Option<mpsc::UnboundedSender<events::Poll>>,
     resource_subscriptions: std::collections::BTreeSet<String>,
 }
 
@@ -69,6 +72,7 @@ impl Peer {
             capabilities: json!({"tools":{"listChanged":true},"resources":{"listChanged":true,"subscribe":true}}),
             listen_requests: 0,
             skills: SkillsFixture::default(),
+            events: None,
             resource_subscriptions: Default::default(),
         }));
         let (notifications, _) = broadcast::channel(32);
@@ -367,6 +371,22 @@ async fn serve(
             }
             json!({"resultType":"complete","tools":tools})
         }
+        "events/list" => {
+            assert!(
+                state.lock().await.events.is_some(),
+                "events/list sent to an unadvertised peer"
+            );
+            events::list(&request, &header)
+        }
+        "events/poll" => {
+            let sender = state.lock().await.events.clone().unwrap();
+            let Some(result) =
+                events::poll(&mut stream, sender, request["params"].clone(), &header).await
+            else {
+                return;
+            };
+            result
+        }
         "tools/call" => json!({"content":[{"type":"text","text":"ordinary RPC works"}],
             "structuredContent":{"called":request["params"]["name"]},"isError":false}),
         "prompts/list" => json!({"resultType":"complete","prompts":[]}),
@@ -652,10 +672,14 @@ async fn dropping_runtime_during_refresh_releases_its_ownership() {
 }
 
 async fn invoke_discovery(tool: &dyn Tool, input: Value) -> Result<Value, ToolError> {
+    invoke_as(tool, "refresh-test", input).await
+}
+
+async fn invoke_as(tool: &dyn Tool, session: &str, input: Value) -> Result<Value, ToolError> {
     use agentkit_core::{SessionId, TurnId};
     use agentkit_tools_core::{AllowAllPermissions, OwnedToolContext};
     let context = OwnedToolContext {
-        session_id: SessionId::new("refresh-test"),
+        session_id: SessionId::new(session),
         turn_id: TurnId::new("turn"),
         metadata: MetadataMap::new(),
         permissions: Arc::new(AllowAllPermissions),
@@ -670,7 +694,7 @@ async fn invoke_discovery(tool: &dyn Tool, input: Value) -> Result<Value, ToolEr
                 "discovery",
                 tool.spec().name.clone(),
                 input,
-                "refresh-test",
+                session,
                 "turn",
             ),
             &mut context.borrowed(),
@@ -1055,7 +1079,7 @@ async fn mcp_skill_inventory_does_not_publish_retired_or_failed_work() {
     let _ = release.send(());
     eventually(async || new.state.lock().await.skills.cursor_requests.len() == 1).await;
     assert!(skill_names(&runtime).is_empty());
-    let (records, tools) = runtime.discovery_catalog().await.unwrap();
+    let SearchCatalog { records, tools, .. } = runtime.discovery_catalog(false).await.unwrap();
     assert!(matches!(records["peer"].status, ServerStatus::Connected));
     assert_eq!(tools["peer"].len(), 1);
 }

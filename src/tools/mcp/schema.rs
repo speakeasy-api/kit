@@ -250,7 +250,11 @@ impl Tool for ToolSchema {
             ));
         }
         let scope = DiscoveryScope::new(&self.artifact_root, &request);
-        let (records, available) = self.runtime.discovery_catalog().await?;
+        let super::SearchCatalog {
+            records,
+            tools: available,
+            ..
+        } = self.runtime.discovery_catalog(false).await?;
         let output = tokio::task::spawn_blocking(move || {
             for (server, tools) in available {
                 for spec in tools {

@@ -1890,13 +1890,20 @@ async fn session_actor<S: ModelSession + Send + 'static>(
     let mut model_switch = model_switch::Guard::default();
     let pending = handle.pending_prompts();
     let structured_completion = background_stop.is_some();
+    let mut prefer_task = false;
+    let mut mcp_blocked = false;
     loop {
         // Administrative commands (notably close) take precedence over another
         // turn. Prompt admission itself is synchronous in the receive handler.
+        // A selected batch can race Stop before its signal is queued. Once that
+        // generation is cancelled, wait for escalation before trying it again.
+        let allow_mcp =
+            !mcp_blocked && (!structured_completion || !admitted_generation.is_cancelled());
         let mcp = async {
-            match mcp_events.recv().await {
-                Some(event) => event,
-                None => std::future::pending().await,
+            if allow_mcp && let Some(event) = mcp_events.recv().await {
+                event
+            } else {
+                std::future::pending().await
             }
         };
         let stop = async {
@@ -1911,23 +1918,25 @@ async fn session_actor<S: ModelSession + Send + 'static>(
             let prompt = std::pin::pin!(pending.ready());
             let mcp = std::pin::pin!(mcp);
             let task = std::pin::pin!(tasks.next_event());
-            let work = select(prompt, select(mcp, task));
+            let autonomous = std::pin::pin!(super::select_autonomous(mcp, task, &mut prefer_task));
+            let work = select(prompt, autonomous);
             match select(command, select(stop, work)).await {
                 Either::Left((command, _)) => Some(Either::Left(command)),
                 Either::Right((Either::Left(((), _)), _)) => {
                     admitted_generation = handle.cancellation_handle().checkpoint();
                     super::cancel_background_jobs(&tasks, &background_jobs).await;
+                    mcp_blocked = false;
                     continue;
                 }
                 Either::Right((Either::Right((Either::Left(((), _)), _)), _)) => None,
                 Either::Right((Either::Right((Either::Right((work, _)), _)), _)) => {
-                    Some(Either::Right(match work {
-                        Either::Left((event, _)) => Either::Left(event),
-                        Either::Right((event, _)) => Either::Right(event),
-                    }))
+                    Some(Either::Right(work))
                 }
             }
         };
+        if !matches!(&event, Some(Either::Right(Either::Left(_)))) {
+            mcp_blocked = false;
+        }
         // A Stop racing event selection must also fence prompt preparation
         // and autonomous work. Advance the admitted generation only when selecting
         // escalation above; otherwise the actor can start work ahead of Stop.
@@ -2207,12 +2216,12 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                 }
             },
             Either::Right(Either::Left(event)) => {
+                if !event.claim() {
+                    continue;
+                }
                 let result = async {
                     let cancellation = turn_checkpoint();
-                    match driver.commit_input(
-                        vec![Item::notification(event.message)],
-                        cancellation.clone(),
-                    ) {
+                    match commit_mcp_input(&mut driver, &event, cancellation.clone()) {
                         Ok(()) => {
                             drive_autonomous(
                                 TurnContext {
@@ -2237,7 +2246,18 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                             )
                             .await
                         }
-                        Err(error) => Err(map_loop_error(&session_id, &error)),
+                        Err(error) => {
+                            if event.is_batch() {
+                                mcp_events.retry(event);
+                                // For an unresolved interrupt, wait for other driver work.
+                                mcp_blocked = !matches!(error, LoopError::Cancelled);
+                            }
+                            if matches!(error, LoopError::Cancelled) {
+                                Ok(())
+                            } else {
+                                Err(map_loop_error(&session_id, &error))
+                            }
+                        }
                     }
                 }
                 .instrument(crate::telemetry::error_spans::operation("acp_autonomous"))
@@ -2290,6 +2310,20 @@ async fn session_actor<S: ModelSession + Send + 'static>(
             hooks.drain_turn_events(&session_id.to_string()).await;
         }
     }
+}
+
+fn commit_mcp_input<S: ModelSession>(
+    driver: &mut LoopDriver<S>,
+    event: &crate::tools::mcp::McpEvent,
+    cancellation: TurnCancellation,
+) -> Result<(), LoopError> {
+    if cancellation.is_cancelled() {
+        return Err(LoopError::Cancelled);
+    }
+    driver.commit_input(
+        vec![Item::notification(event.message.clone())],
+        cancellation,
+    )
 }
 
 struct TurnContext<'a, T> {
@@ -6017,6 +6051,35 @@ mod tests {
                         |part| matches!(part, Part::Text(text) if text.text == "autonomous content")
                     ))
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_input_rejected_by_stop_can_commit_under_the_next_checkpoint() {
+        let integration = AcpIntegration::default();
+        let session = wire::SessionId::new("mcp-stop-race");
+        let handle = bind_test_session(&integration, &session, RecordingSink::default());
+        let (mut driver, _turns) = test_driver(TestOutcome::Content, "mcp-stop-race").await;
+        let cancellation = handle.cancellation_handle();
+        let checkpoint = cancellation.checkpoint();
+        let event = crate::tools::mcp::McpEvent::notification("MCP event racing Stop");
+
+        handle.interrupt();
+        assert!(matches!(
+            commit_mcp_input(&mut driver, &event, checkpoint),
+            Err(LoopError::Cancelled)
+        ));
+        let notification_count = |driver: &LoopDriver<TestSession>| {
+            driver
+                .snapshot()
+                .transcript
+                .iter()
+                .filter(|item| item.kind == ItemKind::Notification)
+                .count()
+        };
+        assert_eq!(notification_count(&driver), 0);
+
+        commit_mcp_input(&mut driver, &event, cancellation.checkpoint()).unwrap();
+        assert_eq!(notification_count(&driver), 1);
     }
 
     #[tokio::test]
