@@ -1,4 +1,10 @@
 use super::*;
+use rmcp::transport::auth::{AuthError, CredentialStore, StoredCredentials};
+
+type Authority = super::Authority<StoredCredentials>;
+type Lease = super::Lease<StoredCredentials>;
+type BrowserClaim = super::BrowserClaim<StoredCredentials>;
+type Record = super::Record<StoredCredentials>;
 
 fn credentials(client: &str) -> StoredCredentials {
     StoredCredentials::new(client.into(), None, vec!["read".into()], None)
@@ -44,7 +50,7 @@ async fn migrates_plain_current_or_legacy_once_and_masks_old_credentials_after_s
             new_generation().unwrap(),
             Some(legacy_identity.clone()),
         );
-        let legacy = storage.entry(NAMESPACE, &legacy_identity);
+        let legacy = storage.entry(StoredCredentials::NAMESPACE, &legacy_identity);
         let old = serde_json::to_vec(&credentials("old")).unwrap();
         legacy.save(&old).unwrap();
         if plain_current {
@@ -191,6 +197,23 @@ async fn expired_claim_cannot_commit_and_can_be_replaced() {
 }
 
 #[tokio::test]
+async fn expired_rotation_leaves_the_active_grant_unchanged() {
+    let authority = memory();
+    let active = owned(&authority, false).await;
+    active.commit(credentials("original")).await.unwrap();
+    assert!(
+        !active
+            .rotate(credentials("late"), Some(tokio::time::Instant::now()))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        active.load_grant().await.unwrap().unwrap().client_id,
+        "original"
+    );
+}
+
+#[tokio::test]
 async fn ordinary_upgrade_keeps_latest_grant_until_commit() {
     let authority = memory();
     let active = owned(&authority, false).await;
@@ -298,13 +321,16 @@ async fn refresh_scope_reuses_lock_for_adapter_load_save_and_clear() {
     active.commit(credentials("original")).await.unwrap();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        with_refresh_lock(&authority.storage, async {
-            assert_eq!(active.load().await?.unwrap().client_id, "original");
-            active.save(credentials("updated")).await?;
-            assert_eq!(active.load().await?.unwrap().client_id, "updated");
-            active.clear().await?;
-            Ok(())
-        }),
+        refresh_scope(&authority.storage)
+            .await
+            .unwrap()
+            .scope(async {
+                assert_eq!(active.load().await?.unwrap().client_id, "original");
+                active.save(credentials("updated")).await?;
+                assert_eq!(active.load().await?.unwrap().client_id, "updated");
+                active.clear().await?;
+                Ok::<_, AuthError>(())
+            }),
     )
     .await;
     result.unwrap().unwrap();
@@ -318,21 +344,24 @@ async fn canceled_refresh_scope_retains_lock_until_blocking_mutation_finishes() 
     let (started_tx, started_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel();
     let writer = tokio::spawn(async move {
-        with_refresh_lock(&task_authority.storage, async {
-            task_authority
-                .run(move |authority| {
-                    started_tx.send(()).unwrap();
-                    release_rx.recv().unwrap();
-                    authority.write(&Record::Active {
-                        generation: new_generation()?,
-                        credentials: Box::new(credentials("completed")),
-                        upgrade: None,
+        refresh_scope(&task_authority.storage)
+            .await
+            .unwrap()
+            .scope(async {
+                task_authority
+                    .run(move |authority| {
+                        started_tx.send(()).unwrap();
+                        release_rx.recv().unwrap();
+                        authority.write(&Record::Active {
+                            generation: new_generation()?,
+                            credentials: Box::new(credentials("completed")),
+                            upgrade: None,
+                        })
                     })
-                })
-                .await
-                .map_err(AuthError::InternalError)
-        })
-        .await
+                    .await
+                    .map_err(AuthError::InternalError)
+            })
+            .await
     });
     started_rx.await.unwrap();
     writer.abort();

@@ -15,7 +15,7 @@
 )]
 
 mod acp_child;
-mod ahp;
+pub mod ahp;
 mod artifacts;
 pub mod compaction;
 mod compose_output;
@@ -32,6 +32,7 @@ mod file_search;
 mod filesystem;
 pub mod gateway;
 mod managed_files;
+mod oauth;
 pub mod plugins;
 pub(crate) mod process_tree;
 pub mod protocols;

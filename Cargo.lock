@@ -92,12 +92,15 @@ dependencies = [
 
 [[package]]
 name = "agenthooksprotocol"
-version = "0.10.1"
+version = "0.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d538f4e71bc13e4bd1c48b767188a49de5401676a94b9d7561116d4f83cd95fd"
+checksum = "eb66b969891a67293e6c80fef65ac6e047d1c23175dd9079570388df7e4baf81"
 dependencies = [
+ "fluent-uri",
  "http",
  "jsonschema",
+ "jsonwebtoken",
+ "oauth2",
  "reqwest",
  "serde",
  "serde_json",

@@ -1,4 +1,5 @@
 //! Agent Hooks Protocol integration at Kit's native lifecycle seams.
+pub mod auth;
 mod injection;
 pub(crate) mod messages;
 mod model;
@@ -63,6 +64,7 @@ pub(crate) fn tool_event(request: &agentkit_tools_core::ToolRequest) -> Option<S
 /// Registered hook backends with the event grants Kit implements.
 pub struct Hooks {
     sdk: Arc<agenthooksprotocol::Hooks>,
+    preparations: Arc<auth::Preparations>,
     injections: injection::Injections,
     messages: messages::Routes,
     turn_events: turn::TurnQueues,
@@ -86,20 +88,29 @@ impl Hooks {
 
     /// Loads `~/.agents/hooks.json`, then `<root>/.agents/hooks.json`. Project
     /// hooks replace global hooks with the same id. Invalid files are skipped.
-    pub(crate) fn load(root: &Path) -> Option<Arc<Self>> {
-        let mut merged: Option<Registration> = None;
-        for directory in crate::runtime::agents_directories(root).iter().rev() {
-            let path = directory.join(CONFIG_FILE);
-            match read(&path) {
-                Ok(Some(registration)) => merge(&mut merged, registration),
-                Ok(None) => {}
-                Err(error) => eprintln!("kit: ignoring {}: {error}", path.display()),
-            }
-        }
-        let registration = merged?;
-        match options().and_then(|options| Self::new(registration, options)) {
+    pub(crate) fn load(
+        root: &Path,
+        credential_storage: &crate::credentials::CredentialStorage,
+    ) -> Option<Arc<Self>> {
+        let (registration, owners) = load_registration(root)?;
+        auth::warn_unsupported_interactive_upload_bindings(&registration);
+        let interactive_ids = auth::interactive_login_backend_ids(&registration);
+        let preparations = Arc::new(auth::Preparations::new(
+            credential_storage,
+            &owners,
+            &interactive_ids,
+        ));
+        match options_with_interactive_ids(
+            credential_storage,
+            interactive_ids,
+            owners,
+            preparations.clone(),
+        )
+        .and_then(|options| Self::new(registration, options))
+        {
             Ok(mut hooks) => {
                 hooks.root = Some(root.to_path_buf());
+                hooks.preparations = preparations;
                 Some(Arc::new(hooks))
             }
             Err(error) => {
@@ -114,6 +125,7 @@ impl Hooks {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             sdk: Arc::new(sdk),
+            preparations: Arc::default(),
             injections: injection::Injections::default(),
             messages: messages::Routes::default(),
             turn_events: turn::TurnQueues::default(),
@@ -123,6 +135,7 @@ impl Hooks {
 
     /// Snapshot immutable workspace context; session identity always comes from the caller.
     fn session(&self, id: &str) -> Box<Session> {
+        self.preparations.observe();
         let mut session = Session::new(id);
         if self.injections.is_child(id) {
             session.agent = Presence::Present(agenthooksprotocol::SessionAgent::new(id));
@@ -298,7 +311,24 @@ pub(crate) enum Compaction {
     Instructions(String),
 }
 
-fn options() -> Result<HooksOptions, String> {
+#[cfg(test)]
+fn options(
+    credential_storage: &crate::credentials::CredentialStorage,
+) -> Result<HooksOptions, String> {
+    options_with_interactive_ids(
+        credential_storage,
+        std::collections::HashSet::new(),
+        Default::default(),
+        Arc::default(),
+    )
+}
+
+fn options_with_interactive_ids(
+    credential_storage: &crate::credentials::CredentialStorage,
+    interactive_login_ids: std::collections::HashSet<String>,
+    owners: RegistrationOwners,
+    preparations: Arc<auth::Preparations>,
+) -> Result<HooksOptions, String> {
     let capabilities = HostCapabilities {
         session_start: Some(
             capability::session_start()
@@ -381,11 +411,131 @@ fn options() -> Result<HooksOptions, String> {
         capabilities,
     );
     options.backend.inherit_environment = true;
-    // A user-configured hook is trusted to receive event bodies and choose its
-    // upload destinations, credential bindings, and header forwarding policy.
-    // Discovery does not expand Kit's host event/effect grants.
-    options.authorize_configuration = Some(Arc::new(|_, _| Ok(true)));
+    options.backend.auth_provider = Some(Arc::new(auth::providers(
+        credential_storage.clone(),
+        owners,
+        preparations,
+        None,
+    )));
+    let seen_diagnostics = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<(
+        String,
+        &'static str,
+        Option<&'static str>,
+    )>::new()));
+    let options = options.on_configuration_skipped(move |diagnostic| {
+        let key = (
+            diagnostic.backend_id.clone(),
+            diagnostic.code.as_str(),
+            diagnostic.auth_error.map(|e| e.as_str()),
+        );
+        let first_time = seen_diagnostics
+            .lock()
+            .map(|mut seen| seen.insert(key))
+            .unwrap_or(true);
+        let interactive = interactive_login_ids.contains(&diagnostic.backend_id);
+        let message = format_configuration_skipped_diagnostic(diagnostic, interactive);
+        tracing::warn!(
+            backend_id = %diagnostic.backend_id,
+            code = diagnostic.code.as_str(),
+            auth_error = diagnostic.auth_error.map(|e| e.as_str()),
+            "{message}"
+        );
+        if first_time {
+            eprintln!("kit: {message}");
+        }
+    });
     Ok(options)
+}
+
+pub(crate) fn format_configuration_skipped_diagnostic(
+    diagnostic: &agenthooksprotocol::hooks::ConfigurationDiagnostic,
+    interactive_login_supported: bool,
+) -> String {
+    format_configuration_skipped_fields(
+        &diagnostic.backend_id,
+        diagnostic.code,
+        diagnostic.auth_error,
+        diagnostic.recovery,
+        interactive_login_supported,
+    )
+}
+
+pub(crate) fn format_configuration_skipped_fields(
+    backend_id: &str,
+    code: agenthooksprotocol::hooks::ConfigurationSkipCode,
+    auth_error: Option<agenthooksprotocol::auth::AuthErrorCode>,
+    recovery: Option<agenthooksprotocol::auth::AuthRecovery>,
+    interactive_login_supported: bool,
+) -> String {
+    if code == agenthooksprotocol::hooks::ConfigurationSkipCode::LocalSecret {
+        return format!(
+            "agent hook `{backend_id}` configuration skipped: discovered upload authentication references a local secret (such as `tokenEnv`), which is no longer trusted from remote discovery; move the upload credential binding and subscriptions into local `hooks.json` registration"
+        );
+    }
+    if let Some(auth_error) = auth_error {
+        let hint = match recovery {
+            Some(agenthooksprotocol::auth::AuthRecovery::Login) if interactive_login_supported => {
+                format!(
+                    "; run `kit hooks login {backend_id}` (restart running sessions if using keychain storage)"
+                )
+            }
+            Some(agenthooksprotocol::auth::AuthRecovery::Configure) => {
+                "; check the hook authentication configuration in `hooks.json`".to_owned()
+            }
+            _ => String::new(),
+        };
+        format!(
+            "agent hook `{backend_id}` configuration skipped due to authentication error ({}){hint}",
+            auth_error.as_str()
+        )
+    } else {
+        format!(
+            "agent hook `{backend_id}` configuration skipped ({})",
+            code.as_str()
+        )
+    }
+}
+
+// A registration keeps its history across binding edits. A project shadowing a
+// global hook must never gain access to the global grant or logout authority.
+#[derive(Default)]
+struct RegistrationOwners(std::collections::HashMap<String, String>);
+
+impl RegistrationOwners {
+    fn key<'a>(&'a self, id: &'a str) -> &'a str {
+        self.0.get(id).map(String::as_str).unwrap_or(id)
+    }
+}
+
+fn owner_key(root: &Path, id: &str) -> String {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let mut hash = blake3::Hasher::new();
+    hash.update(root.as_os_str().as_encoded_bytes());
+    hash.update(&[0]);
+    hash.update(id.as_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
+fn load_registration(root: &Path) -> Option<(Registration, RegistrationOwners)> {
+    let mut owners = RegistrationOwners::default();
+    let mut merged: Option<Registration> = None;
+    for directory in crate::runtime::agents_directories(root).iter().rev() {
+        let path = directory.join(CONFIG_FILE);
+        match read(&path) {
+            Ok(Some(registration)) => {
+                let source = directory.parent().unwrap_or(root);
+                for hook in &registration.hooks {
+                    owners
+                        .0
+                        .insert(hook.id.to_string(), owner_key(source, hook.id.as_str()));
+                }
+                merge(&mut merged, registration);
+            }
+            Ok(None) => {}
+            Err(error) => eprintln!("kit: ignoring {}: {error}", path.display()),
+        }
+    }
+    merged.map(|registration| (registration, owners))
 }
 
 fn read(path: &Path) -> Result<Option<Registration>, String> {

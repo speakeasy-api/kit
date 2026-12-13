@@ -1,27 +1,17 @@
 use std::time::Duration;
 
+use crate::oauth::browser::{self, Loopback, respond};
 use rmcp::transport::auth::{
     AuthError, AuthorizationManager, AuthorizationRequest, AuthorizationSession, OAuthClientConfig,
 };
 use serde::Deserialize;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-    time::timeout,
-};
+use tokio::{net::TcpStream, time::timeout};
 
 use super::{
     CredentialStorage,
     credentials::{self, Authority, BrowserClaim, Lease},
 };
 use rmcp::transport::auth::{CredentialStore, InMemoryCredentialStore};
-
-pub const FLOW_TIMEOUT: Duration = Duration::from_secs(10 * 60);
-/// Kit's published client ID metadata document. Servers that accept URL
-/// client IDs read Kit's name, site and logo from it; the others fall back
-/// to dynamic registration.
-const CLIENT_METADATA_URL: &str = "https://kitagent.dev/oauth/client.json";
-const MAX_CALLBACK_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -36,33 +26,6 @@ pub struct InteractiveConfig {
     dynamic_registration: bool,
     #[serde(default)]
     scopes: Vec<String>,
-}
-
-impl InteractiveConfig {
-    /// Rejects options that contradict each other.
-    fn validate(&self) -> Result<(), String> {
-        if self.dynamic_registration && self.client_metadata_url.is_some() {
-            return Err("`dynamicRegistration` and `clientMetadataUrl` cannot be combined".into());
-        }
-        // A pre-registered client is never registered, so the flag would
-        // do nothing.
-        if self.dynamic_registration && self.client_id.is_some() {
-            return Err("`dynamicRegistration` and `clientId` cannot be combined".into());
-        }
-        Ok(())
-    }
-
-    /// The client metadata document offered during registration, if any.
-    fn metadata_url(&self) -> Option<&str> {
-        if self.dynamic_registration {
-            return None;
-        }
-        Some(
-            self.client_metadata_url
-                .as_deref()
-                .unwrap_or(CLIENT_METADATA_URL),
-        )
-    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -103,7 +66,14 @@ impl Config {
 
     fn interactive(&self) -> Result<&InteractiveConfig, String> {
         match self {
-            Self::Oauth(config) => config.validate().map(|()| config),
+            Self::Oauth(config) => {
+                browser::validate_registration(
+                    config.dynamic_registration,
+                    config.client_id.as_deref(),
+                    config.client_metadata_url.as_deref(),
+                )?;
+                Ok(config)
+            }
             Self::Machine(_) | Self::Workload(_) => {
                 Err("machine MCP authentication does not support interactive authorization".into())
             }
@@ -128,7 +98,7 @@ pub(super) struct PendingAuthorization {
     pub claim: BrowserClaim,
     staged: InMemoryCredentialStore,
     pub url: String,
-    listener: TcpListener,
+    listener: Loopback,
     session: AuthorizationSession,
 }
 
@@ -139,6 +109,12 @@ pub(super) async fn begin(
     required_scope: Option<&str>,
     www_authenticate: Option<&str>,
 ) -> Result<PendingAuthorization, String> {
+    let config = config.interactive()?;
+    if config.client_id.is_none()
+        && let Some(url) = config.client_metadata_url.as_deref()
+    {
+        browser::validate_cimd_url(url)?;
+    }
     // The SDK can write during registration and token exchange. Neither
     // operation can publish to the shared store until the claim commits.
     let staged = InMemoryCredentialStore::new();
@@ -146,7 +122,6 @@ pub(super) async fn begin(
         .await
         .map_err(|error| format!("OAuth setup failed: {error}"))?;
     manager.set_credential_store(staged.clone());
-    let config = config.interactive()?;
     let metadata = manager
         .resolve_metadata_from_challenge(www_authenticate)
         .await
@@ -161,32 +136,28 @@ pub(super) async fn begin(
     }
     let scopes = manager.select_scopes(Some(&requested.join(" ")), &defaults);
     let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .map_err(|error| format!("could not bind OAuth callback: {error}"))?;
-    let redirect_uri = format!(
-        "http://{}/callback",
-        listener
-            .local_addr()
-            .map_err(|error| format!("could not inspect OAuth callback: {error}"))?
-    );
+    let listener = Loopback::bind("/callback").await?;
+    let redirect_uri = listener.redirect_uri();
 
     let session = if let Some(client_id) = config.client_id.as_deref() {
         manager
             .configure_client(
-                OAuthClientConfig::new(client_id, &redirect_uri).with_scopes(scopes.clone()),
+                OAuthClientConfig::new(client_id, redirect_uri).with_scopes(scopes.clone()),
             )
             .map_err(|error| format!("OAuth client configuration failed: {error}"))?;
         let url = manager
             .get_authorization_url(&scope_refs)
             .await
             .map_err(|error| format!("could not create OAuth URL: {error}"))?;
-        AuthorizationSession::for_scope_upgrade(manager, url, &redirect_uri)
+        AuthorizationSession::for_scope_upgrade(manager, url, redirect_uri)
     } else {
-        let mut request = AuthorizationRequest::new(&redirect_uri)
+        let mut request = AuthorizationRequest::new(redirect_uri)
             .with_scopes(scopes)
             .with_client_name("Kit");
-        if let Some(url) = config.metadata_url() {
+        if let Some(url) = browser::metadata_url(
+            config.dynamic_registration,
+            config.client_metadata_url.as_deref(),
+        ) {
             request = request.with_client_metadata_url(url);
         }
         AuthorizationSession::new(manager, request)
@@ -330,47 +301,27 @@ pub(super) async fn finish(
         result
             .as_ref()
             .err()
-            .map(|_| "Sign-in expired, was replaced, or could not be saved."),
+            .map(|_| "Check sign-in status in Kit before retrying."),
     )
     .await;
     result
 }
 
 async fn wait_for_callback(
-    listener: &TcpListener,
+    listener: &Loopback,
     session: &AuthorizationSession,
 ) -> Result<TcpStream, String> {
-    let address = listener
-        .local_addr()
-        .map_err(|error| format!("could not inspect OAuth callback: {error}"))?;
     loop {
-        let (mut stream, _) = listener
-            .accept()
-            .await
-            .map_err(|error| format!("OAuth callback failed: {error}"))?;
-        let target = match timeout(Duration::from_secs(5), request_target(&mut stream)).await {
-            Ok(Ok(target))
-                if target.starts_with("/callback?")
-                    && ((has_query_param(&target, "code")
-                        && has_query_param(&target, "state"))
-                        || has_query_param(&target, "error")) =>
-            {
-                target
-            }
-            _ => {
-                respond(&mut stream, false, None).await;
-                continue;
-            }
+        let (mut stream, query) = listener.accept().await?;
+        let Some(callback) = browser::Callback::parse(&query) else {
+            respond(&mut stream, false, None).await;
+            continue;
         };
-        let explicit_error = has_query_param(&target, "error");
-        let callback_url = format!("http://{address}{target}");
+        let explicit_error = callback.result.is_err();
+        let callback_url = format!("{}?{query}", listener.redirect_uri());
         let result = session.handle_callback_url(&callback_url).await;
-        let description = if explicit_error && result.is_err() {
-            url::Url::parse(&callback_url).ok().and_then(|url| {
-                url.query_pairs()
-                    .find(|(key, _)| key == "error_description")
-                    .map(|(_, value)| value.into_owned())
-            })
+        let description = if explicit_error {
+            callback.description
         } else {
             None
         };
@@ -384,109 +335,6 @@ async fn wait_for_callback(
             }
         }
     }
-}
-
-async fn request_target(stream: &mut TcpStream) -> Result<String, String> {
-    let mut bytes = Vec::new();
-    loop {
-        if bytes.len() >= MAX_CALLBACK_BYTES {
-            return Err("OAuth callback request was too large".into());
-        }
-        let mut chunk = [0; 1024];
-        let read = stream
-            .read(&mut chunk)
-            .await
-            .map_err(|error| format!("could not read OAuth callback: {error}"))?;
-        if read == 0 {
-            return Err("OAuth callback closed before sending a request".into());
-        }
-        bytes.extend_from_slice(&chunk[..read]);
-        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
-            break;
-        }
-    }
-    parse_request_target(&bytes)
-}
-
-fn has_query_param(target: &str, name: &str) -> bool {
-    target
-        .split_once('?')
-        .map(|(_, query)| {
-            query
-                .split('&')
-                .filter_map(|field| field.split_once('='))
-                .any(|(key, value)| key == name && !value.is_empty())
-        })
-        .unwrap_or(false)
-}
-
-fn parse_request_target(bytes: &[u8]) -> Result<String, String> {
-    let request =
-        std::str::from_utf8(bytes).map_err(|_| "OAuth callback was not valid HTTP".to_string())?;
-    let mut parts = request
-        .lines()
-        .next()
-        .ok_or_else(|| "OAuth callback was empty".to_string())?
-        .split_whitespace();
-    if parts.next() != Some("GET") {
-        return Err("OAuth callback must use GET".into());
-    }
-    parts
-        .next()
-        .map(str::to_string)
-        .ok_or_else(|| "OAuth callback omitted its target".into())
-}
-
-fn callback_page(success: bool, description: Option<&str>) -> String {
-    let (state, badge, title, heading, message) = if success {
-        (
-            "",
-            "Success",
-            "Authentication successful",
-            "Authentication successful.",
-            "You can close this tab and return to Kit.",
-        )
-    } else {
-        (
-            "failed",
-            "Failed",
-            "Authentication failed",
-            "Let’s try that again.",
-            "Return to Kit to restart authentication. You can close this tab.",
-        )
-    };
-    let detail = description
-        .filter(|text| !success && !text.trim().is_empty())
-        .map(|text| {
-            // Provider text is untrusted. Bound it before escaping, and insert it last.
-            let text: String = text.trim().chars().take(512).collect();
-            let escaped = text
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&#39;");
-            format!("<p class=\"error-detail\">{escaped}</p>")
-        })
-        .unwrap_or_default();
-    include_str!("auth-page.html")
-        .replace("{title}", title)
-        .replace("{state}", state)
-        .replace("{badge}", badge)
-        .replace("{heading}", heading)
-        .replace("{message}", message)
-        .replace("{detail}", &detail)
-}
-
-async fn respond(stream: &mut TcpStream, success: bool, description: Option<&str>) {
-    let status = if success { "200 OK" } else { "400 Bad Request" };
-    let body = callback_page(success, description);
-    let response = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n{body}",
-        body.len()
-    );
-    let _ = stream.write_all(response.as_bytes()).await;
-    let _ = stream.shutdown().await;
 }
 
 #[cfg(test)]
@@ -519,47 +367,21 @@ mod tests {
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{
-        Config, begin, credential_identity, has_query_param, parse_request_target, refresh, restore,
-    };
+    use super::{Config, begin, credential_identity, refresh, restore};
     use crate::tools::mcp::CredentialStorage;
 
-    #[tokio::test]
-    async fn callback_serves_html_for_success_and_failure() {
-        for (success, status, heading) in [
-            (true, "200 OK", "Authentication successful."),
-            (false, "400 Bad Request", "Let’s try that again."),
-        ] {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
-                .await
-                .unwrap();
-            let (mut server, _) = listener.accept().await.unwrap();
-            super::respond(&mut server, success, Some("Denied <script> & {heading}")).await;
-            let mut response = String::new();
-            client.read_to_string(&mut response).await.unwrap();
-            assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
-            assert!(response.contains("Content-Type: text/html; charset=utf-8"));
-            assert!(response.contains(heading));
-            assert_eq!(
-                response.contains("Denied &lt;script&gt; &amp; {heading}"),
-                !success
-            );
-            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-            assert!(headers.contains(&format!("Content-Length: {}", body.len())));
-        }
-    }
-
     #[test]
-    fn callback_accepts_only_get_requests_with_targets() {
-        assert_eq!(
-            parse_request_target(b"GET /callback?code=x&state=y HTTP/1.1\r\n\r\n").unwrap(),
-            "/callback?code=x&state=y"
-        );
-        assert!(parse_request_target(b"POST /callback HTTP/1.1\r\n\r\n").is_err());
-        assert!(parse_request_target(b"GET\r\n\r\n").is_err());
-        assert!(has_query_param("/callback?code=x&state=y", "state"));
-        assert!(!has_query_param("/callback?junk", "state"));
+    fn query_parameters_require_values() {
+        use crate::oauth::browser::Callback;
+        assert!(Callback::parse("code=x&state=y").is_some());
+        for query in [
+            "junk",
+            "code=x&state=",
+            "code=x&state=y&state=z",
+            "code=x&state=y&error=bad",
+        ] {
+            assert!(Callback::parse(query).is_none());
+        }
     }
 
     #[test]
@@ -974,7 +796,7 @@ mod tests {
     async fn sign_in_offers_kits_metadata_document_by_default() {
         assert_eq!(
             authorization_client_id(serde_json::json!({"type":"oauth"})).await,
-            super::CLIENT_METADATA_URL
+            crate::oauth::browser::CLIENT_METADATA_URL
         );
     }
 
@@ -987,6 +809,21 @@ mod tests {
             .await,
             "dcr-client"
         );
+    }
+
+    #[tokio::test]
+    async fn unused_metadata_url_does_not_strand_an_existing_login() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "type": "oauth", "clientId": "registered", "clientMetadataUrl": "https://example.com/"
+        }))
+        .unwrap();
+        let authority = super::authority(
+            "https://example.com/mcp",
+            &config,
+            &crate::credentials::CredentialStorage::Memory,
+        )
+        .unwrap();
+        authority.clear().await.unwrap();
     }
 
     #[test]

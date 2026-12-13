@@ -454,6 +454,126 @@ impl McpArgs {
     }
 }
 
+impl HooksAction {
+    fn augment_command(command: clap::Command) -> clap::Command {
+        let command = command.subcommand(
+            clap::Command::new("list")
+                .about("List configured agent hook backends and their authentication status"),
+        );
+        let command = command.subcommand({
+            let command = clap::Command::new("login")
+                .about("Authenticate an HTTP agent hook backend via OAuth 2.1 (PKCE S256)");
+            command
+                .arg(
+                    clap::Arg::new("hook_id")
+                        .value_name("HOOK_ID")
+                        .value_parser(clap::value_parser!(String))
+                        .action(clap::ArgAction::Set)
+                        .required(true)
+                        .help("Registered hook backend ID"),
+                )
+                .arg(
+                    clap::Arg::new("client_id")
+                        .long("client-id")
+                        .value_name("CLIENT_ID")
+                        .value_parser(clap::value_parser!(String))
+                        .action(clap::ArgAction::Set)
+                        .help("Pre-registered OAuth client ID (for unbound hooks)"),
+                )
+                .arg(
+                    clap::Arg::new("client_metadata_url")
+                        .long("client-metadata-url")
+                        .value_name("URL")
+                        .value_parser(clap::value_parser!(String))
+                        .action(clap::ArgAction::Set)
+                        .help("HTTPS URL of a Client ID Metadata Document (CIMD)"),
+                )
+                .arg(
+                    clap::Arg::new("dynamic_registration")
+                        .long("dynamic-registration")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Use RFC 7591 dynamic client registration instead of CIMD"),
+                )
+                .arg(
+                    clap::Arg::new("scope")
+                        .long("scope")
+                        .value_name("SCOPE")
+                        .value_parser(clap::value_parser!(String))
+                        .action(clap::ArgAction::Append)
+                        .help("OAuth scope to request (repeatable)"),
+                )
+                .arg(
+                    clap::Arg::new("token_auth_method")
+                        .long("token-auth-method")
+                        .value_name("METHOD")
+                        .value_parser(clap::value_parser!(String))
+                        .action(clap::ArgAction::Set)
+                        .help("Token endpoint auth method for confidential clients (`client_secret_basic` or `client_secret_post`)"),
+                )
+                .arg(
+                    clap::Arg::new("no_browser")
+                        .long("no-browser")
+                        .action(clap::ArgAction::SetTrue)
+                        .help("Print the authorization URL without opening a browser"),
+                )
+        });
+        let command = command.subcommand({
+            let command = clap::Command::new("status")
+                .about("Show authentication status for one or all configured agent hooks");
+            command.arg(
+                clap::Arg::new("hook_id")
+                    .value_name("HOOK_ID")
+                    .value_parser(clap::value_parser!(String))
+                    .action(clap::ArgAction::Set)
+                    .help("Registered hook backend ID (omit to show all hooks)"),
+            )
+        });
+        command.subcommand({
+            let command = clap::Command::new("logout")
+                .about("Remove stored OAuth credentials for an agent hook backend");
+            command.arg(
+                clap::Arg::new("hook_id")
+                    .value_name("HOOK_ID")
+                    .value_parser(clap::value_parser!(String))
+                    .action(clap::ArgAction::Set)
+                    .required(true)
+                    .help("Registered hook backend ID"),
+            )
+        })
+    }
+
+    fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        let (name, matches) = required_subcommand(matches)?;
+        match name {
+            "list" => Ok(Self::List),
+            "login" => Ok(Self::Login {
+                hook_id: required_arg(matches, "hook_id")?,
+                options: kit::ahp::auth::HookLoginOptions {
+                    client_id: optional_arg(matches, "client_id")?,
+                    client_metadata_url: optional_arg(matches, "client_metadata_url")?,
+                    dynamic_registration: required_arg(matches, "dynamic_registration")?,
+                    scopes: matches
+                        .get_many::<String>("scope")
+                        .map(|values| values.cloned().collect())
+                        .unwrap_or_default(),
+                    token_auth_method: optional_arg(matches, "token_auth_method")?,
+                    no_browser: required_arg(matches, "no_browser")?,
+                },
+            }),
+            "status" => Ok(Self::Status {
+                hook_id: optional_arg(matches, "hook_id")?,
+            }),
+            "logout" => Ok(Self::Logout {
+                hook_id: required_arg(matches, "hook_id")?,
+            }),
+            _ => Err(clap::Error::raw(
+                clap::error::ErrorKind::InvalidSubcommand,
+                format!("unknown subcommand {name}"),
+            )),
+        }
+    }
+}
+
 impl AuthAction {
     fn augment_command(command: clap::Command) -> clap::Command {
         let command = command.subcommand({
@@ -747,6 +867,23 @@ impl Command {
             let command = AuthAction::augment_command(command)
                 .subcommand_required(true)
                 .arg_required_else_help(true);
+            CredentialArgs::augment_command(command)
+        });
+        let command = command.subcommand({
+            let command = clap::Command::new("hooks")
+                .about("Manage Agent Hooks Protocol (AHP) authentication");
+            let command = HooksAction::augment_command(command)
+                .subcommand_required(true)
+                .arg_required_else_help(true)
+                .arg(
+                    clap::Arg::new("root")
+                        .long("root")
+                        .value_name("ROOT")
+                        .value_parser(clap::value_parser!(PathBuf))
+                        .action(clap::ArgAction::Set)
+                        .help("Working directory and project context (defaults to config or `.`)")
+                        .global(true),
+                );
             CredentialArgs::augment_command(command)
         });
         let command = command.subcommand({
@@ -1179,6 +1316,11 @@ impl Command {
             }),
             "auth" => Ok(Self::Auth {
                 action: AuthAction::from_matches(matches)?,
+                credentials: CredentialArgs::from_matches(matches)?,
+            }),
+            "hooks" => Ok(Self::Hooks {
+                action: HooksAction::from_matches(matches)?,
+                root: optional_arg(matches, "root")?,
                 credentials: CredentialArgs::from_matches(matches)?,
             }),
             "sessions" => Ok(Self::Sessions {
@@ -1716,6 +1858,20 @@ enum AuthProvider {
     Gemini,
 }
 
+enum HooksAction {
+    /// List configured agent hook backends and their authentication status.
+    List,
+    /// Authenticate an HTTP agent hook backend via OAuth 2.1 (PKCE S256).
+    Login {
+        hook_id: String,
+        options: kit::ahp::auth::HookLoginOptions,
+    },
+    /// Show authentication status for one or all configured agent hooks.
+    Status { hook_id: Option<String> },
+    /// Remove stored OAuth credentials for an agent hook backend.
+    Logout { hook_id: String },
+}
+
 enum AuthAction {
     /// Authenticate a service in the configured credential store.
     Login { provider: AuthProvider },
@@ -1760,6 +1916,12 @@ enum Command {
     Auth {
         action: AuthAction,
 
+        credentials: CredentialArgs,
+    },
+    /// Manage Agent Hooks Protocol (AHP) authentication.
+    Hooks {
+        action: HooksAction,
+        root: Option<PathBuf>,
         credentials: CredentialArgs,
     },
     /// List or rename durable sessions for a workspace.
@@ -2333,6 +2495,36 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let storage = credentials.storage(&config)?;
             validate_auth_storage(&action, &storage)?;
             execute_auth(&action, storage, openrouter_api_key).await?;
+        }
+        Command::Hooks {
+            action,
+            root,
+            credentials,
+        } => {
+            let (config, _settings, _telemetry, _openrouter_api_key) = initialize.await?;
+            let storage = credentials.storage(&config)?;
+            if matches!(action, HooksAction::Login { .. })
+                && matches!(storage, CredentialStorage::Memory)
+            {
+                return Err(Box::new(io::Error::other(
+                    "hook login cannot use memory credential storage; select --credential-store file --credential-dir <private-directory> or --credential-store keychain",
+                )));
+            }
+            let root = config.root(root);
+            let output = match action {
+                HooksAction::List => kit::ahp::auth::list_hooks(&root, &storage).await,
+                HooksAction::Status { hook_id } => {
+                    kit::ahp::auth::hook_status(&root, hook_id.as_deref(), &storage).await
+                }
+                HooksAction::Login { hook_id, options } => {
+                    kit::ahp::auth::hook_login(&root, &hook_id, &storage, options).await
+                }
+                HooksAction::Logout { hook_id } => {
+                    kit::ahp::auth::hook_logout(&root, &hook_id, &storage).await
+                }
+            }
+            .map_err(io::Error::other)?;
+            print!("{output}");
         }
         Command::Serve {
             root,
@@ -5090,5 +5282,72 @@ review = "opus"
         let (harnesses, selected) = configured.harnesses().unwrap();
         assert_eq!(selected, "acp.kit");
         assert!(harnesses.is_kit(&selected));
+    }
+
+    #[test]
+    fn hooks_subcommand_parses_list_login_status_and_logout() {
+        use super::HooksAction;
+        let cli = Cli::try_parse_from(["kit", "hooks", "list", "--root", "/tmp/proj"]).unwrap();
+        let Command::Hooks { action, root, .. } = cli.command else {
+            panic!("expected hooks command");
+        };
+        assert!(matches!(action, HooksAction::List));
+        assert_eq!(root.as_deref(), Some(std::path::Path::new("/tmp/proj")));
+
+        let cli = Cli::try_parse_from([
+            "kit",
+            "hooks",
+            "login",
+            "org.example.hook",
+            "--client-id",
+            "cid-1",
+            "--scope",
+            "hooks:read",
+            "--scope",
+            "hooks:write",
+            "--no-browser",
+            "--credential-store",
+            "file",
+            "--credential-dir",
+            "/tmp/creds",
+        ])
+        .unwrap();
+        let Command::Hooks {
+            action: HooksAction::Login { hook_id, options },
+            credentials,
+            ..
+        } = cli.command
+        else {
+            panic!("expected hooks login command");
+        };
+        assert_eq!(hook_id, "org.example.hook");
+        assert_eq!(options.client_id.as_deref(), Some("cid-1"));
+        assert_eq!(options.scopes, vec!["hooks:read", "hooks:write"]);
+        assert!(options.no_browser);
+        assert!(!options.dynamic_registration);
+        assert!(matches!(
+            credentials.storage(&Config::default()).unwrap(),
+            CredentialStorage::Filesystem(path) if path == std::path::Path::new("/tmp/creds")
+        ));
+
+        let cli = Cli::try_parse_from(["kit", "hooks", "status", "org.example.hook"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Hooks {
+                action: HooksAction::Status {
+                    hook_id: Some(ref id)
+                },
+                ..
+            } if id == "org.example.hook"
+        ));
+
+        let cli = Cli::try_parse_from(["kit", "hooks", "logout", "org.example.hook"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Hooks {
+                action: HooksAction::Logout { ref hook_id },
+                ..
+            } if hook_id == "org.example.hook"
+        ));
     }
 }

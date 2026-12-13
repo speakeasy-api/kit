@@ -65,7 +65,11 @@ async fn stdio_hooks_inherit_environment_with_explicit_overrides() {
         }],
     }))
     .unwrap();
-    let hooks = Hooks::new(registration, options().unwrap()).unwrap();
+    let hooks = Hooks::new(
+        registration,
+        options(&crate::credentials::CredentialStorage::Memory).unwrap(),
+    )
+    .unwrap();
     hooks
         .session_start(
             "environment-test",
@@ -132,7 +136,7 @@ async fn registration_headers_reach_http_hook_requests() {
         .unwrap(),
     )
     .unwrap();
-    let mut options = options().unwrap();
+    let mut options = options(&crate::credentials::CredentialStorage::Memory).unwrap();
     options.backend.allow_loopback_http = true;
     let hooks = Arc::new(Hooks::new(read(&path).unwrap().unwrap(), options).unwrap());
     prompt(&hooks, &Model::default(), "hello").await.0.unwrap();
@@ -163,7 +167,10 @@ fn every_intercept_event_accepts_observe_subscriptions() {
 
 #[test]
 fn turn_start_grants_prompt_effects_and_immediate_context_without_flow() {
-    let grants = options().unwrap().capabilities.to_wire();
+    let grants = options(&crate::credentials::CredentialStorage::Memory)
+        .unwrap()
+        .capabilities
+        .to_wire();
     let start = serde_json::to_value(&grants[&EventType::TurnStart]).unwrap();
     let capabilities = &start["capabilities"];
     assert_eq!(
@@ -3143,7 +3150,7 @@ async fn discovered_http_hooks(
         }]
     }))
     .unwrap();
-    let mut options = options().unwrap();
+    let mut options = options(&crate::credentials::CredentialStorage::Memory).unwrap();
     options.backend.allow_loopback_http = true;
     (Arc::new(Hooks::new(registration, options).unwrap()), server)
 }

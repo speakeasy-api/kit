@@ -1,10 +1,12 @@
 //! Non-interactive credentials never enter the persistent interactive OAuth store.
 use std::path::PathBuf;
 
+pub(super) use crate::oauth::machine::now;
+use crate::oauth::machine::{
+    ACQUISITION_TIMEOUT, exchange, read_client_secret, read_secret, refresh_at,
+};
 use rmcp::transport::auth::{AuthorizationManager, ClientCredentialsConfig, JwtSigningAlgorithm};
 use serde::Deserialize;
-use tracing::instrument::WithSubscriber;
-use zeroize::Zeroizing;
 
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -55,16 +57,7 @@ impl Config {
             );
         }
         for value in [&self.resource, &self.expected_issuer] {
-            let url = url::Url::parse(value).map_err(|_| "invalid machine OAuth URL")?;
-            if url.scheme() != "https"
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.fragment().is_some()
-            {
-                return Err(
-                    "machine OAuth URLs must be HTTPS without credentials or fragments".into(),
-                );
-            }
+            crate::oauth::endpoints::https(value, "machine OAuth")?;
         }
         Ok(())
     }
@@ -75,15 +68,10 @@ impl Config {
         let client_id = self.client_id.clone();
         match &self.method {
             Method::ClientSecret { client_secret_file } => {
-                let bytes = read_secret(client_secret_file).await?;
-                let secret = std::str::from_utf8(&bytes)
-                    .map_err(|_| "machine OAuth secret must be UTF-8")?;
-                if secret.trim_end_matches(['\r', '\n']).is_empty() {
-                    return Err("machine OAuth secret must not be empty".into());
-                }
+                let secret = read_client_secret(client_secret_file).await?;
                 Ok(ClientCredentialsConfig::ClientSecret {
                     client_id,
-                    client_secret: secret.trim_end_matches(['\r', '\n']).to_owned(),
+                    client_secret: secret.to_string(),
                     scopes,
                     resource,
                 })
@@ -114,44 +102,6 @@ impl Config {
     }
 }
 
-async fn read_secret(path: &std::path::Path) -> Result<Zeroizing<Vec<u8>>, String> {
-    use tokio::io::AsyncReadExt;
-    // Provisioning may rotate symlinks; check both the path and opened handle.
-    // Nonblocking open also rejects a FIFO substituted between those checks.
-    if !tokio::fs::metadata(path)
-        .await
-        .map_err(|_| "could not inspect machine OAuth credential file")?
-        .is_file()
-    {
-        return Err("machine OAuth credential must be a regular file".into());
-    }
-    let mut options = tokio::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    options.custom_flags(libc::O_NONBLOCK);
-    let file = options
-        .open(path)
-        .await
-        .map_err(|_| "could not open machine OAuth credential file")?;
-    if !file
-        .metadata()
-        .await
-        .map_err(|_| "could not inspect machine OAuth credential file")?
-        .is_file()
-    {
-        return Err("machine OAuth credential must be a regular file".into());
-    }
-    let mut bytes = Zeroizing::new(Vec::new());
-    file.take(65537)
-        .read_to_end(&mut bytes)
-        .await
-        .map_err(|_| "could not read machine OAuth credential file")?;
-    if bytes.is_empty() || bytes.len() > 65536 {
-        return Err("machine OAuth credential must contain 1–65536 bytes".into());
-    }
-    Ok(bytes)
-}
-
 pub async fn authenticate(
     url: &str,
     config: &Config,
@@ -168,15 +118,12 @@ pub async fn authenticate(
     let (cancel_on_drop, cancelled) = tokio::sync::oneshot::channel::<()>();
     let worker = tokio::task::spawn_blocking(move || {
         runtime.block_on(async move {
-            let acquisition = std::pin::pin!(tokio::time::timeout(
-                std::time::Duration::from_secs(60),
-                async {
-                    let manager = AuthorizationManager::new(url.as_str())
-                        .await
-                        .map_err(|_| "machine OAuth setup failed")?;
-                    authenticate_manager(manager, &config).await
-                }
-            ));
+            let acquisition = std::pin::pin!(tokio::time::timeout(ACQUISITION_TIMEOUT, async {
+                let manager = AuthorizationManager::new(url.as_str())
+                    .await
+                    .map_err(|_| "machine OAuth setup failed")?;
+                authenticate_manager(manager, &config).await
+            }));
             match futures_util::future::select(cancelled, acquisition).await {
                 futures_util::future::Either::Left(_) => {
                     Err("machine OAuth acquisition cancelled".to_owned())
@@ -223,65 +170,41 @@ async fn authenticate_manager(
     manager
         .configure_client_credentials(&credentials)
         .map_err(|_| "machine OAuth client configuration failed")?;
-    // rmcp debug-logs the token response, including arbitrary vendor fields.
-    // Silence this future only; a vendor response must not become a log channel
-    // for secrets or assertions reflected by an issuer. Errors remain redacted.
-    manager
-        .exchange_client_credentials(&credentials)
-        .with_subscriber(tracing::subscriber::NoSubscriber::default())
+    exchange(manager.exchange_client_credentials(&credentials))
         .await
         .map_err(|_| "machine OAuth token exchange failed")?;
     // Do not call get_access_token: it may choose refresh_token for short-lived
     // tokens. Machine sessions always reacquire with client_credentials.
+    Ok((current_token(&manager).await?.access_token, manager))
+}
+
+#[derive(Deserialize)]
+struct Token {
+    access_token: String,
+    expires_in: Option<u64>,
+}
+
+async fn current_token(manager: &AuthorizationManager) -> Result<Token, String> {
     let (_, token) = manager
         .get_credentials()
         .await
         .map_err(|_| "machine OAuth token unavailable")?;
     let token = token.ok_or("machine OAuth token unavailable")?;
-    let token: Token = serde_json::from_value(
-        serde_json::to_value(token).map_err(|_| "machine OAuth token unavailable")?,
-    )
-    .map_err(|_| "machine OAuth token unavailable")?;
-    Ok((token.access_token, manager))
-}
-
-#[derive(Deserialize)]
-pub struct Token {
-    pub access_token: String,
-    pub expires_in: Option<u64>,
+    serde_json::to_value(token)
+        .and_then(serde_json::from_value)
+        .map_err(|_| "machine OAuth token unavailable".into())
 }
 
 pub async fn expiry(manager: &AuthorizationManager, acquired_at: u64) -> Result<u64, String> {
-    let (_, token) = manager
-        .get_credentials()
-        .await
-        .map_err(|_| "machine OAuth token unavailable")?;
-    let token: Token = serde_json::from_value(
-        serde_json::to_value(token).map_err(|_| "machine OAuth token unavailable")?,
-    )
-    .map_err(|_| "machine OAuth token unavailable")?;
-    Ok(token
+    let expires_at = current_token(manager)
+        .await?
         .expires_in
-        .map(|seconds| acquired_at.saturating_add(seconds.saturating_sub(30)))
-        .unwrap_or(u64::MAX))
-}
-
-pub fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(u64::MAX)
+        .map(|seconds| acquired_at.saturating_add(seconds));
+    Ok(refresh_at(expires_at, 30))
 }
 
 pub fn validate_transport_url(value: &str) -> Result<(), String> {
-    let url = url::Url::parse(value).map_err(|_| "invalid machine MCP URL")?;
-    if url.scheme() != "https"
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.fragment().is_some()
-    {
-        return Err("machine MCP URL must be HTTPS without credentials or fragments".into());
-    }
+    crate::oauth::endpoints::https(value, "machine MCP")?;
     Ok(())
 }
 

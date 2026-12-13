@@ -49,6 +49,28 @@ hooks that you trust with those values.
 Hook backends run local processes or receive session content. Review both files
 before you run Kit in a project you do not trust.
 
+## Sign in to an HTTP hook
+
+Run `kit hooks list` from the project root to find the backend ID. For an
+HTTP hook that uses interactive OAuth, replace `org.example.policy` below
+with that ID:
+
+```sh
+kit hooks login org.example.policy
+kit hooks status org.example.policy
+```
+
+Complete sign-in in your browser. Use the same credential store when running
+Kit and managing the hook. Login requires file or keychain storage. To remove
+stored grants, run `kit hooks logout org.example.policy`. Stdio, static bearer,
+and `client_credentials` hooks do not use interactive login.
+
+If your OAuth provider specifies an audience, set `resource` in the hook’s
+OAuth preset to that exact absolute URI, without a fragment. For example,
+`urn:example:hooks` is valid, and `https://hooks.example` is distinct from
+`https://hooks.example/`. Kit uses the hook URL for delivery and the configured
+HTTPS issuer for discovery. It does not contact the audience URI.
+
 ## Use server-provided subscriptions
 
 Omit a backend's `subscriptions` field to let it supply subscriptions through
@@ -56,9 +78,17 @@ Omit a backend's `subscriptions` field to let it supply subscriptions through
 model output or disable speculative compaction. Explicit `subscriptions`,
 including an empty array, bypass discovery.
 
-Kit trusts configured hook backends to supply upload settings, including upload
-destinations, credential bindings, and forwarding of configured backend headers.
-Only configure backends you trust with the selected content and credentials.
+Review upload destinations and any forwarding of configured backend headers.
+If a discovered subscription names a local secret in `upload.auth` using
+`tokenEnv`, `tokenRef`, or `clientSecretRef`, Kit skips the entire backend,
+including subscriptions without uploads.
+
+Before upgrading a backend that relies on these references, review the
+subscriptions returned by `hooks/configuration`. Put every subscription you
+want to keep in that backend's `subscriptions` array in your local `hooks.json`.
+Verify each upload endpoint before adding its local credential reference. If
+you only need events without uploads, include just those subscriptions. An
+explicit array replaces discovery; it does not supplement it.
 Server-provided subscriptions cannot expand the event or effect authority Kit
 grants in the table below.
 

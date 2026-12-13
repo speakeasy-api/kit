@@ -94,7 +94,9 @@ pub(crate) fn hooks_with_backend(
         }],
     }))
     .unwrap();
-    let options = options().unwrap().with_backend(BACKEND, backend);
+    let options = options(&crate::credentials::CredentialStorage::Memory)
+        .unwrap()
+        .with_backend(BACKEND, backend);
     Arc::new(Hooks::new(registration, options).unwrap())
 }
 
