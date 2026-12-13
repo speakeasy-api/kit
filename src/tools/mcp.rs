@@ -514,6 +514,27 @@ impl Drop for BackendPublication<'_> {
     }
 }
 
+// The SDK retains applied credentials even if the subsequent catalog fetch
+// fails. Publish the same OAuth owner so an explicit retry can reconnect.
+struct AppliedCredentials<'a> {
+    publication: BackendPublication<'a>,
+    connection: Result<(), String>,
+}
+
+impl AppliedCredentials<'_> {
+    fn status(&self) -> ServerStatus {
+        match &self.connection {
+            Ok(()) => ServerStatus::Connected,
+            Err(error) => ServerStatus::Error(error.clone()),
+        }
+    }
+
+    fn complete(self) -> Result<(), String> {
+        self.publication.complete();
+        self.connection
+    }
+}
+
 struct BackendLease<'a> {
     manager: tokio::sync::MutexGuard<'a, AuthorizationManager>,
     session: &'a OAuthSession,
@@ -3283,18 +3304,18 @@ impl McpRuntime {
             ),
             None => None,
         };
-        if let Some(Ok(publication)) = applied {
+        if let Some(Ok(applied)) = applied {
             self.commit_auth_state(
                 name,
                 &record.fingerprint,
                 expected_owner.as_ref(),
                 Some(None),
-                ServerStatus::Connected,
+                applied.status(),
                 None,
             )
             .await
             .map_err(ToolError::Unavailable)?;
-            publication.complete();
+            applied.complete().map_err(ToolError::Unavailable)?;
             return Ok(Value::Object(Map::from_iter([
                 ("server".into(), Value::from(name.to_owned())),
                 ("status".into(), Value::from("authenticated")),
@@ -3475,7 +3496,7 @@ impl McpRuntime {
             }
             let completed = async {
                 let (token, manager, lease) = finished?;
-                let publication = self
+                let applied = self
                     .apply_credentials(
                         &server,
                         request,
@@ -3484,7 +3505,7 @@ impl McpRuntime {
                     .await?;
                 let mut session = OAuthSession::new(manager, token);
                 session.login = Some(lease);
-                Ok::<_, String>((Arc::new(session), publication))
+                Ok::<_, String>((Arc::new(session), applied))
             }
             .await;
             let mut challenges = self.inner.challenges.lock().await;
@@ -3517,10 +3538,9 @@ impl McpRuntime {
                 next_challenges.remove(&server);
                 next_sessions.insert(server.clone(), Arc::clone(session));
             }
-            let status = if completed.is_ok() {
-                ServerStatus::Connected
-            } else {
-                ServerStatus::AuthenticationRequired
+            let status = match &completed {
+                Ok((_, applied)) => applied.status(),
+                Err(_) => ServerStatus::AuthenticationRequired,
             };
             if completed.is_ok()
                 && let Some(owner) = &expected
@@ -3553,10 +3573,7 @@ impl McpRuntime {
             drop(retired);
             self.retire_event_server(&server);
             Ok(match completed {
-                Ok((_, publication)) => {
-                    publication.complete();
-                    Ok(())
-                }
+                Ok((_, applied)) => applied.complete(),
                 Err(error) => Err(error),
             })
         }
@@ -3590,35 +3607,38 @@ impl McpRuntime {
         server: &str,
         request: AuthRequest,
         token: String,
-    ) -> Result<BackendPublication<'_>, String> {
+    ) -> Result<AppliedCredentials<'_>, String> {
         let mut credentials = MetadataMap::new();
         credentials.insert("access_token".into(), Value::String(token));
         let mut publication = self.begin_backend_publication().await?;
-        let result = async {
-            let manager = publication.backend()?;
-            manager
-                .resolve_auth(AuthResolution::provided(request, credentials))
-                .await
-                .map_err(|error| format!("could not apply MCP credentials: {error}"))?;
-            let id = McpServerId::new(server);
-            if manager.connected_server(&id).is_none() {
-                manager.connect_server(&id).await.map_err(|error| {
-                    format!("could not connect authenticated MCP server: {error}")
-                })?;
-            }
+        let manager = publication.backend()?;
+        if let Err(error) = manager
+            .resolve_auth(AuthResolution::provided(request, credentials))
+            .await
+        {
+            publication.complete();
+            return Err(format!("could not apply MCP credentials: {error}"));
+        }
+        let id = McpServerId::new(server);
+        let connection = if manager.connected_server(&id).is_some() {
             Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                publication.release_backend();
-                Ok(publication)
+        } else {
+            match manager.connect_server(&id).await {
+                Ok(_) => Ok(()),
+                Err(error @ McpError::AuthRequired(_)) => {
+                    publication.complete();
+                    return Err(error.to_string());
+                }
+                Err(error) => Err(format!(
+                    "could not connect authenticated MCP server: {error}"
+                )),
             }
-            Err(error) => {
-                publication.complete();
-                Err(error)
-            }
-        }
+        };
+        publication.release_backend();
+        Ok(AppliedCredentials {
+            publication,
+            connection,
+        })
     }
 
     async fn commit_auth_state(

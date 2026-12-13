@@ -747,6 +747,62 @@ async fn invoke_as(tool: &dyn Tool, session: &str, input: Value) -> Result<Value
     Ok(value)
 }
 
+fn callback(pending: &Value) -> url::Url {
+    let url = url::Url::parse(pending["url"].as_str().unwrap()).unwrap();
+    let params = url.query_pairs().collect::<BTreeMap<_, _>>();
+    let mut callback = url::Url::parse(&params["redirect_uri"]).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &params["state"])
+        .append_pair("code", "test-code");
+    callback
+}
+
+#[tokio::test]
+async fn oauth_survives_failed_initial_discovery_and_retries_without_browser() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp.json");
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    peer.state.lock().await.fail = true;
+    let config = json!({"mcpServers":{"remote":{
+        "url":peer.url.replace("/mcp", "/private"),
+        "auth":{"type":"oauth", "clientId":"kit-client"}
+    }}});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let runtime = connect(
+        Some(&path),
+        &[],
+        true,
+        CredentialStorage::Filesystem(directory.path().join("oauth")),
+    )
+    .await
+    .unwrap();
+    let auth = AuthTool::new(runtime.clone());
+    let pending = invoke_discovery(&auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    reqwest::get(callback(&pending))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    eventually(async || !runtime.inner.pending.lock().await.contains_key("remote")).await;
+    let servers = runtime.inner.servers.read().await;
+    assert!(matches!(servers["remote"].status, ServerStatus::Error(_)));
+    drop(servers);
+    let owner = runtime.inner.oauth_sessions.lock().await["remote"].clone();
+    peer.state.lock().await.fail = false;
+    let retry = invoke_discovery(&auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    assert_eq!(retry["status"], "authenticated");
+    assert!(Arc::ptr_eq(
+        &owner,
+        &runtime.inner.oauth_sessions.lock().await["remote"]
+    ));
+    assert!(schema(&runtime, "mcp_remote_inspect").is_some());
+}
+
 #[tokio::test]
 async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
     let directory = tempfile::tempdir().unwrap();
@@ -762,16 +818,6 @@ async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
         .await
         .unwrap();
     let auth = AuthTool::new(runtime.clone());
-    let callback = |pending: &Value| {
-        let url = url::Url::parse(pending["url"].as_str().unwrap()).unwrap();
-        let params = url.query_pairs().collect::<BTreeMap<_, _>>();
-        let mut callback = url::Url::parse(&params["redirect_uri"]).unwrap();
-        callback
-            .query_pairs_mut()
-            .append_pair("state", &params["state"])
-            .append_pair("code", "test-code");
-        callback
-    };
     let login = async |name: &str, action: &str| {
         let pending = invoke_discovery(&auth, json!({"name":name,"action":action}))
             .await
