@@ -411,10 +411,12 @@ fn options_with_interactive_ids(
         capabilities,
     );
     options.backend.inherit_environment = true;
-    let mut provider =
-        auth::HooksAuthProvider::registered(credential_storage.clone(), owners, None);
-    provider.preparations = preparations;
-    options.backend.auth_provider = Some(Arc::new(provider));
+    options.backend.auth_provider = Some(Arc::new(auth::providers(
+        credential_storage.clone(),
+        owners,
+        preparations,
+        None,
+    )));
     let seen_diagnostics = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<(
         String,
         &'static str,

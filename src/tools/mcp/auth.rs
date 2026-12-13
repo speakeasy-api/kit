@@ -307,21 +307,15 @@ async fn wait_for_callback(
 ) -> Result<TcpStream, String> {
     loop {
         let (mut stream, query) = listener.accept().await?;
-        let explicit_error = has_query_param(&query, "error");
-        if !(explicit_error
-            || (has_query_param(&query, "code") && has_query_param(&query, "state")))
-        {
+        let Some(callback) = browser::Callback::parse(&query) else {
             respond(&mut stream, false, None).await;
             continue;
-        }
+        };
+        let explicit_error = callback.result.is_err();
         let callback_url = format!("{}?{query}", listener.redirect_uri());
         let result = session.handle_callback_url(&callback_url).await;
-        let description = if explicit_error && result.is_err() {
-            url::Url::parse(&callback_url).ok().and_then(|url| {
-                url.query_pairs()
-                    .find(|(key, _)| key == "error_description")
-                    .map(|(_, value)| value.into_owned())
-            })
+        let description = if explicit_error {
+            callback.description
         } else {
             None
         };
@@ -335,13 +329,6 @@ async fn wait_for_callback(
             }
         }
     }
-}
-
-fn has_query_param(query: &str, name: &str) -> bool {
-    query
-        .split('&')
-        .filter_map(|field| field.split_once('='))
-        .any(|(key, value)| key == name && !value.is_empty())
 }
 
 #[cfg(test)]
@@ -374,13 +361,21 @@ mod tests {
     }
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{Config, begin, credential_identity, has_query_param, refresh, restore};
+    use super::{Config, begin, credential_identity, refresh, restore};
     use crate::tools::mcp::CredentialStorage;
 
     #[test]
     fn query_parameters_require_values() {
-        assert!(has_query_param("code=x&state=y", "state"));
-        assert!(!has_query_param("junk", "state"));
+        use crate::oauth::browser::Callback;
+        assert!(Callback::parse("code=x&state=y").is_some());
+        for query in [
+            "junk",
+            "code=x&state=",
+            "code=x&state=y&state=z",
+            "code=x&state=y&error=bad",
+        ] {
+            assert!(Callback::parse(query).is_none());
+        }
     }
 
     #[test]

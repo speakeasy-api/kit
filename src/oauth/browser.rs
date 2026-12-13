@@ -64,6 +64,47 @@ pub(crate) fn metadata_url(dynamic: bool, configured: Option<&str>) -> Option<&s
     (!dynamic).then_some(configured.unwrap_or(CLIENT_METADATA_URL))
 }
 
+/// Reject ambiguous OAuth fields before either adapter delegates to its SDK.
+/// State and issuer matching remain specific to the authorization session.
+pub(crate) struct Callback {
+    pub(crate) state: Option<String>,
+    pub(crate) issuer: Option<String>,
+    pub(crate) result: Result<String, String>,
+    pub(crate) description: Option<String>,
+}
+
+impl Callback {
+    pub(crate) fn parse(query: &str) -> Option<Self> {
+        let (mut code, mut error, mut state, mut issuer, mut description) =
+            (None, None, None, None, None);
+        for (key, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            let field = match key.as_ref() {
+                "code" => &mut code,
+                "error" => &mut error,
+                "state" => &mut state,
+                "iss" => &mut issuer,
+                "error_description" => &mut description,
+                _ => continue,
+            };
+            if field.replace(value.into_owned()).is_some() {
+                return None;
+            }
+        }
+        let state = state.filter(|s| !s.is_empty());
+        let result = match (code, error) {
+            (Some(code), None) if !code.is_empty() && state.is_some() => Ok(code),
+            (None, Some(error)) if !error.is_empty() => Err(error),
+            _ => return None,
+        };
+        Some(Self {
+            state,
+            issuer,
+            result,
+            description,
+        })
+    }
+}
+
 pub(crate) struct Loopback {
     listener: TcpListener,
     path: String,

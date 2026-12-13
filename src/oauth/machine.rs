@@ -75,7 +75,7 @@ pub(crate) async fn read_client_secret(path: &Path) -> Result<Zeroizing<String>,
     Ok(Zeroizing::new(secret.to_owned()))
 }
 
-fn is_env_var_name(name: &str) -> bool {
+pub(crate) fn is_env_var_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .bytes()

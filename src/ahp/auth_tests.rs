@@ -27,11 +27,17 @@ use tokio::{
 use tokio_rustls::{TlsAcceptor, rustls};
 
 use super::{
-    CallbackOutcome, HookLoginOptions, HooksAuthProvider, KitCredentialStore, credential_identity,
-    extract_bearer_resource_metadata_url, hook_login_with_handler, hook_logout, hook_status,
-    list_hooks, map_auth_error, parse_callback_query, resolve_effective_scopes, resolve_secret_ref,
-    safe_endpoint_label, validate_as_metadata, validate_oauth_endpoint, validate_prm_resource,
-    validate_resolved_ips,
+    HookLoginOptions, KitCredentialStore,
+    commands::{
+        CallbackOutcome, hook_login_with_handler, parse_callback_query, resolve_effective_scopes,
+        safe_endpoint_label,
+    },
+    credential_identity,
+    discovery::{
+        self, extract_bearer_resource_metadata_url, validate_as_metadata, validate_oauth_endpoint,
+        validate_prm_resource, validate_resolved_ips,
+    },
+    hook_logout, hook_status, list_hooks, map_auth_error, resolve_secret_ref,
 };
 use crate::credentials::CredentialStorage;
 use crate::oauth::browser::validate_cimd_url;
@@ -341,14 +347,30 @@ impl HttpsTestServer {
     }
 }
 
-impl HooksAuthProvider {
-    fn new(storage: CredentialStorage) -> Self {
-        Self::registered(storage, Default::default(), None)
-    }
+fn unbound_identity(id: &str, url: &str) -> String {
+    credential_identity(id, AuthPurpose::Event, url, url, None, None, None).unwrap()
+}
 
-    fn with_http_client(storage: CredentialStorage, http_client: Option<reqwest::Client>) -> Self {
-        Self::registered(storage, Default::default(), http_client)
+fn unbound_event(id: &str, destination: impl Into<String>) -> AuthContext {
+    AuthContext {
+        backend_id: id.into(),
+        authentication: None,
+        destination: destination.into(),
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
     }
+}
+
+fn unauthorized(attempt_id: Option<String>) -> AuthChallenge {
+    AuthChallenge {
+        status: 401,
+        headers: BTreeMap::new(),
+        attempt_id,
+    }
+}
+
+fn test_provider(storage: CredentialStorage) -> super::AuthProviders {
+    super::providers(storage, Default::default(), Arc::default(), None)
 }
 
 impl KitCredentialStore {
@@ -533,123 +555,32 @@ async fn resolve_secret_ref_supports_file_and_rejects_invalid_paths() {
 
 #[test]
 fn credential_identity_distinguishes_fields_and_normalizes_destination_and_scopes() {
-    let read = vec!["read".to_owned()];
-    let write = vec!["write".to_owned()];
-    let ab = vec!["a".to_owned(), "b".to_owned()];
-    let ba = vec!["b".to_owned(), "a".to_owned()];
-    let empty: Vec<String> = Vec::new();
-
-    let a = credential_identity(
-        "org.example.a",
-        AuthPurpose::Event,
-        "https://hook.example/a",
-        "https://hook.example/a",
-        Some("https://issuer.example"),
-        Some("cid"),
-        Some(&read),
-    )
-    .unwrap();
-    let b = credential_identity(
-        "org.example.a",
-        AuthPurpose::Upload,
-        "https://hook.example/a",
-        "https://hook.example/a",
-        Some("https://issuer.example"),
-        Some("cid"),
-        Some(&read),
-    )
-    .unwrap();
-    let c = credential_identity(
-        "org.example.a",
-        AuthPurpose::Event,
-        "https://hook.example/a",
-        "https://hook.example/a",
-        Some("https://issuer.example"),
-        Some("cid"),
-        Some(&write),
-    )
-    .unwrap();
-    let different_dest = credential_identity(
-        "org.example.a",
-        AuthPurpose::Event,
-        "https://evil.example/a",
-        "https://hook.example/a",
-        Some("https://issuer.example"),
-        Some("cid"),
-        Some(&read),
-    )
-    .unwrap();
-    assert_ne!(a, b);
-    assert_ne!(a, c);
-    assert_ne!(a, different_dest);
-
-    // Origin-only URL canonicalizes identically with or without trailing slash.
-    let no_slash = credential_identity(
-        "org.example.u",
-        AuthPurpose::Event,
-        "https://hooks.example",
-        "https://hooks.example/",
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    let with_slash = credential_identity(
-        "org.example.u",
-        AuthPurpose::Event,
-        "https://hooks.example/",
-        "https://hooks.example/",
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(no_slash, with_slash);
-
-    // Unordered scope sets normalize to the same key; absent vs explicit empty differ.
-    let s1 = credential_identity(
-        "org.example.s",
-        AuthPurpose::Event,
-        "https://hook.example/s",
-        "https://hook.example/s",
-        None,
-        None,
-        Some(&ab),
-    )
-    .unwrap();
-    let s2 = credential_identity(
-        "org.example.s",
-        AuthPurpose::Event,
-        "https://hook.example/s",
-        "https://hook.example/s",
-        None,
-        None,
-        Some(&ba),
-    )
-    .unwrap();
-    assert_eq!(s1, s2);
-
-    let absent = credential_identity(
-        "org.example.s",
-        AuthPurpose::Event,
-        "https://hook.example/s",
-        "https://hook.example/s",
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    let explicit_empty = credential_identity(
-        "org.example.s",
-        AuthPurpose::Event,
-        "https://hook.example/s",
-        "https://hook.example/s",
-        None,
-        None,
-        Some(&empty),
-    )
-    .unwrap();
-    assert_ne!(absent, explicit_empty);
+    use AuthPurpose::{Event, Upload};
+    let url = "https://hooks.example/";
+    let key = |purpose, destination: &str, scopes: Option<&[String]>| {
+        credential_identity(
+            "org.example.a",
+            purpose,
+            destination,
+            url,
+            Some("https://issuer.example"),
+            Some("cid"),
+            scopes,
+        )
+        .unwrap()
+    };
+    let scopes = ["read".to_owned()];
+    let read = Some(scopes.as_slice());
+    let event = key(Event, url, read);
+    assert_ne!(event, key(Upload, url, read));
+    assert_ne!(event, key(Event, url, Some(&["write".into()])));
+    assert_ne!(event, key(Event, "https://other.example/", read));
+    assert_eq!(event, key(Event, "https://hooks.example", read));
+    assert_eq!(
+        key(Event, url, Some(&["a".into(), "b".into()])),
+        key(Event, url, Some(&["b".into(), "a".into()]))
+    );
+    assert_ne!(key(Event, url, None), key(Event, url, Some(&[])));
 }
 
 #[tokio::test]
@@ -681,15 +612,9 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
         &owners,
         &super::interactive_login_backend_ids(&registration),
     );
-    let mut provider = HooksAuthProvider::registered(storage.clone(), owners, None);
-    provider.preparations = Arc::new(revisions);
-    let ctx = AuthContext {
-        backend_id: "org.example.cimd".into(),
-        authentication: None,
-        destination: hook_url.clone(),
-        purpose: AuthPurpose::Event,
-        deadline: Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let revisions = Arc::new(revisions);
+    let provider = super::providers(storage.clone(), owners, revisions.clone(), None);
+    let ctx = unbound_event("org.example.cimd", hook_url.clone());
     assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
 
     let origin_for_cb = origin.clone();
@@ -739,7 +664,7 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
         "{login_output}"
     );
     assert_eq!(provider.preparations(&ctx), 0);
-    provider.preparations.observe();
+    revisions.observe();
     assert_eq!(provider.preparations(&ctx), 1);
     // CIMD was used, so DCR endpoint was NOT called.
     assert!(state.registered_clients.lock().await.is_empty());
@@ -766,18 +691,11 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
     );
     assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
 
-    provider.preparations.observe();
+    revisions.observe();
     assert_eq!(provider.preparations(&ctx), 2);
     // 401 challenge after logout reports InteractionRequired.
     let challenge_err = provider
-        .challenge(
-            ctx,
-            AuthChallenge {
-                status: 401,
-                headers: BTreeMap::new(),
-                attempt_id: None,
-            },
-        )
+        .challenge(ctx, unauthorized(None))
         .await
         .unwrap_err();
     assert_eq!(
@@ -837,25 +755,12 @@ async fn interactive_unbound_hook_falls_back_to_dcr_when_cimd_unsupported() {
 
     assert_eq!(state.registered_clients.lock().await.len(), 1);
     let (_, owners) = super::super::load_registration(dir.path()).unwrap();
-    let provider = HooksAuthProvider::registered(storage, owners, None);
-    let context = AuthContext {
-        backend_id: "org.example.dcr".into(),
-        authentication: None,
-        destination: hook_url,
-        purpose: AuthPurpose::Event,
-        deadline: Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let provider = super::providers(storage, owners, Arc::default(), None);
+    let context = unbound_event("org.example.dcr", hook_url);
     let cred = provider.credential(context.clone()).await.unwrap().unwrap();
     assert_eq!(cred.token, "access-token-1");
     provider
-        .challenge(
-            context.clone(),
-            AuthChallenge {
-                status: 401,
-                headers: BTreeMap::new(),
-                attempt_id: Some(cred.attempt_id),
-            },
-        )
+        .challenge(context.clone(), unauthorized(Some(cred.attempt_id)))
         .await
         .unwrap();
     assert_eq!(
@@ -876,16 +781,7 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
     let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
     let hook_url = format!("{origin}/hooks");
 
-    let identity = credential_identity(
-        "org.example.refresh",
-        AuthPurpose::Event,
-        &hook_url,
-        &hook_url,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let identity = unbound_identity("org.example.refresh", &hook_url);
     let store = KitCredentialStore::for_hook(&storage, "org.example.refresh", &identity);
     store
         .save(StoredCredentials {
@@ -901,19 +797,13 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
         .await
         .unwrap();
 
-    let provider = HooksAuthProvider::new(storage.clone());
-    let ctx = AuthContext {
-        backend_id: "org.example.refresh".into(),
-        authentication: None,
-        destination: hook_url,
-        purpose: AuthPurpose::Event,
-        deadline: Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let provider = test_provider(storage.clone());
+    let ctx = unbound_event("org.example.refresh", hook_url);
 
     // Competing sessions share one refresh while a browser upgrade is in flight.
     let pending = store.claim().await.unwrap();
     assert!(store.claim().await.is_err());
-    let peer = HooksAuthProvider::new(storage.clone());
+    let peer = test_provider(storage.clone());
     let (first, second) = tokio::join!(
         provider.credential(ctx.clone()),
         peer.credential(ctx.clone())
@@ -925,14 +815,7 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
 
     // The challenge retires the token. Only a replay should trigger another exchange.
     provider
-        .challenge(
-            ctx.clone(),
-            AuthChallenge {
-                status: 401,
-                headers: BTreeMap::new(),
-                attempt_id: Some(cred.attempt_id),
-            },
-        )
+        .challenge(ctx.clone(), unauthorized(Some(cred.attempt_id)))
         .await
         .unwrap();
     assert_eq!(state.token_counter.load(Ordering::SeqCst), 1);
@@ -953,12 +836,12 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
 
 #[tokio::test]
 async fn only_unavailable_endpoints_and_provisionable_secret_files_are_retryable() {
-    let lookup = super::EndpointError::Lookup("temporary failure".into());
+    let lookup = discovery::EndpointError::Lookup("temporary failure".into());
     assert_eq!(
         lookup.hook_error().auth_code(),
         Some(AuthErrorCode::DiscoveryFailed)
     );
-    let private = super::validate_oauth_endpoint_resolved("https://10.0.0.1", "issuer")
+    let private = discovery::validate_oauth_endpoint_resolved("https://10.0.0.1", "issuer")
         .await
         .unwrap_err();
     assert_eq!(
@@ -982,8 +865,12 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
     let storage = CredentialStorage::Filesystem(cred_dir.clone());
     let secret_file = dir.path().join("cc.secret");
 
-    let provider =
-        HooksAuthProvider::with_http_client(storage.clone(), Some(HttpsTestServer::client()));
+    let provider = super::providers(
+        storage.clone(),
+        Default::default(),
+        Arc::default(),
+        Some(HttpsTestServer::client()),
+    );
     let resource = format!("{}/hooks", server.origin);
     let ctx = AuthContext {
         backend_id: "org.example.machine".into(),
@@ -1026,14 +913,7 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
 
     // 401 challenge forces re-acquisition of a fresh machine token.
     provider
-        .challenge(
-            ctx.clone(),
-            AuthChallenge {
-                status: 401,
-                headers: BTreeMap::new(),
-                attempt_id: Some(cached.attempt_id),
-            },
-        )
+        .challenge(ctx.clone(), unauthorized(Some(cached.attempt_id)))
         .await
         .unwrap();
     assert_eq!(server.token_calls.load(Ordering::SeqCst), 1);
@@ -1048,7 +928,7 @@ async fn static_bearer_and_403_insufficient_scope_behave_as_expected() {
     let dir = tempfile::tempdir().unwrap();
     let secret_file = dir.path().join("bearer.token");
 
-    let provider = HooksAuthProvider::new(CredentialStorage::Memory);
+    let provider = test_provider(CredentialStorage::Memory);
     let bearer_ctx = AuthContext {
         backend_id: "org.example.bearer".into(),
         authentication: Some(json!({
@@ -1071,13 +951,7 @@ async fn static_bearer_and_403_insufficient_scope_behave_as_expected() {
         "www-authenticate".into(),
         "Bearer error=\"insufficient_scope\", scope=\"hooks:admin hooks:write\"".into(),
     );
-    let unbound_ctx = AuthContext {
-        backend_id: "org.example.unbound".into(),
-        authentication: None,
-        destination: "https://hooks.example/events".into(),
-        purpose: AuthPurpose::Event,
-        deadline: Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let unbound_ctx = unbound_event("org.example.unbound", "https://hooks.example/events");
     let err = provider
         .challenge(
             unbound_ctx,
@@ -1158,7 +1032,7 @@ fn probe_headers_resolve_environment_and_do_not_forward_authorization() {
     let configured = backend(
         json!({"Authorization": "omitted", "x-tenant": {"valueEnv":"PATH"}, "x-literal": "configured"}),
     );
-    let headers = super::probe_headers(&configured).unwrap();
+    let headers = discovery::probe_headers(&configured).unwrap();
     assert_eq!(
         headers["x-tenant"].as_bytes(),
         std::env::var("PATH").unwrap().as_bytes()
@@ -1166,7 +1040,7 @@ fn probe_headers_resolve_environment_and_do_not_forward_authorization() {
     assert_eq!(headers["x-literal"], "configured");
     assert!(!headers.contains_key("authorization"));
     let unresolved = backend(json!({"x-tenant":{"valueRef":"not-provisioned"}}));
-    assert!(super::probe_headers(&unresolved).is_err());
+    assert!(discovery::probe_headers(&unresolved).is_err());
 }
 
 #[tokio::test]
@@ -1192,7 +1066,7 @@ async fn callback_support_tracks_the_complete_selected_issuer_document() {
     let manager = super::build_manager(&origin, Some(&client)).unwrap();
     let selected = manager.discover_metadata(Some(&origin)).await.unwrap();
     assert!(
-        super::fetch_iss_parameter_supported(&client, &selected)
+        discovery::fetch_iss_parameter_supported(&client, &selected)
             .await
             .unwrap()
     );
@@ -1233,13 +1107,13 @@ fn probe_uses_only_unambiguous_bearer_metadata_and_preserves_resource_query() {
         );
     }
     assert_eq!(
-        super::query_metadata_url("https://hooks.example/path?a=b%2Fc")
+        discovery::query_metadata_url("https://hooks.example/path?a=b%2Fc")
             .unwrap()
             .as_deref(),
         Some("https://hooks.example/.well-known/oauth-protected-resource/path?a=b%2Fc")
     );
     assert_eq!(
-        super::query_metadata_url("https://hooks.example/path").unwrap(),
+        discovery::query_metadata_url("https://hooks.example/path").unwrap(),
         None
     );
 }
@@ -1315,13 +1189,13 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
     assert!(validate_as_metadata("https://auth.example", &meta, true).is_err());
     assert!(validate_as_metadata("https://auth.example/", &meta, true).is_ok());
 
-    assert!(super::validate_issuer("https://auth.example/?tenant=x").is_err());
+    assert!(discovery::validate_issuer("https://auth.example/?tenant=x").is_err());
     let mut machine = meta.clone();
     machine.registration_endpoint = Some("https://unused.example/register".into());
     machine.authorization_endpoint = Some("http://unused.example/authorize".into());
     assert!(validate_as_metadata(&machine.issuer, &machine, false).is_ok());
     let options = HookLoginOptions::default();
-    let selection = super::LoginRegistration {
+    let selection = discovery::LoginRegistration {
         explicit_client_id: Some("kit"),
         options: &options,
         pinned: false,
@@ -1502,16 +1376,7 @@ async fn expired_unbound_grant_without_refresh_requires_login_instead_of_guest()
     let dir = tempfile::tempdir().unwrap();
     let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
     let hook_url = "https://hooks.example/events";
-    let identity = credential_identity(
-        "org.example.expired",
-        AuthPurpose::Event,
-        hook_url,
-        hook_url,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let identity = unbound_identity("org.example.expired", hook_url);
     let store = KitCredentialStore::for_hook(&storage, "org.example.expired", &identity);
     store
         .save(StoredCredentials {
@@ -1527,15 +1392,9 @@ async fn expired_unbound_grant_without_refresh_requires_login_instead_of_guest()
         .await
         .unwrap();
 
-    let provider = HooksAuthProvider::new(storage);
+    let provider = test_provider(storage);
     let Err(err) = provider
-        .credential(AuthContext {
-            backend_id: "org.example.expired".into(),
-            authentication: None,
-            destination: hook_url.into(),
-            purpose: AuthPurpose::Event,
-            deadline: Instant::now() + std::time::Duration::from_secs(30),
-        })
+        .credential(unbound_event("org.example.expired", hook_url))
         .await
     else {
         panic!("expected InteractionRequired error");
@@ -1561,16 +1420,7 @@ async fn staged_login_preserves_existing_grant_on_abort_and_logout_clears_retire
     );
 
     // Seed an existing working grant.
-    let identity = credential_identity(
-        "org.example.staged",
-        AuthPurpose::Event,
-        &hook_url,
-        &hook_url,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let identity = unbound_identity("org.example.staged", &hook_url);
     let store = KitCredentialStore::for_hook(
         &storage,
         &super::super::owner_key(dir.path(), "org.example.staged"),
@@ -1666,16 +1516,7 @@ async fn list_hooks_continues_past_corrupt_grant_and_redacts_url() {
             }
         ]),
     );
-    let identity = credential_identity(
-        "org.example.corrupt",
-        AuthPurpose::Event,
-        corrupt_url,
-        corrupt_url,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let identity = unbound_identity("org.example.corrupt", corrupt_url);
     KitCredentialStore::for_hook(
         &storage,
         &super::super::owner_key(dir.path(), "org.example.corrupt"),
@@ -1802,16 +1643,7 @@ async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
     assert!(err.contains("expired or was replaced"), "{err}");
 
     // Grant must NOT be saved after logout.
-    let identity = credential_identity(
-        "org.example.firstlogin",
-        AuthPurpose::Event,
-        &hook_url,
-        &hook_url,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let identity = unbound_identity("org.example.firstlogin", &hook_url);
     let store = KitCredentialStore::for_hook(
         &storage,
         &super::super::owner_key(dir.path(), "org.example.firstlogin"),
@@ -1837,16 +1669,7 @@ async fn delayed_401_does_not_refresh_newer_grant_and_retires_unrenewable_token(
     let dir = tempfile::tempdir().unwrap();
     let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
     let hook_url = format!("{origin}/hooks");
-    let identity = credential_identity(
-        "org.example.delayed",
-        AuthPurpose::Event,
-        &hook_url,
-        &hook_url,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let identity = unbound_identity("org.example.delayed", &hook_url);
     let store = KitCredentialStore::for_hook(&storage, "org.example.delayed", &identity);
     store
         .save(StoredCredentials {
@@ -1862,25 +1685,12 @@ async fn delayed_401_does_not_refresh_newer_grant_and_retires_unrenewable_token(
         .await
         .unwrap();
 
-    let provider = HooksAuthProvider::new(storage.clone());
-    let ctx = AuthContext {
-        backend_id: "org.example.delayed".into(),
-        authentication: None,
-        destination: hook_url.clone(),
-        purpose: AuthPurpose::Event,
-        deadline: Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let provider = test_provider(storage.clone());
+    let ctx = unbound_event("org.example.delayed", hook_url.clone());
 
     // Delayed 401 with an older attempt_id must NOT trigger a refresh.
     provider
-        .challenge(
-            ctx.clone(),
-            AuthChallenge {
-                status: 401,
-                headers: BTreeMap::new(),
-                attempt_id: Some("stale-generation".into()),
-            },
-        )
+        .challenge(ctx.clone(), unauthorized(Some("stale-generation".into())))
         .await
         .unwrap();
     assert_eq!(state.token_counter.load(Ordering::SeqCst), 0);
@@ -1901,14 +1711,7 @@ async fn delayed_401_does_not_refresh_newer_grant_and_retires_unrenewable_token(
         .unwrap();
     let cred = provider.credential(ctx.clone()).await.unwrap().unwrap();
     let err = provider
-        .challenge(
-            ctx.clone(),
-            AuthChallenge {
-                status: 401,
-                headers: BTreeMap::new(),
-                attempt_id: Some(cred.attempt_id),
-            },
-        )
+        .challenge(ctx.clone(), unauthorized(Some(cred.attempt_id)))
         .await
         .unwrap_err();
     assert_eq!(err.auth_code(), Some(AuthErrorCode::InteractionRequired));
@@ -1931,34 +1734,19 @@ async fn unbound_hook_fails_closed_when_filesystem_storage_cannot_be_inspected()
     let blocked_dir = dir.path().join("not-a-dir");
     std::fs::write(&blocked_dir, b"file-blocking-dir").unwrap();
     let broken_storage = CredentialStorage::Filesystem(blocked_dir);
-    let anon_provider = HooksAuthProvider::new(broken_storage);
-    let ctx = AuthContext {
-        backend_id: "org.example.anon".into(),
-        authentication: None,
-        destination: hook_url.into(),
-        purpose: AuthPurpose::Event,
-        deadline: Instant::now() + std::time::Duration::from_secs(30),
-    };
+    let anon_provider = test_provider(broken_storage);
+    let ctx = unbound_event("org.example.anon", hook_url);
     assert!(anon_provider.credential(ctx.clone()).await.is_err());
 
     // 2. Previously authenticated hook in a FRESH process whose existing grant file
     //    is corrupt/unreadable -> fails closed (Err).
     let storage = CredentialStorage::Filesystem(dir.path().join("creds"));
-    let identity = credential_identity(
-        "org.example.anon",
-        AuthPurpose::Event,
-        hook_url,
-        hook_url,
-        None,
-        None,
-        None,
-    )
-    .unwrap();
+    let identity = unbound_identity("org.example.anon", hook_url);
     KitCredentialStore::for_hook(&storage, "org.example.anon", &identity)
         .entry()
         .save(b"not-json")
         .unwrap();
-    let fresh_provider = HooksAuthProvider::new(storage);
+    let fresh_provider = test_provider(storage);
     assert!(fresh_provider.credential(ctx).await.is_err());
 }
 
@@ -1984,11 +1772,7 @@ async fn cancellation_retires_the_rejected_token_and_logout_fences_rotation() {
             .await
             .unwrap();
         let grant = store.required_grant().await.unwrap();
-        let challenge = AuthChallenge {
-            status: 401,
-            headers: BTreeMap::new(),
-            attempt_id: Some(grant.generation.clone()),
-        };
+        let challenge = unauthorized(Some(grant.generation.clone()));
         store.reject(&challenge).await.unwrap();
         let grant = store.required_grant().await.unwrap();
         let blocked = server.token_response.lock().await;
