@@ -3370,21 +3370,10 @@ impl McpRuntime {
                 credentials::Claim::Owned(lease) => lease,
             },
         };
-        // auth::begin stages consent in a fresh manager. Carry the active
-        // grant into its scope selection so a catalog upgrade also retains
-        // the scopes required to initialize the connection.
-        let mut scopes = match &expected_owner {
-            Some(owner) => owner.manager.lock().await.get_current_scopes().await,
-            None => Vec::new(),
-        };
-        if let Some(scope) = request
+        let required_scope = request
             .challenge
             .get("required_scope")
-            .and_then(Value::as_str)
-        {
-            scopes.push(scope.to_owned());
-        }
-        let required_scope = (!scopes.is_empty()).then(|| scopes.join(" "));
+            .and_then(Value::as_str);
         let www_authenticate = request
             .challenge
             .get("www_authenticate")
@@ -3394,7 +3383,7 @@ impl McpRuntime {
             resource_url,
             &oauth,
             claim,
-            required_scope.as_deref(),
+            required_scope,
             www_authenticate.as_deref(),
         )
         .await
@@ -3424,7 +3413,7 @@ impl McpRuntime {
     ) -> Result<Value, ToolError> {
         let expected = self.inner.oauth_sessions.lock().await.get(&name).cloned();
         let identity = Arc::new(AuthFlowState::new());
-        let login = pending.claim.0.clone();
+        let login = pending.claim.lease.clone();
         let remaining = login.remaining().await.map_err(ToolError::Unavailable)?;
         let url = pending.url.clone();
         let response = Value::Object(Map::from_iter([

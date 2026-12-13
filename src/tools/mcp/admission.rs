@@ -229,14 +229,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn complete_login(authority: &Authority, token: &str) -> Lease {
-        let Claim::Owned(lease) = authority
+        let Claim::Owned(claim) = authority
             .claim(crate::tools::mcp::credentials::Intent::Replace)
             .await
             .unwrap()
         else {
             panic!("expected to own the login claim");
         };
-        lease
+        claim
             .commit(StoredCredentials::new(
                 "client".into(),
                 Some(
@@ -251,7 +251,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        lease.0.clone()
+        claim.lease.clone()
     }
 
     #[tokio::test]

@@ -184,7 +184,7 @@ async fn serve(
         "/.well-known/oauth-protected-resource/mcp" => Some(json!({
             "resource":format!("{origin}/mcp"), "authorization_servers":[origin]
         })),
-        "/resource-metadata" => Some(json!({
+        "/resource-metadata" | "/.well-known/oauth-protected-resource/private" => Some(json!({
             "resource":format!("{origin}/private"), "authorization_servers":[origin]
         })),
         "/.well-known/oauth-authorization-server" => Some(json!({
@@ -209,7 +209,9 @@ async fn serve(
                 )
                 .await;
             }
-            Some(json!({"access_token":"test-login", "token_type":"Bearer", "expires_in":3600}))
+            Some(
+                json!({"access_token":"test-login", "token_type":"Bearer", "expires_in":3600, "scope":"mcp.connect"}),
+            )
         }
         "/private"
             if !header
@@ -822,7 +824,25 @@ async fn catalog_scope_rejection_requests_browser_consent_with_the_required_scop
         runtime.inner.servers.read().await["remote"].status,
         ServerStatus::AuthenticationRequired
     ));
-    let retry = invoke_discovery(&auth, json!({"name":"remote"}))
+    assert_incremental_consent(&auth).await;
+}
+
+#[tokio::test]
+async fn catalog_consent_after_restart_preserves_stored_grant() {
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    let (directory, runtime, auth) = sign_in(&peer).await;
+    assert!(schema(&runtime, "mcp_remote_inspect").is_some());
+    drop((auth, runtime));
+
+    peer.state.lock().await.scope_required = true;
+    let path = directory.path().join("mcp.json");
+    let storage = CredentialStorage::Filesystem(directory.path().join("oauth"));
+    let restarted = connect(Some(&path), &[], true, storage).await.unwrap();
+    assert_incremental_consent(&AuthTool::new(restarted)).await;
+}
+
+async fn assert_incremental_consent(auth: &AuthTool) {
+    let retry = invoke_discovery(auth, json!({"name":"remote"}))
         .await
         .unwrap();
     assert_eq!(retry["status"], "pending");
@@ -1150,7 +1170,7 @@ async fn peer_login(peer: &Peer, token: &str) -> credentials::Lease {
         ))
         .await
         .unwrap();
-    claim.0.clone()
+    claim.lease.clone()
 }
 
 #[tokio::test]
