@@ -27,27 +27,30 @@ pub(crate) fn validate_registration(
             "Dynamic registration and a pre-registered client ID cannot be combined".into(),
         );
     }
-    if let Some(url) = metadata_url {
-        validate_cimd_url(url)?;
-    }
     Ok(())
 }
 
-/// Validates an explicit client metadata URL as a Client ID Metadata Document
-/// URL (draft-ietf-oauth-client-id-metadata-document-00 §3):
-/// - HTTPS scheme
-/// - Non-root path (no `.` or `..` path segments before normalization)
-/// - No userinfo, no fragment
+/// Both SDKs distinguish metadata documents from ordinary client IDs by
+/// a non-root path. Check raw components before URL normalization as well.
 pub(crate) fn validate_cimd_url(raw: &str) -> Result<(), String> {
-    if let Some(after_scheme) = raw.strip_prefix("https://") {
-        let authority_and_rest = after_scheme
-            .split_once(['?', '#'])
-            .map(|(head, _)| head)
-            .unwrap_or(after_scheme);
-        if let Some((_, raw_path)) = authority_and_rest.split_once('/')
-            && raw_path.split('/').any(|seg| seg == "." || seg == "..")
-        {
-            return Err("client metadata URL must not contain `.` or `..` path segments".into());
+    let (_, rest) = raw.split_once("://").ok_or("invalid client metadata URL")?;
+    let components = rest.split(['?', '#']).next().unwrap_or_default();
+    let (authority, path) = components
+        .split_once('/')
+        .ok_or("client metadata URL needs a path")?;
+    if authority.is_empty()
+        || authority.contains('@')
+        || raw.contains('\\')
+        || raw
+            .chars()
+            .any(|ch| ch.is_ascii_whitespace() || ch.is_control())
+    {
+        return Err("invalid client metadata URL authority or characters".into());
+    }
+    for segment in path.split('/') {
+        let decoded = segment.replace("%2E", ".").replace("%2e", ".");
+        if matches!(decoded.as_str(), "." | "..") {
+            return Err("client metadata URL must not contain dot segments".into());
         }
     }
     let parsed = super::endpoints::https(raw, "client metadata")?;
@@ -157,10 +160,10 @@ fn callback_page(success: bool, description: Option<&str>) -> String {
     } else {
         (
             "failed",
-            "Failed",
-            "Authentication failed",
-            "Let’s try that again.",
-            "Return to Kit to restart authentication. You can close this tab.",
+            "Not confirmed",
+            "Authentication not confirmed",
+            "Sign-in not confirmed.",
+            "Return to Kit to check sign-in status. You can close this tab.",
         )
     };
     let detail = description
@@ -237,7 +240,7 @@ mod tests {
     async fn callback_serves_html_for_success_and_failure() {
         for (success, status, heading) in [
             (true, "200 OK", "Authentication successful."),
-            (false, "400 Bad Request", "Let’s try that again."),
+            (false, "400 Bad Request", "Sign-in not confirmed."),
         ] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())

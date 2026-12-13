@@ -58,6 +58,8 @@ struct MockOAuthState {
     registered_clients: Arc<Mutex<Vec<Value>>>,
     token_requests: Arc<Mutex<Vec<String>>>,
     token_counter: Arc<AtomicUsize>,
+    token_started: Arc<tokio::sync::Notify>,
+    token_response: Arc<Mutex<()>>,
 }
 
 async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAuthState) {
@@ -72,6 +74,8 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
         registered_clients: Arc::new(Mutex::new(Vec::new())),
         token_requests: Arc::new(Mutex::new(Vec::new())),
         token_counter: Arc::new(AtomicUsize::new(0)),
+        token_started: Arc::default(),
+        token_response: Arc::default(),
     };
 
     let app = Router::new()
@@ -107,8 +111,19 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
             get(|State(state): State<MockOAuthState>| async move {
                 Json(json!({
                     "resource": state.resource,
-                    "authorization_servers": [state.issuer],
+                    "authorization_servers": [format!("{}/unsupported", state.issuer), state.issuer],
                     "scopes_supported": ["hooks:read", "hooks:write"]
+                }))
+            }),
+        )
+        // First issuer is valid but offers neither CIMD nor dynamic registration.
+        .route(
+            "/.well-known/oauth-authorization-server/unsupported",
+            get(|State(state): State<MockOAuthState>| async move {
+                Json(json!({
+                    "issuer": format!("{}/unsupported", state.issuer),
+                    "authorization_endpoint": format!("{}/unsupported/authorize", state.issuer),
+                    "token_endpoint": format!("{}/unsupported/token", state.issuer)
                 }))
             }),
         )
@@ -135,7 +150,8 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
                     StatusCode::CREATED,
                     Json(json!({
                         "client_id": "dcr-client-123",
-                        "token_endpoint_auth_method": "none"
+                        "client_secret": "issued-dcr-secret",
+                        "token_endpoint_auth_method": "client_secret_post"
                     })),
                 )
             }),
@@ -145,6 +161,8 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
             post(|State(state): State<MockOAuthState>, body: String| async move {
                 state.token_requests.lock().await.push(body.clone());
                 let seq = state.token_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                state.token_started.notify_one();
+                let _response = state.token_response.lock().await;
                 Json(json!({
                     "access_token": format!("access-token-{seq}"),
                     "token_type": "Bearer",
@@ -279,6 +297,7 @@ impl HttpsTestServer {
                                 "issuer": origin,
                                 "authorization_endpoint": format!("{origin}/authorize"),
                                 "token_endpoint": format!("{origin}/token"),
+                                "client_id_metadata_document_supported": true,
                                 "code_challenge_methods_supported": ["S256"],
                                 "grant_types_supported": ["authorization_code", "refresh_token", "client_credentials"]
                             })
@@ -293,7 +312,7 @@ impl HttpsTestServer {
                             json!({
                                 "access_token": format!("machine-token-{seq}"),
                                 "token_type": "Bearer",
-                                "expires_in": 3600,
+                                "expires_in": 60,
                                 "scope": "hooks:write"
                             })
                             .to_string(),
@@ -322,7 +341,21 @@ impl HttpsTestServer {
     }
 }
 
+impl HooksAuthProvider {
+    fn new(storage: CredentialStorage) -> Self {
+        Self::registered(storage, Default::default(), None)
+    }
+
+    fn with_http_client(storage: CredentialStorage, http_client: Option<reqwest::Client>) -> Self {
+        Self::registered(storage, Default::default(), http_client)
+    }
+}
+
 impl KitCredentialStore {
+    fn entry(&self) -> super::CredentialEntry {
+        self.storage
+            .entry(super::NAMESPACE, self.authority.identity())
+    }
     async fn save(&self, credentials: StoredCredentials) -> Result<(), String> {
         self.claim()
             .await?
@@ -386,10 +419,10 @@ async fn hook_grants_upgrade_on_mutation_and_reject_malformed_envelopes() {
     let wrapped = json!({"generation":"attempt", "credentials": credentials, "token_endpoint_auth_method":"client_secret_post"});
     for old in [&plain, &wrapped] {
         let bytes = serde_json::to_vec(old).unwrap();
-        store.entry.save(&bytes).unwrap();
+        store.entry().save(&bytes).unwrap();
         assert_eq!(store.load().await.unwrap().as_ref(), Some(&credentials));
-        assert_eq!(*store.entry.load().unwrap().unwrap(), bytes);
-        let (_, grant) = store.active().await.unwrap();
+        assert_eq!(*store.entry().load().unwrap().unwrap(), bytes);
+        let (_, grant) = store.authority.active_grant().await.unwrap().unwrap();
         if old == &wrapped {
             assert_eq!(grant.generation, "attempt");
             assert_eq!(
@@ -397,18 +430,85 @@ async fn hook_grants_upgrade_on_mutation_and_reject_malformed_envelopes() {
                 Some("client_secret_post")
             );
         }
-        let current: Value = serde_json::from_slice(&store.entry.load().unwrap().unwrap()).unwrap();
+        let current: Value =
+            serde_json::from_slice(&store.entry().load().unwrap().unwrap()).unwrap();
         assert_eq!(current["state"], "active");
         assert_eq!(current["credentials"]["credentials"], plain);
     }
     let mut mixed = wrapped;
     mixed["state"] = json!("active");
     store
-        .entry
+        .entry()
         .save(&serde_json::to_vec(&mixed).unwrap())
         .unwrap();
     assert!(store.load().await.is_err());
-    assert!(store.active().await.is_err());
+    assert!(store.authority.active_grant().await.is_err());
+}
+
+#[tokio::test]
+async fn malformed_history_does_not_block_current_grant_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("store"));
+    let current = KitCredentialStore::for_hook(&storage, "owner", "current");
+    let pending = current.claim().await.unwrap();
+    let index = storage.entry(super::INDEX_NAMESPACE, "owner");
+    index.save(b"malformed").unwrap();
+    assert!(
+        super::clear_indexed_hook_identities(&storage, "owner", Some("current"))
+            .await
+            .is_err()
+    );
+    assert!(current.authority.pending().await.unwrap().is_none());
+    assert_eq!(index.load().unwrap().unwrap().as_slice(), b"malformed");
+    drop(pending);
+}
+
+#[tokio::test]
+async fn failed_deletion_preserves_history_but_does_not_block_other_grants() {
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("store"));
+    let blocked = KitCredentialStore::for_hook(&storage, "owner", "a");
+    let other = KitCredentialStore::for_hook(&storage, "owner", "b");
+    let _pending = other.claim().await.unwrap();
+    let index = storage.entry(super::INDEX_NAMESPACE, "owner");
+    super::record_hook_identity_blocking(&index, blocked.authority.identity()).unwrap();
+    let entry = blocked.entry();
+    let path = entry.filesystem_path().unwrap();
+    std::fs::create_dir(path).unwrap();
+    assert!(
+        super::clear_indexed_hook_identities(&storage, "owner", None)
+            .await
+            .is_err()
+    );
+    assert!(other.authority.pending().await.unwrap().is_none());
+    assert!(
+        super::indexed_identities(&index)
+            .unwrap()
+            .contains(blocked.authority.identity())
+    );
+    std::fs::remove_dir(path).unwrap();
+    super::clear_indexed_hook_identities(&storage, "owner", None)
+        .await
+        .unwrap();
+    assert!(index.load().unwrap().is_none());
+}
+
+#[test]
+fn keychain_notification_is_durable_and_registration_specific() {
+    let dir = tempfile::tempdir().unwrap();
+    let backend = CredentialStorage::Filesystem(dir.path().join("markers"));
+    let entry = backend.entry("ahp-oauth-optin", "first");
+    super::publish_revision(&entry).unwrap();
+    let revision = super::read_revision(&entry).unwrap();
+    assert_ne!(revision, 0);
+    super::ensure_opt_in(&entry).unwrap();
+    assert_eq!(super::read_revision(&entry), Some(revision));
+    super::publish_revision(&entry).unwrap();
+    assert_ne!(super::read_revision(&entry).unwrap(), revision);
+    assert_eq!(
+        super::read_revision(&backend.entry("ahp-oauth-optin", "second")),
+        Some(0)
+    );
 }
 
 #[tokio::test]
@@ -575,7 +675,14 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
         .unwrap();
     assert!(status_before.contains("not signed in"), "{status_before}");
 
-    let provider = HooksAuthProvider::new(storage.clone());
+    let (registration, owners) = super::super::load_registration(dir.path()).unwrap();
+    let revisions = super::Preparations::new(
+        &storage,
+        &owners,
+        &super::interactive_login_backend_ids(&registration),
+    );
+    let mut provider = HooksAuthProvider::registered(storage.clone(), owners, None);
+    provider.preparations = Arc::new(revisions);
     let ctx = AuthContext {
         backend_id: "org.example.cimd".into(),
         authentication: None,
@@ -631,6 +738,9 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
         login_output.contains("Authenticated hook `org.example.cimd`"),
         "{login_output}"
     );
+    assert_eq!(provider.preparations(&ctx), 0);
+    provider.preparations.observe();
+    assert_eq!(provider.preparations(&ctx), 1);
     // CIMD was used, so DCR endpoint was NOT called.
     assert!(state.registered_clients.lock().await.is_empty());
 
@@ -656,6 +766,8 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
     );
     assert!(provider.credential(ctx.clone()).await.unwrap().is_none());
 
+    provider.preparations.observe();
+    assert_eq!(provider.preparations(&ctx), 2);
     // 401 challenge after logout reports InteractionRequired.
     let challenge_err = provider
         .challenge(
@@ -724,19 +836,37 @@ async fn interactive_unbound_hook_falls_back_to_dcr_when_cimd_unsupported() {
     .unwrap();
 
     assert_eq!(state.registered_clients.lock().await.len(), 1);
-    let provider = HooksAuthProvider::new(storage);
-    let cred = provider
-        .credential(AuthContext {
-            backend_id: "org.example.dcr".into(),
-            authentication: None,
-            destination: hook_url,
-            purpose: AuthPurpose::Event,
-            deadline: Instant::now() + std::time::Duration::from_secs(30),
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, owners) = super::super::load_registration(dir.path()).unwrap();
+    let provider = HooksAuthProvider::registered(storage, owners, None);
+    let context = AuthContext {
+        backend_id: "org.example.dcr".into(),
+        authentication: None,
+        destination: hook_url,
+        purpose: AuthPurpose::Event,
+        deadline: Instant::now() + std::time::Duration::from_secs(30),
+    };
+    let cred = provider.credential(context.clone()).await.unwrap().unwrap();
     assert_eq!(cred.token, "access-token-1");
+    provider
+        .challenge(
+            context.clone(),
+            AuthChallenge {
+                status: 401,
+                headers: BTreeMap::new(),
+                attempt_id: Some(cred.attempt_id),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        provider.credential(context).await.unwrap().unwrap().token,
+        "access-token-2"
+    );
+    let requests = state.token_requests.lock().await;
+    assert_eq!(requests.len(), 2);
+    for body in requests.iter() {
+        assert!(body.contains("client_secret=issued-dcr-secret"));
+    }
 }
 
 #[tokio::test]
@@ -793,7 +923,7 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
     assert_eq!(cred.token, "access-token-1");
     assert_eq!(state.token_counter.load(Ordering::SeqCst), 1);
 
-    // 401 challenge triggers another refresh and returns Ok(()).
+    // The challenge retires the token. Only a replay should trigger another exchange.
     provider
         .challenge(
             ctx.clone(),
@@ -805,8 +935,9 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
         )
         .await
         .unwrap();
-    assert_eq!(state.token_counter.load(Ordering::SeqCst), 2);
+    assert_eq!(state.token_counter.load(Ordering::SeqCst), 1);
     let refreshed = provider.credential(ctx).await.unwrap().unwrap();
+    assert_eq!(state.token_counter.load(Ordering::SeqCst), 2);
     assert_eq!(refreshed.token, "access-token-2");
     let mut replacement = store.load().await.unwrap().unwrap();
     replacement.access_token = Some("browser-token".into());
@@ -821,13 +952,35 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
 }
 
 #[tokio::test]
+async fn only_unavailable_endpoints_and_provisionable_secret_files_are_retryable() {
+    let lookup = super::EndpointError::Lookup("temporary failure".into());
+    assert_eq!(
+        lookup.hook_error().auth_code(),
+        Some(AuthErrorCode::DiscoveryFailed)
+    );
+    let private = super::validate_oauth_endpoint_resolved("https://10.0.0.1", "issuer")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        private.hook_error().auth_code(),
+        Some(AuthErrorCode::UntrustedDestination)
+    );
+    let invalid = super::resolve_runtime_secret("file:relative")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        invalid.auth_code(),
+        Some(AuthErrorCode::CredentialUnavailable)
+    );
+}
+
+#[tokio::test]
 async fn client_credentials_acquires_token_without_touching_persistent_store() {
     let server = HttpsTestServer::start().await;
     let dir = tempfile::tempdir().unwrap();
     let cred_dir = dir.path().join("creds");
     let storage = CredentialStorage::Filesystem(cred_dir.clone());
     let secret_file = dir.path().join("cc.secret");
-    std::fs::write(&secret_file, "my-machine-secret\n").unwrap();
 
     let provider =
         HooksAuthProvider::with_http_client(storage.clone(), Some(HttpsTestServer::client()));
@@ -839,7 +992,7 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
             "flow": "client_credentials",
             "issuer": server.origin,
             "resource": resource,
-            "clientId": "svc-client",
+            "clientId": "https://svc.example/client.json",
             "clientSecretRef": format!("file:{}", secret_file.display()),
             "scopes": ["hooks:write"]
         })),
@@ -848,6 +1001,10 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
 
+    let initial = provider.preparations(&ctx);
+    let missing = provider.credential(ctx.clone()).await.err().unwrap();
+    assert_eq!(missing.auth_code(), Some(AuthErrorCode::ProviderFailed));
+    std::fs::write(&secret_file, "my-machine-secret\n").unwrap();
     let cred = provider.credential(ctx.clone()).await.unwrap().unwrap();
     assert_eq!(cred.token, "machine-token-1");
     assert_eq!(server.token_calls.load(Ordering::SeqCst), 1);
@@ -879,16 +1036,17 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
         )
         .await
         .unwrap();
-    assert_eq!(server.token_calls.load(Ordering::SeqCst), 2);
-    let rotated = provider.credential(ctx).await.unwrap().unwrap();
+    assert_eq!(server.token_calls.load(Ordering::SeqCst), 1);
+    let rotated = provider.credential(ctx.clone()).await.unwrap().unwrap();
     assert_eq!(rotated.token, "machine-token-2");
+    assert_eq!(server.token_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(provider.preparations(&ctx), initial);
 }
 
 #[tokio::test]
 async fn static_bearer_and_403_insufficient_scope_behave_as_expected() {
     let dir = tempfile::tempdir().unwrap();
     let secret_file = dir.path().join("bearer.token");
-    std::fs::write(&secret_file, "static-secret-token\n").unwrap();
 
     let provider = HooksAuthProvider::new(CredentialStorage::Memory);
     let bearer_ctx = AuthContext {
@@ -901,6 +1059,9 @@ async fn static_bearer_and_403_insufficient_scope_behave_as_expected() {
         purpose: AuthPurpose::Event,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
+    let missing = provider.credential(bearer_ctx.clone()).await.err().unwrap();
+    assert_eq!(missing.auth_code(), Some(AuthErrorCode::ProviderFailed));
+    std::fs::write(&secret_file, "static-secret-token\n").unwrap();
     let cred = provider.credential(bearer_ctx).await.unwrap().unwrap();
     assert_eq!(cred.token, "static-secret-token");
 
@@ -985,6 +1146,87 @@ async fn interactive_login_rejects_client_credentials_and_stdio_hooks() {
 }
 
 #[test]
+fn probe_headers_resolve_environment_and_do_not_forward_authorization() {
+    let backend = |headers: Value| {
+        serde_json::from_value::<agenthooksprotocol::Backend>(json!({
+            "id": "org.example.probe",
+            "transport": {"type": "http", "url": "https://hooks.example", "headers": headers},
+            "subscriptions": []
+        }))
+        .unwrap()
+    };
+    let configured = backend(
+        json!({"Authorization": "omitted", "x-tenant": {"valueEnv":"PATH"}, "x-literal": "configured"}),
+    );
+    let headers = super::probe_headers(&configured).unwrap();
+    assert_eq!(
+        headers["x-tenant"].as_bytes(),
+        std::env::var("PATH").unwrap().as_bytes()
+    );
+    assert_eq!(headers["x-literal"], "configured");
+    assert!(!headers.contains_key("authorization"));
+    let unresolved = backend(json!({"x-tenant":{"valueRef":"not-provisioned"}}));
+    assert!(super::probe_headers(&unresolved).is_err());
+}
+
+#[tokio::test]
+async fn callback_support_tracks_the_complete_selected_issuer_document() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let incomplete =
+        json!({"issuer": origin, "authorization_response_iss_parameter_supported": false});
+    let complete = json!({"issuer": origin, "token_endpoint": format!("{origin}/token"),
+        "authorization_endpoint": format!("{origin}/authorize"),
+        "authorization_response_iss_parameter_supported": true});
+    let app = Router::new()
+        .route(
+            "/.well-known/oauth-authorization-server",
+            get(move || async move { Json(incomplete) }),
+        )
+        .route(
+            "/.well-known/openid-configuration",
+            get(move || async move { Json(complete) }),
+        );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let client = reqwest::Client::new();
+    let manager = super::build_manager(&origin, Some(&client)).unwrap();
+    let selected = manager.discover_metadata(Some(&origin)).await.unwrap();
+    assert!(
+        super::fetch_iss_parameter_supported(&client, &selected)
+            .await
+            .unwrap()
+    );
+    server.abort();
+}
+
+#[test]
+fn probe_uses_only_unambiguous_bearer_metadata_and_preserves_resource_query() {
+    let header = "Bearer realm=hooks, resource_metadata \t= \"https://hooks.example/metadata\"";
+    assert_eq!(
+        extract_bearer_resource_metadata_url(header).as_deref(),
+        Some("https://hooks.example/metadata")
+    );
+    for malformed in [
+        r#"Bearer resource_metadata="https://hooks.example/a", RESOURCE_METADATA="https://hooks.example/b""#,
+        r#"Bearer resource_metadata="https://hooks.example/a"junk"#,
+        r#"Bearer resource_metadata="https://hooks.example/a"#,
+        r#"Bearer resource_metadata="https://hooks.example/a", Bearer realm=other"#,
+    ] {
+        assert!(extract_bearer_resource_metadata_url(malformed).is_none());
+    }
+    assert_eq!(
+        super::query_metadata_url("https://hooks.example/path?a=b%2Fc")
+            .unwrap()
+            .as_deref(),
+        Some("https://hooks.example/.well-known/oauth-protected-resource/path?a=b%2Fc")
+    );
+    assert_eq!(
+        super::query_metadata_url("https://hooks.example/path").unwrap(),
+        None
+    );
+}
+
+#[test]
 fn endpoint_issuer_prm_cimd_and_scope_validations() {
     // Endpoint validation: rejects remote HTTP, fragments, userinfo, private IPs, and .local.
     assert!(validate_oauth_endpoint("https://auth.example/token?a=1", "token").is_ok());
@@ -1054,6 +1296,25 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
     assert!(validate_as_metadata("https://auth.example", &meta, true).is_err());
     assert!(validate_as_metadata("https://auth.example/", &meta, true).is_ok());
 
+    assert!(super::validate_issuer("https://auth.example/?tenant=x").is_err());
+    let mut machine = meta.clone();
+    machine.registration_endpoint = Some("https://unused.example/register".into());
+    machine.authorization_endpoint = Some("http://unused.example/authorize".into());
+    assert!(validate_as_metadata(&machine.issuer, &machine, false).is_ok());
+    let options = HookLoginOptions::default();
+    let selection = super::LoginRegistration {
+        explicit_client_id: Some("kit"),
+        options: &options,
+        pinned: false,
+    };
+    assert!(selection.select(&meta, false).is_err());
+    assert_eq!(
+        selection.select(&meta, true).unwrap().as_deref(),
+        Some("kit")
+    );
+    machine.grant_types_supported = Some(vec!["client_credentials".into()]);
+    assert!(selection.select(&machine, true).is_err());
+
     // PRM resource must match expected resource.
     let prm = agenthooksprotocol::auth::ProtectedResourceMetadata {
         resource: "https://other.example/hooks".into(),
@@ -1068,6 +1329,13 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
 
     // CIMD URL validation: rejects dot segments, root path, non-HTTPS, fragment, userinfo.
     assert!(validate_cimd_url("https://kitagent.dev/oauth/client.json").is_ok());
+    for invalid in [
+        "HTTPS://kitagent.dev/a/../b",
+        "https://@kitagent.dev/a",
+        "https://kitagent.dev/a/%2e./b",
+    ] {
+        assert!(validate_cimd_url(invalid).is_err());
+    }
     assert!(validate_cimd_url("https://kitagent.dev/").is_err());
     assert!(validate_cimd_url("http://kitagent.dev/oauth/client.json").is_err());
     assert!(validate_cimd_url("https://kitagent.dev/oauth/../client.json").is_err());
@@ -1083,6 +1351,7 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
         preset
     );
     assert!(resolve_effective_scopes(Some(&preset), &["hooks:admin".into()]).is_err());
+    assert!(resolve_effective_scopes(Some(&["read".into(), "read".into()]), &[]).is_err());
     assert!(resolve_effective_scopes(Some(&[]), &["hooks:read".into()]).is_err());
     assert!(resolve_effective_scopes(None, &["bad scope".into()]).is_err());
 
@@ -1109,6 +1378,35 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
     assert_eq!(
         err_invalid_grant.auth_code(),
         Some(AuthErrorCode::RefreshRejected)
+    );
+}
+
+#[test]
+fn token_error_recovery_and_method_fallback_ignore_descriptions() {
+    use agenthooksprotocol::auth::AuthError;
+    let rejection = AuthError::TokenRefreshFailed(
+        "Server returned error response: invalid_grant: invalid_client server_error".into(),
+    );
+    assert!(!super::is_invalid_client_error(&rejection));
+    assert_eq!(
+        map_auth_error(rejection).auth_code(),
+        Some(AuthErrorCode::RefreshRejected)
+    );
+    let unknown = AuthError::TokenExchangeFailed(
+        "Server returned error response: vendor_throttle: invalid_client".into(),
+    );
+    assert!(!super::is_invalid_client_error(&unknown));
+    assert_eq!(
+        map_auth_error(unknown).auth_code(),
+        Some(AuthErrorCode::ProviderFailed)
+    );
+    let client = AuthError::TokenExchangeFailed(
+        "Server returned error response: invalid_client (see https://example.org)".into(),
+    );
+    assert!(super::is_invalid_client_error(&client));
+    assert_eq!(
+        map_auth_error(client).auth_code(),
+        Some(AuthErrorCode::AccessDenied)
     );
 }
 
@@ -1254,7 +1552,11 @@ async fn staged_login_preserves_existing_grant_on_abort_and_logout_clears_retire
         None,
     )
     .unwrap();
-    let store = KitCredentialStore::for_hook(&storage, "org.example.staged", &identity);
+    let store = KitCredentialStore::for_hook(
+        &storage,
+        &super::super::owner_key(dir.path(), "org.example.staged"),
+        &identity,
+    );
     store
         .save(StoredCredentials {
             client_id: "original-client".into(),
@@ -1291,13 +1593,24 @@ async fn staged_login_preserves_existing_grant_on_abort_and_logout_clears_retire
     assert_eq!(preserved.client_id, "original-client");
     assert_eq!(preserved.access_token.as_deref(), Some("working-token"));
 
-    // Change the hook URL in hooks.json; logout must still clear the retired grant.
+    // Even an identical binding in another project has a different lease.
+    let other = tempfile::tempdir().unwrap();
+    let peer = KitCredentialStore::for_hook(
+        &storage,
+        &super::super::owner_key(other.path(), "org.example.staged"),
+        &identity,
+    );
+    assert!(peer.load().await.unwrap().is_none());
+    peer.save(preserved.clone()).await.unwrap();
+    let pending = peer.claim().await.unwrap();
+
+    // A malformed replacement URL must not prevent clearing the historical grant.
     write_hooks_json(
         dir.path(),
         json!([
             {
                 "id": "org.example.staged",
-                "transport": { "type": "http", "url": format!("{origin}/hooks-v2") },
+                "transport": { "type": "http", "url": "not a URL" },
                 "subscriptions": []
             }
         ]),
@@ -1307,6 +1620,11 @@ async fn staged_login_preserves_existing_grant_on_abort_and_logout_clears_retire
         .unwrap();
     assert!(msg.contains("Cleared OAuth credentials"), "{msg}");
     assert!(store.load().await.unwrap().is_none());
+    assert_eq!(peer.load().await.unwrap(), Some(preserved.clone()));
+    pending
+        .commit(super::StoredHookGrant::new(preserved, None).unwrap())
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1339,10 +1657,14 @@ async fn list_hooks_continues_past_corrupt_grant_and_redacts_url() {
         None,
     )
     .unwrap();
-    storage
-        .entry("ahp-oauth", &identity)
-        .save(b"not-valid-json")
-        .unwrap();
+    KitCredentialStore::for_hook(
+        &storage,
+        &super::super::owner_key(dir.path(), "org.example.corrupt"),
+        &identity,
+    )
+    .entry()
+    .save(b"not-valid-json")
+    .unwrap();
 
     // Untargeted list continues past the corrupt hook and redacts secret URL path/query.
     let output = list_hooks(dir.path(), &storage).await.unwrap();
@@ -1471,7 +1793,11 @@ async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
         None,
     )
     .unwrap();
-    let store = KitCredentialStore::for_hook(&storage, "org.example.firstlogin", &identity);
+    let store = KitCredentialStore::for_hook(
+        &storage,
+        &super::super::owner_key(dir.path(), "org.example.firstlogin"),
+        &identity,
+    );
     assert!(store.load().await.unwrap().is_none());
 
     // Wait briefly for callback HTTP response to be recorded and verify it was NOT 200 OK.
@@ -1578,12 +1904,11 @@ async fn delayed_401_does_not_refresh_newer_grant_and_retires_unrenewable_token(
 }
 
 #[tokio::test]
-async fn anonymous_unbound_hook_survives_unreadable_store_while_known_oauth_fails_closed() {
+async fn unbound_hook_fails_closed_when_filesystem_storage_cannot_be_inspected() {
     let dir = tempfile::tempdir().unwrap();
     let hook_url = "https://anon.example/events";
 
-    // 1. Fresh anonymous hook whose credential directory is a regular file (unreadable store,
-    //    no recorded grant exists) -> proceeds anonymously (Ok(None)).
+    // A failed directory inspection is not evidence that a grant is absent.
     let blocked_dir = dir.path().join("not-a-dir");
     std::fs::write(&blocked_dir, b"file-blocking-dir").unwrap();
     let broken_storage = CredentialStorage::Filesystem(blocked_dir);
@@ -1595,13 +1920,7 @@ async fn anonymous_unbound_hook_survives_unreadable_store_while_known_oauth_fail
         purpose: AuthPurpose::Event,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
-    assert!(
-        anon_provider
-            .credential(ctx.clone())
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert!(anon_provider.credential(ctx.clone()).await.is_err());
 
     // 2. Previously authenticated hook in a FRESH process whose existing grant file
     //    is corrupt/unreadable -> fails closed (Err).
@@ -1616,10 +1935,90 @@ async fn anonymous_unbound_hook_survives_unreadable_store_while_known_oauth_fail
         None,
     )
     .unwrap();
-    storage
-        .entry("ahp-oauth", &identity)
+    KitCredentialStore::for_hook(&storage, "org.example.anon", &identity)
+        .entry()
         .save(b"not-json")
         .unwrap();
     let fresh_provider = HooksAuthProvider::new(storage);
     assert!(fresh_provider.credential(ctx).await.is_err());
+}
+
+#[tokio::test]
+async fn cancellation_retires_the_rejected_token_and_logout_fences_rotation() {
+    for logout in [false, true] {
+        let (issuer, server) = start_mock_oauth_http_server(true).await;
+        let dir = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(dir.path().join("credentials"));
+        let store = KitCredentialStore::for_hook(&storage, "worker", "worker-binding");
+        let resource = format!("{issuer}/hooks");
+        store
+            .save(StoredCredentials {
+                client_id: "worker".into(),
+                client_secret: None,
+                access_token: Some("rejected".into()),
+                refresh_token: Some("original".into()),
+                expires_at: Some(9_999_999_999),
+                scope: None,
+                issuer: Some(issuer),
+                resource: Some(resource.clone()),
+            })
+            .await
+            .unwrap();
+        let grant = store.required_grant().await.unwrap();
+        let challenge = AuthChallenge {
+            status: 401,
+            headers: BTreeMap::new(),
+            attempt_id: Some(grant.generation.clone()),
+        };
+        store.reject(&challenge).await.unwrap();
+        let grant = store.required_grant().await.unwrap();
+        let blocked = server.token_response.lock().await;
+        let mut delivery = Box::pin(super::interactive_token(
+            &store, grant, &resource, None, None, None,
+        ));
+        tokio::select! {
+            _ = server.token_started.notified() => (),
+            result = &mut delivery => panic!("exchange finished before response: {result:?}"),
+        }
+        assert!(store.load().await.unwrap().unwrap().access_token.is_none());
+        if logout {
+            super::clear_indexed_hook_identities(&storage, "worker", None)
+                .await
+                .unwrap();
+            drop(blocked);
+            assert!(delivery.await.is_err());
+        } else {
+            drop(storage.lock_refresh().await.unwrap());
+            drop(delivery);
+            drop(blocked);
+        }
+        let current = store.load().await.unwrap();
+        if logout {
+            assert!(current.is_none());
+        } else {
+            assert_eq!(current.unwrap().refresh_token.as_deref(), Some("original"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn refresh_requires_an_issuer_bound_to_the_grant_or_configuration() {
+    let (_, server) = start_mock_oauth_http_server(true).await;
+    let credentials = StoredCredentials {
+        client_id: "legacy".into(),
+        client_secret: None,
+        access_token: None,
+        refresh_token: Some("legacy-refresh".into()),
+        expires_at: None,
+        scope: None,
+        issuer: None,
+        resource: Some(server.resource.clone()),
+    };
+    let grant = super::StoredHookGrant::new(credentials, None).unwrap();
+    assert!(
+        super::exchange_grant(grant, &server.resource, None, None, None)
+            .await
+            .is_err()
+    );
+    assert_eq!(server.token_counter.load(Ordering::SeqCst), 0);
 }

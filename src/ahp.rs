@@ -64,6 +64,7 @@ pub(crate) fn tool_event(request: &agentkit_tools_core::ToolRequest) -> Option<S
 /// Registered hook backends with the event grants Kit implements.
 pub struct Hooks {
     sdk: Arc<agenthooksprotocol::Hooks>,
+    preparations: Arc<auth::Preparations>,
     injections: injection::Injections,
     messages: messages::Routes,
     turn_events: turn::TurnQueues,
@@ -91,14 +92,25 @@ impl Hooks {
         root: &Path,
         credential_storage: &crate::credentials::CredentialStorage,
     ) -> Option<Arc<Self>> {
-        let registration = load_registration(root)?;
+        let (registration, owners) = load_registration(root)?;
         auth::warn_unsupported_interactive_upload_bindings(&registration);
         let interactive_ids = auth::interactive_login_backend_ids(&registration);
-        match options_with_interactive_ids(credential_storage, interactive_ids)
-            .and_then(|options| Self::new(registration, options))
+        let preparations = Arc::new(auth::Preparations::new(
+            credential_storage,
+            &owners,
+            &interactive_ids,
+        ));
+        match options_with_interactive_ids(
+            credential_storage,
+            interactive_ids,
+            owners,
+            preparations.clone(),
+        )
+        .and_then(|options| Self::new(registration, options))
         {
             Ok(mut hooks) => {
                 hooks.root = Some(root.to_path_buf());
+                hooks.preparations = preparations;
                 Some(Arc::new(hooks))
             }
             Err(error) => {
@@ -113,6 +125,7 @@ impl Hooks {
             .map_err(|error| error.to_string())?;
         Ok(Self {
             sdk: Arc::new(sdk),
+            preparations: Arc::default(),
             injections: injection::Injections::default(),
             messages: messages::Routes::default(),
             turn_events: turn::TurnQueues::default(),
@@ -122,6 +135,7 @@ impl Hooks {
 
     /// Snapshot immutable workspace context; session identity always comes from the caller.
     fn session(&self, id: &str) -> Box<Session> {
+        self.preparations.observe();
         let mut session = Session::new(id);
         if self.injections.is_child(id) {
             session.agent = Presence::Present(agenthooksprotocol::SessionAgent::new(id));
@@ -301,12 +315,19 @@ pub(crate) enum Compaction {
 fn options(
     credential_storage: &crate::credentials::CredentialStorage,
 ) -> Result<HooksOptions, String> {
-    options_with_interactive_ids(credential_storage, std::collections::HashSet::new())
+    options_with_interactive_ids(
+        credential_storage,
+        std::collections::HashSet::new(),
+        Default::default(),
+        Arc::default(),
+    )
 }
 
 fn options_with_interactive_ids(
     credential_storage: &crate::credentials::CredentialStorage,
     interactive_login_ids: std::collections::HashSet<String>,
+    owners: RegistrationOwners,
+    preparations: Arc<auth::Preparations>,
 ) -> Result<HooksOptions, String> {
     let capabilities = HostCapabilities {
         session_start: Some(
@@ -390,9 +411,10 @@ fn options_with_interactive_ids(
         capabilities,
     );
     options.backend.inherit_environment = true;
-    options.backend.auth_provider = Some(Arc::new(auth::HooksAuthProvider::new(
-        credential_storage.clone(),
-    )));
+    let mut provider =
+        auth::HooksAuthProvider::registered(credential_storage.clone(), owners, None);
+    provider.preparations = preparations;
+    options.backend.auth_provider = Some(Arc::new(provider));
     let seen_diagnostics = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<(
         String,
         &'static str,
@@ -472,17 +494,46 @@ pub(crate) fn format_configuration_skipped_fields(
     }
 }
 
-pub(crate) fn load_registration(root: &Path) -> Option<Registration> {
+// A registration keeps its history across binding edits. A project shadowing a
+// global hook must never gain access to the global grant or logout authority.
+#[derive(Default)]
+struct RegistrationOwners(std::collections::HashMap<String, String>);
+
+impl RegistrationOwners {
+    fn key<'a>(&'a self, id: &'a str) -> &'a str {
+        self.0.get(id).map(String::as_str).unwrap_or(id)
+    }
+}
+
+fn owner_key(root: &Path, id: &str) -> String {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_owned());
+    let mut hash = blake3::Hasher::new();
+    hash.update(root.as_os_str().as_encoded_bytes());
+    hash.update(&[0]);
+    hash.update(id.as_bytes());
+    hash.finalize().to_hex().to_string()
+}
+
+fn load_registration(root: &Path) -> Option<(Registration, RegistrationOwners)> {
+    let mut owners = RegistrationOwners::default();
     let mut merged: Option<Registration> = None;
     for directory in crate::runtime::agents_directories(root).iter().rev() {
         let path = directory.join(CONFIG_FILE);
         match read(&path) {
-            Ok(Some(registration)) => merge(&mut merged, registration),
+            Ok(Some(registration)) => {
+                let source = directory.parent().unwrap_or(root);
+                for hook in &registration.hooks {
+                    owners
+                        .0
+                        .insert(hook.id.to_string(), owner_key(source, hook.id.as_str()));
+                }
+                merge(&mut merged, registration);
+            }
             Ok(None) => {}
             Err(error) => eprintln!("kit: ignoring {}: {error}", path.display()),
         }
     }
-    merged
+    merged.map(|registration| (registration, owners))
 }
 
 fn read(path: &Path) -> Result<Option<Registration>, String> {

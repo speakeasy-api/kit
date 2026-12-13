@@ -449,15 +449,25 @@ impl<G: Grant> Lease<G> {
         let expected = self.generation.clone();
         self.authority
             .run(move |authority| {
-                if let Some((generation, expires_at_ms)) = authority.read_for_lease()?.pending()
+                let previous = authority.read_for_lease()?;
+                if let Some((generation, expires_at_ms)) = previous.pending()
                     && generation == expected
                     && expires_at_ms > epoch_millis()?
                 {
-                    return authority.write(&Record::Active {
+                    authority.save(&Record::Active {
                         generation: expected,
                         credentials: Box::new(credentials),
                         upgrade: None,
-                    });
+                    })?;
+                    if authority.storage.is_persistent() && let Err(error) = authority.current.require_disk() {
+                        // Recovery is FIFO. Confirm the rollback too: the new
+                        // record might already have been renamed before sync failed.
+                        if let Err(restore) = authority.write(&previous) {
+                            return Err(format!("OAuth persistence uncertain; check sign-in status before retrying: {error}; rollback: {restore}"));
+                        }
+                        return Err(error.to_string());
+                    }
+                    return Ok(());
                 }
                 Err("authorization claim expired or was replaced".into())
             })

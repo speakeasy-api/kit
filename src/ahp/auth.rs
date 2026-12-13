@@ -20,8 +20,8 @@ use agenthooksprotocol::{
     },
     auth::{
         AuthError, AuthErrorCode, AuthProviders, AuthorizationManager, AuthorizationMetadata,
-        BearerAuth, ClientMetadata, CredentialStore, InMemoryCredentialStore, OAuthFlow,
-        ProtectedResourceMetadata, StoredCredentials,
+        BearerAuth, ClientMetadata, InMemoryCredentialStore, OAuthFlow, ProtectedResourceMetadata,
+        StoredCredentials,
     },
     client::{HookError, LocalFuture},
 };
@@ -32,7 +32,7 @@ use zeroize::Zeroizing;
 use crate::{
     credentials::{CredentialEntry, CredentialStorage},
     oauth::{
-        self, Authority, BrowserClaim, Claim, FLOW_TIMEOUT, Intent, Lease,
+        self, Authority, BrowserClaim, Claim, FLOW_TIMEOUT, Intent,
         browser::{self, Loopback, respond},
         new_generation,
     },
@@ -41,7 +41,6 @@ use crate::{
 const NAMESPACE: &str = "ahp-oauth";
 const INDEX_NAMESPACE: &str = "ahp-oauth-index";
 
-const KEYCHAIN_OPTIN_FILE: &str = "ahp-oauth-keychain-optin.json";
 const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const OAUTH_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -95,34 +94,21 @@ impl StoredHookGrant {
             attempt_id: self.generation,
         }))
     }
-
-    async fn retire(mut self, lease: &Lease<Self>, rejected: Option<&str>) {
-        if rejected == Some(self.generation.as_str())
-            && self.credentials.access_token.take().is_some()
-        {
-            self.credentials.expires_at = None;
-            if let Ok(id) = new_generation() {
-                self.generation = id;
-                let _ = lease.rotate(self).await;
-            }
-        }
-    }
 }
 
 struct KitCredentialStore {
     storage: CredentialStorage,
-    entry: CredentialEntry,
-    hook_id: String,
+    owner: String,
     authority: Authority<StoredHookGrant>,
 }
 
 impl KitCredentialStore {
-    fn for_hook(storage: &CredentialStorage, hook_id: &str, identity: &str) -> Self {
+    fn for_hook(storage: &CredentialStorage, owner: &str, identity: &str) -> Self {
+        let identity = format!("{owner}\0{identity}");
         Self {
             storage: storage.clone(),
-            entry: storage.entry(NAMESPACE, identity),
-            hook_id: hook_id.to_owned(),
-            authority: Authority::new(storage, identity.to_owned(), None),
+            owner: owner.to_owned(),
+            authority: Authority::new(storage, identity, None),
         }
     }
 
@@ -140,15 +126,74 @@ impl KitCredentialStore {
             .ok_or_else(|| HookError::authentication(AuthErrorCode::InteractionRequired))
     }
 
+    // Exchange ownership always precedes storage operations, never the reverse.
+    async fn lock_current(
+        &self,
+    ) -> Result<
+        (
+            crate::credentials::CredentialRefreshLock,
+            oauth::Lease<StoredHookGrant>,
+            StoredHookGrant,
+        ),
+        HookError,
+    > {
+        let gate = self
+            .storage
+            .lock_exchange(NAMESPACE, self.authority.identity())
+            .await
+            .map_err(|_| provider_failed())?;
+        let (lease, grant) = self
+            .authority
+            .active_grant()
+            .await
+            .map_err(|_| provider_failed())?
+            .ok_or_else(interaction_required)?;
+        Ok((gate, lease, grant))
+    }
+
+    // The SDK also calls challenge on notifications and terminal rejections.
+    // Retire the rejected attempt now; only acquire if a replay actually occurs.
+    async fn reject(&self, challenge: &AuthChallenge) -> Result<(), HookError> {
+        let (_gate, lease, mut current) = self.lock_current().await?;
+        if challenge.attempt_id.as_deref() != Some(current.generation.as_str()) {
+            return Ok(());
+        }
+        let renewable = current.credentials.refresh_token.is_some();
+        current.credentials.access_token = None;
+        current.credentials.expires_at = None;
+        current.generation = new_generation().map_err(|_| provider_failed())?;
+        if !lease.rotate(current).await.map_err(|_| provider_failed())? || !renewable {
+            return Err(interaction_required());
+        }
+        Ok(())
+    }
+
+    // Keep logout excluded between the grant write and the revision notification.
+    // A failed notification does not undo an already committed grant.
+    async fn commit(
+        &self,
+        claim: &BrowserClaim<StoredHookGrant>,
+        grant: StoredHookGrant,
+    ) -> Result<Option<String>, String> {
+        if !self.storage.is_persistent() {
+            claim.commit(grant).await?;
+            return Ok(None);
+        }
+        let marker = revision_marker(&self.storage, &self.owner)?;
+        let scope = oauth::refresh_scope(&self.storage).await?;
+        scope.clone().scope(claim.commit(grant)).await?;
+        Ok(scope.run(move || publish_revision(&marker)).await.err())
+    }
+
     // Index before admitting a claim so logout can fence even a first login
     // after the configuration changes. No backend lock spans browser consent.
     async fn claim(&self) -> Result<BrowserClaim<StoredHookGrant>, String> {
         let scope = oauth::refresh_scope(&self.storage).await?;
-        let index = self.storage.entry(INDEX_NAMESPACE, &self.hook_id);
+        let index = self.storage.entry(INDEX_NAMESPACE, &self.owner);
         let identity = self.authority.identity().to_owned();
-        let hook_id = self.hook_id.clone();
+        let owner = self.owner.clone();
         let persistent = self.storage.is_persistent();
-        let keychain = persistent && self.storage.directory().is_none();
+        let keychain = matches!(self.storage, CredentialStorage::Keychain);
         scope
             .clone()
             .run(move || {
@@ -157,8 +202,7 @@ impl KitCredentialStore {
                     index.require_disk().map_err(|e| e.to_string())?;
                 }
                 if keychain {
-                    keychain_optin_record_blocking(&hook_id, &identity)
-                        .map_err(|e| e.to_string())?;
+                    ensure_opt_in(&keychain_marker(&owner)?)?;
                 }
                 Ok(())
             })
@@ -180,189 +224,114 @@ impl KitCredentialStore {
             .await
     }
 
-    async fn active(&self) -> Result<(Lease<StoredHookGrant>, StoredHookGrant), HookError> {
-        self.authority
-            .active_grant()
-            .await
-            .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?
-            .ok_or_else(|| HookError::authentication(AuthErrorCode::InteractionRequired))
-    }
-
-    fn filesystem_fingerprint(&self) -> u64 {
-        let Some(path) = self.entry.filesystem_path() else {
-            return 0;
-        };
-        let Ok(meta) = std::fs::metadata(path) else {
-            return 0;
-        };
-        let mtime_nanos = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        mtime_nanos ^ meta.len().rotate_left(17)
-    }
-
-    /// Returns `true` when this binding has an existing grant file on disk
-    /// (even if corrupt or unreadable), is recorded in the hook's OAuth index,
-    /// or (for Keychain storage) is recorded in the non-secret Keychain opt-in
-    /// marker, allowing a fresh process to fail closed on unreadable credentials
-    /// without breaking anonymous HTTP hooks that have never opted into OAuth.
+    // After a failed store read, only an independently verifiable absence of
+    // Keychain opt-in permits guest delivery. Filesystem errors are not absence.
     fn has_recorded_grant(&self) -> bool {
-        if let Some(path) = self.entry.filesystem_path()
-            && path.exists()
-        {
-            return true;
-        }
-        if let Ok(Some(raw)) = self.storage.entry(INDEX_NAMESPACE, &self.hook_id).load()
-            && let Ok(identities) = serde_json::from_slice::<BTreeSet<String>>(&raw)
-            && identities.contains(self.authority.identity())
-        {
-            return true;
-        }
-        if self.storage.is_persistent()
-            && self.storage.directory().is_none()
-            && keychain_optin_contains(self.authority.identity())
-        {
-            return true;
-        }
-        false
+        !matches!(self.storage, CredentialStorage::Keychain)
+            || !matches!(
+                keychain_marker(&self.owner)
+                    .and_then(|entry| entry.load().map_err(|e| e.to_string())),
+                Ok(None)
+            )
     }
 }
 
-fn keychain_optin_path() -> Option<std::path::PathBuf> {
-    crate::credentials::os_user_data_dir().map(|dir| dir.join("kit").join(KEYCHAIN_OPTIN_FILE))
+// One non-secret revision per registration. Logout can remove even a malformed
+// revision without touching unrelated registrations or decoding a shared file.
+fn keychain_marker(owner: &str) -> Result<CredentialEntry, String> {
+    let home =
+        crate::credentials::os_user_data_dir().ok_or("cannot locate Keychain hook markers")?;
+    Ok(CredentialStorage::Filesystem(home.join(".kit-auth")).entry("ahp-oauth-optin", owner))
 }
 
-fn identity_digest(identity: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let hash = Sha256::digest(identity.as_bytes());
-    let mut out = String::with_capacity(64);
-    for byte in hash {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{byte:02x}");
+// An empty marker records opt-in without advertising a successful login.
+fn ensure_opt_in(marker: &CredentialEntry) -> Result<(), String> {
+    if marker.load().map_err(|e| e.to_string())?.is_none() {
+        marker.save(&[]).map_err(|e| e.to_string())?;
     }
-    out
+    marker.require_disk().map_err(|e| e.to_string())
 }
 
-fn keychain_optin_contains(identity: &str) -> bool {
-    let Some(path) = keychain_optin_path() else {
-        return false;
-    };
-    let Ok(bytes) = std::fs::read(&path) else {
-        return false;
-    };
-    let Ok(map) = serde_json::from_slice::<HashMap<String, BTreeSet<String>>>(&bytes) else {
-        return false;
-    };
-    let digest = identity_digest(identity);
-    map.values().any(|digests| digests.contains(&digest))
-}
-
-fn write_file_atomically(path: &Path, bytes: &[u8]) -> Result<(), AuthError> {
-    use std::io::Write;
-    atomicwrites::AtomicFile::new(path, atomicwrites::AllowOverwrite)
-        .write(|file| file.write_all(bytes))
-        .map_err(|error| {
-            AuthError::CredentialStore(format!(
-                "could not atomically write keychain OAuth opt-in marker: {error}"
-            ))
-        })
-}
-
-fn keychain_optin_record_blocking(hook_id: &str, identity: &str) -> Result<(), AuthError> {
-    let path = keychain_optin_path().ok_or_else(|| {
-        AuthError::CredentialStore(
-            "could not determine user data directory for keychain OAuth opt-in marker".into(),
-        )
-    })?;
-    let mut map: HashMap<String, BTreeSet<String>> = match std::fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-            AuthError::CredentialStore(format!(
-                "could not decode keychain OAuth opt-in marker: {error}"
-            ))
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
-        Err(error) => {
-            return Err(AuthError::CredentialStore(format!(
-                "could not read keychain OAuth opt-in marker: {error}"
-            )));
-        }
-    };
-    if map
-        .entry(hook_id.to_owned())
-        .or_default()
-        .insert(identity_digest(identity))
-    {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| {
-                AuthError::CredentialStore(format!(
-                    "could not create keychain OAuth opt-in directory: {error}"
-                ))
-            })?;
-        }
-        let bytes = serde_json::to_vec(&map).map_err(|error| {
-            AuthError::CredentialStore(format!(
-                "could not encode keychain OAuth opt-in marker: {error}"
-            ))
-        })?;
-        write_file_atomically(&path, &bytes)?;
-    }
-    Ok(())
-}
-
-fn keychain_optin_clear_blocking(hook_id: &str) {
-    let Some(path) = keychain_optin_path() else {
-        return;
-    };
-    let Ok(bytes) = std::fs::read(&path) else {
-        return;
-    };
-    let Ok(mut map) = serde_json::from_slice::<HashMap<String, BTreeSet<String>>>(&bytes) else {
-        return;
-    };
-    if map.remove(hook_id).is_some()
-        && let Ok(updated) = serde_json::to_vec(&map)
-    {
-        let _ = write_file_atomically(&path, &updated);
+fn read_revision(marker: &CredentialEntry) -> Option<u64> {
+    match marker.load().ok()? {
+        None => Some(0),
+        Some(bytes) if bytes.is_empty() => Some(0),
+        Some(bytes) => bytes
+            .as_slice()
+            .first_chunk()
+            .copied()
+            .map(u64::from_le_bytes),
     }
 }
 
-/// Monotonic per-binding preparation counter that advances whenever either a
-/// local preparation occurs or a filesystem credential file's fingerprint changes,
-/// guaranteeing `preparations()` never moves backward.
+fn publish_revision(marker: &CredentialEntry) -> Result<(), String> {
+    marker
+        .save(new_generation()?.as_bytes())
+        .and_then(|()| marker.require_disk())
+        .map_err(|error| format!("could not publish hook revision: {error}"))
+}
+
+/// Observe explicit login and logout at host lifecycle boundaries. The SDK
+/// queries the cached count without performing I/O inside preparations().
 #[derive(Default)]
-struct MonotonicPreparations {
-    inner: Mutex<HashMap<String, (u64, u64)>>,
+pub(super) struct Preparations(HashMap<String, Revision>);
+struct Revision {
+    marker: CredentialEntry,
+    last: Mutex<u64>,
+    count: std::sync::atomic::AtomicU64,
 }
 
-impl MonotonicPreparations {
-    fn new() -> Self {
-        Self::default()
+impl Preparations {
+    pub(super) fn new(
+        storage: &CredentialStorage,
+        owners: &super::RegistrationOwners,
+        interactive: &HashSet<String>,
+    ) -> Self {
+        Self(
+            interactive
+                .iter()
+                .filter_map(|id| {
+                    let marker = revision_marker(storage, owners.key(id)).ok()?;
+                    let last = Mutex::new(read_revision(&marker).unwrap_or_default());
+                    Some((
+                        id.clone(),
+                        Revision {
+                            marker,
+                            last,
+                            count: Default::default(),
+                        },
+                    ))
+                })
+                .collect(),
+        )
     }
-
-    fn bump(&self, key: &str) {
-        if let Ok(mut map) = self.inner.lock() {
-            let entry = map.entry(key.to_owned()).or_insert((0, 0));
-            entry.1 = entry.1.saturating_add(1);
-        }
-    }
-
-    fn observe(&self, key: &str, store: Option<&KitCredentialStore>) -> u64 {
-        let disk = store
-            .map(KitCredentialStore::filesystem_fingerprint)
-            .unwrap_or(0);
-        if let Ok(mut map) = self.inner.lock() {
-            let entry = map.entry(key.to_owned()).or_insert((disk, 0));
-            if entry.0 != disk {
-                entry.0 = disk;
-                entry.1 = entry.1.saturating_add(1);
+    pub(super) fn observe(&self) {
+        for revision in self.0.values() {
+            // Overlapping lifecycle events can share one observation. A failed
+            // read must not look like logout followed by another login.
+            if let Ok(mut last) = revision.last.try_lock()
+                && let Some(current) = read_revision(&revision.marker)
+                && *last != current
+            {
+                *last = current;
+                revision
+                    .count
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            entry.1
-        } else {
-            0
         }
+    }
+    fn count(&self, id: &str) -> u64 {
+        self.0.get(id).map_or(0, |revision| {
+            revision.count.load(std::sync::atomic::Ordering::Relaxed)
+        })
+    }
+}
+
+fn revision_marker(storage: &CredentialStorage, owner: &str) -> Result<CredentialEntry, String> {
+    if matches!(storage, CredentialStorage::Keychain) {
+        keychain_marker(owner)
+    } else {
+        Ok(storage.entry("ahp-oauth-optin", owner))
     }
 }
 
@@ -385,19 +354,23 @@ fn record_hook_identity_blocking(index: &CredentialEntry, identity: &str) -> Res
 
 async fn clear_indexed_hook_identities(
     storage: &CredentialStorage,
-    hook_id: &str,
+    owner: &str,
     additional_identity: Option<&str>,
 ) -> Result<bool, AuthError> {
     let scope = oauth::refresh_scope(storage)
         .await
         .map_err(AuthError::CredentialStore)?;
     let storage = storage.clone();
-    let hook_id = hook_id.to_owned();
-    let additional = additional_identity.map(str::to_owned);
+    let owner = owner.to_owned();
+    let additional = additional_identity.map(|identity| format!("{owner}\0{identity}"));
     scope
         .run(move || {
-            let index = storage.entry(INDEX_NAMESPACE, &hook_id);
-            let mut identities = indexed_identities(&index)?;
+            let index = storage.entry(INDEX_NAMESPACE, &owner);
+            let mut errors = Vec::new();
+            let mut identities = indexed_identities(&index).unwrap_or_else(|error| {
+                errors.push(error);
+                BTreeSet::new()
+            });
             identities.extend(additional);
             let delete = |entry: &CredentialEntry| {
                 let deleted = entry.delete().map_err(|error| error.to_string())?;
@@ -407,12 +380,28 @@ async fn clear_indexed_hook_identities(
                 Ok::<_, String>(deleted)
             };
             let mut any_deleted = false;
+            let prefix = format!("{owner}\0");
             for id in identities {
-                any_deleted |= delete(&storage.entry(NAMESPACE, &id))?;
+                if !id.starts_with(&prefix) {
+                    errors.push("invalid registration in hook OAuth index".to_owned());
+                    continue;
+                }
+                match delete(&storage.entry(NAMESPACE, &id)) {
+                    Ok(deleted) => any_deleted |= deleted,
+                    Err(error) => errors.push(error),
+                }
+            }
+            // Keep the index (including failed entries) for a safe, idempotent retry.
+            if !errors.is_empty() {
+                return Err(format!("incomplete hook logout: {}", errors.join("; ")));
             }
             delete(&index)?;
-            if storage.is_persistent() && storage.directory().is_none() {
-                keychain_optin_clear_blocking(&hook_id);
+            if storage.is_persistent() {
+                delete(&revision_marker(&storage, &owner)?).map_err(|error| {
+                    format!(
+                        "could not remove hook marker; repair storage and retry logout: {error}"
+                    )
+                })?;
             }
             Ok(any_deleted)
         })
@@ -529,12 +518,41 @@ pub(crate) fn validate_resolved_ips(
     Ok(())
 }
 
+#[derive(Debug)]
+enum EndpointError {
+    Policy(String),
+    Lookup(String),
+}
+
+impl EndpointError {
+    fn hook_error(self) -> HookError {
+        HookError::authentication(match self {
+            Self::Policy(_) => AuthErrorCode::UntrustedDestination,
+            Self::Lookup(_) => AuthErrorCode::DiscoveryFailed,
+        })
+    }
+}
+
+impl From<String> for EndpointError {
+    fn from(message: String) -> Self {
+        Self::Policy(message)
+    }
+}
+
+impl From<EndpointError> for String {
+    fn from(error: EndpointError) -> Self {
+        match error {
+            EndpointError::Policy(message) | EndpointError::Lookup(message) => message,
+        }
+    }
+}
+
 /// Validates an OAuth endpoint URL syntactically and verifies that its DNS-resolved
 /// addresses satisfy Kit's destination policy before connecting (in non-test builds).
-pub(crate) async fn validate_oauth_endpoint_resolved(
+async fn validate_oauth_endpoint_resolved(
     raw: &str,
     label: &str,
-) -> Result<url::Url, String> {
+) -> Result<url::Url, EndpointError> {
     let parsed = validate_oauth_endpoint(raw, label)?;
     let is_test_loopback = cfg!(test)
         && matches!(
@@ -545,36 +563,48 @@ pub(crate) async fn validate_oauth_endpoint_resolved(
         let port = parsed.port_or_known_default().unwrap_or(443);
         let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, port))
             .await
-            .map_err(|error| format!("could not resolve {label} host: {error}"))?
+            .map_err(|error| {
+                EndpointError::Lookup(format!("could not resolve {label} host: {error}"))
+            })?
             .collect();
+        if addrs.is_empty() {
+            return Err(EndpointError::Lookup(format!(
+                "{label} host resolved to no IP addresses"
+            )));
+        }
         validate_resolved_ips(&addrs, label)?;
     }
     Ok(parsed)
 }
 
-/// Validates RFC 8414 / OIDC Authorization Server Metadata (including DNS-resolved
-/// destination policy on all advertised endpoints).
+fn validate_issuer(raw: &str) -> Result<url::Url, String> {
+    let url = validate_oauth_endpoint(raw, "OAuth issuer")?;
+    if url.query().is_some() {
+        return Err("OAuth issuer must not contain a query".into());
+    }
+    Ok(url)
+}
+
+/// Validate only endpoints used by the selected flow. Registration is checked
+/// separately when the browser flow actually requires dynamic registration.
 async fn validate_as_metadata_resolved(
     expected_issuer: &str,
     meta: &AuthorizationMetadata,
     require_authorization_endpoint: bool,
-) -> Result<(), String> {
+) -> Result<(), EndpointError> {
     validate_as_metadata(expected_issuer, meta, require_authorization_endpoint)?;
     validate_oauth_endpoint_resolved(&meta.issuer, "OAuth issuer").await?;
     validate_oauth_endpoint_resolved(&meta.token_endpoint, "OAuth token endpoint").await?;
-    if let Some(auth_ep) = meta.authorization_endpoint.as_deref() {
+    if require_authorization_endpoint && let Some(auth_ep) = meta.authorization_endpoint.as_deref()
+    {
         validate_oauth_endpoint_resolved(auth_ep, "OAuth authorization endpoint").await?;
-    }
-    if let Some(reg_ep) = meta.registration_endpoint.as_deref() {
-        validate_oauth_endpoint_resolved(reg_ep, "OAuth registration endpoint").await?;
     }
     Ok(())
 }
 /// Validates RFC 8414 / OIDC Authorization Server Metadata:
 /// - Exact issuer match (no trailing-slash stripping per RFC 8414 §3.3)
-/// - HTTPS + destination policy + no fragment/userinfo on all advertised endpoints
-/// - Same-origin enforcement on credential-bearing endpoints (`token_endpoint`,
-///   `registration_endpoint`) relative to the validated issuer
+/// - HTTPS and destination policy on the issuer and selected endpoints
+/// - Same-origin enforcement on the token endpoint
 pub(crate) fn validate_as_metadata(
     expected_issuer: &str,
     meta: &AuthorizationMetadata,
@@ -586,7 +616,7 @@ pub(crate) fn validate_as_metadata(
             meta.issuer
         ));
     }
-    let issuer_url = validate_oauth_endpoint(&meta.issuer, "OAuth issuer")?;
+    let issuer_url = validate_issuer(&meta.issuer)?;
     let token_url = validate_oauth_endpoint(&meta.token_endpoint, "OAuth token endpoint")?;
     if token_url.origin() != issuer_url.origin() {
         return Err(
@@ -594,19 +624,12 @@ pub(crate) fn validate_as_metadata(
                 .into(),
         );
     }
-    if let Some(auth_ep) = meta.authorization_endpoint.as_deref() {
+    if require_authorization_endpoint {
+        let auth_ep = meta
+            .authorization_endpoint
+            .as_deref()
+            .ok_or("OAuth metadata is missing authorization_endpoint")?;
         validate_oauth_endpoint(auth_ep, "OAuth authorization endpoint")?;
-    } else if require_authorization_endpoint {
-        return Err("OAuth metadata is missing authorization_endpoint".into());
-    }
-    if let Some(reg_ep) = meta.registration_endpoint.as_deref() {
-        let reg_url = validate_oauth_endpoint(reg_ep, "OAuth registration endpoint")?;
-        if reg_url.origin() != issuer_url.origin() {
-            return Err(
-                "OAuth registration_endpoint must share the same origin as the authorization server issuer"
-                    .into(),
-            );
-        }
     }
     Ok(())
 }
@@ -649,11 +672,14 @@ pub(crate) fn resolve_effective_scopes(
         validate_scope_token(scope)?;
     }
     if let Some(preset) = configured_preset {
+        let mut preset_set = BTreeSet::new();
         for scope in preset {
             validate_scope_token(scope)?;
+            if !preset_set.insert(scope.as_str()) {
+                return Err("duplicate scope in configured OAuth scope preset".into());
+            }
         }
         if !cli_scopes.is_empty() {
-            let preset_set: BTreeSet<&str> = preset.iter().map(String::as_str).collect();
             let cli_set: BTreeSet<&str> = cli_scopes.iter().map(String::as_str).collect();
             if preset_set != cli_set {
                 return Err(
@@ -782,45 +808,40 @@ fn select_confidential_auth_method_with_preference(
     }
 }
 
-/// Classifies `AuthError` into `HookError`, preserving retryable recovery for
-/// transient transport/5xx/429 failures instead of treating them as permanent
-/// credential rejections.
+// agenthooksprotocol 0.16 erases HTTP status and headers. Only a known OAuth
+// rejection is definitive; let transport failures and unknown provider codes
+// follow discovery backoff. Never search the error description for codes.
 pub(crate) fn map_auth_error(error: AuthError) -> HookError {
-    match &error {
-        AuthError::TokenExchangeFailed(msg) | AuthError::TokenRefreshFailed(msg)
-            if is_transient_token_error(msg) =>
-        {
-            return HookError::authentication(AuthErrorCode::ProviderFailed);
-        }
-        _ => {}
+    if matches!(
+        &error,
+        AuthError::TokenExchangeFailed(_) | AuthError::TokenRefreshFailed(_)
+    ) && !matches!(
+        token_error_code(&error),
+        Some(
+            "invalid_request"
+                | "invalid_client"
+                | "invalid_grant"
+                | "unauthorized_client"
+                | "unsupported_grant_type"
+                | "invalid_scope"
+                | "invalid_target"
+                | "access_denied"
+        )
+    ) {
+        return HookError::authentication(AuthErrorCode::ProviderFailed);
     }
     HookError::from(error)
 }
 
-fn is_transient_token_error(msg: &str) -> bool {
-    let lower = msg.to_ascii_lowercase();
-    // An OAuth 2.0 server error response (e.g. `invalid_grant`, `invalid_client`)
-    // is a confirmed rejection unless the error code itself is transient.
-    if lower.contains("server returned error response") {
-        return lower.contains("temporarily_unavailable") || lower.contains("server_error");
-    }
-    // `oauth2::RequestTokenError::Request(...)` formats as "Request failed",
-    // non-JSON 5xx/proxy bodies as "Failed to parse server response", and
-    // HTTP 5xx/429 errors as "HTTP status server error" / status codes.
-    lower.contains("request failed")
-        || lower.contains("requesterror")
-        || lower.contains("failed to parse server response")
-        || lower.contains("http status server error")
-        || lower.contains("timed out")
-        || lower.contains("timeout")
-        || lower.contains("connection")
-        || lower.contains("500")
-        || lower.contains("502")
-        || lower.contains("503")
-        || lower.contains("504")
-        || lower.contains("429")
-        || lower.contains("temporarily_unavailable")
-        || lower.contains("server_error")
+fn token_error_code(error: &AuthError) -> Option<&str> {
+    let (AuthError::TokenExchangeFailed(message) | AuthError::TokenRefreshFailed(message)) = error
+    else {
+        return None;
+    };
+    // oauth2 5.0 renders StandardErrorResponse as `code[: description][ (see uri)]`.
+    let response = message.strip_prefix("Server returned error response: ")?;
+    let code = response.split_once(": ").map_or(response, |(code, _)| code);
+    Some(code.split_once(" (see ").map_or(code, |(code, _)| code))
 }
 
 fn supports_client_secret_post(meta: &AuthorizationMetadata) -> bool {
@@ -831,7 +852,22 @@ fn supports_client_secret_post(meta: &AuthorizationMetadata) -> bool {
 }
 
 fn is_invalid_client_error(error: &AuthError) -> bool {
-    matches!(error, AuthError::TokenExchangeFailed(msg) if msg.to_ascii_lowercase().contains("invalid_client"))
+    token_error_code(error) == Some("invalid_client")
+}
+
+// A secret manager may mount an absolute file after initial configuration.
+// Retry unavailable files via SDK backoff, not by signaling a fresh preparation.
+async fn resolve_runtime_secret(reference: &str) -> Result<Zeroizing<String>, HookError> {
+    resolve_secret_ref(reference).await.map_err(|_| {
+        let file = reference
+            .strip_prefix("file:")
+            .is_some_and(|path| Path::new(path).is_absolute());
+        HookError::authentication(if file {
+            AuthErrorCode::ProviderFailed
+        } else {
+            AuthErrorCode::CredentialUnavailable
+        })
+    })
 }
 
 struct KitBearerResolver;
@@ -843,7 +879,9 @@ impl HeaderResolver for KitBearerResolver {
                 HeaderSource::Environment(key) => std::env::var(key)
                     .ok()
                     .map(|v| Zeroizing::new(v.trim_end_matches(['\r', '\n']).to_owned())),
-                HeaderSource::Reference(reference) => resolve_secret_ref(&reference).await.ok(),
+                HeaderSource::Reference(reference) => {
+                    Some(resolve_runtime_secret(&reference).await?)
+                }
             };
             value
                 .filter(|token| !token.is_empty())
@@ -856,28 +894,31 @@ impl HeaderResolver for KitBearerResolver {
 /// Top-level `AuthProvider` installed on `agenthooksprotocol::HooksOptions::backend`.
 pub(crate) struct HooksAuthProvider {
     providers: AuthProviders,
+    pub(super) preparations: Arc<Preparations>,
 }
 
 impl HooksAuthProvider {
-    pub(crate) fn new(storage: CredentialStorage) -> Self {
-        Self::with_http_client(storage, None)
-    }
-
-    pub(crate) fn with_http_client(
+    pub(super) fn registered(
         storage: CredentialStorage,
+        owners: super::RegistrationOwners,
         http_client: Option<reqwest::Client>,
     ) -> Self {
+        let owners = Arc::new(owners);
         let oauth = Arc::new(OAuthBackendProvider::new(
             storage.clone(),
+            owners.clone(),
             http_client.clone(),
         ));
-        let unbound = Arc::new(UnboundOAuthProvider::new(storage, http_client));
+        let unbound = Arc::new(UnboundOAuthProvider::new(storage, owners, http_client));
         let providers = AuthProviders::builder()
             .bearer(BearerAuth::new(Arc::new(KitBearerResolver)))
             .oauth(oauth)
             .unbound(unbound)
             .build();
-        Self { providers }
+        Self {
+            providers,
+            preparations: Arc::default(),
+        }
     }
 }
 
@@ -898,7 +939,7 @@ impl AuthProvider for HooksAuthProvider {
     }
 
     fn preparations(&self, context: &AuthContext) -> u64 {
-        self.providers.preparations(context)
+        self.preparations.count(&context.backend_id)
     }
 }
 
@@ -928,317 +969,198 @@ async fn discover_and_validate_as_metadata(
     require_auth_endpoint: bool,
     http_client: Option<&reqwest::Client>,
 ) -> Result<(AuthorizationManager, AuthorizationMetadata), HookError> {
+    let manager = build_manager(resource, http_client).map_err(map_auth_error)?;
+    let meta = discover_for_manager(&manager, issuer, require_auth_endpoint).await?;
+    Ok((manager, meta))
+}
+
+async fn discover_for_manager(
+    manager: &AuthorizationManager,
+    issuer: &str,
+    require_auth_endpoint: bool,
+) -> Result<AuthorizationMetadata, HookError> {
+    validate_issuer(issuer)
+        .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
     validate_oauth_endpoint_resolved(issuer, "OAuth issuer")
         .await
-        .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-    let manager = build_manager(resource, http_client).map_err(map_auth_error)?;
+        .map_err(EndpointError::hook_error)?;
     let meta = manager
         .discover_metadata(Some(issuer))
         .await
         .map_err(map_auth_error)?;
     validate_as_metadata_resolved(issuer, &meta, require_auth_endpoint)
         .await
-        .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-    Ok((manager, meta))
+        .map_err(EndpointError::hook_error)?;
+    Ok(meta)
 }
 
-/// Retires the stored `access_token` (preserving `refresh_token`) when a 401
-/// challenge fails before or during refresh, ensuring a rejected unexpired
-/// token is never left active.
-async fn retire_matching_access_token(
-    store: &KitCredentialStore,
-    rejected_attempt_id: Option<&str>,
-) {
-    if let Ok(scope) = oauth::refresh_scope(&store.storage).await {
-        scope
-            .scope(async {
-                if let Ok((lease, current)) = store.active().await {
-                    current.retire(&lease, rejected_attempt_id).await;
-                }
-            })
-            .await;
-    }
-}
-
-/// Discover before locking; recheck the grant under the shared scope before
-/// exchanging. A change of issuer requires a fresh discovery outside the lock.
+/// Acquire the binding gate before any storage lock. The SDK owns delivery
+/// cancellation: network I/O stays in its future, never a detached task.
 async fn interactive_token(
     store: &KitCredentialStore,
-    mut initial: StoredHookGrant,
+    initial: StoredHookGrant,
     resource: &str,
     issuer_hint: Option<&str>,
     client_secret_ref: Option<&str>,
-    challenge: Option<&AuthChallenge>,
     http_client: Option<&reqwest::Client>,
 ) -> Result<StoredHookGrant, HookError> {
-    let www_auth = challenge.and_then(www_authenticate);
-    let rejected_attempt_id = challenge.and_then(|c| c.attempt_id.as_deref());
-    let from_challenge = challenge.is_some();
-    for attempt in 0..2 {
-        if attempt != 0 {
-            initial = store.required_grant().await?;
-        }
-        if initial.credentials.has_valid_token()
-            && rejected_attempt_id != Some(initial.generation.as_str())
-        {
-            return Ok(initial);
-        }
-        if initial.credentials.refresh_token.is_none() {
-            if from_challenge {
-                retire_matching_access_token(store, rejected_attempt_id).await;
-            }
-            return Err(HookError::authentication(
-                AuthErrorCode::InteractionRequired,
-            ));
-        }
+    if initial.credentials.has_valid_token() {
+        return Ok(initial);
+    }
+    let (_gate, lease, current) = store.lock_current().await?;
+    if current.credentials.has_valid_token() {
+        return Ok(current);
+    }
+    if current.credentials.refresh_token.is_none() {
+        return Err(interaction_required());
+    }
+    let grant = tokio::time::timeout(
+        ACQUISITION_TIMEOUT,
+        exchange_grant(
+            current,
+            resource,
+            issuer_hint,
+            client_secret_ref,
+            http_client,
+        ),
+    )
+    .await
+    .map_err(|_| provider_failed())??;
+    if !lease
+        .rotate(grant.clone())
+        .await
+        .map_err(|_| provider_failed())?
+    {
+        return Err(interaction_required());
+    }
+    Ok(grant)
+}
 
-        let effective_issuer = initial
-            .credentials
-            .issuer
-            .as_deref()
-            .or(issuer_hint)
-            .map(str::to_owned);
+fn provider_failed() -> HookError {
+    HookError::authentication(AuthErrorCode::ProviderFailed)
+}
+fn interaction_required() -> HookError {
+    HookError::authentication(AuthErrorCode::InteractionRequired)
+}
 
-        // Discover outside the lock, then seed the manager with the rechecked grant.
-        let staged_store = Arc::new(InMemoryCredentialStore::new());
-        let discovery_result: Result<
-            (AuthorizationManager, AuthorizationMetadata, String),
-            HookError,
-        > = if let Some(issuer) = effective_issuer {
-            async {
-                validate_oauth_endpoint_resolved(&issuer, "OAuth issuer")
-                    .await
-                    .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-                let manager = build_manager(resource, http_client)
-                    .map_err(map_auth_error)?
-                    .with_credential_store(staged_store.clone());
-                let meta = manager
-                    .discover_metadata(Some(&issuer))
-                    .await
-                    .map_err(map_auth_error)?;
-                validate_as_metadata_resolved(&issuer, &meta, false)
-                    .await
-                    .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-                Ok((manager, meta, issuer))
-            }
-            .await
-        } else {
-            async {
-                let manager = build_manager(resource, http_client)
-                    .map_err(map_auth_error)?
-                    .with_credential_store(staged_store.clone());
-                manager
-                    .handle_unauthorized(www_auth)
-                    .await
-                    .map_err(map_auth_error)?;
-                if let Some(prm) = manager.protected_resource_metadata().await {
-                    validate_prm_resource(resource, &prm)
-                        .map_err(|_| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
-                }
-                let meta = manager
-                    .authorization_metadata()
-                    .await
-                    .ok_or_else(|| HookError::authentication(AuthErrorCode::DiscoveryFailed))?;
-                let issuer = meta.issuer.clone();
-                validate_as_metadata_resolved(&issuer, &meta, false)
-                    .await
-                    .map_err(|_| HookError::authentication(AuthErrorCode::UntrustedDestination))?;
-                Ok((manager, meta, issuer))
-            }
-            .await
-        };
-        let (manager, discovered_meta, discovered_issuer) = match discovery_result {
-            Ok(ok) => ok,
-            Err(error) => {
-                if from_challenge {
-                    retire_matching_access_token(store, rejected_attempt_id).await;
-                }
-                return Err(error);
-            }
-        };
-
-        // Resolve confidential PKCE client secret fresh if configured.
-        let resolved_secret = match client_secret_ref {
-            Some(reference) => match resolve_secret_ref(reference).await {
-                Ok(secret) => Some(secret),
-                Err(_) => {
-                    if from_challenge {
-                        retire_matching_access_token(store, rejected_attempt_id).await;
-                    }
-                    return Err(HookError::authentication(
-                        AuthErrorCode::CredentialUnavailable,
-                    ));
-                }
-            },
-            None => None,
-        };
-        let auth_method = if resolved_secret.is_some() {
-            let preferred = initial.token_endpoint_auth_method.as_deref();
-            match select_confidential_auth_method_with_preference(&discovered_meta, preferred) {
-                Ok(method) => Some(method),
-                Err(_) => {
-                    if from_challenge {
-                        retire_matching_access_token(store, rejected_attempt_id).await;
-                    }
-                    return Err(HookError::authentication(
-                        AuthErrorCode::InvalidConfiguration,
-                    ));
-                }
-            }
-        } else {
-            None
-        };
-
-        let scope = oauth::refresh_scope(&store.storage)
-            .await
-            .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?;
-        let exchange = async {
-            let (lease, current) = store.active().await?;
-            // If a valid token is already stored and wasn't the rejected generation, reuse it.
-            if current.credentials.has_valid_token() {
-                if !from_challenge {
-                    return Ok(Some(current));
-                }
-                match rejected_attempt_id {
-                    None => return Ok(Some(current)),
-                    Some(rejected) if current.generation != rejected => return Ok(Some(current)),
-                    Some(_) => {}
-                }
-            }
-
-            // If a concurrent re-login replaced the grant with a different issuer
-            // while we were discovering metadata outside the lock, drop the lock
-            // and restart discovery for the replacement grant's issuer so we never
-            // send the replacement refresh token or client secret to the old issuer.
-            if current.generation != initial.generation
-                && current.credentials.issuer.as_deref() != Some(discovered_issuer.as_str())
-            {
-                return Ok(None);
-            }
-
-            if current.credentials.refresh_token.is_none() {
-                if from_challenge {
-                    current.retire(&lease, rejected_attempt_id).await;
-                }
-                return Err(HookError::authentication(
-                    AuthErrorCode::InteractionRequired,
-                ));
-            }
-
-            // Seed the pre-discovered manager's in-memory store with the reloaded grant
-            // (zero network discovery inside `storage.lock_refresh()`).
-            let mut staged_creds = current.credentials.clone();
-            if let Some(secret) = &resolved_secret {
-                staged_creds.client_secret = Some(secret.to_string());
-            }
-            staged_store
-                .save(staged_creds)
+async fn exchange_grant(
+    current: StoredHookGrant,
+    resource: &str,
+    issuer_hint: Option<&str>,
+    client_secret_ref: Option<&str>,
+    http_client: Option<&reqwest::Client>,
+) -> Result<StoredHookGrant, HookError> {
+    // A challenge cannot establish the issuer of an existing refresh token.
+    let issuer = current
+        .credentials
+        .issuer
+        .as_deref()
+        .or(issuer_hint)
+        .ok_or_else(interaction_required)?;
+    if issuer_hint.is_some_and(|pin| pin.trim_end_matches('/') != issuer.trim_end_matches('/')) {
+        return Err(interaction_required());
+    }
+    let (manager, discovered_meta) =
+        discover_and_validate_as_metadata(resource, issuer, false, http_client).await?;
+    let resolved_secret = match client_secret_ref {
+        Some(reference) => Some(
+            resolve_secret_ref(reference)
                 .await
-                .map_err(map_auth_error)?;
-            let mut active_method = auth_method;
-            if let Some(method) = active_method {
-                let client_meta = ClientMetadata {
-                    client_id: Some(current.credentials.client_id.clone()),
-                    client_secret: resolved_secret.as_ref().map(|s| s.to_string()),
-                    token_endpoint_auth_method: Some(method.to_owned()),
-                    ..ClientMetadata::default()
-                };
-                // Pre-registered client_id: updates in-memory state only (no network I/O).
-                manager
-                    .register_client(client_meta)
-                    .await
-                    .map_err(map_auth_error)?;
-            }
-
-            let mut refresh_result = manager.refresh_token().await;
-            if let Err(ref error) = refresh_result
-                && active_method == Some("client_secret_basic")
-                && matches!(error, AuthError::TokenRefreshFailed(msg) if msg.to_ascii_lowercase().contains("invalid_client"))
-                && supports_client_secret_post(&discovered_meta)
-            {
-                let post_meta = ClientMetadata {
-                    client_id: Some(current.credentials.client_id.clone()),
-                    client_secret: resolved_secret.as_ref().map(|s| s.to_string()),
-                    token_endpoint_auth_method: Some("client_secret_post".to_owned()),
-                    ..ClientMetadata::default()
-                };
-                manager
-                    .register_client(post_meta)
-                    .await
-                    .map_err(map_auth_error)?;
-                let post_result = manager.refresh_token().await;
-                if post_result.is_ok() {
-                    active_method = Some("client_secret_post");
-                }
-                refresh_result = post_result;
-            }
-
-            let succeeded_auth_method = active_method
-                .map(str::to_owned)
-                .or_else(|| current.token_endpoint_auth_method.clone());
-
-            match refresh_result {
-                Ok(mut refreshed) => {
-                    if client_secret_ref.is_some() {
-                        refreshed.client_secret = None;
-                    }
-                    let grant = StoredHookGrant::new(refreshed, succeeded_auth_method)
-                        .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?;
-                    if !lease
-                        .rotate(grant.clone())
-                        .await
-                        .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?
-                    {
-                        return Err(HookError::authentication(
-                            AuthErrorCode::InteractionRequired,
-                        ));
-                    }
-                    Ok(Some(grant))
-                }
-                Err(error) => {
-                    if from_challenge {
-                        current.retire(&lease, rejected_attempt_id).await;
-                    }
-                    Err(map_auth_error(error))
-                }
-            }
+                .map_err(|_| HookError::authentication(AuthErrorCode::CredentialUnavailable))?,
+        ),
+        None => None,
+    };
+    let auth_method = if resolved_secret.is_some() || current.credentials.client_secret.is_some() {
+        Some(
+            select_confidential_auth_method_with_preference(
+                &discovered_meta,
+                current.token_endpoint_auth_method.as_deref(),
+            )
+            .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?,
+        )
+    } else {
+        None
+    };
+    let mut staged_creds = current.credentials.clone();
+    if let Some(secret) = &resolved_secret {
+        staged_creds.client_secret = Some(secret.to_string());
+    }
+    let secret = staged_creds.client_secret.clone();
+    let manager = manager.with_credential_store(Arc::new(
+        InMemoryCredentialStore::with_credentials(staged_creds),
+    ));
+    let mut active_method = auth_method;
+    if let Some(method) = active_method {
+        let client_meta = ClientMetadata {
+            client_id: Some(current.credentials.client_id.clone()),
+            client_secret: secret.clone(),
+            token_endpoint_auth_method: Some(method.to_owned()),
+            ..ClientMetadata::default()
         };
-        if let Some(grant) = scope.scope(exchange).await? {
-            return Ok(grant);
-        }
+        // Pre-registered client_id: updates in-memory state only (no network I/O).
+        manager
+            .register_client(client_meta)
+            .await
+            .map_err(map_auth_error)?;
     }
 
-    Err(HookError::authentication(AuthErrorCode::ProviderFailed))
+    let mut refresh_result = manager.refresh_token().await;
+    if let Err(ref error) = refresh_result
+        && active_method == Some("client_secret_basic")
+        && is_invalid_client_error(error)
+        && supports_client_secret_post(&discovered_meta)
+    {
+        let post_meta = ClientMetadata {
+            client_id: Some(current.credentials.client_id.clone()),
+            client_secret: secret.clone(),
+            token_endpoint_auth_method: Some("client_secret_post".to_owned()),
+            ..ClientMetadata::default()
+        };
+        manager
+            .register_client(post_meta)
+            .await
+            .map_err(map_auth_error)?;
+        let post_result = manager.refresh_token().await;
+        if post_result.is_ok() {
+            active_method = Some("client_secret_post");
+        }
+        refresh_result = post_result;
+    }
+
+    let succeeded_auth_method = active_method
+        .map(str::to_owned)
+        .or_else(|| current.token_endpoint_auth_method.clone());
+
+    let mut refreshed = refresh_result.map_err(map_auth_error)?;
+    if client_secret_ref.is_some() {
+        refreshed.client_secret = None;
+    }
+    StoredHookGrant::new(refreshed, succeeded_auth_method).map_err(|_| provider_failed())
 }
 
 struct OAuthBackendProvider {
     storage: CredentialStorage,
+    owners: Arc<super::RegistrationOwners>,
     http_client: Option<reqwest::Client>,
     /// Per-binding single-flight locks & in-memory token caches for
     /// `client_credentials` flows. Never persisted to interactive storage.
     machine_slots: Sessions,
-    preparations: MonotonicPreparations,
 }
 
 impl OAuthBackendProvider {
-    fn new(storage: CredentialStorage, http_client: Option<reqwest::Client>) -> Self {
+    fn new(
+        storage: CredentialStorage,
+        owners: Arc<super::RegistrationOwners>,
+        http_client: Option<reqwest::Client>,
+    ) -> Self {
         Self {
             storage,
+            owners,
             http_client,
             machine_slots: Sessions::default(),
-            preparations: MonotonicPreparations::new(),
         }
     }
 
-    fn bump_preparation(&self, key: &str) {
-        self.preparations.bump(key);
-    }
-
-    fn preparation_count(&self, key: &str, store: Option<&KitCredentialStore>) -> u64 {
-        self.preparations.observe(key, store)
-    }
-
-    #[allow(clippy::too_many_arguments)]
     async fn acquire_machine_token(
         &self,
         cache_key: &str,
@@ -1247,33 +1169,25 @@ impl OAuthBackendProvider {
         client_id: &str,
         client_secret_ref: &str,
         scopes: &[String],
-        rejected_attempt_id: Option<&str>,
     ) -> Result<BearerCredential, HookError> {
         tokio::time::timeout(ACQUISITION_TIMEOUT, async {
             let mut state = self.machine_slots.lock(cache_key).await;
-            if let Some(current) = state.reusable(rejected_attempt_id) {
+            if let Some(current) = state.reusable(None) {
                 return Ok(BearerCredential {
                     token: current.token.to_string(),
                     attempt_id: current.generation.clone(),
                 });
             }
-            let (manager, meta) = discover_and_validate_as_metadata(
-                resource,
-                issuer,
-                false,
-                self.http_client.as_ref(),
-            )
-            .await?;
-            let manager = manager.with_credential_store(Arc::new(InMemoryCredentialStore::new()));
-            let secret = resolve_secret_ref(client_secret_ref)
-                .await
-                .map_err(|_| HookError::authentication(AuthErrorCode::CredentialUnavailable))?;
-            let mut active_method =
-                select_confidential_auth_method_with_preference(&meta, state.preferred_method)
-                    .or_else(|_| select_confidential_auth_method(&meta))
-                    .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?;
+            let secret = resolve_runtime_secret(client_secret_ref).await?;
+            let mut active_method = state.preferred_method.unwrap_or("client_secret_basic");
+            let mut switched = false;
             let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
             let creds = loop {
+                // Install the explicit confidential registration before discovery.
+                // Once a CIMD-capable issuer has been discovered, the SDK treats
+                // URL-shaped client IDs as public clients and drops their secret.
+                let manager =
+                    build_manager(resource, self.http_client.as_ref()).map_err(map_auth_error)?;
                 manager
                     .register_client(ClientMetadata {
                         client_id: Some(client_id.to_owned()),
@@ -1283,13 +1197,30 @@ impl OAuthBackendProvider {
                     })
                     .await
                     .map_err(map_auth_error)?;
+                let meta = discover_for_manager(&manager, issuer, false).await?;
+                if select_confidential_auth_method_with_preference(&meta, Some(active_method))
+                    .is_err()
+                {
+                    if switched {
+                        return Err(HookError::authentication(
+                            AuthErrorCode::InvalidConfiguration,
+                        ));
+                    }
+                    active_method = select_confidential_auth_method(&meta).map_err(|_| {
+                        HookError::authentication(AuthErrorCode::InvalidConfiguration)
+                    })?;
+                    switched = true;
+                    continue;
+                }
                 match exchange(manager.request_client_credentials_token(&scope_refs)).await {
                     Err(error)
-                        if active_method == "client_secret_basic"
+                        if !switched
+                            && active_method == "client_secret_basic"
                             && is_invalid_client_error(&error)
                             && supports_client_secret_post(&meta) =>
                     {
                         active_method = "client_secret_post";
+                        switched = true;
                     }
                     result => break result.map_err(map_auth_error)?,
                 }
@@ -1300,13 +1231,10 @@ impl OAuthBackendProvider {
             let acquired = state
                 .publish(token, creds.expires_at, active_method)
                 .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?;
-            let credential = BearerCredential {
+            Ok(BearerCredential {
                 token: acquired.token.to_string(),
                 attempt_id: acquired.generation.clone(),
-            };
-            drop(state);
-            self.bump_preparation(cache_key);
-            Ok(credential)
+            })
         })
         .await
         .map_err(|_| HookError::authentication(AuthErrorCode::ProviderFailed))?
@@ -1355,7 +1283,6 @@ impl AuthProvider for OAuthBackendProvider {
                             client_id,
                             client_secret_ref,
                             target.scopes(),
-                            None,
                         )
                         .await?;
                     Ok(Some(cred))
@@ -1364,23 +1291,21 @@ impl AuthProvider for OAuthBackendProvider {
                     if target.purpose() == AuthPurpose::Upload {
                         return Err(HookError::authentication(AuthErrorCode::UnsupportedBinding));
                     }
-                    let store =
-                        KitCredentialStore::for_hook(&self.storage, target.backend_id(), &identity);
+                    let store = KitCredentialStore::for_hook(
+                        &self.storage,
+                        self.owners.key(target.backend_id()),
+                        &identity,
+                    );
                     let grant = store.required_grant().await?;
-                    let refreshing = !grant.credentials.has_valid_token();
                     let current = interactive_token(
                         &store,
                         grant,
                         resource,
                         target.issuer(),
                         target.client_secret_ref(),
-                        None,
                         self.http_client.as_ref(),
                     )
                     .await?;
-                    if refreshing {
-                        self.bump_preparation(&identity);
-                    }
                     current.bearer()
                 }
                 _ => Err(HookError::authentication(AuthErrorCode::UnsupportedBinding)),
@@ -1429,86 +1354,28 @@ impl AuthProvider for OAuthBackendProvider {
 
             match flow {
                 OAuthFlow::ClientCredentials => {
-                    let issuer = target.issuer().ok_or_else(|| {
-                        HookError::authentication(AuthErrorCode::InvalidConfiguration)
-                    })?;
-                    let client_id = target.client_id().ok_or_else(|| {
-                        HookError::authentication(AuthErrorCode::InvalidConfiguration)
-                    })?;
                     let client_secret_ref = target.client_secret_ref().ok_or_else(|| {
                         HookError::authentication(AuthErrorCode::InvalidConfiguration)
                     })?;
                     let cache_key = format!("{identity}\0{client_secret_ref}");
-                    self.acquire_machine_token(
-                        &cache_key,
-                        resource,
-                        issuer,
-                        client_id,
-                        client_secret_ref,
-                        target.scopes(),
-                        challenge.attempt_id.as_deref(),
-                    )
-                    .await?;
+                    let mut state = self.machine_slots.lock(&cache_key).await;
+                    state.reusable(challenge.attempt_id.as_deref());
                     Ok(())
                 }
                 OAuthFlow::AuthorizationCodePkce => {
                     if target.purpose() == AuthPurpose::Upload {
                         return Err(HookError::authentication(AuthErrorCode::UnsupportedBinding));
                     }
-                    let store =
-                        KitCredentialStore::for_hook(&self.storage, target.backend_id(), &identity);
-                    interactive_token(
-                        &store,
-                        store.required_grant().await?,
-                        resource,
-                        target.issuer(),
-                        target.client_secret_ref(),
-                        Some(&challenge),
-                        self.http_client.as_ref(),
-                    )
-                    .await?;
-                    self.bump_preparation(&identity);
-                    Ok(())
+                    let store = KitCredentialStore::for_hook(
+                        &self.storage,
+                        self.owners.key(target.backend_id()),
+                        &identity,
+                    );
+                    store.reject(&challenge).await
                 }
                 _ => Err(HookError::authentication(AuthErrorCode::UnsupportedBinding)),
             }
         })
-    }
-
-    fn preparations(&self, context: &AuthContext) -> u64 {
-        let Ok(target) = context.target() else {
-            return 0;
-        };
-        let agenthooksprotocol::auth::AuthBinding::OAuth { flow, resource } = target.binding()
-        else {
-            return 0;
-        };
-        let Ok(identity) = credential_identity(
-            target.backend_id(),
-            target.purpose(),
-            target.destination().as_str(),
-            resource,
-            target.issuer(),
-            target.client_id(),
-            target.preset_scopes(),
-        ) else {
-            return 0;
-        };
-        match flow {
-            OAuthFlow::ClientCredentials => {
-                let key = match target.client_secret_ref() {
-                    Some(secret_ref) => format!("{identity}\0{secret_ref}"),
-                    None => identity,
-                };
-                self.preparation_count(&key, None)
-            }
-            OAuthFlow::AuthorizationCodePkce => {
-                let store =
-                    KitCredentialStore::for_hook(&self.storage, target.backend_id(), &identity);
-                self.preparation_count(&identity, Some(&store))
-            }
-            _ => 0,
-        }
     }
 }
 
@@ -1517,8 +1384,9 @@ impl AuthProvider for OAuthBackendProvider {
 /// the stored OAuth token; otherwise leaves requests unauthenticated.
 struct UnboundOAuthProvider {
     storage: CredentialStorage,
+    owners: Arc<super::RegistrationOwners>,
     http_client: Option<reqwest::Client>,
-    preparations: MonotonicPreparations,
+
     /// Tracks unbound bindings known to require OAuth (either a stored grant
     /// was previously loaded or a 401/403 challenge was observed) so storage
     /// errors fail closed for known-authenticated hooks without breaking
@@ -1527,11 +1395,16 @@ struct UnboundOAuthProvider {
 }
 
 impl UnboundOAuthProvider {
-    fn new(storage: CredentialStorage, http_client: Option<reqwest::Client>) -> Self {
+    fn new(
+        storage: CredentialStorage,
+        owners: Arc<super::RegistrationOwners>,
+        http_client: Option<reqwest::Client>,
+    ) -> Self {
         Self {
             storage,
+            owners,
             http_client,
-            preparations: MonotonicPreparations::new(),
+
             known_oauth_bindings: Mutex::new(HashSet::new()),
         }
     }
@@ -1547,14 +1420,6 @@ impl UnboundOAuthProvider {
             .lock()
             .map(|set| set.contains(key))
             .unwrap_or(false)
-    }
-
-    fn bump_preparation(&self, key: &str) {
-        self.preparations.bump(key);
-    }
-
-    fn preparation_count(&self, key: &str, store: &KitCredentialStore) -> u64 {
-        self.preparations.observe(key, Some(store))
     }
 }
 
@@ -1579,7 +1444,11 @@ impl AuthProvider for UnboundOAuthProvider {
                 None,
             )
             .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?;
-            let store = KitCredentialStore::for_hook(&self.storage, target.backend_id(), &identity);
+            let store = KitCredentialStore::for_hook(
+                &self.storage,
+                self.owners.key(target.backend_id()),
+                &identity,
+            );
             let stored = match store.load_grant().await {
                 Ok(grant) => grant,
                 Err(error) => {
@@ -1608,20 +1477,15 @@ impl AuthProvider for UnboundOAuthProvider {
                 return Ok(None);
             };
             self.mark_known_oauth(&identity);
-            let refreshing = !grant.credentials.has_valid_token();
             let current = interactive_token(
                 &store,
                 grant,
                 destination,
                 None,
                 None,
-                None,
                 self.http_client.as_ref(),
             )
             .await?;
-            if refreshing {
-                self.bump_preparation(&identity);
-            }
             current.bearer()
         })
     }
@@ -1659,41 +1523,14 @@ impl AuthProvider for UnboundOAuthProvider {
                 None,
             )
             .map_err(|_| HookError::authentication(AuthErrorCode::InvalidConfiguration))?;
-            let store = KitCredentialStore::for_hook(&self.storage, target.backend_id(), &identity);
+            let store = KitCredentialStore::for_hook(
+                &self.storage,
+                self.owners.key(target.backend_id()),
+                &identity,
+            );
             self.mark_known_oauth(&identity);
-            interactive_token(
-                &store,
-                store.required_grant().await?,
-                destination,
-                None,
-                None,
-                Some(&challenge),
-                self.http_client.as_ref(),
-            )
-            .await?;
-            self.bump_preparation(&identity);
-            Ok(())
+            store.reject(&challenge).await
         })
-    }
-
-    fn preparations(&self, context: &AuthContext) -> u64 {
-        let Ok(target) = context.target() else {
-            return 0;
-        };
-        let destination = target.destination().as_str();
-        let Ok(identity) = credential_identity(
-            target.backend_id(),
-            target.purpose(),
-            destination,
-            destination,
-            None,
-            None,
-            None,
-        ) else {
-            return 0;
-        };
-        let store = KitCredentialStore::for_hook(&self.storage, target.backend_id(), &identity);
-        self.preparation_count(&identity, &store)
     }
 }
 
@@ -1764,6 +1601,9 @@ impl HookLoginOptions {
             self.client_id.as_deref(),
             self.client_metadata_url.as_deref(),
         )?;
+        if let Some(url) = self.client_metadata_url.as_deref() {
+            browser::validate_cimd_url(url)?;
+        }
         if let Some(method) = self.token_auth_method.as_deref()
             && !matches!(method, "client_secret_basic" | "client_secret_post")
         {
@@ -1793,7 +1633,6 @@ enum HookAuthDescriptor<'a> {
         client_id: Option<&'a str>,
         client_secret_ref: Option<&'a str>,
         scopes: Option<&'a [String]>,
-        non_auth_headers: Vec<(String, String)>,
     },
     Unknown,
 }
@@ -1815,20 +1654,6 @@ fn describe_backend(backend: &Backend) -> HookAuthDescriptor<'_> {
     if has_explicit_auth_header {
         return HookAuthDescriptor::ExplicitHeader;
     }
-    let non_auth_headers = match &http.headers {
-        Presence::Present(headers) => headers
-            .0
-            .iter()
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("authorization"))
-            .filter_map(|(k, v)| match v.as_ref() {
-                agenthooksprotocol::HttpHeaderValue::String(literal) => {
-                    Some((k.clone(), literal.clone()))
-                }
-                _ => None,
-            })
-            .collect(),
-        Presence::Missing => Vec::new(),
-    };
     match &backend.authentication {
         Presence::Missing => HookAuthDescriptor::OAuthInteractive {
             url: &http.url,
@@ -1837,7 +1662,6 @@ fn describe_backend(backend: &Backend) -> HookAuthDescriptor<'_> {
             client_id: None,
             client_secret_ref: None,
             scopes: None,
-            non_auth_headers,
         },
         Presence::Present(auth) => match auth.as_ref() {
             Authentication::Bearer(_) => HookAuthDescriptor::Bearer,
@@ -1864,7 +1688,6 @@ fn describe_backend(backend: &Backend) -> HookAuthDescriptor<'_> {
                         client_id: Some(&oauth.client_id),
                         client_secret_ref,
                         scopes,
-                        non_auth_headers,
                     }
                 }
                 AuthenticationOauthFlow::Unknown(_) => HookAuthDescriptor::Unknown,
@@ -1923,7 +1746,7 @@ pub async fn hook_status(
     hook_id: Option<&str>,
     storage: &CredentialStorage,
 ) -> Result<String, String> {
-    let Some(registration) = super::load_registration(root) else {
+    let Some((registration, owners)) = super::load_registration(root) else {
         return match hook_id {
             Some(id) => Err(format!("no hooks configured; unknown hook backend `{id}`")),
             None => Ok("No agent hooks configured.\n".into()),
@@ -1988,7 +1811,7 @@ pub async fn hook_status(
                     client_id,
                     scopes,
                 )?;
-                let store = KitCredentialStore::for_hook(storage, id, &identity);
+                let store = KitCredentialStore::for_hook(storage, owners.key(id), &identity);
                 let mode = if issuer.is_some() {
                     "oauth authorization_code_pkce"
                 } else {
@@ -2062,9 +1885,11 @@ pub async fn hook_logout(
     storage: &CredentialStorage,
 ) -> Result<String, String> {
     let mut non_interactive = false;
-    let current_identity = if let Some(registration) = super::load_registration(root)
+    let mut owner = super::owner_key(root, hook_id);
+    let current_identity = if let Some((registration, owners)) = super::load_registration(root)
         && let Ok(backend) = find_backend(&registration, hook_id)
     {
+        owner = owners.key(hook_id).to_owned();
         match describe_backend(backend) {
             HookAuthDescriptor::OAuthInteractive {
                 url,
@@ -2073,10 +1898,9 @@ pub async fn hook_logout(
                 client_id,
                 scopes,
                 ..
-            } => {
-                let canonical_dest = canonical_destination(url)?;
+            } => canonical_destination(url).ok().and_then(|canonical_dest| {
                 let effective_resource = resource.unwrap_or(&canonical_dest);
-                Some(credential_identity(
+                credential_identity(
                     hook_id,
                     AuthPurpose::Event,
                     &canonical_dest,
@@ -2084,8 +1908,9 @@ pub async fn hook_logout(
                     issuer,
                     client_id,
                     scopes,
-                )?)
-            }
+                )
+                .ok()
+            }),
             _ => {
                 non_interactive = true;
                 None
@@ -2095,7 +1920,7 @@ pub async fn hook_logout(
         None
     };
 
-    let existed = clear_indexed_hook_identities(storage, hook_id, current_identity.as_deref())
+    let existed = clear_indexed_hook_identities(storage, &owner, current_identity.as_deref())
         .await
         .map_err(|error| error.to_string())?;
     if existed {
@@ -2155,7 +1980,7 @@ where
     options.validate()?;
     let deadline = Instant::now() + FLOW_TIMEOUT;
 
-    let registration = super::load_registration(root)
+    let (registration, owners) = super::load_registration(root)
         .ok_or_else(|| format!("no hooks configured; unknown hook backend `{hook_id}`"))?;
     let backend = find_backend(&registration, hook_id)?;
 
@@ -2166,7 +1991,6 @@ where
         configured_client_id,
         configured_client_secret_ref,
         configured_scopes,
-        non_auth_headers,
     ) = match describe_backend(backend) {
         HookAuthDescriptor::OAuthInteractive {
             url,
@@ -2175,16 +1999,7 @@ where
             client_id,
             client_secret_ref,
             scopes,
-            non_auth_headers,
-        } => (
-            url,
-            resource,
-            issuer,
-            client_id,
-            client_secret_ref,
-            scopes,
-            non_auth_headers,
-        ),
+        } => (url, resource, issuer, client_id, client_secret_ref, scopes),
         HookAuthDescriptor::OAuthClientCredentials { .. } => {
             return Err(format!(
                 "hook `{hook_id}` uses client_credentials flow and authenticates automatically without interactive login"
@@ -2235,7 +2050,7 @@ where
         configured_client_id,
         configured_scopes,
     )?;
-    let store = KitCredentialStore::for_hook(storage, hook_id, &identity);
+    let store = KitCredentialStore::for_hook(storage, owners.key(hook_id), &identity);
 
     let claim = store.claim().await?;
     let login = async {
@@ -2252,57 +2067,34 @@ where
             .with_credential_store(staged_store);
 
         // 1. Discover and validate AS metadata within the login deadline.
-        let (as_metadata, iss_param_supported) = timeout_at(
+        let explicit_client_id = configured_client_id.or(options.client_id.as_deref());
+        let registration = LoginRegistration {
+            explicit_client_id,
+            options: &options,
+            pinned: configured_issuer.is_some(),
+        };
+        let (as_metadata, iss_param_supported, registration_client_id) = timeout_at(
             deadline,
             discover_login_as_metadata(
                 &manager,
                 &canonical_dest,
                 resource,
                 configured_issuer,
-                &non_auth_headers,
+                backend,
                 &effective_http,
+                &registration,
             ),
         )
         .await
         .map_err(|_| "OAuth discovery timed out".to_owned())??;
 
-        // 2. Determine client registration mode (pre-registered -> CIMD -> RFC 7591 DCR)
-        //    BEFORE choosing the callback path:
+        // 2. Use the selected registration mode to choose the callback path:
         //    - CIMD (`https://kitagent.dev/oauth/client.json`) and pre-registered clients
         //      register the fixed path `/callback` (RFC 8252 §§7.3, 8.4: only port varies).
         //    - DCR registers a per-attempt issuer-bound path `/callback/<nonce>` (RFC 9700 §4.4.2.2).
-        let explicit_client_id = configured_client_id
-            .map(str::to_owned)
-            .or_else(|| options.client_id.clone());
-        let cimd_supported = as_metadata
-            .client_id_metadata_document_supported
-            .unwrap_or(false);
-        let registration_client_id = if let Some(client_id) = explicit_client_id {
-            Some(client_id)
-        } else if cimd_supported {
-            browser::metadata_url(
-                options.dynamic_registration,
-                options.client_metadata_url.as_deref(),
-            )
-            .map(str::to_owned)
-        } else {
-            None
-        };
-
         let callback_path = if registration_client_id.is_none() {
             format!("/callback/{}", new_generation()?)
         } else {
-            // Fixed `/callback` path (CIMD / pre-registered): when the hook is
-            // unbound (issuer discovered dynamically) and the issuer does not
-            // advertise RFC 9207 `authorization_response_iss_parameter_supported`,
-            // refuse login so a mixed-up authorization response cannot be accepted
-            // without an RFC 9700 §4.4.2 defense.
-            if configured_issuer.is_none() && !iss_param_supported {
-                return Err(
-                "issuer does not advertise RFC 9207 `authorization_response_iss_parameter_supported`; retry with `--dynamic-registration` to bind a per-attempt callback path or pin `issuer` in `hooks.json`"
-                    .into(),
-            );
-            }
             "/callback".to_owned()
         };
         let listener = Loopback::bind(&callback_path).await?;
@@ -2329,7 +2121,7 @@ where
             ..ClientMetadata::default()
         };
 
-        timeout_at(deadline, manager.register_client(client_metadata))
+        let registration = timeout_at(deadline, manager.register_client(client_metadata))
             .await
             .map_err(|_| "OAuth client registration timed out".to_owned())?
             .map_err(|error| format!("OAuth client registration failed: {error}"))?;
@@ -2368,30 +2160,43 @@ where
             creds.client_secret = None;
         }
 
-        let persisted_auth_method = resolved_secret
-            .is_some()
-            .then(|| token_auth_method.to_owned());
+        let persisted_auth_method = registration
+            .token_endpoint_auth_method
+            .filter(|method| {
+                matches!(
+                    method.as_str(),
+                    "client_secret_basic" | "client_secret_post"
+                )
+            })
+            .or_else(|| {
+                resolved_secret
+                    .is_some()
+                    .then(|| token_auth_method.to_owned())
+            });
         let grant = StoredHookGrant::new(creds.clone(), persisted_auth_method)?;
-        if let Err(error) = claim.commit(grant).await {
-            respond(
-                &mut callback_stream,
-                false,
-                Some("Sign-in expired, was rejected, or could not be saved."),
-            )
-            .await;
-            return Err(format!("could not save OAuth credentials: {error}"));
-        }
+        let notification_error = match store.commit(&claim, grant).await {
+            Ok(error) => error,
+            Err(error) => {
+                respond(
+                    &mut callback_stream,
+                    false,
+                    Some("Check sign-in status in Kit before retrying."),
+                )
+                .await;
+                return Err(format!("could not save OAuth credentials: {error}"));
+            }
+        };
 
         respond(&mut callback_stream, true, None).await;
 
         let expiry = format_expiry(creds.expires_at);
         let issuer_label =
             safe_endpoint_label(creds.issuer.as_deref().unwrap_or(&as_metadata.issuer));
-        let restart_note = if storage.directory().is_none() {
-            " Restart any running Kit sessions to apply new credentials."
-        } else {
-            ""
-        };
+        let restart_note = notification_error
+            .map(|error| {
+                format!(" {error}. Restart running Kit sessions to apply new credentials.")
+            })
+            .unwrap_or_default();
         Ok(format!(
             "Authenticated hook `{hook_id}` (issuer={issuer_label}, {expiry}).{restart_note}\n"
         ))
@@ -2407,84 +2212,132 @@ where
     result
 }
 
+struct LoginRegistration<'a> {
+    explicit_client_id: Option<&'a str>,
+    options: &'a HookLoginOptions,
+    pinned: bool,
+}
+
+impl LoginRegistration<'_> {
+    fn select(
+        &self,
+        meta: &AuthorizationMetadata,
+        iss_supported: bool,
+    ) -> Result<Option<String>, String> {
+        if meta
+            .grant_types_supported
+            .as_ref()
+            .is_some_and(|grants| !grants.iter().any(|g| g == "authorization_code"))
+            || meta
+                .response_types_supported
+                .as_ref()
+                .is_some_and(|types| !types.iter().any(|t| t == "code"))
+        {
+            return Err("issuer does not support authorization code login".into());
+        }
+        let client = self.explicit_client_id.or_else(|| {
+            if meta.client_id_metadata_document_supported == Some(true) {
+                browser::metadata_url(
+                    self.options.dynamic_registration,
+                    self.options.client_metadata_url.as_deref(),
+                )
+            } else {
+                None
+            }
+        });
+        if client.is_some() && !self.pinned && !iss_supported {
+            return Err("issuer does not advertise RFC 9207 `authorization_response_iss_parameter_supported`; retry with `--dynamic-registration` or pin `issuer` in `hooks.json`".into());
+        }
+        Ok(client.map(str::to_owned))
+    }
+}
+
+fn query_metadata_url(resource: &str) -> Result<Option<String>, String> {
+    let url = validate_oauth_endpoint(resource, "OAuth protected resource")?;
+    Ok(url.query().map(|query| {
+        let path = if url.path() == "/" { "" } else { url.path() };
+        format!(
+            "{}/.well-known/oauth-protected-resource{path}?{query}",
+            url.origin().ascii_serialization()
+        )
+    }))
+}
+
 async fn discover_login_as_metadata(
     manager: &AuthorizationManager,
     canonical_dest: &str,
     resource: &str,
     configured_issuer: Option<&str>,
-    non_auth_headers: &[(String, String)],
+    backend: &Backend,
     http_client: &reqwest::Client,
-) -> Result<(AuthorizationMetadata, bool), String> {
-    if let Some(issuer) = configured_issuer {
-        validate_oauth_endpoint_resolved(issuer, "OAuth issuer").await?;
-        let meta = manager
-            .discover_metadata(Some(issuer))
-            .await
-            .map_err(|error| format!("OAuth metadata discovery failed: {error}"))?;
-        validate_as_metadata_resolved(issuer, &meta, true).await?;
-        let iss_supported = fetch_iss_parameter_supported(http_client, issuer).await;
-        return Ok((meta, iss_supported));
-    }
-
-    // Unbound discovery: probe the hook endpoint with an AHP JSON-RPC POST first,
-    // inspecting all WWW-Authenticate headers in order before well-known fallback.
-    let www_auth = probe_www_authenticate(canonical_dest, non_auth_headers, http_client).await;
-    let prm = if let Some(header) = www_auth.as_deref() {
-        if let Some(rm_url) = extract_bearer_resource_metadata_url(header) {
-            validate_oauth_endpoint_resolved(&rm_url, "OAuth protected resource metadata").await?;
-            manager
-                .discover_protected_resource_metadata(Some(&rm_url))
-                .await
-                .map_err(|error| format!("OAuth protected resource discovery failed: {error}"))?
-        } else {
-            manager
-                .discover_protected_resource_metadata(None)
-                .await
-                .map_err(|error| format!("OAuth protected resource discovery failed: {error}"))?
-        }
+    registration: &LoginRegistration<'_>,
+) -> Result<(AuthorizationMetadata, bool, Option<String>), String> {
+    let candidates = if let Some(issuer) = configured_issuer {
+        vec![issuer.to_owned()]
     } else {
-        manager
-            .discover_protected_resource_metadata(None)
+        let advertised = probe_www_authenticate(canonical_dest, backend, http_client).await?;
+        let metadata_url = match advertised {
+            Some(url) => Some(url),
+            None => query_metadata_url(resource)?,
+        };
+        if let Some(url) = metadata_url.as_deref() {
+            validate_oauth_endpoint_resolved(url, "OAuth protected resource metadata").await?;
+        }
+        let prm = manager
+            .discover_protected_resource_metadata(metadata_url.as_deref())
             .await
-            .map_err(|error| format!("OAuth protected resource discovery failed: {error}"))?
+            .map_err(|error| format!("OAuth protected resource discovery failed: {error}"))?;
+        validate_prm_resource(resource, &prm)?;
+        prm.authorization_servers
     };
-
-    validate_prm_resource(resource, &prm)?;
-
-    if prm.authorization_servers.is_empty() {
-        return Err("protected resource metadata lists no authorization servers".into());
-    }
-
-    // Try policy-valid authorization servers in order until one yields valid metadata.
-    let mut last_error = String::from("no usable authorization server found");
-    for candidate in &prm.authorization_servers {
-        if let Err(error) = validate_oauth_endpoint_resolved(candidate, "OAuth issuer").await {
-            last_error = error;
-            continue;
-        }
-        match manager.discover_metadata(Some(candidate)).await {
-            Ok(meta) => match validate_as_metadata_resolved(candidate, &meta, true).await {
-                Ok(()) => {
-                    let iss_supported = fetch_iss_parameter_supported(http_client, candidate).await;
-                    return Ok((meta, iss_supported));
+    let mut last_error = String::from("protected resource metadata lists no authorization servers");
+    for issuer in candidates {
+        let candidate = async {
+            let issuer_url = validate_issuer(&issuer)?;
+            validate_oauth_endpoint_resolved(&issuer, "OAuth issuer").await?;
+            let meta = manager
+                .discover_metadata(Some(&issuer))
+                .await
+                .map_err(|error| format!("OAuth metadata discovery failed: {error}"))?;
+            validate_as_metadata_resolved(&issuer, &meta, true).await?;
+            let iss_supported = fetch_iss_parameter_supported(http_client, &meta).await?;
+            let client = registration.select(&meta, iss_supported)?;
+            if client.is_none() {
+                let endpoint = meta
+                    .registration_endpoint
+                    .as_deref()
+                    .ok_or("issuer does not support the requested client registration")?;
+                let url = validate_oauth_endpoint_resolved(endpoint, "OAuth registration endpoint")
+                    .await?;
+                if url.origin() != issuer_url.origin() {
+                    return Err("OAuth registration_endpoint must share the same origin as the authorization server issuer".to_owned());
                 }
-                Err(error) => {
-                    last_error = error;
-                }
-            },
-            Err(error) => {
-                last_error = format!("OAuth metadata discovery failed for `{candidate}`: {error}");
             }
+            Ok((meta, iss_supported, client))
+        };
+        match candidate.await {
+            Ok(selected) => return Ok(selected),
+            Err(error) => last_error = error,
         }
     }
-
     Err(last_error)
 }
 
-async fn fetch_iss_parameter_supported(http_client: &reqwest::Client, issuer: &str) -> bool {
-    let Ok(issuer_url) = url::Url::parse(issuer) else {
-        return false;
-    };
+// The SDK omits the RFC 9207 extension and exposes no raw discovery response.
+// Only trust a document matching the complete metadata selected by the manager.
+#[derive(Deserialize)]
+struct LoginMetadata {
+    #[serde(flatten)]
+    metadata: AuthorizationMetadata,
+    #[serde(default)]
+    authorization_response_iss_parameter_supported: bool,
+}
+
+async fn fetch_iss_parameter_supported(
+    http_client: &reqwest::Client,
+    selected: &AuthorizationMetadata,
+) -> Result<bool, String> {
+    let issuer_url = validate_issuer(&selected.issuer)?;
     let origin = issuer_url.origin().ascii_serialization();
     let path = issuer_url.path().trim_end_matches('/');
     let candidates = if path.is_empty() {
@@ -2500,23 +2353,69 @@ async fn fetch_iss_parameter_supported(http_client: &reqwest::Client, issuer: &s
         ]
     };
     for url in candidates {
-        let Ok(resp) = http_client.get(&url).send().await else {
+        let Ok(resp) = http_client
+            .get(&url)
+            .header("accept", "application/json")
+            .send()
+            .await
+        else {
             continue;
         };
         if !resp.status().is_success() {
             continue;
         }
-        let Ok(json) = resp.json::<serde_json::Value>().await else {
+        let Ok(document) = resp.json::<LoginMetadata>().await else {
             continue;
         };
-        if json.get("issuer").and_then(|v| v.as_str()) == Some(issuer) {
-            return json
-                .get("authorization_response_iss_parameter_supported")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+        if &document.metadata == selected {
+            return Ok(document.authorization_response_iss_parameter_supported);
         }
     }
-    false
+    Err("OAuth metadata changed while verifying issuer callback support".into())
+}
+
+// Match the SDK's default BackendOptions header sources: environment variables
+// and the explicit credential map (empty in Kit). Do not reinterpret valueRef as
+// permission to read an arbitrary file or environment variable.
+fn probe_headers(backend: &Backend) -> Result<reqwest::header::HeaderMap, String> {
+    use agenthooksprotocol::HttpHeaderValue;
+    use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+    let mut result = HeaderMap::new();
+    let BackendTransport::Http(http) = &backend.transport else {
+        return Err("expected HTTP hook".into());
+    };
+    if let Presence::Present(headers) = &http.headers {
+        for (name, configured) in &headers.0 {
+            if name.eq_ignore_ascii_case("authorization") {
+                continue;
+            }
+            let name =
+                HeaderName::from_bytes(name.as_bytes()).map_err(|_| "invalid HTTP header name")?;
+            let value = match configured.as_ref() {
+                HttpHeaderValue::String(literal) => literal.clone(),
+                HttpHeaderValue::HttpHeaderSource(source) => {
+                    match (&source.value_env, &source.value_ref) {
+                        (Presence::Present(key), Presence::Missing)
+                            if !key.is_empty()
+                                && key.bytes().enumerate().all(|(i, b)| {
+                                    b == b'_'
+                                        || b.is_ascii_alphabetic()
+                                        || (i > 0 && b.is_ascii_digit())
+                                }) =>
+                        {
+                            std::env::var(key).map_err(|_| "HTTP header source unavailable")?
+                        }
+                        _ => return Err("HTTP header source unavailable".into()),
+                    }
+                }
+            };
+            let mut value =
+                HeaderValue::from_str(&value).map_err(|_| "invalid HTTP header value")?;
+            value.set_sensitive(true);
+            result.insert(name, value);
+        }
+    }
+    Ok(result)
 }
 
 /// Probes an AHP HTTP hook endpoint using the AHP `hooks/configuration` JSON-RPC
@@ -2524,74 +2423,57 @@ async fn fetch_iss_parameter_supported(http_client: &reqwest::Client, issuer: &s
 /// headers, inspecting all `WWW-Authenticate` header values in field order.
 async fn probe_www_authenticate(
     url: &str,
-    non_auth_headers: &[(String, String)],
+    backend: &Backend,
     http_client: &reqwest::Client,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let body = format!(
         r#"{{"jsonrpc":"2.0","id":"configuration-probe","method":"hooks/configuration","params":{{"protocolVersion":"{}"}}}}"#,
         agenthooksprotocol::PROTOCOL_VERSION
     );
-    let mut request = http_client
+    let response = http_client
         .post(url)
         .header("content-type", "application/json")
-        .body(body);
-    for (name, value) in non_auth_headers {
-        if !name.eq_ignore_ascii_case("authorization") {
-            request = request.header(name, value);
-        }
-    }
-    let response = request.send().await.ok()?;
+        .headers(probe_headers(backend)?)
+        .body(body)
+        .send()
+        .await;
+    let Ok(response) = response else {
+        return Ok(None);
+    };
     if response.status().as_u16() != 401 {
+        return Ok(None);
+    }
+    Ok(response
+        .headers()
+        .get_all("www-authenticate")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .find_map(extract_bearer_resource_metadata_url))
+}
+
+/// The SDK challenge parser is private. Use the same strict auth-param grammar
+/// here, accepting optional whitespace around '=' and rejecting ambiguity.
+pub(crate) fn extract_bearer_resource_metadata_url(header: &str) -> Option<String> {
+    if header
+        .bytes()
+        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    {
         return None;
     }
-    let mut first_bearer: Option<String> = None;
-    for value in response.headers().get_all("www-authenticate") {
-        let Ok(raw) = value.to_str() else {
-            continue;
-        };
-        if extract_bearer_resource_metadata_url(raw).is_some() {
-            return Some(raw.to_owned());
-        }
-        if first_bearer.is_none() && has_bearer_challenge(raw) {
-            first_bearer = Some(raw.to_owned());
-        }
-    }
-    first_bearer
-}
-
-/// Splits a `WWW-Authenticate` header value into challenge segments per RFC 9110 §11.6.1,
-/// respecting quoted strings, and extracts `resource_metadata` ONLY from a `Bearer` challenge.
-pub(crate) fn extract_bearer_resource_metadata_url(www_authenticate: &str) -> Option<String> {
-    for challenge in split_www_authenticate_challenges(www_authenticate) {
-        let trimmed = challenge.trim();
-        let Some(rest) = strip_bearer_scheme(trimmed) else {
-            continue;
-        };
-        if let Some(url) = extract_param_value(rest, "resource_metadata") {
-            return Some(url);
-        }
-    }
-    None
-}
-
-fn has_bearer_challenge(www_authenticate: &str) -> bool {
-    split_www_authenticate_challenges(www_authenticate)
+    let mut bearers = split_www_authenticate_challenges(header)
         .into_iter()
-        .any(|challenge| strip_bearer_scheme(challenge.trim()).is_some())
-}
-
-fn strip_bearer_scheme(challenge: &str) -> Option<&str> {
-    if challenge.len() < 6 || !challenge[..6].eq_ignore_ascii_case("bearer") {
+        .filter_map(|part| {
+            let challenge = part.trim();
+            let (scheme, rest) = challenge.split_at_checked(6)?;
+            (scheme.eq_ignore_ascii_case("bearer")
+                && (rest.is_empty() || rest.starts_with([' ', '\t'])))
+            .then_some(rest.trim_start())
+        });
+    let params = bearers.next()?;
+    if bearers.next().is_some() {
         return None;
     }
-    let rest = &challenge[6..];
-    if rest.is_empty() {
-        Some("")
-    } else if rest.starts_with(|c: char| c.is_ascii_whitespace()) {
-        Some(rest.trim_start())
-    } else {
-        None
-    }
+    extract_param_value(params, "resource_metadata")
 }
 
 fn split_www_authenticate_challenges(header: &str) -> Vec<&str> {
@@ -2635,6 +2517,9 @@ fn split_www_authenticate_challenges(header: &str) -> Vec<&str> {
             {
                 j += 1;
             }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
             if j > tok_start && (j >= bytes.len() || bytes[j] != b'=') {
                 challenges.push(&header[start..i]);
                 start = tok_start;
@@ -2651,24 +2536,22 @@ fn split_www_authenticate_challenges(header: &str) -> Vec<&str> {
 }
 
 fn extract_param_value(params: &str, name: &str) -> Option<String> {
+    let token = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+    let mut seen = HashSet::new();
+    let mut found = None;
     let mut rest = params.trim_start();
     while !rest.is_empty() {
         let key_end = rest.find(['=', ',', ' ', '\t']).unwrap_or(rest.len());
         let key = &rest[..key_end];
         rest = rest[key_end..].trim_start();
-        if !rest.starts_with('=') {
-            // Skip past next comma
-            if let Some(comma) = rest.find(',') {
-                rest = rest[comma + 1..].trim_start();
-                continue;
-            }
-            break;
+        if key.is_empty() || !key.bytes().all(token) || !seen.insert(key.to_ascii_lowercase()) {
+            return None;
         }
-        rest = rest[1..].trim_start();
+        rest = rest.strip_prefix('=')?.trim_start();
         let (value, after) = if let Some(quoted) = rest.strip_prefix('"') {
             let mut val = String::new();
             let mut escaped = false;
-            let mut end_idx = quoted.len();
+            let mut end_idx = None;
             for (idx, ch) in quoted.char_indices() {
                 if escaped {
                     val.push(ch);
@@ -2676,26 +2559,39 @@ fn extract_param_value(params: &str, name: &str) -> Option<String> {
                 } else if ch == '\\' {
                     escaped = true;
                 } else if ch == '"' {
-                    end_idx = idx + 1;
+                    end_idx = Some(idx + 1);
                     break;
                 } else {
                     val.push(ch);
                 }
             }
-            (val, &quoted[end_idx..])
+            (val, &quoted[end_idx?..])
         } else {
             let val_end = rest.find([',', ' ', '\t']).unwrap_or(rest.len());
+            if val_end == 0 || !rest[..val_end].bytes().all(token) {
+                return None;
+            }
             (rest[..val_end].to_owned(), &rest[val_end..])
         };
+        if key.eq_ignore_ascii_case("scope")
+            && value
+                .split(' ')
+                .any(|scope| validate_scope_token(scope).is_err())
+        {
+            return None;
+        }
         if key.eq_ignore_ascii_case(name) && !value.is_empty() {
-            return Some(value);
+            found = Some(value);
         }
         rest = after.trim_start();
-        if let Some(stripped) = rest.strip_prefix(',') {
-            rest = stripped.trim_start();
+        if !rest.is_empty() {
+            rest = rest.strip_prefix(',')?.trim_start();
+            if rest.is_empty() {
+                return None;
+            }
         }
     }
-    None
+    found
 }
 
 enum CallbackOutcome {
@@ -2823,7 +2719,7 @@ async fn wait_and_exchange(
                         respond(
                             &mut stream,
                             false,
-                            Some("Sign-in expired, was rejected, or could not be saved."),
+                            Some("Check sign-in status in Kit before retrying."),
                         )
                         .await;
                         return Err(format!("OAuth token exchange failed: {error}"));

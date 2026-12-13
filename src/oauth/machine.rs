@@ -155,10 +155,13 @@ impl Session {
         expires_at: Option<u64>,
         method: &'static str,
     ) -> Result<&Acquisition, String> {
+        // The replay immediately following a challenge must be able to use the
+        // new token even if its full lifetime is shorter than the usual skew.
+        let skew = expires_at.map_or(0, |expiry| (expiry.saturating_sub(now()) / 10).min(60));
         let acquisition = Acquisition {
             token: Zeroizing::new(token),
             generation: super::new_generation()?,
-            refresh_at: refresh_at(expires_at, 60),
+            refresh_at: refresh_at(expires_at, skew),
         };
         self.preferred_method = Some(method);
         Ok(self.cached.insert(acquisition))

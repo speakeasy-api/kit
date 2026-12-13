@@ -109,6 +109,12 @@ pub(super) async fn begin(
     required_scope: Option<&str>,
     www_authenticate: Option<&str>,
 ) -> Result<PendingAuthorization, String> {
+    let config = config.interactive()?;
+    if config.client_id.is_none()
+        && let Some(url) = config.client_metadata_url.as_deref()
+    {
+        browser::validate_cimd_url(url)?;
+    }
     // The SDK can write during registration and token exchange. Neither
     // operation can publish to the shared store until the claim commits.
     let staged = InMemoryCredentialStore::new();
@@ -116,7 +122,6 @@ pub(super) async fn begin(
         .await
         .map_err(|error| format!("OAuth setup failed: {error}"))?;
     manager.set_credential_store(staged.clone());
-    let config = config.interactive()?;
     let metadata = manager
         .resolve_metadata_from_challenge(www_authenticate)
         .await
@@ -290,7 +295,7 @@ pub(super) async fn finish(
         result
             .as_ref()
             .err()
-            .map(|_| "Sign-in expired, was replaced, or could not be saved."),
+            .map(|_| "Check sign-in status in Kit before retrying."),
     )
     .await;
     result
@@ -803,6 +808,21 @@ mod tests {
             .await,
             "dcr-client"
         );
+    }
+
+    #[tokio::test]
+    async fn unused_metadata_url_does_not_strand_an_existing_login() {
+        let config: Config = serde_json::from_value(serde_json::json!({
+            "type": "oauth", "clientId": "registered", "clientMetadataUrl": "https://example.com/"
+        }))
+        .unwrap();
+        let authority = super::authority(
+            "https://example.com/mcp",
+            &config,
+            &crate::credentials::CredentialStorage::Memory,
+        )
+        .unwrap();
+        authority.clear().await.unwrap();
     }
 
     #[test]

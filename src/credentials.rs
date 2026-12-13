@@ -136,6 +136,79 @@ impl CredentialStorage {
             .map_err(|value| error(format!("credential refresh lock task failed: {value}")))?
     }
 
+    /// Serialize an issuer exchange without taking authority over any credential
+    /// writes. Publication still requires the backend lock and a current lease.
+    pub(crate) async fn lock_exchange(
+        &self,
+        namespace: &str,
+        identity: &str,
+    ) -> Result<CredentialRefreshLock, CredentialStoreError> {
+        let key = namespaced_key(namespace, identity);
+        let path = match self {
+            Self::Memory => {
+                // References are weak: cancellation and the last waiter both
+                // release the slot, and no registry guard spans acquisition.
+                type Slots = HashMap<String, Weak<tokio::sync::Mutex<()>>>;
+                static SLOTS: LazyLock<Mutex<Slots>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+                let slot = {
+                    let mut slots = SLOTS
+                        .lock()
+                        .map_err(|_| error("OAuth exchange registry is poisoned"))?;
+                    slots.retain(|_, slot| slot.strong_count() > 0);
+                    if let Some(slot) = slots.get(&key).and_then(Weak::upgrade) {
+                        slot
+                    } else {
+                        let slot = Arc::new(tokio::sync::Mutex::new(()));
+                        slots.insert(key, Arc::downgrade(&slot));
+                        slot
+                    }
+                };
+                return Ok(CredentialRefreshLock {
+                    _file: None,
+                    _scope: None,
+                    _memory: Some(slot.lock_owned().await),
+                });
+            }
+            Self::Keychain => {
+                keychain_refresh_lock_path()?.with_file_name(format!(".{key}.exchange.lock"))
+            }
+            Self::Filesystem(dir) => dir.join(format!(".{key}.exchange.lock")),
+        };
+        let deadline = tokio::time::Instant::now() + REFRESH_LOCK_TIMEOUT;
+        loop {
+            let path = path.clone();
+            let lease = tokio::task::spawn_blocking(move || {
+                let directory = path
+                    .parent()
+                    .ok_or_else(|| error("OAuth exchange lock has no directory"))?;
+                prepare_directory(directory, true)?;
+                Ok::<_, CredentialStoreError>(fs::global().acquire_lease(
+                    &path,
+                    &path,
+                    fs::LeaseMode::ExistingOrNew,
+                ))
+            })
+            .await
+            .map_err(|e| context("OAuth exchange lock task failed", e))??;
+            match lease {
+                Ok(file) => {
+                    return Ok(CredentialRefreshLock {
+                        _file: Some(file),
+                        _scope: None,
+                        _memory: None,
+                    });
+                }
+                Err(e)
+                    if e.kind() == ErrorKind::WouldBlock
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await
+                }
+                Err(e) => return Err(context("could not acquire OAuth exchange lock", e)),
+            }
+        }
+    }
+
     pub fn cli_name(&self) -> &'static str {
         match self {
             Self::Memory => "memory",
