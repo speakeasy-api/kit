@@ -476,6 +476,7 @@ Persistent stores restore OpenAI credentials when Kit starts and restore MCP OAu
 
 - **`OAuth discovery failed` / `OAuth client registration failed`**: verify the server's `WWW-Authenticate` challenge and OAuth metadata and whether it supports dynamic registration. If it requires a registered client, add an optional `auth.clientId` override.
 - **`could not bind OAuth callback`**: permit Kit to bind a loopback port. **`OAuth callback timed out`** means the browser flow was not completed within 10 minutes; call `auth` again.
+- **`could not connect authenticated MCP server`**: sign-in succeeded, but the connection or tool discovery failed. Once the server is available, call `auth` with the same server name to retry using the existing login. Use `reauthenticate` only if you want to replace the login.
 - **Authentication completed but the agent did not resume**: wait for the callback to finish and keep the originating ACP session open. Kit sends that session a success or failure notification after the connection attempt; failures are also written as `MCP authentication for <server> failed: ...` on stderr. A manual `tool_search` can inspect current status but is not required for the normal flow.
 - **Stored credentials no longer work**: Kit automatically refreshes and replays one rejected OAuth tool call when possible. If that attempt fails or the replay is rejected, authenticate again in a long-lived runtime. Processes sharing a persistent backend serialize refreshes; if credentials were changed externally, restart or authenticate again.
 

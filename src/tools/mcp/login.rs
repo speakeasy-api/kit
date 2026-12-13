@@ -14,7 +14,7 @@ impl PreparedServer {
         if let McpTransportBinding::StreamableHttp(config) = &mut self.config.transport
             && let Some(authority) = self.record.authority(storage)
         {
-            admission::install(config, authority)?;
+            self.record.discovery_challenges = Some(admission::install(config, authority)?);
         }
         Ok(())
     }

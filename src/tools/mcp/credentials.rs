@@ -10,6 +10,10 @@ pub(super) type BrowserClaim = oauth::BrowserClaim<StoredCredentials>;
 
 impl oauth::Grant for StoredCredentials {
     const NAMESPACE: &'static str = "mcp-oauth";
+
+    fn granted_scopes(&self) -> &[String] {
+        &self.granted_scopes
+    }
 }
 
 #[async_trait]

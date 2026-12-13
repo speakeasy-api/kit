@@ -22,6 +22,10 @@ pub(crate) trait Grant:
     const NAMESPACE: &'static str;
     const LEGACY_HAS_GENERATION: bool = false;
 
+    fn granted_scopes(&self) -> &[String] {
+        &[]
+    }
+
     fn decode_legacy(bytes: &[u8]) -> serde_json::Result<Self> {
         serde_json::from_slice(bytes)
     }
@@ -98,12 +102,15 @@ pub(crate) enum Intent<'a, G> {
 // The worker owns this claim from admission through callback publication.
 // Cancellation can release only its own pending generation. Expiry covers
 // process exit or runtime shutdown when cleanup cannot run.
-pub(crate) struct BrowserClaim<G: Grant>(pub Lease<G>);
+pub(crate) struct BrowserClaim<G: Grant> {
+    pub(crate) lease: Lease<G>,
+    pub(crate) granted_scopes: Vec<String>,
+}
 
 impl<G: Grant> Drop for BrowserClaim<G> {
     fn drop(&mut self) {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let lease = self.0.clone();
+            let lease = self.lease.clone();
             runtime.spawn(async move {
                 let _ = lease.abandon().await;
             });
@@ -115,7 +122,7 @@ impl<G: Grant> std::ops::Deref for BrowserClaim<G> {
     type Target = Lease<G>;
 
     fn deref(&self) -> &Lease<G> {
-        &self.0
+        &self.lease
     }
 }
 
@@ -183,11 +190,22 @@ impl<G: Grant> Authority<G> {
             let expires_at_ms = now.saturating_add(FLOW_TIMEOUT.as_secs() * 1_000);
             // Return the guard from the blocking task itself: if the waiter
             // goes away during the write, dropping its result releases the claim.
-            let claim = BrowserClaim(Lease {
-                authority: Arc::new(authority.clone()),
-                generation,
-            });
-            if let Record::Active { upgrade, .. } = &mut current {
+            let mut claim = BrowserClaim {
+                lease: Lease {
+                    authority: Arc::new(authority.clone()),
+                    generation,
+                },
+                granted_scopes: Vec::new(),
+            };
+            if let Record::Active {
+                credentials,
+                upgrade,
+                ..
+            } = &mut current
+            {
+                // Snapshot the prior consent under the generation check, even
+                // when the protocol manager has just been restored from disk.
+                claim.granted_scopes = credentials.granted_scopes().to_vec();
                 *upgrade = Some(PendingUpgrade {
                     generation: claim.generation.clone(),
                     expires_at_ms,
