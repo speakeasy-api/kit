@@ -1470,7 +1470,8 @@ async fn mcp_skill_inventory_filters_out_old_oauth_transport_epochs() {
         )
         .await
         .unwrap()
-        .complete();
+        .complete()
+        .unwrap();
     assert!(skill_names(&runtime).is_empty());
     release.send(()).unwrap();
     eventually(async || skill_names(&runtime).len() == 2).await;
