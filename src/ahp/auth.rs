@@ -20,7 +20,12 @@ use agenthooksprotocol::{
     },
     client::{HookError, LocalFuture},
 };
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, Shared},
+};
 use serde::{Deserialize, Serialize};
+use tokio_util::task::AbortOnDropHandle;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -146,9 +151,9 @@ impl KitCredentialStore {
 
     // The SDK also calls challenge on notifications and terminal rejections.
     // Retire the rejected attempt now; only acquire if a replay actually occurs.
-    async fn reject(&self, challenge: &AuthChallenge) -> Result<(), HookError> {
+    async fn reject(&self, attempt: &str) -> Result<(), HookError> {
         let (_gate, lease, mut current) = self.lock_current().await?;
-        if challenge.attempt_id.as_deref() != Some(current.generation.as_str()) {
+        if attempt != current.generation {
             return Ok(());
         }
         let renewable = current.credentials.refresh_token.is_some();
@@ -514,6 +519,8 @@ pub(super) fn providers(
         http_client,
         machine_slots: Sessions::default(),
         refreshes: Mutex::default(),
+        retirements: Arc::default(),
+        retry_after: Mutex::default(),
         known_oauth_bindings: Mutex::default(),
     });
     AuthProviders::builder()
@@ -556,12 +563,17 @@ async fn register_confidential(
     Ok(())
 }
 
+type Retirement = Shared<BoxFuture<'static, Result<(), HookError>>>;
+type Retirements = Mutex<HashMap<(String, String), Retirement>>;
+
 struct HookOAuth {
     storage: CredentialStorage,
     owners: super::RegistrationOwners,
     preparations: Arc<Preparations>,
     http_client: Option<reqwest::Client>,
     machine_slots: Sessions,
+    retirements: Arc<Retirements>,
+    retry_after: Mutex<HashMap<String, tokio::time::Instant>>,
     // One SDK owner per binding for the lifetime of the host provider. The
     // exchange gate serializes replacement, including across providers.
     refreshes: Mutex<HashMap<String, Arc<RefreshTask>>>,
@@ -571,13 +583,81 @@ struct HookOAuth {
 }
 
 impl HookOAuth {
+    // A delivery can be cancelled while waiting for the exchange or storage
+    // lock. The host owns only the bounded credential mutation, never a replay.
+    fn retire(
+        &self,
+        store: KitCredentialStore,
+        challenge: &AuthChallenge,
+    ) -> Result<Retirement, HookError> {
+        let attempt = challenge
+            .attempt_id
+            .clone()
+            .ok_or_else(interaction_required)?;
+        let id = (store.authority.identity().to_owned(), attempt);
+        let mut pending = self.retirements.lock().map_err(|_| provider_failed())?;
+        if let Some(existing) = pending.get(&id) {
+            return Ok(existing.clone());
+        }
+        let registry = Arc::downgrade(&self.retirements);
+        let key = id.clone();
+        let task = AbortOnDropHandle::new(tokio::spawn(async move {
+            let result = tokio::time::timeout(ACQUISITION_TIMEOUT, store.reject(&key.1)).await;
+            if let Some(registry) = registry.upgrade() {
+                let finished = registry.lock().map_err(|_| provider_failed())?.remove(&key);
+                drop(finished);
+            }
+            result.map_err(|_| provider_failed())?
+        }));
+        let completion = task
+            .map(|result| result.unwrap_or_else(|_| Err(provider_failed())))
+            .boxed()
+            .shared();
+        pending.insert(id, completion.clone());
+        Ok(completion)
+    }
+
+    // SDK configuration backoff can expire before the issuer's minimum delay.
+    // Reject early acquisitions rather than sleeping inside delivery deadlines.
+    fn check_retry(&self, key: &str) -> Result<(), HookError> {
+        let mut retries = self.retry_after.lock().map_err(|_| provider_failed())?;
+        if retries
+            .get(key)
+            .is_some_and(|until| *until > tokio::time::Instant::now())
+        {
+            return Err(provider_failed());
+        }
+        retries.remove(key);
+        Ok(())
+    }
+
+    fn token_failure(&self, key: &str, error: AuthError) -> HookError {
+        let retry_after = match &error {
+            AuthError::TokenEndpoint { retry_after, .. } => retry_after.clone(),
+            _ => None,
+        };
+        let failure = HookError::from(error);
+        if failure.auth_code() == Some(AuthErrorCode::ProviderFailed)
+            && let Some(value) = retry_after.and_then(|raw| raw.trim().parse().ok())
+        {
+            let mut headers = reqwest::header::HeaderMap::new();
+            headers.insert(reqwest::header::RETRY_AFTER, value);
+            if let Some(delay) = agentkit_http::retry_hint(&headers)
+                && let Some(until) = tokio::time::Instant::now().checked_add(delay)
+                && let Ok(mut retries) = self.retry_after.lock()
+            {
+                retries.insert(key.to_owned(), until);
+            }
+        }
+        failure
+    }
+
     async fn interactive_token(
         &self,
         store: &KitCredentialStore,
         initial: StoredHookGrant,
         resource: &str,
-        issuer_hint: Option<&str>,
-        client_secret_ref: Option<&str>,
+        target: &AuthTarget,
     ) -> Result<StoredHookGrant, HookError> {
         if initial.credentials.has_valid_token() {
             return Ok(initial);
@@ -590,9 +670,12 @@ impl HookOAuth {
         if credentials.refresh_token.is_none() {
             return Err(interaction_required());
         }
+        let key = store.authority.identity();
+        self.check_retry(key)?;
         let deadline = tokio::time::Instant::now() + ACQUISITION_TIMEOUT;
         tokio::time::timeout_at(deadline, async {
             // A challenge cannot establish the issuer of an existing refresh token.
+            let issuer_hint = target.issuer();
             let issuer = credentials
                 .issuer
                 .as_deref()
@@ -603,8 +686,13 @@ impl HookOAuth {
             {
                 return Err(interaction_required());
             }
-            let manager = Arc::new(build_manager(resource, self.http_client.as_ref())?);
+            let manager = Arc::new(build_manager(
+                target.destination().as_str(),
+                resource,
+                self.http_client.as_ref(),
+            )?);
             let meta = discover_for_manager(&manager, issuer).await?;
+            let client_secret_ref = target.client_secret_ref();
             let external_secret = client_secret_ref.is_some();
             if let Some(reference) = client_secret_ref {
                 credentials.client_secret =
@@ -664,7 +752,7 @@ impl HookOAuth {
                     {
                         active_method = Some("client_secret_post");
                     }
-                    result => break result?,
+                    result => break result.map_err(|error| self.token_failure(key, error))?,
                 }
             }
             store.required_grant().await
@@ -677,10 +765,8 @@ impl HookOAuth {
         &self,
         cache_key: &str,
         resource: &str,
-        issuer: &str,
-        client_id: &str,
+        target: &AuthTarget,
         client_secret_ref: &str,
-        scopes: &[String],
     ) -> Result<BearerCredential, HookError> {
         tokio::time::timeout(ACQUISITION_TIMEOUT, async {
             let mut state = self.machine_slots.lock(cache_key).await;
@@ -690,15 +776,26 @@ impl HookOAuth {
                     attempt_id: current.generation.clone(),
                 });
             }
+            let issuer = target.issuer().ok_or_else(invalid_configuration)?;
+            let client_id = target.client_id().ok_or_else(invalid_configuration)?;
+            self.check_retry(cache_key)?;
             let secret = resolve_runtime_secret(client_secret_ref).await?;
-            let manager = build_manager(resource, self.http_client.as_ref())?;
+            let manager = build_manager(
+                target.destination().as_str(),
+                resource,
+                self.http_client.as_ref(),
+            )?;
             let meta = discover_for_manager(&manager, issuer).await?;
             let preferred = state
                 .preferred_method
                 .filter(|method| supports_method(&meta, method));
             let mut active_method =
                 confidential_method(&meta, preferred).map_err(|_| invalid_configuration())?;
-            let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
+            let scope_refs = target
+                .scopes()
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>();
             let creds = loop {
                 register_confidential(&manager, client_id, &secret, active_method).await?;
                 match exchange(manager.request_client_credentials_token(&scope_refs)).await {
@@ -709,7 +806,9 @@ impl HookOAuth {
                     {
                         active_method = "client_secret_post";
                     }
-                    result => break result?,
+                    result => {
+                        break result.map_err(|error| self.token_failure(cache_key, error))?;
+                    }
                 }
             };
             let token = creds.access_token.ok_or_else(provider_failed)?;
@@ -788,14 +887,7 @@ impl HookOAuth {
                     return Ok(None);
                 }
                 return self
-                    .acquire_machine_token(
-                        &key,
-                        resource,
-                        target.issuer().ok_or_else(invalid_configuration)?,
-                        target.client_id().ok_or_else(invalid_configuration)?,
-                        secret,
-                        target.scopes(),
-                    )
+                    .acquire_machine_token(&key, resource, target, secret)
                     .await
                     .map(Some);
             }
@@ -812,8 +904,21 @@ impl HookOAuth {
             if optional {
                 self.mark_known_oauth(key);
             }
-            store.reject(challenge).await?;
+            self.retire(store, challenge)?.await?;
             return Ok(None);
+        }
+        // Join admitted retirements before reading the grant. Looking up the
+        // attempt after loading would race removal of a completed retirement.
+        let pending: Vec<_> = self
+            .retirements
+            .lock()
+            .map_err(|_| provider_failed())?
+            .iter()
+            .filter(|((binding, _), _)| binding == key)
+            .map(|(_, task)| task.clone())
+            .collect();
+        for retirement in pending {
+            retirement.await?;
         }
         let grant = if optional {
             match store.load_grant().await {
@@ -838,15 +943,9 @@ impl HookOAuth {
         } else {
             store.required_grant().await?
         };
-        self.interactive_token(
-            &store,
-            grant,
-            resource,
-            target.issuer(),
-            target.client_secret_ref(),
-        )
-        .await?
-        .bearer()
+        self.interactive_token(&store, grant, resource, target)
+            .await?
+            .bearer()
     }
 }
 

@@ -283,23 +283,26 @@ pub(super) fn default_oauth_http_client() -> Result<reqwest::Client, AuthError> 
 }
 
 pub(super) fn build_manager(
-    resource_url: &str,
+    destination: &str,
+    resource: &str,
     http_client: Option<&reqwest::Client>,
 ) -> Result<AuthorizationManager, AuthError> {
     let client = match http_client {
         Some(client) => client.clone(),
         None => default_oauth_http_client()?,
     };
-    // Only a loopback resource already admitted by Kit's endpoint policy can
+    // Only a loopback destination already admitted by Kit's endpoint policy can
     // opt into the SDK's private-address mode.
-    let resource = validate_oauth_endpoint(resource_url, "OAuth resource")
+    let endpoint = validate_oauth_endpoint(destination, "hook destination")
         .map_err(AuthError::UntrustedEndpoint)?;
-    let manager = if is_loopback(&resource) {
-        AuthorizationManager::new_allowing_private_addresses(resource_url)?
+    let manager = if is_loopback(&endpoint) {
+        AuthorizationManager::new_allowing_private_addresses(destination)?
     } else {
-        AuthorizationManager::new(resource_url)?
+        AuthorizationManager::new(destination)?
     };
-    Ok(manager.with_http_client(client))
+    manager
+        .with_http_client(client)
+        .with_resource_indicator(resource)
 }
 
 pub(super) async fn discover_for_manager(

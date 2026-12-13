@@ -490,7 +490,7 @@ where
         };
 
         // The SDK's default in-memory store isolates this attempt until commit.
-        let manager = build_manager(resource, Some(&effective_http))
+        let manager = build_manager(&canonical_dest, resource, Some(&effective_http))
             .map_err(|error| format!("OAuth setup failed: {error}"))?;
 
         let explicit_client_id = configured_client_id.or(options.client_id.as_deref());

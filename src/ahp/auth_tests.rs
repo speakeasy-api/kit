@@ -66,6 +66,7 @@ struct MockOAuthState {
     token_counter: Arc<AtomicUsize>,
     token_started: Arc<tokio::sync::Notify>,
     token_response: Arc<Mutex<()>>,
+    throttle: Arc<Mutex<Option<&'static str>>>,
 }
 
 async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAuthState) {
@@ -82,6 +83,7 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
         token_counter: Arc::new(AtomicUsize::new(0)),
         token_started: Arc::default(),
         token_response: Arc::default(),
+        throttle: Arc::default(),
     };
 
     let app = Router::new()
@@ -169,6 +171,9 @@ async fn start_mock_oauth_http_server(cimd_supported: bool) -> (String, MockOAut
                 let seq = state.token_counter.fetch_add(1, Ordering::SeqCst) + 1;
                 state.token_started.notify_one();
                 let _response = state.token_response.lock().await;
+                if let Some(delay) = state.throttle.lock().await.take() {
+                    return (StatusCode::TOO_MANY_REQUESTS, [("retry-after", delay)], Json(json!({"error":"invalid_client"}))).into_response();
+                }
                 Json(json!({
                     "access_token": format!("access-token-{seq}"),
                     "token_type": "Bearer",
@@ -871,7 +876,7 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
         Arc::default(),
         Some(HttpsTestServer::client()),
     );
-    let resource = format!("{}/hooks", server.origin);
+    let resource = "urn:example:hooks:Read%2FWrite";
     let ctx = AuthContext {
         backend_id: "org.example.machine".into(),
         authentication: Some(json!({
@@ -883,7 +888,7 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
             "clientSecretRef": format!("file:{}", secret_file.display()),
             "scopes": ["hooks:write"]
         })),
-        destination: resource.clone(),
+        destination: format!("{}/hooks", server.origin),
         purpose: AuthPurpose::Event,
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
@@ -901,6 +906,10 @@ async fn client_credentials_acquires_token_without_touching_persistent_store() {
         "{token_body}"
     );
     assert!(token_body.contains("scope=hooks%3Awrite"), "{token_body}");
+    assert!(
+        url::form_urlencoded::parse(token_body.as_bytes())
+            .any(|(key, value)| key == "resource" && value == resource)
+    );
     assert!(server.last_token_auth_header.lock().await.is_some());
 
     // Subsequent call reuses cached in-memory token without hitting /token again.
@@ -1063,7 +1072,7 @@ async fn callback_support_tracks_the_complete_selected_issuer_document() {
         );
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let client = reqwest::Client::new();
-    let manager = super::build_manager(&origin, Some(&client)).unwrap();
+    let manager = super::build_manager(&origin, &origin, Some(&client)).unwrap();
     let selected = manager.discover_metadata(Some(&origin)).await.unwrap();
     assert_eq!(
         selected.authorization_response_iss_parameter_supported,
@@ -1726,6 +1735,40 @@ async fn unbound_hook_fails_closed_when_filesystem_storage_cannot_be_inspected()
 }
 
 #[tokio::test]
+async fn refresh_respects_issuer_retry_after_without_blocking_other_hooks() {
+    for delay in ["90", "Thu, 01 Jan 2099 00:00:00 GMT"] {
+        let (issuer, server) = start_mock_oauth_http_server(true).await;
+        let storage = CredentialStorage::Memory;
+        let provider = test_provider(storage.clone());
+        *server.throttle.lock().await = Some(delay);
+        for hook in ["limited", "independent"] {
+            let identity = unbound_identity(hook, &server.resource);
+            let store = KitCredentialStore::for_hook(&storage, hook, &identity);
+            store
+                .save(StoredCredentials {
+                    client_id: "worker".into(),
+                    refresh_token: Some("original".into()),
+                    issuer: Some(issuer.clone()),
+                    resource: Some(server.resource.clone()),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let ctx = unbound_event(hook, server.resource.clone());
+            if hook == "limited" {
+                for _ in 0..2 {
+                    let error = provider.credential(ctx.clone()).await.err().unwrap();
+                    assert_eq!(error.auth_code(), Some(AuthErrorCode::ProviderFailed));
+                }
+                assert_eq!(server.token_counter.load(Ordering::SeqCst), 1);
+            } else {
+                assert!(provider.credential(ctx).await.unwrap().is_some());
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn cancelled_waiter_preserves_rotation_but_logout_and_login_fence_it() {
     enum DuringRefresh {
         Cancel,
@@ -1757,7 +1800,12 @@ async fn cancelled_waiter_preserves_rotation_but_logout_and_login_fence_it() {
             .unwrap();
         let grant = store.required_grant().await.unwrap();
         let challenge = unauthorized(Some(grant.generation.clone()));
-        store.reject(&challenge).await.unwrap();
+        let ctx = unbound_event("worker", resource.clone());
+        let (gate, _, _) = store.lock_current().await.unwrap();
+        let mut retirement = provider.challenge(ctx, challenge);
+        assert!(futures_util::poll!(&mut retirement).is_pending());
+        drop(retirement);
+        drop(gate);
         let blocked = server.token_response.lock().await;
         let mut delivery = provider.credential(unbound_event("worker", resource));
         tokio::select! {

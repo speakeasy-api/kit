@@ -65,6 +65,12 @@ Kit and managing the hook. Login requires file or keychain storage. To remove
 stored grants, run `kit hooks logout org.example.policy`. Stdio, static bearer,
 and `client_credentials` hooks do not use interactive login.
 
+If your OAuth provider specifies an audience, set `resource` in the hook’s
+OAuth preset to that exact absolute URI, without a fragment. For example,
+`urn:example:hooks` is valid, and `https://hooks.example` is distinct from
+`https://hooks.example/`. Kit uses the hook URL for delivery and the configured
+HTTPS issuer for discovery. It does not contact the audience URI.
+
 ## Use server-provided subscriptions
 
 Omit a backend's `subscriptions` field to let it supply subscriptions through
