@@ -17,6 +17,8 @@ mod events;
 // a response but cannot leave a partially changed catalog or a claimed gate.
 struct PeerState {
     tools: Vec<Value>,
+    scope_required: bool,
+    reject_first_token: bool,
     fail: bool,
     gates: VecDeque<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
     modern: bool,
@@ -65,6 +67,8 @@ impl Peer {
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(PeerState {
             tools,
+            scope_required: false,
+            reject_first_token: false,
             fail: false,
             gates: VecDeque::new(),
             modern,
@@ -193,6 +197,17 @@ async fn serve(
             if let Some((release, started)) = gate {
                 let _ = started.send(());
                 let _ = release.await;
+            }
+            if std::mem::take(&mut state.lock().await.reject_first_token) {
+                return response(
+                    &mut stream,
+                    "200 OK",
+                    Some(json!({
+                        "access_token":"expired-login", "token_type":"Bearer",
+                        "refresh_token":"refresh-login", "expires_in":3600
+                    })),
+                )
+                .await;
             }
             Some(json!({"access_token":"test-login", "token_type":"Bearer", "expires_in":3600}))
         }
@@ -392,6 +407,13 @@ async fn serve(
             json!({})
         }
         "tools/list" => {
+            if state.lock().await.scope_required {
+                let challenge = format!(
+                    "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"projects.read\", resource_metadata=\"{origin}/resource-metadata\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(challenge.as_bytes()).await;
+                return;
+            }
             let (tools, fail, gate) = {
                 let mut state = state.lock().await;
                 (state.tools.clone(), state.fail, state.gates.pop_front())
@@ -758,12 +780,10 @@ fn callback(pending: &Value) -> url::Url {
     callback
 }
 
-#[tokio::test]
-async fn oauth_survives_failed_initial_discovery_and_retries_without_browser() {
+async fn sign_in(peer: &Peer) -> (tempfile::TempDir, McpRuntime, AuthTool) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("mcp.json");
-    let peer = Peer::new(vec![tool("inspect", "string")]).await;
-    peer.state.lock().await.fail = true;
+
     let config = json!({"mcpServers":{"remote":{
         "url":peer.url.replace("/mcp", "/private"),
         "auth":{"type":"oauth", "clientId":"kit-client"}
@@ -787,6 +807,39 @@ async fn oauth_survives_failed_initial_discovery_and_retries_without_browser() {
         .error_for_status()
         .unwrap();
     eventually(async || !runtime.inner.pending.lock().await.contains_key("remote")).await;
+    (directory, runtime, auth)
+}
+
+#[tokio::test]
+async fn catalog_scope_rejection_requests_browser_consent_with_the_required_scope() {
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    // Initialization rejects the first token with a plain 401. The refreshed
+    // token passes initialization but tools/list requires additional scope.
+    peer.state.lock().await.reject_first_token = true;
+    peer.state.lock().await.scope_required = true;
+    let (_directory, runtime, auth) = sign_in(&peer).await;
+    assert!(matches!(
+        runtime.inner.servers.read().await["remote"].status,
+        ServerStatus::AuthenticationRequired
+    ));
+    let retry = invoke_discovery(&auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    assert_eq!(retry["status"], "pending");
+    let url = url::Url::parse(retry["url"].as_str().unwrap()).unwrap();
+    assert!(url.query_pairs().any(|(key, value)| {
+        key == "scope"
+            && value
+                .split_whitespace()
+                .any(|scope| scope == "projects.read")
+    }));
+}
+
+#[tokio::test]
+async fn oauth_survives_failed_initial_discovery_and_retries_without_browser() {
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    peer.state.lock().await.fail = true;
+    let (_directory, runtime, auth) = sign_in(&peer).await;
     let servers = runtime.inner.servers.read().await;
     assert!(matches!(servers["remote"].status, ServerStatus::Error(_)));
     drop(servers);
