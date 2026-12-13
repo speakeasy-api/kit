@@ -6,6 +6,7 @@ use rmcp::transport::auth::{
     OAuthHttpClient, OAuthHttpClientFuture, OAuthHttpRedirectPolicy, OAuthHttpRequest,
 };
 use serde_json::{Value, json};
+use tracing::instrument::WithSubscriber;
 
 use super::*;
 

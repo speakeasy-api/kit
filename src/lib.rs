@@ -32,6 +32,7 @@ mod file_search;
 mod filesystem;
 pub mod gateway;
 mod managed_files;
+mod oauth;
 pub mod plugins;
 pub(crate) mod process_tree;
 pub mod protocols;

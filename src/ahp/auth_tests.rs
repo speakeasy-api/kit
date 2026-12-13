@@ -9,7 +9,7 @@ use std::{
 
 use agenthooksprotocol::{
     adapters::registered::{AuthChallenge, AuthContext, AuthProvider, AuthPurpose},
-    auth::{AuthErrorCode, CredentialStore, StoredCredentials},
+    auth::{AuthErrorCode, StoredCredentials},
 };
 use axum::{
     Json, Router,
@@ -30,10 +30,11 @@ use super::{
     CallbackOutcome, HookLoginOptions, HooksAuthProvider, KitCredentialStore, credential_identity,
     extract_bearer_resource_metadata_url, hook_login_with_handler, hook_logout, hook_status,
     list_hooks, map_auth_error, parse_callback_query, resolve_effective_scopes, resolve_secret_ref,
-    safe_endpoint_label, validate_as_metadata, validate_cimd_url, validate_oauth_endpoint,
-    validate_prm_resource, validate_resolved_ips,
+    safe_endpoint_label, validate_as_metadata, validate_oauth_endpoint, validate_prm_resource,
+    validate_resolved_ips,
 };
 use crate::credentials::CredentialStorage;
+use crate::oauth::browser::validate_cimd_url;
 
 const TEST_CA: &[u8] = include_bytes!("../../fixtures/workload-auth/ca.pem");
 const TEST_CERT: &[u8] = include_bytes!("../../fixtures/workload-auth/server.der");
@@ -321,6 +322,22 @@ impl HttpsTestServer {
     }
 }
 
+impl KitCredentialStore {
+    async fn save(&self, credentials: StoredCredentials) -> Result<(), String> {
+        self.claim()
+            .await?
+            .commit(super::StoredHookGrant::new(credentials, None)?)
+            .await
+    }
+    async fn load(&self) -> Result<Option<StoredCredentials>, String> {
+        Ok(self
+            .load_grant()
+            .await
+            .map_err(|e| e.to_string())?
+            .map(|grant| grant.credentials))
+    }
+}
+
 #[tokio::test]
 async fn credential_store_roundtrip_filesystem_and_memory() {
     let dir = tempfile::tempdir().unwrap();
@@ -328,7 +345,7 @@ async fn credential_store_roundtrip_filesystem_and_memory() {
         CredentialStorage::Memory,
         CredentialStorage::Filesystem(dir.path().join("creds")),
     ] {
-        let store = KitCredentialStore::new(&storage, "test-hook-identity");
+        let store = KitCredentialStore::for_hook(&storage, "test-hook", "test-hook-identity");
         assert!(store.load().await.unwrap().is_none());
 
         let creds = StoredCredentials {
@@ -344,9 +361,54 @@ async fn credential_store_roundtrip_filesystem_and_memory() {
         store.save(creds.clone()).await.unwrap();
         assert_eq!(store.load().await.unwrap(), Some(creds));
 
-        store.clear().await.unwrap();
+        super::clear_indexed_hook_identities(&storage, "test-hook", None)
+            .await
+            .unwrap();
         assert!(store.load().await.unwrap().is_none());
     }
+}
+
+#[tokio::test]
+async fn hook_grants_upgrade_on_mutation_and_reject_malformed_envelopes() {
+    let storage = CredentialStorage::Memory;
+    let store = KitCredentialStore::for_hook(&storage, "legacy-hook", "legacy-binding");
+    let credentials = StoredCredentials {
+        client_id: "legacy".into(),
+        client_secret: None,
+        access_token: Some("token".into()),
+        refresh_token: None,
+        expires_at: None,
+        scope: None,
+        issuer: None,
+        resource: None,
+    };
+    let plain = json!(credentials);
+    let wrapped = json!({"generation":"attempt", "credentials": credentials, "token_endpoint_auth_method":"client_secret_post"});
+    for old in [&plain, &wrapped] {
+        let bytes = serde_json::to_vec(old).unwrap();
+        store.entry.save(&bytes).unwrap();
+        assert_eq!(store.load().await.unwrap().as_ref(), Some(&credentials));
+        assert_eq!(*store.entry.load().unwrap().unwrap(), bytes);
+        let (_, grant) = store.active().await.unwrap();
+        if old == &wrapped {
+            assert_eq!(grant.generation, "attempt");
+            assert_eq!(
+                grant.token_endpoint_auth_method.as_deref(),
+                Some("client_secret_post")
+            );
+        }
+        let current: Value = serde_json::from_slice(&store.entry.load().unwrap().unwrap()).unwrap();
+        assert_eq!(current["state"], "active");
+        assert_eq!(current["credentials"]["credentials"], plain);
+    }
+    let mut mixed = wrapped;
+    mixed["state"] = json!("active");
+    store
+        .entry
+        .save(&serde_json::to_vec(&mixed).unwrap())
+        .unwrap();
+    assert!(store.load().await.is_err());
+    assert!(store.active().await.is_err());
 }
 
 #[tokio::test]
@@ -536,7 +598,7 @@ async fn interactive_unbound_hook_oauth_cimd_login_status_and_logout() {
             let params: BTreeMap<String, String> = parsed.query_pairs().into_owned().collect();
             assert_eq!(
                 params.get("client_id").map(String::as_str),
-                Some(crate::tools::mcp::auth::CLIENT_METADATA_URL)
+                Some(crate::oauth::browser::CLIENT_METADATA_URL)
             );
             assert_eq!(
                 params.get("code_challenge_method").map(String::as_str),
@@ -694,7 +756,7 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
         None,
     )
     .unwrap();
-    let store = KitCredentialStore::new(&storage, &identity);
+    let store = KitCredentialStore::for_hook(&storage, "org.example.refresh", &identity);
     store
         .save(StoredCredentials {
             client_id: "client-refresh".into(),
@@ -718,8 +780,16 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
         deadline: Instant::now() + std::time::Duration::from_secs(30),
     };
 
-    // Automatic refresh on expired token.
-    let cred = provider.credential(ctx.clone()).await.unwrap().unwrap();
+    // Competing sessions share one refresh while a browser upgrade is in flight.
+    let pending = store.claim().await.unwrap();
+    assert!(store.claim().await.is_err());
+    let peer = HooksAuthProvider::new(storage.clone());
+    let (first, second) = tokio::join!(
+        provider.credential(ctx.clone()),
+        peer.credential(ctx.clone())
+    );
+    let cred = first.unwrap().unwrap();
+    assert_eq!(second.unwrap().unwrap().attempt_id, cred.attempt_id);
     assert_eq!(cred.token, "access-token-1");
     assert_eq!(state.token_counter.load(Ordering::SeqCst), 1);
 
@@ -738,6 +808,16 @@ async fn expired_interactive_token_refreshes_automatically_on_credential_and_401
     assert_eq!(state.token_counter.load(Ordering::SeqCst), 2);
     let refreshed = provider.credential(ctx).await.unwrap().unwrap();
     assert_eq!(refreshed.token, "access-token-2");
+    let mut replacement = store.load().await.unwrap().unwrap();
+    replacement.access_token = Some("browser-token".into());
+    pending
+        .commit(super::StoredHookGrant::new(replacement, None).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        store.load().await.unwrap().unwrap().access_token.as_deref(),
+        Some("browser-token")
+    );
 }
 
 #[tokio::test]
@@ -1202,6 +1282,10 @@ async fn staged_login_preserves_existing_grant_on_abort_and_logout_clears_retire
     .unwrap_err();
     assert!(err.contains("user canceled"), "{err}");
 
+    assert!(store.authority.pending().await.unwrap().is_none());
+    let retry = store.claim().await.unwrap();
+    retry.abandon().await.unwrap();
+
     // Existing working grant must be completely untouched.
     let preserved = store.load().await.unwrap().unwrap();
     assert_eq!(preserved.client_id, "original-client");
@@ -1374,7 +1458,7 @@ async fn logout_invalidates_pending_first_login_and_callback_reports_failure() {
     .await;
 
     let err = result.unwrap_err();
-    assert!(err.contains("logout occurred"), "{err}");
+    assert!(err.contains("expired or was replaced"), "{err}");
 
     // Grant must NOT be saved after logout.
     let identity = credential_identity(
