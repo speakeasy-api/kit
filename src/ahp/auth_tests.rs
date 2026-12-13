@@ -1203,16 +1203,34 @@ async fn callback_support_tracks_the_complete_selected_issuer_document() {
 fn probe_uses_only_unambiguous_bearer_metadata_and_preserves_resource_query() {
     let header = "Bearer realm=hooks, resource_metadata \t= \"https://hooks.example/metadata\"";
     assert_eq!(
-        extract_bearer_resource_metadata_url(header).as_deref(),
+        extract_bearer_resource_metadata_url([header])
+            .unwrap()
+            .as_deref(),
         Some("https://hooks.example/metadata")
     );
+    let gateway = "Bearer realm=gateway";
+    let other = r#"Bearer resource_metadata="https://other.example/metadata""#;
+    for sep in [", ", "\n"] {
+        let combined = [gateway, header, header].join(sep);
+        assert_eq!(
+            extract_bearer_resource_metadata_url(combined.lines())
+                .unwrap()
+                .as_deref(),
+            Some("https://hooks.example/metadata")
+        );
+        let conflicting = [header, other].join(sep);
+        assert!(extract_bearer_resource_metadata_url(conflicting.lines()).is_err());
+    }
     for malformed in [
         r#"Bearer resource_metadata="https://hooks.example/a", RESOURCE_METADATA="https://hooks.example/b""#,
         r#"Bearer resource_metadata="https://hooks.example/a"junk"#,
         r#"Bearer resource_metadata="https://hooks.example/a"#,
-        r#"Bearer resource_metadata="https://hooks.example/a", Bearer realm=other"#,
     ] {
-        assert!(extract_bearer_resource_metadata_url(malformed).is_none());
+        assert!(
+            extract_bearer_resource_metadata_url([malformed])
+                .unwrap()
+                .is_none()
+        );
     }
     assert_eq!(
         super::query_metadata_url("https://hooks.example/path?a=b%2Fc")
@@ -1266,15 +1284,16 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
 
     // RFC 9110 WWW-Authenticate Bearer-scoped resource_metadata extraction.
     assert_eq!(
-        extract_bearer_resource_metadata_url(
+        extract_bearer_resource_metadata_url([
             r#"Basic realm="x", resource_metadata="https://evil.example/rm""#
-        ),
+        ])
+        .unwrap(),
         None
     );
     assert_eq!(
-        extract_bearer_resource_metadata_url(
+        extract_bearer_resource_metadata_url([
             r#"Basic realm="x", Bearer realm="ahp", resource_metadata="https://hooks.example/.well-known/oauth-protected-resource""#
-        )
+        ]).unwrap()
         .as_deref(),
         Some("https://hooks.example/.well-known/oauth-protected-resource")
     );

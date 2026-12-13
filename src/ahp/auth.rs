@@ -2443,37 +2443,44 @@ async fn probe_www_authenticate(
     if response.status().as_u16() != 401 {
         return Ok(None);
     }
-    Ok(response
-        .headers()
-        .get_all("www-authenticate")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .find_map(extract_bearer_resource_metadata_url))
+    extract_bearer_resource_metadata_url(
+        response
+            .headers()
+            .get_all("www-authenticate")
+            .iter()
+            .filter_map(|v| v.to_str().ok()),
+    )
 }
 
-/// The SDK challenge parser is private. Use the same strict auth-param grammar
-/// here, accepting optional whitespace around '=' and rejecting ambiguity.
-pub(crate) fn extract_bearer_resource_metadata_url(header: &str) -> Option<String> {
-    if header
-        .bytes()
-        .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
-    {
-        return None;
+/// The SDK challenge parser is private. Treat combined challenges and separate
+/// fields alike: a realm without metadata does not change the discovery URL.
+fn extract_bearer_resource_metadata_url<'a>(
+    headers: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<String>, String> {
+    let mut selected = None;
+    for header in headers {
+        if header
+            .bytes()
+            .any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+        {
+            continue;
+        }
+        for part in split_www_authenticate_challenges(header) {
+            let Some((scheme, rest)) = part.trim().split_at_checked(6) else {
+                continue;
+            };
+            if !scheme.eq_ignore_ascii_case("bearer") || !rest.starts_with([' ', '\t']) {
+                continue;
+            }
+            if let Some(url) = extract_param_value(rest, "resource_metadata") {
+                if selected.as_ref().is_some_and(|prior| prior != &url) {
+                    return Err("conflicting Bearer resource_metadata URLs".into());
+                }
+                selected = Some(url);
+            }
+        }
     }
-    let mut bearers = split_www_authenticate_challenges(header)
-        .into_iter()
-        .filter_map(|part| {
-            let challenge = part.trim();
-            let (scheme, rest) = challenge.split_at_checked(6)?;
-            (scheme.eq_ignore_ascii_case("bearer")
-                && (rest.is_empty() || rest.starts_with([' ', '\t'])))
-            .then_some(rest.trim_start())
-        });
-    let params = bearers.next()?;
-    if bearers.next().is_some() {
-        return None;
-    }
-    extract_param_value(params, "resource_metadata")
+    Ok(selected)
 }
 
 fn split_www_authenticate_challenges(header: &str) -> Vec<&str> {
