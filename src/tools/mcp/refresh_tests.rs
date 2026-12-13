@@ -17,6 +17,8 @@ mod events;
 // a response but cannot leave a partially changed catalog or a claimed gate.
 struct PeerState {
     tools: Vec<Value>,
+    scope_required: bool,
+    reject_first_token: bool,
     fail: bool,
     gates: VecDeque<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
     modern: bool,
@@ -65,6 +67,8 @@ impl Peer {
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         let state = Arc::new(Mutex::new(PeerState {
             tools,
+            scope_required: false,
+            reject_first_token: false,
             fail: false,
             gates: VecDeque::new(),
             modern,
@@ -180,7 +184,7 @@ async fn serve(
         "/.well-known/oauth-protected-resource/mcp" => Some(json!({
             "resource":format!("{origin}/mcp"), "authorization_servers":[origin]
         })),
-        "/resource-metadata" => Some(json!({
+        "/resource-metadata" | "/.well-known/oauth-protected-resource/private" => Some(json!({
             "resource":format!("{origin}/private"), "authorization_servers":[origin]
         })),
         "/.well-known/oauth-authorization-server" => Some(json!({
@@ -194,7 +198,20 @@ async fn serve(
                 let _ = started.send(());
                 let _ = release.await;
             }
-            Some(json!({"access_token":"test-login", "token_type":"Bearer", "expires_in":3600}))
+            if std::mem::take(&mut state.lock().await.reject_first_token) {
+                return response(
+                    &mut stream,
+                    "200 OK",
+                    Some(json!({
+                        "access_token":"expired-login", "token_type":"Bearer",
+                        "refresh_token":"refresh-login", "expires_in":3600, "scope":"mcp.connect"
+                    })),
+                )
+                .await;
+            }
+            Some(
+                json!({"access_token":"test-login", "token_type":"Bearer", "expires_in":3600, "scope":"mcp.connect"}),
+            )
         }
         "/private"
             if !header
@@ -392,6 +409,13 @@ async fn serve(
             json!({})
         }
         "tools/list" => {
+            if state.lock().await.scope_required {
+                let challenge = format!(
+                    "HTTP/1.1 403 Forbidden\r\nWWW-Authenticate: Bearer error=\"insufficient_scope\", scope=\"projects.read\", resource_metadata=\"{origin}/resource-metadata\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(challenge.as_bytes()).await;
+                return;
+            }
             let (tools, fail, gate) = {
                 let mut state = state.lock().await;
                 (state.tools.clone(), state.fail, state.gates.pop_front())
@@ -747,6 +771,109 @@ async fn invoke_as(tool: &dyn Tool, session: &str, input: Value) -> Result<Value
     Ok(value)
 }
 
+fn callback(pending: &Value) -> url::Url {
+    let url = url::Url::parse(pending["url"].as_str().unwrap()).unwrap();
+    let params = url.query_pairs().collect::<BTreeMap<_, _>>();
+    let mut callback = url::Url::parse(&params["redirect_uri"]).unwrap();
+    callback
+        .query_pairs_mut()
+        .append_pair("state", &params["state"])
+        .append_pair("code", "test-code");
+    callback
+}
+
+async fn sign_in(peer: &Peer) -> (tempfile::TempDir, McpRuntime, AuthTool) {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp.json");
+
+    let config = json!({"mcpServers":{"remote":{
+        "url":peer.url.replace("/mcp", "/private"),
+        "auth":{"type":"oauth", "clientId":"kit-client"}
+    }}});
+    std::fs::write(&path, config.to_string()).unwrap();
+    let runtime = connect(
+        Some(&path),
+        &[],
+        true,
+        CredentialStorage::Filesystem(directory.path().join("oauth")),
+    )
+    .await
+    .unwrap();
+    let auth = AuthTool::new(runtime.clone());
+    let pending = invoke_discovery(&auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    reqwest::get(callback(&pending))
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    eventually(async || !runtime.inner.pending.lock().await.contains_key("remote")).await;
+    (directory, runtime, auth)
+}
+
+#[tokio::test]
+async fn catalog_scope_rejection_requests_browser_consent_with_the_required_scope() {
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    // Initialization rejects the first token with a plain 401. The refreshed
+    // token passes initialization but tools/list requires additional scope.
+    peer.state.lock().await.reject_first_token = true;
+    peer.state.lock().await.scope_required = true;
+    let (_directory, runtime, auth) = sign_in(&peer).await;
+    assert!(matches!(
+        runtime.inner.servers.read().await["remote"].status,
+        ServerStatus::AuthenticationRequired
+    ));
+    assert_incremental_consent(&auth).await;
+}
+
+#[tokio::test]
+async fn catalog_consent_after_restart_preserves_stored_grant() {
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    let (directory, runtime, auth) = sign_in(&peer).await;
+    assert!(schema(&runtime, "mcp_remote_inspect").is_some());
+    drop((auth, runtime));
+
+    peer.state.lock().await.scope_required = true;
+    let path = directory.path().join("mcp.json");
+    let storage = CredentialStorage::Filesystem(directory.path().join("oauth"));
+    let restarted = connect(Some(&path), &[], true, storage).await.unwrap();
+    assert_incremental_consent(&AuthTool::new(restarted)).await;
+}
+
+async fn assert_incremental_consent(auth: &AuthTool) {
+    let retry = invoke_discovery(auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    assert_eq!(retry["status"], "pending");
+    let url = url::Url::parse(retry["url"].as_str().unwrap()).unwrap();
+    let params = url.query_pairs().collect::<BTreeMap<_, _>>();
+    let scopes = params["scope"].split_whitespace().collect::<BTreeSet<_>>();
+    assert!(scopes.contains("mcp.connect"));
+    assert!(scopes.contains("projects.read"));
+}
+
+#[tokio::test]
+async fn oauth_survives_failed_initial_discovery_and_retries_without_browser() {
+    let peer = Peer::new(vec![tool("inspect", "string")]).await;
+    peer.state.lock().await.fail = true;
+    let (_directory, runtime, auth) = sign_in(&peer).await;
+    let servers = runtime.inner.servers.read().await;
+    assert!(matches!(servers["remote"].status, ServerStatus::Error(_)));
+    drop(servers);
+    let owner = runtime.inner.oauth_sessions.lock().await["remote"].clone();
+    peer.state.lock().await.fail = false;
+    let retry = invoke_discovery(&auth, json!({"name":"remote"}))
+        .await
+        .unwrap();
+    assert_eq!(retry["status"], "authenticated");
+    assert!(Arc::ptr_eq(
+        &owner,
+        &runtime.inner.oauth_sessions.lock().await["remote"]
+    ));
+    assert!(schema(&runtime, "mcp_remote_inspect").is_some());
+}
+
 #[tokio::test]
 async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
     let directory = tempfile::tempdir().unwrap();
@@ -762,16 +889,6 @@ async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
         .await
         .unwrap();
     let auth = AuthTool::new(runtime.clone());
-    let callback = |pending: &Value| {
-        let url = url::Url::parse(pending["url"].as_str().unwrap()).unwrap();
-        let params = url.query_pairs().collect::<BTreeMap<_, _>>();
-        let mut callback = url::Url::parse(&params["redirect_uri"]).unwrap();
-        callback
-            .query_pairs_mut()
-            .append_pair("state", &params["state"])
-            .append_pair("code", "test-code");
-        callback
-    };
     let login = async |name: &str, action: &str| {
         let pending = invoke_discovery(&auth, json!({"name":name,"action":action}))
             .await
@@ -1053,7 +1170,7 @@ async fn peer_login(peer: &Peer, token: &str) -> credentials::Lease {
         ))
         .await
         .unwrap();
-    claim.0.clone()
+    claim.lease.clone()
 }
 
 #[tokio::test]
@@ -1424,7 +1541,8 @@ async fn mcp_skill_inventory_filters_out_old_oauth_transport_epochs() {
         )
         .await
         .unwrap()
-        .complete();
+        .complete()
+        .unwrap();
     assert!(skill_names(&runtime).is_empty());
     release.send(()).unwrap();
     eventually(async || skill_names(&runtime).len() == 2).await;

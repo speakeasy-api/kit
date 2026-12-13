@@ -210,6 +210,7 @@ struct ServerRecord {
     catalog_stale: bool,
     catalog_error: Option<String>,
     subscription: Option<Value>,
+    discovery_challenges: Option<admission::Challenges>,
     attempted_login: Option<credentials::Lease>,
     status: ServerStatus,
 }
@@ -511,6 +512,38 @@ impl Drop for BackendPublication<'_> {
             self.healthy.store(false, Ordering::Release);
         }
         // Any still-owned manager guard unlocks only after this terminal fence.
+    }
+}
+
+// The SDK retains applied credentials even if the subsequent catalog fetch
+// fails. Publish the same OAuth owner so an explicit retry can reconnect.
+struct AppliedCredentials<'a> {
+    publication: BackendPublication<'a>,
+    connection: Result<(), McpError>,
+}
+
+impl AppliedCredentials<'_> {
+    fn challenge(&self) -> Option<&AuthRequest> {
+        match &self.connection {
+            Err(McpError::AuthRequired(request)) => Some(request),
+            _ => None,
+        }
+    }
+
+    fn status(&self) -> ServerStatus {
+        match &self.connection {
+            Ok(()) => ServerStatus::Connected,
+            Err(McpError::AuthRequired(_)) => ServerStatus::AuthenticationRequired,
+            Err(error) => ServerStatus::Error(format!(
+                "could not connect authenticated MCP server: {error}"
+            )),
+        }
+    }
+
+    fn complete(self) -> Result<(), String> {
+        self.publication.complete();
+        self.connection
+            .map_err(|error| format!("could not connect authenticated MCP server: {error}"))
     }
 }
 
@@ -1350,6 +1383,7 @@ fn prepare_server(
                     catalog_stale: false,
                     catalog_error: None,
                     subscription: None,
+                    discovery_challenges: None,
                     attempted_login: None,
                     status: ServerStatus::Uninitialized,
                 },
@@ -1400,6 +1434,7 @@ fn prepare_server(
                     catalog_stale: false,
                     catalog_error: None,
                     subscription: None,
+                    discovery_challenges: None,
                     attempted_login: None,
                     status: ServerStatus::Uninitialized,
                 },
@@ -1687,6 +1722,7 @@ fn prepare_plugin_server(
             catalog_stale: false,
             catalog_error: None,
             subscription: None,
+            discovery_challenges: None,
             attempted_login: None,
             status: ServerStatus::Uninitialized,
         },
@@ -2882,6 +2918,12 @@ impl McpRuntime {
         }
 
         let mut publication = self.begin_backend_publication().await?;
+        let mut discovery = records
+            .iter()
+            .filter_map(|(name, record)| {
+                Some((name.clone(), record.discovery_challenges.as_ref()?.listen()))
+            })
+            .collect::<BTreeMap<_, _>>();
         let settled = {
             let manager = publication.backend()?;
             let mut to_connect = Vec::new();
@@ -2927,7 +2969,8 @@ impl McpRuntime {
             let Some((_, record)) = records.iter().find(|(current, _)| current == &name) else {
                 continue;
             };
-            let outcome = match failure.error {
+            let error = admission::discovery_error(&name, failure.error, discovery.get_mut(&name));
+            let outcome = match error {
                 McpError::AuthRequired(_) if record.static_authorization => (
                     ServerStatus::Error(format!(
                         "MCP server {name} rejected its configured static authorization"
@@ -3180,6 +3223,10 @@ impl McpRuntime {
                     .await
                     .map_err(ToolError::Unavailable)?;
                 let manager = publication.backend().map_err(ToolError::Unavailable)?;
+                let mut discovery = record
+                    .discovery_challenges
+                    .as_ref()
+                    .map(admission::Challenges::listen);
                 let connected = if manager.connected_server(&McpServerId::new(name)).is_some() {
                     Ok(())
                 } else {
@@ -3187,6 +3234,9 @@ impl McpRuntime {
                         .connect_server(&McpServerId::new(name))
                         .await
                         .map(|_| ())
+                        .map_err(|error| {
+                            admission::discovery_error(name, error, discovery.as_mut())
+                        })
                 };
                 publication.release_backend();
                 match connected {
@@ -3233,16 +3283,6 @@ impl McpRuntime {
         )
         .await
         .map_err(ToolError::Unavailable)?;
-        let required_scope = request
-            .challenge
-            .get("required_scope")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let www_authenticate = request
-            .challenge
-            .get("www_authenticate")
-            .and_then(Value::as_str)
-            .map(str::to_string);
         let oauth_session = if action == AuthAction::Reauthenticate
             || challenge_requires_interactive_authorization(&request.challenge)
         {
@@ -3283,22 +3323,28 @@ impl McpRuntime {
             ),
             None => None,
         };
-        if let Some(Ok(publication)) = applied {
+        if let Some(Ok(applied)) = applied {
+            let challenge = applied.challenge().cloned();
             self.commit_auth_state(
                 name,
                 &record.fingerprint,
                 expected_owner.as_ref(),
-                Some(None),
-                ServerStatus::Connected,
+                Some(challenge.clone()),
+                applied.status(),
                 None,
             )
             .await
             .map_err(ToolError::Unavailable)?;
-            publication.complete();
-            return Ok(Value::Object(Map::from_iter([
-                ("server".into(), Value::from(name.to_owned())),
-                ("status".into(), Value::from("authenticated")),
-            ])));
+            if let Some(challenge) = challenge {
+                applied.publication.complete();
+                request = challenge;
+            } else {
+                applied.complete().map_err(ToolError::Unavailable)?;
+                return Ok(Value::Object(Map::from_iter([
+                    ("server".into(), Value::from(name.to_owned())),
+                    ("status".into(), Value::from("authenticated")),
+                ])));
+            }
         }
         self.ensure_healthy().map_err(ToolError::Unavailable)?;
         if let Some(owner) = &expected_owner {
@@ -3324,11 +3370,20 @@ impl McpRuntime {
                 credentials::Claim::Owned(lease) => lease,
             },
         };
+        let required_scope = request
+            .challenge
+            .get("required_scope")
+            .and_then(Value::as_str);
+        let www_authenticate = request
+            .challenge
+            .get("www_authenticate")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let pending = auth::begin(
             resource_url,
             &oauth,
             claim,
-            required_scope.as_deref(),
+            required_scope,
             www_authenticate.as_deref(),
         )
         .await
@@ -3358,7 +3413,7 @@ impl McpRuntime {
     ) -> Result<Value, ToolError> {
         let expected = self.inner.oauth_sessions.lock().await.get(&name).cloned();
         let identity = Arc::new(AuthFlowState::new());
-        let login = pending.claim.0.clone();
+        let login = pending.claim.lease.clone();
         let remaining = login.remaining().await.map_err(ToolError::Unavailable)?;
         let url = pending.url.clone();
         let response = Value::Object(Map::from_iter([
@@ -3475,7 +3530,7 @@ impl McpRuntime {
             }
             let completed = async {
                 let (token, manager, lease) = finished?;
-                let publication = self
+                let applied = self
                     .apply_credentials(
                         &server,
                         request,
@@ -3484,7 +3539,7 @@ impl McpRuntime {
                     .await?;
                 let mut session = OAuthSession::new(manager, token);
                 session.login = Some(lease);
-                Ok::<_, String>((Arc::new(session), publication))
+                Ok::<_, String>((Arc::new(session), applied))
             }
             .await;
             let mut challenges = self.inner.challenges.lock().await;
@@ -3513,14 +3568,17 @@ impl McpRuntime {
             let mut next_registrations = registrations.clone();
             let mut next_sessions = sessions.clone();
             next_registrations.remove(&server);
-            if let Ok((session, _)) = &completed {
-                next_challenges.remove(&server);
+            if let Ok((session, applied)) = &completed {
+                if let Some(challenge) = applied.challenge() {
+                    next_challenges.insert(server.clone(), challenge.clone());
+                } else {
+                    next_challenges.remove(&server);
+                }
                 next_sessions.insert(server.clone(), Arc::clone(session));
             }
-            let status = if completed.is_ok() {
-                ServerStatus::Connected
-            } else {
-                ServerStatus::AuthenticationRequired
+            let status = match &completed {
+                Ok((_, applied)) => applied.status(),
+                Err(_) => ServerStatus::AuthenticationRequired,
             };
             if completed.is_ok()
                 && let Some(owner) = &expected
@@ -3553,10 +3611,7 @@ impl McpRuntime {
             drop(retired);
             self.retire_event_server(&server);
             Ok(match completed {
-                Ok((_, publication)) => {
-                    publication.complete();
-                    Ok(())
-                }
+                Ok((_, applied)) => applied.complete(),
                 Err(error) => Err(error),
             })
         }
@@ -3590,35 +3645,41 @@ impl McpRuntime {
         server: &str,
         request: AuthRequest,
         token: String,
-    ) -> Result<BackendPublication<'_>, String> {
+    ) -> Result<AppliedCredentials<'_>, String> {
         let mut credentials = MetadataMap::new();
         credentials.insert("access_token".into(), Value::String(token));
+        let mut discovery = self
+            .inner
+            .servers
+            .read()
+            .await
+            .get(server)
+            .and_then(|record| record.discovery_challenges.as_ref())
+            .map(admission::Challenges::listen);
         let mut publication = self.begin_backend_publication().await?;
-        let result = async {
-            let manager = publication.backend()?;
-            manager
-                .resolve_auth(AuthResolution::provided(request, credentials))
-                .await
-                .map_err(|error| format!("could not apply MCP credentials: {error}"))?;
-            let id = McpServerId::new(server);
-            if manager.connected_server(&id).is_none() {
-                manager.connect_server(&id).await.map_err(|error| {
-                    format!("could not connect authenticated MCP server: {error}")
-                })?;
-            }
+        let manager = publication.backend()?;
+        if let Err(error) = manager
+            .resolve_auth(AuthResolution::provided(request, credentials))
+            .await
+        {
+            publication.complete();
+            return Err(format!("could not apply MCP credentials: {error}"));
+        }
+        let id = McpServerId::new(server);
+        let connection = if manager.connected_server(&id).is_some() {
             Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => {
-                publication.release_backend();
-                Ok(publication)
-            }
-            Err(error) => {
-                publication.complete();
-                Err(error)
-            }
-        }
+        } else {
+            manager
+                .connect_server(&id)
+                .await
+                .map(|_| ())
+                .map_err(|error| admission::discovery_error(server, error, discovery.as_mut()))
+        };
+        publication.release_backend();
+        Ok(AppliedCredentials {
+            publication,
+            connection,
+        })
     }
 
     async fn commit_auth_state(
@@ -5190,6 +5251,7 @@ mod tests {
             catalog_stale: false,
             catalog_error: None,
             subscription: None,
+            discovery_challenges: None,
             attempted_login: None,
             status: ServerStatus::Connected,
         }
@@ -7403,6 +7465,7 @@ mod tests {
             catalog_stale: false,
             catalog_error: None,
             subscription: None,
+            discovery_challenges: None,
             attempted_login: None,
             status,
         }

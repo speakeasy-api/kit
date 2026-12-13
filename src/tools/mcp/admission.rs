@@ -16,6 +16,34 @@ use rmcp::transport::streamable_http_client::{
 };
 
 use super::credentials::{Authority, Lease};
+use super::{McpError, MetadataMap, connect_auth_request};
+use tokio::sync::broadcast;
+
+// agentkit-mcp 0.13 flattens HTTP challenges during catalog listing into
+// Transport errors. Subscribe only for the duration of a connection attempt.
+#[derive(Clone)]
+pub(super) struct Challenges(broadcast::Sender<MetadataMap>);
+
+impl Challenges {
+    pub(super) fn listen(&self) -> broadcast::Receiver<MetadataMap> {
+        self.0.subscribe()
+    }
+}
+
+pub(super) fn discovery_error(
+    server: &str,
+    error: McpError,
+    receiver: Option<&mut broadcast::Receiver<MetadataMap>>,
+) -> McpError {
+    if matches!(error, McpError::Transport(_))
+        && let Some(challenge) = receiver.and_then(|rx| rx.try_recv().ok())
+    {
+        let mut request = connect_auth_request(server);
+        request.challenge = challenge;
+        return McpError::AuthRequired(Box::new(request));
+    }
+    error
+}
 
 const PREFIX: &str = "kit-login:";
 type Error = StreamableHttpError<reqwest::Error>;
@@ -44,14 +72,19 @@ pub(super) fn bearer(lease: Option<&Lease>, token: String) -> String {
 pub(super) fn install(
     config: &mut StreamableHttpTransportConfig,
     authority: Authority,
-) -> Result<(), String> {
+) -> Result<Challenges, String> {
     let http = reqwest::Client::builder()
         .pool_max_idle_per_host(0)
         .redirect(rmcp_redirects())
         .build()
         .map_err(|error| format!("could not build the MCP HTTP client: {error}"))?;
-    config.http_client = Some(Arc::new(Client { http, authority }));
-    Ok(())
+    let challenges = Challenges(broadcast::channel(4).0);
+    config.http_client = Some(Arc::new(Client {
+        http,
+        authority,
+        challenges: challenges.clone(),
+    }));
+    Ok(challenges)
 }
 
 // Match rmcp 3.9.0's default reqwest client. A custom transport otherwise
@@ -85,6 +118,7 @@ fn rmcp_redirects() -> Policy {
 }
 
 struct Client {
+    challenges: Challenges,
     http: reqwest::Client,
     authority: Authority,
 }
@@ -121,9 +155,27 @@ impl McpHttpClient for Client {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, Error> {
         let bearer = self.admit(auth_header).await?;
-        self.http
+        let result = self
+            .http
             .post_message(uri, message, session_id, bearer, custom_headers)
-            .await
+            .await;
+        if let Err(error) = &result {
+            let mut challenge = MetadataMap::new();
+            let header = match error {
+                Error::AuthRequired(error) => &error.www_authenticate_header,
+                Error::InsufficientScope(error) => {
+                    challenge.insert("insufficient_scope".into(), true.into());
+                    if let Some(scope) = &error.required_scope {
+                        challenge.insert("required_scope".into(), scope.clone().into());
+                    }
+                    &error.www_authenticate_header
+                }
+                _ => return result,
+            };
+            challenge.insert("www_authenticate".into(), header.clone().into());
+            let _ = self.challenges.0.send(challenge);
+        }
+        result
     }
 
     async fn delete_session(
@@ -177,14 +229,14 @@ mod tests {
     use tokio::net::TcpListener;
 
     async fn complete_login(authority: &Authority, token: &str) -> Lease {
-        let Claim::Owned(lease) = authority
+        let Claim::Owned(claim) = authority
             .claim(crate::tools::mcp::credentials::Intent::Replace)
             .await
             .unwrap()
         else {
             panic!("expected to own the login claim");
         };
-        lease
+        claim
             .commit(StoredCredentials::new(
                 "client".into(),
                 Some(
@@ -199,7 +251,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        lease.0.clone()
+        claim.lease.clone()
     }
 
     #[tokio::test]

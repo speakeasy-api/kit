@@ -84,12 +84,15 @@ pub(super) enum Intent<'a> {
 // The worker owns this claim from admission through callback publication.
 // Cancellation can release only its own pending generation. Expiry covers
 // process exit or runtime shutdown when cleanup cannot run.
-pub(super) struct BrowserClaim(pub Lease);
+pub(super) struct BrowserClaim {
+    pub lease: Lease,
+    pub granted_scopes: Vec<String>,
+}
 
 impl Drop for BrowserClaim {
     fn drop(&mut self) {
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let lease = self.0.clone();
+            let lease = self.lease.clone();
             runtime.spawn(async move {
                 let _ = lease.abandon().await;
             });
@@ -101,7 +104,7 @@ impl std::ops::Deref for BrowserClaim {
     type Target = Lease;
 
     fn deref(&self) -> &Lease {
-        &self.0
+        &self.lease
     }
 }
 
@@ -170,11 +173,22 @@ impl Authority {
             let expires_at_ms = now.saturating_add(super::auth::FLOW_TIMEOUT.as_secs() * 1_000);
             // Return the guard from the blocking task itself: if the waiter
             // goes away during the write, dropping its result releases the claim.
-            let claim = BrowserClaim(Lease {
-                authority: Arc::new(authority.clone()),
-                generation,
-            });
-            if let Record::Active { upgrade, .. } = &mut current {
+            let mut claim = BrowserClaim {
+                lease: Lease {
+                    authority: Arc::new(authority.clone()),
+                    generation,
+                },
+                granted_scopes: Vec::new(),
+            };
+            if let Record::Active {
+                credentials,
+                upgrade,
+                ..
+            } = &mut current
+            {
+                // Snapshot the grant under the same generation check as the upgrade.
+                // A restored rmcp manager may not have loaded its in-memory scopes.
+                claim.granted_scopes.clone_from(&credentials.granted_scopes);
                 *upgrade = Some(PendingUpgrade {
                     generation: claim.generation.clone(),
                     expires_at_ms,

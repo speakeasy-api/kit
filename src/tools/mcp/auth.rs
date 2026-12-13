@@ -153,7 +153,13 @@ pub(super) async fn begin(
         .map_err(|error| format!("OAuth discovery failed: {error}"))?;
     manager.set_metadata(metadata.metadata);
     let defaults = config.scopes.iter().map(String::as_str).collect::<Vec<_>>();
-    let scopes = manager.select_scopes(required_scope, &defaults);
+    // The fresh manager has no previous grant. Include it in the scope union
+    // instead of passing it as defaults, which challenges override.
+    let mut requested = claim.granted_scopes.clone();
+    if let Some(scope) = required_scope {
+        requested.push(scope.to_owned());
+    }
+    let scopes = manager.select_scopes(Some(&requested.join(" ")), &defaults);
     let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -296,7 +302,7 @@ pub(super) async fn finish(
     )
     .await
     .map_err(|_| "OAuth callback timed out".to_string())??;
-    let lease = pending.claim.0.clone();
+    let lease = pending.claim.lease.clone();
     let result = async {
         let token = pending
             .session
