@@ -3370,11 +3370,21 @@ impl McpRuntime {
                 credentials::Claim::Owned(lease) => lease,
             },
         };
-        let required_scope = request
+        // auth::begin stages consent in a fresh manager. Carry the active
+        // grant into its scope selection so a catalog upgrade also retains
+        // the scopes required to initialize the connection.
+        let mut scopes = match &expected_owner {
+            Some(owner) => owner.manager.lock().await.get_current_scopes().await,
+            None => Vec::new(),
+        };
+        if let Some(scope) = request
             .challenge
             .get("required_scope")
             .and_then(Value::as_str)
-            .map(str::to_string);
+        {
+            scopes.push(scope.to_owned());
+        }
+        let required_scope = (!scopes.is_empty()).then(|| scopes.join(" "));
         let www_authenticate = request
             .challenge
             .get("www_authenticate")

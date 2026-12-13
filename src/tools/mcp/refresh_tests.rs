@@ -204,7 +204,7 @@ async fn serve(
                     "200 OK",
                     Some(json!({
                         "access_token":"expired-login", "token_type":"Bearer",
-                        "refresh_token":"refresh-login", "expires_in":3600
+                        "refresh_token":"refresh-login", "expires_in":3600, "scope":"mcp.connect"
                     })),
                 )
                 .await;
@@ -827,12 +827,10 @@ async fn catalog_scope_rejection_requests_browser_consent_with_the_required_scop
         .unwrap();
     assert_eq!(retry["status"], "pending");
     let url = url::Url::parse(retry["url"].as_str().unwrap()).unwrap();
-    assert!(url.query_pairs().any(|(key, value)| {
-        key == "scope"
-            && value
-                .split_whitespace()
-                .any(|scope| scope == "projects.read")
-    }));
+    let params = url.query_pairs().collect::<BTreeMap<_, _>>();
+    let scopes = params["scope"].split_whitespace().collect::<BTreeSet<_>>();
+    assert!(scopes.contains("mcp.connect"));
+    assert!(scopes.contains("projects.read"));
 }
 
 #[tokio::test]
