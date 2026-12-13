@@ -15,7 +15,7 @@ use agenthooksprotocol::{
     },
     auth::{
         AuthBinding, AuthError, AuthErrorCode, AuthProviders, AuthTarget, AuthorizationManager,
-        AuthorizationMetadata, BearerAuth, ClientMetadata, InMemoryCredentialStore, OAuthFlow,
+        AuthorizationMetadata, BearerAuth, ClientMetadata, OAuthFlow, RefreshTask,
         StoredCredentials,
     },
     client::{HookError, LocalFuture},
@@ -116,10 +116,7 @@ impl KitCredentialStore {
     }
 
     async fn required_grant(&self) -> Result<StoredHookGrant, HookError> {
-        self.load_grant()
-            .await
-            .map_err(map_auth_error)?
-            .ok_or_else(interaction_required)
+        self.load_grant().await?.ok_or_else(interaction_required)
     }
 
     // Exchange ownership always precedes storage operations, never the reverse.
@@ -158,7 +155,12 @@ impl KitCredentialStore {
         current.credentials.access_token = None;
         current.credentials.expires_at = None;
         current.generation = new_generation().map_err(|_| provider_failed())?;
-        if !lease.rotate(current).await.map_err(|_| provider_failed())? || !renewable {
+        if !lease
+            .rotate(current, None)
+            .await
+            .map_err(|_| provider_failed())?
+            || !renewable
+        {
             return Err(interaction_required());
         }
         Ok(())
@@ -466,44 +468,8 @@ fn confidential_method(
         })
 }
 
-// agenthooksprotocol 0.16 erases HTTP status and headers. Only a known OAuth
-// rejection is definitive; let transport failures and unknown provider codes
-// follow discovery backoff. Never search the error description for codes.
-fn map_auth_error(error: AuthError) -> HookError {
-    if matches!(
-        &error,
-        AuthError::TokenExchangeFailed(_) | AuthError::TokenRefreshFailed(_)
-    ) && !matches!(
-        token_error_code(&error),
-        Some(
-            "invalid_request"
-                | "invalid_client"
-                | "invalid_grant"
-                | "unauthorized_client"
-                | "unsupported_grant_type"
-                | "invalid_scope"
-                | "invalid_target"
-                | "access_denied"
-        )
-    ) {
-        return HookError::authentication(AuthErrorCode::ProviderFailed);
-    }
-    HookError::from(error)
-}
-
-fn token_error_code(error: &AuthError) -> Option<&str> {
-    let (AuthError::TokenExchangeFailed(message) | AuthError::TokenRefreshFailed(message)) = error
-    else {
-        return None;
-    };
-    // oauth2 5.0 renders StandardErrorResponse as `code[: description][ (see uri)]`.
-    let response = message.strip_prefix("Server returned error response: ")?;
-    let code = response.split_once(": ").map_or(response, |(code, _)| code);
-    Some(code.split_once(" (see ").map_or(code, |(code, _)| code))
-}
-
 fn is_invalid_client_error(error: &AuthError) -> bool {
-    token_error_code(error) == Some("invalid_client")
+    matches!(error, AuthError::TokenEndpoint { status: 400 | 401, error: Some(code), .. } if code == "invalid_client")
 }
 
 // A secret manager may mount an absolute file after initial configuration.
@@ -547,6 +513,7 @@ pub(super) fn providers(
         preparations,
         http_client,
         machine_slots: Sessions::default(),
+        refreshes: Mutex::default(),
         known_oauth_bindings: Mutex::default(),
     });
     AuthProviders::builder()
@@ -564,116 +531,11 @@ fn www_authenticate(challenge: &AuthChallenge) -> Option<&str> {
         .map(|(_, v)| v.as_str())
 }
 
-/// Acquire the binding gate before any storage lock. The SDK owns delivery
-/// cancellation: network I/O stays in its future, never a detached task.
-async fn interactive_token(
-    store: &KitCredentialStore,
-    initial: StoredHookGrant,
-    resource: &str,
-    issuer_hint: Option<&str>,
-    client_secret_ref: Option<&str>,
-    http_client: Option<&reqwest::Client>,
-) -> Result<StoredHookGrant, HookError> {
-    if initial.credentials.has_valid_token() {
-        return Ok(initial);
-    }
-    let (_gate, lease, current) = store.lock_current().await?;
-    if current.credentials.has_valid_token() {
-        return Ok(current);
-    }
-    if current.credentials.refresh_token.is_none() {
-        return Err(interaction_required());
-    }
-    let grant = tokio::time::timeout(
-        ACQUISITION_TIMEOUT,
-        exchange_grant(
-            current,
-            resource,
-            issuer_hint,
-            client_secret_ref,
-            http_client,
-        ),
-    )
-    .await
-    .map_err(|_| provider_failed())??;
-    if !lease
-        .rotate(grant.clone())
-        .await
-        .map_err(|_| provider_failed())?
-    {
-        return Err(interaction_required());
-    }
-    Ok(grant)
-}
-
 fn provider_failed() -> HookError {
     HookError::authentication(AuthErrorCode::ProviderFailed)
 }
 fn interaction_required() -> HookError {
     HookError::authentication(AuthErrorCode::InteractionRequired)
-}
-
-async fn exchange_grant(
-    current: StoredHookGrant,
-    resource: &str,
-    issuer_hint: Option<&str>,
-    client_secret_ref: Option<&str>,
-    http_client: Option<&reqwest::Client>,
-) -> Result<StoredHookGrant, HookError> {
-    // A challenge cannot establish the issuer of an existing refresh token.
-    let issuer = current
-        .credentials
-        .issuer
-        .as_deref()
-        .or(issuer_hint)
-        .ok_or_else(interaction_required)?;
-    if issuer_hint.is_some_and(|pin| pin.trim_end_matches('/') != issuer.trim_end_matches('/')) {
-        return Err(interaction_required());
-    }
-    let manager = build_manager(resource, http_client).map_err(map_auth_error)?;
-    let discovered_meta = discover_for_manager(&manager, issuer).await?;
-    let mut credentials = current.credentials;
-    if let Some(reference) = client_secret_ref {
-        credentials.client_secret = Some(resolve_runtime_secret(reference).await?.to_string());
-    }
-    let client_id = credentials.client_id.clone();
-    let secret = credentials.client_secret.clone();
-    let manager = manager.with_credential_store(Arc::new(
-        InMemoryCredentialStore::with_credentials(credentials),
-    ));
-    let mut active_method = if secret.is_some() {
-        Some(
-            confidential_method(
-                &discovered_meta,
-                current.token_endpoint_auth_method.as_deref(),
-            )
-            .map_err(|_| invalid_configuration())?,
-        )
-    } else {
-        None
-    };
-    let mut refreshed = loop {
-        if let (Some(method), Some(secret)) = (active_method, &secret) {
-            register_confidential(&manager, &client_id, secret, method).await?;
-        }
-        match manager.refresh_token().await {
-            Err(error)
-                if active_method == Some("client_secret_basic")
-                    && is_invalid_client_error(&error)
-                    && supports_method(&discovered_meta, "client_secret_post") =>
-            {
-                active_method = Some("client_secret_post");
-            }
-            result => break result.map_err(map_auth_error)?,
-        }
-    };
-    let succeeded_auth_method = active_method
-        .map(str::to_owned)
-        .or(current.token_endpoint_auth_method);
-    if client_secret_ref.is_some() {
-        refreshed.client_secret = None;
-    }
-    StoredHookGrant::new(refreshed, succeeded_auth_method).map_err(|_| provider_failed())
 }
 
 // Supplying an explicit client ID updates the SDK's in-memory registration.
@@ -690,8 +552,7 @@ async fn register_confidential(
             token_endpoint_auth_method: Some(method.to_owned()),
             ..ClientMetadata::default()
         })
-        .await
-        .map_err(map_auth_error)?;
+        .await?;
     Ok(())
 }
 
@@ -701,12 +562,117 @@ struct HookOAuth {
     preparations: Arc<Preparations>,
     http_client: Option<reqwest::Client>,
     machine_slots: Sessions,
+    // One SDK owner per binding for the lifetime of the host provider. The
+    // exchange gate serializes replacement, including across providers.
+    refreshes: Mutex<HashMap<String, Arc<RefreshTask>>>,
     // Once a grant or challenge was observed, a failed read cannot opt a hook
     // back into anonymous delivery. Never hold this lock over storage or I/O.
     known_oauth_bindings: Mutex<HashSet<String>>,
 }
 
 impl HookOAuth {
+    async fn interactive_token(
+        &self,
+        store: &KitCredentialStore,
+        initial: StoredHookGrant,
+        resource: &str,
+        issuer_hint: Option<&str>,
+        client_secret_ref: Option<&str>,
+    ) -> Result<StoredHookGrant, HookError> {
+        if initial.credentials.has_valid_token() {
+            return Ok(initial);
+        }
+        let (gate, lease, current) = store.lock_current().await?;
+        if current.credentials.has_valid_token() {
+            return Ok(current);
+        }
+        let mut credentials = current.credentials;
+        if credentials.refresh_token.is_none() {
+            return Err(interaction_required());
+        }
+        let deadline = tokio::time::Instant::now() + ACQUISITION_TIMEOUT;
+        tokio::time::timeout_at(deadline, async {
+            // A challenge cannot establish the issuer of an existing refresh token.
+            let issuer = credentials
+                .issuer
+                .as_deref()
+                .or(issuer_hint)
+                .ok_or_else(interaction_required)?;
+            if issuer_hint
+                .is_some_and(|pin| pin.trim_end_matches('/') != issuer.trim_end_matches('/'))
+            {
+                return Err(interaction_required());
+            }
+            let manager = Arc::new(build_manager(resource, self.http_client.as_ref())?);
+            let meta = discover_for_manager(&manager, issuer).await?;
+            let external_secret = client_secret_ref.is_some();
+            if let Some(reference) = client_secret_ref {
+                credentials.client_secret =
+                    Some(resolve_runtime_secret(reference).await?.to_string());
+            }
+            let mut active_method = if credentials.client_secret.is_some() {
+                Some(
+                    confidential_method(&meta, current.token_endpoint_auth_method.as_deref())
+                        .map_err(|_| invalid_configuration())?,
+                )
+            } else {
+                None
+            };
+            // The waiter retains the gate across fallback; the SDK task retains
+            // it through publication even if the delivery is cancelled.
+            let gate = Arc::new(gate);
+            loop {
+                if let (Some(method), Some(secret)) = (active_method, &credentials.client_secret) {
+                    register_confidential(&manager, &credentials.client_id, secret, method).await?;
+                }
+                let method = active_method
+                    .map(str::to_owned)
+                    .or_else(|| current.token_endpoint_auth_method.clone());
+                let publish_gate = gate.clone();
+                let lease = lease.clone();
+                let task = Arc::new(manager.start_refresh(
+                    credentials.clone(),
+                    deadline,
+                    move |mut refreshed| async move {
+                        let _gate = publish_gate;
+                        if external_secret {
+                            refreshed.client_secret = None;
+                        }
+                        let grant = StoredHookGrant::new(refreshed, method)
+                            .map_err(AuthError::CredentialStore)?;
+                        if !lease
+                            .rotate(grant, Some(deadline))
+                            .await
+                            .map_err(AuthError::CredentialStore)?
+                        {
+                            return Err(AuthError::NotAuthorized);
+                        }
+                        Ok(())
+                    },
+                ));
+                let previous = self
+                    .refreshes
+                    .lock()
+                    .map_err(|_| provider_failed())?
+                    .insert(store.authority.identity().to_owned(), task.clone());
+                drop(previous);
+                match task.wait().await {
+                    Err(error)
+                        if active_method == Some("client_secret_basic")
+                            && is_invalid_client_error(&error)
+                            && supports_method(&meta, "client_secret_post") =>
+                    {
+                        active_method = Some("client_secret_post");
+                    }
+                    result => break result?,
+                }
+            }
+            store.required_grant().await
+        })
+        .await
+        .map_err(|_| provider_failed())?
+    }
+
     async fn acquire_machine_token(
         &self,
         cache_key: &str,
@@ -725,37 +691,25 @@ impl HookOAuth {
                 });
             }
             let secret = resolve_runtime_secret(client_secret_ref).await?;
-            let mut active_method = state.preferred_method.unwrap_or("client_secret_basic");
-            let mut switched = false;
+            let manager = build_manager(resource, self.http_client.as_ref())?;
+            let meta = discover_for_manager(&manager, issuer).await?;
+            let preferred = state
+                .preferred_method
+                .filter(|method| supports_method(&meta, method));
+            let mut active_method =
+                confidential_method(&meta, preferred).map_err(|_| invalid_configuration())?;
             let scope_refs = scopes.iter().map(String::as_str).collect::<Vec<_>>();
             let creds = loop {
-                // Install the explicit confidential registration before discovery.
-                // Once a CIMD-capable issuer has been discovered, the SDK treats
-                // URL-shaped client IDs as public clients and drops their secret.
-                let manager =
-                    build_manager(resource, self.http_client.as_ref()).map_err(map_auth_error)?;
                 register_confidential(&manager, client_id, &secret, active_method).await?;
-                let meta = discover_for_manager(&manager, issuer).await?;
-                if !supports_method(&meta, active_method) {
-                    if switched {
-                        return Err(invalid_configuration());
-                    }
-                    active_method =
-                        confidential_method(&meta, None).map_err(|_| invalid_configuration())?;
-                    switched = true;
-                    continue;
-                }
                 match exchange(manager.request_client_credentials_token(&scope_refs)).await {
                     Err(error)
-                        if !switched
-                            && active_method == "client_secret_basic"
+                        if active_method == "client_secret_basic"
                             && is_invalid_client_error(&error)
                             && supports_method(&meta, "client_secret_post") =>
                     {
                         active_method = "client_secret_post";
-                        switched = true;
                     }
-                    result => break result.map_err(map_auth_error)?,
+                    result => break result?,
                 }
             };
             let token = creds.access_token.ok_or_else(provider_failed)?;
@@ -879,18 +833,17 @@ impl HookOAuth {
                     );
                     return Ok(None);
                 }
-                Err(error) => return Err(map_auth_error(error)),
+                Err(error) => return Err(error.into()),
             }
         } else {
             store.required_grant().await?
         };
-        interactive_token(
+        self.interactive_token(
             &store,
             grant,
             resource,
             target.issuer(),
             target.client_secret_ref(),
-            self.http_client.as_ref(),
         )
         .await?
         .bearer()

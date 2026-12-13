@@ -24,7 +24,7 @@ impl CredentialStore for Lease {
 
     async fn save(&self, credentials: StoredCredentials) -> Result<(), AuthError> {
         if self
-            .rotate(credentials)
+            .rotate(credentials, None)
             .await
             .map_err(AuthError::InternalError)?
         {

@@ -197,6 +197,23 @@ async fn expired_claim_cannot_commit_and_can_be_replaced() {
 }
 
 #[tokio::test]
+async fn expired_rotation_leaves_the_active_grant_unchanged() {
+    let authority = memory();
+    let active = owned(&authority, false).await;
+    active.commit(credentials("original")).await.unwrap();
+    assert!(
+        !active
+            .rotate(credentials("late"), Some(tokio::time::Instant::now()))
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        active.load_grant().await.unwrap().unwrap().client_id,
+        "original"
+    );
+}
+
+#[tokio::test]
 async fn ordinary_upgrade_keeps_latest_grant_until_commit() {
     let authority = memory();
     let active = owned(&authority, false).await;

@@ -499,7 +499,11 @@ impl<G: Grant> Lease<G> {
             .await
     }
 
-    pub(crate) async fn rotate(&self, credentials: G) -> Result<bool, String> {
+    pub(crate) async fn rotate(
+        &self,
+        credentials: G,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<bool, String> {
         let expected = self.generation.clone();
         self.authority
             .run(move |authority| {
@@ -511,6 +515,11 @@ impl<G: Grant> Lease<G> {
                 } = &mut record
                     && *generation == expected
                 {
+                    // The blocking store may outlive a timed-out waiter. Check
+                    // after acquiring the storage lock, before committing.
+                    if deadline.is_some_and(|at| tokio::time::Instant::now() >= at) {
+                        return Ok(false);
+                    }
                     **active = credentials;
                     authority.save(&record)?;
                     return Ok(true);

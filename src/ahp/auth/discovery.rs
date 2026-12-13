@@ -1,5 +1,5 @@
 //! Hook-specific endpoint policy and AHP metadata discovery.
-use super::{HookLoginOptions, map_auth_error};
+use super::HookLoginOptions;
 use crate::oauth::{self, browser};
 use agenthooksprotocol::{
     Backend, BackendTransport, Presence,
@@ -9,7 +9,6 @@ use agenthooksprotocol::{
     },
     client::HookError,
 };
-use serde::Deserialize;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 const OAUTH_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -39,6 +38,13 @@ fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
+fn is_loopback(url: &url::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+    )
+}
+
 /// Validates an OAuth endpoint URL (authorization, token, registration, or issuer).
 ///
 /// Enforces:
@@ -49,11 +55,7 @@ fn is_disallowed_ip(ip: std::net::IpAddr) -> bool {
 pub(super) fn validate_oauth_endpoint(raw: &str, label: &str) -> Result<url::Url, String> {
     let parsed = oauth::endpoints::parse(raw, label)?;
     let is_https = parsed.scheme() == "https";
-    let is_test_loopback = cfg!(test)
-        && matches!(
-            parsed.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        );
+    let is_test_loopback = cfg!(test) && is_loopback(&parsed);
     if !is_https && !(is_test_loopback && parsed.scheme() == "http") {
         return Err(format!("{label} URL must use HTTPS"));
     }
@@ -136,11 +138,7 @@ pub(super) async fn validate_oauth_endpoint_resolved(
     label: &str,
 ) -> Result<url::Url, EndpointError> {
     let parsed = validate_oauth_endpoint(raw, label)?;
-    let is_test_loopback = cfg!(test)
-        && matches!(
-            parsed.host_str(),
-            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-        );
+    let is_test_loopback = cfg!(test) && is_loopback(&parsed);
     if !is_test_loopback && let Some(url::Host::Domain(domain)) = parsed.host() {
         let port = parsed.port_or_known_default().unwrap_or(443);
         let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((domain, port))
@@ -292,7 +290,16 @@ pub(super) fn build_manager(
         Some(client) => client.clone(),
         None => default_oauth_http_client()?,
     };
-    Ok(AuthorizationManager::new(resource_url)?.with_http_client(client))
+    // Only a loopback resource already admitted by Kit's endpoint policy can
+    // opt into the SDK's private-address mode.
+    let resource = validate_oauth_endpoint(resource_url, "OAuth resource")
+        .map_err(AuthError::UntrustedEndpoint)?;
+    let manager = if is_loopback(&resource) {
+        AuthorizationManager::new_allowing_private_addresses(resource_url)?
+    } else {
+        AuthorizationManager::new(resource_url)?
+    };
+    Ok(manager.with_http_client(client))
 }
 
 pub(super) async fn discover_for_manager(
@@ -304,10 +311,7 @@ pub(super) async fn discover_for_manager(
     validate_oauth_endpoint_resolved(issuer, "OAuth issuer")
         .await
         .map_err(EndpointError::hook_error)?;
-    let meta = manager
-        .discover_metadata(Some(issuer))
-        .await
-        .map_err(map_auth_error)?;
+    let meta = manager.discover_metadata(Some(issuer)).await?;
     validate_as_metadata_resolved(issuer, &meta, false)
         .await
         .map_err(EndpointError::hook_error)?;
@@ -321,11 +325,7 @@ pub(super) struct LoginRegistration<'a> {
 }
 
 impl LoginRegistration<'_> {
-    pub(super) fn select(
-        &self,
-        meta: &AuthorizationMetadata,
-        iss_supported: bool,
-    ) -> Result<Option<String>, String> {
+    pub(super) fn select(&self, meta: &AuthorizationMetadata) -> Result<Option<String>, String> {
         if meta
             .grant_types_supported
             .as_ref()
@@ -337,6 +337,13 @@ impl LoginRegistration<'_> {
         {
             return Err("issuer does not support authorization code login".into());
         }
+        if meta
+            .code_challenge_methods_supported
+            .as_ref()
+            .is_some_and(|methods| !methods.iter().any(|method| method == "S256"))
+        {
+            return Err("issuer does not support PKCE S256".into());
+        }
         let client = self.explicit_client_id.or_else(|| {
             if meta.client_id_metadata_document_supported == Some(true) {
                 browser::metadata_url(
@@ -347,7 +354,10 @@ impl LoginRegistration<'_> {
                 None
             }
         });
-        if client.is_some() && !self.pinned && !iss_supported {
+        if client.is_some()
+            && !self.pinned
+            && meta.authorization_response_iss_parameter_supported != Some(true)
+        {
             return Err("issuer does not advertise RFC 9207 `authorization_response_iss_parameter_supported`; retry with `--dynamic-registration` or pin `issuer` in `hooks.json`".into());
         }
         Ok(client.map(str::to_owned))
@@ -373,7 +383,7 @@ pub(super) async fn discover_login_as_metadata(
     backend: &Backend,
     http_client: &reqwest::Client,
     registration: &LoginRegistration<'_>,
-) -> Result<(AuthorizationMetadata, bool, Option<String>), String> {
+) -> Result<(AuthorizationMetadata, Option<String>), String> {
     let candidates = if let Some(issuer) = configured_issuer {
         vec![issuer.to_owned()]
     } else {
@@ -402,8 +412,7 @@ pub(super) async fn discover_login_as_metadata(
                 .await
                 .map_err(|error| format!("OAuth metadata discovery failed: {error}"))?;
             validate_as_metadata_resolved(&issuer, &meta, true).await?;
-            let iss_supported = fetch_iss_parameter_supported(http_client, &meta).await?;
-            let client = registration.select(&meta, iss_supported)?;
+            let client = registration.select(&meta)?;
             if client.is_none() {
                 let endpoint = meta
                     .registration_endpoint
@@ -415,7 +424,7 @@ pub(super) async fn discover_login_as_metadata(
                     return Err("OAuth registration_endpoint must share the same origin as the authorization server issuer".to_owned());
                 }
             }
-            Ok((meta, iss_supported, client))
+            Ok((meta, client))
         };
         match candidate.await {
             Ok(selected) => return Ok(selected),
@@ -423,57 +432,6 @@ pub(super) async fn discover_login_as_metadata(
         }
     }
     Err(last_error)
-}
-
-// The SDK omits the RFC 9207 extension and exposes no raw discovery response.
-// Only trust a document matching the complete metadata selected by the manager.
-#[derive(Deserialize)]
-struct LoginMetadata {
-    #[serde(flatten)]
-    metadata: AuthorizationMetadata,
-    #[serde(default)]
-    authorization_response_iss_parameter_supported: bool,
-}
-
-pub(super) async fn fetch_iss_parameter_supported(
-    http_client: &reqwest::Client,
-    selected: &AuthorizationMetadata,
-) -> Result<bool, String> {
-    let issuer_url = validate_issuer(&selected.issuer)?;
-    let origin = issuer_url.origin().ascii_serialization();
-    let path = issuer_url.path().trim_end_matches('/');
-    let candidates = if path.is_empty() {
-        vec![
-            format!("{origin}/.well-known/oauth-authorization-server"),
-            format!("{origin}/.well-known/openid-configuration"),
-        ]
-    } else {
-        vec![
-            format!("{origin}/.well-known/oauth-authorization-server{path}"),
-            format!("{origin}/.well-known/openid-configuration{path}"),
-            format!("{origin}{path}/.well-known/openid-configuration"),
-        ]
-    };
-    for url in candidates {
-        let Ok(resp) = http_client
-            .get(&url)
-            .header("accept", "application/json")
-            .send()
-            .await
-        else {
-            continue;
-        };
-        if !resp.status().is_success() {
-            continue;
-        }
-        let Ok(document) = resp.json::<LoginMetadata>().await else {
-            continue;
-        };
-        if &document.metadata == selected {
-            return Ok(document.authorization_response_iss_parameter_supported);
-        }
-    }
-    Err("OAuth metadata changed while verifying issuer callback support".into())
 }
 
 // Match the SDK's default BackendOptions header sources: environment variables

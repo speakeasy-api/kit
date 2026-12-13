@@ -37,7 +37,7 @@ use super::{
         self, extract_bearer_resource_metadata_url, validate_as_metadata, validate_oauth_endpoint,
         validate_prm_resource, validate_resolved_ips,
     },
-    hook_logout, hook_status, list_hooks, map_auth_error, resolve_secret_ref,
+    hook_logout, hook_status, list_hooks, resolve_secret_ref,
 };
 use crate::credentials::CredentialStorage;
 use crate::oauth::browser::validate_cimd_url;
@@ -1065,10 +1065,9 @@ async fn callback_support_tracks_the_complete_selected_issuer_document() {
     let client = reqwest::Client::new();
     let manager = super::build_manager(&origin, Some(&client)).unwrap();
     let selected = manager.discover_metadata(Some(&origin)).await.unwrap();
-    assert!(
-        discovery::fetch_iss_parameter_supported(&client, &selected)
-            .await
-            .unwrap()
+    assert_eq!(
+        selected.authorization_response_iss_parameter_supported,
+        Some(true)
     );
     server.abort();
 }
@@ -1153,6 +1152,7 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
         token_endpoint_auth_methods_supported: None,
         code_challenge_methods_supported: None,
         client_id_metadata_document_supported: None,
+        authorization_response_iss_parameter_supported: None,
     };
     assert!(validate_as_metadata("https://auth.example", &cross_origin_meta, true).is_err());
 
@@ -1173,7 +1173,7 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
     );
 
     // Exact issuer match: rejects trailing-slash difference.
-    let meta = agenthooksprotocol::auth::AuthorizationMetadata {
+    let mut meta = agenthooksprotocol::auth::AuthorizationMetadata {
         issuer: "https://auth.example/".into(),
         authorization_endpoint: Some("https://auth.example/authorize".into()),
         token_endpoint: "https://auth.example/token".into(),
@@ -1185,6 +1185,7 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
         token_endpoint_auth_methods_supported: None,
         code_challenge_methods_supported: None,
         client_id_metadata_document_supported: None,
+        authorization_response_iss_parameter_supported: None,
     };
     assert!(validate_as_metadata("https://auth.example", &meta, true).is_err());
     assert!(validate_as_metadata("https://auth.example/", &meta, true).is_ok());
@@ -1200,13 +1201,11 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
         options: &options,
         pinned: false,
     };
-    assert!(selection.select(&meta, false).is_err());
-    assert_eq!(
-        selection.select(&meta, true).unwrap().as_deref(),
-        Some("kit")
-    );
+    assert!(selection.select(&meta).is_err());
+    meta.authorization_response_iss_parameter_supported = Some(true);
+    assert_eq!(selection.select(&meta).unwrap().as_deref(), Some("kit"));
     machine.grant_types_supported = Some(vec!["client_credentials".into()]);
-    assert!(selection.select(&machine, true).is_err());
+    assert!(selection.select(&machine).is_err());
 
     // PRM resource must match expected resource.
     let prm = agenthooksprotocol::auth::ProtectedResourceMetadata {
@@ -1253,54 +1252,30 @@ fn endpoint_issuer_prm_cimd_and_scope_validations() {
         safe_endpoint_label("https://user:pass@hooks.example:8443/secret/path?token=xyz#frag"),
         "https://hooks.example:8443"
     );
-
-    // Transient 503/transport/parse errors map to retryable ProviderFailed;
-    // confirmed OAuth server rejections stay RefreshRejected / AccessDenied.
-    let err_503 = map_auth_error(agenthooksprotocol::auth::AuthError::TokenExchangeFailed(
-        "HTTP status server error (503 Service Unavailable)".into(),
-    ));
-    assert_eq!(err_503.auth_code(), Some(AuthErrorCode::ProviderFailed));
-    let err_req = map_auth_error(agenthooksprotocol::auth::AuthError::TokenRefreshFailed(
-        "Request failed: connection reset".into(),
-    ));
-    assert_eq!(err_req.auth_code(), Some(AuthErrorCode::ProviderFailed));
-    let err_invalid_grant =
-        map_auth_error(agenthooksprotocol::auth::AuthError::TokenRefreshFailed(
-            "Server returned error response: invalid_grant".into(),
-        ));
-    assert_eq!(
-        err_invalid_grant.auth_code(),
-        Some(AuthErrorCode::RefreshRejected)
-    );
 }
 
 #[test]
-fn token_error_recovery_and_method_fallback_ignore_descriptions() {
-    use agenthooksprotocol::auth::AuthError;
-    let rejection = AuthError::TokenRefreshFailed(
-        "Server returned error response: invalid_grant: invalid_client server_error".into(),
-    );
-    assert!(!super::is_invalid_client_error(&rejection));
-    assert_eq!(
-        map_auth_error(rejection).auth_code(),
-        Some(AuthErrorCode::RefreshRejected)
-    );
-    let unknown = AuthError::TokenExchangeFailed(
-        "Server returned error response: vendor_throttle: invalid_client".into(),
-    );
-    assert!(!super::is_invalid_client_error(&unknown));
-    assert_eq!(
-        map_auth_error(unknown).auth_code(),
-        Some(AuthErrorCode::ProviderFailed)
-    );
-    let client = AuthError::TokenExchangeFailed(
-        "Server returned error response: invalid_client (see https://example.org)".into(),
-    );
-    assert!(super::is_invalid_client_error(&client));
-    assert_eq!(
-        map_auth_error(client).auth_code(),
-        Some(AuthErrorCode::AccessDenied)
-    );
+fn only_definitive_invalid_client_rejections_allow_method_fallback() {
+    for (status, code, fallback) in [
+        (401, "invalid_client", true),
+        (400, "invalid_grant", false),
+        (400, "vendor_throttle", false),
+        (408, "invalid_client", false),
+        (429, "invalid_client", false),
+        (503, "invalid_client", false),
+    ] {
+        let error = agenthooksprotocol::auth::AuthError::TokenEndpoint {
+            status,
+            error: Some(code.into()),
+            retry_after: None,
+            refresh: true,
+        };
+        assert_eq!(
+            super::is_invalid_client_error(&error),
+            fallback,
+            "{status} {code}"
+        );
+    }
 }
 
 #[test]
@@ -1751,13 +1726,22 @@ async fn unbound_hook_fails_closed_when_filesystem_storage_cannot_be_inspected()
 }
 
 #[tokio::test]
-async fn cancellation_retires_the_rejected_token_and_logout_fences_rotation() {
-    for logout in [false, true] {
+async fn cancelled_waiter_preserves_rotation_but_logout_and_login_fence_it() {
+    enum DuringRefresh {
+        Cancel,
+        Shutdown,
+        Logout,
+        Login,
+    }
+    use DuringRefresh::{Cancel, Login, Logout, Shutdown};
+    for action in [Cancel, Shutdown, Logout, Login] {
         let (issuer, server) = start_mock_oauth_http_server(true).await;
         let dir = tempfile::tempdir().unwrap();
         let storage = CredentialStorage::Filesystem(dir.path().join("credentials"));
-        let store = KitCredentialStore::for_hook(&storage, "worker", "worker-binding");
         let resource = format!("{issuer}/hooks");
+        let identity = unbound_identity("worker", &resource);
+        let store = KitCredentialStore::for_hook(&storage, "worker", &identity);
+        let provider = test_provider(storage.clone());
         store
             .save(StoredCredentials {
                 client_id: "worker".into(),
@@ -1774,32 +1758,59 @@ async fn cancellation_retires_the_rejected_token_and_logout_fences_rotation() {
         let grant = store.required_grant().await.unwrap();
         let challenge = unauthorized(Some(grant.generation.clone()));
         store.reject(&challenge).await.unwrap();
-        let grant = store.required_grant().await.unwrap();
         let blocked = server.token_response.lock().await;
-        let mut delivery = Box::pin(super::interactive_token(
-            &store, grant, &resource, None, None, None,
-        ));
+        let mut delivery = provider.credential(unbound_event("worker", resource));
         tokio::select! {
             _ = server.token_started.notified() => (),
-            result = &mut delivery => panic!("exchange finished before response: {result:?}"),
+            _ = &mut delivery => panic!("exchange finished before response"),
         }
         assert!(store.load().await.unwrap().unwrap().access_token.is_none());
-        if logout {
-            super::clear_indexed_hook_identities(&storage, "worker", None)
-                .await
-                .unwrap();
-            drop(blocked);
-            assert!(delivery.await.is_err());
-        } else {
-            drop(storage.lock_refresh().await.unwrap());
-            drop(delivery);
-            drop(blocked);
-        }
-        let current = store.load().await.unwrap();
-        if logout {
-            assert!(current.is_none());
-        } else {
-            assert_eq!(current.unwrap().refresh_token.as_deref(), Some("original"));
+        match action {
+            Cancel => {
+                drop(delivery);
+                drop(blocked);
+                // Acquiring the same gate waits for publication without driving another refresh.
+                let (_gate, _, current) = store.lock_current().await.unwrap();
+                assert_eq!(
+                    current.credentials.refresh_token.as_deref(),
+                    Some("refresh-token-1")
+                );
+            }
+            Shutdown => {
+                drop(delivery);
+                drop(provider);
+                let (_gate, _, current) = store.lock_current().await.unwrap();
+                assert_eq!(
+                    current.credentials.refresh_token.as_deref(),
+                    Some("original")
+                );
+                drop(blocked);
+            }
+            Logout => {
+                super::clear_indexed_hook_identities(&storage, "worker", None)
+                    .await
+                    .unwrap();
+                drop(blocked);
+                assert!(delivery.await.is_err());
+                assert!(store.load().await.unwrap().is_none());
+            }
+            Login => {
+                let mut replacement = store.load().await.unwrap().unwrap();
+                replacement.refresh_token = Some("new-login".into());
+                store.save(replacement).await.unwrap();
+                drop(blocked);
+                assert!(delivery.await.is_err());
+                assert_eq!(
+                    store
+                        .load()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .refresh_token
+                        .as_deref(),
+                    Some("new-login")
+                );
+            }
         }
     }
 }
@@ -1817,11 +1828,17 @@ async fn refresh_requires_an_issuer_bound_to_the_grant_or_configuration() {
         issuer: None,
         resource: Some(server.resource.clone()),
     };
-    let grant = super::StoredHookGrant::new(credentials, None).unwrap();
-    assert!(
-        super::exchange_grant(grant, &server.resource, None, None, None)
-            .await
-            .is_err()
-    );
+    let storage = CredentialStorage::Memory;
+    let identity = unbound_identity("legacy", &server.resource);
+    let store = KitCredentialStore::for_hook(&storage, "legacy", &identity);
+    store.save(credentials).await.unwrap();
+    let provider = test_provider(storage);
+    let Err(error) = provider
+        .credential(unbound_event("legacy", server.resource.clone()))
+        .await
+    else {
+        panic!("refresh accepted a grant without an issuer")
+    };
+    assert_eq!(error.auth_code(), Some(AuthErrorCode::InteractionRequired));
     assert_eq!(server.token_counter.load(Ordering::SeqCst), 0);
 }

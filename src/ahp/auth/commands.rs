@@ -499,7 +499,7 @@ where
             options: &options,
             pinned: configured_issuer.is_some(),
         };
-        let (as_metadata, iss_param_supported, registration_client_id) = timeout_at(
+        let (as_metadata, registration_client_id) = timeout_at(
             deadline,
             discover_login_as_metadata(
                 &manager,
@@ -513,6 +513,9 @@ where
         )
         .await
         .map_err(|_| "OAuth discovery timed out".to_owned())??;
+
+        let iss_param_supported =
+            as_metadata.authorization_response_iss_parameter_supported == Some(true);
 
         //    - CIMD (`https://kitagent.dev/oauth/client.json`) and pre-registered clients
         //      register the fixed path `/callback` (RFC 8252 §§7.3, 8.4: only port varies).
