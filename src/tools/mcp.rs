@@ -1155,7 +1155,13 @@ impl McpAuthResponder for AuthRecorder {
                     // await-free, allocation-free, and visible under all guards.
                     let mut next_challenges = challenges.clone();
                     let mut next_active = active.clone();
-                    next_challenges.insert(server.clone(), request);
+                    // A silent refresh cannot satisfy a pending resource scope upgrade.
+                    if !next_challenges
+                        .get(&server)
+                        .is_some_and(resource_scope_denied)
+                    {
+                        next_challenges.insert(server.clone(), request);
+                    }
                     next_active.insert(server, generation);
                     let retired_challenges = std::mem::replace(&mut *challenges, next_challenges);
                     let retired_active = std::mem::replace(&mut *active, next_active);
@@ -2374,7 +2380,8 @@ impl McpRuntime {
         next_active.remove(server);
         let authenticated = matches!(outcome, ReplayOutcome::Usable);
         let mut keep_grant = false;
-        if isolated || authenticated {
+        if isolated || (authenticated && !challenges.get(server).is_some_and(resource_scope_denied))
+        {
             next_challenges.remove(server);
         } else if let ReplayOutcome::Rejected(latest) = outcome
             && let Some(challenge) = next_challenges.get_mut(server)
@@ -5848,9 +5855,18 @@ mod tests {
             recorder.resolve(tool_auth_request()).await.unwrap(),
             AuthResolution::Provided { .. }
         ));
-        drop(retry.installed());
-        // The bearer is committed synchronously, before async cleanup admits calls.
-        assert_eq!(session.tokens.lock().unwrap().applied, "new-access");
+        retry
+            .installed()
+            .finish(super::ReplayOutcome::Usable)
+            .await
+            .unwrap();
+
+        assert_eq!(session.lock_tokens().unwrap().applied, "new-access");
+        // Explicit auth must still request the scope missing from the resource read.
+        let challenges = runtime.inner.challenges.lock().await;
+        let challenge = &challenges["remote"].challenge;
+        assert!(challenge_requires_interactive_authorization(challenge));
+        assert_eq!(challenge["required_scope"], "messages.read");
     }
 
     #[tokio::test]

@@ -29,6 +29,7 @@ struct PeerState {
     skills: SkillsFixture,
     events: Option<mpsc::UnboundedSender<events::Poll>>,
     sessions: Vec<LegacySession>,
+    delete_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
 }
 
 #[derive(Default)]
@@ -86,6 +87,7 @@ impl Peer {
             skills: SkillsFixture::default(),
             events: None,
             sessions: Vec::new(),
+            delete_gate: None,
         }));
         let (notifications, _) = broadcast::channel(32);
         let connected = Arc::new(Notify::new());
@@ -302,6 +304,11 @@ async fn serve(
         }
     }
     if header.starts_with("DELETE ") {
+        let gate = state.lock().await.delete_gate.take();
+        if let Some((started, release)) = gate {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         response(&mut stream, "200 OK", None).await;
         return;
     }
@@ -1443,16 +1450,57 @@ async fn live_pinned_sdk_discovery() {
 }
 
 #[tokio::test]
+async fn cancelled_resource_initialization_finishes_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp.json");
+    let mut peer = Peer::new(vec![]).await;
+    config(&path, &[("remote", &peer)]);
+    let runtime = connect_with_initialization(
+        Some(path.as_path()),
+        &[],
+        false,
+        CredentialStorage::Memory,
+        false,
+    )
+    .await
+    .unwrap();
+    let (release, _closed) = peer.block_next().await;
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    let read = json!({"operation":"read_resource","server":"remote","uri":"test://messages"});
+    {
+        let mut pending = Box::pin(invoke_discovery(&tool, read.clone()));
+        tokio::select! {
+            result = &mut pending => panic!("read completed before initialization: {result:?}"),
+            () = peer.requested() => {},
+        }
+    }
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), invoke_discovery(&tool, read))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result["contents"][0]["text"],
+        "Hello from the subscribed resource"
+    );
+}
+
+#[tokio::test]
 async fn native_resource_read_refreshes_after_notification_and_keeps_watch() {
-    resource_refresh("new-access").await;
+    resource_refresh("new-access", false).await;
 }
 
 #[tokio::test]
 async fn native_resource_read_stops_when_refreshed_credentials_are_rejected() {
-    resource_refresh("unaccepted").await;
+    resource_refresh("unaccepted", false).await;
 }
 
-async fn resource_refresh(required_token: &'static str) {
+#[tokio::test]
+async fn cancelled_resource_reconnect_records_published_bearer() {
+    resource_refresh("new-access", true).await;
+}
+
+async fn resource_refresh(required_token: &'static str, cancel_during_shutdown: bool) {
     let directory = tempfile::tempdir().unwrap();
     let peer = Peer::new(vec![]).await;
     let runtime = runtime(&directory.path().join("mcp.json"), &[("remote", &peer)]).await;
@@ -1514,6 +1562,26 @@ async fn resource_refresh(required_token: &'static str) {
         .await
         .unwrap()
         .unwrap();
+    if cancel_during_shutdown {
+        let (started, deleting) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        peer.state.lock().await.delete_gate = Some((started, gate));
+        let session = runtime.inner.oauth_sessions.lock().await["remote"].clone();
+        {
+            let mut pending = Box::pin(invoke_discovery(&tool, read));
+            tokio::select! {
+                result = &mut pending => panic!("read finished before shutdown: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(10), deleting) => result.unwrap().unwrap(),
+            }
+        }
+        let _ = release.send(());
+        assert_eq!(session.tokens.lock().unwrap().applied, "new-access");
+        tokio::time::timeout(Duration::from_secs(10), issuer)
+            .await
+            .unwrap()
+            .unwrap();
+        return;
+    }
     let result = invoke_discovery(&tool, read).await;
     if required_token == "new-access" {
         assert_eq!(result.unwrap(), initial);

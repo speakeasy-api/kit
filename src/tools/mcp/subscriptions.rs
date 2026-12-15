@@ -697,15 +697,41 @@ enum Input {
         uri: String,
     },
 }
+
+// The SDK publishes the replacement before awaiting old-transport shutdown.
+// The operation lease excludes other publishers until this guard is dropped.
+struct ResourceInstall<'a> {
+    connection: &'a McpConnection,
+    epoch: u64,
+    replay: &'a mut ReplayCleanup,
+    changed: &'a Notify,
+}
+
+impl Drop for ResourceInstall<'_> {
+    fn drop(&mut self) {
+        if self.connection.connection_epoch() != self.epoch {
+            self.replay.installed = true;
+            self.changed.notify_waiters();
+        }
+    }
+}
+
 impl McpSubscriptionTool {
     async fn read_resource(&self, server: &str, uri: &str) -> Result<Value, ToolError> {
         // Unlike AgentKit's tool adapter, the raw connection returns a typed
         // challenge without invoking the configured responder. Keep ownership
         // through reconnect and one replay, including cancellation cleanup.
-        let lease = self
-            .runtime
-            .acquire_operation(InvocationTarget::Server(server))
-            .await?;
+        // Acquisition may publish machine credentials. Let that publication
+        // settle even if the caller drops the receiver of the resulting lease.
+        let runtime = self.runtime.clone();
+        let name = server.to_owned();
+        let lease = tokio::spawn(async move {
+            runtime
+                .acquire_operation(InvocationTarget::Server(&name))
+                .await
+        })
+        .await
+        .map_err(unavailable)??;
         let session = self
             .runtime
             .inner
@@ -730,7 +756,7 @@ impl McpSubscriptionTool {
             .auth
             .as_ref()
             .ok_or_else(|| unavailable("MCP server requires authentication"))?;
-        let replay = ReplayCleanup::new(
+        let mut replay = ReplayCleanup::new(
             session,
             self.runtime.clone(),
             Some((lease.server, lease.fingerprint)),
@@ -748,15 +774,18 @@ impl McpSubscriptionTool {
                 });
             }
         };
-        let (replay, result) = match connection.resolve_auth(resolution).await {
-            Ok(()) => {
-                // Legacy connections have no subscription status stream to wake
-                // the worker after the SDK replays its registered URIs.
-                self.runtime.inner.subscriptions.changed.notify_waiters();
-                (replay.installed(), connection.read_resource(uri).await)
-            }
+        let installation = ResourceInstall {
+            connection: &connection,
+            epoch: connection.connection_epoch(),
+            replay: &mut replay,
+            changed: &self.runtime.inner.subscriptions.changed,
+        };
+        let applied = connection.resolve_auth(resolution).await;
+        drop(installation);
+        let result = match applied {
+            Ok(()) => connection.read_resource(uri).await,
             // A transport failure is not evidence that the grant was rejected.
-            Err(error) => (replay, Err(error)),
+            Err(error) => Err(error),
         };
         match result {
             Err(McpError::AuthRequired(latest)) => {
@@ -977,9 +1006,12 @@ impl Tool for McpSubscriptionTool {
             Input::ListResources { ref server } | Input::ReadResource { ref server, .. } => {
                 let operation = tokio::time::timeout(DEFAULT_TOOL_TIMEOUT, async {
                     self.runtime.reload_config().await.map_err(unavailable)?;
-                    self.runtime
-                        .initialize_uninitialized()
+                    // As with reload, the publication owner must outlive a cancelled waiter.
+                    let runtime = self.runtime.clone();
+                    let name = server.clone();
+                    tokio::spawn(async move { runtime.initialize_servers(&[name]).await })
                         .await
+                        .map_err(unavailable)?
                         .map_err(unavailable)?;
                     if let Input::ReadResource { uri, .. } = &input {
                         return self.read_resource(server, uri).await;
