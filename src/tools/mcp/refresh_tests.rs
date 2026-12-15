@@ -19,6 +19,7 @@ struct PeerState {
     tools: Vec<Value>,
     scope_required: bool,
     reject_first_token: bool,
+    required_resource_token: Option<&'static str>,
     fail: bool,
     gates: VecDeque<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
     modern: bool,
@@ -27,6 +28,13 @@ struct PeerState {
     listen_requests: usize,
     skills: SkillsFixture,
     events: Option<mpsc::UnboundedSender<events::Poll>>,
+    sessions: Vec<LegacySession>,
+    delete_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+}
+
+#[derive(Default)]
+struct LegacySession {
+    connected: bool,
     resource_subscriptions: std::collections::BTreeSet<String>,
 }
 
@@ -69,6 +77,7 @@ impl Peer {
             tools,
             scope_required: false,
             reject_first_token: false,
+            required_resource_token: None,
             fail: false,
             gates: VecDeque::new(),
             modern,
@@ -77,7 +86,8 @@ impl Peer {
             listen_requests: 0,
             skills: SkillsFixture::default(),
             events: None,
-            resource_subscriptions: Default::default(),
+            sessions: Vec::new(),
+            delete_gate: None,
         }));
         let (notifications, _) = broadcast::channel(32);
         let connected = Arc::new(Notify::new());
@@ -120,6 +130,23 @@ impl Peer {
         self.notify(method);
     }
 
+    async fn current_subscriptions(&self) -> std::collections::BTreeSet<String> {
+        self.state
+            .lock()
+            .await
+            .sessions
+            .last()
+            .unwrap()
+            .resource_subscriptions
+            .clone()
+    }
+
+    async fn connected_session(&self) -> usize {
+        let session = self.state.lock().await.sessions.len() - 1;
+        eventually(async || self.state.lock().await.sessions[session].connected).await;
+        session
+    }
+
     pub(crate) fn resource_updated(&self) {
         self.notifications.send(json!({"jsonrpc":"2.0","method":"notifications/resources/updated","params":{"uri":"test://messages"}}).to_string()).unwrap();
     }
@@ -146,9 +173,21 @@ impl Peer {
 }
 
 async fn response(stream: &mut TcpStream, status: &str, body: Option<Value>) {
+    session_response(stream, status, body, None).await;
+}
+
+async fn session_response(
+    stream: &mut TcpStream,
+    status: &str,
+    body: Option<Value>,
+    session: Option<usize>,
+) {
+    let session_header = session
+        .map(|id| format!("Mcp-Session-Id: {id}\r\n"))
+        .unwrap_or_default();
     let body = body.map(|v| v.to_string()).unwrap_or_default();
     let header = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nMcp-Session-Id: refresh-test\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{session_header}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
     );
     // Runtime cancellation is allowed to close a response connection.
@@ -230,17 +269,34 @@ async fn serve(
         response(&mut stream, "200 OK", metadata).await;
         return;
     }
+    let session = header.lines().find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.eq_ignore_ascii_case("mcp-session-id")
+            .then(|| value.trim().parse::<usize>().unwrap())
+    });
     if header.starts_with("GET ") {
         if state.lock().await.modern {
             response(&mut stream, "405 Method Not Allowed", None).await;
             return;
         }
         stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n").await.unwrap();
+        let session = session.expect("legacy SSE requires an MCP session");
+        state.lock().await.sessions[session].connected = true;
         connected.notify_one();
         loop {
             tokio::select! {
                 notification = notifications.recv() => {
                     let Ok(notification) = notification else { return; };
+                    let message: Value = serde_json::from_str(&notification).unwrap();
+                    if message["method"] == "notifications/resources/updated" {
+                        let state = state.lock().await;
+                        let uri = message["params"]["uri"].as_str().unwrap();
+                        if session + 1 != state.sessions.len()
+                            || !state.sessions[session].resource_subscriptions.contains(uri)
+                        {
+                            continue;
+                        }
+                    }
                     if stream.write_all(format!("event: message\ndata: {notification}\n\n").as_bytes()).await.is_err() { return; }
                 }
                 read = stream.read_u8() => { if read.is_err() { return; } }
@@ -248,6 +304,11 @@ async fn serve(
         }
     }
     if header.starts_with("DELETE ") {
+        let gate = state.lock().await.delete_gate.take();
+        if let Some((started, release)) = gate {
+            let _ = started.send(());
+            let _ = release.await;
+        }
         response(&mut stream, "200 OK", None).await;
         return;
     }
@@ -272,7 +333,18 @@ async fn serve(
         response(&mut stream, "202 Accepted", None).await;
         return;
     };
-    let result = match request["method"].as_str().unwrap() {
+    let method = request["method"].as_str().unwrap();
+    if matches!(method, "resources/read" | "resources/list")
+        && let Some(token) = state.lock().await.required_resource_token
+        && !header
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {token}"))
+    {
+        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+    let mut new_session = None;
+    let result = match method {
         "server/discover" => {
             if !state.lock().await.modern {
                 response(&mut stream, "200 OK", Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"legacy peer"}}))).await;
@@ -329,7 +401,10 @@ async fn serve(
             return;
         }
         "initialize" => {
-            json!({"protocolVersion":"2025-11-25","capabilities":state.lock().await.capabilities.clone(),"serverInfo":{"name":"refresh-peer","version":"1"}})
+            let mut state = state.lock().await;
+            new_session = Some(state.sessions.len());
+            state.sessions.push(LegacySession::default());
+            json!({"protocolVersion":"2025-11-25","capabilities":state.capabilities.clone(),"serverInfo":{"name":"refresh-peer","version":"1"}})
         }
         "resources/list" => json!({"resources":[{"uri":"test://messages","name":"messages"}]}),
         "resources/templates/list" => json!({"resourceTemplates":[]}),
@@ -401,6 +476,8 @@ async fn serve(
         "resources/subscribe" | "resources/unsubscribe" => {
             let uri = request["params"]["uri"].as_str().unwrap().to_owned();
             let mut state = state.lock().await;
+            let state = &mut state.sessions
+                [session.expect("resource subscription requires an MCP session")];
             if request["method"] == "resources/subscribe" {
                 state.resource_subscriptions.insert(uri);
             } else {
@@ -458,10 +535,11 @@ async fn serve(
         "ping" => json!({}),
         other => panic!("unexpected MCP request: {other}"),
     };
-    response(
+    session_response(
         &mut stream,
         "200 OK",
         Some(json!({"jsonrpc":"2.0","id":id,"result":result})),
+        new_session,
     )
     .await;
 }
@@ -1372,6 +1450,197 @@ async fn live_pinned_sdk_discovery() {
 }
 
 #[tokio::test]
+async fn cancelled_resource_initialization_finishes_publication() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("mcp.json");
+    let mut peer = Peer::new(vec![]).await;
+    config(&path, &[("remote", &peer)]);
+    let runtime = connect_with_initialization(
+        Some(path.as_path()),
+        &[],
+        false,
+        CredentialStorage::Memory,
+        false,
+    )
+    .await
+    .unwrap();
+    let (release, _closed) = peer.block_next().await;
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    let read = json!({"operation":"read_resource","server":"remote","uri":"test://messages"});
+    {
+        let mut pending = Box::pin(invoke_discovery(&tool, read.clone()));
+        tokio::select! {
+            result = &mut pending => panic!("read completed before initialization: {result:?}"),
+            () = peer.requested() => {},
+        }
+    }
+    release.send(()).unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), invoke_discovery(&tool, read))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result["contents"][0]["text"],
+        "Hello from the subscribed resource"
+    );
+}
+
+#[tokio::test]
+async fn native_resource_read_refreshes_after_notification_and_keeps_watch() {
+    resource_refresh("new-access", false).await;
+}
+
+#[tokio::test]
+async fn native_resource_read_stops_when_refreshed_credentials_are_rejected() {
+    resource_refresh("unaccepted", false).await;
+}
+
+#[tokio::test]
+async fn cancelled_resource_reconnect_records_published_bearer() {
+    resource_refresh("new-access", true).await;
+}
+
+async fn resource_refresh(required_token: &'static str, cancel_during_shutdown: bool) {
+    let directory = tempfile::tempdir().unwrap();
+    let peer = Peer::new(vec![]).await;
+    let runtime = runtime(&directory.path().join("mcp.json"), &[("remote", &peer)]).await;
+    let fingerprint = runtime.inner.servers.read().await["remote"]
+        .fingerprint
+        .clone();
+    let (mut owner, issuer, _seen) = super::tests::refreshable_oauth_session().await;
+    Arc::get_mut(&mut owner).unwrap().login = Some(peer_login(&peer, "old-access").await);
+    let applied = runtime
+        .apply_credentials(
+            "remote",
+            connect_auth_request("remote"),
+            admission::bearer(owner.login.as_ref(), "old-access".into()),
+        )
+        .await
+        .unwrap();
+    runtime
+        .commit_auth_state(
+            "remote",
+            &fingerprint,
+            None,
+            None,
+            applied.status(),
+            Some(owner),
+        )
+        .await
+        .unwrap();
+    applied.complete().unwrap();
+
+    let mut route = runtime.subscribe("refresh-test".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    let watch = invoke_discovery(
+        &tool,
+        json!({"operation":"subscribe","server":"remote",
+            "notifications":{"resourceSubscriptions":["test://messages"]}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        watch["acknowledged"]["resourceSubscriptions"],
+        json!(["test://messages"])
+    );
+    let read = json!({"operation":"read_resource","server":"remote","uri":"test://messages"});
+    let initial = invoke_discovery(&tool, read.clone()).await.unwrap();
+    assert_eq!(
+        initial["contents"][0]["text"],
+        "Hello from the subscribed resource"
+    );
+
+    let original = peer.connected_session().await;
+    assert!(
+        peer.current_subscriptions()
+            .await
+            .contains("test://messages")
+    );
+    peer.state.lock().await.required_resource_token = Some(required_token);
+    peer.resource_updated();
+    tokio::time::timeout(Duration::from_secs(15), route.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    if cancel_during_shutdown {
+        let (started, deleting) = oneshot::channel();
+        let (release, gate) = oneshot::channel();
+        peer.state.lock().await.delete_gate = Some((started, gate));
+        let session = runtime.inner.oauth_sessions.lock().await["remote"].clone();
+        {
+            let mut pending = Box::pin(invoke_discovery(&tool, read));
+            tokio::select! {
+                result = &mut pending => panic!("read finished before shutdown: {result:?}"),
+                result = tokio::time::timeout(Duration::from_secs(10), deleting) => result.unwrap().unwrap(),
+            }
+        }
+        let _ = release.send(());
+        assert_eq!(session.tokens.lock().unwrap().applied, "new-access");
+        tokio::time::timeout(Duration::from_secs(10), issuer)
+            .await
+            .unwrap()
+            .unwrap();
+        return;
+    }
+    let result = invoke_discovery(&tool, read).await;
+    if required_token == "new-access" {
+        assert_eq!(result.unwrap(), initial);
+    } else {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("rejected after refresh")
+        );
+        assert!(matches!(
+            runtime.inner.servers.read().await["remote"].status,
+            ServerStatus::AuthenticationRequired
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(10), issuer)
+        .await
+        .expect("issuer did not receive the refresh request")
+        .unwrap();
+    if required_token != "new-access" {
+        return;
+    }
+
+    // Replacement invalidates the watch independently of resource updates.
+    tokio::time::timeout(Duration::from_secs(10), route.recv())
+        .await
+        .expect("missing reconnect invalidation")
+        .unwrap();
+    assert_ne!(peer.connected_session().await, original);
+    assert!(
+        peer.current_subscriptions()
+            .await
+            .contains("test://messages")
+    );
+    peer.resource_updated();
+    tokio::time::timeout(Duration::from_secs(10), route.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.inner.pending.lock().await.is_empty());
+
+    // A separate operation must also use the refreshed transport.
+    let listing = invoke_discovery(
+        &tool,
+        json!({"operation":"list_resources","server":"remote"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listing["resources"][0]["uri"], "test://messages");
+    let status = invoke_discovery(&tool, json!({"operation":"status","server":"remote"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        status["acknowledged"]["resourceSubscriptions"],
+        json!(["test://messages"])
+    );
+}
+
+#[tokio::test]
 async fn retired_session_unsubscribes_replayed_legacy_resources() {
     let directory = tempfile::tempdir().unwrap();
     let peer = Peer::new(vec![]).await;
@@ -1386,10 +1655,8 @@ async fn retired_session_unsubscribes_replayed_legacy_resources() {
     .await
     .unwrap();
     assert!(
-        peer.state
-            .lock()
+        peer.current_subscriptions()
             .await
-            .resource_subscriptions
             .contains("test://messages")
     );
     let connection = runtime
@@ -1413,9 +1680,14 @@ async fn retired_session_unsubscribes_replayed_legacy_resources() {
         .unwrap();
     assert!(connection.connection_epoch() > epoch);
     assert!(connection.subscription_status().await.is_none());
+    assert!(
+        peer.current_subscriptions()
+            .await
+            .contains("test://messages")
+    );
     drop(events);
     drop(exclusive);
-    eventually(async || peer.state.lock().await.resource_subscriptions.is_empty()).await;
+    eventually(async || peer.current_subscriptions().await.is_empty()).await;
     // Cleanup must also remove SDK desired state, not just the server's watch.
     connection
         .resolve_auth(AuthResolution::Cancelled {
@@ -1423,7 +1695,7 @@ async fn retired_session_unsubscribes_replayed_legacy_resources() {
         })
         .await
         .unwrap();
-    assert!(peer.state.lock().await.resource_subscriptions.is_empty());
+    assert!(peer.current_subscriptions().await.is_empty());
 }
 
 fn remote_skill(name: &str) -> Value {

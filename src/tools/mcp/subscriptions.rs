@@ -697,7 +697,116 @@ enum Input {
         uri: String,
     },
 }
+
+// The SDK publishes the replacement before awaiting old-transport shutdown.
+// The operation lease excludes other publishers until this guard is dropped.
+struct ResourceInstall<'a> {
+    connection: &'a McpConnection,
+    epoch: u64,
+    replay: &'a mut ReplayCleanup,
+    changed: &'a Notify,
+}
+
+impl Drop for ResourceInstall<'_> {
+    fn drop(&mut self) {
+        if self.connection.connection_epoch() != self.epoch {
+            self.replay.installed = true;
+            self.changed.notify_waiters();
+        }
+    }
+}
+
 impl McpSubscriptionTool {
+    async fn read_resource(&self, server: &str, uri: &str) -> Result<Value, ToolError> {
+        // Unlike AgentKit's tool adapter, the raw connection returns a typed
+        // challenge without invoking the configured responder. Keep ownership
+        // through reconnect and one replay, including cancellation cleanup.
+        // Acquisition may publish machine credentials. Let that publication
+        // settle even if the caller drops the receiver of the resulting lease.
+        let runtime = self.runtime.clone();
+        let name = server.to_owned();
+        let lease = tokio::spawn(async move {
+            runtime
+                .acquire_operation(InvocationTarget::Server(&name))
+                .await
+        })
+        .await
+        .map_err(unavailable)??;
+        let session = self
+            .runtime
+            .inner
+            .oauth_sessions
+            .lock()
+            .await
+            .get(server)
+            .cloned();
+        if let Some(session) = &session {
+            session.check_usable().map_err(unavailable)?;
+        }
+        let connection = connection(&self.runtime.inner, server)
+            .await
+            .ok_or_else(|| unavailable("MCP server is not connected"))?;
+        let challenge = match connection.read_resource(uri).await {
+            Ok(result) => return serde_json::to_value(result).map_err(unavailable),
+            Err(McpError::AuthRequired(request)) => *request,
+            Err(error) => return Err(unavailable(error)),
+        };
+        let responder = connection
+            .handler_config()
+            .auth
+            .as_ref()
+            .ok_or_else(|| unavailable("MCP server requires authentication"))?;
+        let mut replay = ReplayCleanup::new(
+            session,
+            self.runtime.clone(),
+            Some((lease.server, lease.fingerprint)),
+        )?;
+        let resolution = match responder.resolve(challenge).await {
+            Ok(provided @ AuthResolution::Provided { .. }) => provided,
+            other => {
+                replay
+                    .finish(ReplayOutcome::LoginRequired)
+                    .await
+                    .map_err(unavailable)?;
+                return Err(match other {
+                    Err(error) => unavailable(error),
+                    Ok(_) => unavailable("MCP authentication cancelled"),
+                });
+            }
+        };
+        let installation = ResourceInstall {
+            connection: &connection,
+            epoch: connection.connection_epoch(),
+            replay: &mut replay,
+            changed: &self.runtime.inner.subscriptions.changed,
+        };
+        let applied = connection.resolve_auth(resolution).await;
+        drop(installation);
+        let result = match applied {
+            Ok(()) => connection.read_resource(uri).await,
+            // A transport failure is not evidence that the grant was rejected.
+            Err(error) => Err(error),
+        };
+        match result {
+            Err(McpError::AuthRequired(latest)) => {
+                replay
+                    .finish(ReplayOutcome::Rejected(Some(latest)))
+                    .await
+                    .map_err(unavailable)?;
+                Err(unavailable(
+                    "MCP credentials were rejected after refresh; call auth with that server name",
+                ))
+            }
+            result => {
+                replay
+                    .finish(ReplayOutcome::Usable)
+                    .await
+                    .map_err(unavailable)?;
+                serde_json::to_value(result.map_err(unavailable)?).map_err(unavailable)
+            }
+        }
+    }
+
     pub fn new(runtime: McpRuntime) -> Self {
         let boolean = object([("type", "boolean".into())]);
         let string = object([("type", "string".into())]);
@@ -823,7 +932,7 @@ impl Tool for McpSubscriptionTool {
     async fn invoke(
         &self,
         request: ToolRequest,
-        _: &mut ToolContext<'_>,
+        context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
         let input: Input = serde_json::from_value(request.input)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
@@ -894,32 +1003,46 @@ impl Tool for McpSubscriptionTool {
             Input::Unsubscribe { .. } => {
                 return Err(ToolError::InvalidInput("Supply either server or id".into()));
             }
-            Input::ListResources { server } => {
-                self.runtime.reload_config().await.map_err(unavailable)?;
-                self.runtime
-                    .initialize_uninitialized()
-                    .await
-                    .map_err(unavailable)?;
-                let c = connection(&self.runtime.inner, &server)
-                    .await
-                    .ok_or_else(|| unavailable("MCP server is not connected"))?;
-                object([(
-                    "resources",
-                    serde_json::to_value(c.list_resources().await.map_err(unavailable)?)
-                        .map_err(unavailable)?,
-                )])
-            }
-            Input::ReadResource { server, uri } => {
-                self.runtime.reload_config().await.map_err(unavailable)?;
-                self.runtime
-                    .initialize_uninitialized()
-                    .await
-                    .map_err(unavailable)?;
-                let c = connection(&self.runtime.inner, &server)
-                    .await
-                    .ok_or_else(|| unavailable("MCP server is not connected"))?;
-                serde_json::to_value(c.read_resource(&uri).await.map_err(unavailable)?)
-                    .map_err(unavailable)?
+            Input::ListResources { ref server } | Input::ReadResource { ref server, .. } => {
+                let operation = tokio::time::timeout(DEFAULT_TOOL_TIMEOUT, async {
+                    self.runtime.reload_config().await.map_err(unavailable)?;
+                    // As with reload, the publication owner must outlive a cancelled waiter.
+                    let runtime = self.runtime.clone();
+                    let name = server.clone();
+                    tokio::spawn(async move { runtime.initialize_servers(&[name]).await })
+                        .await
+                        .map_err(unavailable)?
+                        .map_err(unavailable)?;
+                    if let Input::ReadResource { uri, .. } = &input {
+                        return self.read_resource(server, uri).await;
+                    }
+                    let gate = self.runtime.operation_gate(server).await;
+                    let _operation = gate.read_owned().await;
+                    let c = connection(&self.runtime.inner, server)
+                        .await
+                        .ok_or_else(|| unavailable("MCP server is not connected"))?;
+                    Ok(object([(
+                        "resources",
+                        serde_json::to_value(c.list_resources().await.map_err(unavailable)?)
+                            .map_err(unavailable)?,
+                    )]))
+                });
+                let response = if let Some(cancellation) = context.cancellation.clone() {
+                    let cancelled = std::pin::pin!(cancellation.cancelled());
+                    let operation = std::pin::pin!(operation);
+                    match futures_util::future::select(cancelled, operation).await {
+                        futures_util::future::Either::Left(_) => return Err(ToolError::Cancelled),
+                        futures_util::future::Either::Right((result, _)) => result,
+                    }
+                } else {
+                    operation.await
+                };
+                response.map_err(|_| {
+                    ToolError::ExecutionFailed(format!(
+                        "MCP resource operation timed out after {} seconds",
+                        DEFAULT_TOOL_TIMEOUT.as_secs()
+                    ))
+                })??
             }
         };
         Ok(ToolResult::new(ToolResultPart::success(
@@ -951,8 +1074,8 @@ mod tests {
     use agentkit_tools_core::{AllowAllPermissions, OwnedToolContext};
     use serde_json::json;
 
-    async fn call(tool: &McpSubscriptionTool, session: &str, input: Value) -> Value {
-        let context = OwnedToolContext {
+    fn context(session: &str) -> OwnedToolContext {
+        OwnedToolContext {
             session_id: SessionId::new(session),
             turn_id: TurnId::new("turn"),
             metadata: MetadataMap::new(),
@@ -961,7 +1084,11 @@ mod tests {
             cancellation: None,
             execution_scope: None,
             approved_request: None,
-        };
+        }
+    }
+
+    async fn call(tool: &McpSubscriptionTool, session: &str, input: Value) -> Value {
+        let context = context(session);
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             tool.invoke(
@@ -976,6 +1103,50 @@ mod tests {
             panic!("expected structured response");
         };
         value
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn list_resources_times_out_waiting_for_gate_before_connection_lookup() {
+        let runtime = super::super::empty();
+        let _writer = runtime.operation_gate("remote").await.write_owned().await;
+        let tool = McpSubscriptionTool::new(runtime);
+        let request = ToolRequest::new(
+            "list",
+            tool.spec.name.clone(),
+            json!({"operation":"list_resources", "server":"remote"}),
+            "alice",
+            "turn",
+        );
+        let context = context("alice");
+        let result = tool.invoke(request, &mut context.borrowed()).await;
+        assert!(
+            matches!(result, Err(ToolError::ExecutionFailed(message)) if message.contains("timed out"))
+        );
+    }
+
+    #[tokio::test]
+    async fn resource_operations_honor_cancellation_while_waiting_for_reload() {
+        let runtime = super::super::empty();
+        let _reload = runtime.inner.reload_flight.acquire().await.unwrap();
+        let tool = McpSubscriptionTool::new(runtime.clone());
+        for input in [
+            json!({"operation":"list_resources", "server":"remote"}),
+            json!({"operation":"read_resource", "server":"remote", "uri":"test://messages"}),
+        ] {
+            let controller = agentkit_core::CancellationController::new();
+            let mut context = context("alice");
+            context.cancellation = Some(controller.handle().checkpoint());
+            let request =
+                ToolRequest::new("resource", tool.spec.name.clone(), input, "alice", "turn");
+            let mut borrowed = context.borrowed();
+            let mut operation = tool.invoke(request, &mut borrowed);
+            assert!(futures_util::poll!(&mut operation).is_pending());
+            controller.interrupt();
+            let result = tokio::time::timeout(Duration::from_secs(5), operation)
+                .await
+                .unwrap();
+            assert!(matches!(result, Err(ToolError::Cancelled)));
+        }
     }
 
     #[tokio::test]

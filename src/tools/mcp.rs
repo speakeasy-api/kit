@@ -1155,7 +1155,13 @@ impl McpAuthResponder for AuthRecorder {
                     // await-free, allocation-free, and visible under all guards.
                     let mut next_challenges = challenges.clone();
                     let mut next_active = active.clone();
-                    next_challenges.insert(server.clone(), request);
+                    // A silent refresh cannot satisfy a pending resource scope upgrade.
+                    if !next_challenges
+                        .get(&server)
+                        .is_some_and(resource_scope_denied)
+                    {
+                        next_challenges.insert(server.clone(), request);
+                    }
                     next_active.insert(server, generation);
                     let retired_challenges = std::mem::replace(&mut *challenges, next_challenges);
                     let retired_active = std::mem::replace(&mut *active, next_active);
@@ -1207,10 +1213,13 @@ impl McpAuthResponder for AuthRecorder {
                 .is_some_and(|prior| current.fingerprint == prior.fingerprint)
         {
             let mut next = challenges.clone();
+            let keep_grant = resource_scope_denied(&request);
             next.insert(server.clone(), request);
             Some((
                 std::mem::replace(&mut *challenges, next),
-                std::mem::replace(&mut current.status, ServerStatus::AuthenticationRequired),
+                (!keep_grant).then(|| {
+                    std::mem::replace(&mut current.status, ServerStatus::AuthenticationRequired)
+                }),
             ))
         } else {
             None
@@ -1246,6 +1255,13 @@ fn challenge_requires_interactive_authorization(challenge: &MetadataMap) -> bool
         || challenge.get("insufficient_scope").and_then(Value::as_bool) == Some(true)
 }
 
+// An interactive scope upgrade for one resource does not invalidate the
+// existing grant for tools. Keep the challenge available to explicit auth.
+fn resource_scope_denied(request: &AuthRequest) -> bool {
+    matches!(request.operation, AuthOperation::McpResourceRead { .. })
+        && challenge_requires_interactive_authorization(&request.challenge)
+}
+
 fn agentkit_replay_rejected(error: &str) -> bool {
     error.contains(AGENTKIT_REPLAY_REJECTED)
 }
@@ -1262,7 +1278,10 @@ fn can_opportunistically_refresh(request: &AuthRequest, record: &ServerRecord) -
     record.url.is_some()
         && !record.static_authorization
         && matches!(record.status, ServerStatus::Connected)
-        && matches!(&request.operation, AuthOperation::McpToolCall { .. })
+        && matches!(
+            &request.operation,
+            AuthOperation::McpToolCall { .. } | AuthOperation::McpResourceRead { .. }
+        )
         && request.challenge.get("flow_kind").and_then(Value::as_str) == Some("http_bearer")
         && !challenge_requires_interactive_authorization(&request.challenge)
 }
@@ -2207,32 +2226,44 @@ impl McpRuntime {
         gate
     }
 
-    async fn server_for_tool(&self, tool: &str) -> Option<(String, Vec<u8>, bool, bool)> {
-        self.inner
-            .servers
-            .read()
-            .await
-            .iter()
-            .filter(|(server, _)| tool.starts_with(&format!("mcp_{server}_")))
-            .max_by_key(|(server, _)| server.len())
-            .map(|(server, record)| {
-                (
-                    server.clone(),
-                    record.fingerprint.clone(),
-                    serializes_tool_calls(record),
-                    record.plugin_owned,
-                )
-            })
+    async fn invocation_server(
+        &self,
+        target: InvocationTarget<'_>,
+    ) -> Option<(String, Vec<u8>, bool, bool)> {
+        let servers = self.inner.servers.read().await;
+        let (server, record) = match target {
+            InvocationTarget::Server(name) => servers.get_key_value(name),
+            InvocationTarget::Tool(tool) => servers
+                .iter()
+                .filter(|(server, _)| tool.starts_with(&format!("mcp_{server}_")))
+                .max_by_key(|(server, _)| server.len()),
+        }?;
+        Some((
+            server.clone(),
+            record.fingerprint.clone(),
+            serializes_tool_calls(record),
+            record.plugin_owned,
+        ))
     }
 
     async fn acquire_invocation(&self, tool: &str) -> Result<McpInvocationLease, ToolError> {
+        self.acquire_operation(InvocationTarget::Tool(tool)).await
+    }
+
+    async fn acquire_operation(
+        &self,
+        target: InvocationTarget<'_>,
+    ) -> Result<McpInvocationLease, ToolError> {
         self.ensure_healthy().map_err(ToolError::Unavailable)?;
         let Some((server, fingerprint, serializes, plugin_owned)) =
-            self.server_for_tool(tool).await
+            self.invocation_server(target).await
         else {
-            return Err(ToolError::Unavailable(format!(
-                "MCP tool is no longer available: {tool}"
-            )));
+            return Err(ToolError::Unavailable(match target {
+                InvocationTarget::Tool(tool) => format!("MCP tool is no longer available: {tool}"),
+                InvocationTarget::Server(name) => {
+                    format!("MCP server is no longer available: {name}")
+                }
+            }));
         };
         let gate = self.operation_gate(&server).await;
         let operation = if serializes {
@@ -2244,12 +2275,12 @@ impl McpRuntime {
             (Some(source), true) => Some(source.generation_lease().await),
             _ => None,
         };
-        let current = self.server_for_tool(tool).await;
+        let current = self.invocation_server(target).await;
         if !current.is_some_and(|(current_server, current_fingerprint, _, _)| {
             current_server == server && current_fingerprint == fingerprint
         }) {
             return Err(ToolError::Unavailable(
-                "MCP configuration changed while the tool was waiting; retry the call".into(),
+                "MCP configuration changed while the operation was waiting; retry the call".into(),
             ));
         }
         let authentication_required =
@@ -2321,8 +2352,7 @@ impl McpRuntime {
         server: &str,
         fingerprint: &[u8],
         generation: u64,
-        authenticated: bool,
-        force_interactive: bool,
+        outcome: &ReplayOutcome,
         expected: Option<&Arc<OAuthSession>>,
     ) -> bool {
         let mut challenges = self.inner.challenges.lock().await;
@@ -2348,16 +2378,25 @@ impl McpRuntime {
         let mut next_challenges = challenges.clone();
         let mut next_active = active.clone();
         next_active.remove(server);
-        if isolated || authenticated {
+        let authenticated = matches!(outcome, ReplayOutcome::Usable);
+        let mut keep_grant = false;
+        if isolated || (authenticated && !challenges.get(server).is_some_and(resource_scope_denied))
+        {
             next_challenges.remove(server);
-        } else if force_interactive && let Some(challenge) = next_challenges.get_mut(server) {
+        } else if let ReplayOutcome::Rejected(latest) = outcome
+            && let Some(challenge) = next_challenges.get_mut(server)
+        {
+            if let Some(request) = latest {
+                keep_grant = resource_scope_denied(request);
+                *challenge = request.as_ref().clone();
+            }
             challenge
                 .challenge
                 .insert("insufficient_scope".into(), Value::Bool(true));
         }
         let next_status = if isolated || !challenges.contains_key(server) {
             None
-        } else if authenticated {
+        } else if authenticated || keep_grant {
             Some(ServerStatus::Connected)
         } else {
             Some(ServerStatus::AuthenticationRequired)
@@ -4056,7 +4095,16 @@ impl Tool for AuthTool {
     }
 }
 
+enum ReplayOutcome {
+    Usable,
+    LoginRequired,
+    // The tool adapter flattens a second challenge; raw reads retain it.
+    Rejected(Option<Box<AuthRequest>>),
+}
+
 struct ReplayCleanup {
+    installed: bool,
+    outcome: ReplayOutcome,
     session: Option<Arc<OAuthSession>>,
     target: Option<(McpRuntime, String, Vec<u8>, tokio::runtime::Handle)>,
     obligation: Option<CleanupObligation>,
@@ -4068,6 +4116,8 @@ impl ReplayCleanup {
             session: None,
             target: None,
             obligation: None,
+            installed: false,
+            outcome: ReplayOutcome::Usable,
         }
     }
 
@@ -4096,22 +4146,27 @@ impl ReplayCleanup {
             session,
             target,
             obligation: None,
+            installed: false,
+            outcome: ReplayOutcome::Usable,
         })
     }
 
-    async fn finish(
-        mut self,
-        commit: bool,
-        authenticated: bool,
-        force_interactive: bool,
-    ) -> Result<Option<u64>, OAuthSessionError> {
+    // Record installation synchronously, before awaiting a replay that may be
+    // cancelled. Drop must settle the same bearer the transport is using.
+    fn installed(mut self) -> Self {
+        self.installed = true;
+        self
+    }
+
+    async fn finish(mut self, outcome: ReplayOutcome) -> Result<Option<u64>, OAuthSessionError> {
+        self.outcome = outcome;
         let Some(session) = &self.session else {
             return Ok(None);
         };
         let obligation = CleanupObligation::claim(session)?;
         let generation = obligation.generation();
         self.obligation = Some(obligation);
-        let result = session.finish_replay(generation, commit);
+        let result = session.finish_replay(generation, self.installed);
         if let Some(obligation) = &self.obligation
             && let Some((runtime, server, fingerprint, _)) = &self.target
         {
@@ -4120,8 +4175,7 @@ impl ReplayCleanup {
                     server,
                     fingerprint,
                     obligation.generation(),
-                    authenticated,
-                    force_interactive,
+                    &self.outcome,
                     Some(session),
                 )
                 .await;
@@ -4162,18 +4216,18 @@ impl Drop for ReplayCleanup {
                 }
             },
         };
-        let _completion = session.finish_replay(obligation.generation(), false);
+        let _completion = session.finish_replay(obligation.generation(), self.installed);
         if let Some((runtime, server, fingerprint, handle)) = self.target.take() {
             // Capture the armed obligation itself, not only its identifiers.
             // Runtime destruction before first poll drops it and fences reuse.
+            let outcome = std::mem::replace(&mut self.outcome, ReplayOutcome::Usable);
             handle.spawn(async move {
                 if runtime
                     .finish_tool_call(
                         &server,
                         &fingerprint,
                         obligation.generation(),
-                        true,
-                        false,
+                        &outcome,
                         Some(&session),
                     )
                     .await
@@ -4201,6 +4255,12 @@ pub struct McpTool {
 enum McpOperationGuard {
     Shared(OwnedRwLockReadGuard<()>),
     Exclusive(OwnedRwLockWriteGuard<()>),
+}
+
+#[derive(Clone, Copy)]
+enum InvocationTarget<'a> {
+    Tool(&'a str),
+    Server(&'a str),
 }
 
 struct McpInvocationLease {
@@ -4338,7 +4398,11 @@ impl McpTool {
             // A resumed conversation can invoke a previously discovered tool
             // without searching this attachment's fresh, lazily populated catalog.
             if self.catalog.get(&tool_name).is_none() {
-                if let Some((server, _, _, _)) = self.runtime.server_for_tool(&name).await {
+                if let Some((server, _, _, _)) = self
+                    .runtime
+                    .invocation_server(InvocationTarget::Tool(&name))
+                    .await
+                {
                     self.runtime
                         .initialize_servers(&[server])
                         .await
@@ -4462,14 +4526,19 @@ impl McpTool {
         let auth_not_applied = error.as_deref().is_some_and(agentkit_auth_not_applied);
         let reached_server = succeeded || error.is_some() && !auth_not_applied;
         let interrupted = matches!(outcome, ToolExecutionOutcome::Interrupted(_));
-        if let Err(error) = replay
-            .finish(
-                reached_server,
-                interrupted || reached_server && !replay_rejected,
-                replay_rejected,
-            )
-            .await
-        {
+        let replay = if reached_server {
+            replay.installed()
+        } else {
+            replay
+        };
+        let settlement = if replay_rejected {
+            ReplayOutcome::Rejected(None)
+        } else if interrupted || reached_server {
+            ReplayOutcome::Usable
+        } else {
+            ReplayOutcome::LoginRequired
+        };
+        if let Err(error) = replay.finish(settlement).await {
             return ToolExecutionOutcome::Failed(ToolError::ExecutionFailed(error.to_string()));
         }
         if replay_rejected {
@@ -5566,9 +5635,15 @@ mod tests {
     }
 
     #[test]
-    fn opportunistic_refresh_requires_a_plain_connected_oauth_tool_challenge() {
+    fn opportunistic_refresh_requires_a_plain_connected_oauth_challenge() {
         let record = connected_oauth_record();
         let mut request = tool_auth_request();
+        assert!(can_opportunistically_refresh(&request, &record));
+        request.operation = AuthOperation::McpResourceRead {
+            server_id: "remote".into(),
+            resource_id: "test://messages".into(),
+            metadata: MetadataMap::new(),
+        };
         assert!(can_opportunistically_refresh(&request, &record));
 
         request
@@ -5730,6 +5805,101 @@ mod tests {
         ));
         session.finish_replay(generation, true).unwrap();
         assert_eq!(session.lock_tokens().unwrap().event_bearer(), "new-access");
+    }
+
+    fn resource_denial() -> AuthRequest {
+        let mut request = tool_auth_request();
+        request.operation = AuthOperation::McpResourceRead {
+            server_id: "remote".into(),
+            resource_id: "test://messages".into(),
+            metadata: MetadataMap::new(),
+        };
+        request
+            .challenge
+            .insert("required_scope".into(), json!("messages.read"));
+        request
+    }
+
+    #[tokio::test]
+    async fn resource_denial_preserves_scope_and_tool_refresh() {
+        let (session, issuer, _seen) = refreshable_oauth_session().await;
+        let runtime = oauth_runtime(&session).await;
+        let recorder = recorder_for(&runtime);
+        assert!(recorder.resolve(resource_denial()).await.is_err());
+        assert_eq!(
+            runtime.inner.challenges.lock().await["remote"].challenge["required_scope"],
+            "messages.read"
+        );
+        let replay = ReplayCleanup::new(
+            Some(session.clone()),
+            runtime.clone(),
+            Some(("remote".into(), vec![1])),
+        )
+        .unwrap();
+        assert!(matches!(
+            recorder.resolve(tool_auth_request()).await.unwrap(),
+            AuthResolution::Provided { .. }
+        ));
+        issuer.await.unwrap();
+        // A transient installation failure must leave the old transport usable
+        // and the already refreshed bearer available for the next attempt.
+        replay.finish(super::ReplayOutcome::Usable).await.unwrap();
+        assert_eq!(session.lock_tokens().unwrap().applied, "old-access");
+        let retry = ReplayCleanup::new(
+            Some(session.clone()),
+            runtime.clone(),
+            Some(("remote".into(), vec![1])),
+        )
+        .unwrap();
+        assert!(matches!(
+            recorder.resolve(tool_auth_request()).await.unwrap(),
+            AuthResolution::Provided { .. }
+        ));
+        retry
+            .installed()
+            .finish(super::ReplayOutcome::Usable)
+            .await
+            .unwrap();
+
+        assert_eq!(session.lock_tokens().unwrap().applied, "new-access");
+        // Explicit auth must still request the scope missing from the resource read.
+        let challenges = runtime.inner.challenges.lock().await;
+        let challenge = &challenges["remote"].challenge;
+        assert!(challenge_requires_interactive_authorization(challenge));
+        assert_eq!(challenge["required_scope"], "messages.read");
+    }
+
+    #[tokio::test]
+    async fn replay_scope_denial_retains_latest_challenge_and_connected_grant() {
+        let (session, issuer, _seen) = refreshable_oauth_session().await;
+        let runtime = oauth_runtime(&session).await;
+        let recorder = recorder_for(&runtime);
+        let replay = ReplayCleanup::new(
+            Some(session.clone()),
+            runtime.clone(),
+            Some(("remote".into(), vec![1])),
+        )
+        .unwrap();
+        let mut first = resource_denial();
+        first.challenge.remove("required_scope");
+        recorder.resolve(first).await.unwrap();
+        issuer.await.unwrap();
+        replay
+            .installed()
+            .finish(super::ReplayOutcome::Rejected(Some(Box::new(
+                resource_denial(),
+            ))))
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.inner.challenges.lock().await["remote"].challenge["required_scope"],
+            "messages.read"
+        );
+        assert!(can_opportunistically_refresh(
+            &tool_auth_request(),
+            &runtime.inner.servers.read().await["remote"]
+        ));
+        assert_eq!(session.lock_tokens().unwrap().applied, "new-access");
     }
 
     #[tokio::test]
@@ -6272,7 +6442,10 @@ mod tests {
                 std::thread::spawn(move || drop(replay)).join().unwrap();
             } else {
                 assert!(matches!(
-                    replay.finish(true, true, false).await,
+                    replay
+                        .installed()
+                        .finish(super::ReplayOutcome::Usable)
+                        .await,
                     Err(OAuthSessionError::Isolated)
                 ));
             }
@@ -6330,7 +6503,7 @@ mod tests {
         backend.await.unwrap();
         poison_oauth_tokens(&session);
         let challenges = runtime.inner.challenges.lock().await;
-        let mut finishing = Box::pin(replay.finish(true, true, false));
+        let mut finishing = Box::pin(replay.installed().finish(super::ReplayOutcome::Usable));
         assert!(futures_util::poll!(finishing.as_mut()).is_pending());
         drop(finishing);
         drop(challenges);
@@ -6385,7 +6558,7 @@ mod tests {
         replacement_backend.await.unwrap();
         assert_eq!(old.current_generation(), replacement.current_generation());
         assert!(matches!(
-            replay.finish(false, true, false).await,
+            replay.finish(super::ReplayOutcome::Usable).await,
             Err(OAuthSessionError::Isolated)
         ));
         assert_eq!(
@@ -7051,7 +7224,13 @@ mod tests {
             .insert("remote".into(), 1);
 
         runtime
-            .finish_tool_call("remote", &[1], 1, false, true, None)
+            .finish_tool_call(
+                "remote",
+                &[1],
+                1,
+                &super::ReplayOutcome::Rejected(None),
+                None,
+            )
             .await;
 
         assert!(matches!(
