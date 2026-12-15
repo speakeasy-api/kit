@@ -19,6 +19,7 @@ struct PeerState {
     tools: Vec<Value>,
     scope_required: bool,
     reject_first_token: bool,
+    required_resource_token: Option<&'static str>,
     fail: bool,
     gates: VecDeque<(oneshot::Receiver<()>, oneshot::Sender<()>)>,
     modern: bool,
@@ -69,6 +70,7 @@ impl Peer {
             tools,
             scope_required: false,
             reject_first_token: false,
+            required_resource_token: None,
             fail: false,
             gates: VecDeque::new(),
             modern,
@@ -272,7 +274,17 @@ async fn serve(
         response(&mut stream, "202 Accepted", None).await;
         return;
     };
-    let result = match request["method"].as_str().unwrap() {
+    let method = request["method"].as_str().unwrap();
+    if matches!(method, "resources/read" | "resources/list")
+        && let Some(token) = state.lock().await.required_resource_token
+        && !header
+            .to_ascii_lowercase()
+            .contains(&format!("authorization: bearer {token}"))
+    {
+        let _ = stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        return;
+    }
+    let result = match method {
         "server/discover" => {
             if !state.lock().await.modern {
                 response(&mut stream, "200 OK", Some(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"legacy peer"}}))).await;
@@ -1368,6 +1380,112 @@ async fn live_pinned_sdk_discovery() {
         servers
             .iter()
             .any(|server| server["status"] == "authenticated")
+    );
+}
+
+#[tokio::test]
+async fn native_resource_read_refreshes_after_notification_and_keeps_watch() {
+    resource_refresh("new-access").await;
+}
+
+#[tokio::test]
+async fn native_resource_read_stops_when_refreshed_credentials_are_rejected() {
+    resource_refresh("unaccepted").await;
+}
+
+async fn resource_refresh(required_token: &'static str) {
+    let directory = tempfile::tempdir().unwrap();
+    let peer = Peer::new(vec![]).await;
+    let runtime = runtime(&directory.path().join("mcp.json"), &[("remote", &peer)]).await;
+    let fingerprint = runtime.inner.servers.read().await["remote"]
+        .fingerprint
+        .clone();
+    let (mut owner, issuer, _seen) = super::tests::refreshable_oauth_session().await;
+    Arc::get_mut(&mut owner).unwrap().login = Some(peer_login(&peer, "old-access").await);
+    let applied = runtime
+        .apply_credentials(
+            "remote",
+            connect_auth_request("remote"),
+            admission::bearer(owner.login.as_ref(), "old-access".into()),
+        )
+        .await
+        .unwrap();
+    runtime
+        .commit_auth_state(
+            "remote",
+            &fingerprint,
+            None,
+            None,
+            applied.status(),
+            Some(owner),
+        )
+        .await
+        .unwrap();
+    applied.complete().unwrap();
+
+    let mut route = runtime.subscribe("refresh-test".into()).unwrap();
+    let tool = subscriptions::McpSubscriptionTool::new(runtime.clone());
+    let watch = invoke_discovery(
+        &tool,
+        json!({"operation":"subscribe","server":"remote",
+            "notifications":{"resourceSubscriptions":["test://messages"]}}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        watch["acknowledged"]["resourceSubscriptions"],
+        json!(["test://messages"])
+    );
+    let read = json!({"operation":"read_resource","server":"remote","uri":"test://messages"});
+    let initial = invoke_discovery(&tool, read.clone()).await.unwrap();
+    assert_eq!(
+        initial["contents"][0]["text"],
+        "Hello from the subscribed resource"
+    );
+
+    peer.state.lock().await.required_resource_token = Some(required_token);
+    peer.resource_updated();
+    tokio::time::timeout(Duration::from_secs(15), route.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let result = invoke_discovery(&tool, read).await;
+    issuer.await.unwrap();
+    if required_token != "new-access" {
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("rejected after refresh")
+        );
+        assert!(matches!(
+            runtime.inner.servers.read().await["remote"].status,
+            ServerStatus::AuthenticationRequired
+        ));
+        return;
+    }
+    assert_eq!(result.unwrap(), initial);
+    peer.resource_updated();
+    tokio::time::timeout(Duration::from_secs(10), route.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(runtime.inner.pending.lock().await.is_empty());
+
+    // A separate operation must also use the refreshed transport.
+    let listing = invoke_discovery(
+        &tool,
+        json!({"operation":"list_resources","server":"remote"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listing["resources"][0]["uri"], "test://messages");
+    let status = invoke_discovery(&tool, json!({"operation":"status","server":"remote"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        status["acknowledged"]["resourceSubscriptions"],
+        json!(["test://messages"])
     );
 }
 

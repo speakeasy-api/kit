@@ -1262,7 +1262,10 @@ fn can_opportunistically_refresh(request: &AuthRequest, record: &ServerRecord) -
     record.url.is_some()
         && !record.static_authorization
         && matches!(record.status, ServerStatus::Connected)
-        && matches!(&request.operation, AuthOperation::McpToolCall { .. })
+        && matches!(
+            &request.operation,
+            AuthOperation::McpToolCall { .. } | AuthOperation::McpResourceRead { .. }
+        )
         && request.challenge.get("flow_kind").and_then(Value::as_str) == Some("http_bearer")
         && !challenge_requires_interactive_authorization(&request.challenge)
 }
@@ -2207,32 +2210,44 @@ impl McpRuntime {
         gate
     }
 
-    async fn server_for_tool(&self, tool: &str) -> Option<(String, Vec<u8>, bool, bool)> {
-        self.inner
-            .servers
-            .read()
-            .await
-            .iter()
-            .filter(|(server, _)| tool.starts_with(&format!("mcp_{server}_")))
-            .max_by_key(|(server, _)| server.len())
-            .map(|(server, record)| {
-                (
-                    server.clone(),
-                    record.fingerprint.clone(),
-                    serializes_tool_calls(record),
-                    record.plugin_owned,
-                )
-            })
+    async fn invocation_server(
+        &self,
+        target: InvocationTarget<'_>,
+    ) -> Option<(String, Vec<u8>, bool, bool)> {
+        let servers = self.inner.servers.read().await;
+        let (server, record) = match target {
+            InvocationTarget::Server(name) => servers.get_key_value(name),
+            InvocationTarget::Tool(tool) => servers
+                .iter()
+                .filter(|(server, _)| tool.starts_with(&format!("mcp_{server}_")))
+                .max_by_key(|(server, _)| server.len()),
+        }?;
+        Some((
+            server.clone(),
+            record.fingerprint.clone(),
+            serializes_tool_calls(record),
+            record.plugin_owned,
+        ))
     }
 
     async fn acquire_invocation(&self, tool: &str) -> Result<McpInvocationLease, ToolError> {
+        self.acquire_operation(InvocationTarget::Tool(tool)).await
+    }
+
+    async fn acquire_operation(
+        &self,
+        target: InvocationTarget<'_>,
+    ) -> Result<McpInvocationLease, ToolError> {
         self.ensure_healthy().map_err(ToolError::Unavailable)?;
         let Some((server, fingerprint, serializes, plugin_owned)) =
-            self.server_for_tool(tool).await
+            self.invocation_server(target).await
         else {
-            return Err(ToolError::Unavailable(format!(
-                "MCP tool is no longer available: {tool}"
-            )));
+            return Err(ToolError::Unavailable(match target {
+                InvocationTarget::Tool(tool) => format!("MCP tool is no longer available: {tool}"),
+                InvocationTarget::Server(name) => {
+                    format!("MCP server is no longer available: {name}")
+                }
+            }));
         };
         let gate = self.operation_gate(&server).await;
         let operation = if serializes {
@@ -2244,12 +2259,12 @@ impl McpRuntime {
             (Some(source), true) => Some(source.generation_lease().await),
             _ => None,
         };
-        let current = self.server_for_tool(tool).await;
+        let current = self.invocation_server(target).await;
         if !current.is_some_and(|(current_server, current_fingerprint, _, _)| {
             current_server == server && current_fingerprint == fingerprint
         }) {
             return Err(ToolError::Unavailable(
-                "MCP configuration changed while the tool was waiting; retry the call".into(),
+                "MCP configuration changed while the operation was waiting; retry the call".into(),
             ));
         }
         let authentication_required =
@@ -4203,6 +4218,12 @@ enum McpOperationGuard {
     Exclusive(OwnedRwLockWriteGuard<()>),
 }
 
+#[derive(Clone, Copy)]
+enum InvocationTarget<'a> {
+    Tool(&'a str),
+    Server(&'a str),
+}
+
 struct McpInvocationLease {
     server: String,
     fingerprint: Vec<u8>,
@@ -4338,7 +4359,11 @@ impl McpTool {
             // A resumed conversation can invoke a previously discovered tool
             // without searching this attachment's fresh, lazily populated catalog.
             if self.catalog.get(&tool_name).is_none() {
-                if let Some((server, _, _, _)) = self.runtime.server_for_tool(&name).await {
+                if let Some((server, _, _, _)) = self
+                    .runtime
+                    .invocation_server(InvocationTarget::Tool(&name))
+                    .await
+                {
                     self.runtime
                         .initialize_servers(&[server])
                         .await
@@ -5566,9 +5591,15 @@ mod tests {
     }
 
     #[test]
-    fn opportunistic_refresh_requires_a_plain_connected_oauth_tool_challenge() {
+    fn opportunistic_refresh_requires_a_plain_connected_oauth_challenge() {
         let record = connected_oauth_record();
         let mut request = tool_auth_request();
+        assert!(can_opportunistically_refresh(&request, &record));
+        request.operation = AuthOperation::McpResourceRead {
+            server_id: "remote".into(),
+            resource_id: "test://messages".into(),
+            metadata: MetadataMap::new(),
+        };
         assert!(can_opportunistically_refresh(&request, &record));
 
         request

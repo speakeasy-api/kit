@@ -698,6 +698,77 @@ enum Input {
     },
 }
 impl McpSubscriptionTool {
+    async fn read_resource(&self, server: &str, uri: &str) -> Result<Value, ToolError> {
+        // Unlike AgentKit's tool adapter, the raw connection returns a typed
+        // challenge without invoking the configured responder. Keep ownership
+        // through reconnect and one replay, including cancellation cleanup.
+        let lease = self
+            .runtime
+            .acquire_operation(InvocationTarget::Server(server))
+            .await?;
+        let session = self
+            .runtime
+            .inner
+            .oauth_sessions
+            .lock()
+            .await
+            .get(server)
+            .cloned();
+        if let Some(session) = &session {
+            session.check_usable().map_err(unavailable)?;
+        }
+        let connection = connection(&self.runtime.inner, server)
+            .await
+            .ok_or_else(|| unavailable("MCP server is not connected"))?;
+        let challenge = match connection.read_resource(uri).await {
+            Ok(result) => return serde_json::to_value(result).map_err(unavailable),
+            Err(McpError::AuthRequired(request)) => *request,
+            Err(error) => return Err(unavailable(error)),
+        };
+        let responder = connection
+            .handler_config()
+            .auth
+            .as_ref()
+            .ok_or_else(|| unavailable("MCP server requires authentication"))?;
+        let replay = ReplayCleanup::new(
+            session,
+            self.runtime.clone(),
+            Some((lease.server, lease.fingerprint)),
+        )?;
+        let resolution = match responder.resolve(challenge).await {
+            Ok(provided @ AuthResolution::Provided { .. }) => provided,
+            other => {
+                replay
+                    .finish(false, false, false)
+                    .await
+                    .map_err(unavailable)?;
+                return Err(match other {
+                    Err(error) => unavailable(error),
+                    Ok(_) => unavailable("MCP authentication cancelled"),
+                });
+            }
+        };
+        if let Err(error) = connection.resolve_auth(resolution).await {
+            replay
+                .finish(false, false, false)
+                .await
+                .map_err(unavailable)?;
+            return Err(unavailable(error));
+        }
+        let result = connection.read_resource(uri).await;
+        let rejected = matches!(result, Err(McpError::AuthRequired(_)));
+        replay
+            .finish(true, !rejected, rejected)
+            .await
+            .map_err(unavailable)?;
+        if rejected {
+            return Err(unavailable(
+                "MCP credentials were rejected after refresh; call auth with that server name",
+            ));
+        }
+        serde_json::to_value(result.map_err(unavailable)?).map_err(unavailable)
+    }
+
     pub fn new(runtime: McpRuntime) -> Self {
         let boolean = object([("type", "boolean".into())]);
         let string = object([("type", "string".into())]);
@@ -915,11 +986,7 @@ impl Tool for McpSubscriptionTool {
                     .initialize_uninitialized()
                     .await
                     .map_err(unavailable)?;
-                let c = connection(&self.runtime.inner, &server)
-                    .await
-                    .ok_or_else(|| unavailable("MCP server is not connected"))?;
-                serde_json::to_value(c.read_resource(&uri).await.map_err(unavailable)?)
-                    .map_err(unavailable)?
+                self.read_resource(&server, &uri).await?
             }
         };
         Ok(ToolResult::new(ToolResultPart::success(
