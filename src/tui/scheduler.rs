@@ -2,7 +2,8 @@
 
 use super::{
     ActiveSessionRoute, App, BackgroundCompletion, BackgroundWorkers, ClipboardPastes, NativeVoice,
-    QueuedUpdate, Update, accept_queued_update, finish_clipboard_paste, refresh_config_state,
+    QueuedUpdate, Update, accept_queued_update, finish_clipboard_paste, input::Input,
+    refresh_config_state,
 };
 use std::sync::{Arc, Mutex};
 use tokio::{sync::mpsc, time::Instant};
@@ -88,7 +89,7 @@ pub(super) enum PriorityEvent {
     Shutdown,
     Stop,
     Frame,
-    Terminal(Option<std::io::Result<crossterm::event::Event>>),
+    Terminal(Option<std::io::Result<Input>>),
 }
 
 /// One bounded terminal burst (and its urgent frame) earns a background turn.
@@ -109,9 +110,7 @@ impl Priority {
         cx: &mut std::task::Context<'_>,
         mut shutdown: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
         mut stopped: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
-        events: &mut (
-                 impl futures_util::Stream<Item = std::io::Result<crossterm::event::Event>> + Unpin
-             ),
+        events: &mut (impl futures_util::Stream<Item = std::io::Result<Input>> + Unpin),
         frames: &Frames,
         submit_after_paste: &mut bool,
     ) -> std::task::Poll<PriorityEvent> {
@@ -130,9 +129,8 @@ impl Priority {
             return Poll::Ready(PriorityEvent::Frame);
         }
         if std::mem::take(submit_after_paste) {
-            return Poll::Ready(PriorityEvent::Terminal(Some(Ok(Event::Key(
-                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
-            )))));
+            let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            return Poll::Ready(PriorityEvent::Terminal(Some(Ok(enter.into()))));
         }
         if self.background_due {
             return Poll::Pending;
@@ -310,7 +308,7 @@ mod tests {
         };
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let key = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        sender.send(Ok(key.clone())).unwrap();
+        sender.send(Ok(key.clone().into())).unwrap();
         let mut events = futures_util::stream::poll_fn(|cx| receiver.poll_recv(cx));
         let mut frames = Frames::new(Instant::now());
         frames.invalidate_input();
@@ -370,10 +368,13 @@ mod tests {
                 &mut submit
             ))
             .await,
-            PriorityEvent::Terminal(Some(Ok(Event::Key(KeyEvent {
-                code: KeyCode::Enter,
+            PriorityEvent::Terminal(Some(Ok(Input {
+                event: Event::Key(KeyEvent {
+                    code: KeyCode::Enter,
+                    ..
+                }),
                 ..
-            }))))
+            })))
         ));
         assert!(!submit);
         poll_fn(|cx| {
@@ -404,7 +405,7 @@ mod tests {
             )
         })
         .await;
-        assert!(matches!(event, PriorityEvent::Terminal(Some(Ok(event))) if event == key));
+        assert!(matches!(event, PriorityEvent::Terminal(Some(Ok(event))) if event.event == key));
         // With no input, the production selector may now service background work.
         poll_fn(|cx| {
             assert!(
@@ -437,11 +438,13 @@ mod tests {
         });
         let send = async {
             tokio::task::yield_now().await;
-            sender.send(Ok(Event::Paste("new paste".into()))).unwrap();
+            sender
+                .send(Ok(Event::Paste("new paste".into()).into()))
+                .unwrap();
         };
         let (event, ()) = tokio::join!(receive, send);
         assert!(
-            matches!(event, PriorityEvent::Terminal(Some(Ok(Event::Paste(text)))) if text == "new paste")
+            matches!(event, PriorityEvent::Terminal(Some(Ok(Input {event: Event::Paste(text), ..}))) if text == "new paste")
         );
     }
 
@@ -456,7 +459,7 @@ mod tests {
         let (sender, mut receiver) = mpsc::unbounded_channel();
         let (background_tx, mut background_rx) = mpsc::unbounded_channel();
         let key = Event::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
-        sender.send(Ok(key.clone())).unwrap();
+        sender.send(Ok(key.clone().into())).unwrap();
         let mut events = futures_util::stream::poll_fn(|cx| receiver.poll_recv(cx));
         let mut priority = Priority::default();
         let mut frames = Frames::new(Instant::now());
@@ -479,9 +482,12 @@ mod tests {
             .await;
             assert!(matches!(
                 event,
-                PriorityEvent::Terminal(Some(Ok(Event::Key(_))))
+                PriorityEvent::Terminal(Some(Ok(Input {
+                    event: Event::Key(_),
+                    ..
+                })))
             ));
-            sender.send(Ok(key.clone())).unwrap();
+            sender.send(Ok(key.clone().into())).unwrap();
             frames.invalidate_input();
             background_tx.send(value).unwrap();
             let event = poll_fn(|cx| {

@@ -457,6 +457,12 @@ pub enum SessionPresentation {
     Conversation,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionSetup {
+    Loading,
+    Failed,
+}
+
 pub enum Action {
     SteerChild {
         id: String,
@@ -894,6 +900,7 @@ pub struct App {
     runtime_session_id: Option<String>,
     pub blocks: Vec<Block>,
     pub session_presentation: SessionPresentation,
+    pub(super) session_setup: Option<SessionSetup>,
     tool_indices: HashMap<String, usize>,
     /// Reverse ACP edges also retain children waiting for an unseen parent.
     tool_dependents: HashMap<String, BTreeSet<usize>>,
@@ -1201,6 +1208,7 @@ impl App {
             runtime_session_id: None,
             blocks: Vec::new(),
             session_presentation: SessionPresentation::Welcome,
+            session_setup: None,
             tool_indices: HashMap::new(),
             tool_dependents: HashMap::new(),
             tool_owners: HashMap::new(),
@@ -3170,11 +3178,17 @@ impl App {
     /// starts empty.
     pub fn start_session(&mut self, session_id: String) {
         self.begin_session(SessionPresentation::Welcome);
+        self.finish_session_setup(session_id);
+    }
+
+    pub(super) fn finish_session_setup(&mut self, session_id: String) {
         self.session_id = Some(session_id);
+        self.session_setup = None;
     }
 
     /// Reset the view before ACP assigns the replacement session an ID.
     pub fn begin_session(&mut self, presentation: SessionPresentation) {
+        self.session_setup = Some(SessionSetup::Loading);
         self.session_presentation = presentation;
         self.elicitations.clear();
         self.model_switch = None;
@@ -4282,16 +4296,26 @@ impl App {
     }
 
     /// Unbracketed paste arrives as a burst of ordinary key events.
-    pub(super) fn in_paste_burst(&self) -> bool {
-        self.last_key.is_some_and(|last| last.elapsed() < PASTE_GAP)
+    pub(super) fn in_paste_burst(&self, arrived: Instant) -> bool {
+        // A synthetic clipboard submission may precede physical keys already
+        // queued by the reader. A reversed timestamp is not a paste burst.
+        self.last_key
+            .and_then(|last| arrived.checked_duration_since(last))
+            .is_some_and(|gap| gap < PASTE_GAP)
+    }
+
+    pub(super) fn can_start_file_picker(&self) -> bool {
+        let at = self.editor.cursor();
+        at == 0
+            || self.editor.text()[..at]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
     }
 
     /// Applies a key press, returning work for the event loop.
-    pub fn handle_key(&mut self, key: KeyEvent) -> Action {
-        self.handle_key_with_paste(key, self.in_paste_burst())
-    }
-
-    pub(super) fn handle_key_with_paste(&mut self, key: KeyEvent, pasted: bool) -> Action {
+    pub(super) fn handle_key_at(&mut self, key: KeyEvent, arrived: Instant) -> Action {
+        let pasted = self.in_paste_burst(arrived);
         if key.kind != KeyEventKind::Press {
             return Action::None;
         }
@@ -4369,7 +4393,7 @@ impl App {
             return Action::Redraw;
         }
         if self.session_dialog.is_some() {
-            self.last_key = Some(Instant::now());
+            self.last_key = Some(arrived);
             return self.handle_session_key(key, pasted);
         }
         if self.model_dialog.is_some() {
@@ -4477,7 +4501,7 @@ impl App {
             self.file_picker = None;
             return Action::None;
         }
-        self.last_key = Some(Instant::now());
+        self.last_key = Some(arrived);
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
@@ -4831,11 +4855,7 @@ impl App {
             KeyCode::PageDown => self.scroll_by(self.viewport.max(2) as isize - 1),
             KeyCode::Char('@') if !control && !command && !pasted => {
                 let at = self.editor.cursor();
-                let eligible = at == 0
-                    || self.editor.text()[..at]
-                        .chars()
-                        .next_back()
-                        .is_some_and(char::is_whitespace);
+                let eligible = self.can_start_file_picker();
                 self.editor.insert_char('@');
                 if eligible {
                     return self.start_file_picker(at..at + 1);
@@ -5374,6 +5394,10 @@ mod test_support {
     }
 
     impl App {
+        pub(in crate::tui) fn handle_key(&mut self, key: KeyEvent) -> Action {
+            self.handle_key_at(key, Instant::now())
+        }
+
         pub(super) fn agents(&self) -> Vec<&AgentRow> {
             self.agent_tree_rows()
                 .into_iter()

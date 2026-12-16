@@ -47,7 +47,10 @@ fn wait_until(mut ready: impl FnMut() -> bool) {
 
 fn key(events: &mut Events, expected: char) {
     wait_until(|| match events.try_next() {
-        Some(Ok(crossterm::event::Event::Key(key))) => {
+        Some(Ok(super::Input {
+            event: crossterm::event::Event::Key(key),
+            ..
+        })) => {
             assert_eq!(key.code, crossterm::event::KeyCode::Char(expected));
             true
         }
