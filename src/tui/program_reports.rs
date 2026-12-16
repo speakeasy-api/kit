@@ -22,7 +22,7 @@ pub fn set_program_resume_token(token: String, replayable: bool) {
 }
 
 pub(super) struct ProgramReports {
-    token: Option<&'static str>,
+    launch: Option<Launch>,
     resume_active: bool,
     status_enabled: bool,
     last_status: Option<&'static str>,
@@ -32,10 +32,10 @@ impl ProgramReports {
     pub(super) fn new(remote: bool) -> Self {
         let terminal = std::io::stdout().is_terminal();
         Self {
-            token: TOKEN
+            launch: TOKEN
                 .get()
                 .filter(|(_, replayable)| *replayable && !remote && terminal)
-                .map(|(token, _)| token.as_str()),
+                .and_then(|(token, _)| Launch::capture(token)),
             resume_active: false,
             status_enabled: terminal
                 && (TOKEN.get().is_some() || std::env::var_os("REX_BLOCK").is_some()),
@@ -65,9 +65,11 @@ impl ProgramReports {
     }
 
     pub(super) fn resume(&mut self, app: &App) {
-        let Some(token) = self.token else { return };
-        let sequence = resume_target(app)
-            .and_then(|target| encode(token, std::process::id(), now(), Some(target)));
+        let Some(launch) = &self.launch else { return };
+        let sequence = app.session_id.as_deref().and_then(|id| {
+            let target = launch.target(&app.root, id);
+            encode(launch.token, std::process::id(), now(), Some(target))
+        });
         if let Some(sequence) = sequence {
             self.resume_active = true;
             emit(&sequence);
@@ -79,8 +81,8 @@ impl ProgramReports {
     // Only clear on explicit exit. On terminal loss the record must survive.
     pub(super) fn clear_resume(&mut self) {
         if self.resume_active
-            && let Some(token) = self.token
-            && let Some(sequence) = encode(token, std::process::id(), now(), None)
+            && let Some(launch) = &self.launch
+            && let Some(sequence) = encode(launch.token, std::process::id(), now(), None)
         {
             emit(&sequence);
             self.resume_active = false;
@@ -113,20 +115,38 @@ fn reported_state(app: &App) -> &'static str {
     }
 }
 
-struct Target<'a> {
+struct Launch {
+    token: &'static str,
     executable: std::path::PathBuf,
     cwd: std::path::PathBuf,
-    root: &'a std::path::Path,
-    id: &'a str,
 }
 
-fn resume_target(app: &App) -> Option<Target<'_>> {
-    Some(Target {
-        executable: std::env::current_exe().ok()?,
-        cwd: std::env::current_dir().ok()?,
-        root: &app.root,
-        id: app.session_id.as_deref()?,
-    })
+impl Launch {
+    // After an atomic update, Linux can append " (deleted)" to current_exe().
+    // Keep the original install path and launch directory across session switches.
+    fn capture(token: &'static str) -> Option<Self> {
+        Some(Self {
+            token,
+            executable: std::env::current_exe().ok()?,
+            cwd: std::env::current_dir().ok()?,
+        })
+    }
+
+    fn target<'a>(&'a self, root: &'a std::path::Path, id: &'a str) -> Target<'a> {
+        Target {
+            executable: &self.executable,
+            cwd: &self.cwd,
+            root,
+            id,
+        }
+    }
+}
+
+struct Target<'a> {
+    executable: &'a std::path::Path,
+    cwd: &'a std::path::Path,
+    root: &'a std::path::Path,
+    id: &'a str,
 }
 
 fn report_path(path: &std::path::Path) -> Option<String> {
@@ -184,9 +204,9 @@ fn encode(token: &str, pid: u32, time: u64, target: Option<Target<'_>>) -> Optio
     }
     let mut body = format!("pid={pid}:time={time}:");
     if let Some(target) = target {
-        let executable = report_path(&target.executable)?;
+        let executable = report_path(target.executable)?;
         let root = report_path(target.root)?;
-        let cwd = report_path(&target.cwd)?;
+        let cwd = report_path(target.cwd)?;
         crate::session::validate_id(target.id).ok()?;
         let resume = format!("--resume={}", target.id);
         let argv =
@@ -218,6 +238,19 @@ fn encode(token: &str, pid: u32, time: u64, target: Option<Target<'_>>) -> Optio
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switched_session_uses_original_launch_paths() {
+        let launch = Launch {
+            token: "test",
+            executable: "/original/kit".into(),
+            cwd: "/original/work".into(),
+        };
+        let target = launch.target("/project".as_ref(), "s-new");
+        assert_eq!(target.executable, launch.executable);
+        assert_eq!(target.cwd, launch.cwd);
+        assert_eq!(target.id, "s-new");
+    }
 
     #[test]
     fn maps_windows_paths_without_device_prefixes() {
@@ -263,8 +296,8 @@ mod tests {
     #[cfg(unix)]
     fn target(root: &str) -> Target<'_> {
         Target {
-            executable: "/bin/kit".into(),
-            cwd: "/work".into(),
+            executable: "/bin/kit".as_ref(),
+            cwd: "/work".as_ref(),
             root: root.as_ref(),
             id: "-draft",
         }
