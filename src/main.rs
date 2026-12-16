@@ -31,6 +31,8 @@ use kit::tools::CredentialStorage;
 use serde::Deserialize;
 
 struct Cli {
+    #[cfg(feature = "tui")]
+    replayable: bool,
     request_budget_seconds: Option<kit::request_budget::RequestBudget>,
     telemetry: TelemetryArgs,
 
@@ -260,7 +262,19 @@ impl Cli {
     }
 
     fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        // Fail closed on any new CLI overrides. The restore command represents
+        // only root and session; --force is a one-time stale-lock override.
+        #[cfg(feature = "tui")]
+        let replayable = matches.subcommand_matches("tui").is_some_and(|tui| {
+            // Global options are propagated to the subcommand by Clap.
+            tui.ids().all(|id| {
+                matches!(id.as_str(), "root" | "resume" | "force")
+                    || tui.value_source(id.as_str()) != Some(clap::parser::ValueSource::CommandLine)
+            })
+        });
         Ok(Self {
+            #[cfg(feature = "tui")]
+            replayable,
             request_budget_seconds: optional_arg(matches, "request_budget_seconds")?,
             telemetry: TelemetryArgs::from_matches(matches)?,
             openrouter: OpenRouterArgs::from_matches(matches)?,
@@ -2344,22 +2358,22 @@ async fn supervise_serve_with_trigger(
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Keep the terminal's signing token out of child processes, including
     // ACP servers and tools. Do this before starting Tokio or any workers.
-    if let Some(token) = std::env::var_os("OSC7577_TOKEN") {
+    let token = std::env::var_os("OSC7577_TOKEN");
+    if token.is_some() {
         // SAFETY: main is still single-threaded at process entry.
         unsafe { std::env::remove_var("OSC7577_TOKEN") };
-        #[cfg(feature = "tui")]
-        if let Ok(token) = token.into_string() {
-            kit::tui::set_program_resume_token(token);
-        }
-        #[cfg(not(feature = "tui"))]
-        drop(token);
     }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
             kit::resilient_fs::start_recovery_worker();
-            let result = run().await;
+            let cli = Cli::parse();
+            #[cfg(feature = "tui")]
+            if let Some(token) = token.and_then(|t| t.into_string().ok()) {
+                kit::tui::set_program_resume_token(token, cli.replayable);
+            }
+            let result = run_cli(cli).await;
             // Finish synchronously: a detached task can be terminated with the process,
             // and timing out spawn_blocking would still make runtime teardown wait.
             kit::resilient_fs::finish_best_effort_recovery(kit::resilient_fs::best_effort_global());
@@ -2370,10 +2384,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             recovery?;
             Ok(())
         })
-}
-
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
-    run_cli(Cli::parse()).await
 }
 
 async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
@@ -3118,10 +3128,39 @@ mod tests {
 
     #[cfg(feature = "tui")]
     #[test]
+    fn tui_resume_only_replays_supported_launches() {
+        for args in [
+            vec!["--credential-store", "file", "--credential-dir", "keys"],
+            vec!["--mcp-config", "servers.json"],
+            vec!["--model", "custom"],
+            vec!["--openrouter-api-key", "private"],
+        ] {
+            let cli = Cli::try_parse_from(["kit", "tui"].into_iter().chain(args)).unwrap();
+            assert!(!cli.replayable);
+        }
+        assert!(
+            !Cli::try_parse_from(["kit", "--request-budget-seconds", "20", "tui"])
+                .unwrap()
+                .replayable
+        );
+        assert!(
+            Cli::try_parse_from(["kit", "tui", "--root", "/tmp", "--resume=-draft"])
+                .unwrap()
+                .replayable
+        );
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
     fn tui_resume_forms_preserve_direct_and_normal_startup() {
         for (args, expected, expected_force) in [
             (vec!["kit", "tui"], None, false),
             (vec!["kit", "tui", "--resume"], Some(None), false),
+            (
+                vec!["kit", "tui", "--resume=-draft"],
+                Some(Some("-draft".to_string())),
+                false,
+            ),
             (vec!["kit", "tui", "--resume", "--force"], Some(None), true),
             (
                 vec!["kit", "tui", "--resume", "s-example"],

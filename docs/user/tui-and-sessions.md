@@ -40,14 +40,14 @@ Kit reports whether it’s idle, working, or waiting for input in Rex. To let Re
 
 ```lua
 rex.set("resume.trust.kit", {
-  command = { "kit", "tui", "--root", rex.match.under("~/code"), "--resume", rex.match.name },
+  command = { "kit", "tui", "--root", rex.match.under("~/code"), rex.match.name { prefix = "--resume=" } },
   dir = "~/code",
 })
 ```
 
 Replace both occurrences of `~/code` with the parent directory of your projects. Run `rex config check` and confirm `kit` appears under resume rules, then run `rex config reload`. Start `kit tui` in a new Rex pane inside a project under that directory.
 
-Quitting Kit explicitly clears the restore request. Remote attachments don’t register one. If Rex restores a shell instead, run `kit tui --resume` in the project directory to pick the conversation.
+Quitting Kit explicitly clears the restore request. Kit restores the original executable and launch directory. Remote attachments and launches with overrides such as `--credential-store`, `--mcp-config`, or `--model` skip automatic restore. Use saved settings and start Kit with just `--root` and optionally `--resume` to enable it. If Rex restores a shell instead, run `kit tui --resume` in the project directory to pick the conversation.
 
 ## Recovering from full storage
 

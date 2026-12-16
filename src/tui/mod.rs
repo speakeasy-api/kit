@@ -1844,6 +1844,7 @@ async fn run_client(
 
             let (mut terminal, mut images) =
                 enter().map_err(agent_client_protocol::Error::into_internal_error)?;
+            let mut reports = program_reports::ProgramReports::new(is_remote);
             let mut app = App::new(
                 root.clone(),
                 provider.as_str().to_string(),
@@ -1862,6 +1863,7 @@ async fn run_client(
             let (mut session_id, config_options) = match initial {
                 Ok(session) => session,
                 Err(session_error) => {
+                    reports.blocked();
                     app.note(format!(
                         "could not start the session: {}; use /login to authenticate",
                         error_detail(&session_error)
@@ -2072,7 +2074,6 @@ async fn run_client(
                 active.id = active_session_id.clone();
             }
             app.start_session(active_session_id.clone());
-            let mut reports = program_reports::ProgramReports::new(is_remote);
             reports.resume(&app);
             if is_remote {
                 recovery_ingress.lock().map_err(|_| agent_client_protocol::Error::internal_error().data("recovery admission poisoned"))?.confirm_session(&active_session_id);
@@ -2086,6 +2087,8 @@ async fn run_client(
             // TerminalSession guard restores modes, just like ordinary return.
             let result: Result<(), agent_client_protocol::Error> = async {
                 enum SessionEvent {
+                    #[cfg(unix)]
+                    Continued,
                     Usage(Result<Result<String, String>, tokio::sync::oneshot::error::RecvError>),
 
                     Voice(crate::voice::VoiceEvent),
@@ -2109,6 +2112,8 @@ async fn run_client(
                 let mut usage: Option<tokio::sync::oneshot::Receiver<Result<String, String>>> = None;
                 let mut priority = scheduler::Priority::default();
                 let mut frames = scheduler::Frames::new(tokio::time::Instant::now());
+                #[cfg(unix)]
+                let mut continued = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGCONT)).ok();
                 loop {
                     reports.status(&app);
                     let recovery_unavailable = is_remote && !recovery_available(&recovery_ingress, &transition_session, &app);
@@ -2154,6 +2159,10 @@ async fn run_client(
                                     scheduler::PriorityEvent::Frame => SessionEvent::Frame,
                                     scheduler::PriorityEvent::Terminal(event) => SessionEvent::Terminal(event),
                                 });
+                            }
+                            #[cfg(unix)]
+                            if let Some(signal) = &mut continued && let Poll::Ready(Some(())) = signal.poll_recv(cx) {
+                                return Poll::Ready(SessionEvent::Continued);
                             }
                             // Only background sources rotate. A ready paced frame
                             // is rendered by its branch, after the input check.
@@ -2657,7 +2666,7 @@ async fn run_client(
                                         &method,
                                         stop,
                                     );
-                                    reports.clear_status();
+                                    reports.blocked();
                                     leave(&mut terminal);
                                     println!("Starting {}…", method.name);
                                     let authenticated = wait_for_connected_authentication(
@@ -2922,6 +2931,12 @@ async fn run_client(
                                 frames.invalidate();
                             }
                         },
+                        #[cfg(unix)]
+                        SessionEvent::Continued => {
+                            if terminal_is_foreground() {
+                                reports.resume(&app);
+                            }
+                        }
                         SessionEvent::Stop => return Ok(()),
                     }
                 }
@@ -2933,6 +2948,9 @@ async fn run_client(
             voice.stop();
             voice.notify_state(&connection, &session_id);
             reports.clear_status();
+            if stop.interrupted() {
+                reports.clear_resume();
+            }
             leave(&mut terminal);
             print_exit_message(&app, remote);
             // Closing the ACP session removes its driver from the server,
@@ -3883,6 +3901,12 @@ fn restore_modes() {
     let _ = execute!(stdout, DisableMouseCapture, DisableBracketedPaste);
 }
 
+#[cfg(unix)]
+fn terminal_is_foreground() -> bool {
+    // SAFETY: these calls only read process-group identifiers for stdout.
+    unsafe { libc::tcgetpgrp(libc::STDOUT_FILENO) == libc::getpgrp() }
+}
+
 /// Resolves when the process is asked to stop.
 ///
 /// A client killed from outside never reaches its restore path, which leaves
@@ -3890,6 +3914,7 @@ fn restore_modes() {
 /// arrives at the prompt as garbage. Holding the signal streams for the whole
 /// session and returning through the normal exit keeps that from happening.
 pub struct Stop {
+    interrupted: bool,
     #[cfg(unix)]
     interrupt: tokio::signal::unix::Signal,
     #[cfg(unix)]
@@ -3913,6 +3938,7 @@ impl Stop {
     pub fn new() -> std::io::Result<Self> {
         use tokio::signal::unix::{SignalKind, signal};
         Ok(Self {
+            interrupted: false,
             interrupt: signal(SignalKind::interrupt())?,
             terminate: signal(SignalKind::terminate())?,
             hangup: signal(SignalKind::hangup())?,
@@ -3921,16 +3947,28 @@ impl Stop {
 
     #[cfg(not(unix))]
     pub fn new() -> std::io::Result<Self> {
-        Ok(Self {})
+        Ok(Self { interrupted: false })
+    }
+
+    fn interrupted(&self) -> bool {
+        self.interrupted
     }
 
     #[cfg(unix)]
     async fn requested(&mut self) {
-        // All signals mean stop; deterministic ties have the same outcome.
-        let interrupt = pin!(self.interrupt.recv());
-        let terminate = pin!(self.terminate.recv());
-        let hangup = pin!(self.hangup.recv());
-        let _ = select(interrupt, select(terminate, hangup)).await;
+        // SIGINT is an explicit user exit. SIGHUP and SIGTERM preserve a
+        // resumable program record because they commonly accompany terminal
+        // or server loss.
+        let interrupted = {
+            let interrupt = pin!(self.interrupt.recv());
+            let terminate = pin!(self.terminate.recv());
+            let hangup = pin!(self.hangup.recv());
+            matches!(
+                select(interrupt, select(terminate, hangup)).await,
+                Either::Left(_)
+            )
+        };
+        self.interrupted |= interrupted;
     }
 
     #[cfg(not(unix))]
@@ -8479,7 +8517,7 @@ mod signal_tests {
 
     #[tokio::test]
     async fn startup_stop_survives_handoff_and_cancels_requests() {
-        for signal in ["-INT", "-TERM", "-HUP"] {
+        for (signal, interrupted) in [("-INT", true), ("-TERM", false), ("-HUP", false)] {
             let mut stop = Stop::new().unwrap();
             // A successful preparation leaves the same streams alive, including
             // signals received before the next startup future begins polling.
@@ -8501,6 +8539,7 @@ mod signal_tests {
             .await
             .unwrap();
             assert!(matches!(result, Ok(None)));
+            assert_eq!(stop.interrupted(), interrupted);
         }
     }
 

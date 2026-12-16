@@ -8,16 +8,16 @@ use sha2::{Digest, Sha256};
 
 use super::{App, app::Phase};
 
-static TOKEN: OnceLock<String> = OnceLock::new();
+static TOKEN: OnceLock<(String, bool)> = OnceLock::new();
 
 /// Install the terminal token captured before the CLI started its workers.
-pub fn set_program_resume_token(token: String) {
+pub fn set_program_resume_token(token: String, replayable: bool) {
     if (22..=64).contains(&token.len())
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        let _ = TOKEN.set(token);
+        let _ = TOKEN.set((token, replayable));
     }
 }
 
@@ -34,8 +34,8 @@ impl ProgramReports {
         Self {
             token: TOKEN
                 .get()
-                .filter(|_| !remote && terminal)
-                .map(String::as_str),
+                .filter(|(_, replayable)| *replayable && !remote && terminal)
+                .map(|(token, _)| token.as_str()),
             resume_active: false,
             status_enabled: terminal
                 && (TOKEN.get().is_some() || std::env::var_os("REX_BLOCK").is_some()),
@@ -44,16 +44,15 @@ impl ProgramReports {
     }
 
     pub(super) fn status(&mut self, app: &App) {
-        if !self.status_enabled {
-            return;
-        }
-        let state = match app.phase {
-            _ if !app.elicitations.is_empty() => "blocked",
-            Phase::Idle => "idle",
-            Phase::Working | Phase::Cancelling => "working",
-            Phase::Blocked => "blocked",
-        };
-        if self.last_status != Some(state) {
+        self.set_status(reported_state(app));
+    }
+
+    pub(super) fn blocked(&mut self) {
+        self.set_status("blocked");
+    }
+
+    fn set_status(&mut self, state: &'static str) {
+        if self.status_enabled && self.last_status != Some(state) {
             emit(&format!("\x1b]7501;state={state}:app=kit:id=kit\x1b\\"));
             self.last_status = Some(state);
         }
@@ -67,10 +66,7 @@ impl ProgramReports {
 
     pub(super) fn resume(&mut self, app: &App) {
         let Some(token) = self.token else { return };
-        let sequence = app
-            .root
-            .to_str()
-            .zip(app.session_id.as_deref())
+        let sequence = resume_target(app)
             .and_then(|target| encode(token, std::process::id(), now(), Some(target)));
         if let Some(sequence) = sequence {
             self.resume_active = true;
@@ -92,6 +88,83 @@ impl ProgramReports {
     }
 }
 
+// Login can exit before the main session loop reaches normal cleanup.
+impl Drop for ProgramReports {
+    fn drop(&mut self) {
+        self.clear_status();
+    }
+}
+
+fn reported_state(app: &App) -> &'static str {
+    if !app.elicitations.is_empty() || app.phase == Phase::Blocked {
+        return "blocked";
+    }
+    if let Some(switch) = &app.model_switch {
+        return if switch.warning.is_some() {
+            "blocked"
+        } else {
+            "working"
+        };
+    }
+    if app.phase == Phase::Idle {
+        "idle"
+    } else {
+        "working"
+    }
+}
+
+struct Target<'a> {
+    executable: std::path::PathBuf,
+    cwd: std::path::PathBuf,
+    root: &'a std::path::Path,
+    id: &'a str,
+}
+
+fn resume_target(app: &App) -> Option<Target<'_>> {
+    Some(Target {
+        executable: std::env::current_exe().ok()?,
+        cwd: std::env::current_dir().ok()?,
+        root: &app.root,
+        id: app.session_id.as_deref()?,
+    })
+}
+
+fn report_path(path: &std::path::Path) -> Option<String> {
+    let text = path.to_str()?;
+    if !path.is_absolute() || text.contains(char::is_control) {
+        return None;
+    }
+    #[cfg(windows)]
+    return windows_path(text);
+    #[cfg(not(windows))]
+    Some(text.to_owned())
+}
+
+// OSC 7577 accepts drive and UNC paths, not Win32 device namespaces.
+#[cfg(any(windows, test))]
+fn windows_path(path: &str) -> Option<String> {
+    let path = path.replace('/', r"\");
+    let path = if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(drive) = path.strip_prefix(r"\\?\") {
+        drive.to_owned()
+    } else {
+        path
+    };
+    if let Some(unc) = path.strip_prefix(r"\\") {
+        let mut components = unc.split('\\');
+        if matches!(components.next()?, "" | "." | "?") || components.next()?.is_empty() {
+            return None;
+        }
+    } else if !matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'\\', ..]
+    ) {
+        return None;
+    }
+    Some(path)
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -105,23 +178,23 @@ fn emit(sequence: &str) {
     let _ = out.flush();
 }
 
-fn encode(token: &str, pid: u32, time: u64, target: Option<(&str, &str)>) -> Option<String> {
+fn encode(token: &str, pid: u32, time: u64, target: Option<Target<'_>>) -> Option<String> {
     if time == 0 || pid == 0 {
         return None;
     }
     let mut body = format!("pid={pid}:time={time}:");
-    if let Some((root, id)) = target {
-        if !std::path::Path::new(root).is_absolute()
-            || root.contains(char::is_control)
-            || id.contains(char::is_control)
-        {
-            return None;
-        }
-        let argv = ["kit", "tui", "--root", root, "--resume", id].map(|arg| STANDARD.encode(arg));
+    if let Some(target) = target {
+        let executable = report_path(&target.executable)?;
+        let root = report_path(target.root)?;
+        let cwd = report_path(&target.cwd)?;
+        crate::session::validate_id(target.id).ok()?;
+        let resume = format!("--resume={}", target.id);
+        let argv =
+            [executable.as_str(), "tui", "--root", &root, &resume].map(|arg| STANDARD.encode(arg));
         body.push_str("argv=");
         body.push_str(&argv.join(","));
         body.push_str(":cwd=");
-        body.push_str(&argv[3]);
+        body.push_str(&STANDARD.encode(cwd));
     } else {
         body.push_str("clear=1");
     }
@@ -147,11 +220,62 @@ mod tests {
     use super::*;
 
     #[test]
+    fn maps_windows_paths_without_device_prefixes() {
+        for (input, expected) in [
+            (r"\\?\C:\code\app", r"C:\code\app"),
+            (r"\\?\UNC\server\share\app", r"\\server\share\app"),
+        ] {
+            assert_eq!(windows_path(input).as_deref(), Some(expected));
+        }
+        for invalid in ["C:code", r"\code", r"\\.\pipe\kit", r"\\?\Volume{123}\app"] {
+            assert!(windows_path(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn model_switch_waits_for_confirmation() {
+        let mut app = App::new(
+            "/tmp".into(),
+            "provider".into(),
+            "model".into(),
+            String::new(),
+        );
+        assert_eq!(reported_state(&app), "idle");
+        app.begin_model_switch(
+            super::super::app::ModelChoice {
+                id: "provider:target".into(),
+                provider: "provider".into(),
+                model: "target".into(),
+            },
+            false,
+        )
+        .unwrap();
+        assert_eq!(reported_state(&app), "working");
+        app.model_switch.as_mut().unwrap().warning =
+            Some(crate::protocols::acp::model_switch::Warning {
+                token: 42,
+                guarded_tokens: "120000".into(),
+                target_window: 150000,
+            });
+        assert_eq!(reported_state(&app), "blocked");
+    }
+
     #[cfg(unix)]
-    fn signs_argv_and_cwd_without_shell_quoting() {
+    fn target(root: &str) -> Target<'_> {
+        Target {
+            executable: "/bin/kit".into(),
+            cwd: "/work".into(),
+            root: root.as_ref(),
+            id: "-draft",
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn signs_executable_root_flag_like_id_and_distinct_launch_directory() {
         assert_eq!(
-            encode("test", 42, 123, Some(("/a b", "s-1"))).unwrap(),
-            "\x1b]7577;pid=42:time=123:argv=a2l0,dHVp,LS1yb290,L2EgYg==,LS1yZXN1bWU=,cy0x:cwd=L2EgYg==:mac=0de95a75e8c6bf4fc933b515109791ed3235239bacc0cc1bee861ea909016e7d\x1b\\"
+            encode("test", 42, 123, Some(target("/a b"))).unwrap(),
+            "\x1b]7577;pid=42:time=123:argv=L2Jpbi9raXQ=,dHVp,LS1yb290,L2EgYg==,LS1yZXN1bWU9LWRyYWZ0:cwd=L3dvcms=:mac=fad7feeedeeae8eed78f34c818f6f3d18ee94151f79973be1eefbe5f58264051\x1b\\"
         );
     }
 
@@ -164,9 +288,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
     fn rejects_invalid_targets() {
-        for root in ["relative", "/bad\npath", &format!("/{}", "x".repeat(1000))] {
-            assert!(encode("test", 42, 123, Some((root, "s-1"))).is_none());
+        for root in ["relative", "/bad\npath", &format!("/{}", "x".repeat(2048))] {
+            assert!(encode("test", 42, 123, Some(target(root))).is_none());
         }
     }
 }
