@@ -1212,6 +1212,156 @@ async fn request_initial_session(
     }
 }
 
+/// On setup failure, allow explicit recovery without logging the unsent draft,
+/// overwriting the clipboard automatically, or dispatching session actions.
+async fn recover_session_draft<W: std::io::Write>(
+    app: &mut App,
+    terminal: &mut ratatui::Terminal<hyperlinks::HyperlinkBackend<W>>,
+    images: &mut image::ImageRuntime,
+    events: &mut (impl futures_util::Stream<Item = std::io::Result<input::Input>> + Unpin),
+) -> std::io::Result<()> {
+    if app.editor.is_empty() {
+        return Ok(());
+    }
+    app.session_setup = Some(app::SessionSetup::Failed);
+    app.note("Session setup failed. Your draft was not sent.");
+    draw_frame(terminal, app, images)?;
+    while let Some(event) = events.next().await {
+        match event?.event {
+            Event::Resize(..) => draw_frame(terminal, app, images)?,
+            Event::Key(key)
+                if key.kind == KeyEventKind::Press && key.modifiers == KeyModifiers::CONTROL =>
+            {
+                match key.code {
+                    KeyCode::Char('c') => break,
+                    KeyCode::Char('y') => {
+                        let text = app.editor.text();
+                        let mut draft = text.to_owned();
+                        // Labels are local to this composer. Keep the original
+                        // text intact and include paths for reattaching media.
+                        for attachment in &app.attachments {
+                            if text.contains(&attachment.placeholder) {
+                                draft.push_str(&format!(
+                                    "\n{}: {}",
+                                    attachment.placeholder,
+                                    attachment.path.display()
+                                ));
+                            }
+                        }
+                        execute!(terminal.backend_mut(), Print(osc52(&draft)))?
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn replace_session(
+    connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
+    session_id: &mut wire::SessionId,
+    root: &Path,
+    model: Option<&str>,
+) -> Result<Vec<SessionConfigOption>, agent_client_protocol::Error> {
+    connection
+        .send_request(CloseSessionRequest::new(session_id.clone()))
+        .block_task()
+        .await?;
+    let (id, mut options) = request_initial_session(connection, None, root).await?;
+    // Exit cleanup must close the replacement even if restoring defaults fails.
+    *session_id = id;
+    if let Some(choice) = model {
+        options = connection
+            .send_request(SetSessionConfigOptionRequest::new(
+                session_id.clone(),
+                MODEL_CONFIG_ID,
+                choice,
+            ))
+            .block_task()
+            .await?
+            .config_options;
+    }
+    Ok(options)
+}
+
+// Race one bounded input burst against setup. Wait only for the first edit:
+// a buffered paste should cost one frame, not a full redraw per character.
+async fn edit_session_draft(
+    app: &mut App,
+    events: &mut futures_util::stream::Peekable<
+        impl futures_util::Stream<Item = std::io::Result<input::Input>> + Unpin,
+    >,
+    has_first_prompt: bool,
+) -> bool {
+    use std::pin::Pin;
+    // Drain up to MAX_BURST buffered keys without a cooperative yield mid-frame.
+    tokio::task::unconstrained(poll_fn(|cx| {
+        let mut dirty = false;
+        for _ in 0..MAX_BURST {
+            let next = Pin::new(&mut *events).next_if(|item| {
+                item.as_ref()
+                    .is_ok_and(|input| session_draft_event(app, input, has_first_prompt))
+            });
+            match pin!(next).poll(cx) {
+                Poll::Ready(Some(Ok(input))) => match input.event {
+                    Event::Key(key) => {
+                        app.handle_key_at(key, input.arrived);
+                        dirty |= key.kind == KeyEventKind::Press;
+                    }
+                    Event::Paste(text) => {
+                        handle_paste(app, &text);
+                        dirty = true;
+                    }
+                    event => dirty |= matches!(event, Event::Resize(..)),
+                },
+                Poll::Pending if !dirty => return Poll::Pending,
+                _ => return Poll::Ready(dirty),
+            }
+        }
+        Poll::Ready(true)
+    }))
+    .await
+}
+
+// Leave submit, shortcuts, file pickers and other session actions in the input
+// stream until the new route is installed. Only local edits can run meanwhile.
+fn session_draft_event(app: &App, input: &input::Input, has_first_prompt: bool) -> bool {
+    match &input.event {
+        Event::Key(key) if key.kind != KeyEventKind::Press => true,
+        Event::Key(key) => match key.code {
+            KeyCode::Char('a' | 'e' | 'j' | 'w' | 'u')
+                if key.modifiers == KeyModifiers::CONTROL =>
+            {
+                true
+            }
+            KeyCode::Char('b' | 'd' | 'f') if key.modifiers == KeyModifiers::ALT => true,
+            KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right => true,
+            _ if !(key.modifiers - KeyModifiers::SHIFT).is_empty() => false,
+            KeyCode::Char('@') => app.in_paste_burst(input.arrived) || !app.can_start_file_picker(),
+            KeyCode::Enter => {
+                key.modifiers.contains(KeyModifiers::SHIFT) || app.in_paste_burst(input.arrived)
+            }
+            KeyCode::Char(_)
+            | KeyCode::Tab
+            | KeyCode::Up
+            | KeyCode::Down
+            | KeyCode::Home
+            | KeyCode::End => true,
+            _ => false,
+        },
+        // start_prompt clears composer attachments. Keep media queued until the
+        // optional /clear prompt starts. Empty paste requests the native clipboard.
+        Event::Paste(text) => {
+            !text.is_empty()
+                && (!has_first_prompt || attachments_from_paste(&app.root, text).is_none())
+        }
+        Event::Mouse(mouse) => mouse.kind == crossterm::event::MouseEventKind::Moved,
+        Event::Resize(..) | Event::FocusGained | Event::FocusLost => true,
+    }
+}
+
 fn current_model_choice(options: Option<&[SessionConfigOption]>) -> Option<ModelChoice> {
     let current = current_config_value(options.unwrap_or_default(), MODEL_CONFIG_ID)?;
     model_choices(options)
@@ -2093,7 +2243,7 @@ async fn run_client(
 
                     Voice(crate::voice::VoiceEvent),
                     StorageShutdown,
-                    Terminal(Option<std::io::Result<Event>>),
+                    Terminal(Option<std::io::Result<input::Input>>),
                     ModelSwitch(ModelSwitchCompletion),
                     Background(Option<BackgroundCompletion>),
                     Update(Option<QueuedUpdate>),
@@ -2107,6 +2257,7 @@ async fn run_client(
                 let mut next_priority = 0;
                 let mut switches_closed = false;
                 let mut pending_update = None;
+                let mut events = events.timed().peekable();
                 let mut clipboard_pastes = ClipboardPastes::default();
                 let mut submit_after_paste = false;
                 let mut usage: Option<tokio::sync::oneshot::Receiver<Result<String, String>>> = None;
@@ -2291,7 +2442,7 @@ async fn run_client(
                                 if !matches!(action, Action::None) || index + 1 == MAX_BURST {
                                     break;
                                 }
-                                if let Some(event) = events.try_next() {
+                                if let Some(event) = events.get_mut().try_next() {
                                     next = Some(event);
                                 } else {
                                     break;
@@ -2396,34 +2547,56 @@ async fn run_client(
                                 Action::New { prompt: first_prompt, presentation } => {
                                     voice.stop();
                                     voice.notify_state(&connection, &session_id);
-                                    connection
-                                        .send_request(CloseSessionRequest::new(session_id.clone()))
-                                        .block_task()
-                                        .await?;
-                                    let session = connection
-                                        .send_request(wire::NewSessionRequest::new(root.clone()))
-                                        .block_task()
-                                        .await?;
-                                    session_id = session.session_id;
-                                    let config_options = if let Some(choice) = &saved_model_default {
-                                        connection
-                                            .send_request(SetSessionConfigOptionRequest::new(
-                                                session_id.clone(),
-                                                MODEL_CONFIG_ID,
-                                                choice.id.as_str(),
-                                            ))
-                                            .block_task()
-                                            .await?
-                                            .config_options
-                                    } else {
-                                        session.config_options
-                                    };
-                                    let persisted_id = durable_session_id(&session_id).map_err(|error| {
-                                        agent_client_protocol::Error::into_internal_error(std::io::Error::other(error))
-                                    })?;
-                                    transition_route(&transition_session, persisted_id.clone());
                                     images.clear();
-                                    app.start_session_with_presentation(persisted_id, presentation);
+                                    let previous_id = app.session_id.take();
+                                    app.begin_session(presentation);
+                                    draw_frame(&mut terminal, &mut app, &mut images)
+                                        .map_err(agent_client_protocol::Error::into_internal_error)?;
+                                    let config_options = {
+                                        let model = saved_model_default.as_ref().map(|choice| choice.id.as_str());
+                                        let mut replacement = pin!(replace_session(
+                                            &connection, &mut session_id, &root, model,
+                                        ));
+                                        loop {
+                                            let edited = {
+                                                let edits = pin!(edit_session_draft(&mut app, &mut events, first_prompt.is_some()));
+                                                match select(replacement.as_mut(), edits).await {
+                                                    Either::Left((result, _)) => break result,
+                                                    Either::Right((edited, _)) => edited,
+                                                }
+                                            };
+                                            if !edited {
+                                                break replacement.await;
+                                            }
+                                            draw_frame(&mut terminal, &mut app, &mut images)
+                                                .map_err(agent_client_protocol::Error::into_internal_error)?;
+                                        }
+                                    };
+                                    let setup = config_options.and_then(|options| {
+                                        let id = durable_session_id(&session_id).map_err(|error| {
+                                            agent_client_protocol::Error::into_internal_error(std::io::Error::other(error))
+                                        })?;
+                                        Ok((id, options))
+                                    });
+                                    let (persisted_id, config_options) = match setup {
+                                        Ok(session) => session,
+                                        Err(error) => {
+                                            // No usable route: never replay queued Enter. Keep the draft
+                                            // in the alternate screen until the user can copy it.
+                                            {
+                                                let recovery = pin!(recover_session_draft(
+                                                    &mut app, &mut terminal, &mut images, &mut events,
+                                                ));
+                                                let stopped = pin!(stop.requested());
+                                                let shutdown = pin!(storage_shutdown.cancelled());
+                                                let _ = select(select(stopped, shutdown), recovery).await;
+                                            }
+                                            app.session_id = previous_id;
+                                            return Err(error);
+                                        }
+                                    };
+                                    transition_route(&transition_session, persisted_id.clone());
+                                    app.finish_session_setup(persisted_id);
                                     reports.resume(&app);
                                     refresh_config_state(&mut app, Some(&config_options));
                                     if let Some(text) = first_prompt {
@@ -2746,7 +2919,7 @@ async fn run_client(
                                         agent_client_protocol::Error::into_internal_error,
                                     )?;
                                     reports.resume(&app);
-                                    events = input::Events::new().map_err(agent_client_protocol::Error::into_internal_error)?;
+                                    events = input::Events::new().map_err(agent_client_protocol::Error::into_internal_error)?.timed().peekable();
                                 }
                                 Action::OpenUserImage(image) => {
                                     // Snapshot only; release the guard before queueing work.
@@ -3195,7 +3368,12 @@ fn submit_prompt(
 }
 
 /// Keep Enter behind earlier native pastes without blocking terminal events.
-fn handle_with_clipboard(app: &mut App, pastes: &mut ClipboardPastes, event: Event) -> Action {
+fn handle_with_clipboard(
+    app: &mut App,
+    pastes: &mut ClipboardPastes,
+    input: impl Into<input::Input>,
+) -> Action {
+    let input::Input { event, arrived } = input.into();
     if app.gateway_blocked {
         if let Some(pending) = pastes.pending.as_mut() {
             pending.submit = false;
@@ -3244,7 +3422,7 @@ fn handle_with_clipboard(app: &mut App, pastes: &mut ClipboardPastes, event: Eve
     {
         app.cancel_clipboard_placeholders();
     }
-    let action = handle(app, event);
+    let action = handle(app, input::Input { event, arrived });
     if pastes
         .pending
         .as_ref()
@@ -3326,10 +3504,11 @@ fn handle_terminal(
     app: &mut App,
     pastes: &mut ClipboardPastes,
     frames: &mut scheduler::Frames,
-    event: Event,
+    input: impl Into<input::Input>,
 ) -> Action {
-    let mouse = matches!(&event, Event::Mouse(_));
-    let action = handle_with_clipboard(app, pastes, event);
+    let input = input.into();
+    let mouse = matches!(&input.event, Event::Mouse(_));
+    let action = handle_with_clipboard(app, pastes, input);
     if !mouse || !matches!(&action, Action::None) {
         frames.invalidate_input();
     }
@@ -3337,9 +3516,9 @@ fn handle_terminal(
 }
 
 /// Applies one terminal event, returning the work it asks for.
-fn handle(app: &mut App, event: Event) -> Action {
+fn handle(app: &mut App, input: impl Into<input::Input>) -> Action {
     let route = app.clipboard_route();
-    let action = handle_inner(app, event);
+    let action = handle_inner(app, input);
     app.finish_clipboard_route_event(&route);
     action
 }
@@ -3382,7 +3561,8 @@ fn recovery_mutation(action: &Action) -> bool {
     )
 }
 
-fn handle_inner(app: &mut App, event: Event) -> Action {
+fn handle_inner(app: &mut App, input: impl Into<input::Input>) -> Action {
+    let input::Input { event, arrived } = input.into();
     if app.gateway_blocked
         && matches!(&event, Event::Key(key) if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
     {
@@ -3400,7 +3580,7 @@ fn handle_inner(app: &mut App, event: Event) -> Action {
                 Action::ReadClipboard(app.clipboard_route(), ClipboardMode::ImageOrText)
             }
         }
-        Event::Key(key) => app.handle_key(key),
+        Event::Key(key) => app.handle_key_at(key, arrived),
         Event::Mouse(mouse) => app.handle_mouse(mouse),
         Event::Paste(text) if text.is_empty() => {
             // VS Code/xterm can represent Command+V with an image-only
@@ -8102,6 +8282,61 @@ a = [still text]
         let _ = server.await;
     }
 
+    #[tokio::test]
+    async fn failed_model_restore_leaves_the_replacement_available_for_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let credentials = crate::credentials::CredentialStorage::Memory;
+        crate::provider::store_openrouter_test_credentials(&credentials);
+        let runtime = crate::runtime::Runtime::new_with_provider_credentials_and_effort(
+            root.path(),
+            "same-model",
+            crate::ProviderKind::OpenRouter,
+            credentials,
+            None,
+        )
+        .unwrap();
+        let registry = crate::protocols::acp::SessionRegistry::new();
+        let agent = crate::protocols::acp::v2::component(runtime, registry);
+        let (client_transport, agent_transport) = Channel::duplex();
+        let server = tokio::spawn(async move { agent.connect_to(agent_transport).await });
+        let workspace = root.path().to_path_buf();
+
+        agent_client_protocol::Client
+            .v2()
+            .connect_with(client_transport, async move |connection| {
+                connection
+                    .send_request(wire::InitializeRequest::new(
+                        ProtocolVersion::V2,
+                        wire::Implementation::new("test", "0"),
+                    ))
+                    .block_task()
+                    .await?;
+                let active_session = connection
+                    .send_request(wire::NewSessionRequest::new(workspace.clone()))
+                    .block_task()
+                    .await?;
+                let mut current = active_session.session_id.clone();
+                let result = super::replace_session(
+                    &connection,
+                    &mut current,
+                    &workspace,
+                    Some("openrouter:missing"),
+                )
+                .await;
+                assert!(result.is_err());
+                assert_ne!(current, active_session.session_id);
+                connection
+                    .send_request(wire::CloseSessionRequest::new(current))
+                    .block_task()
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
     #[test]
     fn reads_advertised_reasoning_effort_state() {
         let options = vec![SessionConfigOption::select(
@@ -9007,6 +9242,208 @@ mod scheduler_event_tests {
 
     fn app() -> App {
         App::new("/tmp".into(), "test".into(), "test".into(), String::new())
+    }
+
+    #[tokio::test]
+    async fn failed_session_keeps_draft_for_explicit_copy_and_ignores_queued_enter() {
+        let mut app = app();
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        app.paste("draft to keep");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("draft image.png");
+        std::fs::write(&path, b"image").unwrap();
+        assert!(handle_paste(&mut app, &path.display().to_string()));
+        let visible = app.editor.text().to_owned();
+        let expected = format!(
+            "{visible}\n[Image #1]: {}",
+            path.canonicalize().unwrap().display()
+        );
+        let mut output = Vec::new();
+        let mut terminal = ratatui::Terminal::with_options(
+            hyperlinks::HyperlinkBackend::new(&mut output),
+            ratatui::TerminalOptions {
+                viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(0, 0, 90, 24)),
+            },
+        )
+        .unwrap();
+        let mut events = futures_util::stream::iter(
+            [
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+            ]
+            .map(|key| Ok(input::Input::from(Event::Key(key)))),
+        );
+        recover_session_draft(
+            &mut app,
+            &mut terminal,
+            &mut image::ImageRuntime::disabled(),
+            &mut events,
+        )
+        .await
+        .unwrap();
+        drop(terminal);
+        assert_eq!(app.editor.text(), visible);
+        assert!(app.pending_prompts.is_empty());
+        let output = String::from_utf8(output).unwrap();
+        assert!(app.session_setup == Some(app::SessionSetup::Failed));
+        assert_eq!(output.matches(&osc52(&expected)).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn replacement_edits_the_draft_but_leaves_submit_for_the_new_route() {
+        let mut app = app();
+        app.start_session("old".into());
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        let key = |code| Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)).into());
+        let mut edits = futures_util::stream::iter(
+            [KeyCode::Char('a'), KeyCode::Backspace, KeyCode::Char('b')].map(key),
+        )
+        .peekable();
+        assert!(edit_session_draft(&mut app, &mut edits, false).await);
+        assert_eq!(app.editor.text(), "b");
+        app.last_key = None;
+        let mut events =
+            futures_util::stream::iter([KeyCode::Enter, KeyCode::Char('c')].map(key)).peekable();
+        assert!(!edit_session_draft(&mut app, &mut events, false).await);
+        app.finish_session_setup("new".into());
+        let enter = events.next().await.unwrap().unwrap();
+        let Action::Submit { prompt, .. } = handle(&mut app, enter) else {
+            panic!("expected submission")
+        };
+        assert_eq!(prompt.text, "b");
+        assert!(matches!(
+            handle(&mut app, events.next().await.unwrap().unwrap()),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "c");
+    }
+
+    #[tokio::test]
+    async fn paste_arrivals_survive_redraw_and_session_handoff() {
+        let mut app = app();
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        // Both chunks arrived well before dispatch, just 2 ms apart.
+        let start = std::time::Instant::now() - Duration::from_secs(1);
+        let key = |code, ms| {
+            Ok(input::Input {
+                event: Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                arrived: start + Duration::from_millis(ms),
+            })
+        };
+        let (sender, mut receiver) = mpsc::channel(8);
+        let mut events = futures_util::stream::poll_fn(|cx| receiver.poll_recv(cx)).peekable();
+        sender.try_send(key(KeyCode::Char('a'), 0)).unwrap();
+        assert!(edit_session_draft(&mut app, &mut events, false).await);
+        sender.try_send(key(KeyCode::Enter, 2)).unwrap();
+        assert!(edit_session_draft(&mut app, &mut events, false).await);
+        assert_eq!(app.editor.text(), "a\n");
+        sender.try_send(key(KeyCode::Enter, 4)).unwrap();
+        app.finish_session_setup("new".into());
+        assert!(matches!(
+            handle(&mut app, events.next().await.unwrap().unwrap()),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "a\n\n");
+        // A real pause still submits even when both keys dispatch together.
+        assert!(matches!(
+            handle(&mut app, key(KeyCode::Enter, 100).unwrap()),
+            Action::Submit { .. }
+        ));
+    }
+
+    #[test]
+    fn queued_physical_key_after_synthetic_enter_is_not_a_paste() {
+        let mut app = app();
+        let arrived = std::time::Instant::now() - Duration::from_secs(1);
+        app.paste("send");
+        let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(handle(&mut app, enter), Action::Submit { .. }));
+        let queued = input::Input {
+            event: Event::Key(KeyEvent::new(KeyCode::Char('@'), KeyModifiers::NONE)),
+            arrived,
+        };
+        assert!(matches!(
+            handle(&mut app, queued),
+            Action::SearchFiles { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacement_applies_local_edits_until_a_picker_would_open() {
+        let mut app = app();
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        let mut arrived = std::time::Instant::now() - Duration::from_secs(2);
+        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
+        let mut events = futures_util::stream::iter(
+            [
+                Event::Paste("hello".into()),
+                key(KeyCode::Char('@')),
+                key(KeyCode::Home),
+                key(KeyCode::Char('!')),
+                key(KeyCode::End),
+                Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)),
+                Event::Resize(80, 24),
+                key(KeyCode::Char('@')),
+            ]
+            .map(|event| {
+                arrived += Duration::from_millis(100);
+                Ok(input::Input { event, arrived })
+            }),
+        )
+        .peekable();
+        assert!(edit_session_draft(&mut app, &mut events, true).await);
+        assert_eq!(app.editor.text(), "!hello@\n");
+        assert!(!edit_session_draft(&mut app, &mut events, true).await);
+        app.finish_session_setup("new".into());
+        assert!(matches!(
+            handle(&mut app, events.next().await.unwrap().unwrap()),
+            Action::SearchFiles { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn replacement_defers_media_only_for_an_initial_prompt() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("test.png");
+        std::fs::write(&path, b"image").unwrap();
+        let mut app = app();
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        let mut events =
+            futures_util::stream::iter([Ok(Event::Paste(path.display().to_string()).into())])
+                .peekable();
+        assert!(!edit_session_draft(&mut app, &mut events, true).await);
+        assert!(app.attachments.is_empty());
+        assert!(edit_session_draft(&mut app, &mut events, false).await);
+        assert_eq!(app.attachments.len(), 1);
+        assert!(app.editor.text().contains(&app.attachments[0].placeholder));
+    }
+
+    #[tokio::test]
+    async fn replacement_keeps_pasted_newlines_and_mentions_literal() {
+        let mut app = app();
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        app.paste("line");
+        // Fill the terminal reader's channel beyond a cooperative task budget.
+        let (sender, mut receiver) = mpsc::channel(256);
+        let arrived = std::time::Instant::now();
+        app.last_key = Some(arrived);
+        for code in [KeyCode::Enter, KeyCode::Char('@')]
+            .into_iter()
+            .chain(std::iter::repeat_n(KeyCode::Char('a'), 200))
+        {
+            sender
+                .try_send(Ok(input::Input {
+                    event: Event::Key(KeyEvent::new(code, KeyModifiers::NONE)),
+                    arrived,
+                }))
+                .unwrap();
+        }
+        drop(sender);
+        let mut events = futures_util::stream::poll_fn(|cx| receiver.poll_recv(cx)).peekable();
+        assert!(edit_session_draft(&mut app, &mut events, false).await);
+        assert_eq!(app.editor.text(), format!("line\n@{}", "a".repeat(200)));
+        assert!(events.next().await.is_none());
     }
 
     #[test]

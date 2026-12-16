@@ -14,7 +14,7 @@ use std::{
     },
     task::{Context, Poll},
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crossterm::event::{self, Event};
@@ -26,8 +26,23 @@ use tokio::sync::mpsc;
 /// so teardown abandons the reader after this long instead of joining it.
 const JOIN_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Capture time on the reader thread: drawing or session setup can delay dispatch.
+pub(super) struct Input {
+    pub event: Event,
+    pub arrived: Instant,
+}
+
+impl From<Event> for Input {
+    fn from(event: Event) -> Self {
+        Self {
+            event,
+            arrived: Instant::now(),
+        }
+    }
+}
+
 pub(super) struct Events {
-    receiver: mpsc::Receiver<io::Result<Event>>,
+    receiver: mpsc::Receiver<io::Result<Input>>,
     stopped: Arc<AtomicBool>,
     reader: Option<JoinHandle<()>>,
     exited: exit::Receiver<()>,
@@ -46,6 +61,9 @@ impl Events {
                 let _exiting = exiting;
                 // No other EventStream or synchronous reader may coexist with this owner.
                 // poll and read always execute on this same OS thread.
+                // A full queue can stall this reader in the middle of an
+                // unbracketed paste. Only time spent reading separates keys.
+                let mut backpressure = Duration::ZERO;
                 while !reader_stopped.load(Ordering::Acquire) {
                     let event = match event::poll(Duration::from_millis(25)) {
                         Ok(false) => continue,
@@ -53,15 +71,29 @@ impl Events {
                             if reader_stopped.load(Ordering::Acquire) {
                                 break;
                             }
-                            event::read()
+                            event::read().map(|event| Input {
+                                event,
+                                arrived: Instant::now() - backpressure,
+                            })
                         }
                         Err(error) => Err(error),
                     };
                     let failed = event.is_err();
-                    if reader_stopped.load(Ordering::Acquire)
-                        || sender.blocking_send(event).is_err()
-                        || failed
-                    {
+                    if reader_stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    match sender.try_send(event) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                        Err(mpsc::error::TrySendError::Full(event)) => {
+                            let start = Instant::now();
+                            if sender.blocking_send(event).is_err() {
+                                break;
+                            }
+                            backpressure += start.elapsed();
+                        }
+                    }
+                    if failed {
                         break;
                     }
                 }
@@ -74,16 +106,40 @@ impl Events {
         })
     }
 
-    pub(super) fn try_next(&mut self) -> Option<io::Result<Event>> {
+    pub(super) fn timed(self) -> TimedEvents {
+        TimedEvents(self)
+    }
+
+    pub(super) fn try_next(&mut self) -> Option<io::Result<Input>> {
         self.receiver.try_recv().ok()
     }
 }
 
+// Login and startup pickers only need the raw event.
 impl Stream for Events {
     type Item = io::Result<Event>;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.get_mut().receiver.poll_recv(cx)
+        self.get_mut()
+            .receiver
+            .poll_recv(cx)
+            .map(|item| item.map(|result| result.map(|input| input.event)))
+    }
+}
+
+pub(super) struct TimedEvents(Events);
+
+impl TimedEvents {
+    pub(super) fn try_next(&mut self) -> Option<io::Result<Input>> {
+        self.0.try_next()
+    }
+}
+
+impl Stream for TimedEvents {
+    type Item = io::Result<Input>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut().0.receiver.poll_recv(cx)
     }
 }
 

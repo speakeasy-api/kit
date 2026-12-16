@@ -22,7 +22,7 @@ use super::{
     app::{
         AgentPart, AgentTreeRow, App, Block, CachedTranscriptBlock, CachedTranscriptImage,
         CachedTranscriptRow, CodeHit, ComposeView, EffortDialog, FilePickerDialog,
-        FilePickerStatus, ModelDialog, Phase, SessionRename, ToolCall, UserMessage,
+        FilePickerStatus, ModelDialog, Phase, SessionRename, SessionSetup, ToolCall, UserMessage,
     },
     command,
     image::{ImageRuntime, RESERVED_ROWS},
@@ -1017,14 +1017,17 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
             ],
         ));
     }
-    let mut right = vec![header_field(
-        6,
-        vec![
-            Span::styled(app.model.clone(), theme::text()),
-            Span::styled(" · ", theme::faint()),
-            Span::styled(app.reasoning_effort.clone(), theme::dim()),
-        ],
-    )];
+    let mut right = Vec::new();
+    if app.session_setup.is_none() {
+        right.push(header_field(
+            6,
+            vec![
+                Span::styled(app.model.clone(), theme::text()),
+                Span::styled(" · ", theme::faint()),
+                Span::styled(app.reasoning_effort.clone(), theme::dim()),
+            ],
+        ));
+    }
     if let Some(usage) = app.usage {
         let mut spans = gauge_spans(usage.used, usage.size);
         spans.push(Span::styled(
@@ -3076,6 +3079,9 @@ fn draw_start_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptView
         width: metadata.width.saturating_sub(2),
         ..metadata
     };
+    if app.session_setup.is_some() {
+        return viewport;
+    }
     frame.render_widget(
         Paragraph::new(Line::from(vec![
             Span::styled(app.provider.clone(), theme::accent()),
@@ -3293,6 +3299,14 @@ fn prompt_lines(
 }
 
 fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    if let Some(setup) = app.session_setup {
+        let message = match setup {
+            SessionSetup::Loading => " Loading model…  ⏎ send when ready",
+            SessionSetup::Failed => " Not sent · ^y copy draft · ^c exit",
+        };
+        frame.render_widget(Paragraph::new(message).style(theme::text()), area);
+        return;
+    }
     let mut left = match app.phase {
         Phase::Idle => vec![Span::styled(" ready", theme::dim())],
         Phase::Cancelling => vec![
@@ -7332,14 +7346,12 @@ mod tests {
             "gpt-5.4".into(),
             "0:0".into(),
         );
+        app.start_session("old-session".into());
         app.blocks.push(Block::Agent("old conversation".into()));
         assert!(render(&mut app, 90, 24).contains("old conversation"));
 
-        app.start_session_with_presentation(
-            "cleared-session".into(),
-            super::super::app::SessionPresentation::Conversation,
-        );
-        assert_eq!(app.session_id.as_deref(), Some("cleared-session"));
+        app.begin_session(super::super::app::SessionPresentation::Conversation);
+        assert!(app.session_id.is_none());
         assert!(app.blocks.is_empty());
         for (width, height) in [(90, 24), (120, 40), (40, 12)] {
             let frame = render(&mut app, width, height);
@@ -7355,6 +7367,18 @@ mod tests {
             );
         }
 
+        for presentation in [
+            super::super::app::SessionPresentation::Conversation,
+            super::super::app::SessionPresentation::Welcome,
+        ] {
+            app.begin_session(presentation);
+            let pending = render(&mut app, 100, 32);
+            assert!(pending.contains("Loading model"));
+            assert!(!pending.contains("openai-subscription"));
+            assert!(!pending.contains("gpt-5.4"));
+        }
+        app.session_setup = Some(super::super::app::SessionSetup::Failed);
+        assert!(render(&mut app, 100, 32).contains("Not sent · ^y copy draft"));
         app.start_session("new-session".into());
         assert!(app.blocks.is_empty());
         assert!(render(&mut app, 90, 24).contains("by Speakeasy"));
