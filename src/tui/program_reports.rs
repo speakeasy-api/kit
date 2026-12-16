@@ -138,6 +138,11 @@ fn encode(token: &str, pid: u32, time: u64, target: Option<(&str, &str)>) -> Opt
 }
 
 #[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros
+)]
 mod tests {
     use super::*;
 
