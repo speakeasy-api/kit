@@ -3169,14 +3169,12 @@ impl App {
     /// history and diagnostics remain useful, while transcript-derived state
     /// starts empty.
     pub fn start_session(&mut self, session_id: String) {
-        self.start_session_with_presentation(session_id, SessionPresentation::Welcome);
+        self.begin_session(SessionPresentation::Welcome);
+        self.session_id = Some(session_id);
     }
 
-    pub fn start_session_with_presentation(
-        &mut self,
-        session_id: String,
-        presentation: SessionPresentation,
-    ) {
+    /// Reset the view before ACP assigns the replacement session an ID.
+    pub fn begin_session(&mut self, presentation: SessionPresentation) {
         self.session_presentation = presentation;
         self.elicitations.clear();
         self.model_switch = None;
@@ -3184,7 +3182,7 @@ impl App {
         self.queue_focused = false;
         self.queue_handoff = false;
         self.session_catalog_pending = false;
-        self.session_id = Some(session_id);
+        self.session_id = None;
         self.file_picker = None;
         self.available_commands.clear();
         self.command_completion_selected = 0;
@@ -4283,8 +4281,17 @@ impl App {
         Some(id)
     }
 
+    /// Unbracketed paste arrives as a burst of ordinary key events.
+    pub(super) fn in_paste_burst(&self) -> bool {
+        self.last_key.is_some_and(|last| last.elapsed() < PASTE_GAP)
+    }
+
     /// Applies a key press, returning work for the event loop.
     pub fn handle_key(&mut self, key: KeyEvent) -> Action {
+        self.handle_key_with_paste(key, self.in_paste_burst())
+    }
+
+    pub(super) fn handle_key_with_paste(&mut self, key: KeyEvent, pasted: bool) -> Action {
         if key.kind != KeyEventKind::Press {
             return Action::None;
         }
@@ -4362,9 +4369,6 @@ impl App {
             return Action::Redraw;
         }
         if self.session_dialog.is_some() {
-            // Terminals without bracketed paste deliver a paste as a key burst, so
-            // the arrival gap is the only thing separating it from typing.
-            let pasted = self.last_key.is_some_and(|last| last.elapsed() < PASTE_GAP);
             self.last_key = Some(Instant::now());
             return self.handle_session_key(key, pasted);
         }
@@ -4473,9 +4477,6 @@ impl App {
             self.file_picker = None;
             return Action::None;
         }
-        // Terminals without bracketed paste deliver a paste as a key burst, so
-        // the arrival gap is the only thing separating it from typing.
-        let pasted = self.last_key.is_some_and(|last| last.elapsed() < PASTE_GAP);
         self.last_key = Some(Instant::now());
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);

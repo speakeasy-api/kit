@@ -1210,6 +1210,85 @@ async fn request_initial_session(
     }
 }
 
+async fn replace_session(
+    connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
+    session_id: &mut wire::SessionId,
+    root: &Path,
+    model: Option<&str>,
+) -> Result<Vec<SessionConfigOption>, agent_client_protocol::Error> {
+    connection
+        .send_request(CloseSessionRequest::new(session_id.clone()))
+        .block_task()
+        .await?;
+    let (id, mut options) = request_initial_session(connection, None, root).await?;
+    // Exit cleanup must close the replacement even if restoring defaults fails.
+    *session_id = id;
+    if let Some(choice) = model {
+        options = connection
+            .send_request(SetSessionConfigOptionRequest::new(
+                session_id.clone(),
+                MODEL_CONFIG_ID,
+                choice,
+            ))
+            .block_task()
+            .await?
+            .config_options;
+    }
+    Ok(options)
+}
+
+// Race one bounded input burst against setup. Wait only for the first edit:
+// a buffered paste should cost one frame, not a full redraw per character.
+async fn edit_session_draft(
+    app: &mut App,
+    events: &mut futures_util::stream::Peekable<
+        impl futures_util::Stream<Item = std::io::Result<Event>> + Unpin,
+    >,
+) -> bool {
+    use std::pin::Pin;
+    // MAX_BURST bounds work here, as in the main try_next loop. A Tokio
+    // budget yield between buffered keys would introduce an artificial paste gap.
+    tokio::task::unconstrained(poll_fn(|cx| {
+        let mut dirty = false;
+        for _ in 0..MAX_BURST {
+            // Classify once, before a slow handshake can turn a pasted newline
+            // into a submit or a literal @ into a file picker.
+            let pasted = app.in_paste_burst();
+            let next = Pin::new(&mut *events).next_if(|event| session_draft_event(event, pasted));
+            match pin!(next).poll(cx) {
+                Poll::Ready(Some(Ok(Event::Key(key)))) => {
+                    app.handle_key_with_paste(key, pasted);
+                    dirty |= key.kind == KeyEventKind::Press;
+                }
+                Poll::Ready(Some(Ok(event))) => dirty |= matches!(event, Event::Resize(..)),
+                Poll::Pending if !dirty => return Poll::Pending,
+                _ => return Poll::Ready(dirty),
+            }
+        }
+        Poll::Ready(true)
+    }))
+    .await
+}
+
+// Leave submit, shortcuts, file pickers and other session actions in the input
+// stream until the new route is installed. Only local edits can run meanwhile.
+fn session_draft_event(event: &std::io::Result<Event>, pasted: bool) -> bool {
+    match event {
+        Ok(Event::Key(key)) if key.kind != KeyEventKind::Press => true,
+        Ok(Event::Key(key)) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+            matches!(key.code, KeyCode::Char(c) if c != '@' || pasted)
+                || (pasted && matches!(key.code, KeyCode::Enter | KeyCode::Tab))
+                || matches!(
+                    key.code,
+                    KeyCode::Backspace | KeyCode::Delete | KeyCode::Left | KeyCode::Right
+                )
+        }
+        Ok(Event::Mouse(mouse)) => mouse.kind == crossterm::event::MouseEventKind::Moved,
+        Ok(Event::Resize(..) | Event::FocusGained | Event::FocusLost) => true,
+        _ => false,
+    }
+}
+
 fn current_model_choice(options: Option<&[SessionConfigOption]>) -> Option<ModelChoice> {
     let current = current_config_value(options.unwrap_or_default(), MODEL_CONFIG_ID)?;
     model_choices(options)
@@ -2100,6 +2179,7 @@ async fn run_client(
                 let mut next_priority = 0;
                 let mut switches_closed = false;
                 let mut pending_update = None;
+                let mut events = events.peekable();
                 let mut clipboard_pastes = ClipboardPastes::default();
                 let mut submit_after_paste = false;
                 let mut usage: Option<tokio::sync::oneshot::Receiver<Result<String, String>>> = None;
@@ -2277,7 +2357,7 @@ async fn run_client(
                                 if !matches!(action, Action::None) || index + 1 == MAX_BURST {
                                     break;
                                 }
-                                if let Some(event) = events.try_next() {
+                                if let Some(event) = events.get_mut().try_next() {
                                     next = Some(event);
                                 } else {
                                     break;
@@ -2379,34 +2459,35 @@ async fn run_client(
                                 Action::New { prompt: first_prompt, presentation } => {
                                     voice.stop();
                                     voice.notify_state(&connection, &session_id);
-                                    connection
-                                        .send_request(CloseSessionRequest::new(session_id.clone()))
-                                        .block_task()
-                                        .await?;
-                                    let session = connection
-                                        .send_request(wire::NewSessionRequest::new(root.clone()))
-                                        .block_task()
-                                        .await?;
-                                    session_id = session.session_id;
-                                    let config_options = if let Some(choice) = &saved_model_default {
-                                        connection
-                                            .send_request(SetSessionConfigOptionRequest::new(
-                                                session_id.clone(),
-                                                MODEL_CONFIG_ID,
-                                                choice.id.as_str(),
-                                            ))
-                                            .block_task()
-                                            .await?
-                                            .config_options
-                                    } else {
-                                        session.config_options
+                                    images.clear();
+                                    app.begin_session(presentation);
+                                    draw_frame(&mut terminal, &mut app, &mut images)
+                                        .map_err(agent_client_protocol::Error::into_internal_error)?;
+                                    let config_options = {
+                                        let model = saved_model_default.as_ref().map(|choice| choice.id.as_str());
+                                        let mut replacement = pin!(replace_session(
+                                            &connection, &mut session_id, &root, model,
+                                        ));
+                                        loop {
+                                            let edited = {
+                                                let edits = pin!(edit_session_draft(&mut app, &mut events));
+                                                match select(replacement.as_mut(), edits).await {
+                                                    Either::Left((result, _)) => break result?,
+                                                    Either::Right((edited, _)) => edited,
+                                                }
+                                            };
+                                            if !edited {
+                                                break replacement.await?;
+                                            }
+                                            draw_frame(&mut terminal, &mut app, &mut images)
+                                                .map_err(agent_client_protocol::Error::into_internal_error)?;
+                                        }
                                     };
                                     let persisted_id = durable_session_id(&session_id).map_err(|error| {
                                         agent_client_protocol::Error::into_internal_error(std::io::Error::other(error))
                                     })?;
                                     transition_route(&transition_session, persisted_id.clone());
-                                    images.clear();
-                                    app.start_session_with_presentation(persisted_id, presentation);
+                                    app.session_id = Some(persisted_id);
                                     refresh_config_state(&mut app, Some(&config_options));
                                     if let Some(text) = first_prompt {
                                         let generation = transition_session.lock().ok().map(|route| route.generation);
@@ -2727,7 +2808,7 @@ async fn run_client(
                                     images = resume_terminal(&mut terminal).map_err(
                                         agent_client_protocol::Error::into_internal_error,
                                     )?;
-                                    events = input::Events::new().map_err(agent_client_protocol::Error::into_internal_error)?;
+                                    events = input::Events::new().map_err(agent_client_protocol::Error::into_internal_error)?.peekable();
                                 }
                                 Action::OpenUserImage(image) => {
                                     // Snapshot only; release the guard before queueing work.
@@ -8063,6 +8144,61 @@ a = [still text]
         let _ = server.await;
     }
 
+    #[tokio::test]
+    async fn failed_model_restore_leaves_the_replacement_available_for_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let credentials = crate::credentials::CredentialStorage::Memory;
+        crate::provider::store_openrouter_test_credentials(&credentials);
+        let runtime = crate::runtime::Runtime::new_with_provider_credentials_and_effort(
+            root.path(),
+            "same-model",
+            crate::ProviderKind::OpenRouter,
+            credentials,
+            None,
+        )
+        .unwrap();
+        let registry = crate::protocols::acp::SessionRegistry::new();
+        let agent = crate::protocols::acp::v2::component(runtime, registry);
+        let (client_transport, agent_transport) = Channel::duplex();
+        let server = tokio::spawn(async move { agent.connect_to(agent_transport).await });
+        let workspace = root.path().to_path_buf();
+
+        agent_client_protocol::Client
+            .v2()
+            .connect_with(client_transport, async move |connection| {
+                connection
+                    .send_request(wire::InitializeRequest::new(
+                        ProtocolVersion::V2,
+                        wire::Implementation::new("test", "0"),
+                    ))
+                    .block_task()
+                    .await?;
+                let active_session = connection
+                    .send_request(wire::NewSessionRequest::new(workspace.clone()))
+                    .block_task()
+                    .await?;
+                let mut current = active_session.session_id.clone();
+                let result = super::replace_session(
+                    &connection,
+                    &mut current,
+                    &workspace,
+                    Some("openrouter:missing"),
+                )
+                .await;
+                assert!(result.is_err());
+                assert_ne!(current, active_session.session_id);
+                connection
+                    .send_request(wire::CloseSessionRequest::new(current))
+                    .block_task()
+                    .await?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+    }
+
     #[test]
     fn reads_advertised_reasoning_effort_state() {
         let options = vec![SessionConfigOption::select(
@@ -8967,6 +9103,58 @@ mod scheduler_event_tests {
 
     fn app() -> App {
         App::new("/tmp".into(), "test".into(), "test".into(), String::new())
+    }
+
+    #[tokio::test]
+    async fn replacement_edits_the_draft_but_leaves_submit_for_the_new_route() {
+        let mut app = app();
+        app.start_session("old".into());
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        let key = |code| Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE)));
+        let mut edits = futures_util::stream::iter(
+            [KeyCode::Char('a'), KeyCode::Backspace, KeyCode::Char('b')].map(key),
+        )
+        .peekable();
+        assert!(edit_session_draft(&mut app, &mut edits).await);
+        assert_eq!(app.editor.text(), "b");
+        app.last_key = None;
+        let mut events =
+            futures_util::stream::iter([KeyCode::Enter, KeyCode::Char('c')].map(key)).peekable();
+        assert!(!edit_session_draft(&mut app, &mut events).await);
+        app.session_id = Some("new".into());
+        let enter = events.next().await.unwrap().unwrap();
+        let Action::Submit { prompt, .. } = handle(&mut app, enter) else {
+            panic!("expected submission")
+        };
+        assert_eq!(prompt.text, "b");
+        assert!(matches!(
+            handle(&mut app, events.next().await.unwrap().unwrap()),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "c");
+    }
+
+    #[tokio::test]
+    async fn replacement_keeps_pasted_newlines_and_mentions_literal() {
+        let mut app = app();
+        app.begin_session(super::app::SessionPresentation::Conversation);
+        app.paste("line");
+        // Fill the terminal reader's channel beyond a cooperative task budget.
+        let (sender, mut receiver) = mpsc::channel(256);
+        for code in [KeyCode::Enter, KeyCode::Char('@')]
+            .into_iter()
+            .chain(std::iter::repeat_n(KeyCode::Char('a'), 200))
+        {
+            sender
+                .try_send(Ok(Event::Key(KeyEvent::new(code, KeyModifiers::NONE))))
+                .unwrap();
+        }
+        drop(sender);
+        let mut events = futures_util::stream::poll_fn(|cx| receiver.poll_recv(cx)).peekable();
+        app.last_key = Some(std::time::Instant::now());
+        assert!(edit_session_draft(&mut app, &mut events).await);
+        assert_eq!(app.editor.text(), format!("line\n@{}", "a".repeat(200)));
+        assert!(events.next().await.is_none());
     }
 
     #[test]

@@ -7332,14 +7332,12 @@ mod tests {
             "gpt-5.4".into(),
             "0:0".into(),
         );
+        app.start_session("old-session".into());
         app.blocks.push(Block::Agent("old conversation".into()));
         assert!(render(&mut app, 90, 24).contains("old conversation"));
 
-        app.start_session_with_presentation(
-            "cleared-session".into(),
-            super::super::app::SessionPresentation::Conversation,
-        );
-        assert_eq!(app.session_id.as_deref(), Some("cleared-session"));
+        app.begin_session(super::super::app::SessionPresentation::Conversation);
+        assert!(app.session_id.is_none());
         assert!(app.blocks.is_empty());
         for (width, height) in [(90, 24), (120, 40), (40, 12)] {
             let frame = render(&mut app, width, height);
