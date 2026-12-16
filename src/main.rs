@@ -2342,6 +2342,18 @@ async fn supervise_serve_with_trigger(
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Keep the terminal's signing token out of child processes, including
+    // ACP servers and tools. Do this before starting Tokio or any workers.
+    if let Some(token) = std::env::var_os("OSC7577_TOKEN") {
+        // SAFETY: main is still single-threaded at process entry.
+        unsafe { std::env::remove_var("OSC7577_TOKEN") };
+        #[cfg(feature = "tui")]
+        if let Ok(token) = token.into_string() {
+            kit::tui::set_program_resume_token(token);
+        }
+        #[cfg(not(feature = "tui"))]
+        drop(token);
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

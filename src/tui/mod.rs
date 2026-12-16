@@ -19,12 +19,14 @@ mod input;
 #[cfg(all(test, unix))]
 mod keyboard_tests;
 mod markdown;
+mod program_reports;
 mod recovery;
 mod scheduler;
 mod source;
 mod startup;
 mod subagent_sessions;
 
+pub use program_reports::set_program_resume_token;
 pub use startup::pick_session;
 mod theme;
 mod ui;
@@ -2070,6 +2072,8 @@ async fn run_client(
                 active.id = active_session_id.clone();
             }
             app.start_session(active_session_id.clone());
+            let mut reports = program_reports::ProgramReports::new(is_remote);
+            reports.resume(&app);
             if is_remote {
                 recovery_ingress.lock().map_err(|_| agent_client_protocol::Error::internal_error().data("recovery admission poisoned"))?.confirm_session(&active_session_id);
                 app.gateway_epoch = if initial_remote_resume { 0 } else { 1 };
@@ -2106,6 +2110,7 @@ async fn run_client(
                 let mut priority = scheduler::Priority::default();
                 let mut frames = scheduler::Frames::new(tokio::time::Instant::now());
                 loop {
+                    reports.status(&app);
                     let recovery_unavailable = is_remote && !recovery_available(&recovery_ingress, &transition_session, &app);
                     if recovery_unavailable {
                         if !app.gateway_blocked {
@@ -2297,7 +2302,10 @@ async fn run_client(
                                 | Action::Resume(_) if is_remote => {
                                     app.note("This action is unavailable in a remote attachment. Use kit gateway list, then restart kit tui with --remote-session to switch; omit --remote-session to create. Configure provider authentication on the gateway host.");
                                 }
-                                Action::Quit => return Ok(()),
+                                Action::Quit | Action::Close => {
+                                    reports.clear_resume();
+                                    return Ok(());
+                                }
 
                                 Action::Usage(provider) => {
                                     if usage.is_some() {
@@ -2407,6 +2415,7 @@ async fn run_client(
                                     transition_route(&transition_session, persisted_id.clone());
                                     images.clear();
                                     app.start_session_with_presentation(persisted_id, presentation);
+                                    reports.resume(&app);
                                     refresh_config_state(&mut app, Some(&config_options));
                                     if let Some(text) = first_prompt {
                                         let generation = transition_session.lock().ok().map(|route| route.generation);
@@ -2531,10 +2540,10 @@ async fn run_client(
                                     images.clear();
                                     app.start_session(requested_id.clone());
                                     match request_resume(&connection, session_id.clone(), root.clone()).await {
-                                        Ok(response) => refresh_config_state(
-                                            &mut app,
-                                            Some(&response.config_options),
-                                        ),
+                                        Ok(response) => {
+                                            reports.resume(&app);
+                                            refresh_config_state(&mut app, Some(&response.config_options));
+                                        }
                                         Err(error) => {
                                             session_id = previous_session_id;
                                             transition_route(
@@ -2572,7 +2581,6 @@ async fn run_client(
                                         }
                                     }
                                 }
-                                Action::Close => return Ok(()),
                                 action @ (Action::SelectModel { .. } | Action::ConfirmModelSwitch(_)) => {
                                     // A poisoned route may pair a session ID with the wrong generation.
                                     // Stop explicitly rather than send a request with untrusted correlation.
@@ -2649,6 +2657,7 @@ async fn run_client(
                                         &method,
                                         stop,
                                     );
+                                    reports.clear_status();
                                     leave(&mut terminal);
                                     println!("Starting {}…", method.name);
                                     let authenticated = wait_for_connected_authentication(
@@ -2727,6 +2736,7 @@ async fn run_client(
                                     images = resume_terminal(&mut terminal).map_err(
                                         agent_client_protocol::Error::into_internal_error,
                                     )?;
+                                    reports.resume(&app);
                                     events = input::Events::new().map_err(agent_client_protocol::Error::into_internal_error)?;
                                 }
                                 Action::OpenUserImage(image) => {
@@ -2922,6 +2932,7 @@ async fn run_client(
             // stops first; connection teardown is the final cleanup boundary.
             voice.stop();
             voice.notify_state(&connection, &session_id);
+            reports.clear_status();
             leave(&mut terminal);
             print_exit_message(&app, remote);
             // Closing the ACP session removes its driver from the server,
