@@ -1233,7 +1233,20 @@ async fn recover_session_draft<W: std::io::Write>(
                 match key.code {
                     KeyCode::Char('c') => break,
                     KeyCode::Char('y') => {
-                        execute!(terminal.backend_mut(), Print(osc52(app.editor.text())))?
+                        let text = app.editor.text();
+                        let mut draft = text.to_owned();
+                        // Labels are local to this composer. Keep the original
+                        // text intact and include paths for reattaching media.
+                        for attachment in &app.attachments {
+                            if text.contains(&attachment.placeholder) {
+                                draft.push_str(&format!(
+                                    "\n{}: {}",
+                                    attachment.placeholder,
+                                    attachment.path.display()
+                                ));
+                            }
+                        }
+                        execute!(terminal.backend_mut(), Print(osc52(&draft)))?
                     }
                     _ => {}
                 }
@@ -9196,6 +9209,15 @@ mod scheduler_event_tests {
         let mut app = app();
         app.begin_session(super::app::SessionPresentation::Conversation);
         app.paste("draft to keep");
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("draft image.png");
+        std::fs::write(&path, b"image").unwrap();
+        assert!(handle_paste(&mut app, &path.display().to_string()));
+        let visible = app.editor.text().to_owned();
+        let expected = format!(
+            "{visible}\n[Image #1]: {}",
+            path.canonicalize().unwrap().display()
+        );
         let mut output = Vec::new();
         let mut terminal = ratatui::Terminal::with_options(
             hyperlinks::HyperlinkBackend::new(&mut output),
@@ -9221,11 +9243,11 @@ mod scheduler_event_tests {
         .await
         .unwrap();
         drop(terminal);
-        assert_eq!(app.editor.text(), "draft to keep");
+        assert_eq!(app.editor.text(), visible);
         assert!(app.pending_prompts.is_empty());
         let output = String::from_utf8(output).unwrap();
         assert!(app.session_setup == Some(app::SessionSetup::Failed));
-        assert_eq!(output.matches(&osc52("draft to keep")).count(), 1);
+        assert_eq!(output.matches(&osc52(&expected)).count(), 1);
     }
 
     #[tokio::test]
