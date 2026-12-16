@@ -8,16 +8,17 @@ use sha2::{Digest, Sha256};
 
 use super::{App, app::Phase};
 
-static TOKEN: OnceLock<(String, bool)> = OnceLock::new();
+static TOKEN: OnceLock<String> = OnceLock::new();
 
 /// Install the terminal token captured before the CLI started its workers.
 pub fn set_program_resume_token(token: String, replayable: bool) {
-    if (22..=64).contains(&token.len())
+    if replayable
+        && (22..=64).contains(&token.len())
         && token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
-        let _ = TOKEN.set((token, replayable));
+        let _ = TOKEN.set(token);
     }
 }
 
@@ -30,12 +31,18 @@ pub(super) struct ProgramReports {
 
 impl ProgramReports {
     pub(super) fn new(remote: bool) -> Self {
-        let terminal = std::io::stdout().is_terminal();
+        Self::from_terminal(
+            std::io::stdout().is_terminal(),
+            remote,
+            TOKEN.get().map(String::as_str),
+        )
+    }
+
+    fn from_terminal(terminal: bool, remote: bool, token: Option<&'static str>) -> Self {
         Self {
-            launch: TOKEN
-                .get()
-                .filter(|(_, replayable)| *replayable && !remote && terminal)
-                .and_then(|(token, _)| Launch::capture(token)),
+            launch: token
+                .filter(|_| terminal && !remote)
+                .and_then(Launch::capture),
             resume_active: false,
             // OSC 7501 permits unsolicited reports independently of OSC 7577.
             status_enabled: terminal,
@@ -261,6 +268,17 @@ fn encode(token: &str, pid: u32, time: u64, target: Option<Target<'_>>) -> Optio
 )]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_sessions_only_report_status_and_redirects_report_nothing() {
+        let remote = ProgramReports::from_terminal(true, true, Some("test"));
+        assert!(remote.status_enabled);
+        assert!(remote.launch.is_none());
+
+        let redirected = ProgramReports::from_terminal(false, false, Some("test"));
+        assert!(!redirected.status_enabled);
+        assert!(redirected.launch.is_none());
+    }
 
     #[test]
     fn switched_session_uses_original_launch_paths() {
