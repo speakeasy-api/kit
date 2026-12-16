@@ -1,4 +1,4 @@
-//! Real startup-picker interactions through a controlling terminal.
+//! Real startup picker and TUI interactions through a controlling terminal.
 #![cfg(all(unix, feature = "tui"))]
 #![allow(
     clippy::unwrap_used,
@@ -61,6 +61,20 @@ impl Picker {
         Self::with_width(home, root, args, 120)
     }
     fn with_width(home: &Path, root: &Path, args: &[&str], width: u16) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kit"));
+        command
+            .env("HOME", home)
+            .env("TERM", "xterm-256color")
+            .args(["tui", "--resume", "--root"])
+            .arg(root)
+            .args(["--credential-store", "memory"])
+            .args(args);
+        let mut picker = Self::spawn(&mut command, width);
+        // Wait until the draw finishes: initialization may still be reading query replies.
+        picker.until_after(BROWSING, "\x1b[?25h");
+        picker
+    }
+    fn spawn(command: &mut Command, width: u16) -> Self {
         let (mut master, mut slave) = (-1, -1);
         let mut size = libc::winsize {
             ws_row: 40,
@@ -88,14 +102,7 @@ impl Picker {
             unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) },
             -1
         );
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kit"));
         command
-            .env("HOME", home)
-            .env("TERM", "xterm-256color")
-            .args(["tui", "--resume", "--root"])
-            .arg(root)
-            .args(["--credential-store", "memory"])
-            .args(args)
             .stdin(Stdio::from(slave.try_clone().unwrap()))
             .stdout(Stdio::from(slave.try_clone().unwrap()))
             .stderr(Stdio::from(slave));
@@ -109,27 +116,12 @@ impl Picker {
                 Ok(())
             });
         }
-        let mut picker = Self {
+        Self {
             child: command.spawn().unwrap(),
             master,
             output: String::new(),
             queries: String::new(),
-        };
-        picker.until(BROWSING);
-        // Wait for the completed draw, not the footer emitted mid-frame. Terminal
-        // initialization can still be consuming query replies until drawing ends.
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while !picker
-            .output
-            .split_once(BROWSING)
-            .unwrap()
-            .1
-            .contains("\x1b[?25h")
-        {
-            assert!(Instant::now() < deadline, "initial draw did not finish");
-            picker.pump();
         }
-        picker
     }
     fn pump(&mut self) {
         let mut fd = libc::pollfd {
@@ -180,8 +172,15 @@ impl Picker {
         }
     }
     fn until(&mut self, text: &str) {
+        self.until_after("", text);
+    }
+    fn until_after(&mut self, prefix: &str, text: &str) {
         let deadline = Instant::now() + Duration::from_secs(15);
-        while !self.output.contains(text) {
+        while !self
+            .output
+            .split_once(prefix)
+            .is_some_and(|(_, rest)| rest.contains(text))
+        {
             assert!(
                 Instant::now() < deadline,
                 "waiting for {text:?}: {:?}",
@@ -194,6 +193,11 @@ impl Picker {
                 self.output
             );
         }
+    }
+    fn signal(&mut self, signal: libc::c_int) {
+        self.output.clear();
+        // SAFETY: the PID belongs to the running TUI child.
+        assert_eq!(unsafe { libc::kill(self.child.id() as i32, signal) }, 0);
     }
     fn keys(&mut self, keys: &[u8]) {
         self.output.clear();
@@ -449,4 +453,92 @@ fn rename_error_is_erased_without_another_input_event() {
     picker.until(BROWSING);
     picker.keys(b"\x1b[27u");
     assert!(picker.finish().success(), "{}", picker.output);
+}
+
+const IDLE: &str = "\x1b]7501;state=idle:app=kit:id=kit\x1b\\";
+const TOKEN: &str = "local-test-terminal-token";
+
+fn local_tui(home: &Path, root: &Path, token: Option<&str>) -> Picker {
+    session(home, root, "s-first", "First session");
+    fs::write(
+        home.join(".kit/config.toml"),
+        "provider = 'openrouter'\nmodel = 'test/default'\ncredential_store = 'memory'\n",
+    )
+    .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_kit"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/bin:/bin")
+        .env("TERM", "xterm-256color")
+        .env("OPENROUTER_API_KEY", "local-test-key")
+        .env("OPENROUTER_BASE_URL", "http://127.0.0.1:1")
+        .args(["tui", "--resume=s-first", "--root"])
+        .arg(root);
+    if let Some(token) = token {
+        command.env("OSC7577_TOKEN", token);
+    }
+    let mut tui = Picker::spawn(&mut command, 120);
+    tui.until(IDLE);
+    tui
+}
+
+fn signed_body(output: &str) -> &str {
+    use sha2::{Digest, Sha256};
+    let record = output
+        .split_once("\x1b]7577;")
+        .unwrap()
+        .1
+        .split_once("\x1b\\")
+        .unwrap()
+        .0;
+    let (body, mac) = record.split_once(":mac=").unwrap();
+    let digest = Sha256::digest(format!("{body}:{TOKEN}"));
+    let expected: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    assert_eq!(mac, expected);
+    body
+}
+
+#[test]
+fn status_without_resume_token_is_restored_on_continue() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = local_tui(home.path(), root.path(), None);
+    assert!(!tui.output.contains("\x1b]7577;"));
+    tui.signal(libc::SIGCONT);
+    tui.until(IDLE);
+    tui.keys(b"\x1b[99;5u");
+    assert!(tui.finish().success());
+    assert!(tui.output.contains("\x1b]7501;state=clear:id=kit\x1b\\"));
+}
+
+#[test]
+fn signed_resume_tracks_session_switch_and_clears_on_quit() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    session(home.path(), root.path(), "s-second", "Second session");
+    let mut tui = local_tui(home.path(), root.path(), Some(TOKEN));
+    assert!(signed_body(&tui.output).contains(&STANDARD.encode("--resume=s-first")));
+    // Bracket the paste so the following Enter submits instead of inserting a newline.
+    tui.keys(b"\x1b[200~/resume s-missing\x1b[201~\r");
+    tui.until("could not resume session");
+    assert!(!tui.output.contains("\x1b]7577;"));
+    tui.keys(b"\x1b[200~/resume s-second\x1b[201~\r");
+    tui.until_after("\x1b]7577;", "\x1b\\");
+    assert!(signed_body(&tui.output).contains(&STANDARD.encode("--resume=s-second")));
+    tui.keys(b"\x1b[99;5u");
+    assert!(tui.finish().success());
+    assert!(signed_body(&tui.output).ends_with(":clear=1"));
+}
+
+#[test]
+fn hangup_preserves_signed_resume() {
+    let home = tempfile::tempdir().unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let mut tui = local_tui(home.path(), root.path(), Some(TOKEN));
+    assert!(signed_body(&tui.output).contains(":argv="));
+    tui.signal(libc::SIGHUP);
+    assert!(tui.finish().success());
+    assert!(!tui.output.contains(":clear=1"));
 }
