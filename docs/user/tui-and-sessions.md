@@ -34,21 +34,6 @@ The catalog requires an existing directory and is workspace-filtered and newest-
 
 A session ID must be 1–128 ASCII letters, digits, `-`, or `_`. `kit prompt` uses the same durable sessions: it prints `session_id: <id>` after its answer, and that ID can be continued by either `kit prompt --resume <session-id>` or `kit tui --resume <session-id>`.
 
-## Restore a local Kit session after a Rex server restart
-
-Kit reports whether it’s idle, working, or waiting for input in Rex. To let Rex reopen the active conversation after a server restart, use a Rex version with [resume rules](https://www.superlogical.com/rex/docs/customize/resume-rules) and add this rule to `~/.config/rex/init.lua`:
-
-```lua
-rex.set("resume.trust.kit", {
-  command = { "kit", "tui", "--root", rex.match.under("~/code"), rex.match.name { prefix = "--resume=" } },
-  dir = "~/code",
-})
-```
-
-Replace both occurrences of `~/code` with the parent directory of your projects. Run `rex config check` and confirm `kit` appears under resume rules, then run `rex config reload`. Start `kit tui` in a new Rex pane inside a project under that directory.
-
-Quitting Kit explicitly clears the restore request. Kit restores the original executable and launch directory. Remote attachments and launches with overrides such as `--credential-store`, `--mcp-config`, or `--model` skip automatic restore. Use saved settings and start Kit with just `--root` and optionally `--resume` to enable it. If Rex restores a shell instead, run `kit tui --resume` in the project directory to pick the conversation.
-
 ## Recovering from full storage
 
 If Kit reports a memory-only storage warning, **keep Kit running and free disk space or resolve the storage quota**. Kit temporarily retains accepted internal changes in bounded memory and retries persistence automatically, including while idle. The TUI keeps the warning visible until recovery completes; stderr also reports degradation and recovery. You can free space through a normal tool call without restarting the session.

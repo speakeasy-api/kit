@@ -1863,7 +1863,7 @@ async fn run_client(
             let (mut session_id, config_options) = match initial {
                 Ok(session) => session,
                 Err(session_error) => {
-                    reports.blocked();
+                    reports.authentication();
                     app.note(format!(
                         "could not start the session: {}; use /login to authenticate",
                         error_detail(&session_error)
@@ -2113,7 +2113,7 @@ async fn run_client(
                 let mut priority = scheduler::Priority::default();
                 let mut frames = scheduler::Frames::new(tokio::time::Instant::now());
                 #[cfg(unix)]
-                let mut continued = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::from_raw(libc::SIGCONT)).ok();
+                let mut continued = reports.continued_signal();
                 loop {
                     reports.status(&app);
                     let recovery_unavailable = is_remote && !recovery_available(&recovery_ingress, &transition_session, &app);
@@ -2666,7 +2666,7 @@ async fn run_client(
                                         &method,
                                         stop,
                                     );
-                                    reports.blocked();
+                                    reports.authentication();
                                     leave(&mut terminal);
                                     println!("Starting {}…", method.name);
                                     let authenticated = wait_for_connected_authentication(
@@ -2932,11 +2932,7 @@ async fn run_client(
                             }
                         },
                         #[cfg(unix)]
-                        SessionEvent::Continued => {
-                            if terminal_is_foreground() {
-                                reports.resume(&app);
-                            }
-                        }
+                        SessionEvent::Continued => reports.continued(&app),
                         SessionEvent::Stop => return Ok(()),
                     }
                 }
@@ -3899,12 +3895,6 @@ fn restore_modes() {
     let _ = execute!(stdout, crossterm::cursor::Show);
     let _ = execute!(stdout, crossterm::terminal::EndSynchronizedUpdate);
     let _ = execute!(stdout, DisableMouseCapture, DisableBracketedPaste);
-}
-
-#[cfg(unix)]
-fn terminal_is_foreground() -> bool {
-    // SAFETY: these calls only read process-group identifiers for stdout.
-    unsafe { libc::tcgetpgrp(libc::STDOUT_FILENO) == libc::getpgrp() }
 }
 
 /// Resolves when the process is asked to stop.

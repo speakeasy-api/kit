@@ -37,8 +37,8 @@ impl ProgramReports {
                 .filter(|(_, replayable)| *replayable && !remote && terminal)
                 .and_then(|(token, _)| Launch::capture(token)),
             resume_active: false,
-            status_enabled: terminal
-                && (TOKEN.get().is_some() || std::env::var_os("REX_BLOCK").is_some()),
+            // OSC 7501 permits unsolicited reports independently of OSC 7577.
+            status_enabled: terminal,
             last_status: None,
         }
     }
@@ -47,8 +47,28 @@ impl ProgramReports {
         self.set_status(reported_state(app));
     }
 
-    pub(super) fn blocked(&mut self) {
-        self.set_status("blocked");
+    pub(super) fn authentication(&mut self) {
+        self.set_status("blocked:kind=auth");
+    }
+
+    #[cfg(unix)]
+    pub(super) fn continued_signal(&self) -> Option<tokio::signal::unix::Signal> {
+        use tokio::signal::unix::{SignalKind, signal};
+        if !self.status_enabled {
+            return None;
+        }
+        signal(SignalKind::from_raw(libc::SIGCONT)).ok()
+    }
+
+    #[cfg(unix)]
+    pub(super) fn continued(&mut self, app: &App) {
+        // SAFETY: these calls only read process-group identifiers for stdout.
+        if unsafe { libc::tcgetpgrp(libc::STDOUT_FILENO) == libc::getpgrp() } {
+            // A shell prompt may have discarded the previous status record.
+            self.last_status = None;
+            self.status(app);
+            self.resume(app);
+        }
     }
 
     fn set_status(&mut self, state: &'static str) {
@@ -98,12 +118,15 @@ impl Drop for ProgramReports {
 }
 
 fn reported_state(app: &App) -> &'static str {
-    if !app.elicitations.is_empty() || app.phase == Phase::Blocked {
+    if !app.elicitations.is_empty() {
+        return "blocked:kind=question";
+    }
+    if app.phase == Phase::Blocked {
         return "blocked";
     }
     if let Some(switch) = &app.model_switch {
         return if switch.warning.is_some() {
-            "blocked"
+            "blocked:kind=question"
         } else {
             "working"
         };
@@ -290,7 +313,7 @@ mod tests {
                 guarded_tokens: "120000".into(),
                 target_window: 150000,
             });
-        assert_eq!(reported_state(&app), "blocked");
+        assert_eq!(reported_state(&app), "blocked:kind=question");
     }
 
     #[cfg(unix)]
