@@ -18,7 +18,7 @@ if [ "${3##*/}" = release.json ]; then
     [ "$7" = "Authorization: Bearer fixture" ]
     echo authenticated >> "$FIXTURE_RELEASE/requests"
     printf '%s' "$AUTH_STATUS"
-    [ "$AUTH_STATUS" = 200 ] || exit 0
+    [ "$AUTH_STATUS" = 200 ] || exit "${AUTH_EXIT:-0}"
   else
     [ "$#" = 4 ]
     echo anonymous >> "$FIXTURE_RELEASE/requests"
@@ -61,9 +61,11 @@ kill -0 "$pid" # the old executable remains alive after replacement (including L
 [[ $(find "$KIT_INSTALL_DIR" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ') = 1 ]]
 export KIT_VERSION=latest GITHUB_TOKEN=fixture
 requests="$FIXTURE_RELEASE/requests"
-AUTH_STATUS=401 sh "$root/install.sh" > "$temporary/output" 2>&1
-[[ $(cat "$requests") = $'authenticated\nanonymous' ]]
-: > "$requests"
+for code in 0 22; do
+  AUTH_STATUS=401 AUTH_EXIT="$code" sh "$root/install.sh" > "$temporary/output" 2>&1
+  [[ $(cat "$requests") = $'authenticated\nanonymous' ]]
+  : > "$requests"
+done
 AUTH_STATUS=200 sh "$root/install.sh" > "$temporary/output" 2>&1
 [[ $(cat "$requests") = authenticated ]]
 : > "$requests"

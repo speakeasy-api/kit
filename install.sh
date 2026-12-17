@@ -38,7 +38,11 @@ fetch_latest_release() {
   api="https://api.github.com/repos/$REPO/releases/latest"
   if [ -n "${GITHUB_TOKEN:-}" ]; then
     status=$(curl -sSL -o "$tmp/release.json" -w '%{http_code}' \
-      -H "Authorization: Bearer $GITHUB_TOKEN" "$api")
+      -H "Authorization: Bearer $GITHUB_TOKEN" "$api") || {
+      # A curl config with --fail returns 22 even when -w reports the 401.
+      rc=$?
+      [ "$rc" = 22 ] && [ "$status" = 401 ] || return "$rc"
+    }
     case "$status" in
       200) return 0 ;;
       401) log "GitHub rejected GITHUB_TOKEN; retrying anonymously" ;;
