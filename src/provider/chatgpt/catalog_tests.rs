@@ -73,7 +73,14 @@ pub(super) async fn discovered(session: &OpenAiSubscriptionSession) {
     })
     .await
     .expect("discovery did not finish");
-    assert_eq!(session.context_window.value.get(), Some(&272_000));
+    assert_eq!(
+        session
+            .context_window
+            .value
+            .get()
+            .and_then(|model| model.window),
+        Some(272_000)
+    );
 }
 
 #[tokio::test]
@@ -577,6 +584,14 @@ async fn execution_modes_defer_to_explicit_effort_and_default_on_outage() {
             "supported_reasoning_levels": [{"effort":"low"},{"effort":"persistent"}]
         }]}))
         .unwrap(),
+    );
+    adapter.reasoning_effort = Some(ReasoningEffort::ProviderDefault);
+    assert_eq!(
+        adapter
+            .resolve_effort(async { panic!("explicit default must skip mode hints") })
+            .await
+            .unwrap(),
+        None
     );
     adapter.reasoning_effort = Some(ReasoningEffort::Low);
     assert_eq!(

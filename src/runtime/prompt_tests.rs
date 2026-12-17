@@ -179,7 +179,11 @@ async fn last_completion_queued_during_final_turn_is_not_lost() {
         .unwrap();
     let output = tokio::time::timeout(
         Duration::from_secs(3),
-        drive_with_tasks(&mut driver, Some(&tasks), None),
+        drive(
+            &mut driver,
+            &tasks,
+            &CancellationController::new().handle().checkpoint(),
+        ),
     )
     .await
     .unwrap()
@@ -299,6 +303,95 @@ async fn persistent_cancellation_emits_cancelled_turn_before_session_end() {
     assert_eq!(terminal[0]["session"], terminal[1]["session"]);
     assert_eq!(terminal[1]["session"], terminal[2]["session"]);
     assert_eq!(events.events("model.request.before").len(), 1);
+}
+
+#[derive(Clone)]
+struct FailingFollowUp {
+    responses: VecDeque<FinishReason>,
+    cancel: bool,
+}
+
+#[async_trait]
+impl ModelAdapter for FailingFollowUp {
+    type Session = Self;
+    async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+        Ok(self.clone())
+    }
+}
+
+#[async_trait]
+impl ModelSession for FailingFollowUp {
+    type Turn = Turn;
+    async fn begin_turn(
+        &mut self,
+        _: TurnRequest,
+        _: Option<TurnCancellation>,
+    ) -> Result<Turn, LoopError> {
+        let Some(finish_reason) = self.responses.pop_front() else {
+            return Err(if self.cancel {
+                LoopError::Cancelled
+            } else {
+                LoopError::Provider("rate limited".into())
+            });
+        };
+        let text = if finish_reason == FinishReason::Completed {
+            "Updated the file."
+        } else {
+            "partial"
+        };
+        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+            model: None,
+            response_id: None,
+            finish_reason,
+            output_items: vec![Item::text(ItemKind::Assistant, text)],
+            usage: None,
+            metadata: MetadataMap::new(),
+        }));
+        crate::modes::FollowUp::Review.stamp(&mut event);
+        Ok(Turn(event.into_iter().collect()))
+    }
+}
+
+async fn failing_follow_up(
+    responses: Vec<FinishReason>,
+    cancel: bool,
+) -> Result<String, LoopError> {
+    let manager = background_task_manager();
+    let tasks = manager.handle();
+    let mut driver = Agent::builder()
+        .model(FailingFollowUp {
+            responses: responses.into(),
+            cancel,
+        })
+        .task_manager(manager)
+        .input(vec![Item::text(ItemKind::User, "task")])
+        .build()?
+        .start(SessionConfig::new("verification"))
+        .await?;
+    drive_with_tasks(&mut driver, Some(&tasks), None).await
+}
+
+#[tokio::test]
+async fn persistent_preserves_only_completed_answers_on_verification_failure() {
+    use FinishReason::{Completed, MaxTokens};
+    for responses in [
+        vec![Completed],
+        vec![Completed, MaxTokens],
+        vec![Completed, FinishReason::Error],
+    ] {
+        assert_eq!(
+            failing_follow_up(responses, false).await.unwrap(),
+            "Updated the file."
+        );
+    }
+    assert!(matches!(
+        failing_follow_up(vec![MaxTokens], false).await,
+        Err(LoopError::Provider(_))
+    ));
+    assert!(matches!(
+        failing_follow_up(vec![Completed], true).await,
+        Err(LoopError::Cancelled)
+    ));
 }
 
 // Simulate a provider that truncates the first response, then resumes it.

@@ -99,7 +99,7 @@ fn recorded_modes<'de, D: serde::Deserializer<'de>>(
 fn recorded_effort(effort: Option<crate::ReasoningEffort>) -> String {
     effort
         .as_ref()
-        .map_or("default", crate::ReasoningEffort::as_str)
+        .map_or("auto", crate::ReasoningEffort::as_str)
         .into()
 }
 
@@ -609,7 +609,7 @@ pub(crate) fn load_in(
     Ok(items)
 }
 
-/// Copies a completed transcript into a new durable session.
+/// Copies a completed transcript into a new built-in child session.
 ///
 /// The source remains owned by its ACP child; callers serialize this operation
 /// with prompts so the read is a stable, completed-turn snapshot.
@@ -627,7 +627,6 @@ pub(crate) fn clone_completed_in(
     let authority = select_authority(directory, &canonical_workspace(root), source)?
         .ok_or_else(|| format!("session {source:?} does not exist"))?;
     let reasoning_effort = authority.reasoning_effort;
-    let execution_modes = authority.execution_modes;
     let model = authority.model;
     let mut transcript = authority.items;
     crate::transcript::repair_unanswered_tool_calls(&mut transcript);
@@ -647,9 +646,7 @@ pub(crate) fn clone_completed_in(
     if let Some(effort) = reasoning_effort {
         opened.observer.set_reasoning_effort(effort)?;
     }
-    if let Some(modes) = execution_modes {
-        opened.observer.set_execution_modes(modes)?;
-    }
+    opened.observer.set_execution_modes(Default::default())?;
     if let Some(model) = model {
         opened.observer.set_model(&model)?;
     }
@@ -660,17 +657,24 @@ pub(crate) fn clone_completed_in(
 
 /// Seeds `destination` with `source`'s history before its in-flight response.
 pub fn clone_inherited(root: &Path, source: &str, destination: &str) -> Result<(), String> {
-    let directory = default_directory()?;
+    clone_inherited_in(root, &default_directory()?, source, destination)
+}
+
+fn clone_inherited_in(
+    root: &Path,
+    directory: &Path,
+    source: &str,
+    destination: &str,
+) -> Result<(), String> {
     validate_id(source)?;
-    let authority = select_authority(&directory, &canonical_workspace(root), source)?
+    let authority = select_authority(directory, &canonical_workspace(root), source)?
         .ok_or_else(|| format!("session {source:?} does not exist"))?;
     inherit_into(
         root,
-        &directory,
+        directory,
         destination,
         authority.items,
         authority.reasoning_effort,
-        authority.execution_modes,
     )
 }
 
@@ -680,14 +684,7 @@ pub(crate) fn clone_inherited_items(
     transcript: Vec<Item>,
     destination: &str,
 ) -> Result<(), String> {
-    inherit_into(
-        root,
-        &default_directory()?,
-        destination,
-        transcript,
-        None,
-        None,
-    )
+    inherit_into(root, &default_directory()?, destination, transcript, None)
 }
 
 fn inherit_into(
@@ -696,7 +693,6 @@ fn inherit_into(
     destination: &str,
     mut transcript: Vec<Item>,
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
-    execution_modes: Option<crate::ExecutionModes>,
 ) -> Result<(), String> {
     while transcript
         .last()
@@ -727,9 +723,7 @@ fn inherit_into(
     if let Some(effort) = reasoning_effort {
         opened.observer.set_reasoning_effort(effort)?;
     }
-    if let Some(modes) = execution_modes {
-        opened.observer.set_execution_modes(modes)?;
-    }
+    opened.observer.set_execution_modes(Default::default())?;
     opened.observer.commit_creation()?;
     drop(opened);
     Ok(())
@@ -1431,7 +1425,7 @@ impl Writer {
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
         let record = Record {
-            schema_version: REASONING_SCHEMA_VERSION,
+            schema_version: EXECUTION_SCHEMA_VERSION,
             session_id: self.session_id.clone(),
             generation,
             workspace_root: Some(self.workspace_root.clone()),
@@ -1493,7 +1487,11 @@ impl Writer {
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
         let record = Record {
-            schema_version: MODEL_SCHEMA_VERSION,
+            schema_version: if effort_changed {
+                EXECUTION_SCHEMA_VERSION
+            } else {
+                MODEL_SCHEMA_VERSION
+            },
             session_id: self.session_id.clone(),
             generation,
             workspace_root: Some(self.workspace_root.clone()),
@@ -1977,7 +1975,15 @@ fn read_record_lines(
         let selection = record
             .reasoning_effort
             .as_deref()
-            .map(crate::ReasoningEffort::from_id)
+            // Before schema 8, `default` meant unset, and `auto` was a
+            // literal catalog id. Do not reinterpret either on upgrade.
+            .map(|id| match (record.schema_version, id) {
+                (REASONING_SCHEMA_VERSION | MODEL_SCHEMA_VERSION, "default") => Ok(None),
+                (REASONING_SCHEMA_VERSION | MODEL_SCHEMA_VERSION, "auto") => {
+                    crate::ReasoningEffort::from_id("wire:auto")
+                }
+                (_, id) => crate::ReasoningEffort::from_id(id),
+            })
             .transpose()?;
         let selected_model = record.model;
         if selected_model.as_deref().is_some_and(str::is_empty) {
@@ -1987,7 +1993,7 @@ fn read_record_lines(
             selection.is_some() || selected_model.is_some() || record.execution_modes.is_some();
         if selects {
             let version_allowed = match record.schema_version {
-                EXECUTION_SCHEMA_VERSION => record.execution_modes.is_some(),
+                EXECUTION_SCHEMA_VERSION => record.execution_modes.is_some() || selection.is_some(),
                 MODEL_SCHEMA_VERSION => record.execution_modes.is_none(),
                 REASONING_SCHEMA_VERSION => {
                     record.execution_modes.is_none() && selected_model.is_none()
@@ -3439,12 +3445,10 @@ fn establish_scoped_authority(
 ) -> Result<(), String> {
     let (title_seed, reasoning_effort, model, execution_modes) = metadata;
     let schema_version = |fallback| {
-        if execution_modes.is_some() {
+        if execution_modes.is_some() || reasoning_effort.is_some() {
             EXECUTION_SCHEMA_VERSION
         } else if model.is_some() {
             MODEL_SCHEMA_VERSION
-        } else if reasoning_effort.is_some() {
-            REASONING_SCHEMA_VERSION
         } else {
             fallback
         }
@@ -3842,7 +3846,6 @@ mod tests {
             &destination,
             transcript.snapshot(),
             None,
-            None,
         )
         .unwrap();
         let forked = load_in(root.path(), directory.path(), &destination).unwrap();
@@ -3854,7 +3857,7 @@ mod tests {
     }
 
     #[test]
-    fn execution_modes_round_trip_independently_and_fork() {
+    fn execution_modes_round_trip_independently_and_reset_for_builtin_forks() {
         let root = tempfile::tempdir().unwrap();
         let mut opened = open(
             root.path(),
@@ -3882,7 +3885,26 @@ mod tests {
             assert_eq!(opened.model.as_deref(), Some("anthropic:test"));
             assert_eq!(opened.transcript, original);
         }
+        opened
+            .observer
+            .set_execution_modes(crate::ExecutionModes {
+                ultra: true,
+                persistent: true,
+            })
+            .unwrap();
         drop(opened);
+        clone_inherited_in(
+            &project_root(root.path()),
+            &session_directory(root.path()),
+            "modes",
+            "inherited",
+        )
+        .unwrap();
+        let inherited = open(root.path(), "inherited", true, false, vec![]).unwrap();
+        assert_eq!(
+            inherited.execution_modes,
+            Some(crate::ExecutionModes::default())
+        );
         clone_completed(root.path(), "modes", "fork").unwrap();
         let fork = open(root.path(), "fork", true, false, vec![]).unwrap();
         assert_eq!(fork.execution_modes, Some(crate::ExecutionModes::default()));
@@ -3890,7 +3912,7 @@ mod tests {
         let selection = bytes
             .lines()
             .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
-            .find(|record| record["schema_version"] == EXECUTION_SCHEMA_VERSION)
+            .find(|record| record.get("execution_modes").is_some())
             .unwrap();
         assert_eq!(
             selection["execution_modes"],
@@ -3957,6 +3979,7 @@ mod tests {
             Some(crate::ReasoningEffort::Medium),
             Some(crate::ReasoningEffort::High),
             crate::ReasoningEffort::from_id("xhigh").unwrap(),
+            Some(crate::ReasoningEffort::ProviderDefault),
             None,
         ] {
             opened.observer.set_reasoning_effort(effort).unwrap();
@@ -4025,6 +4048,38 @@ mod tests {
             resumed.reasoning_effort,
             Some(Some(crate::ReasoningEffort::High))
         );
+    }
+
+    #[test]
+    fn reasoning_effort_legacy_selectors_keep_their_original_meaning() {
+        let base = json!({"schema_version": SCHEMA_VERSION, "session_id": "abc",
+            "generation": 1, "replacement": [Item::text(ItemKind::System, "system")]});
+        for (version, id, expected) in [
+            (6, "default", None),
+            (7, "default", None),
+            (6, "auto", Some("wire:auto")),
+            (7, "auto", Some("wire:auto")),
+            (8, "default", Some("default")),
+            (8, "auto", None),
+            (8, "wire:auto", Some("wire:auto")),
+        ] {
+            let record = json!({"schema_version": version, "session_id": "abc", "generation": 2,
+                "workspace_root": "/workspace", "reasoning_effort": id});
+            let bytes = format!("{base}\n{record}\n");
+            let StoredTranscript::History(history) =
+                read_records_bytes(Path::new("abc.jsonl"), "abc", bytes.as_bytes()).unwrap()
+            else {
+                panic!("missing history")
+            };
+            assert_eq!(
+                history
+                    .reasoning_effort
+                    .unwrap()
+                    .as_ref()
+                    .map(crate::ReasoningEffort::as_str),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -6155,11 +6210,9 @@ mod tests {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
             // Both histories revisit the other's final state, but neither is
-            // an append prefix: base -> high -> low/default versus the reverse.
-            records[1]["reasoning_effort"] = json!(
-                last.as_ref()
-                    .map_or("default", crate::ReasoningEffort::as_str)
-            );
+            // an append prefix: base -> high -> low/auto versus the reverse.
+            records[1]["reasoning_effort"] =
+                json!(last.as_ref().map_or("auto", crate::ReasoningEffort::as_str));
             records[2]["reasoning_effort"] = json!("high");
             let conflicting = records
                 .iter()

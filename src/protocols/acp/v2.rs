@@ -2311,6 +2311,7 @@ struct TurnContext<'a, T> {
 }
 
 struct TurnOptions<'a, 'p> {
+    continuations: Option<crate::modes::Continuations>,
     cancellation: TurnCancellation,
     structured: Option<(&'a TaskManagerHandle, &'a BackgroundJobs)>,
     delivery: Option<&'a mut PromptPreparation<'p>>,
@@ -2408,6 +2409,9 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
                         context,
                         driver,
                         TurnOptions {
+                            continuations: structured
+                                .is_none()
+                                .then(crate::modes::Continuations::new),
                             cancellation,
                             structured,
                             delivery: Some(&mut preparation),
@@ -2583,6 +2587,23 @@ where
     result
 }
 
+async fn verification_failed<S: ModelSession + Send + 'static>(
+    context: &TurnContext<'_, impl AcpSessionUpdateSink>,
+    driver: &mut LoopDriver<S>,
+    error: AcpRuntimeError,
+) -> Result<FinishReason, AcpRuntimeError> {
+    driver
+        .retire_interrupted_turn()
+        .await
+        .map_err(|error| map_loop_error(context.session_id, &error))?;
+    let diagnostic = AcpRuntimeError::Loop(format!("Optional verification failed: {error}"));
+    context.sink.update(error_diagnostic_notification(
+        context.session_id,
+        &diagnostic,
+    ))?;
+    Ok(FinishReason::Completed)
+}
+
 async fn drive_prompt_inner<S>(
     context: &TurnContext<'_, impl AcpSessionUpdateSink>,
     driver: &mut LoopDriver<S>,
@@ -2593,7 +2614,7 @@ where
 {
     let cancellation = &options.cancellation;
     let mut background_continuation_owed = false;
-    let mut continuations = crate::modes::Continuations::new();
+    let mut verifying = false;
     loop {
         if cancellation.is_cancelled() {
             return Ok(FinishReason::Cancelled);
@@ -2603,12 +2624,25 @@ where
             return Ok(FinishReason::Cancelled);
         }
         let (terminal, model_boundary) = match &step {
+            Err(LoopError::Cancelled) => return Ok(FinishReason::Cancelled),
+            Err(error) if verifying => {
+                return verification_failed(
+                    context,
+                    driver,
+                    map_loop_error(context.session_id, error),
+                )
+                .await;
+            }
             Err(error) => return loop_error_stop_reason(context.session_id, error),
             Ok(LoopStep::Finished(result)) => match result.finish_reason.clone() {
                 FinishReason::ToolCall => continue,
                 FinishReason::Cancelled => return Ok(FinishReason::Cancelled),
                 FinishReason::Error => {
-                    return Err(AcpRuntimeError::Loop("model turn failed".into()));
+                    let error = AcpRuntimeError::Loop("model turn failed".into());
+                    if verifying {
+                        return verification_failed(context, driver, error).await;
+                    }
+                    return Err(error);
                 }
                 reason @ (FinishReason::Completed | FinishReason::MaxTokens) => (reason, true),
                 reason => (reason, false),
@@ -2617,8 +2651,10 @@ where
                 (FinishReason::Completed, false)
             }
             Ok(LoopStep::Interrupt(LoopInterrupt::AfterToolResult(_))) => {
-                if let Some(preparation) = options.delivery.as_deref_mut() {
-                    insert_steers(context, preparation, driver, cancellation).await?;
+                if let Some(preparation) = options.delivery.as_deref_mut()
+                    && insert_steers(context, preparation, driver, cancellation).await?
+                {
+                    verifying = false;
                 }
                 continue;
             }
@@ -2655,6 +2691,7 @@ where
         };
         background_continuation_owed |= background_requires_continuation;
         if steered {
+            verifying = false;
             // The driver gives committed user input precedence and can defer
             // collected task results. Keep their continuation owed until a
             // subsequent step runs without another steer driving it.
@@ -2663,13 +2700,24 @@ where
         if std::mem::take(&mut background_continuation_owed) {
             continue;
         }
-        if options.delivery.is_some()
-            && options.structured.is_none()
+        if let Some(continuations) = &mut options.continuations
             && !cancellation.is_cancelled()
             && let Ok(LoopStep::Finished(result)) = &step
             && let Some(reminder) = continuations.next(result)
         {
+            verifying |= continuations.reviewed() && terminal == FinishReason::Completed;
             if let Err(error) = driver.commit_input(vec![reminder], cancellation.clone()) {
+                if verifying
+                    && !matches!(error, LoopError::Cancelled)
+                    && !cancellation.is_cancelled()
+                {
+                    return verification_failed(
+                        context,
+                        driver,
+                        map_loop_error(context.session_id, &error),
+                    )
+                    .await;
+                }
                 return loop_error_stop_reason(context.session_id, &error);
             }
             continue;
@@ -2707,6 +2755,7 @@ async fn compact_for_switch<S: ModelSession + Send + 'static>(
         },
         driver,
         TurnOptions {
+            continuations: None,
             cancellation: cancellation.clone(),
             structured: None,
             delivery: None,
@@ -2793,6 +2842,7 @@ async fn drive_autonomous<S: ModelSession + Send + 'static>(
         context,
         driver,
         TurnOptions {
+            continuations: None,
             cancellation,
             structured: None,
             delivery: preparation.as_mut(),
@@ -2905,7 +2955,7 @@ fn v2_config_options_for(
             "Reasoning effort",
             reasoning
                 .as_ref()
-                .map_or("default", crate::provider::ReasoningEffort::as_str),
+                .map_or("auto", crate::provider::ReasoningEffort::as_str),
             vec![wire::SessionConfigSelectGroup::new(
                 "reasoning-effort",
                 "Reasoning effort",
@@ -4495,6 +4545,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum TestOutcome {
         ToolThenContent,
+        PersistentThenError { truncated: bool },
         Content,
         FinishError,
         ProviderError,
@@ -4668,8 +4719,17 @@ mod tests {
                         ]),
                     })
                 }
-                TestOutcome::Content => {
+                TestOutcome::Content | TestOutcome::PersistentThenError { .. } => {
                     let text = "autonomous content";
+                    let mut finish_reason = FinishReason::Completed;
+                    let mut metadata = MetadataMap::new();
+                    if let TestOutcome::PersistentThenError { truncated } = self.outcome {
+                        if truncated {
+                            finish_reason = FinishReason::MaxTokens;
+                        }
+                        metadata.insert("kit.persistent".into(), true.into());
+                        self.outcome = TestOutcome::ProviderError;
+                    }
                     Ok(TestTurn {
                         events: VecDeque::from([
                             ModelTurnEvent::Delta(agentkit_core::Delta::BeginPart {
@@ -4683,10 +4743,10 @@ mod tests {
                             ModelTurnEvent::Finished(ModelTurnResult {
                                 model: None,
                                 response_id: None,
-                                finish_reason: FinishReason::Completed,
+                                finish_reason,
                                 output_items: vec![Item::text(ItemKind::Assistant, text)],
                                 usage: None,
-                                metadata: MetadataMap::new(),
+                                metadata,
                             }),
                         ]),
                     })
@@ -5263,6 +5323,7 @@ mod tests {
             },
             &mut driver,
             TurnOptions {
+                continuations: None,
                 cancellation: handle.cancellation_handle().checkpoint(),
                 structured: None,
                 delivery: None,
@@ -5359,6 +5420,7 @@ mod tests {
                         },
                         &mut driver,
                         TurnOptions {
+                            continuations: None,
                             cancellation,
                             structured: None,
                             delivery: None,
@@ -5743,6 +5805,7 @@ mod tests {
             },
             &mut driver,
             TurnOptions {
+                continuations: None,
                 cancellation,
                 structured: Some((&tasks, &background_jobs)),
                 delivery: Some(&mut preparation),
@@ -5895,6 +5958,7 @@ mod tests {
             },
             driver,
             TurnOptions {
+                continuations: None,
                 cancellation,
                 structured: None,
                 delivery: None,
@@ -6135,6 +6199,100 @@ mod tests {
         )
         .await;
         assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
+    }
+
+    #[tokio::test]
+    async fn persistent_failure_preserves_only_a_completed_answer() {
+        for truncated in [false, true] {
+            let integration = AcpIntegration::default();
+            let recording = RecordingSink::default();
+            let sink = ResponseReplacementSink::new(recording.clone());
+            let session_id = wire::SessionId::new("persistent-failure");
+            let activity = native_activity(session_id.clone(), sink.clone());
+            let handle = bind_test_session(&integration, &session_id, recording.clone());
+            let (mut driver, turns) = test_driver(
+                TestOutcome::PersistentThenError { truncated },
+                "persistent-failure",
+            )
+            .await;
+            driver
+                .submit_input(vec![Item::text(ItemKind::User, "work")])
+                .unwrap();
+            let result = drive_prompt(
+                &TurnContext {
+                    session_id: &session_id,
+                    integration: &integration,
+                    handle: &handle,
+                    sink: &sink,
+                    activity: &activity,
+                },
+                &mut driver,
+                TurnOptions {
+                    continuations: Some(crate::modes::Continuations::new()),
+                    cancellation: handle.cancellation_handle().checkpoint(),
+                    structured: None,
+                    delivery: None,
+                },
+            )
+            .await;
+            assert_eq!(turns.load(Ordering::Relaxed), 2);
+            if truncated {
+                assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
+            } else {
+                assert_eq!(result.unwrap(), FinishReason::Completed);
+                let updates = recording.updates.lock().unwrap();
+                assert!(updates.iter().any(|update| {
+                    serde_json::to_string(&update.update)
+                        .unwrap()
+                        .contains("Optional verification failed")
+                }));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn autonomous_wake_with_steer_delivery_has_no_persistent_budget() {
+        let integration = AcpIntegration::default();
+        let recording = RecordingSink::default();
+        let sink = ResponseReplacementSink::new(recording.clone());
+        let session_id = wire::SessionId::new("persistent-wake");
+        let activity = native_activity(session_id.clone(), sink.clone());
+        let handle = bind_test_session(&integration, &session_id, recording);
+        let (mut driver, turns) = test_driver(
+            TestOutcome::PersistentThenError { truncated: true },
+            "persistent-wake",
+        )
+        .await;
+        driver
+            .submit_input(vec![Item::notification("background result")])
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let tasks = AsyncTaskManager::new();
+        drive_autonomous(
+            TurnContext {
+                session_id: &session_id,
+                integration: &integration,
+                handle: &handle,
+                sink: &sink,
+                activity: &activity,
+            },
+            &AtomicBool::new(false),
+            &mut driver,
+            Some(PromptPreparation {
+                prompt_keys: &identity::PromptKeys::default(),
+                runtime: &runtime,
+                skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
+                voice_monitor: &mut crate::runtime::voice_state::VoiceState::default().monitor(&[]),
+                tasks: &tasks.handle(),
+                background_jobs: &BackgroundJobs::default(),
+                structured_completion: false,
+            }),
+            handle.cancellation_handle().checkpoint(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(turns.load(Ordering::Relaxed), 1);
     }
 
     #[tokio::test]

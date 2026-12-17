@@ -88,6 +88,7 @@ async fn session_with_retries(endpoint: &str, max_retries: usize) -> OpenAiSubsc
             .start_session(SessionConfig::new("session"))
             .await
             .unwrap(),
+        pending_hint: None,
         context_window: super::tests::context_window(Some(200_000)),
         authentication_binding,
     }
@@ -335,6 +336,78 @@ fn subscription_auto_websocket_ignores_environment_proxies() {
         matches!(proxy.accept(), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
         "subscription WebSocket must not connect to the environment proxy"
     );
+}
+
+#[tokio::test]
+async fn automatic_hint_recovers_on_next_turn_from_the_sessions_own_catalog() {
+    use super::catalog_tests::{discovered, request as catalog_request, respond};
+
+    let (endpoint, peer) = server(|listener| {
+        let mut first = tungstenite::accept(accept(&listener)).unwrap();
+        let message = first.read().unwrap();
+        let wire: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert!(wire["reasoning"].get("effort").is_none());
+        success(&mut first, "first", "first answer");
+        let mut second = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut second, true);
+        success(&mut second, "second", "second answer");
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut adapter =
+        OpenAiSubscriptionAdapter::new(SubscriptionConfig::new("gpt-5.4".into()).unwrap())
+            .unwrap()
+            .with_proxy(&endpoint, Authentication::bearer("proxy-token"))
+            .unwrap()
+            .with_execution_modes(crate::ExecutionModes {
+                ultra: true,
+                persistent: false,
+            });
+    adapter.catalog_client.endpoint = format!("http://{}/models", listener.local_addr().unwrap());
+    let (session, ()) = tokio::join!(
+        adapter.start_session(SessionConfig::new("session")),
+        async {
+            respond(
+                catalog_request(&listener).await,
+                "503 Service Unavailable",
+                "",
+            )
+            .await;
+        }
+    );
+    let mut session = session.unwrap();
+    let discovery = catalog_request(&listener).await;
+    // Replace the shared cache while this session's authenticated lookup is in flight.
+    let other = auth::CredentialBinding {
+        account_id: "other".into(),
+        generation: "new".into(),
+    };
+    let catalog = |effort: &str| {
+        json!({"models": [{
+            "slug": "gpt-5.4",
+            "context_window": 272000,
+            "supported_reasoning_levels": [{"effort": effort}],
+        }]})
+    };
+    adapter
+        .model_catalog
+        .get_or_try_init(&other, || async { parse_model_catalog(&catalog("max")) })
+        .await
+        .unwrap();
+    finished(
+        &mut begin(&mut session, false).await,
+        "first",
+        "first answer",
+    )
+    .await;
+    respond(discovery, "200 OK", &catalog("high").to_string()).await;
+    discovered(&session).await;
+    finished(
+        &mut begin(&mut session, true).await,
+        "second",
+        "second answer",
+    )
+    .await;
+    peer.join().unwrap();
 }
 
 #[tokio::test]

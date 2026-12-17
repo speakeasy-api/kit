@@ -1,7 +1,8 @@
 //! Execution policies are independent of the model's reasoning effort.
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
-use agentkit_core::{FinishReason, Item, ItemKind, Part};
+use agentkit_core::{FinishReason, Item, ItemKind, Part, ToolOutput, ToolResultPart};
 use agentkit_loop::{ModelTurnEvent, TurnRequest, TurnResult};
 use serde::{Deserialize, Serialize};
 
@@ -39,12 +40,83 @@ const PERSISTENT: &str = "Persistent mode: Finish authorized work and verify out
     wake you, so do not poll. If sampled again without a new user request, close only a concrete \
     outstanding loop within the original scope. Do not repeat an answer, question, or approval \
     request. If blocked or finished, stop. A follow-up is not new authorization.";
-pub(crate) const BACKGROUND_NOTICE: &str = "is now running in the background";
+
+// AgentKit 0.11.3 adds no metadata in append_detach_placeholder. Only
+// compose can detach, and its ordinary successful results are structured.
+// Match the synthetic result shape AND its outstanding call, never a log line.
+pub(crate) fn detached_results(items: &mut [Item]) -> impl Iterator<Item = &mut ToolResultPart> {
+    const PLACEHOLDER: &str = "Tool compose is now running in the background. \
+        The result will be delivered when it completes.";
+    let mut compose = HashSet::new();
+    items.iter_mut().filter_map(move |item| {
+        if item.kind == ItemKind::Assistant {
+            for part in &item.parts {
+                if let Part::ToolCall(call) = part
+                    && call.name == agentkit_tool_compose::COMPOSE_TOOL_NAME
+                {
+                    compose.insert(call.id.clone());
+                }
+            }
+        }
+        if item.kind != ItemKind::Tool {
+            return None;
+        }
+        let [Part::ToolResult(result)] = item.parts.as_mut_slice() else {
+            return None;
+        };
+        (compose.remove(&result.call_id)
+            && !result.is_error
+            && result.metadata.is_empty()
+            && matches!(&result.output, ToolOutput::Text(text) if text == PLACEHOLDER))
+        .then_some(result)
+    })
+}
+
+const REMINDER_KEY: &str = "kit.persistent.reminder";
+
+#[derive(Serialize, Deserialize)]
+struct Reminder {
+    review: bool,
+    seconds: u64,
+    remaining: u8,
+}
+
+impl Reminder {
+    fn is_marker(item: &Item) -> bool {
+        item.kind == ItemKind::Notification && item.metadata.contains_key(REMINDER_KEY)
+    }
+
+    fn into_input(self) -> Item {
+        let instruction = if self.review {
+            "No new user request. Check for a concrete unverified outcome or outstanding result from the work just performed. Only report new, material findings. If nothing remains, finish silently."
+        } else {
+            "Your last response was truncated. Continue from the cutoff without repeating earlier output."
+        };
+        Item::text(
+            ItemKind::Notification,
+            format!(
+                "{instruction} Persistent follow-up: {}s left to start further follow-ups, at most {} more.",
+                self.seconds, self.remaining
+            ),
+        )
+    }
+}
+
 const PERSISTENT_KEY: &str = "kit.persistent";
 
 impl ExecutionModes {
     /// Edit only this inference's copy, never the saved or forked transcript.
     pub(crate) fn apply(self, request: &mut TurnRequest) -> FollowUp {
+        // The driver needs committed input to start another turn. Keep only a
+        // marker in history; materialize instructions on the request copy only
+        // while the marker is the newest input, never after a reply or steer.
+        let reminder = request
+            .transcript
+            .last()
+            .filter(|item| Reminder::is_marker(item))
+            .and_then(|item| item.metadata.get(REMINDER_KEY))
+            .and_then(|value| serde_json::from_value::<Reminder>(value.clone()).ok());
+        request.transcript.retain(|item| !Reminder::is_marker(item));
         if self == Self::default() {
             return FollowUp::Off;
         }
@@ -76,26 +148,23 @@ impl ExecutionModes {
             return FollowUp::Off;
         }
         // A plain answer (e.g. a greeting) does not warrant another inference.
-        let mut follow_up = FollowUp::TruncationOnly;
-        for item in request.transcript.iter().rev() {
-            match item.kind {
-                ItemKind::User | ItemKind::Notification => break,
-                ItemKind::Tool => {
-                    // Detached work has its own wake-up. A speculative review
-                    // would race the actual result and can lead to polling.
-                    if item.parts.iter().any(|part| {
-                        matches!(part, Part::ToolResult(result)
-                            if matches!(&result.output, agentkit_core::ToolOutput::Text(text)
-                                if text.contains(BACKGROUND_NOTICE)))
-                    }) {
-                        return FollowUp::TruncationOnly;
-                    }
-                    follow_up = FollowUp::Review;
-                }
-                _ => {}
-            }
+        let start = request
+            .transcript
+            .iter()
+            .rposition(|item| matches!(item.kind, ItemKind::User | ItemKind::Notification))
+            .map_or(0, |index| index + 1);
+        let current = &mut request.transcript[start..];
+        // Detached work has its own wake-up; don't race it with a review.
+        let review = current.iter().any(|item| item.kind == ItemKind::Tool)
+            && detached_results(current).next().is_none();
+        if let Some(reminder) = reminder {
+            request.transcript.push(reminder.into_input());
         }
-        follow_up
+        if review {
+            FollowUp::Review
+        } else {
+            FollowUp::TruncationOnly
+        }
     }
 }
 
@@ -136,6 +205,10 @@ impl Continuations {
         }
     }
 
+    pub(crate) fn reviewed(&self) -> bool {
+        self.reviewed
+    }
+
     pub(crate) fn next(&mut self, result: &TurnResult) -> Option<Item> {
         let review = result.metadata.get(PERSISTENT_KEY)?.as_bool()?;
         let seconds = self
@@ -145,24 +218,23 @@ impl Continuations {
         if seconds == 0 || self.remaining == 0 {
             return None;
         }
-        let instruction = match result.finish_reason {
-            FinishReason::MaxTokens => {
-                "Your last response was truncated. Continue from the cutoff without repeating earlier output."
-            }
-            FinishReason::Completed if review && !self.reviewed => {
-                self.reviewed = true;
-                "No new user request. Check for a concrete unverified outcome or outstanding result from the work just performed. Only report new, material findings. If nothing remains, finish silently."
-            }
+        let review = match result.finish_reason {
+            FinishReason::MaxTokens => false,
+            FinishReason::Completed if review && !self.reviewed => true,
             _ => return None,
         };
+        self.reviewed |= review;
         self.remaining -= 1;
-        Some(Item::text(
-            ItemKind::Notification,
-            format!(
-                "{instruction} Persistent follow-up: {seconds}s left to start further follow-ups, at most {} more.",
-                self.remaining
-            ),
-        ))
+        let reminder = Reminder {
+            review,
+            seconds,
+            remaining: self.remaining,
+        };
+        let mut marker = Item::new(ItemKind::Notification, Vec::new());
+        marker
+            .metadata
+            .insert(REMINDER_KEY.into(), serde_json::to_value(reminder).ok()?);
+        Some(marker)
     }
 }
 
@@ -203,6 +275,72 @@ mod tests {
         expired.deadline = Instant::now();
         assert!(expired.next(&review).is_none());
         assert!(expired.next(&truncated).is_none());
+    }
+
+    #[test]
+    fn truncation_reminder_is_request_only_and_preserves_tool_work() {
+        let modes = ExecutionModes {
+            persistent: true,
+            ultra: false,
+        };
+        let mut budget = Continuations::new();
+        let retry = budget.next(&finished(FinishReason::MaxTokens)).unwrap();
+        assert!(!budget.reviewed());
+        assert!(retry.parts.is_empty());
+        let mut history = TurnRequest {
+            session_id: "test".into(),
+            turn_id: TurnId::new("retry"),
+            transcript: vec![
+                Item::text(ItemKind::User, "work"),
+                Item::text(ItemKind::Tool, "result"),
+                Item::text(ItemKind::Assistant, "partial"),
+                retry,
+            ],
+            available_tools: Vec::new(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut request = history.clone();
+        assert!(matches!(modes.apply(&mut request), FollowUp::Review));
+        assert!(
+            serde_json::to_string(&request)
+                .unwrap()
+                .contains("Continue from the cutoff")
+        );
+        history
+            .transcript
+            .push(Item::text(ItemKind::Assistant, "done"));
+        let verification = budget.next(&finished(FinishReason::Completed)).unwrap();
+        assert!(budget.reviewed());
+        history.transcript.push(verification);
+        let mut request = history.clone();
+        modes.apply(&mut request);
+        let text = serde_json::to_string(&request).unwrap();
+        assert!(text.contains("No new user request"));
+        assert!(!text.contains("Continue from the cutoff"));
+        assert!(
+            !serde_json::to_string(&history)
+                .unwrap()
+                .contains("Persistent follow-up")
+        );
+
+        let mut disabled = history.clone();
+        ExecutionModes::default().apply(&mut disabled);
+        assert!(!disabled.transcript.iter().any(Reminder::is_marker));
+        history.session_id = "fork".into();
+        history
+            .transcript
+            .push(Item::text(ItemKind::User, "different work"));
+        assert!(matches!(
+            modes.apply(&mut history),
+            FollowUp::TruncationOnly
+        ));
+        assert!(
+            !history
+                .transcript
+                .iter()
+                .any(|item| item.kind == ItemKind::Notification)
+        );
     }
 
     #[test]

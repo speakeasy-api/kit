@@ -304,12 +304,44 @@ impl OpenAiSubscriptionAdapter {
         self
     }
 
+    fn mode_hint(&self, catalog: &SubscriptionModelCatalog) -> Option<ReasoningEffort> {
+        catalog
+            .efforts
+            .get(&self.config.model)?
+            .for_modes(self.execution_modes)
+    }
+
+    async fn start_responses(
+        &self,
+        config: OpenAIResponsesConfig,
+        session: SessionConfig,
+    ) -> Result<(OpenAIResponsesSession, Option<Box<PendingModeHint>>), LoopError> {
+        let modes = self.execution_modes;
+        let pending = (self.reasoning_effort.is_none()
+            && config.reasoning_effort.is_none()
+            && (modes.persistent || modes.ultra))
+            .then(|| {
+                Box::new(PendingModeHint {
+                    config: config.clone(),
+                    session: session.clone(),
+                    client: self.responses_client.clone(),
+                    retry_observer: None,
+                })
+            });
+        let inner = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone())
+            .start_session(session)
+            .await?;
+        Ok((inner, pending))
+    }
+
     async fn resolve_effort(
         &self,
         lookup: impl Future<Output = Result<Arc<SubscriptionModelCatalog>, LoopError>>,
     ) -> Result<Option<ReasoningEffort>, LoopError> {
         let modes = self.execution_modes;
-        if self.reasoning_effort.is_none() && !modes.persistent && !modes.ultra {
+        if self.reasoning_effort == Some(ReasoningEffort::ProviderDefault)
+            || (self.reasoning_effort.is_none() && !modes.persistent && !modes.ultra)
+        {
             return Ok(None);
         }
         // Check cold starts too. Only the three legacy levels can be sent
@@ -326,10 +358,7 @@ impl OpenAiSubscriptionAdapter {
             Err(_) => return Ok(self.reasoning_effort),
         };
         let Some(effort) = self.reasoning_effort else {
-            return Ok(catalog
-                .efforts
-                .get(&self.config.model)
-                .and_then(|levels| levels.for_modes(modes)));
+            return Ok(self.mode_hint(&catalog));
         };
         if catalog.supports_effort(&self.config.model, effort) {
             return Ok(Some(effort));
@@ -492,11 +521,10 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
                 resilience,
                 effort,
             );
-            let inner = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone())
-                .start_session(session)
-                .await?;
+            let (inner, pending_hint) = self.start_responses(config, session).await?;
             return Ok(OpenAiSubscriptionSession {
                 inner,
+                pending_hint,
                 context_window: ContextWindowDiscovery::start_proxy(self.clone(), proxy.clone()),
                 authentication_binding,
             });
@@ -529,11 +557,10 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
             resilience,
             effort,
         );
-        let inner = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone())
-            .start_session(session)
-            .await?;
+        let (inner, pending_hint) = self.start_responses(config, session).await?;
         Ok(OpenAiSubscriptionSession {
             inner,
+            pending_hint,
             context_window: ContextWindowDiscovery::start(self.clone(), credentials, binding),
             authentication_binding,
         })
@@ -576,11 +603,19 @@ fn subscription_responses_config(
     config
 }
 
-// One worker publishes capacity once; readers never wait for discovery. The
+// Only the session's authenticated discovery worker publishes these values.
+// A later login can replace the shared picker cache without changing them.
+#[derive(Debug)]
+struct DiscoveredModel {
+    window: Option<u64>,
+    hint: Option<ReasoningEffort>,
+}
+
+// One worker publishes once; readers never wait for discovery. The
 // worker owns only the value, not this owner, so dropping the last session/turn
 // aborts pending HTTP, credential loading, or retry sleep without a cycle.
 struct ContextWindowDiscovery {
-    value: Arc<OnceLock<u64>>,
+    value: Arc<OnceLock<DiscoveredModel>>,
     worker: tokio::task::JoinHandle<()>,
 }
 
@@ -604,9 +639,10 @@ impl ContextWindowDiscovery {
                     .await
                 {
                     Ok(catalog) => {
-                        if let Some(&window) = catalog.context_windows.get(&adapter.config.model) {
-                            let _ = published.set(window);
-                        }
+                        let _ = published.set(DiscoveredModel {
+                            window: catalog.context_windows.get(&adapter.config.model).copied(),
+                            hint: adapter.mode_hint(&catalog),
+                        });
                         // A valid catalog may not advertise this model's capacity.
                         return;
                     }
@@ -654,9 +690,10 @@ impl ContextWindowDiscovery {
                     .await
                 {
                     Ok(catalog) => {
-                        if let Some(&window) = catalog.context_windows.get(&adapter.config.model) {
-                            let _ = published.set(window);
-                        }
+                        let _ = published.set(DiscoveredModel {
+                            window: catalog.context_windows.get(&adapter.config.model).copied(),
+                            hint: adapter.mode_hint(&catalog),
+                        });
                         return;
                     }
                     Err(error) => {
@@ -677,7 +714,17 @@ impl Drop for ContextWindowDiscovery {
     }
 }
 
+// Responses fixes effort at session creation. Keep the original authentication
+// provider and session identity for a one-time rebuild after discovery.
+struct PendingModeHint {
+    config: OpenAIResponsesConfig,
+    session: SessionConfig,
+    client: agentkit_http::Http,
+    retry_observer: Option<Arc<dyn agentkit_loop::RetryObserver>>,
+}
+
 pub struct OpenAiSubscriptionSession {
+    pending_hint: Option<Box<PendingModeHint>>,
     inner: OpenAIResponsesSession,
     context_window: Arc<ContextWindowDiscovery>,
     authentication_binding: String,
@@ -688,6 +735,9 @@ impl ModelSession for OpenAiSubscriptionSession {
     type Turn = OpenAiSubscriptionTurn;
 
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn agentkit_loop::RetryObserver>>) {
+        if let Some(pending) = &mut self.pending_hint {
+            pending.retry_observer = observer.clone();
+        }
         self.inner.set_retry_observer(observer);
     }
     async fn begin_turn(
@@ -695,6 +745,22 @@ impl ModelSession for OpenAiSubscriptionSession {
         mut request: TurnRequest,
         cancellation: Option<agentkit_core::TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
+        if let Some(pending) = &self.pending_hint
+            && let Some(discovered) = self.context_window.value.get()
+        {
+            if let Some(effort) = discovered.hint {
+                let config = pending
+                    .config
+                    .clone()
+                    .with_reasoning_effort(effort.wire_id());
+                let mut inner = OpenAIResponsesAdapter::with_client(config, pending.client.clone())
+                    .start_session(pending.session.clone())
+                    .await?;
+                inner.set_retry_observer(pending.retry_observer.clone());
+                self.inner = inner;
+            }
+            self.pending_hint = None;
+        }
         let model = self.inner.model_name().unwrap_or("unknown");
         request = super::adapter::project_tool_output_images(
             request,
@@ -994,7 +1060,12 @@ impl ModelTurn for OpenAiSubscriptionTurn {
         cancellation: Option<agentkit_core::TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         let mut event = self.inner.next_event(cancellation).await?;
-        if let Some(&context_window) = self.context_window.value.get() {
+        if let Some(context_window) = self
+            .context_window
+            .value
+            .get()
+            .and_then(|model| model.window)
+        {
             stamp_context_window(
                 &mut event,
                 context_window,
@@ -1580,7 +1651,12 @@ mod tests {
     pub(super) fn context_window(window: Option<u64>) -> Arc<ContextWindowDiscovery> {
         let value = Arc::new(OnceLock::new());
         if let Some(window) = window {
-            value.set(window).unwrap();
+            value
+                .set(DiscoveredModel {
+                    window: Some(window),
+                    hint: None,
+                })
+                .unwrap();
         }
         Arc::new(ContextWindowDiscovery {
             value,
@@ -2092,6 +2168,7 @@ mod tests {
             .unwrap();
         let mut session = OpenAiSubscriptionSession {
             inner,
+            pending_hint: None,
             context_window: tests::context_window(None),
             authentication_binding: "unused".into(),
         };

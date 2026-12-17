@@ -108,7 +108,7 @@ capabilities from the authenticated Anthropic Models API rather than a fixed
 model list. If discovery is unavailable, an explicitly selected model remains
 usable with default reasoning; Kit does not guess its context limit. Responses
 have an output limit of at most 16,384 tokens, capped by the model's advertised
-maximum when available. Leave `reasoning_effort` unset for the provider default,
+maximum when available. Set `reasoning_effort = "default"` for the provider default,
 or select `low`, `medium`, or `high` when discovery confirms support. Logout deletes the locally
 saved key; revoke it in Claude Console to disable it remotely. An environment key remains active after logout.
 
@@ -133,8 +133,8 @@ saved key. Do not put API keys in command-line arguments or `config.toml`.
 
 Use direct Gemini model IDs with `--model` (for example, `gemini-2.5-pro`), not
 OpenRouter's `google/…` IDs. Kit discovers available `generateContent` models
-and context limits from the authenticated Gemini Models API. Leave
-`reasoning_effort` unset for the provider default when a model's supported
+and context limits from the authenticated Gemini Models API. Set
+`reasoning_effort = "default"` for the provider default when a model's supported
 levels are unknown; explicit `low`, `medium`, and `high` settings are validated
 by model support (for example, `gemini-3-pro-preview` accepts `low` and `high`,
 not `medium`). Logout deletes the locally saved key; revoke it in Google AI
@@ -252,7 +252,7 @@ kit tui --ultra --persistent
 - **Ultra** asks the agent to delegate independent work in parallel, request independent review for consequential changes, and check the results before answering. Simple tasks can stay with the main agent.
 - **Persistent** lets Kit continue a truncated answer and check for unfinished work after using tools. Kit can start up to two extra follow-ups within 15 minutes of starting the prompt, including at most one post-work check. This limit does not interrupt running tools. Cancel the prompt to stop follow-ups.
 
-Both modes can increase usage. An explicit reasoning effort takes priority over mode hints. Otherwise Kit can use a subscription model’s advertised Persistent setting or preferred multi-agent effort, or request high reasoning on compatible Anthropic and Gemini models for Ultra. The same coordination and follow-up rules work with the provider default.
+Both modes can increase usage. Leave reasoning effort unset or use `/effort auto` to allow mode hints. Kit can then use a subscription model’s advertised Persistent setting or preferred multi-agent effort, or request high reasoning on compatible Anthropic and Gemini models for Ultra. Use `/effort default` to keep the provider default or choose an explicit level to override hints. The same coordination and follow-up rules apply either way.
 
 Set top-level `ultra = true` or `persistent = true` in `~/.kit/config.toml` for new sessions. Both default to `false`. The `tui`, `prompt`, `acp`, and `serve` commands accept either flag, including `--ultra=false` and `--persistent=false` to override configuration. On resume, explicit flags override the corresponding saved settings for that launch. Saved settings take precedence over TOML. In the TUI, use `/ultra` and `/persistent` to toggle each mode or append `on` or `off`.
 
@@ -504,7 +504,7 @@ The main built-in defaults are:
 | `serve`/`tui` A2A address | an available loopback port |
 | subagent harness | `acp.kit` |
 
-For example, with `model = "gpt-5.4"` in TOML, `kit prompt --model anthropic/claude-sonnet-4 ...` uses the CLI model. Omitting both CLI and TOML model selections uses `gpt-5.4`. The same CLI-over-TOML rule applies to `reasoning_effort` on `serve`, `acp`, `prompt`, and `tui`. Use `--reasoning-effort default` to override a configured value and leave effort unset. This preserves provider defaults, including `OPENROUTER_REASONING_EFFORT`. Environment variables used by a provider supply credentials or provider adapter settings; they do not change CLI-over-TOML precedence.
+For example, with `model = "gpt-5.4"` in TOML, `kit prompt --model anthropic/claude-sonnet-4 ...` uses the CLI model. Omitting both CLI and TOML model selections uses `gpt-5.4`. The same CLI-over-TOML rule applies to `reasoning_effort` on `serve`, `acp`, `prompt`, and `tui`. Use `--reasoning-effort auto` to allow mode hints or `--reasoning-effort default` to suppress them and leave the provider request effort unset. This preserves provider defaults, including `OPENROUTER_REASONING_EFFORT`. Environment variables used by a provider supply credentials or provider adapter settings; they do not change CLI-over-TOML precedence.
 
 ## Project instructions from `AGENTS.md`
 

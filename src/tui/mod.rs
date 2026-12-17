@@ -3335,7 +3335,9 @@ fn save_defaults_to(
             });
         }
         DefaultSetting::Effort => {
-            if let Some(level) = crate::ReasoningEffort::from_id(effort)? {
+            if let Some(level) =
+                crate::ReasoningEffort::from_id(effort)?.filter(crate::ReasoningEffort::is_level)
+            {
                 let provider = config
                     .get("provider")
                     .and_then(toml::Value::as_str)
@@ -3362,7 +3364,7 @@ fn save_defaults_to(
         edits.push(("model", Some(model.model.as_str())));
     }
     if save_effort {
-        edits.push(("reasoning_effort", (effort != "default").then_some(effort)));
+        edits.push(("reasoning_effort", (effort != "auto").then_some(effort)));
     }
     crate::config_editor::set_strings(path, &edits)
         .map_err(|error| format!("could not save {}: {error}", path.display()))?;
@@ -8204,7 +8206,7 @@ mod tests {
             assert_eq!(read()["provider"].as_str(), Some("openai-subscription"));
             assert_eq!(read()["model"].as_str(), Some("new"));
             assert_eq!(read()["reasoning_effort"].as_str(), Some("xhigh"));
-            save_defaults_to(&path, DefaultSetting::Model, &router, "default", &choices).unwrap();
+            save_defaults_to(&path, DefaultSetting::Model, &router, "auto", &choices).unwrap();
             assert!(!read().contains_key("reasoning_effort"));
         }
         save_defaults_to(
@@ -8220,7 +8222,7 @@ mod tests {
             &path,
             DefaultSetting::Model,
             &subscription,
-            "default",
+            "auto",
             &choices,
         )
         .unwrap();
@@ -8273,7 +8275,7 @@ a = [still text]
         };
         save_defaults_to(&path, DefaultSetting::Model, &choice, "default", &[]).unwrap();
         save_defaults_to(&path, DefaultSetting::Effort, &choice, "high", &[]).unwrap();
-        save_defaults_to(&path, DefaultSetting::Effort, &choice, "default", &[]).unwrap();
+        save_defaults_to(&path, DefaultSetting::Effort, &choice, "auto", &[]).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.starts_with("\u{feff}# user defaults\n"));
         assert!(saved.contains("# provider note"));
@@ -8303,6 +8305,10 @@ a = [still text]
         assert_eq!(saved["custom"]["value"].as_integer(), Some(7));
 
         save_defaults_to(&path, DefaultSetting::Effort, &choice, "default", &[]).unwrap();
+        let saved =
+            toml::from_str::<toml::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["reasoning_effort"].as_str(), Some("default"));
+        save_defaults_to(&path, DefaultSetting::Effort, &choice, "auto", &[]).unwrap();
         let saved =
             toml::from_str::<toml::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved.get("reasoning_effort").is_none());

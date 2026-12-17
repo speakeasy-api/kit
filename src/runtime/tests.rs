@@ -355,6 +355,41 @@ mod model_persistence {
                 .unwrap(),
             both
         );
+        let resumed = load(&overridden, &id).await;
+        resumed
+            .adapter
+            .update_execution_modes(crate::ExecutionModeOverrides {
+                ultra: Some(false),
+                persistent: None,
+            })
+            .unwrap();
+        assert_eq!(
+            resumed.adapter.execution_modes().unwrap(),
+            crate::ExecutionModes::default()
+        );
+        drop(resumed);
+        let saved = load(&original, &id).await;
+        assert_eq!(
+            saved.adapter.execution_modes().unwrap(),
+            crate::ExecutionModes {
+                ultra: false,
+                persistent: true
+            }
+        );
+        drop(saved);
+
+        // An explicit command can save the same value as the launch override.
+        let resumed = load(&overridden, &id).await;
+        resumed.adapter.update_execution_modes(overrides).unwrap();
+        drop(resumed);
+        assert_eq!(
+            load(&original, &id)
+                .await
+                .adapter
+                .execution_modes()
+                .unwrap(),
+            crate::ExecutionModes::default()
+        );
     }
 
     #[test]
@@ -699,7 +734,7 @@ mod reasoning_effort_persistence {
             )
             .unwrap(),
         );
-        let defaults = runtime(root.path(), None);
+        let defaults = runtime(root.path(), Some(ReasoningEffort::ProviderDefault));
         let (default_id, driver) = start(&defaults, defaults.claim_session().unwrap(), None).await;
         drop(driver);
         drop(defaults);
@@ -710,7 +745,10 @@ mod reasoning_effort_persistence {
             let legacy = load(&restarted, &legacy_id).await;
             assert_eq!(legacy.adapter.reasoning_effort().unwrap(), Some(effort));
             let explicit_default = load(&restarted, &default_id).await;
-            assert_eq!(explicit_default.adapter.reasoning_effort().unwrap(), None);
+            assert_eq!(
+                explicit_default.adapter.reasoning_effort().unwrap(),
+                Some(ReasoningEffort::ProviderDefault)
+            );
         }
     }
 

@@ -3094,21 +3094,20 @@ fn draw_start_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptView
     if app.session_setup.is_some() {
         return viewport;
     }
-    let mut spans = Vec::new();
-    for (&id, &enabled) in &app.execution_modes {
-        if enabled {
-            spans.push(Span::styled(id, theme::accent()));
-            spans.push(Span::styled("  ·  ", theme::dim()));
-        }
-    }
-    spans.extend([
+    let mut line = Line::from(vec![
         Span::styled(app.provider.clone(), theme::accent()),
         Span::styled("  ·  ", theme::dim()),
         Span::styled(app.model.clone(), theme::text()),
         Span::styled("  ·  ", theme::dim()),
         Span::styled(format!("effort {}", app.reasoning_effort), theme::dim()),
     ]);
-    frame.render_widget(Paragraph::new(Line::from(spans)), metadata);
+    for (&id, &enabled) in &app.execution_modes {
+        let badge = Span::styled(format!("  ·  {id}"), theme::accent());
+        if enabled && line.width() + badge.width() <= usize::from(metadata.width) {
+            line.spans.push(badge);
+        }
+    }
+    frame.render_widget(Paragraph::new(line), metadata);
     viewport
 }
 
@@ -5355,8 +5354,11 @@ mod tests {
         let start = render(&mut app, 100, 24);
         assert!(start.contains("ultra"), "{start}");
         assert!(!start.contains("persistent"), "{start}");
-        app.blocks.push(Block::Agent("response".into()));
         app.execution_modes.insert("persistent", true);
+        app.reasoning_effort = "high".into();
+        let narrow = render(&mut app, 50, 24);
+        assert!(narrow.contains("effort high"), "{narrow}");
+        app.blocks.push(Block::Agent("response".into()));
         let compact = render(&mut app, 100, 24);
         assert!(
             compact.contains("ultra") && compact.contains("persistent"),

@@ -313,7 +313,7 @@ impl AcpHarnesses {
                 config
                     .reasoning_effort
                     .as_ref()
-                    .map_or("default", crate::ReasoningEffort::as_str),
+                    .map_or("auto", crate::ReasoningEffort::as_str),
             )
             .arg("--request-budget-seconds")
             .arg(
@@ -405,7 +405,7 @@ pub(crate) fn serve_command(
         .arg(
             reasoning_effort
                 .as_ref()
-                .map_or("default", crate::ReasoningEffort::as_str),
+                .map_or("auto", crate::ReasoningEffort::as_str),
         )
         .arg("--request-budget-seconds")
         .arg(
