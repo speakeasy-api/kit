@@ -14,6 +14,8 @@ pub(super) struct Connection {
     gateway: Arc<Gateway>,
     initialize: Option<(Value, Arc<ChargedFrame>)>,
     controls: HashMap<String, Control>,
+    relay_routes: HashMap<String, String>,
+    pub(super) closing_connection: bool,
 }
 
 struct Control {
@@ -115,6 +117,8 @@ impl Connection {
             gateway,
             initialize: None,
             controls: HashMap::new(),
+            relay_routes: HashMap::new(),
+            closing_connection: false,
         }
     }
 
@@ -124,7 +128,7 @@ impl Connection {
             .map(|Json(value)| value)
     }
 
-    async fn request(
+    pub(super) async fn request(
         &mut self,
         mut message: Value,
         channel: &BoundedChannel,
@@ -134,6 +138,9 @@ impl Connection {
             .as_str()
             .ok_or_else(|| Failure::bad("ACP method required"))?
             .to_owned();
+        if let Some(id) = message.get("id") {
+            validate_request_id(id)?;
+        }
         if method == "initialize" {
             if self.initialize.is_some() {
                 return Err(Failure::conflict("connection already initialized"));
@@ -148,7 +155,10 @@ impl Connection {
                 .delivery = Some(wire::PromptDeliveryCapabilities::new(true, true));
             let mut capabilities = serde_json::to_value(capabilities)
                 .map_err(|e| Failure::unavailable(e.to_string()))?;
-            capabilities["_meta"] = object([("kit/session/status", object([]))]);
+            capabilities["_meta"] = object([
+                ("kit/session/status", object([])),
+                ("kit/subagent/steer", object([])),
+            ]);
             if let Some(session) = capabilities["session"].as_object_mut() {
                 for name in ["delete", "fork"] {
                     session.remove(name);
@@ -173,6 +183,20 @@ impl Connection {
                 );
             }
             self.initialize = Some((message.clone(), Arc::clone(charge)));
+            let mut gateway_meta = object([
+                ("experimental", true.into()),
+                ("transport", "bounded-http".into()),
+                ("maxFrameBytes", 1_048_576.into()),
+                ("coreBufferedBytesPerDirection", 16_777_216.into()),
+                ("httpEgressBytesPerConnection", 4_194_304.into()),
+                ("liveReplayLimitBytes", MAX_REPLAY.into()),
+                ("liveReplayLimitEvents", (MAX_QUEUE - 3).into()),
+            ]);
+            if let Some(pinned_id) = &self.gateway.pinned_session
+                && let Some(meta) = gateway_meta.as_object_mut()
+            {
+                meta.insert("pinnedSession".into(), pinned_id.clone().into());
+            }
             return Ok(Some(object([
                 ("protocolVersion", 2.into()),
                 (
@@ -183,21 +207,7 @@ impl Connection {
                     ]),
                 ),
                 ("capabilities", capabilities),
-                (
-                    "_meta",
-                    object([(
-                        "kit/gateway",
-                        object([
-                            ("experimental", true.into()),
-                            ("transport", "bounded-http".into()),
-                            ("maxFrameBytes", 1_048_576.into()),
-                            ("coreBufferedBytesPerDirection", 16_777_216.into()),
-                            ("httpEgressBytesPerConnection", 4_194_304.into()),
-                            ("liveReplayLimitBytes", MAX_REPLAY.into()),
-                            ("liveReplayLimitEvents", (MAX_QUEUE - 3).into()),
-                        ]),
-                    )]),
-                ),
+                ("_meta", object([("kit/gateway", gateway_meta)])),
             ])));
         }
         if self.initialize.is_none() {
@@ -229,7 +239,16 @@ impl Connection {
             // A late withdrawal cannot affect a replaced or exited resident.
             // Let the normal flush settle only this session's pending calls.
             match control.send(message, Arc::clone(charge)).await {
-                Ok(_) | Err(Failure(_, _, "controller_replaced" | "unavailable")) => {}
+                Ok(_)
+                | Err(Failure(
+                    _,
+                    _,
+                    "controller_replaced"
+                    | "unavailable"
+                    | "queue_overflow"
+                    | "frame_too_large"
+                    | "attachment_closed",
+                )) => {}
                 Err(error) => return Err(error),
             }
             return Ok(None);
@@ -241,6 +260,14 @@ impl Connection {
             {
                 return Err(Failure::bad("unsupported session list cursor"));
             }
+            if let Some(pinned_id) = &self.gateway.pinned_session
+                && let Some(requested) = message["params"].get("sessionId").and_then(Value::as_str)
+                && requested != pinned_id
+            {
+                return Err(Failure::bad(format!(
+                    "gateway is pinned to session {pinned_id}; other session ids are not allowed"
+                )));
+            }
             let result = self.operation(Request::List).await?;
             let rows = result["sessions"]
                 .as_array()
@@ -248,7 +275,10 @@ impl Connection {
             let cwd = message["params"]["cwd"].as_str();
             let rows: Vec<_> = rows
                 .iter()
-                .filter(|row| cwd.is_none_or(|cwd| row["root"] == cwd))
+                .filter(|row| {
+                    self.gateway.pinned_session.is_some()
+                        || cwd.is_none_or(|cwd| row["root"] == cwd)
+                })
                 .map(|row| {
                     object([
                         ("sessionId", row["session"].clone()),
@@ -268,15 +298,31 @@ impl Connection {
         }
         if matches!(method.as_str(), "session/new" | "session/resume") {
             let resume = method == "session/resume";
+            let pinned = self.gateway.pinned_session.as_deref();
             let id = if resume {
-                Some(
-                    message["params"]["sessionId"]
-                        .as_str()
-                        .ok_or_else(|| Failure::bad("sessionId required"))?
-                        .to_owned(),
-                )
+                let requested = message["params"]["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| Failure::bad("sessionId required"))?
+                    .to_owned();
+                if let Some(pinned_id) = pinned
+                    && requested != pinned_id
+                {
+                    return Err(Failure::bad(format!(
+                        "gateway is pinned to session {pinned_id}; other session ids are not allowed"
+                    )));
+                }
+                Some(requested)
             } else {
-                None
+                if let Some(pinned_id) = pinned
+                    && let Some(requested) =
+                        message["params"].get("sessionId").and_then(Value::as_str)
+                    && requested != pinned_id
+                {
+                    return Err(Failure::bad(format!(
+                        "gateway is pinned to session {pinned_id}; other session ids are not allowed"
+                    )));
+                }
+                pinned.map(str::to_owned)
             };
             if id.as_ref().is_some_and(|id| self.controls.contains_key(id)) {
                 return Err(Failure::conflict("connection already controls session"));
@@ -306,25 +352,53 @@ impl Connection {
             {
                 params.remove("replayFrom");
             }
-            if message["params"]
-                .get("replayFrom")
-                .is_some_and(|v| v != &object([("type", "start".into())]))
-            {
-                return Err(Failure::bad("unsupported replay cursor"));
-            }
+            let replay_session_id = id.as_deref().unwrap_or("");
+            let replay_mode = parse_replay_mode(
+                message["params"].get("replayFrom"),
+                replay_session_id,
+                pinned.is_some(),
+                !resume,
+            )?;
             let root = match message["params"]["cwd"].as_str() {
                 Some(root) => PathBuf::from(root),
-                None if resume => {
-                    let catalog = self.operation(Request::List).await?;
-                    catalog["sessions"]
-                        .as_array()
-                        .and_then(|rows| {
-                            rows.iter()
-                                .find(|row| row["session"].as_str() == id.as_deref())
+                None if pinned.is_some() && self.gateway.roots.len() == 1 => {
+                    self.gateway.roots[0].clone()
+                }
+                None if resume || pinned.is_some() => {
+                    let resident_root = if let Some(session_id) = id.as_deref() {
+                        self.gateway
+                            .sessions
+                            .lock()
+                            .await
+                            .get(session_id)
+                            .filter(|e| !e.sender.is_closed())
+                            .map(|e| e.root.clone())
+                    } else {
+                        None
+                    };
+                    if let Some(root) = resident_root {
+                        root
+                    } else if let Some(pinned_id) = pinned {
+                        let roots = self.gateway.roots.clone();
+                        let pinned_id = pinned_id.to_owned();
+                        tokio::task::spawn_blocking(move || {
+                            super::resolve_pinned_owner(&roots, &pinned_id)
                         })
-                        .and_then(|row| row["root"].as_str())
-                        .map(PathBuf::from)
-                        .ok_or_else(|| Failure::bad("session not found in approved projects"))?
+                        .await
+                        .map_err(|_| Failure::unavailable("catalog task failed"))??
+                        .ok_or_else(|| Failure::bad("cwd required"))?
+                    } else {
+                        let catalog = self.operation(Request::List).await?;
+                        catalog["sessions"]
+                            .as_array()
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .find(|row| row["session"].as_str() == id.as_deref())
+                            })
+                            .and_then(|row| row["root"].as_str())
+                            .map(PathBuf::from)
+                            .ok_or_else(|| Failure::bad("session not found in approved projects"))?
+                    }
                 }
                 None => return Err(Failure::bad("cwd required")),
             };
@@ -347,6 +421,11 @@ impl Connection {
                 .get(&session)
                 .cloned()
                 .ok_or_else(|| Failure::unavailable("resident child exited"))?;
+            let elicitation_form = declares_form_elicitation(
+                self.initialize
+                    .as_ref()
+                    .and_then(|(init, _)| init["params"].get("capabilities")),
+            );
             // Pin the same resident actor for claim and subsequent control.
             let (reply, accepted) = oneshot::channel();
             entry
@@ -354,9 +433,10 @@ impl Connection {
                 .send(Envelope {
                     request: Request::Attach {
                         session: session.clone(),
-                        replace: resume,
-                        replay: !resume || message["params"].get("replayFrom").is_some(),
+                        replace: resume && pinned.is_none(),
+                        replay: replay_mode,
                         startup: Some(message.clone()),
+                        elicitation_form,
                     },
                     reply,
                 })
@@ -416,8 +496,11 @@ impl Connection {
             self.controls.insert(session, control);
             return Ok(None);
         }
-        // Kit's existing background extension uses snake_case on the wire.
-        let session_field = if method == "kit/background/cancel" {
+        // Kit's existing background and subagent-steer extensions use snake_case on the wire.
+        let session_field = if matches!(
+            method.as_str(),
+            "kit/background/cancel" | "kit/subagent/steer"
+        ) {
             "session_id"
         } else {
             "sessionId"
@@ -425,6 +508,13 @@ impl Connection {
         let id = message["params"][session_field]
             .as_str()
             .ok_or_else(|| Failure::bad(format!("{session_field} required")))?;
+        if let Some(pinned_id) = &self.gateway.pinned_session
+            && id != pinned_id
+        {
+            return Err(Failure::bad(format!(
+                "gateway is pinned to session {pinned_id}; other session ids are not allowed"
+            )));
+        }
         let control = self
             .controls
             .get_mut(id)
@@ -433,7 +523,10 @@ impl Connection {
         Ok(None)
     }
 
-    async fn flush(&mut self, channel: &BoundedChannel) -> agent_client_protocol::Result<()> {
+    pub(super) async fn flush(
+        &mut self,
+        channel: &BoundedChannel,
+    ) -> agent_client_protocol::Result<()> {
         self.flush_with_response(channel, None).await
     }
 
@@ -468,6 +561,15 @@ impl Connection {
             match control.poll().await {
                 Ok(messages) => {
                     for message in messages {
+                        if message.get("method").is_some()
+                            && let Some(relay_id) = message.get("id").and_then(Value::as_str)
+                        {
+                            self.relay_routes.insert(relay_id.to_owned(), id.clone());
+                        } else if message["method"] == "$/cancel_request"
+                            && let Some(relay_id) = message["params"]["requestId"].as_str()
+                        {
+                            self.relay_routes.remove(relay_id);
+                        }
                         send(channel, message, deadline).await?;
                     }
                     if control.closed {
@@ -502,6 +604,8 @@ impl Connection {
         // Settle that controller's pending calls explicitly before forgetting it.
         for (id, error) in failed {
             if let Some(mut control) = self.controls.remove(&id) {
+                let close_pinned = self.gateway.pinned_session.is_some()
+                    && matches!(error.2, "queue_overflow" | "frame_too_large");
                 send(
                     channel,
                     object([
@@ -533,7 +637,7 @@ impl Connection {
                             (
                                 "error",
                                 object([
-                                    ("code", (-32000).into()),
+                                    ("code", error.jsonrpc_code().into()),
                                     ("message", error.1.clone().into()),
                                     ("data", error.data()),
                                 ]),
@@ -543,7 +647,26 @@ impl Connection {
                     )
                     .await?;
                 }
+                if close_pinned {
+                    self.closing_connection = true;
+                }
             }
+        }
+        let mut orphan_relays: Vec<String> = self
+            .relay_routes
+            .iter()
+            .filter(|(_, session_id)| !self.controls.contains_key(*session_id))
+            .map(|(relay_id, _)| relay_id.clone())
+            .collect();
+        orphan_relays.sort();
+        for relay_id in orphan_relays {
+            self.relay_routes.remove(&relay_id);
+            send(
+                channel,
+                super::cancel_request_message(Value::String(relay_id)),
+                deadline,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -571,6 +694,32 @@ impl Connection {
                     _ => return Err(channel.tx.fail("unsupported ACP frame")),
                 };
                 let message = serde_json::to_value(message).map_err(sdk_error)?;
+                // Forward client-to-agent JSON-RPC responses for relayed requests in both modes.
+                if is_client_response(&message) {
+                    let relay_id = message.get("id").and_then(Value::as_str).map(str::to_owned);
+                    let target_session = relay_id
+                        .as_deref()
+                        .and_then(|id| self.relay_routes.remove(id))
+                        .or_else(|| self.gateway.pinned_session.clone());
+                    if let Some(session_id) = target_session.as_deref()
+                        && let Some(control) = self.controls.get_mut(session_id)
+                        && let Err(error) = control.send(message, Arc::clone(&charged_frame)).await
+                    {
+                        tracing::warn!(
+                            session = %session_id,
+                            relay_id = relay_id.as_deref().unwrap_or(""),
+                            code = error.2,
+                            "rejected client response for relayed request: {}",
+                            error.1
+                        );
+                    }
+                    self.flush(&channel).await?;
+                    drop(charged_frame);
+                    if self.closing_connection {
+                        return Ok(());
+                    }
+                    continue;
+                }
                 let id = message.get("id").cloned();
                 let response = match self.request(message, &channel, &charged_frame).await {
                     Ok(Some(result)) => id.map(|id| {
@@ -584,26 +733,24 @@ impl Connection {
                         let Some(id) = id else {
                             return Err(channel.tx.fail(&error.1));
                         };
-                        Some(object([
-                            ("jsonrpc", "2.0".into()),
-                            ("id", id),
-                            (
-                                "error",
-                                object([
-                                    ("code", (-32000).into()),
-                                    ("data", error.data()),
-                                    ("message", error.1.into()),
-                                ]),
-                            ),
-                        ]))
+                        let Some(response) = bounded_error_response(id, &error) else {
+                            return Err(channel.tx.fail(&error.1));
+                        };
+                        Some(response)
                     }
                 };
                 self.flush_with_response(&channel, response).await?;
                 drop(charged_frame);
+                if self.closing_connection {
+                    return Ok(());
+                }
             }
             // Drain after every inbound frame as well as idle ticks; a busy
             // client cannot starve updates or let its own controller lease lapse.
             self.flush(&channel).await?;
+            if self.closing_connection {
+                return Ok(());
+            }
         }
     }
 }
@@ -695,6 +842,8 @@ mod tests {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
             roots: Vec::new(),
+            pinned_session: None,
+            client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
             sessions: Mutex::new(HashMap::new()),
         });
         let connection = Connection::new(gateway);
@@ -803,6 +952,8 @@ mod tests {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
             roots: Vec::new(),
+            pinned_session: None,
+            client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
             sessions: Mutex::new(HashMap::new()),
         });
         let mut connection = Connection::new(gateway);
@@ -935,6 +1086,8 @@ mod tests {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
             roots: Vec::new(),
+            pinned_session: None,
+            client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
             sessions: Mutex::new(HashMap::new()),
         });
         let (sender, mut receiver) = mpsc::channel::<Envelope>(2);
@@ -997,6 +1150,8 @@ mod tests {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
             roots: Vec::new(),
+            pinned_session: None,
+            client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
             sessions: Mutex::new(HashMap::new()),
         });
         let mut connection = Connection::new(gateway);
@@ -1012,7 +1167,7 @@ mod tests {
                 session: session.into(),
                 attachment: attached["attachment"].as_str().unwrap().into(),
                 entry: Entry { root: actor.root.clone(), sender, stopped },
-                cursor: actor.attachment.as_ref().unwrap().next,
+                cursor: actor.sole_attachment().next,
                 closed: false,
                 pending: HashMap::new(),
             });
@@ -1109,6 +1264,8 @@ mod tests {
             stopping: AtomicBool::new(false),
             token: BearerToken::load(&token).unwrap(),
             roots: Vec::new(),
+            pinned_session: None,
+            client_request_timeout: DEFAULT_CLIENT_REQUEST_TIMEOUT,
             sessions: Mutex::new(HashMap::new()),
         });
         let (mut channel, mut peer) = BoundedChannel::duplex(ChannelLimits::default()).unwrap();
