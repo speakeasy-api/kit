@@ -776,7 +776,11 @@ fn draw_model_switch_dialog(frame: &mut Frame<'_>, pending: &super::app::ModelSw
 fn draw_effort_dialog(frame: &mut Frame<'_>, app: &App, dialog: &EffortDialog) {
     let outer = frame.area();
     let width = outer.width.min(48);
-    let height = outer.height.min(app.effort_choices.len() as u16 + 3);
+    let height = outer.height.min(
+        u16::try_from(app.effort_choices.len())
+            .unwrap_or(u16::MAX)
+            .saturating_add(3),
+    );
     let area = Rect::new(
         outer.x + outer.width.saturating_sub(width) / 2,
         outer.y + outer.height.saturating_sub(height) / 2,
@@ -792,12 +796,15 @@ fn draw_effort_dialog(frame: &mut Frame<'_>, app: &App, dialog: &EffortDialog) {
     let footer_rows = u16::from(inner.height > 1);
     let [list, footer_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(footer_rows)]).areas(inner);
-    let lines = app
-        .effort_choices
+    let viewport = model_dialog_viewport(
+        app.effort_choices.len(),
+        dialog.selected,
+        list.height as usize,
+    );
+    let lines = app.effort_choices[viewport.clone()]
         .iter()
-        .enumerate()
-        .take(list.height as usize)
-        .map(|(index, choice)| {
+        .zip(viewport)
+        .map(|(choice, index)| {
             let selected = index == dialog.selected;
             Line::from(Span::styled(
                 format!("{}{}", if selected { "› " } else { "  " }, choice.name),
@@ -4938,6 +4945,23 @@ mod tests {
         assert!(frame.contains("reasoning effort"), "{frame}");
         assert!(frame.contains("› High"), "{frame}");
         assert!(frame.contains("defaults [x]"), "{frame}");
+    }
+
+    #[test]
+    fn effort_dialog_keeps_a_long_catalog_selection_visible() {
+        let mut app = sample();
+        app.effort_choices = (0..10)
+            .map(|index| EffortChoice {
+                id: format!("level-{index}"),
+                name: format!("Level {index}"),
+            })
+            .collect();
+        app.effort_dialog = Some(EffortDialog {
+            selected: 9,
+            save_defaults: false,
+        });
+        let frame = render(&mut app, 60, 8);
+        assert!(frame.contains("› Level 9"), "{frame}");
     }
 
     #[test]

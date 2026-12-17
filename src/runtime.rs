@@ -762,6 +762,22 @@ struct RestoredModel {
     unattributed_usage_applies: bool,
 }
 
+impl RestoredModel {
+    fn effort(
+        &self,
+        saved: Option<Option<crate::ReasoningEffort>>,
+        configured: Option<crate::ReasoningEffort>,
+    ) -> Option<crate::ReasoningEffort> {
+        // Automatic fallback uses the configured pair. The saved pair belongs
+        // to the unavailable model and must remain intact for a later resume.
+        if self.fallback.is_some() && self.selection.provider == ProviderKind::OpenAiSubscription {
+            return configured;
+        }
+        self.selection
+            .compatible_reasoning_effort(saved, configured)
+    }
+}
+
 struct McpInstallSources {
     sources: Vec<crate::tools::mcp::ConfigSource>,
     configured_path: Option<PathBuf>,
@@ -2028,11 +2044,9 @@ impl Runtime {
                 )
             })?;
             let restored = self.restored_model(&opened).await?;
+            let reasoning_effort =
+                restored.effort(opened.reasoning_effort, self.adapter.reasoning_effort()?);
             let selection = restored.selection;
-            let reasoning_effort = selection.compatible_reasoning_effort(
-                opened.reasoning_effort,
-                self.adapter.reasoning_effort()?,
-            );
             let adapter = SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
                 selection.provider,
                 selection.model.clone(),
@@ -2042,37 +2056,45 @@ impl Runtime {
             )?
             .with_inference(self.adapter.inference())
             .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
-            .with_repair_inherited_gemini_effort(opened.reasoning_effort.flatten().is_some())
+            .with_repair_inherited_effort(
+                opened.reasoning_effort.flatten().is_some()
+                    && (selection.provider != ProviderKind::OpenAiSubscription
+                        || (!self.model_override && restored.fallback.is_none())),
+            )
             .with_session_observer(opened.observer.clone(), !request.resume)?;
-            if request.resume && self.model_override && selection.provider != ProviderKind::Gemini {
+            let defer_override = selection.provider == ProviderKind::Gemini
+                || (selection.provider == ProviderKind::OpenAiSubscription
+                    && reasoning_effort.is_some());
+            if request.resume && self.model_override && !defer_override {
                 opened
                     .observer
                     .set_model_and_reasoning_effort(&selection.id(), reasoning_effort)?;
             }
-            let pending_selection_persist = if request.resume
-                && self.model_override
-                && selection.provider == ProviderKind::Gemini
-            {
-                Some((
-                    opened.observer.clone(),
-                    Some(selection.id()),
-                    adapter.clone(),
-                ))
-            } else if request.resume
-                && !self.model_override
-                && restored.fallback.is_none()
-                && opened.reasoning_effort.is_some()
-            {
-                Some((opened.observer.clone(), None, adapter.clone()))
-            } else {
-                None
-            };
+            let pending_selection_persist =
+                if request.resume && self.model_override && defer_override {
+                    Some((
+                        opened.observer.clone(),
+                        Some(selection.id()),
+                        adapter.clone(),
+                    ))
+                } else if request.resume
+                    && !self.model_override
+                    && restored.fallback.is_none()
+                    // A subscription fallback is local to this attachment: discovery
+                    // might be unavailable only temporarily.
+                    && selection.provider != ProviderKind::OpenAiSubscription
+                    && opened.reasoning_effort.is_some()
+                {
+                    Some((opened.observer.clone(), None, adapter.clone()))
+                } else {
+                    None
+                };
             let saved_reasoning_effort = opened.reasoning_effort;
             let pending_creation = (!request.resume).then(|| opened.observer.clone());
             let skills = self.fresh_skills();
             let compactor = self
                 .compactor(
-                    adapter.clone().with_repair_inherited_gemini_effort(false),
+                    adapter.clone().with_repair_inherited_effort(false),
                     Some(opened.observer.clone()),
                     session_id.clone(),
                     None,
@@ -2512,10 +2534,7 @@ impl Runtime {
                         .restored_model(&opened)
                         .await
                         .map_err(AcpRuntimeError::Loop)?;
-                    let effort = restored.selection.compatible_reasoning_effort(
-                        opened.reasoning_effort,
-                        self.reasoning_effort,
-                    );
+                    let effort = restored.effort(opened.reasoning_effort, self.reasoning_effort);
                     (
                         restored.selection,
                         effort,
@@ -2535,8 +2554,11 @@ impl Runtime {
             adapter
                 .with_inference(self.adapter.inference())
                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
-                .with_repair_inherited_gemini_effort(
-                    !had_selected && opened.reasoning_effort.flatten().is_some(),
+                .with_repair_inherited_effort(
+                    !had_selected
+                        && opened.reasoning_effort.flatten().is_some()
+                        && (selection.provider != ProviderKind::OpenAiSubscription
+                            || (!self.model_override && model_fallback.is_none())),
                 )
                 .with_session_observer(opened.observer.clone(), is_fork || !request.resume)
         })
@@ -2547,7 +2569,7 @@ impl Runtime {
         let skill_catalog = current_skills.skills;
         let compactor = self
             .compactor(
-                adapter.clone().with_repair_inherited_gemini_effort(false),
+                adapter.clone().with_repair_inherited_effort(false),
                 Some(opened.observer.clone()),
                 session_id.clone(),
                 Some(context.activity.clone()),
@@ -2632,6 +2654,7 @@ impl Runtime {
         } else if request.resume
             && !had_selected
             && model_fallback.is_none()
+            && selection.provider != ProviderKind::OpenAiSubscription
             && opened.reasoning_effort.is_some()
             && Some(effective_effort) != opened.reasoning_effort
         {

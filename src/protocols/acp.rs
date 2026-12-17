@@ -2511,29 +2511,15 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                         if cancellation.is_cancelled() {
                             return Err(model_switch::error("model change cancelled"));
                         }
-                        if model_change {
-                            let target = request.value.as_value_id().ok_or_else(|| {
-                                model_switch::error("selection requires an id value")
-                            })?;
-                            let target_selection = ModelSelection::from_id(&target.to_string())
-                                .map_err(|error| model_switch::error(&error))?;
-                            {
-                                let cancelled = std::pin::pin!(cancellation.cancelled());
-                                let preflight = std::pin::pin!(
-                                    adapter.preflight_model_switch(&target_selection)
-                                );
-                                match futures_util::future::select(cancelled, preflight).await {
-                                    futures_util::future::Either::Left(((), _)) => {
-                                        return Err(model_switch::error("model change cancelled"));
-                                    }
-                                    futures_util::future::Either::Right((result, _)) => {
-                                        result.map_err(|error| model_switch::error(&error))?;
-                                    }
-                                }
-                            }
-                            if cancellation.is_cancelled() {
-                                return Err(model_switch::error("model change cancelled"));
-                            }
+                        let (target, commit) = preflight_config(
+                            &adapter,
+                            &catalog,
+                            &request.config_id.to_string(),
+                            request.value.as_value_id().map(|id| id.to_string()),
+                            &cancellation,
+                        )
+                        .await?;
+                        if let Some(target_selection) = target {
                             let decision = model_switch.check(
                                 (
                                     &adapter
@@ -2541,7 +2527,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                                         .map_err(|error| model_switch::error(&error))?,
                                     cancellation.generation(),
                                 ),
-                                target_selection,
+                                target_selection.clone(),
                                 &catalog,
                                 driver.snapshot().transcript,
                                 request
@@ -2599,35 +2585,19 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                                         "compaction did not complete; model unchanged",
                                     ));
                                 }
-                            }
-                        } else if request.config_id.to_string() == REASONING_EFFORT_CONFIG_ID {
-                            let value = request
-                                .value
-                                .as_value_id()
-                                .ok_or_else(|| {
-                                    model_switch::error("selection requires an id value")
-                                })?
-                                .to_string();
-                            let effort = ReasoningEffort::from_id(&value)
-                                .map_err(|error| model_switch::error(&error))?;
-                            if effort.is_some() {
-                                let cancelled = std::pin::pin!(cancellation.cancelled());
-                                let preflight =
-                                    std::pin::pin!(adapter.preflight_reasoning_effort(effort));
-                                match futures_util::future::select(cancelled, preflight).await {
-                                    futures_util::future::Either::Left(((), _)) => {
-                                        return Err(model_switch::error("model change cancelled"));
-                                    }
-                                    futures_util::future::Either::Right((result, _)) => {
-                                        result.map_err(|error| model_switch::error(&error))?;
-                                    }
-                                }
+                                recheck_compacted_target(
+                                    &adapter,
+                                    &catalog,
+                                    &target_selection,
+                                    &cancellation,
+                                )
+                                .await?;
                             }
                         }
                         if cancellation.is_cancelled() {
                             return Err(model_switch::error("model change cancelled"));
                         }
-                        set_config(&adapter, &catalog, request).map_err(sdk_error)
+                        set_config(&adapter, &catalog, commit).map_err(sdk_error)
                     }
                     .instrument(span)
                     .await;
@@ -2801,13 +2771,32 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
     }
 }
 
+fn effort_choices(
+    mut efforts: Vec<ReasoningEffort>,
+    current: Option<ReasoningEffort>,
+) -> impl Iterator<Item = (String, String)> {
+    // Keep the current selection representable if discovery changes on resume.
+    if let Some(selected) = current
+        && !efforts.contains(&selected)
+    {
+        efforts.push(selected);
+    }
+    std::iter::once(("default".into(), "Default".into())).chain(efforts.into_iter().map(|effort| {
+        let id = effort.as_str();
+        let mut label = id.to_owned();
+        if let Some(initial) = label.get_mut(..1) {
+            initial.make_ascii_uppercase();
+        }
+        (id.to_owned(), label)
+    }))
+}
+
 fn config_options_for(
     adapter: &SelectableAdapter,
     current: &ModelSelection,
     reasoning_effort: Option<ReasoningEffort>,
     catalog: &[ModelGroup],
 ) -> Vec<SessionConfigOption> {
-    let supports_effort = |effort: ReasoningEffort| adapter.supports_reasoning_effort(effort);
     let groups = catalog
         .iter()
         .map(|group| {
@@ -2833,25 +2822,19 @@ fn config_options_for(
             SessionConfigSelectGroup::new(provider, name, options)
         })
         .collect::<Vec<_>>();
-    let effort_options = [
-        (None, "default", "Default"),
-        (Some(ReasoningEffort::Low), "low", "Low"),
-        (Some(ReasoningEffort::Medium), "medium", "Medium"),
-        (Some(ReasoningEffort::High), "high", "High"),
-    ]
-    .into_iter()
-    .filter(|(effort, _, _)| {
-        effort.is_none_or(|effort| supports_effort(effort) || reasoning_effort == Some(effort))
-    })
-    .map(|(_, value, name)| SessionConfigSelectOption::new(value, name))
-    .collect();
+    let effort_options = effort_choices(adapter.reasoning_efforts(), reasoning_effort)
+        .map(|(value, name)| SessionConfigSelectOption::new(value, name))
+        .collect();
     vec![
         SessionConfigOption::select(MODEL_CONFIG_ID, "Model", current.id(), groups)
             .category(SessionConfigOptionCategory::Model),
         SessionConfigOption::select(
             REASONING_EFFORT_CONFIG_ID,
             "Reasoning effort",
-            reasoning_effort.map_or("default", ReasoningEffort::as_str),
+            reasoning_effort
+                .as_ref()
+                .map_or("default", ReasoningEffort::as_str)
+                .to_owned(),
             vec![SessionConfigSelectGroup::new(
                 "reasoning-effort",
                 "Reasoning effort",
@@ -2862,42 +2845,82 @@ fn config_options_for(
     ]
 }
 
-pub(super) fn set_config(
+// Compaction may outlive a login change. Recheck the target under the
+// current credentials, then use the original revision-guarded commit.
+async fn recheck_compacted_target(
     adapter: &SelectableAdapter,
     catalog: &[ModelGroup],
-    request: SetSessionConfigOptionRequest,
-) -> Result<SetSessionConfigOptionResponse, AcpRuntimeError> {
-    let config_id = request.config_id.to_string();
-    let value = request
-        .value
-        .as_value_id()
-        .ok_or_else(|| AcpRuntimeError::Unsupported("selection requires an id value".into()))?
-        .to_string();
-    match config_id.as_str() {
+    target: &ModelSelection,
+    cancellation: &agentkit_core::TurnCancellation,
+) -> Result<(), agent_client_protocol::Error> {
+    if target.provider == crate::ProviderKind::OpenAiSubscription {
+        let (_, _verified) = preflight_config(
+            adapter,
+            catalog,
+            MODEL_CONFIG_ID,
+            Some(target.id()),
+            cancellation,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn preflight_config<'a>(
+    adapter: &'a SelectableAdapter,
+    catalog: &[ModelGroup],
+    config_id: &str,
+    value: Option<String>,
+    cancellation: &agentkit_core::TurnCancellation,
+) -> Result<
+    (
+        Option<ModelSelection>,
+        impl FnOnce() -> Result<(), String> + use<'a>,
+    ),
+    agent_client_protocol::Error,
+> {
+    let value = value.ok_or_else(|| model_switch::error("selection requires an id value"))?;
+    let (target, effort) = match config_id {
         MODEL_CONFIG_ID => {
-            let selection = ModelSelection::from_id(&value).map_err(AcpRuntimeError::Loop)?;
-            let offered = catalog.iter().any(|group| {
-                group.provider == selection.provider && group.models.contains(&selection.model)
-            });
-            if !offered {
-                return Err(AcpRuntimeError::Unsupported(
-                    "model is not in the advertised catalog".into(),
+            let model =
+                ModelSelection::from_id(&value).map_err(|error| model_switch::error(&error))?;
+            if !catalog.iter().any(|group| {
+                group.provider == model.provider && group.models.contains(&model.model)
+            }) {
+                return Err(model_switch::error(
+                    "model is not in the advertised catalog",
                 ));
             }
-            adapter.select(selection).map_err(AcpRuntimeError::Loop)?;
+            (Some(model), None)
         }
-        REASONING_EFFORT_CONFIG_ID => {
-            let effort = ReasoningEffort::from_id(&value).map_err(AcpRuntimeError::Loop)?;
-            adapter
-                .select_reasoning_effort(effort)
-                .map_err(AcpRuntimeError::Loop)?;
+        REASONING_EFFORT_CONFIG_ID => (
+            None,
+            ReasoningEffort::from_id(&value).map_err(|error| model_switch::error(&error))?,
+        ),
+        _ => return Err(model_switch::error("unknown session configuration option")),
+    };
+    let cancelled = std::pin::pin!(cancellation.cancelled());
+    let preflight = std::pin::pin!(adapter.preflight_selection(target.clone(), effort));
+    let commit = match futures_util::future::select(cancelled, preflight).await {
+        futures_util::future::Either::Left(((), _)) => {
+            return Err(model_switch::error("model change cancelled"));
         }
-        _ => {
-            return Err(AcpRuntimeError::Unsupported(
-                "unknown session configuration option".into(),
-            ));
+        futures_util::future::Either::Right((result, _)) => {
+            result.map_err(|error| model_switch::error(&error))?
         }
+    };
+    if cancellation.is_cancelled() {
+        return Err(model_switch::error("model change cancelled"));
     }
+    Ok((target, commit))
+}
+
+fn set_config(
+    adapter: &SelectableAdapter,
+    catalog: &[ModelGroup],
+    commit: impl FnOnce() -> Result<(), String>,
+) -> Result<SetSessionConfigOptionResponse, AcpRuntimeError> {
+    commit().map_err(AcpRuntimeError::Loop)?;
     let selection = adapter.selection().map_err(AcpRuntimeError::Loop)?;
     let reasoning_effort = adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?;
     Ok(SetSessionConfigOptionResponse::new(config_options_for(
@@ -7798,8 +7821,8 @@ pub(super) mod tests {
         drain.abort();
     }
 
-    #[test]
-    fn model_config_switches_the_shared_session_adapter() {
+    #[tokio::test]
+    async fn model_config_switches_the_shared_session_adapter() {
         let adapter =
             SelectableAdapter::new(crate::ProviderKind::OpenAiSubscription, "gpt-5.4").unwrap();
         let catalog = vec![ModelGroup {
@@ -7808,40 +7831,191 @@ pub(super) mod tests {
             models: vec!["gpt-5.4".into(), "gpt-5.4-mini".into()],
         }];
 
-        let response = set_config(
+        let (_, commit) = preflight_config(
             &adapter,
             &catalog,
-            SetSessionConfigOptionRequest::new(
-                "session",
-                MODEL_CONFIG_ID,
-                "openai-subscription:gpt-5.4-mini",
-            ),
+            MODEL_CONFIG_ID,
+            Some("openai-subscription:gpt-5.4-mini".into()),
+            &CancellationController::new().handle().checkpoint(),
         )
+        .await
         .unwrap();
+        let response = set_config(&adapter, &catalog, commit).unwrap();
 
         assert_eq!(adapter.selection().unwrap().model, "gpt-5.4-mini");
         assert_eq!(adapter.reasoning_effort().unwrap(), None);
         assert_eq!(response.config_options.len(), 2);
     }
 
-    #[test]
-    fn reasoning_effort_config_updates_independently_and_advertises_thought_level() {
-        let adapter =
-            SelectableAdapter::new(crate::ProviderKind::OpenAiSubscription, "gpt-5.4").unwrap();
-        let catalog = vec![ModelGroup {
-            context_windows: Default::default(),
-            provider: crate::ProviderKind::OpenAiSubscription,
-            models: vec!["gpt-5.4".into()],
-        }];
-
-        let response = set_config(
-            &adapter,
-            &catalog,
-            SetSessionConfigOptionRequest::new("session", REASONING_EFFORT_CONFIG_ID, "high"),
+    #[tokio::test]
+    async fn subscription_preflight_requires_a_catalog_for_explicit_effort_only() {
+        let credentials = tempfile::tempdir().unwrap();
+        let adapter = SelectableAdapter::new_with_credentials_and_effort(
+            crate::ProviderKind::OpenAiSubscription,
+            "gpt-5.4",
+            crate::credentials::CredentialStorage::Filesystem(credentials.path().to_owned()),
+            Some(ReasoningEffort::Low),
         )
         .unwrap();
+        let catalog = [ModelGroup {
+            context_windows: Default::default(),
+            provider: crate::ProviderKind::OpenAiSubscription,
+            models: vec!["gpt-5.4".into(), "gpt-5.4-mini".into()],
+        }];
+        let cancellation = CancellationController::new().handle().checkpoint();
+        for (config, value) in [
+            (REASONING_EFFORT_CONFIG_ID, "high"),
+            (MODEL_CONFIG_ID, "openai-subscription:gpt-5.4-mini"),
+        ] {
+            assert!(
+                preflight_config(
+                    &adapter,
+                    &catalog,
+                    config,
+                    Some(value.into()),
+                    &cancellation
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(adapter.selection_revision().unwrap(), 0);
+            assert_eq!(adapter.selection().unwrap().model, "gpt-5.4");
+            assert_eq!(
+                adapter.reasoning_effort().unwrap(),
+                Some(ReasoningEffort::Low)
+            );
+        }
+        let (_, clear) = preflight_config(
+            &adapter,
+            &catalog,
+            REASONING_EFFORT_CONFIG_ID,
+            Some("default".into()),
+            &cancellation,
+        )
+        .await
+        .unwrap();
+        clear().unwrap();
+        assert_eq!(adapter.reasoning_effort().unwrap(), None);
+    }
 
-        assert_eq!(adapter.selection().unwrap().model, "gpt-5.4");
+    #[tokio::test]
+    async fn subscription_preflight_does_not_reuse_another_credential_bindings_catalog() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let credentials = tempfile::tempdir().unwrap();
+        let native = SelectableAdapter::new_with_credentials(
+            crate::ProviderKind::OpenAiSubscription,
+            "gpt-5.4",
+            crate::credentials::CredentialStorage::Filesystem(credentials.path().to_owned()),
+        )
+        .unwrap();
+        // The clone shares the selection and cache, but resolves different credentials.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = native.clone().with_inference(
+            crate::provider::inference::test_support::subscription_proxy(format!(
+                "http://{}/responses",
+                listener.local_addr().unwrap()
+            )),
+        );
+        let high = Some(ReasoningEffort::High);
+        let (result, ()) = tokio::join!(proxy.preflight_selection(None, high), async {
+            let (mut stream, _) = timeout(Duration::from_secs(10), listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut headers = Vec::new();
+            while !headers.ends_with(b"\r\n\r\n") {
+                headers.push(stream.read_u8().await.unwrap());
+            }
+            let body = r#"{"models":[{"slug":"gpt-5.4","supported_reasoning_levels":[{"effort":"high"}]}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let commit = result.unwrap();
+        assert_eq!(native.reasoning_efforts(), [ReasoningEffort::High]);
+        assert!(native.preflight_selection(None, high).await.is_err());
+        assert_eq!(native.reasoning_effort().unwrap(), None);
+        commit().unwrap();
+        assert_eq!(proxy.reasoning_effort().unwrap(), high);
+
+        let target = proxy.selection().unwrap();
+        let models = [ModelGroup {
+            provider: target.provider,
+            models: vec![target.model.clone()],
+            context_windows: Default::default(),
+        }];
+        let cancellation = CancellationController::new().handle().checkpoint();
+        recheck_compacted_target(&proxy, &models, &target, &cancellation)
+            .await
+            .unwrap();
+        assert!(
+            recheck_compacted_target(&native, &models, &target, &cancellation)
+                .await
+                .is_err()
+        );
+        assert_eq!(native.selection_revision().unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn stale_config_preflight_cannot_overwrite_a_later_selection() {
+        let adapter =
+            SelectableAdapter::new(crate::ProviderKind::OpenAiSubscription, "gpt-5.4").unwrap();
+        let clear = adapter.preflight_selection(None, None).await.unwrap();
+        let target = ModelSelection::from_id("openai-subscription:gpt-5.4-mini").unwrap();
+        adapter.select(target.clone()).unwrap();
+        assert!(clear().is_err());
+        assert_eq!(adapter.selection().unwrap(), target);
+        assert_eq!(adapter.selection_revision().unwrap(), 1);
+    }
+
+    #[test]
+    fn reasoning_effort_choices_follow_the_catalog_and_preserve_the_selection() {
+        let extra = ReasoningEffort::from_id("xhigh").unwrap().unwrap();
+        let choices = effort_choices(vec![extra, ReasoningEffort::Low], Some(extra));
+        assert_eq!(
+            choices.collect::<Vec<_>>(),
+            [
+                ("default".into(), "Default".into()),
+                ("xhigh".into(), "Xhigh".into()),
+                ("low".into(), "Low".into()),
+            ]
+        );
+        assert_eq!(effort_choices(vec![], None).count(), 1);
+        assert_eq!(
+            effort_choices(vec![], Some(extra)).last().unwrap().0,
+            "xhigh"
+        );
+    }
+
+    #[tokio::test]
+    async fn reasoning_effort_config_updates_independently_and_advertises_thought_level() {
+        let adapter = SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
+            crate::ProviderKind::OpenRouter,
+            "test-model",
+            crate::credentials::CredentialStorage::Memory,
+            None,
+            Some(crate::provider::OpenRouterApiKey::new("explicit")),
+        )
+        .unwrap();
+        let catalog = vec![ModelGroup {
+            context_windows: Default::default(),
+            provider: crate::ProviderKind::OpenRouter,
+            models: vec!["test-model".into()],
+        }];
+
+        let (_, commit) = preflight_config(
+            &adapter,
+            &catalog,
+            REASONING_EFFORT_CONFIG_ID,
+            Some("high".into()),
+            &CancellationController::new().handle().checkpoint(),
+        )
+        .await
+        .unwrap();
+        let response = set_config(&adapter, &catalog, commit).unwrap();
+        assert_eq!(adapter.selection().unwrap().model, "test-model");
         assert_eq!(
             adapter.reasoning_effort().unwrap(),
             Some(ReasoningEffort::High)
@@ -7852,12 +8026,16 @@ pub(super) mod tests {
         assert_eq!(options[1]["category"], "thought_level");
         assert_eq!(options[1]["currentValue"], "high");
 
-        let response = set_config(
+        let (_, commit) = preflight_config(
             &adapter,
             &catalog,
-            SetSessionConfigOptionRequest::new("session", REASONING_EFFORT_CONFIG_ID, "default"),
+            REASONING_EFFORT_CONFIG_ID,
+            Some("default".into()),
+            &CancellationController::new().handle().checkpoint(),
         )
+        .await
         .unwrap();
+        let response = set_config(&adapter, &catalog, commit).unwrap();
         assert_eq!(adapter.reasoning_effort().unwrap(), None);
         let options = serde_json::to_value(response.config_options).unwrap();
         assert_eq!(options[1]["currentValue"], "default");

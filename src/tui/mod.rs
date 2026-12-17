@@ -2810,17 +2810,9 @@ async fn run_client(
                                                 app.note("Remote reasoning effort changed for this session only; local defaults were not saved.");
                                             }
                                             if save_defaults && !is_remote {
-                                                let saved = {
-                                                    let effort = effort.clone();
-                                                    tokio::task::spawn_blocking(move || save_effort_default(&effort)).await.map_err(|error| error.to_string()).and_then(|result| result)
-                                                };
-                                                match saved {
-                                                    Ok(()) => app.note(
-                                                        config_save_message("reasoning effort default"),
-                                                    ),
-                                                    Err(error) => app.note(format!(
-                                                        "reasoning effort changed, but default was not saved: {error}"
-                                                    )),
+                                                match save_defaults_for(DefaultSetting::Effort, &response.config_options, &mut saved_model_default).await {
+                                                    Ok(message) => app.note(message),
+                                                    Err(error) => app.note(format!("reasoning effort changed, but default was not saved: {error}")),
                                                 }
                                             }
                                         }
@@ -3049,12 +3041,8 @@ async fn run_client(
                                         app.note("Remote model changed for this session only; local defaults were not saved.");
                                     }
                                     if save_defaults && !is_remote {
-                                        let saved = {
-                                            let choice = choice.clone();
-                                            tokio::task::spawn_blocking(move || save_model_defaults(&choice)).await.map_err(|error| error.to_string()).and_then(|result| result)
-                                        };
-                                        match saved {
-                                            Ok(()) => { saved_model_default = Some(choice); app.note(config_save_message("model defaults")); }
+                                        match save_defaults_for(DefaultSetting::Model, &response.config_options, &mut saved_model_default).await {
+                                            Ok(message) => app.note(message),
                                             Err(error) => app.note(format!("model changed, but defaults were not saved: {error}")),
                                         }
                                     }
@@ -3194,43 +3182,104 @@ fn config_save_message(setting: &str) -> String {
     }
 }
 
-fn save_effort_default(effort: &str) -> Result<(), String> {
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "HOME is unset; cannot save defaults".to_string())?;
-    save_effort_default_to(
-        &std::path::PathBuf::from(home).join(".kit/config.toml"),
-        effort,
-    )
+#[derive(Clone, Copy)]
+enum DefaultSetting {
+    Model,
+    Effort,
 }
 
-fn save_effort_default_to(path: &Path, effort: &str) -> Result<(), String> {
-    crate::config_editor::set_strings(
-        path,
-        &[("reasoning_effort", (effort != "default").then_some(effort))],
-    )
-    .map_err(|error| format!("could not save {}: {error}", path.display()))
+async fn save_defaults_for(
+    setting: DefaultSetting,
+    options: &[SessionConfigOption],
+    saved_model_default: &mut Option<ModelChoice>,
+) -> Result<String, String> {
+    let model = current_model_choice(Some(options)).ok_or("missing current model")?;
+    let (effort, choices) = effort_state(Some(options)).ok_or("missing reasoning efforts")?;
+    let (message, saved_model) = tokio::task::spawn_blocking(move || {
+        let home = std::env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .ok_or("HOME is unset; cannot save defaults")?;
+        let path = PathBuf::from(home).join(".kit/config.toml");
+        let (save_model, save_effort) =
+            save_defaults_to(&path, setting, &model, &effort, &choices)?;
+        let label = if save_model && save_effort {
+            "model and reasoning effort defaults"
+        } else if save_model {
+            "model defaults"
+        } else {
+            "reasoning effort default"
+        };
+        Ok::<_, String>((config_save_message(label), save_model.then_some(model)))
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if saved_model.is_some() {
+        *saved_model_default = saved_model;
+    }
+    Ok(message)
 }
 
-fn save_model_defaults(choice: &ModelChoice) -> Result<(), String> {
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| "HOME is unset; cannot save defaults".to_string())?;
-    save_model_defaults_to(
-        &std::path::PathBuf::from(home).join(".kit/config.toml"),
-        choice,
-    )
-}
-
-fn save_model_defaults_to(path: &Path, choice: &ModelChoice) -> Result<(), String> {
-    crate::config_editor::set_strings(
-        path,
-        &[
-            ("provider", Some(&choice.provider)),
-            ("model", Some(&choice.model)),
-        ],
-    )
-    .map_err(|error| format!("could not save {}: {error}", path.display()))
+fn save_defaults_to(
+    path: &Path,
+    setting: DefaultSetting,
+    model: &ModelChoice,
+    effort: &str,
+    choices: &[EffortChoice],
+) -> Result<(bool, bool), String> {
+    let config = match crate::config_files::read_to_string(path) {
+        Ok(text) => toml::from_str::<toml::Table>(&text).map_err(|error| error.to_string())?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => toml::Table::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut save_model = matches!(setting, DefaultSetting::Model);
+    let mut save_effort = matches!(setting, DefaultSetting::Effort);
+    match setting {
+        DefaultSetting::Model => {
+            save_effort = config.get("reasoning_effort").is_some_and(|saved| {
+                // Subscription picker choices can be fallback values during an
+                // outage. Only the live pair was checked by the model switch.
+                if model.provider == "openai-subscription" {
+                    saved.as_str() != Some(effort)
+                } else {
+                    !choices
+                        .iter()
+                        .any(|choice| Some(choice.id.as_str()) == saved.as_str())
+                }
+            });
+        }
+        DefaultSetting::Effort => {
+            if let Some(level) = crate::ReasoningEffort::from_id(effort)? {
+                let provider = config
+                    .get("provider")
+                    .and_then(toml::Value::as_str)
+                    .map(str::parse)
+                    .transpose()?
+                    .unwrap_or_default();
+                let name = config
+                    .get("model")
+                    .and_then(toml::Value::as_str)
+                    .unwrap_or("gpt-5.4");
+                let saved = crate::provider::ModelSelection::new(provider, name);
+                // Only the active subscription model's catalog choices are known.
+                save_model = if provider == crate::ProviderKind::OpenAiSubscription {
+                    saved.id() != model.id
+                } else {
+                    !saved.supports_reasoning_effort(level)
+                };
+            }
+        }
+    }
+    let mut edits = Vec::new();
+    if save_model {
+        edits.push(("provider", Some(model.provider.as_str())));
+        edits.push(("model", Some(model.model.as_str())));
+    }
+    if save_effort {
+        edits.push(("reasoning_effort", (effort != "default").then_some(effort)));
+    }
+    crate::config_editor::set_strings(path, &edits)
+        .map_err(|error| format!("could not save {}: {error}", path.display()))?;
+    Ok((save_model, save_effort))
 }
 
 /// An ACP error prints its whole JSON-RPC envelope; on the way out of the
@@ -4834,18 +4883,18 @@ mod tests {
 
     use super::{
         ActiveSessionRoute, AgentInvocation, BackgroundCompletion, ClipboardResult,
-        ConnectedAuthentication, MAX_ATTACHMENTS, MAX_BURST, ModelChoice, OPENROUTER_API_KEY_ENV,
-        ProtocolVersion, QueuedUpdate, accept_queued_update, active_config_matches,
-        active_session_config, agent_command_for_launch, agent_content_update,
-        apply_clipboard_completion, apply_pending_updates, attachments_from_paste,
-        authentication_required, client_capabilities, clipboard_image_attachment,
-        clipboard_paste_key, command, credential_storage_for_launch, current_model_choice,
-        detach_from_controlling_terminal, durable_session_id, effort_state, error_detail, handle,
-        keyboard_enhancement_flags, message_of, osc52, previous_session_for_resume, prompt_blocks,
-        readable, refresh_config_state, refresh_session_after_auth, save_effort_default_to,
-        save_model_defaults_to, send_background_completion, terminal_auth_command,
-        transition_route, translate, translate_for_session, usable_terminal_auth_methods,
-        user_message_of, wait_for_connected_authentication, wire,
+        ConnectedAuthentication, DefaultSetting, EffortChoice, MAX_ATTACHMENTS, MAX_BURST,
+        ModelChoice, OPENROUTER_API_KEY_ENV, ProtocolVersion, QueuedUpdate, accept_queued_update,
+        active_config_matches, active_session_config, agent_command_for_launch,
+        agent_content_update, apply_clipboard_completion, apply_pending_updates,
+        attachments_from_paste, authentication_required, client_capabilities,
+        clipboard_image_attachment, clipboard_paste_key, command, credential_storage_for_launch,
+        current_model_choice, detach_from_controlling_terminal, durable_session_id, effort_state,
+        error_detail, handle, keyboard_enhancement_flags, message_of, osc52,
+        previous_session_for_resume, prompt_blocks, readable, refresh_config_state,
+        refresh_session_after_auth, save_defaults_to, send_background_completion,
+        terminal_auth_command, transition_route, translate, translate_for_session,
+        usable_terminal_auth_methods, user_message_of, wait_for_connected_authentication, wire,
     };
     use crate::{
         tools::mcp::CredentialStorage,
@@ -8040,6 +8089,55 @@ mod tests {
     }
 
     #[test]
+    fn saves_defaults_together_only_when_the_stored_pair_needs_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        let subscription = ModelChoice {
+            id: "openai-subscription:new".into(),
+            provider: "openai-subscription".into(),
+            model: "new".into(),
+        };
+        let router = ModelChoice {
+            id: "openrouter:other".into(),
+            provider: "openrouter".into(),
+            model: "other".into(),
+        };
+        let choices = [EffortChoice {
+            id: "high".into(),
+            name: "High".into(),
+        }];
+        let read =
+            || toml::from_str::<toml::Table>(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for provider in ["openrouter", "openai-subscription"] {
+            std::fs::write(&path, format!("provider = '{provider}'\nmodel = 'old'\n")).unwrap();
+            save_defaults_to(&path, DefaultSetting::Effort, &subscription, "xhigh", &[]).unwrap();
+            assert_eq!(read()["provider"].as_str(), Some("openai-subscription"));
+            assert_eq!(read()["model"].as_str(), Some("new"));
+            assert_eq!(read()["reasoning_effort"].as_str(), Some("xhigh"));
+            save_defaults_to(&path, DefaultSetting::Model, &router, "default", &choices).unwrap();
+            assert!(!read().contains_key("reasoning_effort"));
+        }
+        save_defaults_to(
+            &path,
+            DefaultSetting::Effort,
+            &subscription,
+            "high",
+            &choices,
+        )
+        .unwrap();
+        assert_eq!(read()["provider"].as_str(), Some("openrouter"));
+        save_defaults_to(
+            &path,
+            DefaultSetting::Model,
+            &subscription,
+            "default",
+            &choices,
+        )
+        .unwrap();
+        assert!(!read().contains_key("reasoning_effort"));
+    }
+
+    #[test]
     fn saves_defaults_by_editing_valid_toml() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("nested/config.toml");
@@ -8063,7 +8161,7 @@ a = [still text]
             model: "anthropic/claude-sonnet-4".into(),
         };
 
-        save_model_defaults_to(&path, &choice).unwrap();
+        save_defaults_to(&path, DefaultSetting::Model, &choice, "default", &[]).unwrap();
 
         let saved = toml::from_str::<toml::Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
         assert_eq!(saved["provider"].as_str(), Some("openrouter"));
@@ -8083,9 +8181,9 @@ a = [still text]
             provider: "openrouter".into(),
             model: "new".into(),
         };
-        save_model_defaults_to(&path, &choice).unwrap();
-        save_effort_default_to(&path, "high").unwrap();
-        save_effort_default_to(&path, "default").unwrap();
+        save_defaults_to(&path, DefaultSetting::Model, &choice, "default", &[]).unwrap();
+        save_defaults_to(&path, DefaultSetting::Effort, &choice, "high", &[]).unwrap();
+        save_defaults_to(&path, DefaultSetting::Effort, &choice, "default", &[]).unwrap();
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(saved.starts_with("\u{feff}# user defaults\n"));
         assert!(saved.contains("# provider note"));
@@ -8103,13 +8201,18 @@ a = [still text]
         let path = directory.path().join("config.toml");
         std::fs::write(&path, "model = \"kept\"\n[custom]\nvalue = 7\n").unwrap();
 
-        save_effort_default_to(&path, "high").unwrap();
+        let choice = ModelChoice {
+            id: "openai-subscription:kept".into(),
+            provider: "openai-subscription".into(),
+            model: "kept".into(),
+        };
+        save_defaults_to(&path, DefaultSetting::Effort, &choice, "high", &[]).unwrap();
         let saved =
             toml::from_str::<toml::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(saved["reasoning_effort"].as_str(), Some("high"));
         assert_eq!(saved["custom"]["value"].as_integer(), Some(7));
 
-        save_effort_default_to(&path, "default").unwrap();
+        save_defaults_to(&path, DefaultSetting::Effort, &choice, "default", &[]).unwrap();
         let saved =
             toml::from_str::<toml::Value>(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert!(saved.get("reasoning_effort").is_none());

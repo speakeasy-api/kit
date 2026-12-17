@@ -29,7 +29,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::{
-    adapter::{stamp_context_window, valid_model_id},
+    adapter::{ReasoningEffort, stamp_context_window, valid_model_id},
     openai_auth as auth,
 };
 
@@ -38,6 +38,7 @@ const MODELS_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/models";
 const MODEL_CATALOG_CLIENT_VERSION: &str = "0.177.1";
 const MAX_MODELS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 1_000;
+const MAX_EFFORT_PRESETS: usize = 64;
 const MAX_CATALOG_MODEL_ID_BYTES: usize = 128;
 const MAX_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 const MAX_ATTEMPT_BYTES: usize = 16 * 1024 * 1024;
@@ -75,6 +76,21 @@ struct SubscriptionModelCatalogCacheEntry {
 }
 
 impl SubscriptionModelCatalogCache {
+    pub(super) fn cached(&self) -> Result<Option<Arc<SubscriptionModelCatalog>>, String> {
+        let entry = self
+            .entry
+            .try_lock()
+            .map_err(|_| "model catalog is changing; retry")?;
+        Ok(entry
+            .as_ref()
+            .and_then(|entry| entry.catalog.get().cloned()))
+    }
+
+    /// Nonblocking picker snapshot. Requests recheck the authenticated binding.
+    pub(crate) fn efforts(&self, model: &str) -> Option<Vec<ReasoningEffort>> {
+        self.cached().ok()??.efforts.get(model).cloned()
+    }
+
     async fn get_or_try_init<F, Fut>(
         &self,
         binding: &auth::CredentialBinding,
@@ -117,9 +133,18 @@ pub(crate) struct SubscriptionModelCatalog {
     context_windows: HashMap<String, u64>,
     visible_models: Vec<String>,
     known_models: HashSet<String>,
+    efforts: HashMap<String, Vec<ReasoningEffort>>,
 }
 
 impl SubscriptionModelCatalog {
+    pub(super) fn supports_effort(&self, model: &str, effort: ReasoningEffort) -> bool {
+        self.efforts
+            .get(model)
+            .map_or(!matches!(effort, ReasoningEffort::Custom(_)), |levels| {
+                levels.contains(&effort)
+            })
+    }
+
     pub(crate) fn context_windows(&self) -> &HashMap<String, u64> {
         &self.context_windows
     }
@@ -191,7 +216,7 @@ struct Proxy {
 pub struct OpenAiSubscriptionAdapter {
     route: Route,
     config: SubscriptionConfig,
-    reasoning_effort: Option<super::adapter::ReasoningEffort>,
+    reasoning_effort: Option<ReasoningEffort>,
     catalog_client: ModelCatalogClient,
     responses_client: agentkit_http::Http,
     model_catalog: SubscriptionModelCatalogCache,
@@ -204,7 +229,7 @@ impl OpenAiSubscriptionAdapter {
 
     pub(crate) fn new_with_reasoning_effort(
         config: SubscriptionConfig,
-        reasoning_effort: Option<super::adapter::ReasoningEffort>,
+        reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<Self, String> {
         Self::new_with_reasoning_effort_and_catalog(
             config,
@@ -215,7 +240,7 @@ impl OpenAiSubscriptionAdapter {
 
     pub(crate) fn new_with_reasoning_effort_and_catalog(
         config: SubscriptionConfig,
-        reasoning_effort: Option<super::adapter::ReasoningEffort>,
+        reasoning_effort: Option<ReasoningEffort>,
         model_catalog: SubscriptionModelCatalogCache,
     ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
@@ -242,15 +267,75 @@ impl OpenAiSubscriptionAdapter {
         })
     }
 
+    async fn validate_effort(
+        &self,
+        lookup: impl Future<Output = Result<Arc<SubscriptionModelCatalog>, LoopError>>,
+    ) -> Result<(), LoopError> {
+        let Some(effort) = self.reasoning_effort else {
+            return Ok(());
+        };
+        // Check cold starts too. Only the three legacy levels can be sent
+        // without a catalog when discovery fails.
+        let result = tokio::time::timeout(MODEL_CATALOG_AUTH_TIMEOUT, lookup)
+            .await
+            .map_err(|_| protocol("OpenAI model catalog lookup timed out"))
+            .and_then(|catalog| catalog);
+        let catalog = match result {
+            Ok(catalog) => catalog,
+            Err(error) if matches!(effort, ReasoningEffort::Custom(_)) => return Err(error),
+            Err(_) => return Ok(()),
+        };
+        if catalog.supports_effort(&self.config.model, effort) {
+            return Ok(());
+        }
+        Err(LoopError::Provider(format!(
+            "OpenAI model {} does not advertise reasoning effort {}",
+            self.config.model,
+            effort.as_str()
+        )))
+    }
+
     async fn catalog_with_credentials(
         &self,
         credentials: &auth::TokenRecord,
         binding: &auth::CredentialBinding,
         timeout: Duration,
     ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
-        self.model_catalog
-            .get_or_try_init(binding, || self.catalog_client.fetch(credentials, timeout))
+        let deadline = auth::checked_deadline(timeout)
+            .map_err(|error| LoopError::Provider(error.to_string()))?;
+        let lookup = self.model_catalog.get_or_try_init(binding, || async {
+            match self.catalog_client.fetch(credentials, timeout).await {
+                Err(CatalogFetchError { refused: true, .. }) => {
+                    let storage = self.config.credential_storage.clone();
+                    let rejected = credentials.clone();
+                    let fresh = tokio::task::spawn_blocking(move || {
+                        auth::refresh_after_unauthorized(
+                            &storage,
+                            rejected.access_token(),
+                            deadline,
+                        )
+                    })
+                    .await
+                    .map_err(|_| LoopError::Provider("OpenAI authentication worker failed".into()))?
+                    .map_err(|error| LoopError::Provider(error.to_string()))?;
+                    // A concurrent login can replace even the same account's cache binding.
+                    let actual = fresh
+                        .binding()
+                        .map_err(|error| LoopError::Provider(error.to_string()))?;
+                    if &actual != binding {
+                        return Err(protocol("OpenAI credentials changed during catalog lookup"));
+                    }
+                    self.catalog_client
+                        .fetch(&fresh, timeout)
+                        .await
+                        .map_err(|error| error.error)
+                }
+                result => result.map_err(|error| error.error),
+            }
+        });
+        tokio::time::timeout_at(deadline.into(), lookup)
             .await
+            .map_err(|_| protocol("OpenAI model catalog lookup timed out"))?
     }
 
     /// Sends requests through a proxy at `endpoint` (its Responses URL)
@@ -346,6 +431,8 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
         }
         let resilience = subscription_resilience();
         if let Route::Proxy(proxy) = &self.route {
+            self.validate_effort(self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT))
+                .await?;
             let authentication_binding = binding_string(&proxy.binding);
             let authentication = Authentication::new(ProxyAuthenticationProvider {
                 inner: proxy.authentication.clone(),
@@ -375,6 +462,12 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
         let binding = credentials
             .binding()
             .map_err(|error| LoopError::Provider(error.to_string()))?;
+        self.validate_effort(self.catalog_with_credentials(
+            &credentials,
+            &binding,
+            MODEL_CATALOG_AUTH_TIMEOUT,
+        ))
+        .await?;
         let authentication_binding = binding_string(&binding);
         let authentication = Authentication::new(OpenAiAuthenticationProvider {
             credential_storage: self.config.credential_storage.clone(),
@@ -409,7 +502,7 @@ fn subscription_responses_config(
     model: String,
     authentication: Authentication,
     resilience: ResilienceConfig,
-    reasoning_effort: Option<super::adapter::ReasoningEffort>,
+    reasoning_effort: Option<ReasoningEffort>,
 ) -> OpenAIResponsesConfig {
     let mut config = OpenAIResponsesConfig::chatgpt_private(model, authentication)
         .with_endpoint(endpoint)
@@ -430,7 +523,7 @@ fn subscription_responses_config(
             Some(Duration::from_secs(180)),
         );
     if let Some(effort) = reasoning_effort {
-        config = config.with_reasoning_effort(effort.as_str());
+        config = config.with_reasoning_effort(effort.wire_id());
     }
     config
 }
@@ -1259,7 +1352,7 @@ impl ModelCatalogClient {
         &self,
         credentials: &auth::TokenRecord,
         timeout: Duration,
-    ) -> Result<SubscriptionModelCatalog, LoopError> {
+    ) -> Result<SubscriptionModelCatalog, CatalogFetchError> {
         let mut headers = HeaderMap::new();
         let bearer = Zeroizing::new(format!("Bearer {}", credentials.access_token()));
         let mut authorization = HeaderValue::from_str(&bearer)
@@ -1272,9 +1365,7 @@ impl ModelCatalogClient {
             })?;
             headers.insert("ChatGPT-Account-ID", account);
         }
-        self.fetch_with(headers, timeout)
-            .await
-            .map_err(|error| error.error)
+        self.fetch_with(headers, timeout).await
     }
 
     async fn fetch_with(
@@ -1349,6 +1440,7 @@ fn parse_model_catalog(value: &Value) -> Result<SubscriptionModelCatalog, LoopEr
     let mut context_windows = HashMap::new();
     let mut visible_models = Vec::new();
     let mut known_models = HashSet::new();
+    let mut efforts = HashMap::new();
     for model in models {
         let Some(slug) = model
             .get("slug")
@@ -1358,6 +1450,29 @@ fn parse_model_catalog(value: &Value) -> Result<SubscriptionModelCatalog, LoopEr
             continue;
         };
         known_models.insert(slug.to_owned());
+        if let Some(levels) = model
+            .get("supported_reasoning_levels")
+            .and_then(Value::as_array)
+        {
+            // Missing means unknown; an empty list explicitly offers no overrides.
+            efforts.entry(slug.to_owned()).or_insert_with(|| {
+                let mut presets = Vec::new();
+                for level in levels {
+                    let Some(id) = level.get("effort").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Ok(effort) = ReasoningEffort::from_wire(id)
+                        && !presets.contains(&effort)
+                    {
+                        presets.push(effort);
+                        if presets.len() == MAX_EFFORT_PRESETS {
+                            break;
+                        }
+                    }
+                }
+                presets
+            });
+        }
         if let Some(window) = model
             .get("context_window")
             .and_then(Value::as_u64)
@@ -1384,6 +1499,7 @@ fn parse_model_catalog(value: &Value) -> Result<SubscriptionModelCatalog, LoopEr
         context_windows,
         visible_models,
         known_models,
+        efforts,
     })
 }
 
@@ -2313,3 +2429,6 @@ mod websocket_tests;
 
 #[cfg(test)]
 mod catalog_tests;
+
+#[cfg(test)]
+mod native_catalog_tests;
