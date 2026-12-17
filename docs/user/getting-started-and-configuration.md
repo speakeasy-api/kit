@@ -68,7 +68,12 @@ subscription model. For example, if the picker lists `xhigh`, use `/effort xhigh
 or pass `--reasoning-effort xhigh` on the command line. When the catalog omits
 reasoning levels, Kit offers `low`, `medium`, and `high`. If the model lists no
 levels, use `default`. If a different model rejects your selection, run
-`/effort default` before switching models.
+`/effort default` before switching models. If the picker lists `wire:default`,
+that selects a literal model level named `default` rather than omitting the setting.
+
+If Kit cannot confirm a saved catalog-only level when you resume a session, it
+uses the provider default for that attachment. The saved level remains available
+for the next resume. Use `/effort` to select a different level for the session.
 
 Use `kit auth status openai` with the same credential-store options to check the credential.
 

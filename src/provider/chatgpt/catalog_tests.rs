@@ -126,7 +126,7 @@ async fn effort_validation_on_cold_start_and_resume() {
     resumed.select(ModelSelection::new(provider, "b")).unwrap();
     assert!(resumed.reasoning_efforts().is_empty());
 
-    let saved = create(xhigh).with_repair_inherited_effort(true);
+    let saved = create(xhigh);
     let (failed, ()) = tokio::join!(
         saved.start_session(SessionConfig::new("failed")),
         reply("503 Service Unavailable")
@@ -139,6 +139,59 @@ async fn effort_validation_on_cold_start_and_resume() {
     );
     retry.unwrap();
     assert_eq!(saved.reasoning_effort().unwrap(), Some(xhigh));
+
+    let inherited = create(xhigh).with_repair_inherited_effort(true);
+    let (attached, ()) = tokio::join!(
+        inherited.start_session(SessionConfig::new("offline")),
+        reply("503 Service Unavailable")
+    );
+    drop(attached.unwrap());
+    assert_eq!(inherited.reasoning_effort().unwrap(), None);
+}
+
+#[tokio::test]
+async fn rediscovery_blocks_an_unsupported_effort_before_the_next_turn() {
+    use crate::provider::{ProviderKind, SelectableAdapter, inference};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let adapter = SelectableAdapter::new_with_credentials_and_effort(
+        ProviderKind::OpenAiSubscription,
+        "a",
+        Default::default(),
+        Some(ReasoningEffort::High),
+    )
+    .unwrap()
+    .with_inference(inference::test_support::subscription_proxy(format!(
+        "http://{}/responses",
+        listener.local_addr().unwrap()
+    )));
+    let (session, ()) = tokio::join!(adapter.start_session(SessionConfig::new("late")), async {
+        respond(request(&listener).await, "503 Service Unavailable", "").await;
+    });
+    let mut session = session.unwrap();
+    respond(
+        request(&listener).await,
+        "200 OK",
+        r#"{"models":[{"slug":"a","supported_reasoning_levels":[]}]}"#,
+    )
+    .await;
+    tokio::time::timeout(WAIT, async {
+        while !adapter.reasoning_efforts().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let turn = TurnRequest {
+        session_id: agentkit_core::SessionId::new("late"),
+        turn_id: agentkit_core::TurnId::new("first"),
+        transcript: vec![],
+        available_tools: vec![],
+        cache: None,
+        metadata: Default::default(),
+    };
+    let error = session.begin_turn(turn, None).await.err().unwrap();
+    assert!(error.to_string().contains("/effort default"));
+    adapter.select_reasoning_effort(None).unwrap();
 }
 
 #[tokio::test]
@@ -156,6 +209,7 @@ async fn effort_presets_are_ordered_per_model_and_checked_at_session_start() {
                 {"slug":"gpt-5.4","supported_reasoning_levels":[
                     {"effort":"xhigh"},{"effort":"persistent"},{"effort":"ultra"},
                     {"effort":"default"},{"effort":"bad id"},{"effort":1},
+                    {"effort":"X-Experimental"},{"effort":"experimental_reasoning_effort_v123"},
                     {"effort":"low"},{"effort":"xhigh"}]},
                 {"slug":"other","supported_reasoning_levels":[]},
                 {"slug":"legacy"}
@@ -164,10 +218,27 @@ async fn effort_presets_are_ordered_per_model_and_checked_at_session_start() {
         .await;
     });
     drop(session.unwrap());
+    let levels = adapter.model_catalog.efforts("gpt-5.4").unwrap();
     assert_eq!(
-        adapter.model_catalog.efforts("gpt-5.4"),
-        Some(vec![xhigh, ReasoningEffort::Low])
+        levels
+            .iter()
+            .map(ReasoningEffort::wire_id)
+            .collect::<Vec<_>>(),
+        [
+            "xhigh",
+            "default",
+            "X-Experimental",
+            "experimental_reasoning_effort_v123",
+            "low"
+        ]
     );
+    assert_eq!(levels[1].as_str(), "wire:default");
+    for level in levels {
+        assert_eq!(
+            ReasoningEffort::from_id(level.as_str()).unwrap(),
+            Some(level)
+        );
+    }
     assert_eq!(adapter.model_catalog.efforts("other"), Some(Vec::new()));
     assert_eq!(adapter.model_catalog.efforts("legacy"), None);
     adapter.reasoning_effort = Some(ReasoningEffort::High);

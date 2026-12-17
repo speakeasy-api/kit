@@ -2042,11 +2042,15 @@ impl Runtime {
             )?
             .with_inference(self.adapter.inference())
             .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
-            .with_repair_inherited_effort(opened.reasoning_effort.flatten().is_some())
+            .with_repair_inherited_effort(
+                opened.reasoning_effort.flatten().is_some()
+                    && (selection.provider != ProviderKind::OpenAiSubscription
+                        || (!self.model_override && restored.fallback.is_none())),
+            )
             .with_session_observer(opened.observer.clone(), !request.resume)?;
             let defer_override = selection.provider == ProviderKind::Gemini
                 || (selection.provider == ProviderKind::OpenAiSubscription
-                    && opened.reasoning_effort.flatten().is_some());
+                    && reasoning_effort.is_some());
             if request.resume && self.model_override && !defer_override {
                 opened
                     .observer
@@ -2062,6 +2066,9 @@ impl Runtime {
                 } else if request.resume
                     && !self.model_override
                     && restored.fallback.is_none()
+                    // A subscription fallback is local to this attachment: discovery
+                    // might be unavailable only temporarily.
+                    && selection.provider != ProviderKind::OpenAiSubscription
                     && opened.reasoning_effort.is_some()
                 {
                     Some((opened.observer.clone(), None, adapter.clone()))
@@ -2537,7 +2544,10 @@ impl Runtime {
                 .with_inference(self.adapter.inference())
                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
                 .with_repair_inherited_effort(
-                    !had_selected && opened.reasoning_effort.flatten().is_some(),
+                    !had_selected
+                        && opened.reasoning_effort.flatten().is_some()
+                        && (selection.provider != ProviderKind::OpenAiSubscription
+                            || (!self.model_override && model_fallback.is_none())),
                 )
                 .with_session_observer(opened.observer.clone(), is_fork || !request.resume)
         })
@@ -2633,6 +2643,7 @@ impl Runtime {
         } else if request.resume
             && !had_selected
             && model_fallback.is_none()
+            && selection.provider != ProviderKind::OpenAiSubscription
             && opened.reasoning_effort.is_some()
             && Some(effective_effort) != opened.reasoning_effort
         {

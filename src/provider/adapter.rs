@@ -199,7 +199,7 @@ pub enum ReasoningEffort {
 
 // Keep selections Copy without interning untrusted catalog strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct EffortId([u8; 32]);
+pub struct EffortId([u8; 64]);
 
 impl TryFrom<String> for ReasoningEffort {
     type Error = String;
@@ -221,28 +221,48 @@ impl ReasoningEffort {
         }
     }
 
-    pub fn from_id(value: &str) -> Result<Option<Self>, String> {
+    /// `default` is Kit's unset selector. Escape a literal catalog value
+    /// (and the escape prefix itself) so configuration stays round-trippable.
+    pub(super) fn from_wire(value: &str) -> Result<Self, String> {
         match value {
-            "default" => Ok(None),
-            "low" => Ok(Some(Self::Low)),
-            "medium" => Ok(Some(Self::Medium)),
-            "high" => Ok(Some(Self::High)),
-            // Codex aliases that require harness behavior, not wire efforts.
+            "low" => Ok(Self::Low),
+            "medium" => Ok(Self::Medium),
+            "high" => Ok(Self::High),
             "persistent" | "ultra" => Err("unsupported reasoning mode".into()),
             _ => {
-                let mut id = EffortId([0; 32]);
-                if value.len() > id.0.len()
-                    || !value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-                    || !value.bytes().all(|c| {
-                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-')
-                    })
+                let mut id = EffortId([0; 64]);
+                let prefix = if value == "default" || value.starts_with("wire:") {
+                    "wire:"
+                } else {
+                    ""
+                };
+                if value.is_empty()
+                    || value.len() + prefix.len() > id.0.len()
+                    || value.starts_with('-')
+                    || !value.bytes().all(|c| c.is_ascii_graphic())
                 {
                     return Err("invalid reasoning effort identifier".into());
                 }
-                id.0[..value.len()].copy_from_slice(value.as_bytes());
-                Ok(Some(Self::Custom(id)))
+                id.0[..prefix.len()].copy_from_slice(prefix.as_bytes());
+                id.0[prefix.len()..prefix.len() + value.len()].copy_from_slice(value.as_bytes());
+                Ok(Self::Custom(id))
             }
         }
+    }
+
+    pub(super) fn wire_id(&self) -> &str {
+        self.as_str().strip_prefix("wire:").unwrap_or(self.as_str())
+    }
+
+    pub fn from_id(value: &str) -> Result<Option<Self>, String> {
+        if value == "default" {
+            return Ok(None);
+        }
+        let effort = Self::from_wire(value.strip_prefix("wire:").unwrap_or(value))?;
+        if effort.as_str() != value {
+            return Err("invalid reasoning effort selector".into());
+        }
+        Ok(Some(effort))
     }
 }
 
@@ -700,42 +720,91 @@ impl SelectableAdapter {
         Ok(())
     }
 
-    pub(crate) async fn preflight_model_switch(
+    /// ACP changes one option at a time. A model change inherits the current
+    /// effort; otherwise the requested effort replaces it (None means default).
+    pub(crate) async fn preflight_selection(
         &self,
-        selection: &ModelSelection,
-    ) -> Result<(), String> {
-        if selection.provider == ProviderKind::Gemini {
-            self.probe_gemini_model_detail(selection).await?;
+        target: Option<ModelSelection>,
+        requested_effort: Option<ReasoningEffort>,
+    ) -> Result<impl FnOnce() -> Result<(), String> + '_, String> {
+        let before = self.selection_snapshot()?;
+        let model = target.as_ref().unwrap_or(&before.model);
+        let effort = if target.is_some() {
+            before.reasoning_effort
+        } else {
+            requested_effort
+        };
+        if model.provider == ProviderKind::Gemini && (target.is_some() || effort.is_some()) {
+            self.probe_gemini_model_detail(model).await?;
         }
-        self.validate_model_switch(selection).map(|_| ())
-    }
-
-    pub(crate) async fn preflight_reasoning_effort(
-        &self,
-        reasoning_effort: Option<ReasoningEffort>,
-    ) -> Result<(), String> {
-        let model = self.selection()?;
-        if model.provider == ProviderKind::Gemini && reasoning_effort.is_some() {
-            self.probe_gemini_model_detail(&model).await?;
-            if is_gemini_thinking_vetoed(&self.gemini_non_thinking, &model.model) {
+        let provider = self.validate_pair(model, effort)?;
+        if let (KitAdapter::OpenAiSubscription(adapter), Some(effort)) = (provider, effort) {
+            // Resolve the current credentials even on a warm cache. A setter
+            // must not persist an unverified effort when discovery fails.
+            let catalog = adapter
+                .model_catalog()
+                .await
+                .map_err(|error| error.to_string())?;
+            if !catalog.supports_effort(&model.model, effort) {
                 return Err(format!(
-                    "Cannot configure explicit reasoning effort for Gemini model {:?} because discovered metadata indicates thinking is not supported; select default reasoning effort",
-                    model.model
+                    "OpenAI model {} does not advertise reasoning effort {}",
+                    model.model,
+                    effort.as_str()
                 ));
             }
         }
+        Ok(move || self.commit_selection(before, target, effort))
+    }
+
+    fn selection_snapshot(&self) -> Result<SessionSelection, String> {
+        self.selection
+            .lock()
+            .map(|value| value.clone())
+            .map_err(|_| "session selection lock is poisoned".into())
+    }
+
+    fn commit_selection(
+        &self,
+        before: SessionSelection,
+        target: Option<ModelSelection>,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), String> {
+        let mut current = self
+            .selection
+            .lock()
+            .map_err(|_| "session selection lock is poisoned")?;
+        if *current != before {
+            return Err("selection changed during preflight; retry".into());
+        }
+        // Selection -> transcript writer is the only nested lock order. Persist
+        // before publishing the new revision; rejection leaves selection unchanged.
+        // An effort-only change must not make a fallback model permanent.
+        if let Some(observer) = &self.session_observer {
+            if let Some(model) = &target {
+                observer.set_model_and_reasoning_effort(&model.id(), effort)?;
+            } else {
+                observer.set_reasoning_effort(effort)?;
+            }
+        }
+        *current = SessionSelection {
+            model: target.unwrap_or(before.model),
+            reasoning_effort: effort,
+            revision: before.revision.wrapping_add(1),
+        };
         Ok(())
     }
 
-    fn validate_model_switch(
+    fn validate_pair(
         &self,
         selection: &ModelSelection,
-    ) -> Result<Option<ReasoningEffort>, String> {
+        reasoning_effort: Option<ReasoningEffort>,
+    ) -> Result<KitAdapter, String> {
         if !valid_model_id(&selection.model) {
             return Err("model name is outside canonical bounds".into());
         }
-        let reasoning_effort = self.reasoning_effort()?;
-        self.validate_catalog_effort(selection, reasoning_effort)?;
+        if selection.provider != ProviderKind::OpenAiSubscription {
+            self.validate_catalog_effort(selection, reasoning_effort)?;
+        }
         if selection.provider == ProviderKind::Gemini
             && reasoning_effort.is_some()
             && is_gemini_thinking_vetoed(&self.gemini_non_thinking, &selection.model)
@@ -754,70 +823,26 @@ impl SelectableAdapter {
             self.openai_model_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
-        )?;
-        Ok(reasoning_effort)
+        )
     }
 
     pub fn select(&self, selection: ModelSelection) -> Result<(), String> {
-        let validated_effort = self.validate_model_switch(&selection)?;
-        let mut current = self
-            .selection
-            .lock()
-            .map_err(|_| "session selection lock is poisoned")?;
-        if current.reasoning_effort != validated_effort {
-            return Err("reasoning effort changed during model selection; retry".into());
+        let before = self.selection_snapshot()?;
+        let effort = before.reasoning_effort;
+        if selection.provider == ProviderKind::OpenAiSubscription {
+            self.validate_catalog_effort(&selection, effort)?;
         }
-        // Same lock order and failure semantics as `select_reasoning_effort`.
-        if let Some(observer) = &self.session_observer {
-            observer.set_model_and_reasoning_effort(&selection.id(), current.reasoning_effort)?;
-        }
-        current.model = selection;
-        current.revision = current.revision.wrapping_add(1);
-        Ok(())
+        self.validate_pair(&selection, effort)?;
+        self.commit_selection(before, Some(selection), effort)
     }
 
-    pub fn select_reasoning_effort(
-        &self,
-        reasoning_effort: Option<ReasoningEffort>,
-    ) -> Result<(), String> {
-        let model = self.selection()?;
-        self.validate_catalog_effort(&model, reasoning_effort)?;
-        if model.provider == ProviderKind::Gemini
-            && reasoning_effort.is_some()
-            && is_gemini_thinking_vetoed(&self.gemini_non_thinking, &model.model)
-        {
-            return Err(format!(
-                "Cannot configure explicit reasoning effort for Gemini model {:?} because discovered metadata indicates thinking is not supported; select default reasoning effort",
-                model.model
-            ));
+    pub fn select_reasoning_effort(&self, effort: Option<ReasoningEffort>) -> Result<(), String> {
+        let before = self.selection_snapshot()?;
+        if before.model.provider == ProviderKind::OpenAiSubscription {
+            self.validate_catalog_effort(&before.model, effort)?;
         }
-        KitAdapter::new_with_inference(
-            model.provider,
-            model.model.clone(),
-            self.credential_storage.clone(),
-            reasoning_effort,
-            self.openrouter_api_key.as_ref(),
-            self.openai_model_catalog.clone(),
-            self.gemini_non_thinking.clone(),
-            &self.inference,
-        )?;
-        let mut current = self
-            .selection
-            .lock()
-            .map_err(|_| "session selection lock is poisoned")?;
-        if current.model != model {
-            return Err("model changed during reasoning effort selection; retry".into());
-        }
-        // Selection -> transcript writer is the only nested lock order. Persist
-        // before publishing the new revision; a rejected write leaves selection
-        // unchanged, while unwinding isolates this selection via poison. Disk
-        // failure retains the transcript writer's best-effort semantics.
-        if let Some(observer) = &self.session_observer {
-            observer.set_reasoning_effort(reasoning_effort)?;
-        }
-        current.reasoning_effort = reasoning_effort;
-        current.revision = current.revision.wrapping_add(1);
-        Ok(())
+        self.validate_pair(&before.model, effort)?;
+        self.commit_selection(before, None, effort)
     }
 }
 
@@ -862,7 +887,13 @@ impl ModelAdapter for SelectableAdapter {
         .await
         {
             Ok(inner) => inner,
-            Err(error) if repair_inherited && self.inherited_effort_rejected(&active) => {
+            Err(error)
+                if repair_inherited
+                    && (self.inherited_effort_rejected(&active)
+                        || matches!(active.reasoning_effort, Some(ReasoningEffort::Custom(_)))) =>
+            {
+                // A saved catalog-only effort cannot be sent without positive
+                // discovery. Attach at default without rewriting its transcript.
                 active.reasoning_effort = None;
                 let repaired = KitAdapter::new_with_inference(
                     active.model.provider,
@@ -1019,6 +1050,23 @@ impl ModelSession for SelectableSession {
             .lock()
             .map(|value| value.clone())
             .map_err(|_| LoopError::InvalidState("session selection lock is poisoned".into()))?;
+        // A legacy level admitted during an outage can become invalid once
+        // background discovery finishes. Do not send it on the cached session.
+        if selected == self.active
+            && selected.model.provider == ProviderKind::OpenAiSubscription
+            && let Some(effort) = selected.reasoning_effort
+            && let Some(catalog) = self
+                .openai_model_catalog
+                .cached()
+                .map_err(LoopError::Provider)?
+            && !catalog.supports_effort(&selected.model.model, effort)
+        {
+            return Err(LoopError::Provider(format!(
+                "{} no longer advertises reasoning effort {}; select /effort default",
+                selected.model.model,
+                effort.as_str()
+            )));
+        }
         if selected != self.active {
             let replacement = KitAdapter::new_with_inference(
                 selected.model.provider,
@@ -3250,12 +3298,12 @@ mod tests {
     fn catalog_efforts_are_bounded_and_require_advertisement() {
         for invalid in [
             "",
-            "High",
+            "wire:high",
             "a b",
             "a\0",
             "persistent",
             "ultra",
-            &"a".repeat(33),
+            &"a".repeat(65),
         ] {
             assert!(ReasoningEffort::from_id(invalid).is_err());
         }

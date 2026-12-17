@@ -301,9 +301,41 @@ impl OpenAiSubscriptionAdapter {
         binding: &auth::CredentialBinding,
         timeout: Duration,
     ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
-        self.model_catalog
-            .get_or_try_init(binding, || self.catalog_client.fetch(credentials, timeout))
+        let deadline = auth::checked_deadline(timeout)
+            .map_err(|error| LoopError::Provider(error.to_string()))?;
+        let lookup = self.model_catalog.get_or_try_init(binding, || async {
+            match self.catalog_client.fetch(credentials, timeout).await {
+                Err(CatalogFetchError { refused: true, .. }) => {
+                    let storage = self.config.credential_storage.clone();
+                    let rejected = credentials.clone();
+                    let fresh = tokio::task::spawn_blocking(move || {
+                        auth::refresh_after_unauthorized(
+                            &storage,
+                            rejected.access_token(),
+                            deadline,
+                        )
+                    })
+                    .await
+                    .map_err(|_| LoopError::Provider("OpenAI authentication worker failed".into()))?
+                    .map_err(|error| LoopError::Provider(error.to_string()))?;
+                    // A concurrent login can replace even the same account's cache binding.
+                    let actual = fresh
+                        .binding()
+                        .map_err(|error| LoopError::Provider(error.to_string()))?;
+                    if &actual != binding {
+                        return Err(protocol("OpenAI credentials changed during catalog lookup"));
+                    }
+                    self.catalog_client
+                        .fetch(&fresh, timeout)
+                        .await
+                        .map_err(|error| error.error)
+                }
+                result => result.map_err(|error| error.error),
+            }
+        });
+        tokio::time::timeout_at(deadline.into(), lookup)
             .await
+            .map_err(|_| protocol("OpenAI model catalog lookup timed out"))?
     }
 
     /// Sends requests through a proxy at `endpoint` (its Responses URL)
@@ -491,7 +523,7 @@ fn subscription_responses_config(
             Some(Duration::from_secs(180)),
         );
     if let Some(effort) = reasoning_effort {
-        config = config.with_reasoning_effort(effort.as_str());
+        config = config.with_reasoning_effort(effort.wire_id());
     }
     config
 }
@@ -1320,7 +1352,7 @@ impl ModelCatalogClient {
         &self,
         credentials: &auth::TokenRecord,
         timeout: Duration,
-    ) -> Result<SubscriptionModelCatalog, LoopError> {
+    ) -> Result<SubscriptionModelCatalog, CatalogFetchError> {
         let mut headers = HeaderMap::new();
         let bearer = Zeroizing::new(format!("Bearer {}", credentials.access_token()));
         let mut authorization = HeaderValue::from_str(&bearer)
@@ -1333,9 +1365,7 @@ impl ModelCatalogClient {
             })?;
             headers.insert("ChatGPT-Account-ID", account);
         }
-        self.fetch_with(headers, timeout)
-            .await
-            .map_err(|error| error.error)
+        self.fetch_with(headers, timeout).await
     }
 
     async fn fetch_with(
@@ -1431,7 +1461,7 @@ fn parse_model_catalog(value: &Value) -> Result<SubscriptionModelCatalog, LoopEr
                     let Some(id) = level.get("effort").and_then(Value::as_str) else {
                         continue;
                     };
-                    if let Ok(Some(effort)) = ReasoningEffort::from_id(id)
+                    if let Ok(effort) = ReasoningEffort::from_wire(id)
                         && !presets.contains(&effort)
                     {
                         presets.push(effort);
@@ -2399,3 +2429,6 @@ mod websocket_tests;
 
 #[cfg(test)]
 mod catalog_tests;
+
+#[cfg(test)]
+mod native_catalog_tests;

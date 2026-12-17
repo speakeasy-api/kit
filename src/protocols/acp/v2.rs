@@ -2003,30 +2003,15 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                 .map_err(|error| model_switch::error(&error))?;
                             catalog = adapter.model_catalog(&current).await;
                         }
-                        if request.config_id.to_string() == super::MODEL_CONFIG_ID {
-                            let target = request.value.as_id().ok_or_else(|| {
-                                model_switch::error("selection requires an id value")
-                            })?;
-                            let target_selection =
-                                crate::provider::ModelSelection::from_id(&target.to_string())
-                                    .map_err(|error| model_switch::error(&error))?;
-                            {
-                                let cancelled = std::pin::pin!(cancellation.cancelled());
-                                let preflight = std::pin::pin!(
-                                    adapter.preflight_model_switch(&target_selection)
-                                );
-                                match futures_util::future::select(cancelled, preflight).await {
-                                    futures_util::future::Either::Left(((), _)) => {
-                                        return Err(model_switch::error("model change cancelled"));
-                                    }
-                                    futures_util::future::Either::Right((result, _)) => {
-                                        result.map_err(|error| model_switch::error(&error))?;
-                                    }
-                                }
-                            }
-                            if cancellation.is_cancelled() {
-                                return Err(model_switch::error("model change cancelled"));
-                            }
+                        let (target, commit) = super::preflight_config(
+                            &adapter,
+                            &catalog,
+                            &request.config_id.to_string(),
+                            request.value.as_id().map(|id| id.to_string()),
+                            &cancellation,
+                        )
+                        .await?;
+                        if let Some(target_selection) = target {
                             let decision = model_switch.check(
                                 (
                                     &adapter
@@ -2060,35 +2045,11 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                 busy.store(false, Ordering::Release);
                                 compacted?;
                             }
-                        } else if request.config_id.to_string() == super::REASONING_EFFORT_CONFIG_ID
-                        {
-                            let value = request
-                                .value
-                                .as_id()
-                                .ok_or_else(|| {
-                                    model_switch::error("selection requires an id value")
-                                })?
-                                .to_string();
-                            let effort = crate::provider::ReasoningEffort::from_id(&value)
-                                .map_err(|error| model_switch::error(&error))?;
-                            if effort.is_some() {
-                                let cancelled = std::pin::pin!(cancellation.cancelled());
-                                let preflight =
-                                    std::pin::pin!(adapter.preflight_reasoning_effort(effort));
-                                match futures_util::future::select(cancelled, preflight).await {
-                                    futures_util::future::Either::Left(((), _)) => {
-                                        return Err(model_switch::error("model change cancelled"));
-                                    }
-                                    futures_util::future::Either::Right((result, _)) => {
-                                        result.map_err(|error| model_switch::error(&error))?;
-                                    }
-                                }
-                            }
                         }
                         if cancellation.is_cancelled() {
                             return Err(model_switch::error("model change cancelled"));
                         }
-                        set_v2_config(&adapter, &catalog, request).map_err(sdk_error)
+                        set_v2_config(&adapter, &catalog, commit).map_err(sdk_error)
                     }
                     .instrument(span)
                     .await;
@@ -2929,41 +2890,9 @@ fn catalog_matches_providers(
 fn set_v2_config(
     adapter: &SelectableAdapter,
     catalog: &[crate::provider::ModelGroup],
-    request: wire::SetSessionConfigOptionRequest,
+    commit: impl FnOnce() -> Result<(), String>,
 ) -> Result<wire::SetSessionConfigOptionResponse, AcpRuntimeError> {
-    let config_id = request.config_id.to_string();
-    let value = request
-        .value
-        .as_id()
-        .ok_or_else(|| AcpRuntimeError::Unsupported("selection requires an id value".into()))?
-        .to_string();
-    match config_id.as_str() {
-        super::MODEL_CONFIG_ID => {
-            let selection =
-                crate::provider::ModelSelection::from_id(&value).map_err(AcpRuntimeError::Loop)?;
-            let offered = catalog.iter().any(|group| {
-                group.provider == selection.provider && group.models.contains(&selection.model)
-            });
-            if !offered {
-                return Err(AcpRuntimeError::Unsupported(
-                    "model is not in the advertised catalog".into(),
-                ));
-            }
-            adapter.select(selection).map_err(AcpRuntimeError::Loop)?;
-        }
-        super::REASONING_EFFORT_CONFIG_ID => {
-            let effort =
-                crate::provider::ReasoningEffort::from_id(&value).map_err(AcpRuntimeError::Loop)?;
-            adapter
-                .select_reasoning_effort(effort)
-                .map_err(AcpRuntimeError::Loop)?;
-        }
-        _ => {
-            return Err(AcpRuntimeError::Unsupported(
-                "unknown session configuration option".into(),
-            ));
-        }
-    }
+    commit().map_err(AcpRuntimeError::Loop)?;
     let current = adapter.selection().map_err(AcpRuntimeError::Loop)?;
     let reasoning = adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?;
     Ok(wire::SetSessionConfigOptionResponse::new(
@@ -9216,18 +9145,17 @@ for line in sys.stdin:
                 models: vec!["gpt-5.4-mini".into()],
                 context_windows: Default::default(),
             }];
-            let result = compacted.and_then(|()| {
-                set_v2_config(
-                    &selection,
-                    &catalog,
-                    wire::SetSessionConfigOptionRequest::new(
-                        session_id,
-                        super::super::MODEL_CONFIG_ID,
-                        "openai-subscription:gpt-5.4-mini",
-                    ),
-                )
-                .map_err(sdk_error)
-            });
+            let (_, commit) = super::super::preflight_config(
+                &selection,
+                &catalog,
+                super::super::MODEL_CONFIG_ID,
+                Some("openai-subscription:gpt-5.4-mini".into()),
+                &CancellationController::new().handle().checkpoint(),
+            )
+            .await
+            .unwrap();
+            let result = compacted
+                .and_then(|()| set_v2_config(&selection, &catalog, commit).map_err(sdk_error));
             assert_eq!(result.is_ok(), mode == "success", "{mode}: {result:?}");
             assert_eq!(
                 selection.selection().unwrap().model,

@@ -306,6 +306,72 @@ mod model_persistence {
     }
 
     #[tokio::test]
+    async fn rejected_subscription_override_keeps_the_saved_model_and_effort() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for inherited in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let id = crate::session::new_id();
+            let opened = crate::session::open(
+                root.path(),
+                &id,
+                false,
+                false,
+                vec![agentkit_core::Item::text(
+                    agentkit_core::ItemKind::System,
+                    "system",
+                )],
+            )
+            .unwrap();
+            let xhigh = crate::ReasoningEffort::from_id("xhigh").unwrap();
+            opened.observer.set_model("openai-subscription:a").unwrap();
+            if inherited {
+                opened.observer.set_reasoning_effort(xhigh).unwrap();
+            }
+            drop(opened);
+            let mut runtime = Runtime::with_session_provider_credentials_effort_and_openrouter_key(
+                root.path(),
+                "b",
+                crate::ProviderKind::OpenAiSubscription,
+                SessionRequest {
+                    id: id.clone(),
+                    resume: true,
+                    force: false,
+                },
+                Default::default(),
+                if inherited { None } else { xhigh },
+                None,
+            )
+            .unwrap();
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = crate::provider::inference::test_support::subscription_proxy(format!(
+                "http://{}/responses",
+                listener.local_addr().unwrap()
+            ));
+            let inner = Arc::get_mut(&mut runtime).unwrap();
+            inner.adapter = inner.adapter.clone().with_inference(proxy);
+            let runtime = Runtime::with_model_override(runtime, true).unwrap();
+            let (result, ()) = tokio::join!(runtime.run_persistent("hello".into()), async {
+                let (mut stream, _) =
+                    tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
+                        .await
+                        .unwrap()
+                        .unwrap();
+                let mut headers = Vec::new();
+                while !headers.ends_with(b"\r\n\r\n") {
+                    headers.push(stream.read_u8().await.unwrap());
+                }
+                let body = r#"{"models":[{"slug":"b","supported_reasoning_levels":[]}]}"#;
+                stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            });
+            assert!(result.unwrap_err().contains("does not advertise"));
+            drop(runtime);
+            let reopened = crate::session::open(root.path(), &id, true, true, vec![]).unwrap();
+            assert_eq!(reopened.model.as_deref(), Some("openai-subscription:a"));
+            assert_eq!(reopened.reasoning_effort, inherited.then_some(xhigh));
+        }
+    }
+
+    #[tokio::test]
     async fn selected_model_survives_a_changed_default() {
         let root = tempfile::tempdir().unwrap();
         let original = runtime(root.path(), "first/model", false);
