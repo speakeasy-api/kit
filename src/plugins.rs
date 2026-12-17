@@ -616,7 +616,9 @@ fn resolve_blocking(
             validate_alias(alias)?;
             let mut verified_revision = None;
             let root = match config {
-                PluginConfig::Path { path } => resolve_path(path, runtime_root)?,
+                PluginConfig::Path { path } => {
+                    resolve_path(path, runtime_root).map_err(|error| error.to_string())?
+                }
                 PluginConfig::Archive {
                     url,
                     sha256,
@@ -1549,14 +1551,18 @@ fn validate_alias(alias: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_path(path: &Path, runtime_root: &Path) -> Result<PathBuf, String> {
+fn resolve_path(path: &Path, runtime_root: &Path) -> io::Result<PathBuf> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
         runtime_root.join(path)
     };
-    fs::canonicalize(&path)
-        .map_err(|error| format!("could not resolve plugin path {}: {error}", path.display()))
+    fs::canonicalize(&path).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("could not resolve plugin path {}: {error}", path.display()),
+        )
+    })
 }
 
 fn hash_fingerprint_field(hasher: &mut blake3::Hasher, value: &[u8]) {
@@ -1587,7 +1593,7 @@ fn source_plan_with_cached_revisions(
     cache_root: &Path,
     runner: &dyn GitRunner,
     cached: Option<&BTreeMap<(String, Option<String>), PlannedGitRevision>>,
-    required: BTreeSet<String>,
+    mut required: BTreeSet<String>,
 ) -> Result<SourcePlan, String> {
     let mut remote_revisions = BTreeMap::new();
     let mut fingerprint = blake3::Hasher::new();
@@ -1603,7 +1609,13 @@ fn source_plan_with_cached_revisions(
             match config {
                 PluginConfig::Path { path } => {
                     entry.update(&[0]);
-                    let root = resolve_path(path, runtime_root)?;
+                    let root = resolve_path(path, runtime_root).map_err(|error| {
+                        // A removed path unloads the plugin instead of failing the reload.
+                        if error.kind() == io::ErrorKind::NotFound {
+                            required.remove(alias);
+                        }
+                        error.to_string()
+                    })?;
                     hash_fingerprint_field(&mut entry, root.as_os_str().as_encoded_bytes());
                     let tree_fingerprint = local_plugin_tree_fingerprint(&root)?;
                     hash_fingerprint_field(&mut entry, tree_fingerprint.as_bytes());
@@ -4301,7 +4313,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn initial_load_skips_unavailable_plugins() {
+    async fn load_and_refresh_skip_unavailable_plugins() {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
         let write_plugin = |root: &Path, name: &str| {
@@ -4351,6 +4363,17 @@ mod tests {
 
         write_plugin(&missing, "missing");
         write_plugin(&broken, "broken");
+        let staged = runtime.stage_for_poll().await.unwrap();
+        assert_eq!(staged.resolved.package_roots.len(), 3);
+        runtime.publish(staged);
+
+        let moved = directory.path().join("moved");
+        fs::rename(&missing, &moved).unwrap();
+        let staged = runtime.stage().await.unwrap();
+        assert_eq!(staged.resolved.package_roots.len(), 2);
+        runtime.publish(staged);
+
+        fs::rename(&moved, &missing).unwrap();
         let staged = runtime.stage_for_poll().await.unwrap();
         assert_eq!(staged.resolved.package_roots.len(), 3);
         runtime.publish(staged);
