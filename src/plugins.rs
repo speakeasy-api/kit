@@ -91,6 +91,7 @@ pub struct ResolvedPlugins {
     pub skill_directories: Vec<PathBuf>,
     pub skills: Vec<Skill>,
     pub mcp_plugins: Vec<ResolvedPluginMcp>,
+    pub(crate) package_aliases: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -154,7 +155,7 @@ struct SourcePlan {
     path_sources: BTreeMap<String, PlannedPathSource>,
     git_revisions: BTreeMap<String, PlannedGitRevision>,
     skipped: BTreeSet<String>,
-    required: BTreeSet<String>,
+    loaded: BTreeSet<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +174,7 @@ struct BlockingResolution {
     resolved: ResolvedPlugins,
     git_revisions: BTreeMap<String, ResolvedGitRevision>,
     skipped: BTreeSet<String>,
+    cached: BTreeSet<String>,
 }
 
 #[derive(Debug)]
@@ -393,16 +395,15 @@ impl PluginRuntime {
                 .plugins
         };
         cleanup_runtime_skill_generations(&self.inner.skill_cache_root, &self.snapshot());
-        let mut published = self.published();
-        if refresh_remote {
-            // Clear only this private planning snapshot, not published state.
-            if let Some(fingerprint) = &mut published.source_fingerprint {
-                fingerprint.remote_revisions.clear();
-            }
-        }
-        stage_with_skill_cache(&self.inner, &configs, published, runner)
-            .await
-            .map_err(bounded_diagnostic)
+        stage_with_skill_cache(
+            &self.inner,
+            &configs,
+            self.published(),
+            runner,
+            refresh_remote,
+        )
+        .await
+        .map_err(bounded_diagnostic)
     }
 
     pub(crate) async fn generation_lease(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
@@ -513,6 +514,7 @@ async fn stage_with_skill_cache(
     configs: &BTreeMap<String, PluginConfig>,
     published: PublishedPlugins,
     runner: Arc<dyn GitRunner + Send>,
+    refresh_remote: bool,
 ) -> Result<StagedPlugins, String> {
     let configs = configs.clone();
     let runtime_root = inner.runtime_root.clone();
@@ -521,9 +523,10 @@ async fn stage_with_skill_cache(
     let data_root = inner.data_root.clone();
     let staged = tokio::task::spawn_blocking(move || -> Result<BlockingStage, String> {
         // Polls still inspect every local source and config entry, but reuse
-        // verified remote revisions. Invocation always probes mutable refs.
-        // Plugins outside the published generation are skipped on failure;
-        // published plugins keep their last verified generation instead.
+        // verified remote revisions. Invocation probes mutable refs and falls
+        // back to the verified revision when the remote is unreachable.
+        // A missing path unloads its plugin. Any other failure serves the cached
+        // generation, and unloads the plugin when that cache is unusable.
         let cached = published.source_fingerprint.as_ref();
         let mut source_plan = source_plan_with_cached_revisions(
             &configs,
@@ -531,6 +534,7 @@ async fn stage_with_skill_cache(
             &cache_root,
             runner.as_ref(),
             cached.map(|fingerprint| &fingerprint.remote_revisions),
+            refresh_remote,
             cached
                 .map(|fingerprint| fingerprint.loaded.clone())
                 .unwrap_or_default(),
@@ -550,7 +554,7 @@ async fn stage_with_skill_cache(
             &cache_root,
             &skill_cache_root,
             &data_root,
-            Some(&source_plan),
+            Some((&source_plan, &published.resolved)),
             runner.as_ref(),
         )?;
         let complete = resolution.skipped.is_empty();
@@ -559,8 +563,9 @@ async fn stage_with_skill_cache(
             source_plan.skipped.insert(alias);
         }
         source_plan.verify_path_fingerprints(&configs, &runtime_root)?;
-        let source_fingerprint =
+        let mut source_fingerprint =
             source_plan.verified_fingerprint(&configs, &resolution.git_revisions, complete)?;
+        source_fingerprint.loaded.extend(resolution.cached);
         Ok(BlockingStage::Fresh {
             resolved: resolution.resolved,
             source_fingerprint,
@@ -599,26 +604,28 @@ fn resolve_blocking(
     cache_root: &Path,
     skill_cache_root: &Path,
     data_root: &Path,
-    source_plan: Option<&SourcePlan>,
+    staged: Option<(&SourcePlan, &ResolvedPlugins)>,
     runner: &dyn GitRunner,
 ) -> Result<BlockingResolution, String> {
+    let source_plan = staged.map(|(plan, _)| plan);
+    let previous = staged.map(|(_, previous)| previous);
     let mut resolved = ResolvedPlugins::default();
     let mut verified_git_revisions = BTreeMap::new();
     let mut loaded_generations = Vec::new();
     let mut skipped = BTreeSet::new();
-    let required = |alias: &str| source_plan.is_none_or(|plan| plan.required.contains(alias));
+    let mut cached = BTreeSet::new();
+    let strict = source_plan.is_none();
+    let incumbent = |alias: &str| source_plan.is_none_or(|plan| plan.loaded.contains(alias));
     let mut candidates = Vec::new();
     for (alias, config) in configs {
-        if source_plan.is_some_and(|plan| plan.skipped.contains(alias)) {
-            continue;
-        }
         let loaded = (|| -> Result<_, String> {
+            if source_plan.is_some_and(|plan| plan.skipped.contains(alias)) {
+                return Err(format!("plugin {alias:?} could not be planned"));
+            }
             validate_alias(alias)?;
             let mut verified_revision = None;
             let root = match config {
-                PluginConfig::Path { path } => {
-                    resolve_path(path, runtime_root).map_err(|error| error.to_string())?
-                }
+                PluginConfig::Path { path } => resolve_path(path, runtime_root)?,
                 PluginConfig::Archive {
                     url,
                     sha256,
@@ -682,15 +689,25 @@ fn resolve_blocking(
         match loaded {
             Ok(loaded) => candidates.push((alias, loaded)),
             Err(error) => {
-                skip_failed_plugin(alias, error, required(alias))?;
+                skip_failed_plugin(alias, error, strict)?;
                 skipped.insert(alias.clone());
+                if source_missing(config, runtime_root) {
+                    continue;
+                }
+                match cached_plugin(alias, previous) {
+                    Ok((plugin, mcp)) => {
+                        cached.insert(alias.clone());
+                        candidates.push((alias, (plugin, None, mcp)));
+                    }
+                    Err(error) => tracing::warn!(plugin = alias.as_str(), "{error}"),
+                }
             }
         }
     }
     let mut owners = BTreeMap::new();
-    for prefer_required in [true, false] {
+    for prefer_incumbent in [true, false] {
         for (alias, (plugin, _, _)) in &candidates {
-            if required(alias) != prefer_required {
+            if incumbent(alias) != prefer_incumbent {
                 continue;
             }
             let name = &plugin.manifest().name;
@@ -698,7 +715,7 @@ fn resolve_blocking(
                 skip_failed_plugin(
                     alias,
                     format!("plugin {alias:?} duplicates manifest name {name:?}"),
-                    prefer_required,
+                    strict,
                 )?;
                 skipped.insert((*alias).clone());
             } else {
@@ -715,6 +732,7 @@ fn resolve_blocking(
         }
         log_plugin_diagnostics(alias, &plugin);
         resolved.mcp_plugins.extend(mcp);
+        resolved.package_aliases.push(alias.clone());
         resolved.package_roots.push(plugin.root().to_path_buf());
         resolved
             .skill_directories
@@ -749,7 +767,45 @@ fn resolve_blocking(
         resolved,
         git_revisions: verified_git_revisions,
         skipped,
+        cached,
     })
+}
+
+fn source_missing(config: &PluginConfig, runtime_root: &Path) -> bool {
+    let PluginConfig::Path { path } = config else {
+        return false;
+    };
+    fs::symlink_metadata(runtime_root.join(path))
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
+fn cached_plugin(
+    alias: &str,
+    previous: Option<&ResolvedPlugins>,
+) -> Result<(AgentPlugin, Option<ResolvedPluginMcp>), String> {
+    let previous = previous.ok_or_else(|| format!("plugin {alias:?} has no cached generation"))?;
+    let index = previous
+        .package_aliases
+        .iter()
+        .position(|cached| cached == alias)
+        .ok_or_else(|| format!("plugin {alias:?} has no cached generation"))?;
+    let root = previous
+        .package_roots
+        .get(index)
+        .ok_or_else(|| format!("plugin {alias:?} has no cached generation"))?;
+    let plugin = load_plugin(root).map_err(|error| {
+        format!(
+            "could not load cached plugin {alias:?} from {}: {error}",
+            root.display()
+        )
+    })?;
+    tracing::warn!(plugin = alias, "using cached plugin generation");
+    let mcp = previous
+        .mcp_plugins
+        .iter()
+        .find(|mcp| mcp.alias == alias)
+        .cloned();
+    Ok((plugin, mcp))
 }
 
 fn plugin_semantic_key(plugin: &AgentPlugin) -> blake3::Hash {
@@ -774,7 +830,7 @@ fn snapshot_skills(
     skill_directories: &[PathBuf],
     cache_root: &Path,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    if skill_directories.is_empty() {
+    if package_roots.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
     let mut inventory = BTreeMap::<PathBuf, CachedEntry>::new();
@@ -1436,9 +1492,7 @@ fn validate_skill_snapshot(
                 package.display()
             )
         })?;
-        if !plugin.skill_directories().is_empty() {
-            package_roots.push(package.clone());
-        }
+        package_roots.push(package.clone());
         for skill in plugin.skill_directories() {
             let relative = skill.strip_prefix(&canonical_root).map_err(|_| {
                 format!(
@@ -1551,18 +1605,14 @@ fn validate_alias(alias: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_path(path: &Path, runtime_root: &Path) -> io::Result<PathBuf> {
+fn resolve_path(path: &Path, runtime_root: &Path) -> Result<PathBuf, String> {
     let path = if path.is_absolute() {
         path.to_path_buf()
     } else {
         runtime_root.join(path)
     };
-    fs::canonicalize(&path).map_err(|error| {
-        io::Error::new(
-            error.kind(),
-            format!("could not resolve plugin path {}: {error}", path.display()),
-        )
-    })
+    fs::canonicalize(&path)
+        .map_err(|error| format!("could not resolve plugin path {}: {error}", path.display()))
 }
 
 fn hash_fingerprint_field(hasher: &mut blake3::Hasher, value: &[u8]) {
@@ -1583,6 +1633,7 @@ fn source_plan(
         cache_root,
         runner,
         None,
+        false,
         BTreeSet::new(),
     )
 }
@@ -1593,7 +1644,8 @@ fn source_plan_with_cached_revisions(
     cache_root: &Path,
     runner: &dyn GitRunner,
     cached: Option<&BTreeMap<(String, Option<String>), PlannedGitRevision>>,
-    mut required: BTreeSet<String>,
+    refresh_remote: bool,
+    loaded: BTreeSet<String>,
 ) -> Result<SourcePlan, String> {
     let mut remote_revisions = BTreeMap::new();
     let mut fingerprint = blake3::Hasher::new();
@@ -1609,13 +1661,7 @@ fn source_plan_with_cached_revisions(
             match config {
                 PluginConfig::Path { path } => {
                     entry.update(&[0]);
-                    let root = resolve_path(path, runtime_root).map_err(|error| {
-                        // A removed path unloads the plugin instead of failing the reload.
-                        if error.kind() == io::ErrorKind::NotFound {
-                            required.remove(alias);
-                        }
-                        error.to_string()
-                    })?;
+                    let root = resolve_path(path, runtime_root)?;
                     hash_fingerprint_field(&mut entry, root.as_os_str().as_encoded_bytes());
                     let tree_fingerprint = local_plugin_tree_fingerprint(&root)?;
                     hash_fingerprint_field(&mut entry, tree_fingerprint.as_bytes());
@@ -1662,23 +1708,34 @@ fn source_plan_with_cached_revisions(
                         hash_fingerprint_field(&mut entry, &[]);
                     }
                     let key = (url.as_str().to_owned(), rev.clone());
-                    let planned = if let Some(planned) = cached.and_then(|cached| cached.get(&key))
-                    {
-                        planned.clone()
-                    } else {
-                        match &revision {
-                            GitRevision::Commit(oid) => PlannedGitRevision {
-                                fetch_revision: revision.clone(),
-                                raw_oid: oid.clone(),
-                                commit_oid: oid.clone(),
-                            },
-                            GitRevision::Ref(_) | GitRevision::DefaultBranch => probe_git_revision(
+                    let verified = cached.and_then(|cached| cached.get(&key));
+                    let planned = match (&revision, verified) {
+                        (_, Some(verified)) if !refresh_remote => verified.clone(),
+                        (GitRevision::Commit(oid), _) => PlannedGitRevision {
+                            fetch_revision: revision.clone(),
+                            raw_oid: oid.clone(),
+                            commit_oid: oid.clone(),
+                        },
+                        (GitRevision::Ref(_) | GitRevision::DefaultBranch, verified) => {
+                            match probe_git_revision(
                                 OsStr::new(url.as_str()),
                                 &sha256_text(url.as_str()),
                                 &revision,
                                 cache_root,
                                 runner,
-                            )?,
+                            ) {
+                                Ok(planned) => planned,
+                                Err(error) => {
+                                    let Some(verified) = verified else {
+                                        return Err(error);
+                                    };
+                                    tracing::warn!(
+                                        plugin = alias.as_str(),
+                                        "keeping verified plugin revision: {error}"
+                                    );
+                                    verified.clone()
+                                }
+                            }
                         }
                     };
                     remote_revisions.insert(key, planned.clone());
@@ -1696,7 +1753,7 @@ fn source_plan_with_cached_revisions(
                 fingerprint.update(entry.finalize().as_bytes());
             }
             Err(error) => {
-                skip_failed_plugin(alias, error, required.contains(alias))?;
+                skip_failed_plugin(alias, error, false)?;
                 fingerprint.update(&[1]);
                 skipped.insert(alias.clone());
             }
@@ -1708,12 +1765,12 @@ fn source_plan_with_cached_revisions(
         path_sources,
         git_revisions,
         skipped,
-        required,
+        loaded,
     })
 }
 
-fn skip_failed_plugin(alias: &str, error: String, required: bool) -> Result<(), String> {
-    if required {
+fn skip_failed_plugin(alias: &str, error: String, strict: bool) -> Result<(), String> {
+    if strict {
         return Err(error);
     }
     tracing::warn!(plugin = alias, "skipping plugin: {error}");
@@ -4313,7 +4370,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_and_refresh_skip_unavailable_plugins() {
+    async fn load_and_refresh_unload_unavailable_plugins() {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
         let write_plugin = |root: &Path, name: &str| {
@@ -4322,6 +4379,13 @@ mod tests {
             fs::write(
                 root.join("plugin.json"),
                 MANIFEST.replace("test-plugin", name),
+            )
+            .unwrap();
+            fs::write(
+                root.join("mcp.json"),
+                format!(
+                    r#"{{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{{"{name}":{{"type":"streamable-http","url":"https://example.com/mcp"}}}}}}"#
+                ),
             )
             .unwrap();
             fs::write(
@@ -4367,19 +4431,58 @@ mod tests {
         assert_eq!(staged.resolved.package_roots.len(), 3);
         runtime.publish(staged);
 
+        let contents = |runtime: &PluginRuntime| {
+            let snapshot = runtime.snapshot();
+            let skills = snapshot
+                .skills
+                .iter()
+                .map(|skill| skill.name.clone())
+                .collect::<BTreeSet<_>>();
+            let servers = snapshot
+                .mcp_plugins
+                .iter()
+                .map(|plugin| plugin.alias.clone())
+                .collect::<BTreeSet<_>>();
+            assert_eq!(skills, servers);
+            skills.into_iter().collect::<Vec<_>>()
+        };
+        assert_eq!(contents(&runtime), ["broken", "live", "missing"]);
+
         let moved = directory.path().join("moved");
         fs::rename(&missing, &moved).unwrap();
-        let staged = runtime.stage().await.unwrap();
-        assert_eq!(staged.resolved.package_roots.len(), 2);
-        runtime.publish(staged);
+        runtime.publish(runtime.stage().await.unwrap());
+        assert_eq!(contents(&runtime), ["broken", "live"]);
 
+        fs::create_dir(&missing).unwrap();
+        runtime.publish(runtime.stage().await.unwrap());
+        assert_eq!(contents(&runtime), ["broken", "live"]);
+
+        fs::remove_dir(&missing).unwrap();
         fs::rename(&moved, &missing).unwrap();
-        let staged = runtime.stage_for_poll().await.unwrap();
-        assert_eq!(staged.resolved.package_roots.len(), 3);
-        runtime.publish(staged);
+        runtime.publish(runtime.stage_for_poll().await.unwrap());
+        assert_eq!(contents(&runtime), ["broken", "live", "missing"]);
 
         fs::write(broken.join("plugin.json"), "{").unwrap();
-        assert!(runtime.stage_for_poll().await.is_err());
+        runtime.publish(runtime.stage_for_poll().await.unwrap());
+        assert_eq!(contents(&runtime), ["broken", "live", "missing"]);
+        runtime.publish(runtime.stage().await.unwrap());
+        assert_eq!(contents(&runtime), ["broken", "live", "missing"]);
+
+        let snapshot = runtime.snapshot();
+        let index = snapshot
+            .package_aliases
+            .iter()
+            .position(|alias| alias == "broken")
+            .unwrap();
+        let cached = snapshot.package_roots[index].clone();
+        make_tree_writable(&cached);
+        fs::remove_file(cached.join("plugin.json")).unwrap();
+        runtime.publish(runtime.stage().await.unwrap());
+        assert_eq!(contents(&runtime), ["live", "missing"]);
+
+        write_plugin(&broken, "broken");
+        runtime.publish(runtime.stage().await.unwrap());
+        assert_eq!(contents(&runtime), ["broken", "live", "missing"]);
     }
 
     #[tokio::test]
@@ -4622,16 +4725,11 @@ mod tests {
             "---\nname: live-skill\ndescription: Changed skill.\n---\nchanged body\n",
         )
         .unwrap();
-        assert!(mcp.refresh().await.is_err());
-        assert_eq!(
-            runtime.snapshot().skill_directories[0].join("SKILL.md"),
-            first_skill
-        );
-        assert!(
-            !fs::read_to_string(&first_skill)
-                .unwrap()
-                .contains("changed body")
-        );
+        mcp.refresh().await.unwrap();
+        let cached_skill =
+            fs::read_to_string(runtime.snapshot().skill_directories[0].join("SKILL.md")).unwrap();
+        assert!(cached_skill.contains("body"));
+        assert!(!cached_skill.contains("changed body"));
 
         fs::write(package.join("plugin.json"), MANIFEST).unwrap();
         mcp.refresh().await.unwrap();
@@ -4920,14 +5018,12 @@ mod tests {
         runtime.publish(removed);
         let published = runtime.snapshot();
 
-        // A failed fresh probe cannot overwrite the last verified generation.
-        assert!(
-            runtime
-                .stage_with_git_runner(Arc::new(TimeoutRunner))
-                .await
-                .is_err()
-        );
-        assert!(Arc::ptr_eq(&published, &runtime.snapshot()));
+        // An unreachable remote keeps the last verified generation.
+        let offline = runtime
+            .stage_with_git_runner(Arc::new(TimeoutRunner))
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&published, &offline.resolved));
         // The config is unchanged: only the remote mutable revision moved.
         let changed = runtime.stage_with_git_runner(runner.clone()).await.unwrap();
         assert_ne!(
