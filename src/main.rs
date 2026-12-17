@@ -4978,7 +4978,8 @@ future_option = true
             Cli::try_parse_from(["kit", "prompt", "--reasoning-effort", "default", "hello",])
                 .is_ok()
         );
-        assert!(Cli::try_parse_from(["kit", "acp", "--reasoning-effort", "extreme"]).is_err());
+        assert!(Cli::try_parse_from(["kit", "acp", "--reasoning-effort", "extreme"]).is_ok());
+        assert!(Cli::try_parse_from(["kit", "acp", "--reasoning-effort", "bad id"]).is_err());
         assert!(Cli::try_parse_from(["kit", "serve", "--no-a2a"]).is_err());
         assert!(Cli::try_parse_from(["kit", "serve", "--no-stdio"]).is_err());
         assert!(Cli::try_parse_from(["kit", "serve", "--remote-acp"]).is_ok());

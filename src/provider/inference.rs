@@ -396,6 +396,17 @@ pub(crate) fn redact_response_error(error: agentkit_loop::LoopError) -> agentkit
 
 #[cfg(test)]
 pub(crate) mod test_support {
+    pub(crate) fn subscription_proxy(endpoint: String) -> super::Instances {
+        let instance = super::Instance {
+            endpoint,
+            authentication: agentkit_http::Authentication::bearer("test-token"),
+        };
+        super::Instances(std::sync::Arc::new(std::collections::BTreeMap::from([(
+            "openai-subscription".into(),
+            instance,
+        )])))
+    }
+
     pub(crate) fn authentication(
         config: crate::workload_auth::Config,
         client: reqwest::Client,

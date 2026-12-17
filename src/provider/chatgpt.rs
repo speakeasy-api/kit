@@ -76,13 +76,19 @@ struct SubscriptionModelCatalogCacheEntry {
 }
 
 impl SubscriptionModelCatalogCache {
-    pub(super) fn cached(&self) -> Option<Arc<SubscriptionModelCatalog>> {
-        self.entry.try_lock().ok()?.as_ref()?.catalog.get().cloned()
+    pub(super) fn cached(&self) -> Result<Option<Arc<SubscriptionModelCatalog>>, String> {
+        let entry = self
+            .entry
+            .try_lock()
+            .map_err(|_| "model catalog is changing; retry")?;
+        Ok(entry
+            .as_ref()
+            .and_then(|entry| entry.catalog.get().cloned()))
     }
 
     /// Nonblocking picker snapshot. Requests recheck the authenticated binding.
     pub(crate) fn efforts(&self, model: &str) -> Option<Vec<ReasoningEffort>> {
-        self.cached()?.efforts.get(model).cloned()
+        self.cached().ok()??.efforts.get(model).cloned()
     }
 
     async fn get_or_try_init<F, Fut>(
@@ -263,31 +269,23 @@ impl OpenAiSubscriptionAdapter {
 
     async fn validate_effort(
         &self,
-        binding: &auth::CredentialBinding,
         lookup: impl Future<Output = Result<Arc<SubscriptionModelCatalog>, LoopError>>,
     ) -> Result<(), LoopError> {
         let Some(effort) = self.reasoning_effort else {
             return Ok(());
         };
-        // Only catalog-specific choices require discovery before the first turn.
-        // Keep legacy levels usable when discovery is pending or unavailable.
-        let custom = matches!(effort, ReasoningEffort::Custom(_));
-        let catalog = if custom {
-            Some(
-                tokio::time::timeout(MODEL_CATALOG_AUTH_TIMEOUT, lookup)
-                    .await
-                    .map_err(|_| protocol("OpenAI model catalog lookup timed out"))??,
-            )
-        } else {
-            self.model_catalog
-                .entry
-                .lock()
-                .await
-                .as_ref()
-                .filter(|entry| &entry.binding == binding)
-                .and_then(|entry| entry.catalog.get().cloned())
+        // Check cold starts too. Only the three legacy levels can be sent
+        // without a catalog when discovery fails.
+        let result = tokio::time::timeout(MODEL_CATALOG_AUTH_TIMEOUT, lookup)
+            .await
+            .map_err(|_| protocol("OpenAI model catalog lookup timed out"))
+            .and_then(|catalog| catalog);
+        let catalog = match result {
+            Ok(catalog) => catalog,
+            Err(error) if matches!(effort, ReasoningEffort::Custom(_)) => return Err(error),
+            Err(_) => return Ok(()),
         };
-        if catalog.is_none_or(|catalog| catalog.supports_effort(&self.config.model, effort)) {
+        if catalog.supports_effort(&self.config.model, effort) {
             return Ok(());
         }
         Err(LoopError::Provider(format!(
@@ -401,11 +399,8 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
         }
         let resilience = subscription_resilience();
         if let Route::Proxy(proxy) = &self.route {
-            self.validate_effort(
-                &proxy.binding,
-                self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT),
-            )
-            .await?;
+            self.validate_effort(self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT))
+                .await?;
             let authentication_binding = binding_string(&proxy.binding);
             let authentication = Authentication::new(ProxyAuthenticationProvider {
                 inner: proxy.authentication.clone(),
@@ -435,10 +430,11 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
         let binding = credentials
             .binding()
             .map_err(|error| LoopError::Provider(error.to_string()))?;
-        self.validate_effort(
+        self.validate_effort(self.catalog_with_credentials(
+            &credentials,
             &binding,
-            self.catalog_with_credentials(&credentials, &binding, MODEL_CATALOG_AUTH_TIMEOUT),
-        )
+            MODEL_CATALOG_AUTH_TIMEOUT,
+        ))
         .await?;
         let authentication_binding = binding_string(&binding);
         let authentication = Authentication::new(OpenAiAuthenticationProvider {
@@ -2402,4 +2398,4 @@ mod image_tests;
 mod websocket_tests;
 
 #[cfg(test)]
-pub(super) mod catalog_tests;
+mod catalog_tests;

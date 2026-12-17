@@ -667,6 +667,8 @@ impl SelectableAdapter {
             ProviderKind::OpenAiSubscription => self
                 .openai_model_catalog
                 .cached()
+                .ok()
+                .flatten()
                 .is_some_and(|catalog| !catalog.supports_effort(model, effort)),
             _ => false,
         }
@@ -681,7 +683,7 @@ impl SelectableAdapter {
         let custom = matches!(effort, ReasoningEffort::Custom(_));
         let supported = if model.provider == ProviderKind::OpenAiSubscription {
             self.openai_model_catalog
-                .cached()
+                .cached()?
                 .map_or(!custom, |catalog| {
                     catalog.supports_effort(&model.model, effort)
                 })
@@ -3243,46 +3245,6 @@ mod tests {
         openai_models, openrouter_config_from_env, parse_context_window, rewrite_openrouter_media,
         stamp_context_window,
     };
-
-    #[tokio::test]
-    async fn subscription_effort_switches_validate_before_commit_and_repair_stale_resume() {
-        let (storage, cache, _dir) = crate::provider::chatgpt::catalog_tests::populated_catalog(
-            r#"{"models":[{"slug":"a","supported_reasoning_levels":[{"effort":"xhigh"}]},
-                          {"slug":"b","supported_reasoning_levels":[]}]}"#,
-        )
-        .await;
-        let provider = ProviderKind::OpenAiSubscription;
-        let xhigh = ReasoningEffort::from_id("xhigh").unwrap().unwrap();
-        let mut adapter =
-            SelectableAdapter::new_with_credentials(provider, "a", storage.clone()).unwrap();
-        adapter.openai_model_catalog = cache.clone();
-        assert_eq!(adapter.reasoning_efforts(), [xhigh]);
-        adapter.select_reasoning_effort(Some(xhigh)).unwrap();
-        assert!(adapter.select(ModelSelection::new(provider, "b")).is_err());
-        assert_eq!(adapter.selection().unwrap().model, "a");
-        assert_eq!(adapter.reasoning_effort().unwrap(), Some(xhigh));
-        adapter.select_reasoning_effort(None).unwrap();
-        adapter.select(ModelSelection::new(provider, "b")).unwrap();
-        assert!(adapter.reasoning_efforts().is_empty());
-
-        let mut stale =
-            SelectableAdapter::new_with_credentials_and_effort(provider, "b", storage, Some(xhigh))
-                .unwrap();
-        stale.openai_model_catalog = cache;
-        assert!(
-            stale
-                .start_session(SessionConfig::new("explicit"))
-                .await
-                .is_err()
-        );
-        assert_eq!(stale.reasoning_effort().unwrap(), Some(xhigh));
-        let resumed = stale.with_repair_inherited_effort(true);
-        resumed
-            .start_session(SessionConfig::new("resumed"))
-            .await
-            .unwrap();
-        assert_eq!(resumed.reasoning_effort().unwrap(), None);
-    }
 
     #[test]
     fn catalog_efforts_are_bounded_and_require_advertisement() {

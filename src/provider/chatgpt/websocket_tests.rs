@@ -792,13 +792,16 @@ async fn subscription_proxy_socket_carries_only_the_proxy_token() {
     .unwrap()
     .with_proxy(&endpoint, Authentication::bearer("proxy-token"))
     .unwrap();
-    // Its catalog is covered by catalog_tests; keep discovery off this socket.
-    let catalog = TcpListener::bind("127.0.0.1:0").unwrap();
+    let catalog = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     adapter.catalog_client.endpoint = format!("http://{}/models", catalog.local_addr().unwrap());
-    let mut session = adapter
-        .start_session(SessionConfig::new("session"))
-        .await
-        .unwrap();
+    let (session, ()) = tokio::join!(
+        adapter.start_session(SessionConfig::new("session")),
+        async {
+            let stream = super::catalog_tests::request(&catalog).await;
+            super::catalog_tests::respond(stream, "200 OK", r#"{"models":[{"slug":"gpt-5.4","supported_reasoning_levels":[{"effort":"high"}]}]}"#).await;
+        }
+    );
+    let mut session = session.unwrap();
     let mut turn = begin(&mut session, false).await;
     let output = finished(&mut turn, "first", "first answer").await;
     assert_continuations(&output, &session.authentication_binding);

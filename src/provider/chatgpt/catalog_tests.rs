@@ -76,23 +76,69 @@ pub(super) async fn discovered(session: &OpenAiSubscriptionSession) {
     assert_eq!(session.context_window.value.get(), Some(&272_000));
 }
 
-pub(in crate::provider) async fn populated_catalog(
-    body: &str,
-) -> (
-    crate::credentials::CredentialStorage,
-    SubscriptionModelCatalogCache,
-    tempfile::TempDir,
-) {
-    let (adapter, listener, directory) = adapter().await;
-    let (catalog, ()) = tokio::join!(adapter.model_catalog(), async {
-        respond(request(&listener).await, "200 OK", body).await;
-    });
-    catalog.unwrap();
-    (
-        adapter.config.credential_storage,
-        adapter.model_catalog,
-        directory,
-    )
+#[tokio::test]
+async fn effort_validation_on_cold_start_and_resume() {
+    use crate::provider::{ModelSelection, ProviderKind, SelectableAdapter, inference};
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let instances = inference::test_support::subscription_proxy(format!(
+        "http://{}/responses",
+        listener.local_addr().unwrap()
+    ));
+    let provider = ProviderKind::OpenAiSubscription;
+    let create = |effort| {
+        SelectableAdapter::new_with_credentials_and_effort(
+            provider,
+            "a",
+            Default::default(),
+            Some(effort),
+        )
+        .unwrap()
+        .with_inference(instances.clone())
+    };
+    let body = r#"{"models":[{"slug":"a","supported_reasoning_levels":[{"effort":"xhigh"}]},
+                          {"slug":"b","supported_reasoning_levels":[]}]}"#;
+    let reply = async |status: &str| respond(request(&listener).await, status, body).await;
+    let explicit = create(ReasoningEffort::High);
+    let (rejected, ()) = tokio::join!(
+        explicit.start_session(SessionConfig::new("explicit")),
+        reply("200 OK")
+    );
+    assert!(rejected.is_err());
+    assert_eq!(
+        explicit.reasoning_effort().unwrap(),
+        Some(ReasoningEffort::High)
+    );
+
+    let resumed = create(ReasoningEffort::High).with_repair_inherited_effort(true);
+    let (result, ()) = tokio::join!(
+        resumed.start_session(SessionConfig::new("resumed")),
+        reply("200 OK")
+    );
+    result.unwrap();
+    assert_eq!(resumed.reasoning_effort().unwrap(), None);
+    let xhigh = ReasoningEffort::from_id("xhigh").unwrap().unwrap();
+    assert_eq!(resumed.reasoning_efforts(), [xhigh]);
+    resumed.select_reasoning_effort(Some(xhigh)).unwrap();
+    assert!(resumed.select(ModelSelection::new(provider, "b")).is_err());
+    assert_eq!(resumed.selection().unwrap().model, "a");
+    assert_eq!(resumed.reasoning_effort().unwrap(), Some(xhigh));
+    resumed.select_reasoning_effort(None).unwrap();
+    resumed.select(ModelSelection::new(provider, "b")).unwrap();
+    assert!(resumed.reasoning_efforts().is_empty());
+
+    let saved = create(xhigh).with_repair_inherited_effort(true);
+    let (failed, ()) = tokio::join!(
+        saved.start_session(SessionConfig::new("failed")),
+        reply("503 Service Unavailable")
+    );
+    assert!(failed.is_err());
+    assert_eq!(saved.reasoning_effort().unwrap(), Some(xhigh));
+    let (retry, ()) = tokio::join!(
+        saved.start_session(SessionConfig::new("retry")),
+        reply("200 OK")
+    );
+    retry.unwrap();
+    assert_eq!(saved.reasoning_effort().unwrap(), Some(xhigh));
 }
 
 #[tokio::test]
