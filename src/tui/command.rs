@@ -15,6 +15,7 @@ enum Kind {
     Close,
     Model,
     Effort,
+    ExecutionMode,
     Agents,
     Login,
 
@@ -93,6 +94,16 @@ const LOCAL_COMMANDS: &[Spec] = &[
         kind: Kind::Effort,
     },
     Spec {
+        token: "/ultra",
+        description: "Toggle Ultra mode [on|off]",
+        kind: Kind::ExecutionMode,
+    },
+    Spec {
+        token: "/persistent",
+        description: "Toggle Persistent mode [on|off]",
+        kind: Kind::ExecutionMode,
+    },
+    Spec {
         token: "/agents",
         description: "Show the agent roster",
         kind: Kind::Agents,
@@ -119,6 +130,7 @@ pub enum Parsed<'a> {
     Close,
     Model { query: Option<&'a str> },
     Effort { value: Option<&'a str> },
+    ExecutionMode(&'static str, Option<&'a str>),
     Agents,
     Login { method_id: Option<&'a str> },
 
@@ -163,6 +175,9 @@ pub fn parse(input: &str, login_available: bool) -> Parsed<'_> {
         Kind::Close => Parsed::Close,
         Kind::Model => Parsed::Model { query: prompt },
         Kind::Effort => Parsed::Effort { value: prompt },
+        Kind::ExecutionMode => {
+            Parsed::ExecutionMode(spec.token.trim_start_matches('/'), prompt.map(str::trim))
+        }
         Kind::Agents if prompt.is_none() => Parsed::Agents,
         Kind::Agents => Parsed::Prompt(input),
         Kind::Login => Parsed::Login {
@@ -459,6 +474,8 @@ mod tests {
                 "/close",
                 "/model",
                 "/effort",
+                "/ultra",
+                "/persistent",
                 "/agents",
                 "/usage",
                 "/compact",

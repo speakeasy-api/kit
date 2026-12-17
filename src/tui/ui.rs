@@ -1034,6 +1034,11 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
                 Span::styled(app.reasoning_effort.clone(), theme::dim()),
             ],
         ));
+        for (&id, &enabled) in &app.execution_modes {
+            if enabled {
+                right.push(header_field(7, vec![Span::styled(id, theme::accent())]));
+            }
+        }
     }
     if let Some(usage) = app.usage {
         let mut spans = gauge_spans(usage.used, usage.size);
@@ -3089,16 +3094,21 @@ fn draw_start_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptView
     if app.session_setup.is_some() {
         return viewport;
     }
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled(app.provider.clone(), theme::accent()),
-            Span::styled("  ·  ", theme::dim()),
-            Span::styled(app.model.clone(), theme::text()),
-            Span::styled("  ·  ", theme::dim()),
-            Span::styled(format!("effort {}", app.reasoning_effort), theme::dim()),
-        ])),
-        metadata,
-    );
+    let mut spans = Vec::new();
+    for (&id, &enabled) in &app.execution_modes {
+        if enabled {
+            spans.push(Span::styled(id, theme::accent()));
+            spans.push(Span::styled("  ·  ", theme::dim()));
+        }
+    }
+    spans.extend([
+        Span::styled(app.provider.clone(), theme::accent()),
+        Span::styled("  ·  ", theme::dim()),
+        Span::styled(app.model.clone(), theme::text()),
+        Span::styled("  ·  ", theme::dim()),
+        Span::styled(format!("effort {}", app.reasoning_effort), theme::dim()),
+    ]);
+    frame.render_widget(Paragraph::new(Line::from(spans)), metadata);
     viewport
 }
 
@@ -5331,6 +5341,27 @@ mod tests {
             exhausted: true,
         }));
         assert!(render(&mut app, 80, 24).contains("Storage exhausted"));
+    }
+
+    #[test]
+    fn header_shows_only_active_execution_modes() {
+        let mut app = App::new(
+            PathBuf::from("/tmp"),
+            "openai".into(),
+            "gpt".into(),
+            String::new(),
+        );
+        app.execution_modes = [("ultra", true), ("persistent", false)].into();
+        let start = render(&mut app, 100, 24);
+        assert!(start.contains("ultra"), "{start}");
+        assert!(!start.contains("persistent"), "{start}");
+        app.blocks.push(Block::Agent("response".into()));
+        app.execution_modes.insert("persistent", true);
+        let compact = render(&mut app, 100, 24);
+        assert!(
+            compact.contains("ultra") && compact.contains("persistent"),
+            "{compact}"
+        );
     }
 
     #[test]

@@ -505,3 +505,87 @@ async fn proxy_catalog_refreshes_a_refused_token_once() {
     assert_eq!(catalog.visible_models(), ["gpt-5.4"]);
     assert_eq!(bearers, ["refused", "fresh"]);
 }
+
+#[tokio::test]
+async fn execution_modes_only_use_confirmed_model_capabilities() {
+    let (adapter, _listener, _directory) = adapter().await;
+    let both = crate::ExecutionModes {
+        ultra: true,
+        persistent: true,
+    };
+    let ultra = crate::ExecutionModes {
+        ultra: true,
+        persistent: false,
+    };
+    let persistent = crate::ExecutionModes {
+        ultra: false,
+        persistent: true,
+    };
+    for (modes, levels, preferred, expected) in [
+        (both, vec!["persistent", "max"], "max", Some("disabled")),
+        (persistent, vec!["disabled", "high"], "high", None),
+        (both, vec!["xhigh", "max", "high"], "high", Some("high")),
+        (ultra, vec!["xhigh", "max", "high"], "low", Some("max")),
+        (ultra, vec!["xhigh", "high"], "ultra", Some("xhigh")),
+        (ultra, vec!["high", "medium"], "max", Some("high")),
+        (ultra, vec!["persistent", "medium"], "persistent", None),
+    ] {
+        let levels: Vec<_> = levels
+            .into_iter()
+            .map(|id| serde_json::json!({"effort": id}))
+            .collect();
+        let catalog = parse_model_catalog(&serde_json::json!({"models":[{
+            "slug": "gpt-5.4",
+            "supported_reasoning_levels": levels,
+            "multi_agent_reasoning_effort": preferred,
+        }]}))
+        .unwrap();
+        let effort = adapter
+            .clone()
+            .with_execution_modes(modes)
+            .resolve_effort(async { Ok(Arc::new(catalog)) })
+            .await
+            .unwrap();
+        assert_eq!(effort.as_ref().map(ReasoningEffort::wire_id), expected);
+    }
+}
+
+#[tokio::test]
+async fn execution_modes_defer_to_explicit_effort_and_default_on_outage() {
+    let (adapter, _listener, _directory) = adapter().await;
+    assert_eq!(
+        adapter
+            .resolve_effort(async { panic!("default must skip lookup") })
+            .await
+            .unwrap(),
+        None
+    );
+    let mut adapter = adapter.with_execution_modes(crate::ExecutionModes {
+        ultra: true,
+        persistent: true,
+    });
+    assert_eq!(
+        adapter
+            .resolve_effort(async { Err(protocol("offline")) })
+            .await
+            .unwrap(),
+        None
+    );
+    let catalog = Arc::new(
+        parse_model_catalog(&serde_json::json!({"models":[{
+            "slug": "gpt-5.4",
+            "supported_reasoning_levels": [{"effort":"low"},{"effort":"persistent"}]
+        }]}))
+        .unwrap(),
+    );
+    adapter.reasoning_effort = Some(ReasoningEffort::Low);
+    assert_eq!(
+        adapter
+            .resolve_effort(async { Ok(catalog.clone()) })
+            .await
+            .unwrap(),
+        Some(ReasoningEffort::Low)
+    );
+    adapter.reasoning_effort = Some(ReasoningEffort::High);
+    assert!(adapter.resolve_effort(async { Ok(catalog) }).await.is_err());
+}

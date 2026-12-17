@@ -76,7 +76,9 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                 .stdin(Stdio::null())
                 .kill_on_drop(true);
             if let Some(id) = &session_id {
-                command.arg("--resume").arg(id);
+                command.arg("--resume").arg(id).arg("--persistent=false");
+            } else {
+                command.args(["--ultra", "--persistent"]);
             }
             let output = tokio::time::timeout(Duration::from_secs(30), command.output())
                 .await
@@ -110,7 +112,10 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
             .await
             .unwrap()
             .unwrap();
-        for body in bodies {
+        for (index, body) in bodies.into_iter().enumerate() {
+            let messages = body["messages"].to_string();
+            assert!(messages.contains("Ultra mode:"));
+            assert_eq!(messages.contains("Persistent mode:"), index == 0);
             let expected = if initial_effort == "default" {
                 serde_json::Value::Null
             } else {

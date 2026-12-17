@@ -241,6 +241,21 @@ Without an ID, `--resume` opens the same workspace-scoped, newest-first picker a
 
 If a dead process left a stale session lock, `--force` can accompany either form of `--resume`. With the picker, it applies only to the selected session and never takes over a lock held by a live process. Use it only with `--resume`; it is not a general overwrite option. See [session locks and recovery](tui-and-sessions.md#session-locks---resume-and---force).
 
+### Use Ultra and Persistent together or separately
+
+For a task with independent parts and a result to verify, start Kit with both modes:
+
+```sh
+kit tui --ultra --persistent
+```
+
+- **Ultra** asks the agent to delegate independent work in parallel, request independent review for consequential changes, and check the results before answering. Simple tasks can stay with the main agent.
+- **Persistent** lets Kit continue a truncated answer and check for unfinished work after using tools. Kit can start up to two extra follow-ups within 15 minutes of starting the prompt, including at most one post-work check. This limit does not interrupt running tools. Cancel the prompt to stop follow-ups.
+
+Both modes can increase usage. An explicit reasoning effort takes priority over mode hints. Otherwise Kit can use a subscription model’s advertised Persistent setting or preferred multi-agent effort, or request high reasoning on compatible Anthropic and Gemini models for Ultra. The same coordination and follow-up rules work with the provider default.
+
+Set top-level `ultra = true` or `persistent = true` in `~/.kit/config.toml` for new sessions. Both default to `false`. The `tui`, `prompt`, `acp`, and `serve` commands accept either flag, including `--ultra=false` and `--persistent=false` to override configuration. On resume, explicit flags override the corresponding saved settings for that launch. Saved settings take precedence over TOML. In the TUI, use `/ultra` and `/persistent` to toggle each mode or append `on` or `off`.
+
 ### One-shot automation with `kit prompt`
 
 Run one prompt and exit:
@@ -524,7 +539,7 @@ Kit retains up to 256 skill entries and 256 KiB of metadata per server. MCP skil
 
 ### Invoke a skill with a slash command
 
-In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/voice`, `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
+In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/voice`, `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
 
 Kit checks for skill catalog changes every five seconds in live sessions, including additions and removals in local path plugins. Polling reuses previously resolved Git plugin revisions rather than contacting their remotes on every interval. Invoke a skill or send a prompt to refresh mutable Git revisions; newly configured Git sources are resolved when discovered. To change the polling interval, set `skill_poll_interval_seconds` in `~/.kit/config.toml`:
 

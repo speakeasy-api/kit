@@ -379,6 +379,7 @@ impl LaunchContext {
 
 /// The combined `kit serve` command used by the TUI.
 #[cfg(any(test, feature = "tui"))]
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_command(
     root: &std::path::Path,
     model: &str,
@@ -387,6 +388,7 @@ pub(crate) fn serve_command(
     openrouter_api_key: Option<&crate::provider::OpenRouterApiKey>,
     session_id: &str,
     resume: bool,
+    execution_modes: crate::ExecutionModeOverrides,
 ) -> std::io::Result<Command> {
     let mut command = Command::new(std::env::current_exe()?);
     command
@@ -413,6 +415,12 @@ pub(crate) fn serve_command(
         )
         .arg("--session-id")
         .arg(session_id);
+    if let Some(value) = execution_modes.ultra {
+        command.arg(format!("--ultra={value}"));
+    }
+    if let Some(value) = execution_modes.persistent {
+        command.arg(format!("--persistent={value}"));
+    }
     if resume {
         command.arg("--resume");
     }
@@ -3075,6 +3083,11 @@ mod tests {
             );
             assert_eq!(&args[..3], ["acp", "--protocol-version", "2"]);
             assert_eq!(args.iter().any(|arg| arg == "--resume"), resume);
+            assert!(
+                !args
+                    .iter()
+                    .any(|arg| arg.starts_with("--ultra") || arg.starts_with("--persistent"))
+            );
             let command = serve_command(
                 root.path(),
                 "model",
@@ -3083,6 +3096,7 @@ mod tests {
                 None,
                 "session",
                 resume,
+                crate::ExecutionModeOverrides::default(),
             )
             .unwrap();
             let args = command
@@ -3125,7 +3139,7 @@ mod tests {
     }
 
     #[test]
-    fn tui_serve_command_forwards_resolved_reasoning_effort() {
+    fn tui_serve_command_forwards_resolved_reasoning_effort_and_modes() {
         let root = tempfile::tempdir().unwrap();
         let command = serve_command(
             root.path(),
@@ -3135,6 +3149,10 @@ mod tests {
             Some(&crate::provider::OpenRouterApiKey::new("tui-secret")),
             "session",
             true,
+            crate::ExecutionModeOverrides {
+                ultra: Some(true),
+                persistent: Some(false),
+            },
         )
         .unwrap();
         let args = command
@@ -3142,6 +3160,8 @@ mod tests {
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
             .collect::<Vec<_>>();
+        assert!(args.iter().any(|arg| arg == "--ultra=true"));
+        assert!(args.iter().any(|arg| arg == "--persistent=false"));
         assert!(
             args.windows(2)
                 .any(|pair| pair == ["--reasoning-effort", "medium"])

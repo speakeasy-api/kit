@@ -76,6 +76,8 @@ use crate::{
     runtime::{AcpDriverContext, AcpForkState, BackgroundJobs, DetachRegistration, Runtime},
 };
 
+const ULTRA_CONFIG_ID: &str = "ultra";
+const PERSISTENT_CONFIG_ID: &str = "persistent";
 pub(crate) const MODEL_CONFIG_ID: &str = "model";
 pub(crate) const REASONING_EFFORT_CONFIG_ID: &str = "reasoning_effort";
 const SESSION_LIST_PAGE_SIZE: usize = 100;
@@ -1987,9 +1989,13 @@ impl Server {
             .adapter
             .reasoning_effort()
             .map_err(|error| record_acp_runtime_failure(&session_id, "reasoning_effort", error))?;
+        let modes = driver
+            .adapter
+            .execution_modes()
+            .map_err(|error| record_acp_runtime_failure(&session_id, "execution_modes", error))?;
         let catalog = driver.adapter.model_catalog(&current).await;
         let config_options =
-            config_options_for(&driver.adapter, &current, reasoning_effort, &catalog);
+            config_options_for(&driver.adapter, &current, reasoning_effort, modes, &catalog);
         let model_fallback = driver.model_fallback.clone();
         let restored_context = usage::restored_context(
             &driver.canonical_transcript,
@@ -2675,6 +2681,9 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                             source_session_id: session_id.to_string(),
                             transcript,
                             selection: adapter.selection().map_err(AcpRuntimeError::Loop)?,
+                            execution_modes: adapter
+                                .execution_modes()
+                                .map_err(AcpRuntimeError::Loop)?,
                             reasoning_effort: adapter
                                 .reasoning_effort()
                                 .map_err(AcpRuntimeError::Loop)?,
@@ -2795,6 +2804,7 @@ fn config_options_for(
     adapter: &SelectableAdapter,
     current: &ModelSelection,
     reasoning_effort: Option<ReasoningEffort>,
+    modes: crate::ExecutionModes,
     catalog: &[ModelGroup],
 ) -> Vec<SessionConfigOption> {
     let groups = catalog
@@ -2825,6 +2835,17 @@ fn config_options_for(
     let effort_options = effort_choices(adapter.reasoning_efforts(), reasoning_effort)
         .map(|(value, name)| SessionConfigSelectOption::new(value, name))
         .collect();
+    let toggle = |id: &'static str, name: &'static str, enabled: bool| {
+        SessionConfigOption::select(
+            id,
+            name,
+            if enabled { "on" } else { "off" },
+            vec![
+                SessionConfigSelectOption::new("off", "Off"),
+                SessionConfigSelectOption::new("on", "On"),
+            ],
+        )
+    };
     vec![
         SessionConfigOption::select(MODEL_CONFIG_ID, "Model", current.id(), groups)
             .category(SessionConfigOptionCategory::Model),
@@ -2842,6 +2863,8 @@ fn config_options_for(
             )],
         )
         .category(SessionConfigOptionCategory::ThoughtLevel),
+        toggle(ULTRA_CONFIG_ID, "Ultra", modes.ultra),
+        toggle(PERSISTENT_CONFIG_ID, "Persistent", modes.persistent),
     ]
 }
 
@@ -2866,21 +2889,40 @@ async fn recheck_compacted_target(
     Ok(())
 }
 
+type ConfigCommit<'a> = Box<dyn FnOnce() -> Result<(), String> + Send + 'a>;
+
 async fn preflight_config<'a>(
     adapter: &'a SelectableAdapter,
     catalog: &[ModelGroup],
     config_id: &str,
     value: Option<String>,
     cancellation: &agentkit_core::TurnCancellation,
-) -> Result<
-    (
-        Option<ModelSelection>,
-        impl FnOnce() -> Result<(), String> + use<'a>,
-    ),
-    agent_client_protocol::Error,
-> {
+) -> Result<(Option<ModelSelection>, ConfigCommit<'a>), agent_client_protocol::Error> {
     let value = value.ok_or_else(|| model_switch::error("selection requires an id value"))?;
     let (target, effort) = match config_id {
+        ULTRA_CONFIG_ID | PERSISTENT_CONFIG_ID => {
+            let enabled = match value.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(model_switch::error("execution mode must be on or off")),
+            };
+            if cancellation.is_cancelled() {
+                return Err(model_switch::error("configuration change cancelled"));
+            }
+            let ultra = config_id == ULTRA_CONFIG_ID;
+            return Ok((
+                None,
+                Box::new(move || {
+                    let mut modes = adapter.execution_modes()?;
+                    if ultra {
+                        modes.ultra = enabled;
+                    } else {
+                        modes.persistent = enabled;
+                    }
+                    adapter.select_execution_modes(modes)
+                }),
+            ));
+        }
         MODEL_CONFIG_ID => {
             let model =
                 ModelSelection::from_id(&value).map_err(|error| model_switch::error(&error))?;
@@ -2912,7 +2954,7 @@ async fn preflight_config<'a>(
     if cancellation.is_cancelled() {
         return Err(model_switch::error("model change cancelled"));
     }
-    Ok((target, commit))
+    Ok((target, Box::new(commit)))
 }
 
 fn set_config(
@@ -2927,6 +2969,7 @@ fn set_config(
         adapter,
         &selection,
         reasoning_effort,
+        adapter.execution_modes().map_err(AcpRuntimeError::Loop)?,
         catalog,
     )))
 }
@@ -3222,6 +3265,7 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
     structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     cancellation: agentkit_core::TurnCancellation,
 ) -> Result<FinishReason, AcpRuntimeError> {
+    let mut continuations = crate::modes::Continuations::new();
     loop {
         let step = match driver.next_with_cancellation(cancellation.clone()).await {
             Ok(step) => step,
@@ -3252,6 +3296,15 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                 if let Some((tasks, background_jobs)) = structured
                     && settle_background_jobs(tasks, background_jobs).await?
                 {
+                    continue;
+                }
+                if answer_prompt
+                    && structured.is_none()
+                    && let Some(reminder) = continuations.next(&result)
+                {
+                    driver
+                        .commit_input(vec![reminder], cancellation.clone())
+                        .map_err(|error| record_acp_loop_failure(session_id, &error))?;
                     continue;
                 }
                 return Ok(result.finish_reason);
@@ -7844,7 +7897,7 @@ pub(super) mod tests {
 
         assert_eq!(adapter.selection().unwrap().model, "gpt-5.4-mini");
         assert_eq!(adapter.reasoning_effort().unwrap(), None);
-        assert_eq!(response.config_options.len(), 2);
+        assert_eq!(response.config_options.len(), 4);
     }
 
     #[tokio::test]
@@ -8020,7 +8073,7 @@ pub(super) mod tests {
             adapter.reasoning_effort().unwrap(),
             Some(ReasoningEffort::High)
         );
-        assert_eq!(response.config_options.len(), 2);
+        assert_eq!(response.config_options.len(), 4);
         let options = serde_json::to_value(response.config_options).unwrap();
         assert_eq!(options[1]["id"], REASONING_EFFORT_CONFIG_ID);
         assert_eq!(options[1]["category"], "thought_level");
@@ -9077,6 +9130,14 @@ pub(super) mod tests {
 
                 let source = connection
                     .send_request(NewSessionRequest::new(root.path().to_path_buf()))
+                    .block_task()
+                    .await?;
+                connection
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        source.session_id.clone(),
+                        ULTRA_CONFIG_ID,
+                        "on",
+                    ))
                     .block_task()
                     .await?;
                 let configured = connection

@@ -498,6 +498,10 @@ pub enum Action {
         save_defaults: bool,
     },
     ConfirmModelSwitch(crate::protocols::acp::model_switch::Decision),
+    SelectExecutionMode {
+        id: &'static str,
+        enabled: bool,
+    },
     SelectEffort {
         effort: String,
         save_defaults: bool,
@@ -881,6 +885,7 @@ pub struct App {
     pub model_switch: Option<ModelSwitch>,
     next_model_switch: u64,
     pub reasoning_effort: String,
+    pub execution_modes: std::collections::BTreeMap<&'static str, bool>,
     pub effort_choices: Vec<EffortChoice>,
     pub effort_dialog: Option<EffortDialog>,
     pub session_choices: Vec<crate::session::CatalogEntry>,
@@ -1191,6 +1196,7 @@ impl App {
             model_switch: None,
             next_model_switch: 0,
             reasoning_effort: "default".into(),
+            execution_modes: Default::default(),
             effort_choices: Vec::new(),
             effort_dialog: None,
             session_choices: Vec::new(),
@@ -4749,6 +4755,22 @@ impl App {
                             self.open_model_dialog();
                         }
                         Action::None
+                    }
+                    Parsed::ExecutionMode(id, value) => {
+                        let Some(&current) = self.execution_modes.get(id) else {
+                            self.toast(format!("{id} mode is not available"));
+                            return Action::None;
+                        };
+                        let enabled = match value {
+                            None => !current,
+                            Some("on") => true,
+                            Some("off") => false,
+                            Some(_) => {
+                                self.toast(format!("usage: /{id} [on|off]"));
+                                return Action::None;
+                            }
+                        };
+                        Action::SelectExecutionMode { id, enabled }
                     }
                     Parsed::Effort { value: Some(value) } => {
                         if self.effort_choices.iter().any(|choice| choice.id == value) {
@@ -9297,6 +9319,35 @@ mod tests {
                 Some(super::SessionRename::Editing(actual)) if actual == &input
             ));
         }
+    }
+
+    #[test]
+    fn execution_mode_commands_use_only_advertised_state() {
+        for (input, expected) in [
+            ("/ultra", Some(("ultra", false))),
+            ("/ultra on", Some(("ultra", true))),
+            ("/persistent", Some(("persistent", true))),
+            ("/persistent off ", Some(("persistent", false))),
+            ("/persistent maybe", None),
+        ] {
+            let mut app = app();
+            app.execution_modes = [("ultra", true), ("persistent", false)].into();
+            app.editor.insert_str(input);
+            let selection = match app.handle_key(press(KeyCode::Enter)) {
+                Action::SelectExecutionMode { id, enabled } => Some((id, enabled)),
+                Action::None => None,
+                _ => panic!("unexpected action for {input}"),
+            };
+            assert_eq!(selection, expected);
+            assert!(app.execution_modes["ultra"]);
+            assert!(!app.execution_modes["persistent"]);
+        }
+        let mut app = app();
+        app.editor.insert_str("/ultra");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
     }
 
     #[test]

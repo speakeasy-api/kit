@@ -268,6 +268,7 @@ impl ReasoningEffort {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SessionSelection {
+    execution_modes: crate::ExecutionModes,
     model: ModelSelection,
     reasoning_effort: Option<ReasoningEffort>,
     revision: u64,
@@ -339,6 +340,7 @@ impl SelectableAdapter {
         Ok(Self {
             session_observer: None,
             selection: Arc::new(Mutex::new(SessionSelection {
+                execution_modes: Default::default(),
                 model: selection,
                 reasoning_effort,
                 revision: 0,
@@ -384,6 +386,7 @@ impl SelectableAdapter {
         persist_initial: bool,
     ) -> Result<Self, String> {
         if persist_initial {
+            observer.set_execution_modes(self.execution_modes()?)?;
             observer.set_reasoning_effort(self.reasoning_effort()?)?;
             observer.set_model(&self.selection()?.id())?;
         }
@@ -400,6 +403,28 @@ impl SelectableAdapter {
         self.session_observer
             .as_ref()
             .map_or(Ok(()), |observer| observer.checkpoint())
+    }
+
+    pub fn execution_modes(&self) -> Result<crate::ExecutionModes, String> {
+        Ok(self.selection_snapshot()?.execution_modes)
+    }
+
+    pub fn select_execution_modes(&self, modes: crate::ExecutionModes) -> Result<(), String> {
+        let mut current = self
+            .selection
+            .lock()
+            .map_err(|_| "session selection lock is poisoned")?;
+        if current.execution_modes == modes {
+            return Ok(());
+        }
+        // Same selection -> transcript lock order as commit_selection. No
+        // fallible work between persistence and publishing the new revision.
+        if let Some(observer) = &self.session_observer {
+            observer.set_execution_modes(modes)?;
+        }
+        current.execution_modes = modes;
+        current.revision = current.revision.wrapping_add(1);
+        Ok(())
     }
 
     pub fn selection(&self) -> Result<ModelSelection, String> {
@@ -419,6 +444,10 @@ impl SelectableAdapter {
             .map_err(|_| "session selection lock is poisoned".to_string())?
             .clone();
         let revision = selected.revision;
+        let selected = SessionSelection {
+            execution_modes: Default::default(),
+            ..selected
+        };
         Ok((
             Self {
                 session_observer: None,
@@ -787,6 +816,7 @@ impl SelectableAdapter {
             }
         }
         *current = SessionSelection {
+            execution_modes: before.execution_modes,
             model: target.unwrap_or(before.model),
             reasoning_effort: effort,
             revision: before.revision.wrapping_add(1),
@@ -883,7 +913,7 @@ impl ModelAdapter for SelectableAdapter {
             &self.inference,
         )
         .map_err(LoopError::InvalidState)?
-        .start_session(config.clone())
+        .start_session_with_modes(config.clone(), active.execution_modes)
         .await
         {
             Ok(inner) => inner,
@@ -906,7 +936,7 @@ impl ModelAdapter for SelectableAdapter {
                     &self.inference,
                 )
                 .map_err(LoopError::InvalidState)?
-                .start_session(config.clone())
+                .start_session_with_modes(config.clone(), active.execution_modes)
                 .await
                 .map_err(|_| error)?;
                 if let Ok(mut guard) = self.selection.lock()
@@ -1012,7 +1042,6 @@ fn apply_model_system_prompt(
 }
 
 fn expose_background_call_ids(request: &mut TurnRequest) {
-    const DETACHED: &str = "is now running in the background";
     for item in &mut request.transcript {
         for part in &mut item.parts {
             let Part::ToolResult(result) = part else {
@@ -1021,7 +1050,7 @@ fn expose_background_call_ids(request: &mut TurnRequest) {
             let ToolOutput::Text(text) = &mut result.output else {
                 continue;
             };
-            if text.contains(DETACHED) {
+            if text.contains(crate::modes::BACKGROUND_NOTICE) {
                 *text = format!(
                     "Tool call ID: {} is running in the background.\nNo independent work left? STOP.",
                     result.call_id
@@ -1079,16 +1108,18 @@ impl ModelSession for SelectableSession {
                 &self.inference,
             )
             .map_err(LoopError::InvalidState)?
-            .start_session(self.config.clone())
+            .start_session_with_modes(self.config.clone(), selected.execution_modes)
             .await;
             self.replace_active(selected, replacement)?;
         }
         request
             .transcript
             .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
+        let follow_up = self.active.execution_modes.apply(&mut request);
         expose_background_call_ids(&mut request);
         let inner = self.inner.begin_turn(request, cancellation).await?;
         Ok(SelectableTurn {
+            follow_up,
             inner,
             model: self.active.model.id(),
         })
@@ -1105,6 +1136,7 @@ impl ModelSession for SelectableSession {
 
 /// Records which model produced each usage, since the selection can later change.
 pub struct SelectableTurn {
+    follow_up: crate::modes::FollowUp,
     inner: KitTurn,
     model: String,
 }
@@ -1120,6 +1152,7 @@ impl ModelTurn for SelectableTurn {
         cancellation: Option<TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         let mut event = self.inner.next_event(cancellation).await?;
+        self.follow_up.stamp(&mut event);
         stamp_usage_model(&mut event, &self.model);
         Ok(event)
     }
@@ -1594,8 +1627,31 @@ impl ModelAdapter for KitAdapter {
     type Session = KitSession;
 
     async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
+        self.start_session_with_modes(config, Default::default())
+            .await
+    }
+
+    fn provider_name(&self) -> Option<&str> {
+        Some(match self {
+            Self::OpenAiSubscription(_) => "openai-subscription",
+            Self::OpenRouter(_) => "openrouter",
+            Self::Speakeasy(adapter) => adapter.provider.name.as_str(),
+            Self::Anthropic(_) => "anthropic",
+            Self::Gemini(_) => "gemini",
+        })
+    }
+}
+
+impl KitAdapter {
+    async fn start_session_with_modes(
+        &self,
+        config: SessionConfig,
+        modes: crate::ExecutionModes,
+    ) -> Result<KitSession, LoopError> {
         match self {
             Self::OpenAiSubscription(adapter) => adapter
+                .clone()
+                .with_execution_modes(modes)
                 .start_session(config)
                 .await
                 .map(KitSession::OpenAiSubscription),
@@ -1628,9 +1684,10 @@ impl ModelAdapter for KitAdapter {
                 let metadata = resolved.as_ref();
                 let context_window =
                     metadata.and_then(super::anthropic_catalog::Model::context_window);
-                let provider_config =
-                    anthropic_config((*adapter.config).clone(), adapter.effort, metadata)
-                        .map_err(LoopError::InvalidState)?;
+                let provider_config = mode_config(modes, adapter.effort, |effort| {
+                    anthropic_config((*adapter.config).clone(), effort, metadata)
+                })
+                .map_err(LoopError::InvalidState)?;
                 let inner = AnthropicAdapter::new(provider_config)
                     .map_err(|error| LoopError::InvalidState(error.to_string()))?
                     .with_resilience(crate::request_budget::RequestBudget::current().resilience());
@@ -1661,12 +1718,14 @@ impl ModelAdapter for KitAdapter {
                     metadata.and_then(super::gemini_catalog::Model::context_window);
                 let cached_non_thinking =
                     is_gemini_thinking_vetoed(&adapter.non_thinking, &adapter.config.model);
-                let provider_config = gemini_config(
-                    (*adapter.config).clone(),
-                    adapter.effort,
-                    metadata,
-                    cached_non_thinking,
-                )
+                let provider_config = mode_config(modes, adapter.effort, |effort| {
+                    gemini_config(
+                        (*adapter.config).clone(),
+                        effort,
+                        metadata,
+                        cached_non_thinking,
+                    )
+                })
                 .map_err(LoopError::InvalidState)?;
                 // Gemini counts transport bytes as well as decoded events.
                 let client = reqwest::Client::builder()
@@ -1704,16 +1763,22 @@ impl ModelAdapter for KitAdapter {
             }
         }
     }
+}
 
-    fn provider_name(&self) -> Option<&str> {
-        Some(match self {
-            Self::OpenAiSubscription(_) => "openai-subscription",
-            Self::OpenRouter(_) => "openrouter",
-            Self::Speakeasy(adapter) => adapter.provider.name.as_str(),
-            Self::Anthropic(_) => "anthropic",
-            Self::Gemini(_) => "gemini",
-        })
+// Only providers with capability-aware configuration opt in. A mode hint
+// may fall back, whereas an explicit effort must still report rejection.
+fn mode_config<T>(
+    modes: crate::ExecutionModes,
+    explicit: Option<ReasoningEffort>,
+    configure: impl Fn(Option<ReasoningEffort>) -> Result<T, String>,
+) -> Result<T, String> {
+    if modes.ultra
+        && explicit.is_none()
+        && let Ok(config) = configure(Some(ReasoningEffort::High))
+    {
+        return Ok(config);
     }
+    configure(explicit)
 }
 
 pub enum KitSession {
@@ -2954,7 +3019,19 @@ mod tests {
             "id":"completely-custom", "max_input_tokens":77777,"max_tokens":2048,
             "capabilities":{"thinking":{"supported":true,"types":{"enabled":{"supported":true}}}}
         })).unwrap();
-        let manual = anthropic_config(config(), Some(ReasoningEffort::High), Some(&model)).unwrap();
+        let modes = crate::ExecutionModes {
+            ultra: true,
+            persistent: true,
+        };
+        let fallback = super::mode_config(modes, None, |effort| {
+            anthropic_config(config(), effort, None)
+        })
+        .unwrap();
+        assert!(fallback.thinking.is_none());
+        let manual = super::mode_config(modes, None, |effort| {
+            anthropic_config(config(), effort, Some(&model))
+        })
+        .unwrap();
         assert_eq!(manual.max_tokens, 2048);
         assert!(matches!(
             manual.thinking,
@@ -3090,6 +3167,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(high_25.thinking, Some(GeminiThinkingConfig::budget(8192)));
+        let modes = crate::ExecutionModes {
+            ultra: true,
+            persistent: false,
+        };
+        let configure = |effort| gemini_config(base_25.clone(), effort, Some(&model), false);
+        assert_eq!(
+            super::mode_config(modes, None, configure).unwrap().thinking,
+            high_25.thinking
+        );
+        assert_eq!(
+            super::mode_config(modes, Some(ReasoningEffort::Low), configure)
+                .unwrap()
+                .thinking,
+            Some(GeminiThinkingConfig::budget(1024))
+        );
 
         // Gemini 3+ maps explicit effort to thinking levels, rejecting medium on gemini-3-pro.
         let base_3_pro = GeminiConfig::new("test", "gemini-3-pro-preview").unwrap();
@@ -3528,7 +3620,16 @@ mod tests {
         let adapter = adapter
             .with_session_observer(opened.observer, false)
             .unwrap();
+        let modes = crate::ExecutionModes {
+            persistent: true,
+            ultra: true,
+        };
+        adapter.select_execution_modes(modes).unwrap();
         let (snapshot, revision) = adapter.compaction_snapshot().unwrap();
+        assert_eq!(
+            snapshot.execution_modes().unwrap(),
+            crate::ExecutionModes::default()
+        );
         assert_eq!(revision, adapter.selection_revision().unwrap());
         adapter
             .select(ModelSelection::new(
@@ -3538,6 +3639,7 @@ mod tests {
             .unwrap();
         adapter.select_reasoning_effort(None).unwrap();
         assert_ne!(revision, adapter.selection_revision().unwrap());
+        assert_eq!(adapter.execution_modes().unwrap(), modes);
         assert_eq!(snapshot.selection().unwrap().model, "first/model");
         assert_eq!(
             snapshot.reasoning_effort().unwrap(),
@@ -3563,6 +3665,8 @@ mod tests {
             panic!("poison selection");
         })
         .join();
+        assert!(adapter.execution_modes().is_err());
+        assert!(adapter.select_execution_modes(Default::default()).is_err());
         assert!(adapter.compaction_snapshot().is_err());
         assert!(adapter.selection_revision().is_err());
     }
@@ -3589,6 +3693,14 @@ mod tests {
         .unwrap();
         let before = adapter.selection.lock().unwrap().clone();
         let pending = opened.observer.prepare_creation().unwrap();
+        assert!(
+            adapter
+                .select_execution_modes(crate::ExecutionModes {
+                    persistent: true,
+                    ultra: true
+                })
+                .is_err()
+        );
         assert!(adapter.select_reasoning_effort(None).is_err());
         assert_eq!(*adapter.selection.lock().unwrap(), before);
         pending.commit();
@@ -3713,6 +3825,14 @@ mod tests {
             metadata: MetadataMap::new(),
         };
 
+        let modes = crate::ExecutionModes {
+            persistent: true,
+            ultra: false,
+        };
+        assert!(matches!(
+            modes.apply(&mut request.clone()),
+            crate::modes::FollowUp::TruncationOnly
+        ));
         expose_background_call_ids(&mut request);
 
         let Part::ToolResult(result) = &request.transcript[0].parts[0] else {
@@ -4096,6 +4216,7 @@ mod tests {
 
     fn selectable_session(active: ModelSelection, inner: KitSession) -> SelectableSession {
         let active = SessionSelection {
+            execution_modes: Default::default(),
             model: active,
             reasoning_effort: None,
             revision: 0,
@@ -4220,6 +4341,7 @@ mod tests {
         session
             .replace_active(
                 SessionSelection {
+                    execution_modes: Default::default(),
                     model: selected.clone(),
                     reasoning_effort: Some(ReasoningEffort::High),
                     revision: 1,
@@ -4243,6 +4365,7 @@ mod tests {
             session
                 .replace_active(
                     SessionSelection {
+                        execution_modes: Default::default(),
                         model: selected,
                         reasoning_effort: None,
                         revision: 1,

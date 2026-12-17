@@ -300,3 +300,71 @@ async fn persistent_cancellation_emits_cancelled_turn_before_session_end() {
     assert_eq!(terminal[1]["session"], terminal[2]["session"]);
     assert_eq!(events.events("model.request.before").len(), 1);
 }
+
+// Simulate a provider that truncates the first response, then resumes it.
+#[derive(Clone)]
+struct TruncatingModel(crate::ExecutionModes);
+
+#[async_trait]
+impl ModelAdapter for TruncatingModel {
+    type Session = Self;
+    async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+        Ok(self.clone())
+    }
+}
+
+#[async_trait]
+impl ModelSession for TruncatingModel {
+    type Turn = Turn;
+    async fn begin_turn(
+        &mut self,
+        mut request: TurnRequest,
+        _: Option<TurnCancellation>,
+    ) -> Result<Turn, LoopError> {
+        let (reason, text) = match request.transcript.last().unwrap().kind {
+            ItemKind::User => (FinishReason::MaxTokens, "part"),
+            ItemKind::Notification => (FinishReason::Completed, " two"),
+            _ => panic!("unexpected prompt"),
+        };
+        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+            model: None,
+            response_id: None,
+            finish_reason: reason,
+            output_items: vec![Item::text(ItemKind::Assistant, text)],
+            usage: None,
+            metadata: MetadataMap::new(),
+        }));
+        self.0.apply(&mut request).stamp(&mut event);
+        Ok(Turn(event.into_iter().collect()))
+    }
+}
+
+#[tokio::test]
+async fn persistent_continues_truncation_without_fabricating_user_input() {
+    for persistent in [false, true] {
+        let mut driver = Agent::builder()
+            .model(TruncatingModel(crate::ExecutionModes {
+                ultra: true,
+                persistent,
+            }))
+            .input(vec![Item::text(ItemKind::User, "task")])
+            .build()
+            .unwrap()
+            .start(SessionConfig::new("truncated"))
+            .await
+            .unwrap();
+        assert_eq!(
+            drive_with_tasks(&mut driver, None, None).await.unwrap(),
+            if persistent { "part two" } else { "part" }
+        );
+        let transcript = driver.snapshot().transcript;
+        assert_eq!(
+            transcript
+                .iter()
+                .filter(|item| item.kind == ItemKind::User)
+                .count(),
+            1
+        );
+        assert!(!transcript.iter().any(|item| item.kind == ItemKind::System));
+    }
+}

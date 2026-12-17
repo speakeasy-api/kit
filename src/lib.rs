@@ -32,6 +32,7 @@ mod file_search;
 mod filesystem;
 pub mod gateway;
 mod managed_files;
+mod modes;
 mod oauth;
 pub mod plugins;
 pub(crate) mod process_tree;
@@ -62,5 +63,6 @@ mod voice;
 pub use acp_child::{
     AcpHarnessProfile, AcpHarnesses, AcpPermissionPolicy, BUILTIN_HARNESS, SubagentHarnessPolicy,
 };
+pub use modes::{ExecutionModeOverrides, ExecutionModes};
 pub use provider::{ProviderKind, ReasoningEffort};
 pub use runtime::Runtime;

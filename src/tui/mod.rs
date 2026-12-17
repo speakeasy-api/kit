@@ -995,6 +995,7 @@ fn agent_command_for_launch(
     resume: bool,
     force: bool,
     model_override: bool,
+    execution_modes: crate::ExecutionModeOverrides,
 ) -> std::io::Result<tokio::process::Command> {
     let mut command = crate::acp_child::serve_command(
         root,
@@ -1004,6 +1005,7 @@ fn agent_command_for_launch(
         openrouter_api_key,
         session_id,
         resume,
+        execution_modes,
     )?;
     if let Some(address) = a2a {
         command.arg("--a2a").arg(address);
@@ -1396,6 +1398,7 @@ fn effort_state(options: Option<&[SessionConfigOption]>) -> Option<(String, Vec<
 struct ActiveSessionConfig {
     model: String,
     reasoning_effort: Option<String>,
+    execution_modes: std::collections::BTreeMap<&'static str, bool>,
 }
 
 fn active_session_config(app: &App) -> ActiveSessionConfig {
@@ -1408,6 +1411,7 @@ fn active_session_config(app: &App) -> ActiveSessionConfig {
                 || format!("{}:{}", app.provider, app.model),
                 |choice| choice.id.clone(),
             ),
+        execution_modes: app.execution_modes.clone(),
         reasoning_effort: (!app.effort_choices.is_empty()).then(|| app.reasoning_effort.clone()),
     }
 }
@@ -1422,8 +1426,20 @@ fn current_config_value(options: &[SessionConfigOption], config_id: &str) -> Opt
         })
 }
 
+fn execution_mode_state(options: &[SessionConfigOption], id: &str) -> Option<bool> {
+    match current_config_value(options, id).as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
 fn active_config_matches(active: &ActiveSessionConfig, options: &[SessionConfigOption]) -> bool {
     current_config_value(options, MODEL_CONFIG_ID).as_deref() == Some(active.model.as_str())
+        && active
+            .execution_modes
+            .iter()
+            .all(|(id, enabled)| execution_mode_state(options, id) == Some(*enabled))
         && active.reasoning_effort.as_deref().is_none_or(|effort| {
             current_config_value(options, REASONING_EFFORT_CONFIG_ID).as_deref() == Some(effort)
         })
@@ -1463,6 +1479,10 @@ fn refresh_config_state(app: &mut App, options: Option<&[SessionConfigOption]>) 
             .map(|group| group.group_id.to_string())
             .collect()
     }));
+    app.execution_modes = ["ultra", "persistent"]
+        .into_iter()
+        .filter_map(|id| execution_mode_state(options?, id).map(|enabled| (id, enabled)))
+        .collect();
     if let Some((current, choices)) = effort_state(options) {
         app.set_effort(current, choices);
     } else {
@@ -1584,6 +1604,45 @@ pub async fn run_with_reasoning_effort_and_openrouter_key(
     model_override: bool,
     stop: &mut Stop,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    run_with_execution_modes(
+        root,
+        model,
+        provider,
+        reasoning_effort,
+        a2a,
+        mcp_config,
+        credential_storage,
+        telemetry,
+        openrouter_api_key,
+        resume,
+        force,
+        voice_enabled,
+        model_override,
+        stop,
+        crate::ExecutionModeOverrides::default(),
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_execution_modes(
+    root: &Path,
+    model: &str,
+    provider: crate::ProviderKind,
+    reasoning_effort: Option<crate::ReasoningEffort>,
+    a2a: Option<&str>,
+    mcp_config: Option<&Path>,
+    credential_storage: &CredentialStorage,
+    telemetry: &crate::telemetry::Settings,
+    openrouter_api_key: Option<&crate::provider::OpenRouterApiKey>,
+    resume: Option<&str>,
+    force: bool,
+    voice_enabled: bool,
+    model_override: bool,
+    stop: &mut Stop,
+    execution_modes: crate::ExecutionModeOverrides,
+) -> Result<(), Box<dyn std::error::Error>> {
     run_client(
         root,
         model,
@@ -1600,6 +1659,7 @@ pub async fn run_with_reasoning_effort_and_openrouter_key(
         model_override,
         stop,
         None,
+        execution_modes,
     )
     .await
 }
@@ -1666,6 +1726,7 @@ pub async fn run_remote(
         false,
         stop,
         Some(remote),
+        crate::ExecutionModeOverrides::default(),
     )
     .await
 }
@@ -1688,6 +1749,7 @@ async fn run_client(
     model_override: bool,
     stop: &mut Stop,
     remote: Option<&crate::gateway::Remote>,
+    execution_modes: crate::ExecutionModeOverrides,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Local agents fix themselves to a canonical root. Remote paths belong to
     // the gateway host and must never be resolved against the client filesystem.
@@ -1746,6 +1808,7 @@ async fn run_client(
                 resume_session_id.is_some(),
                 force,
                 model_override,
+                execution_modes,
             )?
         };
         let child_mcp_config = mcp_config.clone();
@@ -2784,6 +2847,30 @@ async fn run_client(
                                         switch_tx.clone(),
                                     );
                                 }
+                                Action::SelectExecutionMode { id, enabled } => {
+                                    let value = if enabled { "on" } else { "off" };
+                                    let response = connection
+                                        .send_request(SetSessionConfigOptionRequest::new(
+                                            session_id.clone(), id, value,
+                                        ))
+                                        .block_task()
+                                        .await;
+                                    if is_remote && !route_generation_matches(&transition_session, action_generation) {
+                                        app.toast("Configuration outcome unknown; recovered snapshot will be authoritative");
+                                        continue;
+                                    }
+                                    match response {
+                                        Ok(response) => {
+                                            refresh_config_state(&mut app, Some(&response.config_options));
+                                            if app.execution_modes.get(id) == Some(&enabled) {
+                                                app.note(format!("{id} mode {value}"));
+                                            } else {
+                                                app.note(format!("agent did not confirm {id} mode {value}"));
+                                            }
+                                        }
+                                        Err(error) => app.note(format!("{id} mode change failed: {}", error.message)),
+                                    }
+                                }
                                 Action::SelectEffort { effort, save_defaults } => {
                                     let response = connection
                                         .send_request(SetSessionConfigOptionRequest::new(
@@ -3599,6 +3686,7 @@ fn recovery_mutation(action: &Action) -> bool {
             | Action::SelectModel { .. }
             | Action::ConfirmModelSwitch(_)
             | Action::SelectEffort { .. }
+            | Action::SelectExecutionMode { .. }
             | Action::Cancel
             | Action::DetachCompose(_)
             | Action::CancelBackground(_)
@@ -5081,6 +5169,7 @@ mod tests {
             true,
             false,
             false,
+            crate::ExecutionModeOverrides::default(),
         )
         .unwrap();
         let resumed_args = command_args(&resumed);
@@ -5124,6 +5213,7 @@ mod tests {
             false,
             false,
             true,
+            crate::ExecutionModeOverrides::default(),
         )
         .unwrap();
         let new_args = command_args(&new_session);
@@ -8438,6 +8528,39 @@ a = [still text]
             .unwrap();
         server.abort();
         let _ = server.await;
+    }
+
+    #[test]
+    fn advertised_execution_modes_replace_previous_session_state() {
+        let mut app = App::new(
+            PathBuf::from("."),
+            "openrouter".into(),
+            "test".into(),
+            String::new(),
+        );
+        let toggle = |id: &'static str, value: &'static str| {
+            SessionConfigOption::select(
+                id,
+                id,
+                value,
+                vec![
+                    SessionConfigSelectOption::new("off", "Off"),
+                    SessionConfigSelectOption::new("on", "On"),
+                ],
+            )
+        };
+        refresh_config_state(
+            &mut app,
+            Some(&[toggle("ultra", "on"), toggle("persistent", "off")]),
+        );
+        assert_eq!(
+            app.execution_modes,
+            [("ultra", true), ("persistent", false)].into()
+        );
+        refresh_config_state(&mut app, Some(&[toggle("persistent", "on")]));
+        assert_eq!(app.execution_modes, [("persistent", true)].into());
+        refresh_config_state(&mut app, None);
+        assert!(app.execution_modes.is_empty());
     }
 
     #[test]

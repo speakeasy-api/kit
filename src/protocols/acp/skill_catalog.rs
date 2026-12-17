@@ -21,6 +21,8 @@ fn command_name(name: &str) -> bool {
                 | "close"
                 | "model"
                 | "effort"
+                | "ultra"
+                | "persistent"
                 | "agents"
                 | "login"
                 | "usage"
