@@ -2527,7 +2527,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                                         .map_err(|error| model_switch::error(&error))?,
                                     cancellation.generation(),
                                 ),
-                                target_selection,
+                                target_selection.clone(),
                                 &catalog,
                                 driver.snapshot().transcript,
                                 request
@@ -2585,6 +2585,13 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                                         "compaction did not complete; model unchanged",
                                     ));
                                 }
+                                recheck_compacted_target(
+                                    &adapter,
+                                    &catalog,
+                                    &target_selection,
+                                    &cancellation,
+                                )
+                                .await?;
                             }
                         }
                         if cancellation.is_cancelled() {
@@ -2836,6 +2843,27 @@ fn config_options_for(
         )
         .category(SessionConfigOptionCategory::ThoughtLevel),
     ]
+}
+
+// Compaction may outlive a login change. Recheck the target under the
+// current credentials, then use the original revision-guarded commit.
+async fn recheck_compacted_target(
+    adapter: &SelectableAdapter,
+    catalog: &[ModelGroup],
+    target: &ModelSelection,
+    cancellation: &agentkit_core::TurnCancellation,
+) -> Result<(), agent_client_protocol::Error> {
+    if target.provider == crate::ProviderKind::OpenAiSubscription {
+        let (_, _verified) = preflight_config(
+            adapter,
+            catalog,
+            MODEL_CONFIG_ID,
+            Some(target.id()),
+            cancellation,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 async fn preflight_config<'a>(
@@ -7911,6 +7939,23 @@ pub(super) mod tests {
         assert_eq!(native.reasoning_effort().unwrap(), None);
         commit().unwrap();
         assert_eq!(proxy.reasoning_effort().unwrap(), high);
+
+        let target = proxy.selection().unwrap();
+        let models = [ModelGroup {
+            provider: target.provider,
+            models: vec![target.model.clone()],
+            context_windows: Default::default(),
+        }];
+        let cancellation = CancellationController::new().handle().checkpoint();
+        recheck_compacted_target(&proxy, &models, &target, &cancellation)
+            .await
+            .unwrap();
+        assert!(
+            recheck_compacted_target(&native, &models, &target, &cancellation)
+                .await
+                .is_err()
+        );
+        assert_eq!(native.selection_revision().unwrap(), 1);
     }
 
     #[tokio::test]

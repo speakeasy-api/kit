@@ -305,6 +305,24 @@ mod model_persistence {
         driver.adapter.selection().unwrap().model
     }
 
+    #[test]
+    fn automatic_subscription_fallback_uses_the_configured_effort() {
+        let mut restored = crate::runtime::RestoredModel {
+            selection: crate::provider::ModelSelection::new(
+                crate::ProviderKind::OpenAiSubscription,
+                "b",
+            ),
+            fallback: Some("a unavailable".into()),
+            unattributed_usage_applies: false,
+        };
+        let saved = crate::ReasoningEffort::from_id("xhigh").unwrap();
+        let configured = Some(crate::ReasoningEffort::Low);
+        assert_eq!(restored.effort(Some(saved), configured), configured);
+        assert_eq!(restored.effort(Some(saved), None), None);
+        restored.fallback = None;
+        assert_eq!(restored.effort(Some(saved), configured), saved);
+    }
+
     #[tokio::test]
     async fn rejected_subscription_override_keeps_the_saved_model_and_effort() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

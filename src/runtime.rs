@@ -762,6 +762,22 @@ struct RestoredModel {
     unattributed_usage_applies: bool,
 }
 
+impl RestoredModel {
+    fn effort(
+        &self,
+        saved: Option<Option<crate::ReasoningEffort>>,
+        configured: Option<crate::ReasoningEffort>,
+    ) -> Option<crate::ReasoningEffort> {
+        // Automatic fallback uses the configured pair. The saved pair belongs
+        // to the unavailable model and must remain intact for a later resume.
+        if self.fallback.is_some() && self.selection.provider == ProviderKind::OpenAiSubscription {
+            return configured;
+        }
+        self.selection
+            .compatible_reasoning_effort(saved, configured)
+    }
+}
+
 struct McpInstallSources {
     sources: Vec<crate::tools::mcp::ConfigSource>,
     configured_path: Option<PathBuf>,
@@ -2028,11 +2044,9 @@ impl Runtime {
                 )
             })?;
             let restored = self.restored_model(&opened).await?;
+            let reasoning_effort =
+                restored.effort(opened.reasoning_effort, self.adapter.reasoning_effort()?);
             let selection = restored.selection;
-            let reasoning_effort = selection.compatible_reasoning_effort(
-                opened.reasoning_effort,
-                self.adapter.reasoning_effort()?,
-            );
             let adapter = SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
                 selection.provider,
                 selection.model.clone(),
@@ -2520,10 +2534,7 @@ impl Runtime {
                         .restored_model(&opened)
                         .await
                         .map_err(AcpRuntimeError::Loop)?;
-                    let effort = restored.selection.compatible_reasoning_effort(
-                        opened.reasoning_effort,
-                        self.reasoning_effort,
-                    );
+                    let effort = restored.effort(opened.reasoning_effort, self.reasoning_effort);
                     (
                         restored.selection,
                         effort,

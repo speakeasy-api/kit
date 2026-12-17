@@ -2019,7 +2019,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                         .map_err(|error| model_switch::error(&error))?,
                                     cancellation.generation(),
                                 ),
-                                target_selection,
+                                target_selection.clone(),
                                 &catalog,
                                 driver.snapshot().transcript,
                                 request
@@ -2044,6 +2044,13 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                 .await;
                                 busy.store(false, Ordering::Release);
                                 compacted?;
+                                super::recheck_compacted_target(
+                                    &adapter,
+                                    &catalog,
+                                    &target_selection,
+                                    &cancellation,
+                                )
+                                .await?;
                             }
                         }
                         if cancellation.is_cancelled() {

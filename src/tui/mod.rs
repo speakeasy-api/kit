@@ -3236,9 +3236,15 @@ fn save_defaults_to(
     match setting {
         DefaultSetting::Model => {
             save_effort = config.get("reasoning_effort").is_some_and(|saved| {
-                !choices
-                    .iter()
-                    .any(|choice| Some(choice.id.as_str()) == saved.as_str())
+                // Subscription picker choices can be fallback values during an
+                // outage. Only the live pair was checked by the model switch.
+                if model.provider == "openai-subscription" {
+                    saved.as_str() != Some(effort)
+                } else {
+                    !choices
+                        .iter()
+                        .any(|choice| Some(choice.id.as_str()) == saved.as_str())
+                }
             });
         }
         DefaultSetting::Effort => {
@@ -8128,7 +8134,7 @@ mod tests {
             &choices,
         )
         .unwrap();
-        assert_eq!(read()["reasoning_effort"].as_str(), Some("high"));
+        assert!(!read().contains_key("reasoning_effort"));
     }
 
     #[test]
