@@ -684,7 +684,8 @@ fn resolve_blocking(
                     servers: plugin.mcp_servers().to_vec(),
                 });
             }
-            Ok((plugin, verified_revision, mcp))
+            check_snapshot_capture(&plugin)?;
+            Ok((Some(plugin), verified_revision, mcp))
         })();
         match loaded {
             Ok(loaded) => candidates.push((alias, loaded)),
@@ -704,39 +705,54 @@ fn resolve_blocking(
             }
         }
     }
+    let manifest_name = |plugin: &Option<AgentPlugin>, mcp: &Option<ResolvedPluginMcp>| {
+        plugin
+            .as_ref()
+            .map(|plugin| plugin.manifest().name.clone())
+            .or_else(|| mcp.as_ref().map(|mcp| mcp.manifest_name.clone()))
+            .unwrap_or_default()
+    };
     let mut owners = BTreeMap::new();
     for prefer_incumbent in [true, false] {
-        for (alias, (plugin, _, _)) in &candidates {
+        for (alias, (plugin, _, mcp)) in &candidates {
             if incumbent(alias) != prefer_incumbent {
                 continue;
             }
-            let name = &plugin.manifest().name;
-            if owners.contains_key(name) {
-                skip_failed_plugin(
-                    alias,
-                    format!("plugin {alias:?} duplicates manifest name {name:?}"),
-                    strict,
-                )?;
-                skipped.insert((*alias).clone());
-            } else {
-                owners.insert(name.clone(), *alias);
+            match owners.entry(manifest_name(plugin, mcp)) {
+                std::collections::btree_map::Entry::Occupied(owner) => {
+                    let name = owner.key();
+                    skip_failed_plugin(
+                        alias,
+                        format!("plugin {alias:?} duplicates manifest name {name:?}"),
+                        strict,
+                    )?;
+                    skipped.insert((*alias).clone());
+                }
+                std::collections::btree_map::Entry::Vacant(owner) => {
+                    owner.insert(*alias);
+                }
             }
         }
     }
     for (alias, (plugin, verified_revision, mcp)) in candidates {
-        if owners.get(&plugin.manifest().name) != Some(&alias) {
+        if owners.get(&manifest_name(&plugin, &mcp)) != Some(&alias) {
             continue;
         }
         if let Some(revision) = verified_revision {
             verified_git_revisions.insert(alias.clone(), revision);
         }
-        log_plugin_diagnostics(alias, &plugin);
         resolved.mcp_plugins.extend(mcp);
-        resolved.package_aliases.push(alias.clone());
-        resolved.package_roots.push(plugin.root().to_path_buf());
-        resolved
-            .skill_directories
-            .extend(plugin.skill_directories());
+        let Some(plugin) = plugin else {
+            continue;
+        };
+        log_plugin_diagnostics(alias, &plugin);
+        if !plugin.skill_directories().is_empty() {
+            resolved.package_aliases.push(alias.clone());
+            resolved.package_roots.push(plugin.root().to_path_buf());
+            resolved
+                .skill_directories
+                .extend(plugin.skill_directories());
+        }
         loaded_generations.push((
             alias.clone(),
             plugin.root().to_path_buf(),
@@ -745,6 +761,7 @@ fn resolve_blocking(
     }
     let (package_roots, skill_directories) = snapshot_skills(
         &resolved.package_roots,
+        &resolved.package_aliases,
         &resolved.skill_directories,
         skill_cache_root,
     )?;
@@ -782,30 +799,61 @@ fn source_missing(config: &PluginConfig, runtime_root: &Path) -> bool {
 fn cached_plugin(
     alias: &str,
     previous: Option<&ResolvedPlugins>,
-) -> Result<(AgentPlugin, Option<ResolvedPluginMcp>), String> {
-    let previous = previous.ok_or_else(|| format!("plugin {alias:?} has no cached generation"))?;
-    let index = previous
-        .package_aliases
-        .iter()
-        .position(|cached| cached == alias)
-        .ok_or_else(|| format!("plugin {alias:?} has no cached generation"))?;
-    let root = previous
-        .package_roots
-        .get(index)
-        .ok_or_else(|| format!("plugin {alias:?} has no cached generation"))?;
-    let plugin = load_plugin(root).map_err(|error| {
-        format!(
-            "could not load cached plugin {alias:?} from {}: {error}",
-            root.display()
-        )
-    })?;
-    tracing::warn!(plugin = alias, "using cached plugin generation");
+) -> Result<(Option<AgentPlugin>, Option<ResolvedPluginMcp>), String> {
+    let missing = || format!("plugin {alias:?} has no cached generation");
+    let previous = previous.ok_or_else(missing)?;
     let mcp = previous
         .mcp_plugins
         .iter()
         .find(|mcp| mcp.alias == alias)
         .cloned();
+    let plugin = match previous
+        .package_aliases
+        .iter()
+        .position(|cached| cached == alias)
+    {
+        Some(index) => {
+            let root = previous.package_roots.get(index).ok_or_else(missing)?;
+            Some(load_plugin(root).map_err(|error| {
+                format!(
+                    "could not load cached plugin {alias:?} from {}: {error}",
+                    root.display()
+                )
+            })?)
+        }
+        None if mcp.is_some() => None,
+        None => return Err(missing()),
+    };
+    tracing::warn!(plugin = alias, "using cached plugin generation");
     Ok((plugin, mcp))
+}
+
+fn check_snapshot_capture(plugin: &AgentPlugin) -> Result<(), String> {
+    let skills = plugin.skill_directories();
+    if skills.is_empty() {
+        return Ok(());
+    }
+    let root = plugin.root();
+    let target = PathBuf::from("0");
+    let mut inventory = BTreeMap::new();
+    let mut captured_bytes = 0;
+    capture_snapshot_file(
+        root,
+        &root.join("plugin.json"),
+        &target.join("plugin.json"),
+        &mut inventory,
+        &mut captured_bytes,
+    )?;
+    for directory in skills {
+        collect_skill_inventory(
+            root,
+            &directory,
+            &target,
+            &mut inventory,
+            &mut captured_bytes,
+        )?;
+    }
+    Ok(())
 }
 
 fn plugin_semantic_key(plugin: &AgentPlugin) -> blake3::Hash {
@@ -827,10 +875,11 @@ enum CachedEntry {
 
 fn snapshot_skills(
     package_roots: &[PathBuf],
+    package_aliases: &[String],
     skill_directories: &[PathBuf],
     cache_root: &Path,
 ) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
-    if package_roots.is_empty() {
+    if skill_directories.is_empty() {
         return Ok((Vec::new(), Vec::new()));
     }
     let mut inventory = BTreeMap::<PathBuf, CachedEntry>::new();
@@ -929,8 +978,8 @@ fn snapshot_skills(
     }
 
     let mut fingerprint = blake3::Hasher::new();
-    for root in package_roots {
-        fingerprint.update(root.as_os_str().as_encoded_bytes());
+    for alias in package_aliases {
+        fingerprint.update(alias.as_bytes());
         fingerprint.update(&[0]);
     }
     for (relative, entry) in &inventory {
@@ -1492,7 +1541,9 @@ fn validate_skill_snapshot(
                 package.display()
             )
         })?;
-        package_roots.push(package.clone());
+        if !plugin.skill_directories().is_empty() {
+            package_roots.push(package.clone());
+        }
         for skill in plugin.skill_directories() {
             let relative = skill.strip_prefix(&canonical_root).map_err(|_| {
                 format!(
@@ -4370,6 +4421,66 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(unix)]
+    async fn uncapturable_plugins_fall_back_per_plugin() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let skilled = directory.path().join("skilled");
+        let served = directory.path().join("served");
+        let skill = skilled.join("skills/skilled");
+        fs::create_dir_all(&skill).unwrap();
+        fs::write(
+            skill.join("SKILL.md"),
+            "---\nname: skilled\ndescription: Skill.\n---\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            skilled.join("plugin.json"),
+            MANIFEST.replace("test-plugin", "skilled"),
+        )
+        .unwrap();
+        fs::create_dir_all(&served).unwrap();
+        fs::write(
+            served.join("manifest.json"),
+            MANIFEST.replace("test-plugin", "served"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("manifest.json", served.join("plugin.json")).unwrap();
+        fs::write(
+            served.join("mcp.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"served":{"type":"streamable-http","url":"https://example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            &config,
+            format!(
+                "[plugins.served]\nsource = 'path'\npath = '{}'\n\
+                 [plugins.skilled]\nsource = 'path'\npath = '{}'\n",
+                served.display(),
+                skilled.display()
+            ),
+        )
+        .unwrap();
+        let runtime = PluginRuntime::load(
+            config,
+            directory.path().to_path_buf(),
+            directory.path().join("cache"),
+            directory.path().join("data"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(runtime.snapshot().mcp_plugins.len(), 1);
+        assert_eq!(runtime.snapshot().skills.len(), 1);
+
+        fs::rename(skilled.join("plugin.json"), skilled.join("manifest.json")).unwrap();
+        std::os::unix::fs::symlink("manifest.json", skilled.join("plugin.json")).unwrap();
+        let staged = runtime.stage().await.unwrap();
+        assert_eq!(staged.resolved.mcp_plugins.len(), 1);
+        assert_eq!(staged.resolved.skills.len(), 1);
+        assert_eq!(staged.resolved.skills[0].name, "skilled");
+    }
+
+    #[tokio::test]
     async fn load_and_refresh_unload_unavailable_plugins() {
         let directory = tempfile::tempdir().unwrap();
         let config = directory.path().join("config.toml");
@@ -4465,8 +4576,10 @@ mod tests {
         fs::write(broken.join("plugin.json"), "{").unwrap();
         runtime.publish(runtime.stage_for_poll().await.unwrap());
         assert_eq!(contents(&runtime), ["broken", "live", "missing"]);
+        let generation = runtime.snapshot().package_roots.clone();
         runtime.publish(runtime.stage().await.unwrap());
         assert_eq!(contents(&runtime), ["broken", "live", "missing"]);
+        assert_eq!(runtime.snapshot().package_roots, generation);
 
         let snapshot = runtime.snapshot();
         let index = snapshot
