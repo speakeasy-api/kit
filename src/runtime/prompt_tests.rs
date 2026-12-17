@@ -20,6 +20,7 @@ struct Model {
     tasks: TaskManagerHandle,
     release: Arc<Notify>,
     turn: usize,
+    answers: [&'static str; 2],
 }
 struct Turn(VecDeque<ModelTurnEvent>);
 
@@ -54,7 +55,7 @@ impl ModelSession for Model {
             2 => {
                 // This model turn is now in progress. Finish the tool and wait
                 // for the manager to publish its queued loop update BEFORE
-                // returning the empty final response. No scheduling sleeps.
+                // returning the foreground response. No scheduling sleeps.
                 self.release.notify_one();
                 loop {
                     if matches!(
@@ -66,7 +67,7 @@ impl ModelSession for Model {
                 }
                 assert!(self.tasks.list_running().await.is_empty());
                 (
-                    vec![Item::text(ItemKind::Assistant, "")],
+                    vec![Item::text(ItemKind::Assistant, self.answers[0])],
                     FinishReason::Completed,
                     None,
                 )
@@ -78,7 +79,7 @@ impl ModelSession for Model {
                         .contains("delivered completion")
                 );
                 (
-                    vec![Item::text(ItemKind::Assistant, "resumed final answer")],
+                    vec![Item::text(ItemKind::Assistant, self.answers[1])],
                     FinishReason::Completed,
                     None,
                 )
@@ -89,14 +90,14 @@ impl ModelSession for Model {
         if let Some(call) = call {
             events.push_back(ModelTurnEvent::ToolCall(call));
         }
-        if self.turn == 3 {
+        if self.turn > 1 && !self.answers[self.turn - 2].is_empty() {
             events.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                 part_id: PartId::new("answer"),
                 kind: PartKind::Text,
             }));
             events.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                 part_id: PartId::new("answer"),
-                chunk: "resumed final answer".into(),
+                chunk: self.answers[self.turn - 2].into(),
             }));
         }
         events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
@@ -148,6 +149,17 @@ impl Tool for Gate {
 }
 #[tokio::test]
 async fn last_completion_queued_during_final_turn_is_not_lost() {
+    assert_eq!(
+        detached_reply(["", "resumed final answer"]).await,
+        "resumed final answer"
+    );
+    assert_eq!(
+        detached_reply(["foreground answer", ""]).await,
+        "foreground answer"
+    );
+}
+
+async fn detached_reply(answers: [&'static str; 2]) -> String {
     let manager = AsyncTaskManager::new()
         .routing(|_: &ToolRequest| RoutingDecision::ForegroundThenDetachAfter(Duration::ZERO));
     let tasks = manager.handle();
@@ -168,6 +180,7 @@ async fn last_completion_queued_during_final_turn_is_not_lost() {
             tasks: tasks.clone(),
             release,
             turn: 0,
+            answers,
         })
         .add_tool_source(tools)
         .task_manager(manager)
@@ -188,8 +201,8 @@ async fn last_completion_queued_during_final_turn_is_not_lost() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(output, "resumed final answer");
     assert!(tasks.list_running().await.is_empty());
+    output
 }
 
 /// Cancels at the real hook transport boundary while model admission is pending.
@@ -307,6 +320,7 @@ async fn persistent_cancellation_emits_cancelled_turn_before_session_end() {
 
 #[derive(Clone)]
 struct FailingFollowUp {
+    answer: &'static str,
     responses: VecDeque<FinishReason>,
     cancel: bool,
 }
@@ -335,7 +349,7 @@ impl ModelSession for FailingFollowUp {
             });
         };
         let text = if finish_reason == FinishReason::Completed {
-            "Updated the file."
+            self.answer
         } else {
             "partial"
         };
@@ -353,6 +367,7 @@ impl ModelSession for FailingFollowUp {
 }
 
 async fn failing_follow_up(
+    answer: &'static str,
     responses: Vec<FinishReason>,
     cancel: bool,
 ) -> Result<String, LoopError> {
@@ -360,6 +375,7 @@ async fn failing_follow_up(
     let tasks = manager.handle();
     let mut driver = Agent::builder()
         .model(FailingFollowUp {
+            answer,
             responses: responses.into(),
             cancel,
         })
@@ -374,22 +390,28 @@ async fn failing_follow_up(
 #[tokio::test]
 async fn persistent_preserves_only_completed_answers_on_verification_failure() {
     use FinishReason::{Completed, MaxTokens};
+    assert_eq!(
+        failing_follow_up("", vec![Completed], false).await.unwrap(),
+        ""
+    );
     for responses in [
         vec![Completed],
         vec![Completed, MaxTokens],
         vec![Completed, FinishReason::Error],
     ] {
         assert_eq!(
-            failing_follow_up(responses, false).await.unwrap(),
+            failing_follow_up("Updated the file.", responses, false)
+                .await
+                .unwrap(),
             "Updated the file."
         );
     }
     assert!(matches!(
-        failing_follow_up(vec![MaxTokens], false).await,
+        failing_follow_up("", vec![MaxTokens], false).await,
         Err(LoopError::Provider(_))
     ));
     assert!(matches!(
-        failing_follow_up(vec![Completed], true).await,
+        failing_follow_up("", vec![Completed], true).await,
         Err(LoopError::Cancelled)
     ));
 }

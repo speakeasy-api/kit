@@ -3895,7 +3895,7 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
     let mut output = String::new();
     let mut continuations = crate::modes::Continuations::new();
     let mut separator = None;
-    let mut completed_len = 0;
+    let mut completed_len = None;
     loop {
         // Read running state BEFORE probing the loop: completion publishes its
         // loop update atomically with clearing running. The probe therefore
@@ -3904,15 +3904,15 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             Some(tasks) => !tasks.list_running().await.is_empty(),
             None => false,
         };
-        let step = match driver.next().await {
-            Err(error @ (LoopError::Provider(_) | LoopError::ProviderFailure(_)))
-                if continuations.reviewed() && completed_len > 0 =>
+        let step = match (driver.next().await, completed_len) {
+            (Err(error @ (LoopError::Provider(_) | LoopError::ProviderFailure(_))), Some(len))
+                if continuations.reviewed() =>
             {
                 tracing::warn!(error = %crate::fatal::render_loop_error(&error), "optional verification failed; returning completed answer");
-                output.truncate(completed_len);
+                output.truncate(len);
                 return Ok(output);
             }
-            step => step?,
+            (step, _) => step?,
         };
         match step {
             LoopStep::Finished(result) => {
@@ -3921,10 +3921,10 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
                 }
                 if result.finish_reason == FinishReason::Error
                     && continuations.reviewed()
-                    && completed_len > 0
+                    && let Some(len) = completed_len
                 {
                     tracing::warn!("optional verification failed; returning completed answer");
-                    output.truncate(completed_len);
+                    output.truncate(len);
                     return Ok(output);
                 }
                 let text = result
@@ -3942,13 +3942,15 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
                         output.push_str(join);
                         output.push_str(&text);
                     }
-                } else {
+                } else if !text.is_empty() {
+                    // A detached result can be handled silently after the
+                    // foreground turn already supplied the caller's answer.
                     output = text;
                 }
                 if result.finish_reason == FinishReason::Completed && !running {
                     // A truncated verification may itself need a retry. Never
                     // include its partial output in the fallback answer.
-                    completed_len = output.len();
+                    completed_len = Some(output.len());
                 }
                 if !running && let Some(reminder) = continuations.next(&result) {
                     separator = Some(
