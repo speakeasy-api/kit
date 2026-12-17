@@ -30,25 +30,37 @@ case "$os/$arch" in
   *) die "unsupported platform: $os/$arch" ;;
 esac
 
-auth_header=""
-if [ -n "${GITHUB_TOKEN:-}" ]; then
-  auth_header="Authorization: Bearer $GITHUB_TOKEN"
-fi
+tmp=$(mktemp -d 2>/dev/null || mktemp -d -t kit-install)
+stage=""
+trap 'rm -rf "$tmp"; [ -z "$stage" ] || rm -rf "$stage"' EXIT
+
+fetch_latest_release() {
+  api="https://api.github.com/repos/$REPO/releases/latest"
+  if [ -n "${GITHUB_TOKEN:-}" ]; then
+    status=$(curl -sSL -o "$tmp/release.json" -w '%{http_code}' \
+      -H "Authorization: Bearer $GITHUB_TOKEN" "$api") || {
+      # A curl config with --fail returns 22 even when -w reports the 401.
+      rc=$?
+      [ "$rc" = 22 ] && [ "$status" = 401 ] || return "$rc"
+    }
+    case "$status" in
+      200) return 0 ;;
+      401) log "GitHub rejected GITHUB_TOKEN; retrying anonymously" ;;
+      *) die "could not resolve the latest release tag (HTTP $status)" ;;
+    esac
+  fi
+  curl -fsSL -o "$tmp/release.json" "$api"
+}
 
 if [ "$VERSION" = "latest" ]; then
-  api="https://api.github.com/repos/$REPO/releases/latest"
-  VERSION=$(curl -fsSL ${auth_header:+-H "$auth_header"} "$api" \
-    | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1)
+  fetch_latest_release
+  VERSION=$(sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' "$tmp/release.json" | head -n 1)
   [ -n "$VERSION" ] || die "could not resolve the latest release tag"
 fi
 case "$VERSION" in v*) ;; *) VERSION="v$VERSION" ;; esac
 
 asset="kit-$VERSION-$target.tar.gz"
 base="https://github.com/$REPO/releases/download/$VERSION"
-
-tmp=$(mktemp -d 2>/dev/null || mktemp -d -t kit-install)
-stage=""
-trap 'rm -rf "$tmp"; [ -z "$stage" ] || rm -rf "$stage"' EXIT
 
 log "Downloading $asset"
 curl -fsSL -o "$tmp/$asset" "$base/$asset"
