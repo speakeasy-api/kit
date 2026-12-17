@@ -2871,10 +2871,15 @@ async fn preflight_config<'a>(
         ),
         _ => return Err(model_switch::error("unknown session configuration option")),
     };
-    let commit = tokio::select! {
-        biased;
-        _ = cancellation.cancelled() => return Err(model_switch::error("model change cancelled")),
-        result = adapter.preflight_selection(target.clone(), effort) => result.map_err(|error| model_switch::error(&error))?,
+    let cancelled = std::pin::pin!(cancellation.cancelled());
+    let preflight = std::pin::pin!(adapter.preflight_selection(target.clone(), effort));
+    let commit = match futures_util::future::select(cancelled, preflight).await {
+        futures_util::future::Either::Left(((), _)) => {
+            return Err(model_switch::error("model change cancelled"));
+        }
+        futures_util::future::Either::Right((result, _)) => {
+            result.map_err(|error| model_switch::error(&error))?
+        }
     };
     if cancellation.is_cancelled() {
         return Err(model_switch::error("model change cancelled"));
