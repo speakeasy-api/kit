@@ -561,6 +561,7 @@ impl SessionSelection {
 }
 
 pub(crate) struct AcpForkState {
+    pub execution_modes: crate::ExecutionModes,
     pub source_session_id: String,
     pub transcript: Vec<Item>,
     pub selection: ModelSelection,
@@ -809,6 +810,8 @@ pub struct Runtime {
     provider: ProviderKind,
     model: String,
     model_override: bool,
+    mode_overrides: crate::ExecutionModeOverrides,
+    mode_defaults: crate::ExecutionModes,
     reasoning_effort: Option<crate::provider::ReasoningEffort>,
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<crate::provider::OpenRouterApiKey>,
@@ -939,6 +942,8 @@ impl Runtime {
             provider,
             model,
             model_override: false,
+            mode_overrides: Default::default(),
+            mode_defaults: Default::default(),
             reasoning_effort,
             credential_storage,
             openrouter_api_key,
@@ -1068,6 +1073,35 @@ impl Runtime {
         Ok(Arc::new(runtime))
     }
 
+    pub fn with_execution_modes(
+        runtime: Arc<Self>,
+        modes: crate::ExecutionModes,
+        overrides: crate::ExecutionModeOverrides,
+    ) -> Result<Arc<Self>, String> {
+        let mut runtime = Arc::try_unwrap(runtime)
+            .map_err(|_| "cannot configure execution modes after sharing the runtime")?;
+        runtime.mode_overrides = overrides;
+        runtime.mode_defaults = modes;
+        runtime
+            .adapter
+            .select_execution_modes(overrides.apply(modes))?;
+        Ok(Arc::new(runtime))
+    }
+
+    fn configure_session_modes(
+        &self,
+        adapter: &SelectableAdapter,
+        saved: Option<crate::ExecutionModes>,
+        resume: bool,
+    ) -> Result<(), String> {
+        if resume {
+            adapter
+                .restore_execution_modes(saved.unwrap_or(self.mode_defaults), self.mode_overrides)
+        } else {
+            adapter.select_execution_modes(self.adapter.execution_modes()?)
+        }
+    }
+
     pub fn with_depth(runtime: Arc<Self>, depth: usize) -> Result<Arc<Self>, String> {
         let mut runtime = Arc::try_unwrap(runtime)
             .map_err(|_| "could not configure runtime depth after it was shared".to_string())?;
@@ -1177,7 +1211,7 @@ impl Runtime {
         };
         let compactor = crate::compaction::automatic_with_policy(
             crate::protocols::acp::usage::Adapter {
-                inner: adapter.clone(),
+                inner: adapter.compaction_adapter(),
                 accounting: activity
                     .map(crate::protocols::acp::usage::Accounting::Compaction)
                     .unwrap_or(crate::protocols::acp::usage::Accounting::Disabled),
@@ -1679,6 +1713,8 @@ impl Runtime {
             provider: self.provider,
             model: self.model.clone(),
             model_override: self.model_override,
+            mode_overrides: self.mode_overrides,
+            mode_defaults: self.mode_defaults,
             reasoning_effort: self.reasoning_effort,
             credential_storage: self.credential_storage.clone(),
             openrouter_api_key: self.openrouter_api_key.clone(),
@@ -2057,14 +2093,24 @@ impl Runtime {
             .with_inference(self.adapter.inference())
             .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
             .with_repair_inherited_effort(
-                opened.reasoning_effort.flatten().is_some()
+                opened
+                    .reasoning_effort
+                    .flatten()
+                    .as_ref()
+                    .is_some_and(ReasoningEffort::is_level)
                     && (selection.provider != ProviderKind::OpenAiSubscription
                         || (!self.model_override && restored.fallback.is_none())),
-            )
-            .with_session_observer(opened.observer.clone(), !request.resume)?;
+            );
+            if self.base_depth == 0 {
+                self.configure_session_modes(&adapter, opened.execution_modes, request.resume)?;
+            }
+            let adapter =
+                adapter.with_session_observer(opened.observer.clone(), !request.resume)?;
             let defer_override = selection.provider == ProviderKind::Gemini
                 || (selection.provider == ProviderKind::OpenAiSubscription
-                    && reasoning_effort.is_some());
+                    && reasoning_effort
+                        .as_ref()
+                        .is_some_and(ReasoningEffort::is_level));
             if request.resume && self.model_override && !defer_override {
                 opened
                     .observer
@@ -2300,6 +2346,7 @@ impl Runtime {
             ));
         }
         let controller = CancellationController::new();
+        let cancelled = controller.handle().checkpoint();
         let _shutdown_bridge = StorageCancellationBridge::new(controller.clone(), cancellation);
         if self.plugin_runtime.is_some() {
             self.mcp.refresh().await.map_err(LoopError::InvalidState)?;
@@ -2311,6 +2358,14 @@ impl Runtime {
             .map_err(LoopError::InvalidState)?;
         let skills = self.fresh_skills();
         let recorded = crate::session::TransientTranscript::new(transcript.clone());
+        let adapter = if depth > 0 || self.base_depth > 0 {
+            self.adapter
+                .compaction_snapshot()
+                .map_err(LoopError::InvalidState)?
+                .0
+        } else {
+            self.adapter.clone()
+        };
         let compactor = self
             .compactor(self.adapter.clone(), None, session.clone(), None)
             .await
@@ -2321,6 +2376,9 @@ impl Runtime {
             .fresh()
             .with_transient_parent(recorded.clone())
             .with_prompt_cache_key(crate::tools::subagent::prompt_cache_key(&session));
+        let task_manager = background_task_manager();
+        let tasks = task_manager.handle();
+        let background_jobs = BackgroundJobs::default();
         let builder = Agent::builder()
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
@@ -2330,7 +2388,7 @@ impl Runtime {
             })
             .model(
                 HookedAdapter::new(
-                    self.adapter.clone(),
+                    adapter,
                     self.hooks.clone(),
                     SessionStartInputTrigger::Startup,
                 )
@@ -2340,10 +2398,10 @@ impl Runtime {
             .add_tool_source(self.compose_with_jobs(
                 depth,
                 subagents,
-                BackgroundJobs::default(),
+                background_jobs.clone(),
                 skills,
             ))
-            .task_manager(background_task_manager());
+            .task_manager(task_manager);
         let builder = match &self.hooks {
             Some(hooks) => builder
                 .observer(crate::ahp::TurnHook(Arc::clone(hooks)))
@@ -2369,7 +2427,16 @@ impl Runtime {
                 ),
             )
             .await?;
-        let result = drive(&mut driver).await;
+        let result = drive(&mut driver, &tasks, &cancelled).await;
+        background_jobs.cancel_all();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(1),
+            background_jobs.wait_for_quiescence(),
+        )
+        .await;
+        for task in tasks.list_running().await {
+            let _ = tasks.cancel(task.id).await;
+        }
         if let Some(hooks) = &self.hooks {
             hooks
                 .session_end(&session, crate::ahp::session_outcome(&result))
@@ -2456,6 +2523,7 @@ impl Runtime {
             self.additional_directories(&context.additional_directories)?;
         let request = claim.request.clone();
         let session_id = request.id.clone();
+        let fork_modes = forked.as_ref().map(|state| state.execution_modes);
         let fork_source = forked.as_ref().map(|state| state.source_session_id.clone());
         let (forked_transcript, selected, parent_context) = match forked {
             Some(forked) => (
@@ -2551,12 +2619,23 @@ impl Runtime {
             self.openrouter_api_key.clone(),
         )
         .and_then(|adapter| {
+            if !hook_child {
+                if let Some(modes) = fork_modes {
+                    adapter.select_execution_modes(modes)?;
+                } else {
+                    self.configure_session_modes(&adapter, opened.execution_modes, request.resume)?;
+                }
+            }
             adapter
                 .with_inference(self.adapter.inference())
                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
                 .with_repair_inherited_effort(
                     !had_selected
-                        && opened.reasoning_effort.flatten().is_some()
+                        && opened
+                            .reasoning_effort
+                            .flatten()
+                            .as_ref()
+                            .is_some_and(ReasoningEffort::is_level)
                         && (selection.provider != ProviderKind::OpenAiSubscription
                             || (!self.model_override && model_fallback.is_none())),
                 )
@@ -3786,10 +3865,26 @@ fn record_loop_failure(
     }
 }
 
-async fn drive(
-    driver: &mut LoopDriver<HookedSession<SelectableSession>>,
+async fn drive<S: agentkit_loop::ModelSession>(
+    driver: &mut LoopDriver<S>,
+    tasks: &TaskManagerHandle,
+    cancelled: &agentkit_core::TurnCancellation,
 ) -> Result<String, LoopError> {
-    drive_with_tasks(driver, None, None).await
+    // Cancellation must also wake an idle driver waiting for a detached result.
+    let result = {
+        let cancellation = std::pin::pin!(cancelled.cancelled());
+        let run = std::pin::pin!(drive_with_tasks(driver, Some(tasks), None));
+        match select(cancellation, run).await {
+            Either::Left(((), _)) => Err(LoopError::Cancelled),
+            Either::Right((result, _)) => result,
+        }
+    };
+    if matches!(&result, Err(LoopError::Cancelled))
+        && let Err(error) = driver.retire_interrupted_turn().await
+    {
+        tracing::warn!(%error, "failed to retire cancelled prompt turn");
+    }
+    result
 }
 
 async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
@@ -3798,6 +3893,9 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
     turn_events: Option<(&crate::ahp::Hooks, &str)>,
 ) -> Result<String, LoopError> {
     let mut output = String::new();
+    let mut following_up = false;
+    let mut separator = None;
+    let mut completed_len = None;
     loop {
         // Read running state BEFORE probing the loop: completion publishes its
         // loop update atomically with clearing running. The probe therefore
@@ -3806,12 +3904,30 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             Some(tasks) => !tasks.list_running().await.is_empty(),
             None => false,
         };
-        match driver.next().await? {
+        let step = match (driver.next().await, completed_len) {
+            (Err(error @ (LoopError::Provider(_) | LoopError::ProviderFailure(_))), Some(len))
+                if following_up =>
+            {
+                tracing::warn!(error = %crate::fatal::render_loop_error(&error), "follow-up failed; returning completed answer");
+                output.truncate(len);
+                return Ok(output);
+            }
+            (step, _) => step?,
+        };
+        match step {
             LoopStep::Finished(result) => {
                 if result.finish_reason == FinishReason::Cancelled {
                     return Err(LoopError::Cancelled);
                 }
-                output = result
+                if result.finish_reason == FinishReason::Error
+                    && following_up
+                    && let Some(len) = completed_len
+                {
+                    tracing::warn!("follow-up failed; returning completed answer");
+                    output.truncate(len);
+                    return Ok(output);
+                }
+                let text = result
                     .items
                     .iter()
                     .flat_map(|item| &item.parts)
@@ -3821,6 +3937,33 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
                     })
                     .collect::<Vec<_>>()
                     .join("");
+                if let Some(join) = separator {
+                    if !text.is_empty() {
+                        output.push_str(join);
+                        output.push_str(&text);
+                    }
+                } else if !text.is_empty() {
+                    // A detached result can be handled silently after the
+                    // foreground turn already supplied the caller's answer.
+                    output = text;
+                }
+                if result.finish_reason == FinishReason::Completed && !running {
+                    // A truncated follow-up may itself need a retry. Never
+                    // include its partial output in the fallback answer.
+                    completed_len = Some(output.len());
+                }
+                if !running && let Some(reminder) = crate::modes::continuation(&result) {
+                    following_up |= result.finish_reason == FinishReason::Completed;
+                    separator = Some(
+                        if result.finish_reason == FinishReason::Completed && !output.is_empty() {
+                            "\n\n"
+                        } else {
+                            ""
+                        },
+                    );
+                    driver.submit_input(vec![reminder])?;
+                    continue;
+                }
                 if tasks.is_none() {
                     return Ok(output);
                 }

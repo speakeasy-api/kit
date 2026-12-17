@@ -20,6 +20,7 @@ struct Model {
     tasks: TaskManagerHandle,
     release: Arc<Notify>,
     turn: usize,
+    answers: [&'static str; 2],
 }
 struct Turn(VecDeque<ModelTurnEvent>);
 
@@ -54,7 +55,7 @@ impl ModelSession for Model {
             2 => {
                 // This model turn is now in progress. Finish the tool and wait
                 // for the manager to publish its queued loop update BEFORE
-                // returning the empty final response. No scheduling sleeps.
+                // returning the foreground response. No scheduling sleeps.
                 self.release.notify_one();
                 loop {
                     if matches!(
@@ -66,7 +67,7 @@ impl ModelSession for Model {
                 }
                 assert!(self.tasks.list_running().await.is_empty());
                 (
-                    vec![Item::text(ItemKind::Assistant, "")],
+                    vec![Item::text(ItemKind::Assistant, self.answers[0])],
                     FinishReason::Completed,
                     None,
                 )
@@ -78,7 +79,7 @@ impl ModelSession for Model {
                         .contains("delivered completion")
                 );
                 (
-                    vec![Item::text(ItemKind::Assistant, "resumed final answer")],
+                    vec![Item::text(ItemKind::Assistant, self.answers[1])],
                     FinishReason::Completed,
                     None,
                 )
@@ -89,14 +90,14 @@ impl ModelSession for Model {
         if let Some(call) = call {
             events.push_back(ModelTurnEvent::ToolCall(call));
         }
-        if self.turn == 3 {
+        if self.turn > 1 && !self.answers[self.turn - 2].is_empty() {
             events.push_back(ModelTurnEvent::Delta(Delta::BeginPart {
                 part_id: PartId::new("answer"),
                 kind: PartKind::Text,
             }));
             events.push_back(ModelTurnEvent::Delta(Delta::AppendText {
                 part_id: PartId::new("answer"),
-                chunk: "resumed final answer".into(),
+                chunk: self.answers[self.turn - 2].into(),
             }));
         }
         events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
@@ -148,6 +149,17 @@ impl Tool for Gate {
 }
 #[tokio::test]
 async fn last_completion_queued_during_final_turn_is_not_lost() {
+    assert_eq!(
+        detached_reply(["", "resumed final answer"]).await,
+        "resumed final answer"
+    );
+    assert_eq!(
+        detached_reply(["foreground answer", ""]).await,
+        "foreground answer"
+    );
+}
+
+async fn detached_reply(answers: [&'static str; 2]) -> String {
     let manager = AsyncTaskManager::new()
         .routing(|_: &ToolRequest| RoutingDecision::ForegroundThenDetachAfter(Duration::ZERO));
     let tasks = manager.handle();
@@ -168,6 +180,7 @@ async fn last_completion_queued_during_final_turn_is_not_lost() {
             tasks: tasks.clone(),
             release,
             turn: 0,
+            answers,
         })
         .add_tool_source(tools)
         .task_manager(manager)
@@ -179,13 +192,17 @@ async fn last_completion_queued_during_final_turn_is_not_lost() {
         .unwrap();
     let output = tokio::time::timeout(
         Duration::from_secs(3),
-        drive_with_tasks(&mut driver, Some(&tasks), None),
+        drive(
+            &mut driver,
+            &tasks,
+            &CancellationController::new().handle().checkpoint(),
+        ),
     )
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(output, "resumed final answer");
     assert!(tasks.list_running().await.is_empty());
+    output
 }
 
 /// Cancels at the real hook transport boundary while model admission is pending.
@@ -299,4 +316,182 @@ async fn persistent_cancellation_emits_cancelled_turn_before_session_end() {
     assert_eq!(terminal[0]["session"], terminal[1]["session"]);
     assert_eq!(terminal[1]["session"], terminal[2]["session"]);
     assert_eq!(events.events("model.request.before").len(), 1);
+}
+
+#[derive(Clone)]
+struct FailingFollowUp {
+    answer: &'static str,
+    responses: VecDeque<FinishReason>,
+    cancel: bool,
+}
+
+#[async_trait]
+impl ModelAdapter for FailingFollowUp {
+    type Session = Self;
+    async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+        Ok(self.clone())
+    }
+}
+
+#[async_trait]
+impl ModelSession for FailingFollowUp {
+    type Turn = Turn;
+    async fn begin_turn(
+        &mut self,
+        _: TurnRequest,
+        _: Option<TurnCancellation>,
+    ) -> Result<Turn, LoopError> {
+        let Some(finish_reason) = self.responses.pop_front() else {
+            return Err(if self.cancel {
+                LoopError::Cancelled
+            } else {
+                LoopError::Provider("rate limited".into())
+            });
+        };
+        let text = if finish_reason == FinishReason::Completed {
+            self.answer
+        } else {
+            "partial"
+        };
+        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+            model: None,
+            response_id: None,
+            finish_reason,
+            output_items: vec![Item::text(ItemKind::Assistant, text)],
+            usage: None,
+            metadata: MetadataMap::new(),
+        }));
+        crate::modes::FollowUp::Persistent.stamp(&mut event);
+        Ok(Turn(event.into_iter().collect()))
+    }
+}
+
+async fn failing_follow_up(
+    answer: &'static str,
+    responses: Vec<FinishReason>,
+    cancel: bool,
+) -> Result<String, LoopError> {
+    let manager = background_task_manager();
+    let tasks = manager.handle();
+    let mut driver = Agent::builder()
+        .model(FailingFollowUp {
+            answer,
+            responses: responses.into(),
+            cancel,
+        })
+        .task_manager(manager)
+        .input(vec![Item::text(ItemKind::User, "task")])
+        .build()?
+        .start(SessionConfig::new("verification"))
+        .await?;
+    drive_with_tasks(&mut driver, Some(&tasks), None).await
+}
+
+#[tokio::test]
+async fn persistent_preserves_only_completed_answers_on_verification_failure() {
+    use FinishReason::{Completed, MaxTokens};
+    assert_eq!(
+        failing_follow_up("", vec![Completed], false).await.unwrap(),
+        ""
+    );
+    for responses in [
+        vec![Completed],
+        vec![Completed, MaxTokens],
+        vec![Completed, FinishReason::Error],
+    ] {
+        assert_eq!(
+            failing_follow_up("Updated the file.", responses, false)
+                .await
+                .unwrap(),
+            "Updated the file."
+        );
+    }
+    assert!(matches!(
+        failing_follow_up("", vec![MaxTokens], false).await,
+        Err(LoopError::Provider(_))
+    ));
+    assert!(matches!(
+        failing_follow_up("", vec![Completed], true).await,
+        Err(LoopError::Cancelled)
+    ));
+}
+
+// Simulate a provider that truncates the first response, then resumes it.
+#[derive(Clone)]
+struct TruncatingModel(crate::ExecutionModes);
+
+#[async_trait]
+impl ModelAdapter for TruncatingModel {
+    type Session = Self;
+    async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+        Ok(self.clone())
+    }
+}
+
+#[async_trait]
+impl ModelSession for TruncatingModel {
+    type Turn = Turn;
+    async fn begin_turn(
+        &mut self,
+        mut request: TurnRequest,
+        _: Option<TurnCancellation>,
+    ) -> Result<Turn, LoopError> {
+        let (reason, text) = match request.transcript.last().unwrap().kind {
+            ItemKind::User => (FinishReason::MaxTokens, "part"),
+            ItemKind::Notification => (FinishReason::Completed, " two"),
+            _ => panic!("unexpected prompt"),
+        };
+        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+            model: None,
+            response_id: None,
+            finish_reason: reason,
+            output_items: vec![Item::text(ItemKind::Assistant, text)],
+            usage: None,
+            metadata: MetadataMap::new(),
+        }));
+        if let Some(ModelTurnEvent::Finished(result)) = &mut event
+            && result.finish_reason == FinishReason::Completed
+        {
+            result.output_items[0]
+                .parts
+                .push(Part::ToolCall(agentkit_core::ToolCallPart::new(
+                    "end",
+                    "yield",
+                    serde_json::json!({"reason":"Done"}),
+                )));
+            result.finish_reason = FinishReason::ToolCall;
+        }
+        self.0.apply(&mut request).stamp(&mut event);
+        Ok(Turn(event.into_iter().collect()))
+    }
+}
+
+#[tokio::test]
+async fn persistent_continues_truncation_without_fabricating_user_input() {
+    for persistent in [false, true] {
+        let mut driver = Agent::builder()
+            .model(TruncatingModel(crate::ExecutionModes {
+                ultra: true,
+                persistent,
+            }))
+            .input(vec![Item::text(ItemKind::User, "task")])
+            .build()
+            .unwrap()
+            .start(SessionConfig::new("truncated"))
+            .await
+            .unwrap();
+        assert_eq!(
+            drive_with_tasks(&mut driver, None, None).await.unwrap(),
+            if persistent { "part two" } else { "part" }
+        );
+        let transcript = driver.snapshot().transcript;
+        assert_eq!(
+            transcript
+                .iter()
+                .filter(|item| item.kind == ItemKind::User)
+                .count(),
+            1
+        );
+        assert!(!transcript.iter().any(|item| item.kind == ItemKind::System));
+    }
 }

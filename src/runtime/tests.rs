@@ -305,6 +305,93 @@ mod model_persistence {
         driver.adapter.selection().unwrap().model
     }
 
+    #[tokio::test]
+    async fn execution_modes_restore_before_applying_per_flag_overrides() {
+        let root = tempfile::tempdir().unwrap();
+        let original = runtime(root.path(), "test/model", false);
+        let (id, driver) = start(&original, original.claim_session().unwrap()).await;
+        drop(driver);
+        let both = crate::ExecutionModes {
+            ultra: true,
+            persistent: true,
+        };
+        let configured = Runtime::with_execution_modes(
+            runtime(root.path(), "test/model", false),
+            both,
+            Default::default(),
+        )
+        .unwrap();
+        let restored = load(&configured, &id).await;
+        assert_eq!(
+            restored.adapter.execution_modes().unwrap(),
+            crate::ExecutionModes::default()
+        );
+        restored.adapter.select_execution_modes(both).unwrap();
+        drop(restored);
+        let overrides = crate::ExecutionModeOverrides {
+            persistent: Some(false),
+            ultra: None,
+        };
+        let overridden = Runtime::with_execution_modes(
+            runtime(root.path(), "test/model", false),
+            Default::default(),
+            overrides,
+        )
+        .unwrap();
+        let resumed = load(&overridden, &id).await;
+        assert_eq!(
+            resumed.adapter.execution_modes().unwrap(),
+            crate::ExecutionModes {
+                ultra: true,
+                persistent: false
+            }
+        );
+        drop(resumed);
+        assert_eq!(
+            load(&original, &id)
+                .await
+                .adapter
+                .execution_modes()
+                .unwrap(),
+            both
+        );
+        let resumed = load(&overridden, &id).await;
+        resumed
+            .adapter
+            .update_execution_modes(crate::ExecutionModeOverrides {
+                ultra: Some(false),
+                persistent: None,
+            })
+            .unwrap();
+        assert_eq!(
+            resumed.adapter.execution_modes().unwrap(),
+            crate::ExecutionModes::default()
+        );
+        drop(resumed);
+        let saved = load(&original, &id).await;
+        assert_eq!(
+            saved.adapter.execution_modes().unwrap(),
+            crate::ExecutionModes {
+                ultra: false,
+                persistent: true
+            }
+        );
+        drop(saved);
+
+        // An explicit command can save the same value as the launch override.
+        let resumed = load(&overridden, &id).await;
+        resumed.adapter.update_execution_modes(overrides).unwrap();
+        drop(resumed);
+        assert_eq!(
+            load(&original, &id)
+                .await
+                .adapter
+                .execution_modes()
+                .unwrap(),
+            crate::ExecutionModes::default()
+        );
+    }
+
     #[test]
     fn automatic_subscription_fallback_uses_the_configured_effort() {
         let mut restored = crate::runtime::RestoredModel {
@@ -647,7 +734,7 @@ mod reasoning_effort_persistence {
             )
             .unwrap(),
         );
-        let defaults = runtime(root.path(), None);
+        let defaults = runtime(root.path(), Some(ReasoningEffort::ProviderDefault));
         let (default_id, driver) = start(&defaults, defaults.claim_session().unwrap(), None).await;
         drop(driver);
         drop(defaults);
@@ -658,7 +745,10 @@ mod reasoning_effort_persistence {
             let legacy = load(&restarted, &legacy_id).await;
             assert_eq!(legacy.adapter.reasoning_effort().unwrap(), Some(effort));
             let explicit_default = load(&restarted, &default_id).await;
-            assert_eq!(explicit_default.adapter.reasoning_effort().unwrap(), None);
+            assert_eq!(
+                explicit_default.adapter.reasoning_effort().unwrap(),
+                Some(ReasoningEffort::ProviderDefault)
+            );
         }
     }
 
@@ -675,7 +765,13 @@ mod reasoning_effort_persistence {
             .adapter
             .select_reasoning_effort(Some(ReasoningEffort::High))
             .unwrap();
+        let modes = crate::ExecutionModes {
+            ultra: true,
+            persistent: true,
+        };
+        parent.adapter.select_execution_modes(modes).unwrap();
         let forked = AcpForkState {
+            execution_modes: parent.adapter.execution_modes().unwrap(),
             source_session_id: parent_id.to_string(),
             transcript: parent.canonical_transcript.clone(),
             selection: parent.adapter.selection().unwrap(),
@@ -688,6 +784,7 @@ mod reasoning_effort_persistence {
             Some(forked),
         )
         .await;
+        assert_eq!(fork.adapter.execution_modes().unwrap(), modes);
         assert_eq!(
             fork.adapter.reasoning_effort().unwrap(),
             Some(ReasoningEffort::High)
@@ -708,6 +805,7 @@ mod reasoning_effort_persistence {
 
         // Read the fork from disk before resetting it: inherited effort must be durable.
         let fork = load(&original, &fork_id).await;
+        assert_eq!(fork.adapter.execution_modes().unwrap(), modes);
         assert_eq!(
             fork.adapter.reasoning_effort().unwrap(),
             Some(ReasoningEffort::High)

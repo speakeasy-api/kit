@@ -76,6 +76,8 @@ use crate::{
     runtime::{AcpDriverContext, AcpForkState, BackgroundJobs, DetachRegistration, Runtime},
 };
 
+const ULTRA_CONFIG_ID: &str = "ultra";
+const PERSISTENT_CONFIG_ID: &str = "persistent";
 pub(crate) const MODEL_CONFIG_ID: &str = "model";
 pub(crate) const REASONING_EFFORT_CONFIG_ID: &str = "reasoning_effort";
 const SESSION_LIST_PAGE_SIZE: usize = 100;
@@ -1922,7 +1924,12 @@ impl Server {
         let shutdown_bridge =
             crate::runtime::StorageCancellationBridge::new(cancellation.clone(), None);
         let (client, messages) = AcpClientHandle::channel();
-        tokio::spawn(drain_client_messages(messages, connection.clone()));
+        let output = PromptOutput::new(client.clone());
+        tokio::spawn(drain_client_messages(
+            messages,
+            connection.clone(),
+            output.separate.clone(),
+        ));
         // Lifecycle notifications enter the SDK queue synchronously. Running is
         // enqueued before the observer can produce content; finalization flushes
         // the content drain before enqueuing Idle on this same SDK queue.
@@ -1987,9 +1994,13 @@ impl Server {
             .adapter
             .reasoning_effort()
             .map_err(|error| record_acp_runtime_failure(&session_id, "reasoning_effort", error))?;
+        let modes = driver
+            .adapter
+            .execution_modes()
+            .map_err(|error| record_acp_runtime_failure(&session_id, "execution_modes", error))?;
         let catalog = driver.adapter.model_catalog(&current).await;
         let config_options =
-            config_options_for(&driver.adapter, &current, reasoning_effort, &catalog);
+            config_options_for(&driver.adapter, &current, reasoning_effort, modes, &catalog);
         let model_fallback = driver.model_fallback.clone();
         let restored_context = usage::restored_context(
             &driver.canonical_transcript,
@@ -2008,7 +2019,7 @@ impl Server {
         let voice_state = crate::runtime::voice_state::VoiceState::default();
         let metadata_observer = driver.adapter.session_observer();
         let actor = SessionActor {
-            client,
+            output,
             subagents: Some(driver.subagents.clone()),
             voice_monitor: voice_state.monitor(&canonical_transcript),
             session_id: session_id.clone(),
@@ -2374,8 +2385,22 @@ pub(super) async fn detach_compose_call(
     }
 }
 
-struct SessionActor<S: ModelSession> {
+struct PromptOutput {
     client: AcpClientHandle,
+    separate: Arc<AtomicBool>,
+}
+
+impl PromptOutput {
+    fn new(client: AcpClientHandle) -> Self {
+        Self {
+            client,
+            separate: Arc::default(),
+        }
+    }
+}
+
+struct SessionActor<S: ModelSession> {
+    output: PromptOutput,
     subagents: Option<crate::tools::subagent::Subagents>,
     voice_monitor: crate::runtime::voice_state::VoiceMonitor,
     session_id: agentkit_acp::SessionId,
@@ -2422,7 +2447,7 @@ where
 
 async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
     let SessionActor {
-        client,
+        output,
         subagents,
         mut voice_monitor,
         session_id,
@@ -2483,6 +2508,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                                 &tasks,
                                 &background_jobs,
                                 structured_completion,
+                                &output,
                                 &activity,
                             ),
                             |reason| Some(reason.clone()),
@@ -2561,7 +2587,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                                             &session_id,
                                             &integration,
                                             &mut driver,
-                                            false,
+                                            None,
                                             None,
                                             &activity,
                                             cancellation.clone(),
@@ -2604,7 +2630,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                     // Publish from the actor after commit, even if the requester
                     // stopped waiting. A delivery failure cannot undo selection.
                     if let Ok(response) = &result
-                        && let Err(error) = client.notify_session(SessionNotification::new(
+                        && let Err(error) = output.client.notify_session(SessionNotification::new(
                             session_id.clone(),
                             SessionUpdate::ConfigOptionUpdate(
                                 agentkit_acp::ConfigOptionUpdate::new(
@@ -2624,7 +2650,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                             &selection,
                             false,
                         )
-                        && let Err(error) = client.notify_session(SessionNotification::new(
+                        && let Err(error) = output.client.notify_session(SessionNotification::new(
                             session_id.clone(),
                             SessionUpdate::UsageUpdate(UsageUpdate::new(used, size)),
                         ))
@@ -2675,6 +2701,9 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                             source_session_id: session_id.to_string(),
                             transcript,
                             selection: adapter.selection().map_err(AcpRuntimeError::Loop)?,
+                            execution_modes: adapter
+                                .execution_modes()
+                                .map_err(AcpRuntimeError::Loop)?,
                             reasoning_effort: adapter
                                 .reasoning_effort()
                                 .map_err(AcpRuntimeError::Loop)?,
@@ -2776,12 +2805,17 @@ fn effort_choices(
     current: Option<ReasoningEffort>,
 ) -> impl Iterator<Item = (String, String)> {
     // Keep the current selection representable if discovery changes on resume.
-    if let Some(selected) = current
+    if let Some(selected) = current.filter(ReasoningEffort::is_level)
         && !efforts.contains(&selected)
     {
         efforts.push(selected);
     }
-    std::iter::once(("default".into(), "Default".into())).chain(efforts.into_iter().map(|effort| {
+    [
+        ("auto".into(), "Automatic".into()),
+        ("default".into(), "Default".into()),
+    ]
+    .into_iter()
+    .chain(efforts.into_iter().map(|effort| {
         let id = effort.as_str();
         let mut label = id.to_owned();
         if let Some(initial) = label.get_mut(..1) {
@@ -2795,6 +2829,7 @@ fn config_options_for(
     adapter: &SelectableAdapter,
     current: &ModelSelection,
     reasoning_effort: Option<ReasoningEffort>,
+    modes: crate::ExecutionModes,
     catalog: &[ModelGroup],
 ) -> Vec<SessionConfigOption> {
     let groups = catalog
@@ -2825,6 +2860,17 @@ fn config_options_for(
     let effort_options = effort_choices(adapter.reasoning_efforts(), reasoning_effort)
         .map(|(value, name)| SessionConfigSelectOption::new(value, name))
         .collect();
+    let toggle = |id: &'static str, name: &'static str, enabled: bool| {
+        SessionConfigOption::select(
+            id,
+            name,
+            if enabled { "on" } else { "off" },
+            vec![
+                SessionConfigSelectOption::new("off", "Off"),
+                SessionConfigSelectOption::new("on", "On"),
+            ],
+        )
+    };
     vec![
         SessionConfigOption::select(MODEL_CONFIG_ID, "Model", current.id(), groups)
             .category(SessionConfigOptionCategory::Model),
@@ -2833,7 +2879,7 @@ fn config_options_for(
             "Reasoning effort",
             reasoning_effort
                 .as_ref()
-                .map_or("default", ReasoningEffort::as_str)
+                .map_or("auto", ReasoningEffort::as_str)
                 .to_owned(),
             vec![SessionConfigSelectGroup::new(
                 "reasoning-effort",
@@ -2842,6 +2888,8 @@ fn config_options_for(
             )],
         )
         .category(SessionConfigOptionCategory::ThoughtLevel),
+        toggle(ULTRA_CONFIG_ID, "Ultra", modes.ultra),
+        toggle(PERSISTENT_CONFIG_ID, "Persistent", modes.persistent),
     ]
 }
 
@@ -2866,21 +2914,35 @@ async fn recheck_compacted_target(
     Ok(())
 }
 
+type ConfigCommit<'a> = Box<dyn FnOnce() -> Result<(), String> + Send + 'a>;
+
 async fn preflight_config<'a>(
     adapter: &'a SelectableAdapter,
     catalog: &[ModelGroup],
     config_id: &str,
     value: Option<String>,
     cancellation: &agentkit_core::TurnCancellation,
-) -> Result<
-    (
-        Option<ModelSelection>,
-        impl FnOnce() -> Result<(), String> + use<'a>,
-    ),
-    agent_client_protocol::Error,
-> {
+) -> Result<(Option<ModelSelection>, ConfigCommit<'a>), agent_client_protocol::Error> {
     let value = value.ok_or_else(|| model_switch::error("selection requires an id value"))?;
     let (target, effort) = match config_id {
+        ULTRA_CONFIG_ID | PERSISTENT_CONFIG_ID => {
+            let enabled = match value.as_str() {
+                "on" => true,
+                "off" => false,
+                _ => return Err(model_switch::error("execution mode must be on or off")),
+            };
+            if cancellation.is_cancelled() {
+                return Err(model_switch::error("configuration change cancelled"));
+            }
+            let patch = crate::ExecutionModeOverrides {
+                ultra: (config_id == ULTRA_CONFIG_ID).then_some(enabled),
+                persistent: (config_id == PERSISTENT_CONFIG_ID).then_some(enabled),
+            };
+            return Ok((
+                None,
+                Box::new(move || adapter.update_execution_modes(patch)),
+            ));
+        }
         MODEL_CONFIG_ID => {
             let model =
                 ModelSelection::from_id(&value).map_err(|error| model_switch::error(&error))?;
@@ -2912,7 +2974,7 @@ async fn preflight_config<'a>(
     if cancellation.is_cancelled() {
         return Err(model_switch::error("model change cancelled"));
     }
-    Ok((target, commit))
+    Ok((target, Box::new(commit)))
 }
 
 fn set_config(
@@ -2927,6 +2989,7 @@ fn set_config(
         adapter,
         &selection,
         reasoning_effort,
+        adapter.execution_modes().map_err(AcpRuntimeError::Loop)?,
         catalog,
     )))
 }
@@ -3109,6 +3172,7 @@ async fn drive_runtime_prompt<S: ModelSession>(
     tasks: &TaskManagerHandle,
     background_jobs: &BackgroundJobs,
     structured_completion: bool,
+    output: &PromptOutput,
     activity: &activity::SessionActivity,
 ) -> Result<FinishReason, AcpRuntimeError> {
     if structured_completion {
@@ -3138,7 +3202,7 @@ async fn drive_runtime_prompt<S: ModelSession>(
         session_id,
         integration,
         driver,
-        true,
+        Some(output),
         structured_completion.then_some((tasks, background_jobs)),
         activity,
     )
@@ -3154,7 +3218,7 @@ async fn drive_unsolicited<S: ModelSession>(
     activity
         .execute(
             activity::ExecutionOrigin::Autonomous,
-            drive_finalized(session_id, integration, driver, false, None, activity),
+            drive_finalized(session_id, integration, driver, None, None, activity),
             |reason| Some(reason.clone()),
         )
         .instrument(crate::telemetry::error_spans::operation("acp_autonomous"))
@@ -3166,7 +3230,7 @@ async fn drive_finalized<S: ModelSession>(
     session_id: &agentkit_acp::SessionId,
     integration: &AcpIntegration,
     driver: &mut LoopDriver<S>,
-    answer_prompt: bool,
+    prompt: Option<&PromptOutput>,
     structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     activity: &activity::SessionActivity,
 ) -> Result<FinishReason, AcpRuntimeError> {
@@ -3175,7 +3239,7 @@ async fn drive_finalized<S: ModelSession>(
         session_id,
         integration,
         driver,
-        answer_prompt,
+        prompt,
         structured,
         activity,
         cancellation,
@@ -3187,7 +3251,7 @@ async fn drive_finalized_with_cancellation<S: ModelSession>(
     session_id: &agentkit_acp::SessionId,
     integration: &AcpIntegration,
     driver: &mut LoopDriver<S>,
-    answer_prompt: bool,
+    prompt: Option<&PromptOutput>,
     structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     activity: &activity::SessionActivity,
     cancellation: agentkit_core::TurnCancellation,
@@ -3196,7 +3260,7 @@ async fn drive_finalized_with_cancellation<S: ModelSession>(
         session_id,
         integration,
         driver,
-        answer_prompt,
+        prompt,
         structured,
         cancellation.clone(),
     )
@@ -3214,14 +3278,43 @@ async fn drive_finalized_with_cancellation<S: ModelSession>(
     .await
 }
 
+async fn finish_failed_pass<S: ModelSession>(
+    session_id: &agentkit_acp::SessionId,
+    driver: &mut LoopDriver<S>,
+    following_up: Option<&PromptOutput>,
+    cancellation: &agentkit_core::TurnCancellation,
+    error: AcpRuntimeError,
+) -> Result<FinishReason, AcpRuntimeError> {
+    let Some(output) = following_up else {
+        return Err(error);
+    };
+    driver
+        .retire_interrupted_turn()
+        .await
+        .map_err(|error| record_acp_loop_failure(session_id, &error))?;
+    if cancellation.is_cancelled() {
+        return Ok(FinishReason::Cancelled);
+    }
+    output.client.notify_session(SessionNotification::new(
+        session_id.clone(),
+        SessionUpdate::Notice(Notice::new(
+            NoticeSeverity::Warning,
+            format!("Persistent follow-up failed: {error}"),
+        )),
+    ))?;
+    Ok(FinishReason::Completed)
+}
+
 async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
     session_id: &agentkit_acp::SessionId,
     integration: &AcpIntegration,
     driver: &mut LoopDriver<S>,
-    answer_prompt: bool,
+    prompt: Option<&PromptOutput>,
     structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     cancellation: agentkit_core::TurnCancellation,
 ) -> Result<FinishReason, AcpRuntimeError> {
+    let follow_up_output = prompt.filter(|_| structured.is_none());
+    let mut following_up = None;
     loop {
         let step = match driver.next_with_cancellation(cancellation.clone()).await {
             Ok(step) => step,
@@ -3232,7 +3325,16 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                     .map_err(|error| record_acp_loop_failure(session_id, &error))?;
                 return Ok(FinishReason::Cancelled);
             }
-            Err(error) => return Err(record_acp_loop_failure(session_id, &error)),
+            Err(error) => {
+                return finish_failed_pass(
+                    session_id,
+                    driver,
+                    following_up,
+                    &cancellation,
+                    record_acp_loop_failure(session_id, &error),
+                )
+                .await;
+            }
         };
         if cancellation.is_cancelled() {
             driver
@@ -3247,17 +3349,48 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                     continue;
                 }
                 if result.finish_reason == FinishReason::Error {
-                    return Err(AcpRuntimeError::Loop("model turn failed".into()));
+                    return finish_failed_pass(
+                        session_id,
+                        driver,
+                        following_up,
+                        &cancellation,
+                        AcpRuntimeError::Loop("model turn failed".into()),
+                    )
+                    .await;
                 }
                 if let Some((tasks, background_jobs)) = structured
                     && settle_background_jobs(tasks, background_jobs).await?
                 {
                     continue;
                 }
+                if let Some(output) = follow_up_output
+                    && let Some(reminder) = crate::modes::continuation(&result)
+                {
+                    if result.finish_reason == FinishReason::Completed {
+                        following_up = Some(output);
+                        // Drain the original answer before arming the next visible chunk.
+                        integration.flush_session_updates(session_id).await?;
+                        output.separate.store(true, Ordering::Release);
+                    }
+                    if let Err(error) = driver.commit_input(vec![reminder], cancellation.clone()) {
+                        if matches!(error, LoopError::Cancelled) {
+                            return Ok(FinishReason::Cancelled);
+                        }
+                        return finish_failed_pass(
+                            session_id,
+                            driver,
+                            following_up,
+                            &cancellation,
+                            record_acp_loop_failure(session_id, &error),
+                        )
+                        .await;
+                    }
+                    continue;
+                }
                 return Ok(result.finish_reason);
             }
             LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)) => {
-                if answer_prompt
+                if prompt.is_some()
                     && let Some((tasks, background_jobs)) = structured
                     && settle_background_jobs(tasks, background_jobs).await?
                 {
@@ -3778,17 +3911,31 @@ fn capabilities(logout_authentication: bool) -> agentkit_acp::AgentCapabilities 
     }
 }
 
+fn separate_follow_up(update: &mut SessionUpdate, separate: &AtomicBool) {
+    if let SessionUpdate::AgentMessageChunk(chunk) = update
+        && let ContentBlock::Text(text) = &mut chunk.content
+        && !text.text.is_empty()
+        && separate.swap(false, Ordering::AcqRel)
+    {
+        text.text.insert_str(0, "\n\n");
+    }
+}
+
 async fn drain_client_messages(
     mut messages: mpsc::UnboundedReceiver<AcpClientMessage>,
     connection: ConnectionTo<Client>,
+    separate: Arc<AtomicBool>,
 ) {
     let mut failed = false;
     while let Some(message) = messages.recv().await {
         match message {
-            AcpClientMessage::SessionNotification(notification) => {
+            AcpClientMessage::SessionNotification(mut notification) => {
+                separate_follow_up(&mut notification.update, &separate);
                 failed |= connection.send_notification(notification).is_err();
             }
             AcpClientMessage::Flush { response } => {
+                // A silent follow-up must not affect the next prompt.
+                separate.store(false, Ordering::Release);
                 if !failed {
                     let _ = response.send(());
                 }
@@ -4068,7 +4215,11 @@ pub(super) mod tests {
                             ))?;
                             // Deliberately delay the content drain. Idle must await it,
                             // including when the operation fails after partial output.
-                            tokio::spawn(drain_client_messages(messages, connection.clone()));
+                            tokio::spawn(drain_client_messages(
+                                messages,
+                                connection.clone(),
+                                Arc::default(),
+                            ));
                             activity::finalize(
                                 activity::ExecutionOutcome::new(
                                     Err(AcpRuntimeError::Loop("approval failed".into())),
@@ -6180,6 +6331,7 @@ pub(super) mod tests {
         let session_id = agentkit_acp::SessionId::new("v1-projection-fence");
         let loop_id = AgentkitSessionId::new("v1-projection-loop");
         let (client, mut messages) = AcpClientHandle::channel();
+        let output = PromptOutput::new(client.clone());
         integration
             .bind_session(AcpSessionBinding::new(
                 session_id.clone(),
@@ -6231,7 +6383,7 @@ pub(super) mod tests {
                 &session_id,
                 &integration,
                 &mut driver,
-                true,
+                Some(&output),
                 None,
                 &activity,
             ),
@@ -6456,6 +6608,33 @@ pub(super) mod tests {
         assert_eq!(notice.severity, NoticeSeverity::Info);
         assert_eq!(notice.title, "Compaction hook notice");
         assert!(messages.try_recv().is_err());
+    }
+
+    #[test]
+    fn follow_up_separates_only_the_first_visible_v1_chunk() {
+        let separate = AtomicBool::new(false);
+        let text = |value: &str| ContentChunk::new(ContentBlock::Text(TextContent::new(value)));
+        let message = |value: &str| {
+            let mut update = SessionUpdate::AgentMessageChunk(text(value));
+            separate_follow_up(&mut update, &separate);
+            let SessionUpdate::AgentMessageChunk(chunk) = update else {
+                unreachable!()
+            };
+            let ContentBlock::Text(text) = chunk.content else {
+                unreachable!()
+            };
+            text.text
+        };
+        assert_eq!(message("cut"), "cut");
+        assert_eq!(message("off"), "off");
+        separate.store(true, Ordering::Release);
+        separate_follow_up(
+            &mut SessionUpdate::AgentThoughtChunk(text("checking")),
+            &separate,
+        );
+        assert_eq!(message(""), "");
+        assert_eq!(message("One check"), "\n\nOne check");
+        assert_eq!(message(" failed."), " failed.");
     }
 
     #[tokio::test]
@@ -7108,6 +7287,7 @@ pub(super) mod tests {
         let acp_session_id = agentkit_acp::SessionId::new("s-cancel-session");
         let agentkit_session_id = AgentkitSessionId::new("s-cancel-session");
         let (client, mut messages) = AcpClientHandle::channel();
+        let output = PromptOutput::new(client.clone());
         integration
             .bind_session(AcpSessionBinding::new(
                 acp_session_id.clone(),
@@ -7154,6 +7334,7 @@ pub(super) mod tests {
             &tasks,
             &background_jobs,
             false,
+            &output,
             &legacy_activity(acp_session_id.clone(), |_| Ok(())),
         )
         .await
@@ -7229,6 +7410,7 @@ pub(super) mod tests {
         let acp_session_id = agentkit_acp::SessionId::new("s-plugin-refresh");
         let agentkit_session_id = AgentkitSessionId::new("s-plugin-refresh");
         let (client, mut messages) = AcpClientHandle::channel();
+        let output = PromptOutput::new(client.clone());
         integration
             .bind_session(AcpSessionBinding::new(
                 acp_session_id.clone(),
@@ -7276,6 +7458,7 @@ pub(super) mod tests {
             &tasks,
             &BackgroundJobs::default(),
             false,
+            &output,
             &legacy_activity(acp_session_id.clone(), |_| Ok(())),
         )
         .await
@@ -7302,6 +7485,7 @@ pub(super) mod tests {
         let acp_session_id = agentkit_acp::SessionId::new("s-structured-session");
         let agentkit_session_id = AgentkitSessionId::new("s-structured-session");
         let (client, mut messages) = AcpClientHandle::channel();
+        let output = PromptOutput::new(client.clone());
         integration
             .bind_session(AcpSessionBinding::new(
                 acp_session_id.clone(),
@@ -7369,6 +7553,7 @@ pub(super) mod tests {
             &tasks,
             &background_jobs,
             true,
+            &output,
             &activity,
         );
         tokio::pin!(prompt);
@@ -7432,6 +7617,7 @@ pub(super) mod tests {
             .build()
             .unwrap();
         let (client, mut messages) = AcpClientHandle::channel();
+        let output = PromptOutput::new(client.clone());
         integration
             .bind_session(AcpSessionBinding::new(
                 session_id.clone(),
@@ -7503,7 +7689,7 @@ pub(super) mod tests {
             &session_id,
             &integration,
             &mut driver,
-            true,
+            Some(&output),
             None,
             &activity,
         )
@@ -7529,7 +7715,7 @@ pub(super) mod tests {
                             &session_id,
                             &integration,
                             &mut driver,
-                            false,
+                            None,
                             None,
                             &activity,
                         )
@@ -7659,7 +7845,7 @@ pub(super) mod tests {
         let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
         let skills = runtime.current_skills().await.unwrap();
         let actor = tokio::spawn(session_actor(SessionActor {
-            client,
+            output: PromptOutput::new(client),
             subagents: None,
             voice_monitor: crate::runtime::voice_state::VoiceState::default().monitor(&[]),
             session_id: acp_session_id.clone(),
@@ -7844,7 +8030,7 @@ pub(super) mod tests {
 
         assert_eq!(adapter.selection().unwrap().model, "gpt-5.4-mini");
         assert_eq!(adapter.reasoning_effort().unwrap(), None);
-        assert_eq!(response.config_options.len(), 2);
+        assert_eq!(response.config_options.len(), 4);
     }
 
     #[tokio::test]
@@ -7895,7 +8081,10 @@ pub(super) mod tests {
         .await
         .unwrap();
         clear().unwrap();
-        assert_eq!(adapter.reasoning_effort().unwrap(), None);
+        assert_eq!(
+            adapter.reasoning_effort().unwrap(),
+            Some(ReasoningEffort::ProviderDefault)
+        );
     }
 
     #[tokio::test]
@@ -7977,12 +8166,17 @@ pub(super) mod tests {
         assert_eq!(
             choices.collect::<Vec<_>>(),
             [
+                ("auto".into(), "Automatic".into()),
                 ("default".into(), "Default".into()),
                 ("xhigh".into(), "Xhigh".into()),
                 ("low".into(), "Low".into()),
             ]
         );
-        assert_eq!(effort_choices(vec![], None).count(), 1);
+        assert_eq!(effort_choices(vec![], None).count(), 2);
+        assert_eq!(
+            effort_choices(vec![], Some(ReasoningEffort::ProviderDefault)).count(),
+            2
+        );
         assert_eq!(
             effort_choices(vec![], Some(extra)).last().unwrap().0,
             "xhigh"
@@ -8020,7 +8214,7 @@ pub(super) mod tests {
             adapter.reasoning_effort().unwrap(),
             Some(ReasoningEffort::High)
         );
-        assert_eq!(response.config_options.len(), 2);
+        assert_eq!(response.config_options.len(), 4);
         let options = serde_json::to_value(response.config_options).unwrap();
         assert_eq!(options[1]["id"], REASONING_EFFORT_CONFIG_ID);
         assert_eq!(options[1]["category"], "thought_level");
@@ -8036,9 +8230,25 @@ pub(super) mod tests {
         .await
         .unwrap();
         let response = set_config(&adapter, &catalog, commit).unwrap();
-        assert_eq!(adapter.reasoning_effort().unwrap(), None);
+        assert_eq!(
+            adapter.reasoning_effort().unwrap(),
+            Some(ReasoningEffort::ProviderDefault)
+        );
         let options = serde_json::to_value(response.config_options).unwrap();
         assert_eq!(options[1]["currentValue"], "default");
+        let (_, commit) = preflight_config(
+            &adapter,
+            &catalog,
+            REASONING_EFFORT_CONFIG_ID,
+            Some("auto".into()),
+            &CancellationController::new().handle().checkpoint(),
+        )
+        .await
+        .unwrap();
+        let response = set_config(&adapter, &catalog, commit).unwrap();
+        assert_eq!(adapter.reasoning_effort().unwrap(), None);
+        let options = serde_json::to_value(response.config_options).unwrap();
+        assert_eq!(options[1]["currentValue"], "auto");
     }
 
     #[tokio::test]
@@ -9077,6 +9287,14 @@ pub(super) mod tests {
 
                 let source = connection
                     .send_request(NewSessionRequest::new(root.path().to_path_buf()))
+                    .block_task()
+                    .await?;
+                connection
+                    .send_request(SetSessionConfigOptionRequest::new(
+                        source.session_id.clone(),
+                        ULTRA_CONFIG_ID,
+                        "on",
+                    ))
                     .block_task()
                     .await?;
                 let configured = connection

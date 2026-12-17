@@ -477,6 +477,8 @@ pub enum Action {
     ReadClipboard(ClipboardRoute, ClipboardMode),
     Submit {
         prompt: SubmittedPrompt,
+        // Keep the command for retry until Persistent mode is confirmed.
+        pursue_draft: Option<String>,
         delivery: Option<super::wire::PromptDelivery>,
     },
     CancelPrompt {
@@ -498,6 +500,10 @@ pub enum Action {
         save_defaults: bool,
     },
     ConfirmModelSwitch(crate::protocols::acp::model_switch::Decision),
+    SelectExecutionMode {
+        id: &'static str,
+        enabled: bool,
+    },
     SelectEffort {
         effort: String,
         save_defaults: bool,
@@ -881,6 +887,7 @@ pub struct App {
     pub model_switch: Option<ModelSwitch>,
     next_model_switch: u64,
     pub reasoning_effort: String,
+    pub execution_modes: std::collections::BTreeMap<&'static str, bool>,
     pub effort_choices: Vec<EffortChoice>,
     pub effort_dialog: Option<EffortDialog>,
     pub session_choices: Vec<crate::session::CatalogEntry>,
@@ -1191,6 +1198,7 @@ impl App {
             model_switch: None,
             next_model_switch: 0,
             reasoning_effort: "default".into(),
+            execution_modes: Default::default(),
             effort_choices: Vec::new(),
             effort_dialog: None,
             session_choices: Vec::new(),
@@ -4313,6 +4321,18 @@ impl App {
                 .is_some_and(char::is_whitespace)
     }
 
+    fn submitted_prompt(&self, text: &str) -> SubmittedPrompt {
+        SubmittedPrompt {
+            text: text.to_owned(),
+            attachments: self
+                .attachments
+                .iter()
+                .filter(|attachment| text.contains(&attachment.placeholder))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Applies a key press, returning work for the event loop.
     pub(super) fn handle_key_at(&mut self, key: KeyEvent, arrived: Instant) -> Action {
         let pasted = self.in_paste_burst(arrived);
@@ -4750,6 +4770,22 @@ impl App {
                         }
                         Action::None
                     }
+                    Parsed::ExecutionMode(id, value) => {
+                        let Some(&current) = self.execution_modes.get(id) else {
+                            self.toast(format!("{id} mode is not available"));
+                            return Action::None;
+                        };
+                        let enabled = match value {
+                            None => !current,
+                            Some("on") => true,
+                            Some("off") => false,
+                            Some(_) => {
+                                self.toast(format!("usage: /{id} [on|off]"));
+                                return Action::None;
+                            }
+                        };
+                        Action::SelectExecutionMode { id, enabled }
+                    }
                     Parsed::Effort { value: Some(value) } => {
                         if self.effort_choices.iter().any(|choice| choice.id == value) {
                             Action::SelectEffort {
@@ -4777,16 +4813,22 @@ impl App {
                         }
                         Action::None
                     }
+                    Parsed::Pursue { goal } => {
+                        if !self.execution_modes.contains_key("persistent") {
+                            self.editor.insert_str(&input);
+                            self.toast("persistent mode is not available");
+                            return Action::None;
+                        }
+                        let goal = goal.unwrap_or("Continue pursuing the existing theme of our conversation. Infer the goal from the conversation so far.");
+                        Action::Submit {
+                            prompt: self.submitted_prompt(goal),
+                            delivery: None,
+                            pursue_draft: Some(input),
+                        }
+                    }
                     Parsed::Prompt(prompt) => Action::Submit {
-                        prompt: SubmittedPrompt {
-                            text: prompt.to_string(),
-                            attachments: self
-                                .attachments
-                                .iter()
-                                .filter(|attachment| prompt.contains(&attachment.placeholder))
-                                .cloned()
-                                .collect(),
-                        },
+                        prompt: self.submitted_prompt(prompt),
+                        pursue_draft: None,
                         delivery,
                     },
                 };
@@ -8142,7 +8184,10 @@ mod tests {
                 RunningStateUpdate::new(),
             )));
             app.paste("change direction");
-            let Action::Submit { prompt, delivery } = app.handle_key(press(KeyCode::Enter)) else {
+            let Action::Submit {
+                prompt, delivery, ..
+            } = app.handle_key(press(KeyCode::Enter))
+            else {
                 panic!("expected delivery-aware submission");
             };
             assert_eq!(delivery, Some(expected));
@@ -8436,7 +8481,10 @@ mod tests {
     fn rejected_prompt_with_media_is_recallable_without_overwriting_the_composer() {
         let mut app = app();
         app.attach("old.png".into(), "image/png", AttachmentKind::Image, 5);
-        let Action::Submit { prompt, delivery } = app.handle_key(press(KeyCode::Enter)) else {
+        let Action::Submit {
+            prompt, delivery, ..
+        } = app.handle_key(press(KeyCode::Enter))
+        else {
             panic!("expected submission");
         };
         let media = prompt.attachments.clone();
@@ -9297,6 +9345,86 @@ mod tests {
                 Some(super::SessionRename::Editing(actual)) if actual == &input
             ));
         }
+    }
+
+    #[test]
+    fn pursue_requests_confirmation_even_when_already_enabled() {
+        for (input, expected) in [
+            (
+                "/pursue",
+                "Continue pursuing the existing theme of our conversation. Infer the goal from the conversation so far.",
+            ),
+            (
+                "/pursue  first line\n  second line",
+                "first line\n  second line",
+            ),
+            ("/pursue /persistent off", "/persistent off"),
+        ] {
+            for enabled in [false, true] {
+                let mut app = app();
+                app.execution_modes.insert("persistent", enabled);
+                app.editor.insert_str(input);
+                let Action::Submit {
+                    prompt,
+                    delivery: None,
+                    pursue_draft: Some(draft),
+                } = app.handle_key(press(KeyCode::Enter))
+                else {
+                    panic!("expected a pursuit for {input}");
+                };
+                assert_eq!(prompt.text, expected);
+                assert_eq!(draft, input);
+                assert_eq!(app.execution_modes["persistent"], enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_or_busy_pursuit_keeps_the_draft() {
+        for busy in [false, true] {
+            let mut app = app();
+            if busy {
+                app.phase = Phase::Working;
+                app.can_steer = true;
+                app.can_queue = true;
+                app.execution_modes.insert("persistent", true);
+            }
+            app.editor.insert_str("/pursue this goal");
+            assert!(matches!(
+                app.handle_key(press(KeyCode::Enter)),
+                Action::None
+            ));
+            assert_eq!(app.editor.text(), "/pursue this goal");
+        }
+    }
+
+    #[test]
+    fn execution_mode_commands_use_only_advertised_state() {
+        for (input, expected) in [
+            ("/ultra", Some(("ultra", false))),
+            ("/ultra on", Some(("ultra", true))),
+            ("/persistent", Some(("persistent", true))),
+            ("/persistent off ", Some(("persistent", false))),
+            ("/persistent maybe", None),
+        ] {
+            let mut app = app();
+            app.execution_modes = [("ultra", true), ("persistent", false)].into();
+            app.editor.insert_str(input);
+            let selection = match app.handle_key(press(KeyCode::Enter)) {
+                Action::SelectExecutionMode { id, enabled } => Some((id, enabled)),
+                Action::None => None,
+                _ => panic!("unexpected action for {input}"),
+            };
+            assert_eq!(selection, expected);
+            assert!(app.execution_modes["ultra"]);
+            assert!(!app.execution_modes["persistent"]);
+        }
+        let mut app = app();
+        app.editor.insert_str("/ultra");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
     }
 
     #[test]

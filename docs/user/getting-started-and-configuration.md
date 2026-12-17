@@ -108,7 +108,7 @@ capabilities from the authenticated Anthropic Models API rather than a fixed
 model list. If discovery is unavailable, an explicitly selected model remains
 usable with default reasoning; Kit does not guess its context limit. Responses
 have an output limit of at most 16,384 tokens, capped by the model's advertised
-maximum when available. Leave `reasoning_effort` unset for the provider default,
+maximum when available. Set `reasoning_effort = "default"` for the provider default,
 or select `low`, `medium`, or `high` when discovery confirms support. Logout deletes the locally
 saved key; revoke it in Claude Console to disable it remotely. An environment key remains active after logout.
 
@@ -133,8 +133,8 @@ saved key. Do not put API keys in command-line arguments or `config.toml`.
 
 Use direct Gemini model IDs with `--model` (for example, `gemini-2.5-pro`), not
 OpenRouter's `google/…` IDs. Kit discovers available `generateContent` models
-and context limits from the authenticated Gemini Models API. Leave
-`reasoning_effort` unset for the provider default when a model's supported
+and context limits from the authenticated Gemini Models API. Set
+`reasoning_effort = "default"` for the provider default when a model's supported
 levels are unknown; explicit `low`, `medium`, and `high` settings are validated
 by model support (for example, `gemini-3-pro-preview` accepts `low` and `high`,
 not `medium`). Logout deletes the locally saved key; revoke it in Google AI
@@ -240,6 +240,21 @@ Without an ID, `--resume` opens the same workspace-scoped, newest-first picker a
 `Esc` at the top level or `Ctrl+C` cancels startup successfully without creating or resuming a session; `Esc` while renaming only cancels the rename. An empty catalog reports no resumable sessions and exits successfully. Catalog read failures exit unsuccessfully with an actionable error; a selected session that cannot be resumed reports its resume error instead of starting a new session.
 
 If a dead process left a stale session lock, `--force` can accompany either form of `--resume`. With the picker, it applies only to the selected session and never takes over a lock held by a live process. Use it only with `--resume`; it is not a general overwrite option. See [session locks and recovery](tui-and-sessions.md#session-locks---resume-and---force).
+
+### Use Ultra and Persistent together or separately
+
+For a task with independent parts and a result to verify, start Kit with both modes:
+
+```sh
+kit tui --ultra --persistent
+```
+
+- **Ultra** asks the agent to delegate independent work in parallel, request independent review for consequential changes, and check the results before answering. Simple tasks can stay with the main agent.
+- **Persistent** keeps the agent working toward your goal after it sends an answer. Kit prompts it to continue even if it didn’t use a tool. The agent calls `yield` when it has no constructive next step. There’s no fixed time or pass limit, so inference can continue to incur charges until the agent yields or you cancel. In the TUI, `/pursue [goal]` enables this mode and starts work immediately.
+
+Both modes can increase usage. Leave reasoning effort unset or use `/effort auto` to allow mode hints. Kit can then use a subscription model’s advertised Persistent setting or preferred multi-agent effort, or request high reasoning on compatible Anthropic and Gemini models for Ultra. Use `/effort default` to keep the provider default or choose an explicit level to override hints. The same coordination and follow-up rules apply either way.
+
+Set top-level `ultra = true` or `persistent = true` in `~/.kit/config.toml` for new sessions. Both default to `false`. The `tui`, `prompt`, `acp`, and `serve` commands accept either flag, including `--ultra=false` and `--persistent=false` to override configuration. On resume, explicit flags override the corresponding saved settings for that launch. Saved settings take precedence over TOML. In the TUI, use `/ultra` and `/persistent` to toggle each mode or append `on` or `off`.
 
 ### One-shot automation with `kit prompt`
 
@@ -489,7 +504,7 @@ The main built-in defaults are:
 | `serve`/`tui` A2A address | an available loopback port |
 | subagent harness | `acp.kit` |
 
-For example, with `model = "gpt-5.4"` in TOML, `kit prompt --model anthropic/claude-sonnet-4 ...` uses the CLI model. Omitting both CLI and TOML model selections uses `gpt-5.4`. The same CLI-over-TOML rule applies to `reasoning_effort` on `serve`, `acp`, `prompt`, and `tui`. Use `--reasoning-effort default` to override a configured value and leave effort unset. This preserves provider defaults, including `OPENROUTER_REASONING_EFFORT`. Environment variables used by a provider supply credentials or provider adapter settings; they do not change CLI-over-TOML precedence.
+For example, with `model = "gpt-5.4"` in TOML, `kit prompt --model anthropic/claude-sonnet-4 ...` uses the CLI model. Omitting both CLI and TOML model selections uses `gpt-5.4`. The same CLI-over-TOML rule applies to `reasoning_effort` on `serve`, `acp`, `prompt`, and `tui`. Use `--reasoning-effort auto` to allow mode hints or `--reasoning-effort default` to suppress them and leave the provider request effort unset. This preserves provider defaults, including `OPENROUTER_REASONING_EFFORT`. Environment variables used by a provider supply credentials or provider adapter settings; they do not change CLI-over-TOML precedence.
 
 ## Project instructions from `AGENTS.md`
 
@@ -524,7 +539,7 @@ Kit retains up to 256 skill entries and 256 KiB of metadata per server. MCP skil
 
 ### Invoke a skill with a slash command
 
-In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/voice`, `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
+In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/voice`, `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
 
 Kit checks for skill catalog changes every five seconds in live sessions, including additions and removals in local path plugins. Polling reuses previously resolved Git plugin revisions rather than contacting their remotes on every interval. Invoke a skill or send a prompt to refresh mutable Git revisions; newly configured Git sources are resolved when discovered. To change the polling interval, set `skill_poll_interval_seconds` in `~/.kit/config.toml`:
 

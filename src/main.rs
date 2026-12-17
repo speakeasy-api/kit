@@ -182,7 +182,63 @@ fn reasoning_effort_arg() -> clap::Arg {
         .value_name("REASONING_EFFORT")
         .value_parser(|id: &str| kit::ReasoningEffort::from_id(id).map(ReasoningEffortArg))
         .action(clap::ArgAction::Set)
-        .help("Model-supported reasoning effort or `default` to use the provider default")
+        .help(
+            "Model-supported effort, `auto` for mode hints, or `default` for the provider default",
+        )
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ExecutionModeArgs {
+    ultra: Option<bool>,
+    persistent: Option<bool>,
+}
+
+impl ExecutionModeArgs {
+    fn augment_command(command: clap::Command) -> clap::Command {
+        let flag = |name: &'static str, help: &'static str| {
+            clap::Arg::new(name)
+                .long(name)
+                .value_name("BOOL")
+                .value_parser(clap::value_parser!(bool))
+                .action(clap::ArgAction::Set)
+                .num_args(0..=1)
+                .require_equals(true)
+                .default_missing_value("true")
+                .help(help)
+        };
+        command
+            .arg(flag(
+                "ultra",
+                "Enable Ultra mode (override config with --ultra=false)",
+            ))
+            .arg(flag(
+                "persistent",
+                "Enable Persistent mode (override config with --persistent=false)",
+            ))
+    }
+
+    fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
+        Ok(Self {
+            ultra: optional_arg(matches, "ultra")?,
+            persistent: optional_arg(matches, "persistent")?,
+        })
+    }
+
+    fn overrides(self) -> kit::ExecutionModeOverrides {
+        kit::ExecutionModeOverrides {
+            ultra: self.ultra,
+            persistent: self.persistent,
+        }
+    }
+}
+
+impl Config {
+    fn mode_defaults(&self) -> kit::ExecutionModes {
+        kit::ExecutionModes {
+            ultra: self.ultra,
+            persistent: self.persistent,
+        }
+    }
 }
 
 // Keep Clap's public builder and fallible accessors here: derive-generated lint
@@ -724,7 +780,9 @@ Root settings:
   root                              Working directory and project context
   model                             Default model ID
   provider                          Model provider: openai-subscription, openrouter, speakeasy, anthropic, gemini
-  reasoning_effort                  Model-supported reasoning effort; unset for provider default
+  reasoning_effort                  Model-supported reasoning effort; unset for automatic mode hints, `default` for provider default
+  ultra                             Enable Ultra mode (default: false)
+  persistent                        Enable Persistent mode (default: false)
   a2a                               A2A listener bind address (e.g. 127.0.0.1:7331)
   mcp_config                        MCP server configuration path
   credential_store                  Credential backend: memory, keychain, file
@@ -940,7 +998,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(reasoning_effort_arg());
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = command.arg(
                 clap::Arg::new("a2a")
                     .long("a2a")
@@ -1082,7 +1140,7 @@ impl Command {
                     .value_parser(clap::value_parser!(kit::ProviderKind))
                     .action(clap::ArgAction::Set),
             );
-            let command = command.arg(reasoning_effort_arg());
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = McpArgs::augment_command(command);
             let command = command.arg(
                 clap::Arg::new("session_id")
@@ -1180,7 +1238,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(reasoning_effort_arg());
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = McpArgs::augment_command(command);
             let command = command.arg(
                 clap::Arg::new("resume")
@@ -1215,7 +1273,7 @@ impl Command {
             let command = command
                 .arg(clap::Arg::new("remote").long("remote").value_name("URL")
                     .requires_all(["remote_credential_file", "root"])
-                    .conflicts_with_all(["resume", "force", "model", "provider", "reasoning_effort", "a2a"])
+                    .conflicts_with_all(["resume", "force", "model", "provider", "reasoning_effort", "ultra", "persistent", "a2a"])
                     .help("Connect to a remote Kit gateway"))
                 .arg(clap::Arg::new("remote_credential_file").long("remote-credential-file")
                     .value_name("FILE").value_parser(clap::value_parser!(PathBuf)).requires("remote"))
@@ -1249,7 +1307,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(reasoning_effort_arg());
+            let command = ExecutionModeArgs::augment_command(command.arg(reasoning_effort_arg()));
             let command = command.arg(
                 clap::Arg::new("a2a")
                     .long("a2a")
@@ -1319,6 +1377,7 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 a2a: optional_arg(matches, "a2a")?,
                 remote_acp: required_arg(matches, "remote_acp")?,
                 http_health: required_arg(matches, "http_health")?,
@@ -1343,6 +1402,7 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 mcp: McpArgs::from_matches(matches)?,
                 session_id: optional_arg(matches, "session_id")?,
                 terminal_auth_login: optional_arg(matches, "terminal_auth_login")?,
@@ -1358,6 +1418,7 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 mcp: McpArgs::from_matches(matches)?,
                 resume: optional_arg(matches, "resume")?,
                 force: required_arg(matches, "force")?,
@@ -1373,6 +1434,7 @@ impl Command {
                 model: optional_arg(matches, "model")?,
                 provider: optional_arg(matches, "provider")?,
                 reasoning_effort: optional_arg(matches, "reasoning_effort")?,
+                execution_modes: ExecutionModeArgs::from_matches(matches)?,
                 a2a: optional_arg(matches, "a2a")?,
                 mcp: McpArgs::from_matches(matches)?,
                 resume: matches
@@ -1463,7 +1525,16 @@ const CONFIG_MIGRATIONS: &[ConfigMigration] = &[
     ConfigMigration {
         apply: migrate_subagent_harness,
     },
+    ConfigMigration {
+        apply: migrate_execution_modes,
+    },
 ];
+
+fn migrate_execution_modes(config: &mut toml::Table) {
+    for key in ["ultra", "persistent"] {
+        config.entry(key).or_insert(toml::Value::Boolean(false));
+    }
+}
 
 fn migrate_subagent_harness(config: &mut toml::Table) {
     if let Some(subagent) = config
@@ -1549,7 +1620,12 @@ struct Config {
     provider: Option<kit::ProviderKind>,
     #[serde(default)]
     inference_providers: BTreeMap<String, kit::provider::inference::Config>,
+    #[serde(default, deserialize_with = "deserialize_reasoning_effort")]
     reasoning_effort: Option<kit::ReasoningEffort>,
+    #[serde(default)]
+    ultra: bool,
+    #[serde(default)]
+    persistent: bool,
     a2a: Option<String>,
     capture_error_spans: Option<bool>,
     otel_endpoint: Option<String>,
@@ -1570,6 +1646,13 @@ struct Config {
     config_dir: PathBuf,
     #[serde(skip)]
     config_path: Option<PathBuf>,
+}
+
+fn deserialize_reasoning_effort<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<kit::ReasoningEffort>, D::Error> {
+    kit::ReasoningEffort::from_id(&String::deserialize(deserializer)?)
+        .map_err(serde::de::Error::custom)
 }
 
 fn deserialize_experimental_config<'de, D>(deserializer: D) -> Result<ExperimentalConfig, D::Error>
@@ -1906,8 +1989,9 @@ enum Command {
         model: Option<String>,
         /// Model provider (defaults to config or `openai-subscription`).
         provider: Option<kit::ProviderKind>,
-        /// Reasoning effort (defaults to config or provider default).
+        /// Reasoning effort (defaults to config or automatic).
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
         /// HTTP listen address. An available loopback port is selected when omitted.
         a2a: Option<String>,
         /// Expose ACP over HTTP/SSE and WebSocket at `/acp`.
@@ -1947,6 +2031,7 @@ enum Command {
         provider: Option<kit::ProviderKind>,
 
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
 
         mcp: McpArgs,
 
@@ -1976,6 +2061,7 @@ enum Command {
         provider: Option<kit::ProviderKind>,
 
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
 
         mcp: McpArgs,
         /// Resume this persisted session id.
@@ -2000,6 +2086,7 @@ enum Command {
         provider: Option<kit::ProviderKind>,
 
         reasoning_effort: Option<ReasoningEffortArg>,
+        execution_modes: ExecutionModeArgs,
         /// A2A listen address. An available loopback port is selected when omitted.
         a2a: Option<String>,
 
@@ -2507,6 +2594,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             a2a,
             remote_acp,
             http_health,
@@ -2565,6 +2653,11 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 config.inference_providers.clone(),
             )?;
             let runtime = kit::Runtime::with_model_override(runtime, model_override)?;
+            let runtime = kit::Runtime::with_execution_modes(
+                runtime,
+                config.mode_defaults(),
+                execution_modes.overrides(),
+            )?;
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
             let runtime = kit::Runtime::with_skill_poll_interval(
                 runtime,
@@ -2629,6 +2722,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             mcp,
             session_id,
             terminal_auth_login: _,
@@ -2681,6 +2775,16 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 config.inference_providers.clone(),
             )?;
             let runtime = kit::Runtime::with_model_override(runtime, model_override)?;
+            // Built-in subagents reload the same TOML file as their parent.
+            let runtime = if subagent_depth == 0 {
+                kit::Runtime::with_execution_modes(
+                    runtime,
+                    config.mode_defaults(),
+                    execution_modes.overrides(),
+                )?
+            } else {
+                runtime
+            };
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
             let runtime = kit::Runtime::with_skill_poll_interval(
                 runtime,
@@ -2734,6 +2838,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             mcp,
             resume,
             force,
@@ -2768,6 +2873,11 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 config.inference_providers.clone(),
             )?;
             let runtime = kit::Runtime::with_model_override(runtime, model_override)?;
+            let runtime = kit::Runtime::with_execution_modes(
+                runtime,
+                config.mode_defaults(),
+                execution_modes.overrides(),
+            )?;
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
             let runtime = kit::Runtime::with_skill_poll_interval(
                 runtime,
@@ -2834,6 +2944,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             model,
             provider,
             reasoning_effort,
+            execution_modes,
             a2a,
             mcp,
             resume,
@@ -2890,7 +3001,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             };
             prepared?;
-            kit::tui::run_with_reasoning_effort_and_openrouter_key(
+            kit::tui::run_with_execution_modes(
                 &root,
                 &model,
                 provider,
@@ -2905,6 +3016,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 voice_enabled,
                 model_override,
                 &mut stop,
+                execution_modes.overrides(),
             )
             .await?
         }
@@ -3024,6 +3136,8 @@ mod tests {
             vec!["--resume"],
             vec!["--model", "local-model"],
             vec!["--provider", "openai"],
+            vec!["--ultra"],
+            vec!["--persistent=false"],
         ] {
             let mut args = base.to_vec();
             args.extend(extra);
@@ -3773,10 +3887,85 @@ mod tests {
     }
 
     #[test]
+    fn execution_modes_use_independent_boolean_defaults() {
+        let args = super::ExecutionModeArgs::default();
+        for (text, ultra, persistent) in [
+            ("", false, false),
+            ("ultra = true", true, false),
+            ("persistent = true", false, true),
+            ("ultra = false\npersistent = true", false, true),
+        ] {
+            let migrated = super::migrate_config(toml::from_str(text).unwrap());
+            assert_eq!(super::migrate_config(migrated.clone()), migrated);
+            let config: Config = migrated.try_into().unwrap();
+            assert_eq!(
+                args.overrides().apply(config.mode_defaults()),
+                kit::ExecutionModes { ultra, persistent }
+            );
+        }
+        for text in [r#"ultra = "true""#, "persistent = 1"] {
+            let migrated = super::migrate_config(toml::from_str(text).unwrap());
+            assert!(migrated.try_into::<Config>().is_err());
+        }
+    }
+
+    #[test]
+    fn execution_mode_flags_override_config_without_consuming_the_prompt() {
+        let config: Config = toml::from_str("ultra = true\npersistent = true").unwrap();
+        let defaults = Config::default();
+        for command in [
+            "serve",
+            "acp",
+            "prompt",
+            #[cfg(feature = "tui")]
+            "tui",
+        ] {
+            for (config, flags, ultra, persistent) in [
+                (&config, vec![], true, true),
+                (&config, vec!["--ultra=false"], false, true),
+                (&config, vec!["--persistent=false"], true, false),
+                (&defaults, vec!["--ultra", "--persistent"], true, true),
+            ] {
+                let mut argv = vec!["kit", command, "--reasoning-effort", "high"];
+                argv.extend(flags);
+                if command == "prompt" {
+                    argv.push("hello");
+                }
+                let cli = Cli::try_parse_from(argv).unwrap();
+                let modes = match cli.command {
+                    Command::Serve {
+                        execution_modes, ..
+                    }
+                    | Command::Acp {
+                        execution_modes, ..
+                    }
+                    | Command::Prompt {
+                        execution_modes, ..
+                    } => execution_modes,
+                    #[cfg(feature = "tui")]
+                    Command::Tui {
+                        execution_modes, ..
+                    } => execution_modes,
+                    _ => panic!("unexpected command"),
+                };
+                assert_eq!(
+                    modes.overrides().apply(config.mode_defaults()),
+                    kit::ExecutionModes { ultra, persistent }
+                );
+            }
+        }
+        assert!(Cli::try_parse_from(["kit", "serve", "--ultra=bad"]).is_err());
+    }
+
+    #[test]
     fn reasoning_effort_accepts_model_ids_and_explicit_default() {
         let config: Config = toml::from_str(r#"reasoning_effort = "xhigh""#).unwrap();
         assert_eq!(config.reasoning_effort(None).unwrap().as_str(), "xhigh");
-        for (id, expected) in [("new_level", Some("new_level")), ("default", None)] {
+        for (id, expected) in [
+            ("new_level", Some("new_level")),
+            ("default", Some("default")),
+            ("auto", None),
+        ] {
             let cli = Cli::try_parse_from(["kit", "serve", "--reasoning-effort", id]).unwrap();
             let Command::Serve {
                 reasoning_effort, ..
@@ -3785,6 +3974,8 @@ mod tests {
                 panic!("expected serve command");
             };
             let resolved = config.reasoning_effort(reasoning_effort);
+            let saved: Config = toml::from_str(&format!("reasoning_effort = '{id}'")).unwrap();
+            assert_eq!(saved.reasoning_effort(None), resolved);
             assert_eq!(
                 resolved.as_ref().map(kit::ReasoningEffort::as_str),
                 expected
@@ -4620,7 +4811,7 @@ future_option = true
             for setting in [
                 "Default model ID",
                 "Model provider: openai-subscription, openrouter, speakeasy, anthropic, gemini",
-                "Model-supported reasoning effort; unset for provider default",
+                "Model-supported reasoning effort; unset for automatic mode hints, `default` for provider default",
                 "A2A listener bind address (e.g. 127.0.0.1:7331)",
                 "Credential backend: memory, keychain, file",
                 "Directory for the file credential backend",

@@ -96,6 +96,7 @@ async fn authenticated_continuation_replays_parallel_results_with_fallback_image
             .start_session(SessionConfig::new("image-replay"))
             .await
             .unwrap(),
+        pending_hint: None,
         context_window: super::tests::context_window(None),
         // No legacy metadata is injected: the real adapter creates and validates
         // its current authentication-bound continuation metadata.
