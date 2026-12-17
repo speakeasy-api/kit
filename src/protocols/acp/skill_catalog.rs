@@ -23,6 +23,7 @@ fn command_name(name: &str) -> bool {
                 | "effort"
                 | "ultra"
                 | "persistent"
+                | "pursue"
                 | "agents"
                 | "login"
                 | "usage"

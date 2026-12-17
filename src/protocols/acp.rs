@@ -3281,11 +3281,11 @@ async fn drive_finalized_with_cancellation<S: ModelSession>(
 async fn finish_failed_pass<S: ModelSession>(
     session_id: &agentkit_acp::SessionId,
     driver: &mut LoopDriver<S>,
-    verifying: Option<&PromptOutput>,
+    following_up: Option<&PromptOutput>,
     cancellation: &agentkit_core::TurnCancellation,
     error: AcpRuntimeError,
 ) -> Result<FinishReason, AcpRuntimeError> {
-    let Some(output) = verifying else {
+    let Some(output) = following_up else {
         return Err(error);
     };
     driver
@@ -3299,7 +3299,7 @@ async fn finish_failed_pass<S: ModelSession>(
         session_id.clone(),
         SessionUpdate::Notice(Notice::new(
             NoticeSeverity::Warning,
-            format!("Optional verification failed: {error}"),
+            format!("Persistent follow-up failed: {error}"),
         )),
     ))?;
     Ok(FinishReason::Completed)
@@ -3313,10 +3313,8 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
     structured: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     cancellation: agentkit_core::TurnCancellation,
 ) -> Result<FinishReason, AcpRuntimeError> {
-    let mut continuations = prompt
-        .filter(|_| structured.is_none())
-        .map(|output| (output, crate::modes::Continuations::new()));
-    let mut verifying = None;
+    let follow_up_output = prompt.filter(|_| structured.is_none());
+    let mut following_up = None;
     loop {
         let step = match driver.next_with_cancellation(cancellation.clone()).await {
             Ok(step) => step,
@@ -3331,7 +3329,7 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                 return finish_failed_pass(
                     session_id,
                     driver,
-                    verifying,
+                    following_up,
                     &cancellation,
                     record_acp_loop_failure(session_id, &error),
                 )
@@ -3354,7 +3352,7 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                     return finish_failed_pass(
                         session_id,
                         driver,
-                        verifying,
+                        following_up,
                         &cancellation,
                         AcpRuntimeError::Loop("model turn failed".into()),
                     )
@@ -3365,11 +3363,11 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                 {
                     continue;
                 }
-                if let Some((output, budget)) = &mut continuations
-                    && let Some(reminder) = budget.next(&result)
+                if let Some(output) = follow_up_output
+                    && let Some(reminder) = crate::modes::continuation(&result)
                 {
-                    if budget.reviewed() && result.finish_reason == FinishReason::Completed {
-                        verifying = Some(*output);
+                    if result.finish_reason == FinishReason::Completed {
+                        following_up = Some(output);
                         // Drain the original answer before arming the next visible chunk.
                         integration.flush_session_updates(session_id).await?;
                         output.separate.store(true, Ordering::Release);
@@ -3381,7 +3379,7 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                         return finish_failed_pass(
                             session_id,
                             driver,
-                            verifying,
+                            following_up,
                             &cancellation,
                             record_acp_loop_failure(session_id, &error),
                         )
@@ -3913,7 +3911,7 @@ fn capabilities(logout_authentication: bool) -> agentkit_acp::AgentCapabilities 
     }
 }
 
-fn separate_verification(update: &mut SessionUpdate, separate: &AtomicBool) {
+fn separate_follow_up(update: &mut SessionUpdate, separate: &AtomicBool) {
     if let SessionUpdate::AgentMessageChunk(chunk) = update
         && let ContentBlock::Text(text) = &mut chunk.content
         && !text.text.is_empty()
@@ -3932,11 +3930,11 @@ async fn drain_client_messages(
     while let Some(message) = messages.recv().await {
         match message {
             AcpClientMessage::SessionNotification(mut notification) => {
-                separate_verification(&mut notification.update, &separate);
+                separate_follow_up(&mut notification.update, &separate);
                 failed |= connection.send_notification(notification).is_err();
             }
             AcpClientMessage::Flush { response } => {
-                // A silent verification must not affect the next prompt.
+                // A silent follow-up must not affect the next prompt.
                 separate.store(false, Ordering::Release);
                 if !failed {
                     let _ = response.send(());
@@ -6613,12 +6611,12 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn verification_separates_only_the_first_visible_v1_chunk() {
+    fn follow_up_separates_only_the_first_visible_v1_chunk() {
         let separate = AtomicBool::new(false);
         let text = |value: &str| ContentChunk::new(ContentBlock::Text(TextContent::new(value)));
         let message = |value: &str| {
             let mut update = SessionUpdate::AgentMessageChunk(text(value));
-            separate_verification(&mut update, &separate);
+            separate_follow_up(&mut update, &separate);
             let SessionUpdate::AgentMessageChunk(chunk) = update else {
                 unreachable!()
             };
@@ -6630,7 +6628,7 @@ pub(super) mod tests {
         assert_eq!(message("cut"), "cut");
         assert_eq!(message("off"), "off");
         separate.store(true, Ordering::Release);
-        separate_verification(
+        separate_follow_up(
             &mut SessionUpdate::AgentThoughtChunk(text("checking")),
             &separate,
         );

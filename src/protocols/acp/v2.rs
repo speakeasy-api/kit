@@ -2311,7 +2311,7 @@ struct TurnContext<'a, T> {
 }
 
 struct TurnOptions<'a, 'p> {
-    continuations: Option<crate::modes::Continuations>,
+    allow_follow_up: bool,
     cancellation: TurnCancellation,
     structured: Option<(&'a TaskManagerHandle, &'a BackgroundJobs)>,
     delivery: Option<&'a mut PromptPreparation<'p>>,
@@ -2409,9 +2409,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
                         context,
                         driver,
                         TurnOptions {
-                            continuations: structured
-                                .is_none()
-                                .then(crate::modes::Continuations::new),
+                            allow_follow_up: structured.is_none(),
                             cancellation,
                             structured,
                             delivery: Some(&mut preparation),
@@ -2587,7 +2585,7 @@ where
     result
 }
 
-async fn verification_failed<S: ModelSession + Send + 'static>(
+async fn follow_up_failed<S: ModelSession + Send + 'static>(
     context: &TurnContext<'_, impl AcpSessionUpdateSink>,
     driver: &mut LoopDriver<S>,
     error: AcpRuntimeError,
@@ -2596,7 +2594,7 @@ async fn verification_failed<S: ModelSession + Send + 'static>(
         .retire_interrupted_turn()
         .await
         .map_err(|error| map_loop_error(context.session_id, &error))?;
-    let diagnostic = AcpRuntimeError::Loop(format!("Optional verification failed: {error}"));
+    let diagnostic = AcpRuntimeError::Loop(format!("Persistent follow-up failed: {error}"));
     context.sink.update(error_diagnostic_notification(
         context.session_id,
         &diagnostic,
@@ -2614,7 +2612,7 @@ where
 {
     let cancellation = &options.cancellation;
     let mut background_continuation_owed = false;
-    let mut verifying = false;
+    let mut following_up = false;
     loop {
         if cancellation.is_cancelled() {
             return Ok(FinishReason::Cancelled);
@@ -2625,8 +2623,8 @@ where
         }
         let (terminal, model_boundary) = match &step {
             Err(LoopError::Cancelled) => return Ok(FinishReason::Cancelled),
-            Err(error) if verifying => {
-                return verification_failed(
+            Err(error) if following_up => {
+                return follow_up_failed(
                     context,
                     driver,
                     map_loop_error(context.session_id, error),
@@ -2639,8 +2637,8 @@ where
                 FinishReason::Cancelled => return Ok(FinishReason::Cancelled),
                 FinishReason::Error => {
                     let error = AcpRuntimeError::Loop("model turn failed".into());
-                    if verifying {
-                        return verification_failed(context, driver, error).await;
+                    if following_up {
+                        return follow_up_failed(context, driver, error).await;
                     }
                     return Err(error);
                 }
@@ -2654,7 +2652,7 @@ where
                 if let Some(preparation) = options.delivery.as_deref_mut()
                     && insert_steers(context, preparation, driver, cancellation).await?
                 {
-                    verifying = false;
+                    following_up = false;
                 }
                 continue;
             }
@@ -2691,7 +2689,7 @@ where
         };
         background_continuation_owed |= background_requires_continuation;
         if steered {
-            verifying = false;
+            following_up = false;
             // The driver gives committed user input precedence and can defer
             // collected task results. Keep their continuation owed until a
             // subsequent step runs without another steer driving it.
@@ -2700,18 +2698,18 @@ where
         if std::mem::take(&mut background_continuation_owed) {
             continue;
         }
-        if let Some(continuations) = &mut options.continuations
+        if options.allow_follow_up
             && !cancellation.is_cancelled()
             && let Ok(LoopStep::Finished(result)) = &step
-            && let Some(reminder) = continuations.next(result)
+            && let Some(reminder) = crate::modes::continuation(result)
         {
-            verifying |= continuations.reviewed() && terminal == FinishReason::Completed;
+            following_up |= terminal == FinishReason::Completed;
             if let Err(error) = driver.commit_input(vec![reminder], cancellation.clone()) {
-                if verifying
+                if following_up
                     && !matches!(error, LoopError::Cancelled)
                     && !cancellation.is_cancelled()
                 {
-                    return verification_failed(
+                    return follow_up_failed(
                         context,
                         driver,
                         map_loop_error(context.session_id, &error),
@@ -2755,7 +2753,7 @@ async fn compact_for_switch<S: ModelSession + Send + 'static>(
         },
         driver,
         TurnOptions {
-            continuations: None,
+            allow_follow_up: false,
             cancellation: cancellation.clone(),
             structured: None,
             delivery: None,
@@ -2842,7 +2840,7 @@ async fn drive_autonomous<S: ModelSession + Send + 'static>(
         context,
         driver,
         TurnOptions {
-            continuations: None,
+            allow_follow_up: false,
             cancellation,
             structured: None,
             delivery: preparation.as_mut(),
@@ -5323,7 +5321,7 @@ mod tests {
             },
             &mut driver,
             TurnOptions {
-                continuations: None,
+                allow_follow_up: false,
                 cancellation: handle.cancellation_handle().checkpoint(),
                 structured: None,
                 delivery: None,
@@ -5420,7 +5418,7 @@ mod tests {
                         },
                         &mut driver,
                         TurnOptions {
-                            continuations: None,
+                            allow_follow_up: false,
                             cancellation,
                             structured: None,
                             delivery: None,
@@ -5805,7 +5803,7 @@ mod tests {
             },
             &mut driver,
             TurnOptions {
-                continuations: None,
+                allow_follow_up: false,
                 cancellation,
                 structured: Some((&tasks, &background_jobs)),
                 delivery: Some(&mut preparation),
@@ -5958,7 +5956,7 @@ mod tests {
             },
             driver,
             TurnOptions {
-                continuations: None,
+                allow_follow_up: false,
                 cancellation,
                 structured: None,
                 delivery: None,
@@ -6228,7 +6226,7 @@ mod tests {
                 },
                 &mut driver,
                 TurnOptions {
-                    continuations: Some(crate::modes::Continuations::new()),
+                    allow_follow_up: true,
                     cancellation: handle.cancellation_handle().checkpoint(),
                     structured: None,
                     delivery: None,
@@ -6244,14 +6242,14 @@ mod tests {
                 assert!(updates.iter().any(|update| {
                     serde_json::to_string(&update.update)
                         .unwrap()
-                        .contains("Optional verification failed")
+                        .contains("Persistent follow-up failed")
                 }));
             }
         }
     }
 
     #[tokio::test]
-    async fn autonomous_wake_with_steer_delivery_has_no_persistent_budget() {
+    async fn autonomous_wake_with_steer_delivery_does_not_start_persistent_passes() {
         let integration = AcpIntegration::default();
         let recording = RecordingSink::default();
         let sink = ResponseReplacementSink::new(recording.clone());

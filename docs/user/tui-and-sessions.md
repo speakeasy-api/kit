@@ -180,7 +180,7 @@ Wide terminals show the roster beside the transcript. Narrow terminals show a co
 
 ## Manage sessions and compact from the TUI
 
-The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/usage`, and `/agents` as exact local slash-command tokens. It also discovers agent commands through ACP and highlights them without interpreting them locally:
+The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/pursue`, `/usage`, and `/agents` as exact local slash-command tokens. It also discovers agent commands through ACP and highlights them without interpreting them locally:
 
 ```text
 /clear
@@ -195,6 +195,8 @@ The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/
 /effort
 /effort high
 /ultra on
+/pursue Fix the failing tests and verify the changes
+/pursue
 /persistent off
 /usage
 /usage openrouter
@@ -204,6 +206,8 @@ The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/
 `/usage [provider]` displays provider usage and quota as local informational output, using the credential storage and OpenRouter key resolved when this TUI launched. It does not send a model prompt or query a remote agent’s credentials. The check runs in the background, so input and model updates remain responsive. It is available while idle or during a turn; repeated requests are ignored while a check is in progress. Omit the provider to check authenticated supported providers. See [provider usage](getting-started-and-configuration.md#provider-usage).
 
 The other commands listed above are available only while the session is idle. `/agents` toggles the agent roster without starting a model turn. `/clear` clears conversation context by starting a fresh persisted session rather than compacting the old conversation. It keeps the active-session layout with an empty transcript, without returning to the welcome screen. `/new` also starts a fresh persisted session, but returns to the welcome screen when no first prompt is supplied. Both commands close the current session and clear the visible transcript without deleting or altering the previous session, which remains resumable by its ID. Text following `/new` or `/clear` becomes the new session's first prompt. `/resume <session-id>` closes the current session, resumes the requested durable session, and replays its transcript; selecting the already-active ID is a no-op. `/sessions` opens a visible newest-first selector for the same workspace. Up and Down move, Enter uses the existing resume flow, `R` opens an inline rename field, and Esc cancels renaming or closes the dialog. Submit an empty rename and confirm to clear the custom name. After a save, the picker remains open on the selected session and refreshes its displayed name. `/close` closes the current session and exits the TUI.
+
+Use `/pursue` while idle to keep working on the current conversation’s goal. To give Kit a specific goal, type it after the command. Both forms enable Persistent mode and start work in the current session. The mode stays on for later prompts. Cancel to interrupt the current run, then use `/persistent off` to stop automatic follow-ups on future prompts.
 
 Use `/ultra` or `/persistent` while idle to toggle [execution modes](getting-started-and-configuration.md#use-ultra-and-persistent-together-or-separately). Changes apply to the current session and its user-created forks. Active modes appear in the status line. New durable sessions record both settings, even when off. Opening these sessions requires a Kit version that supports transcript schema 8.
 

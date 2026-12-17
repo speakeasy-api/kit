@@ -1467,6 +1467,46 @@ async fn refresh_session_after_auth(
     Ok(options)
 }
 
+async fn select_execution_mode(
+    app: &mut App,
+    connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
+    session_id: &wire::SessionId,
+    route: &Arc<Mutex<ActiveSessionRoute>>,
+    generation: Option<u64>,
+    id: &'static str,
+    enabled: bool,
+) -> bool {
+    let value = if enabled { "on" } else { "off" };
+    let response = connection
+        .send_request(SetSessionConfigOptionRequest::new(
+            session_id.clone(),
+            id,
+            value,
+        ))
+        .block_task()
+        .await;
+    if !route_generation_matches(route, generation) {
+        app.toast("Configuration outcome unknown; recovered snapshot will be authoritative");
+        return false;
+    }
+    match response {
+        Ok(response) => {
+            refresh_config_state(app, Some(&response.config_options));
+            if app.execution_modes.get(id) == Some(&enabled) {
+                app.note(format!("{id} mode {value}"));
+                true
+            } else {
+                app.note(format!("agent did not confirm {id} mode {value}"));
+                false
+            }
+        }
+        Err(error) => {
+            app.note(format!("{id} mode change failed: {}", error.message));
+            false
+        }
+    }
+}
+
 fn refresh_config_state(app: &mut App, options: Option<&[SessionConfigOption]>) {
     if let Some(choice) = current_model_choice(options) {
         app.provider = choice.provider;
@@ -2514,8 +2554,8 @@ async fn run_client(
                             let action_generation = transition_session.lock().ok().map(|route| route.generation);
                             match action {
                                 action if is_remote && !recovery_available(&recovery_ingress, &transition_session, &app) && recovery_mutation(&action) => {
-                                    if let Action::Submit { prompt, .. } = action {
-                                        app.paste(&prompt.text);
+                                    if let Action::Submit { prompt, pursue_draft, .. } = action {
+                                        app.paste(pursue_draft.as_deref().unwrap_or(&prompt.text));
                                         app.restore_attachments(prompt.attachments);
                                     }
                                     app.toast("Gateway reconnecting; mutations disabled. Previous acceptance may be unknown.");
@@ -2548,10 +2588,10 @@ async fn run_client(
                                     }
                                 }
                                 Action::Voice(control) => voice.control(&control, credential_storage, &mut app),
-                                Action::Submit { prompt, delivery } => {
-
+                                Action::Submit { prompt, delivery, pursue_draft } => {
+                                    let draft = pursue_draft.as_deref().unwrap_or(&prompt.text);
                                     if voice.handoff.is_some() {
-                                        app.paste(&prompt.text);
+                                        app.paste(draft);
                                         app.restore_attachments(prompt.attachments);
                                         app.note("a voice task is pending; cancel it or wait before submitting another prompt");
                                         continue;
@@ -2559,18 +2599,26 @@ async fn run_client(
                                     let blocks = match prompt_blocks(&prompt) {
                                         Ok(blocks) => blocks,
                                         Err(error) => {
-                                            app.paste(&prompt.text);
+                                            app.paste(draft);
                                             app.restore_attachments(prompt.attachments);
                                             app.note(error);
                                             continue;
                                         }
                                     };
                                     let Some(generation) = action_generation.filter(|_| route_generation_matches(&transition_session, action_generation)) else {
-                                        app.paste(&prompt.text);
+                                        app.paste(draft);
                                         app.restore_attachments(prompt.attachments);
                                         app.toast("Session route changed; prompt was not submitted.");
                                         continue;
                                     };
+                                    if pursue_draft.is_some() && !select_execution_mode(
+                                        &mut app, &connection, &session_id, &transition_session,
+                                        action_generation, "persistent", true,
+                                    ).await {
+                                        app.paste(draft);
+                                        app.restore_attachments(prompt.attachments);
+                                        continue;
+                                    }
                                     submit_prompt(
                                         &mut app, &connection, generation, &updates_tx, prompt,
                                         wire::PromptRequest::new(session_id.clone(), blocks).delivery(delivery),
@@ -2848,28 +2896,10 @@ async fn run_client(
                                     );
                                 }
                                 Action::SelectExecutionMode { id, enabled } => {
-                                    let value = if enabled { "on" } else { "off" };
-                                    let response = connection
-                                        .send_request(SetSessionConfigOptionRequest::new(
-                                            session_id.clone(), id, value,
-                                        ))
-                                        .block_task()
-                                        .await;
-                                    if is_remote && !route_generation_matches(&transition_session, action_generation) {
-                                        app.toast("Configuration outcome unknown; recovered snapshot will be authoritative");
-                                        continue;
-                                    }
-                                    match response {
-                                        Ok(response) => {
-                                            refresh_config_state(&mut app, Some(&response.config_options));
-                                            if app.execution_modes.get(id) == Some(&enabled) {
-                                                app.note(format!("{id} mode {value}"));
-                                            } else {
-                                                app.note(format!("agent did not confirm {id} mode {value}"));
-                                            }
-                                        }
-                                        Err(error) => app.note(format!("{id} mode change failed: {}", error.message)),
-                                    }
+                                    select_execution_mode(
+                                        &mut app, &connection, &session_id, &transition_session,
+                                        action_generation, id, enabled,
+                                    ).await;
                                 }
                                 Action::SelectEffort { effort, save_defaults } => {
                                     let response = connection
@@ -6748,8 +6778,9 @@ mod tests {
                 RunningStateUpdate::new(),
             )));
             app.attach(path, mime, kind, 5);
-            let Action::Submit { prompt, delivery } =
-                app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            let Action::Submit {
+                prompt, delivery, ..
+            } = app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             else {
                 panic!("expected media steer");
             };

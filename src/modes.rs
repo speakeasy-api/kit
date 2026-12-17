@@ -1,6 +1,5 @@
 //! Execution policies are independent of the model's reasoning effort.
 use std::collections::HashSet;
-use std::time::{Duration, Instant};
 
 use agentkit_core::{FinishReason, Item, ItemKind, Part, ToolOutput, ToolResultPart};
 use agentkit_loop::{ModelTurnEvent, TurnRequest, TurnResult};
@@ -35,11 +34,39 @@ const ULTRA: &str = "Ultra mode: For substantial tasks, decompose independent wo
     disjoint write ownership. Work on the critical path yourself. Use an independent reviewer for \
     consequential changes, verify the evidence, reconcile disagreements, and synthesize one answer. \
     Handle simple or tightly coupled tasks directly. Respect user limits on delegation.";
-const PERSISTENT: &str = "Persistent mode: Finish authorized work and verify outcomes. Send concise \
-    progress updates while work is underway. Use background compose for long waits; completion will \
-    wake you, so do not poll. If sampled again without a new user request, close only a concrete \
-    outstanding loop within the original scope. Do not repeat an answer, question, or approval \
-    request. If blocked or finished, stop. A follow-up is not new authorization.";
+const PERSISTENT: &str = "You are operating in Persistent mode.
+
+Proactively pursue the user's goal beyond the immediate request. Take initiative, follow through on outstanding work, verify outcomes, resolve issues you discover, and identify constructive next steps.
+
+Delivering an answer does not end your work. Communicate meaningful progress, findings, and results as you go. Avoid repetitive updates and unnecessary narration.
+
+Use your judgment to determine what advances the user's goal. Do not invent unrelated work or expand the scope of the user's authorization.
+
+Bound your work by its purpose, scope, and outcome, not an arbitrary number of steps or checks.";
+
+const YIELD: &str = "yield";
+
+fn yield_tool() -> agentkit_tools_core::ToolSpec {
+    use serde_json::{Map, Value};
+    let reason = Value::Object(Map::from_iter([
+        ("type".into(), "string".into()),
+        ("minLength".into(), 1.into()),
+        ("description".into(), "Explain why no further constructive action is possible without new user input, authorization, or an external event.".into()),
+    ]));
+    agentkit_tools_core::ToolSpec::new(
+        YIELD,
+        "End the current turn and relinquish control to the user. DO NOT USE unless there is no further constructive action you can take to advance the user's goal. Before yielding, consider whether you can make further progress, verify your work, resolve outstanding issues, or pursue useful follow-ups within the user's authorized scope. Delivering an answer is not a reason to yield. Do not invent unnecessary work to avoid yielding.",
+        Value::Object(Map::from_iter([
+            ("type".into(), "object".into()),
+            (
+                "properties".into(),
+                Value::Object(Map::from_iter([("reason".into(), reason)])),
+            ),
+            ("required".into(), Value::from(vec!["reason"])),
+            ("additionalProperties".into(), false.into()),
+        ])),
+    )
+}
 
 // AgentKit 0.11.3 adds no metadata in append_detach_placeholder. Only
 // compose can detach, and its ordinary successful results are structured.
@@ -77,8 +104,6 @@ const REMINDER_KEY: &str = "kit.persistent.reminder";
 #[derive(Serialize, Deserialize)]
 struct Reminder {
     review: bool,
-    seconds: u64,
-    remaining: u8,
 }
 
 impl Reminder {
@@ -88,17 +113,11 @@ impl Reminder {
 
     fn into_input(self) -> Item {
         let instruction = if self.review {
-            "No new user request. Check for a concrete unverified outcome or outstanding result from the work just performed. Only report new, material findings. If nothing remains, finish silently."
+            "Continue pursuing the user's goal."
         } else {
             "Your last response was truncated. Continue from the cutoff without repeating earlier output."
         };
-        Item::text(
-            ItemKind::Notification,
-            format!(
-                "{instruction} Persistent follow-up: {}s left to start further follow-ups, at most {} more.",
-                self.seconds, self.remaining
-            ),
-        )
+        Item::text(ItemKind::Notification, instruction)
     }
 }
 
@@ -147,95 +166,88 @@ impl ExecutionModes {
         if !self.persistent {
             return FollowUp::Off;
         }
-        // A plain answer (e.g. a greeting) does not warrant another inference.
-        let start = request
-            .transcript
-            .iter()
-            .rposition(|item| matches!(item.kind, ItemKind::User | ItemKind::Notification))
-            .map_or(0, |index| index + 1);
-        let current = &mut request.transcript[start..];
-        // Detached work has its own wake-up; don't race it with a review.
-        let review = current.iter().any(|item| item.kind == ItemKind::Tool)
-            && detached_results(current).next().is_none();
         if let Some(reminder) = reminder {
             request.transcript.push(reminder.into_input());
         }
-        if review {
-            FollowUp::Review
-        } else {
-            FollowUp::TruncationOnly
-        }
+        request.available_tools.retain(|tool| tool.name.0 != YIELD);
+        request.available_tools.push(yield_tool());
+        FollowUp::Persistent
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FollowUp {
     Off,
-    TruncationOnly,
-    Review,
+    Persistent,
 }
 
 impl FollowUp {
-    /// Carry the selection captured at inference start through the model wrappers.
+    // Consume the control call before AgentKit schedules tools. Neither the
+    // reason nor an unmatched call should be replayed to the next provider.
     pub(crate) fn stamp(self, event: &mut Option<ModelTurnEvent>) {
-        if let Some(ModelTurnEvent::Finished(result)) = event {
-            result.metadata.remove(PERSISTENT_KEY);
-            if !matches!(self, Self::Off) {
-                result
-                    .metadata
-                    .insert(PERSISTENT_KEY.into(), matches!(self, Self::Review).into());
+        let Some(ModelTurnEvent::Finished(result)) = event else {
+            return;
+        };
+        result.metadata.remove(PERSISTENT_KEY);
+        if self == Self::Off {
+            return;
+        }
+        let mut yielded = false;
+        let mut other_tools = false;
+        let mut control = false;
+        result.output_items.retain_mut(|item| {
+            let before = item.parts.len();
+            item.parts.retain(|part| {
+                let Part::ToolCall(call) = part else {
+                    return true;
+                };
+                if call.name != YIELD {
+                    other_tools = true;
+                    return true;
+                }
+                control = true;
+                yielded |= call.input.as_object().is_some_and(|args| {
+                    args.len() == 1
+                        && args
+                            .get("reason")
+                            .and_then(|r| r.as_str())
+                            .is_some_and(|reason| !reason.trim().is_empty())
+                });
+                false
+            });
+            if before != item.parts.len()
+                && item.finish_reason == Some(FinishReason::ToolCall)
+                && !other_tools
+            {
+                item.finish_reason = Some(FinishReason::Completed);
             }
+            before == 0 || !item.parts.is_empty()
+        });
+        // If batched with real tools, let the model see their results first.
+        if control && !other_tools && result.finish_reason == FinishReason::ToolCall {
+            result.finish_reason = FinishReason::Completed;
+        }
+        if !yielded || other_tools {
+            result.metadata.insert(PERSISTENT_KEY.into(), true.into());
         }
     }
 }
 
-/// One budget per host prompt. Tool rounds, retries and steers cannot renew it.
-pub(crate) struct Continuations {
-    deadline: Instant,
-    remaining: u8,
-    reviewed: bool,
-}
-
-impl Continuations {
-    pub(crate) fn new() -> Self {
-        Self {
-            deadline: Instant::now() + Duration::from_secs(900),
-            remaining: 2,
-            reviewed: false,
-        }
+pub(crate) fn continuation(result: &TurnResult) -> Option<Item> {
+    if !result.metadata.get(PERSISTENT_KEY)?.as_bool()? {
+        return None;
     }
-
-    pub(crate) fn reviewed(&self) -> bool {
-        self.reviewed
-    }
-
-    pub(crate) fn next(&mut self, result: &TurnResult) -> Option<Item> {
-        let review = result.metadata.get(PERSISTENT_KEY)?.as_bool()?;
-        let seconds = self
-            .deadline
-            .checked_duration_since(Instant::now())?
-            .as_secs();
-        if seconds == 0 || self.remaining == 0 {
-            return None;
-        }
-        let review = match result.finish_reason {
-            FinishReason::MaxTokens => false,
-            FinishReason::Completed if review && !self.reviewed => true,
-            _ => return None,
-        };
-        self.reviewed |= review;
-        self.remaining -= 1;
-        let reminder = Reminder {
-            review,
-            seconds,
-            remaining: self.remaining,
-        };
-        let mut marker = Item::new(ItemKind::Notification, Vec::new());
-        marker
-            .metadata
-            .insert(REMINDER_KEY.into(), serde_json::to_value(reminder).ok()?);
-        Some(marker)
-    }
+    let review = match result.finish_reason {
+        FinishReason::MaxTokens => false,
+        FinishReason::Completed => true,
+        _ => return None,
+    };
+    let mut marker = Item::new(ItemKind::Notification, Vec::new());
+    marker.metadata.insert(
+        REMINDER_KEY.into(),
+        serde_json::to_value(Reminder { review }).ok()?,
+    );
+    Some(marker)
 }
 
 #[cfg(test)]
@@ -255,103 +267,73 @@ mod tests {
     }
 
     #[test]
-    fn persistent_budget_never_restarts_or_continues_a_stop() {
-        let mut budget = Continuations::new();
+    fn persistent_repeats_without_a_pass_limit_but_respects_stops() {
         for reason in [
             FinishReason::Cancelled,
             FinishReason::Blocked,
             FinishReason::Error,
             FinishReason::ToolCall,
         ] {
-            assert!(budget.next(&finished(reason)).is_none());
+            assert!(continuation(&finished(reason)).is_none());
         }
-        let review = finished(FinishReason::Completed);
-        assert!(budget.next(&review).is_some());
-        assert!(budget.next(&review).is_none());
-        let truncated = finished(FinishReason::MaxTokens);
-        assert!(budget.next(&truncated).is_some());
-        assert!(budget.next(&truncated).is_none());
-        let mut expired = Continuations::new();
-        expired.deadline = Instant::now();
-        assert!(expired.next(&review).is_none());
-        assert!(expired.next(&truncated).is_none());
+        for _ in 0..10 {
+            assert!(continuation(&finished(FinishReason::Completed)).is_some());
+            assert!(continuation(&finished(FinishReason::MaxTokens)).is_some());
+        }
     }
 
     #[test]
-    fn truncation_reminder_is_request_only_and_preserves_tool_work() {
-        let modes = ExecutionModes {
-            persistent: true,
-            ultra: false,
-        };
-        let mut budget = Continuations::new();
-        let retry = budget.next(&finished(FinishReason::MaxTokens)).unwrap();
-        assert!(!budget.reviewed());
-        assert!(retry.parts.is_empty());
+    fn pursue_requires_a_valid_yield_and_keeps_real_calls() {
+        use agentkit_core::ToolCallPart;
+        use agentkit_loop::ModelTurnResult;
+        for (reason, mixed, continuing) in [
+            ("done", false, false),
+            (" ", false, true),
+            ("done", true, true),
+        ] {
+            let mut parts = vec![Part::ToolCall(ToolCallPart::new(
+                "end",
+                YIELD,
+                serde_json::json!({"reason":reason}),
+            ))];
+            if mixed {
+                parts.push(Part::ToolCall(ToolCallPart::new(
+                    "work",
+                    "compose",
+                    serde_json::json!({}),
+                )));
+            }
+            let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+                model: None,
+                response_id: None,
+                finish_reason: FinishReason::ToolCall,
+                output_items: vec![Item::new(ItemKind::Assistant, parts)],
+                usage: None,
+                metadata: MetadataMap::new(),
+            }));
+            FollowUp::Persistent.stamp(&mut event);
+            let Some(ModelTurnEvent::Finished(result)) = event else {
+                panic!("expected a finished event")
+            };
+            assert_eq!(result.metadata.contains_key(PERSISTENT_KEY), continuing);
+            if mixed {
+                assert_eq!(result.finish_reason, FinishReason::ToolCall);
+                assert!(
+                    matches!(&result.output_items[0].parts[..], [Part::ToolCall(call)] if call.name == "compose")
+                );
+            } else {
+                assert_eq!(result.finish_reason, FinishReason::Completed);
+                assert!(result.output_items.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn pursue_nudges_without_tool_work_and_keeps_control_out_of_history() {
         let mut history = TurnRequest {
             session_id: "test".into(),
-            turn_id: TurnId::new("retry"),
-            transcript: vec![
-                Item::text(ItemKind::User, "work"),
-                Item::text(ItemKind::Tool, "result"),
-                Item::text(ItemKind::Assistant, "partial"),
-                retry,
-            ],
-            available_tools: Vec::new(),
-            cache: None,
-            metadata: MetadataMap::new(),
-        };
-        let mut request = history.clone();
-        assert!(matches!(modes.apply(&mut request), FollowUp::Review));
-        assert!(
-            serde_json::to_string(&request)
-                .unwrap()
-                .contains("Continue from the cutoff")
-        );
-        history
-            .transcript
-            .push(Item::text(ItemKind::Assistant, "done"));
-        let verification = budget.next(&finished(FinishReason::Completed)).unwrap();
-        assert!(budget.reviewed());
-        history.transcript.push(verification);
-        let mut request = history.clone();
-        modes.apply(&mut request);
-        let text = serde_json::to_string(&request).unwrap();
-        assert!(text.contains("No new user request"));
-        assert!(!text.contains("Continue from the cutoff"));
-        assert!(
-            !serde_json::to_string(&history)
-                .unwrap()
-                .contains("Persistent follow-up")
-        );
-
-        let mut disabled = history.clone();
-        ExecutionModes::default().apply(&mut disabled);
-        assert!(!disabled.transcript.iter().any(Reminder::is_marker));
-        history.session_id = "fork".into();
-        history
-            .transcript
-            .push(Item::text(ItemKind::User, "different work"));
-        assert!(matches!(
-            modes.apply(&mut history),
-            FollowUp::TruncationOnly
-        ));
-        assert!(
-            !history
-                .transcript
-                .iter()
-                .any(|item| item.kind == ItemKind::Notification)
-        );
-    }
-
-    #[test]
-    fn execution_modes_only_review_current_work() {
-        let mut request = TurnRequest {
-            session_id: "test".into(),
             turn_id: TurnId::new("test"),
-            transcript: vec![
-                Item::text(ItemKind::Tool, "old"),
-                Item::text(ItemKind::User, "hello"),
-            ],
+            transcript: vec![Item::text(ItemKind::User, "hello")],
             available_tools: Vec::new(),
             cache: None,
             metadata: MetadataMap::new(),
@@ -360,27 +342,36 @@ mod tests {
             ultra: true,
             persistent: true,
         };
+        for _ in 0..4 {
+            history
+                .transcript
+                .push(Item::text(ItemKind::Assistant, "progress"));
+            history
+                .transcript
+                .push(continuation(&finished(FinishReason::Completed)).unwrap());
+            let mut request = history.clone();
+            assert!(matches!(modes.apply(&mut request), FollowUp::Persistent));
+            assert_eq!(request.available_tools, vec![yield_tool()]);
+            let text = serde_json::to_string(&request.transcript).unwrap();
+            assert_eq!(
+                text.matches("Continue pursuing the user's goal.").count(),
+                1
+            );
+            assert!(text.contains("Ultra mode") && text.contains("Persistent mode"));
+        }
+        history.transcript.push(Item::text(ItemKind::User, "steer"));
+        let mut request = history.clone();
+        modes.apply(&mut request);
+        assert!(
+            !serde_json::to_string(&request)
+                .unwrap()
+                .contains("Continue pursuing")
+        );
         assert!(matches!(
-            modes.apply(&mut request),
-            FollowUp::TruncationOnly
-        ));
-        assert_eq!(request.transcript[0].kind, ItemKind::System);
-        let text = serde_json::to_string(&request.transcript[0]).unwrap();
-        assert!(text.contains("Ultra mode") && text.contains("Persistent mode"));
-        request
-            .transcript
-            .push(Item::text(ItemKind::Tool, "current"));
-        assert!(matches!(modes.apply(&mut request), FollowUp::Review));
-        request
-            .transcript
-            .push(Item::text(ItemKind::Notification, "background completion"));
-        assert!(matches!(
-            modes.apply(&mut request),
-            FollowUp::TruncationOnly
-        ));
-        assert!(matches!(
-            ExecutionModes::default().apply(&mut request),
+            ExecutionModes::default().apply(&mut history),
             FollowUp::Off
         ));
+        assert!(history.available_tools.is_empty());
+        assert!(!history.transcript.iter().any(Reminder::is_marker));
     }
 }

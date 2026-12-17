@@ -3893,7 +3893,7 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
     turn_events: Option<(&crate::ahp::Hooks, &str)>,
 ) -> Result<String, LoopError> {
     let mut output = String::new();
-    let mut continuations = crate::modes::Continuations::new();
+    let mut following_up = false;
     let mut separator = None;
     let mut completed_len = None;
     loop {
@@ -3906,9 +3906,9 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
         };
         let step = match (driver.next().await, completed_len) {
             (Err(error @ (LoopError::Provider(_) | LoopError::ProviderFailure(_))), Some(len))
-                if continuations.reviewed() =>
+                if following_up =>
             {
-                tracing::warn!(error = %crate::fatal::render_loop_error(&error), "optional verification failed; returning completed answer");
+                tracing::warn!(error = %crate::fatal::render_loop_error(&error), "follow-up failed; returning completed answer");
                 output.truncate(len);
                 return Ok(output);
             }
@@ -3920,10 +3920,10 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
                     return Err(LoopError::Cancelled);
                 }
                 if result.finish_reason == FinishReason::Error
-                    && continuations.reviewed()
+                    && following_up
                     && let Some(len) = completed_len
                 {
-                    tracing::warn!("optional verification failed; returning completed answer");
+                    tracing::warn!("follow-up failed; returning completed answer");
                     output.truncate(len);
                     return Ok(output);
                 }
@@ -3948,11 +3948,12 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
                     output = text;
                 }
                 if result.finish_reason == FinishReason::Completed && !running {
-                    // A truncated verification may itself need a retry. Never
+                    // A truncated follow-up may itself need a retry. Never
                     // include its partial output in the fallback answer.
                     completed_len = Some(output.len());
                 }
-                if !running && let Some(reminder) = continuations.next(&result) {
+                if !running && let Some(reminder) = crate::modes::continuation(&result) {
+                    following_up |= result.finish_reason == FinishReason::Completed;
                     separator = Some(
                         if result.finish_reason == FinishReason::Completed && !output.is_empty() {
                             "\n\n"

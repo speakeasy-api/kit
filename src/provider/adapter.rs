@@ -1184,6 +1184,7 @@ impl ModelSession for SelectableSession {
         let inner = self.inner.begin_turn(request, cancellation).await?;
         Ok(SelectableTurn {
             follow_up,
+            tool_parts: Vec::new(),
             inner,
             model: self.active.model.id(),
         })
@@ -1201,6 +1202,7 @@ impl ModelSession for SelectableSession {
 /// Records which model produced each usage, since the selection can later change.
 pub struct SelectableTurn {
     follow_up: crate::modes::FollowUp,
+    tool_parts: Vec<agentkit_core::PartId>,
     inner: KitTurn,
     model: String,
 }
@@ -1215,7 +1217,38 @@ impl ModelTurn for SelectableTurn {
         &mut self,
         cancellation: Option<TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        let mut event = self.inner.next_event(cancellation).await?;
+        use agentkit_core::{Delta, PartKind};
+        let mut event = loop {
+            let event = self.inner.next_event(cancellation.clone()).await?;
+            if self.follow_up == crate::modes::FollowUp::Persistent {
+                // Some providers stream raw arguments before naming the tool.
+                // Forward complete real calls, but keep yield reasons private.
+                match &event {
+                    Some(ModelTurnEvent::Delta(Delta::BeginPart {
+                        part_id,
+                        kind: PartKind::ToolCall,
+                    })) => {
+                        self.tool_parts.push(part_id.clone());
+                        continue;
+                    }
+                    Some(ModelTurnEvent::Delta(
+                        Delta::AppendText { part_id, .. }
+                        | Delta::AppendBytes { part_id, .. }
+                        | Delta::ReplaceStructured { part_id, .. }
+                        | Delta::SetMetadata { part_id, .. },
+                    )) if self.tool_parts.contains(part_id) => continue,
+                    Some(
+                        ModelTurnEvent::ToolCall(call)
+                        | ModelTurnEvent::Delta(Delta::CommitPart {
+                            part: agentkit_core::Part::ToolCall(call),
+                        }),
+                    ) if call.name == "yield" => continue,
+                    Some(ModelTurnEvent::ResponseAttemptSuperseded) => self.tool_parts.clear(),
+                    _ => {}
+                }
+            }
+            break event;
+        };
         self.follow_up.stamp(&mut event);
         stamp_usage_model(&mut event, &self.model);
         Ok(event)
@@ -3973,7 +4006,7 @@ mod tests {
         };
         assert!(matches!(
             modes.apply(&mut request.clone()),
-            crate::modes::FollowUp::TruncationOnly
+            crate::modes::FollowUp::Persistent
         ));
         let mut completed = request.clone();
         let Part::ToolResult(result) = &mut completed.transcript[1].parts[0] else {
@@ -3988,7 +4021,7 @@ mod tests {
         for mut finished in [completed, unrelated] {
             assert!(matches!(
                 modes.apply(&mut finished.clone()),
-                crate::modes::FollowUp::Review
+                crate::modes::FollowUp::Persistent
             ));
             let original = finished.clone();
             expose_background_call_ids(&mut finished);

@@ -15,6 +15,7 @@ enum Kind {
     Close,
     Model,
     Effort,
+    Pursue,
     ExecutionMode,
     Agents,
     Login,
@@ -99,8 +100,13 @@ const LOCAL_COMMANDS: &[Spec] = &[
         kind: Kind::ExecutionMode,
     },
     Spec {
+        token: "/pursue",
+        description: "Pursue [goal] or continue the current conversation",
+        kind: Kind::Pursue,
+    },
+    Spec {
         token: "/persistent",
-        description: "Toggle Persistent mode [on|off]",
+        description: "Toggle Persistent mode [on|off]; /persistent off ends pursuit",
         kind: Kind::ExecutionMode,
     },
     Spec {
@@ -130,6 +136,7 @@ pub enum Parsed<'a> {
     Close,
     Model { query: Option<&'a str> },
     Effort { value: Option<&'a str> },
+    Pursue { goal: Option<&'a str> },
     ExecutionMode(&'static str, Option<&'a str>),
     Agents,
     Login { method_id: Option<&'a str> },
@@ -175,6 +182,7 @@ pub fn parse(input: &str, login_available: bool) -> Parsed<'_> {
         Kind::Close => Parsed::Close,
         Kind::Model => Parsed::Model { query: prompt },
         Kind::Effort => Parsed::Effort { value: prompt },
+        Kind::Pursue => Parsed::Pursue { goal: prompt },
         Kind::ExecutionMode => {
             Parsed::ExecutionMode(spec.token.trim_start_matches('/'), prompt.map(str::trim))
         }
@@ -475,6 +483,7 @@ mod tests {
                 "/model",
                 "/effort",
                 "/ultra",
+                "/pursue",
                 "/persistent",
                 "/agents",
                 "/usage",

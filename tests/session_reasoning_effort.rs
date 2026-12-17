@@ -16,7 +16,7 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
         let url = format!("http://{}/stream", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut bodies = Vec::new();
-            for _ in 0..2 {
+            for index in 0..3 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 4096];
@@ -45,7 +45,19 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                         }
                     }
                 }
-                let body = "data: {\"id\":\"test\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                let (delta, finish) = if index == 1 {
+                    (
+                        serde_json::json!({"role":"assistant","tool_calls":[{"index":0,"id":"end","type":"function","function":{"name":"yield","arguments":r#"{"reason":"private reason"}"#}}]}),
+                        "tool_calls",
+                    )
+                } else {
+                    (
+                        serde_json::json!({"role":"assistant","content":"hello"}),
+                        "stop",
+                    )
+                };
+                let chunk = serde_json::json!({"id":"test","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+                let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             }
             bodies
@@ -89,6 +101,8 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            let answer = String::from_utf8_lossy(&output.stdout);
+            assert!(answer.contains("hello") && !answer.contains("private reason"));
             if session_id.is_none() {
                 let workspaces = std::fs::read_dir(home.path().join(".kit/sessions")).unwrap();
                 let transcripts: Vec<_> = workspaces
@@ -115,7 +129,23 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
         for (index, body) in bodies.into_iter().enumerate() {
             let messages = body["messages"].to_string();
             assert!(messages.contains("Ultra mode:"));
-            assert_eq!(messages.contains("Persistent mode:"), index == 0);
+            assert_eq!(
+                messages.contains("You are operating in Persistent mode."),
+                index < 2
+            );
+            assert_eq!(
+                messages.contains("Continue pursuing the user's goal."),
+                index == 1
+            );
+            assert!(!messages.contains("private reason"));
+            assert_eq!(
+                body["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "yield"),
+                index < 2
+            );
             let expected = if initial_effort == "default" {
                 serde_json::Value::Null
             } else {

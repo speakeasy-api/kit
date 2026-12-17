@@ -361,7 +361,7 @@ impl ModelSession for FailingFollowUp {
             usage: None,
             metadata: MetadataMap::new(),
         }));
-        crate::modes::FollowUp::Review.stamp(&mut event);
+        crate::modes::FollowUp::Persistent.stamp(&mut event);
         Ok(Turn(event.into_iter().collect()))
     }
 }
@@ -449,6 +449,18 @@ impl ModelSession for TruncatingModel {
             usage: None,
             metadata: MetadataMap::new(),
         }));
+        if let Some(ModelTurnEvent::Finished(result)) = &mut event
+            && result.finish_reason == FinishReason::Completed
+        {
+            result.output_items[0]
+                .parts
+                .push(Part::ToolCall(agentkit_core::ToolCallPart::new(
+                    "end",
+                    "yield",
+                    serde_json::json!({"reason":"Done"}),
+                )));
+            result.finish_reason = FinishReason::ToolCall;
+        }
         self.0.apply(&mut request).stamp(&mut event);
         Ok(Turn(event.into_iter().collect()))
     }

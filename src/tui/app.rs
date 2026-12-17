@@ -477,6 +477,8 @@ pub enum Action {
     ReadClipboard(ClipboardRoute, ClipboardMode),
     Submit {
         prompt: SubmittedPrompt,
+        // Keep the command for retry until Persistent mode is confirmed.
+        pursue_draft: Option<String>,
         delivery: Option<super::wire::PromptDelivery>,
     },
     CancelPrompt {
@@ -4319,6 +4321,18 @@ impl App {
                 .is_some_and(char::is_whitespace)
     }
 
+    fn submitted_prompt(&self, text: &str) -> SubmittedPrompt {
+        SubmittedPrompt {
+            text: text.to_owned(),
+            attachments: self
+                .attachments
+                .iter()
+                .filter(|attachment| text.contains(&attachment.placeholder))
+                .cloned()
+                .collect(),
+        }
+    }
+
     /// Applies a key press, returning work for the event loop.
     pub(super) fn handle_key_at(&mut self, key: KeyEvent, arrived: Instant) -> Action {
         let pasted = self.in_paste_burst(arrived);
@@ -4799,16 +4813,22 @@ impl App {
                         }
                         Action::None
                     }
+                    Parsed::Pursue { goal } => {
+                        if !self.execution_modes.contains_key("persistent") {
+                            self.editor.insert_str(&input);
+                            self.toast("persistent mode is not available");
+                            return Action::None;
+                        }
+                        let goal = goal.unwrap_or("Continue pursuing the existing theme of our conversation. Infer the goal from the conversation so far.");
+                        Action::Submit {
+                            prompt: self.submitted_prompt(goal),
+                            delivery: None,
+                            pursue_draft: Some(input),
+                        }
+                    }
                     Parsed::Prompt(prompt) => Action::Submit {
-                        prompt: SubmittedPrompt {
-                            text: prompt.to_string(),
-                            attachments: self
-                                .attachments
-                                .iter()
-                                .filter(|attachment| prompt.contains(&attachment.placeholder))
-                                .cloned()
-                                .collect(),
-                        },
+                        prompt: self.submitted_prompt(prompt),
+                        pursue_draft: None,
                         delivery,
                     },
                 };
@@ -8164,7 +8184,10 @@ mod tests {
                 RunningStateUpdate::new(),
             )));
             app.paste("change direction");
-            let Action::Submit { prompt, delivery } = app.handle_key(press(KeyCode::Enter)) else {
+            let Action::Submit {
+                prompt, delivery, ..
+            } = app.handle_key(press(KeyCode::Enter))
+            else {
                 panic!("expected delivery-aware submission");
             };
             assert_eq!(delivery, Some(expected));
@@ -8458,7 +8481,10 @@ mod tests {
     fn rejected_prompt_with_media_is_recallable_without_overwriting_the_composer() {
         let mut app = app();
         app.attach("old.png".into(), "image/png", AttachmentKind::Image, 5);
-        let Action::Submit { prompt, delivery } = app.handle_key(press(KeyCode::Enter)) else {
+        let Action::Submit {
+            prompt, delivery, ..
+        } = app.handle_key(press(KeyCode::Enter))
+        else {
             panic!("expected submission");
         };
         let media = prompt.attachments.clone();
@@ -9318,6 +9344,57 @@ mod tests {
                 app.session_dialog.as_ref().unwrap().rename.as_ref(),
                 Some(super::SessionRename::Editing(actual)) if actual == &input
             ));
+        }
+    }
+
+    #[test]
+    fn pursue_requests_confirmation_even_when_already_enabled() {
+        for (input, expected) in [
+            (
+                "/pursue",
+                "Continue pursuing the existing theme of our conversation. Infer the goal from the conversation so far.",
+            ),
+            (
+                "/pursue  first line\n  second line",
+                "first line\n  second line",
+            ),
+            ("/pursue /persistent off", "/persistent off"),
+        ] {
+            for enabled in [false, true] {
+                let mut app = app();
+                app.execution_modes.insert("persistent", enabled);
+                app.editor.insert_str(input);
+                let Action::Submit {
+                    prompt,
+                    delivery: None,
+                    pursue_draft: Some(draft),
+                } = app.handle_key(press(KeyCode::Enter))
+                else {
+                    panic!("expected a pursuit for {input}");
+                };
+                assert_eq!(prompt.text, expected);
+                assert_eq!(draft, input);
+                assert_eq!(app.execution_modes["persistent"], enabled);
+            }
+        }
+    }
+
+    #[test]
+    fn unavailable_or_busy_pursuit_keeps_the_draft() {
+        for busy in [false, true] {
+            let mut app = app();
+            if busy {
+                app.phase = Phase::Working;
+                app.can_steer = true;
+                app.can_queue = true;
+                app.execution_modes.insert("persistent", true);
+            }
+            app.editor.insert_str("/pursue this goal");
+            assert!(matches!(
+                app.handle_key(press(KeyCode::Enter)),
+                Action::None
+            ));
+            assert_eq!(app.editor.text(), "/pursue this goal");
         }
     }
 

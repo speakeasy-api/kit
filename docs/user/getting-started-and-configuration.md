@@ -250,7 +250,7 @@ kit tui --ultra --persistent
 ```
 
 - **Ultra** asks the agent to delegate independent work in parallel, request independent review for consequential changes, and check the results before answering. Simple tasks can stay with the main agent.
-- **Persistent** lets Kit continue a truncated answer and check for unfinished work after using tools. Kit can start up to two extra follow-ups within 15 minutes of starting the prompt, including at most one post-work check. This limit does not interrupt running tools. Cancel the prompt to stop follow-ups.
+- **Persistent** keeps the agent working toward your goal after it sends an answer. Kit prompts it to continue even if it didn’t use a tool. The agent calls `yield` when it has no constructive next step. There’s no fixed time or pass limit, so inference can continue to incur charges until the agent yields or you cancel. In the TUI, `/pursue [goal]` enables this mode and starts work immediately.
 
 Both modes can increase usage. Leave reasoning effort unset or use `/effort auto` to allow mode hints. Kit can then use a subscription model’s advertised Persistent setting or preferred multi-agent effort, or request high reasoning on compatible Anthropic and Gemini models for Ultra. Use `/effort default` to keep the provider default or choose an explicit level to override hints. The same coordination and follow-up rules apply either way.
 
