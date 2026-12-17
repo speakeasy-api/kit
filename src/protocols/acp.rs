@@ -2801,13 +2801,32 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
     }
 }
 
+fn effort_choices(
+    mut efforts: Vec<ReasoningEffort>,
+    current: Option<ReasoningEffort>,
+) -> impl Iterator<Item = (String, String)> {
+    // Keep the current selection representable if discovery changes on resume.
+    if let Some(selected) = current
+        && !efforts.contains(&selected)
+    {
+        efforts.push(selected);
+    }
+    std::iter::once(("default".into(), "Default".into())).chain(efforts.into_iter().map(|effort| {
+        let id = effort.as_str();
+        let mut label = id.to_owned();
+        if let Some(initial) = label.get_mut(..1) {
+            initial.make_ascii_uppercase();
+        }
+        (id.to_owned(), label)
+    }))
+}
+
 fn config_options_for(
     adapter: &SelectableAdapter,
     current: &ModelSelection,
     reasoning_effort: Option<ReasoningEffort>,
     catalog: &[ModelGroup],
 ) -> Vec<SessionConfigOption> {
-    let supports_effort = |effort: ReasoningEffort| adapter.supports_reasoning_effort(effort);
     let groups = catalog
         .iter()
         .map(|group| {
@@ -2833,25 +2852,19 @@ fn config_options_for(
             SessionConfigSelectGroup::new(provider, name, options)
         })
         .collect::<Vec<_>>();
-    let effort_options = [
-        (None, "default", "Default"),
-        (Some(ReasoningEffort::Low), "low", "Low"),
-        (Some(ReasoningEffort::Medium), "medium", "Medium"),
-        (Some(ReasoningEffort::High), "high", "High"),
-    ]
-    .into_iter()
-    .filter(|(effort, _, _)| {
-        effort.is_none_or(|effort| supports_effort(effort) || reasoning_effort == Some(effort))
-    })
-    .map(|(_, value, name)| SessionConfigSelectOption::new(value, name))
-    .collect();
+    let effort_options = effort_choices(adapter.reasoning_efforts(), reasoning_effort)
+        .map(|(value, name)| SessionConfigSelectOption::new(value, name))
+        .collect();
     vec![
         SessionConfigOption::select(MODEL_CONFIG_ID, "Model", current.id(), groups)
             .category(SessionConfigOptionCategory::Model),
         SessionConfigOption::select(
             REASONING_EFFORT_CONFIG_ID,
             "Reasoning effort",
-            reasoning_effort.map_or("default", ReasoningEffort::as_str),
+            reasoning_effort
+                .as_ref()
+                .map_or("default", ReasoningEffort::as_str)
+                .to_owned(),
             vec![SessionConfigSelectGroup::new(
                 "reasoning-effort",
                 "Reasoning effort",
@@ -7822,6 +7835,25 @@ pub(super) mod tests {
         assert_eq!(adapter.selection().unwrap().model, "gpt-5.4-mini");
         assert_eq!(adapter.reasoning_effort().unwrap(), None);
         assert_eq!(response.config_options.len(), 2);
+    }
+
+    #[test]
+    fn reasoning_effort_choices_follow_the_catalog_and_preserve_the_selection() {
+        let extra = ReasoningEffort::from_id("xhigh").unwrap().unwrap();
+        let choices = effort_choices(vec![extra, ReasoningEffort::Low], Some(extra));
+        assert_eq!(
+            choices.collect::<Vec<_>>(),
+            [
+                ("default".into(), "Default".into()),
+                ("xhigh".into(), "Xhigh".into()),
+                ("low".into(), "Low".into()),
+            ]
+        );
+        assert_eq!(effort_choices(vec![], None).count(), 1);
+        assert_eq!(
+            effort_choices(vec![], Some(extra)).last().unwrap().0,
+            "xhigh"
+        );
     }
 
     #[test]

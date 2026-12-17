@@ -228,6 +228,25 @@ fn resolved_reasoning_effort_reaches_root_adapter_and_kit_children() {
     );
 }
 
+#[test]
+fn catalog_reasoning_effort_is_subscription_only_and_reaches_kit_children() {
+    let root = tempfile::tempdir().unwrap();
+    let effort = crate::ReasoningEffort::from_id("xhigh").unwrap();
+    let create = |provider| {
+        Runtime::new_with_provider_credentials_and_effort(
+            root.path(),
+            "test-model",
+            provider,
+            crate::credentials::CredentialStorage::Memory,
+            effort,
+        )
+    };
+    let runtime = create(crate::ProviderKind::OpenAiSubscription).unwrap();
+    assert_eq!(runtime.adapter.reasoning_effort().unwrap(), effort);
+    assert_eq!(runtime.subagents.child_config().reasoning_effort, effort);
+    assert!(create(crate::ProviderKind::OpenRouter).is_err());
+}
+
 mod model_persistence {
     use super::*;
     use crate::runtime::{AcpDriver, AcpDriverContext, SessionClaim};

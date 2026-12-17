@@ -76,6 +76,84 @@ pub(super) async fn discovered(session: &OpenAiSubscriptionSession) {
     assert_eq!(session.context_window.value.get(), Some(&272_000));
 }
 
+pub(in crate::provider) async fn populated_catalog(
+    body: &str,
+) -> (
+    crate::credentials::CredentialStorage,
+    SubscriptionModelCatalogCache,
+    tempfile::TempDir,
+) {
+    let (adapter, listener, directory) = adapter().await;
+    let (catalog, ()) = tokio::join!(adapter.model_catalog(), async {
+        respond(request(&listener).await, "200 OK", body).await;
+    });
+    catalog.unwrap();
+    (
+        adapter.config.credential_storage,
+        adapter.model_catalog,
+        directory,
+    )
+}
+
+#[tokio::test]
+async fn effort_presets_are_ordered_per_model_and_checked_at_session_start() {
+    let (mut adapter, listener, _directory) = adapter().await;
+    let xhigh = ReasoningEffort::from_id("xhigh").unwrap().unwrap();
+    adapter.reasoning_effort = Some(xhigh);
+    let (session, ()) = tokio::join!(adapter.start_session(SessionConfig::new("first")), async {
+        let stream = request(&listener).await;
+        assert_eq!(adapter.model_catalog.efforts("gpt-5.4"), None);
+        respond(
+            stream,
+            "200 OK",
+            r#"{"models":[
+                {"slug":"gpt-5.4","supported_reasoning_levels":[
+                    {"effort":"xhigh"},{"effort":"persistent"},{"effort":"ultra"},
+                    {"effort":"default"},{"effort":"bad id"},{"effort":1},
+                    {"effort":"low"},{"effort":"xhigh"}]},
+                {"slug":"other","supported_reasoning_levels":[]},
+                {"slug":"legacy"}
+            ]}"#,
+        )
+        .await;
+    });
+    drop(session.unwrap());
+    assert_eq!(
+        adapter.model_catalog.efforts("gpt-5.4"),
+        Some(vec![xhigh, ReasoningEffort::Low])
+    );
+    assert_eq!(adapter.model_catalog.efforts("other"), Some(Vec::new()));
+    assert_eq!(adapter.model_catalog.efforts("legacy"), None);
+    adapter.reasoning_effort = Some(ReasoningEffort::High);
+    assert!(
+        adapter
+            .start_session(SessionConfig::new("unsupported"))
+            .await
+            .is_err()
+    );
+
+    let record = auth::test_support::token_record("new-token", "new-account", "new-generation");
+    adapter
+        .config
+        .credential_storage
+        .entry("openai-subscription", "subscription")
+        .save(&serde_json::to_vec(&record).unwrap())
+        .unwrap();
+    adapter.reasoning_effort = Some(xhigh);
+    let (next, ()) = tokio::join!(adapter.start_session(SessionConfig::new("next")), async {
+        let stream = request(&listener).await;
+        assert_eq!(adapter.model_catalog.efforts("gpt-5.4"), None);
+        respond(stream, "200 OK", CATALOG).await;
+    });
+    assert!(next.is_err());
+    assert_eq!(adapter.model_catalog.efforts("gpt-5.4"), None);
+    adapter.reasoning_effort = Some(ReasoningEffort::High);
+    adapter
+        .start_session(SessionConfig::new("fallback"))
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn context_discovery_does_not_block_start_and_retries_failed_http() {
     let (adapter, listener, _directory) = adapter().await;

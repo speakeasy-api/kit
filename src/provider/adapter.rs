@@ -144,6 +144,9 @@ impl ModelSelection {
     }
 
     pub(crate) fn supports_reasoning_effort(&self, effort: ReasoningEffort) -> bool {
+        if matches!(effort, ReasoningEffort::Custom(_)) {
+            return self.provider == ProviderKind::OpenAiSubscription;
+        }
         match self.provider {
             ProviderKind::Gemini => gemini_thinking_for_model(&self.model, effort).is_ok(),
             _ => true,
@@ -186,33 +189,35 @@ pub struct ModelGroup {
 pub(crate) const USAGE_MODEL_METADATA_KEY: &str = "kit.model";
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(try_from = "String")]
 pub enum ReasoningEffort {
     Low,
     Medium,
     High,
+    Custom(EffortId),
 }
 
-impl ValueEnum for ReasoningEffort {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Low, Self::Medium, Self::High]
-    }
+// Keep selections Copy without interning untrusted catalog strings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EffortId([u8; 32]);
 
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(clap::builder::PossibleValue::new(match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }))
+impl TryFrom<String> for ReasoningEffort {
+    type Error = String;
+
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::from_id(&value)?.ok_or_else(|| "omit reasoning_effort for provider default".into())
     }
 }
 
 impl ReasoningEffort {
-    pub const fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             Self::Low => "low",
             Self::Medium => "medium",
             Self::High => "high",
+            Self::Custom(id) => std::str::from_utf8(&id.0)
+                .unwrap_or_default()
+                .trim_end_matches('\0'),
         }
     }
 
@@ -222,7 +227,21 @@ impl ReasoningEffort {
             "low" => Ok(Some(Self::Low)),
             "medium" => Ok(Some(Self::Medium)),
             "high" => Ok(Some(Self::High)),
-            _ => Err("unknown reasoning effort".into()),
+            // Codex aliases that require harness behavior, not wire efforts.
+            "persistent" | "ultra" => Err("unsupported reasoning mode".into()),
+            _ => {
+                let mut id = EffortId([0; 32]);
+                if value.len() > id.0.len()
+                    || !value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+                    || !value.bytes().all(|c| {
+                        c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, b'_' | b'-')
+                    })
+                {
+                    return Err("invalid reasoning effort identifier".into());
+                }
+                id.0[..value.len()].copy_from_slice(value.as_bytes());
+                Ok(Some(Self::Custom(id)))
+            }
         }
     }
 }
@@ -249,7 +268,7 @@ pub struct SelectableAdapter {
     openrouter_api_key: Option<OpenRouterApiKey>,
     openai_model_catalog: SubscriptionModelCatalogCache,
     gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
-    repair_inherited_gemini_effort: Arc<std::sync::atomic::AtomicBool>,
+    repair_inherited_effort: Arc<std::sync::atomic::AtomicBool>,
     inference: super::inference::Instances,
 }
 
@@ -292,6 +311,11 @@ impl SelectableAdapter {
         if !valid_model_id(&selection.model) {
             return Err("model name is outside canonical bounds".into());
         }
+        if matches!(reasoning_effort, Some(ReasoningEffort::Custom(_)))
+            && provider != ProviderKind::OpenAiSubscription
+        {
+            return Err("catalog reasoning efforts require an OpenAI subscription model".into());
+        }
         Ok(Self {
             session_observer: None,
             selection: Arc::new(Mutex::new(SessionSelection {
@@ -303,7 +327,7 @@ impl SelectableAdapter {
             openrouter_api_key,
             openai_model_catalog: SubscriptionModelCatalogCache::default(),
             gemini_non_thinking: Arc::new(Mutex::new(GeminiThinkingCache::default())),
-            repair_inherited_gemini_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inference: Default::default(),
         })
     }
@@ -324,8 +348,8 @@ impl SelectableAdapter {
         self
     }
 
-    pub(crate) fn with_repair_inherited_gemini_effort(mut self, repair: bool) -> Self {
-        self.repair_inherited_gemini_effort = Arc::new(std::sync::atomic::AtomicBool::new(repair));
+    pub(crate) fn with_repair_inherited_effort(mut self, repair: bool) -> Self {
+        self.repair_inherited_effort = Arc::new(std::sync::atomic::AtomicBool::new(repair));
         self
     }
 
@@ -383,7 +407,7 @@ impl SelectableAdapter {
                 openrouter_api_key: self.openrouter_api_key.clone(),
                 openai_model_catalog: self.openai_model_catalog.clone(),
                 gemini_non_thinking: self.gemini_non_thinking.clone(),
-                repair_inherited_gemini_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 inference: self.inference.clone(),
             },
             revision,
@@ -608,19 +632,70 @@ impl SelectableAdapter {
         Ok(())
     }
 
-    pub(crate) fn supports_reasoning_effort(&self, effort: ReasoningEffort) -> bool {
+    pub(crate) fn reasoning_efforts(&self) -> Vec<ReasoningEffort> {
         let Ok(model) = self.selection() else {
-            return true;
+            return Vec::new();
         };
-        if !model.supports_reasoning_effort(effort) {
-            return false;
+        if model.provider == ProviderKind::OpenAiSubscription
+            && let Some(efforts) = self.openai_model_catalog.efforts(&model.model)
+        {
+            return efforts;
         }
         if model.provider == ProviderKind::Gemini
             && is_gemini_thinking_vetoed(&self.gemini_non_thinking, &model.model)
         {
-            return false;
+            return Vec::new();
         }
-        true
+        [
+            ReasoningEffort::Low,
+            ReasoningEffort::Medium,
+            ReasoningEffort::High,
+        ]
+        .into_iter()
+        .filter(|effort| model.supports_reasoning_effort(*effort))
+        .collect()
+    }
+
+    fn inherited_effort_rejected(&self, active: &SessionSelection) -> bool {
+        let Some(effort) = active.reasoning_effort else {
+            return false;
+        };
+        let model = &active.model.model;
+        match active.model.provider {
+            ProviderKind::Gemini => is_gemini_thinking_vetoed(&self.gemini_non_thinking, model),
+            // A failed fetch is not evidence that a saved selection is obsolete.
+            ProviderKind::OpenAiSubscription => self
+                .openai_model_catalog
+                .cached()
+                .is_some_and(|catalog| !catalog.supports_effort(model, effort)),
+            _ => false,
+        }
+    }
+
+    fn validate_catalog_effort(
+        &self,
+        model: &ModelSelection,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<(), String> {
+        let Some(effort) = effort else { return Ok(()) };
+        let custom = matches!(effort, ReasoningEffort::Custom(_));
+        let supported = if model.provider == ProviderKind::OpenAiSubscription {
+            self.openai_model_catalog
+                .cached()
+                .map_or(!custom, |catalog| {
+                    catalog.supports_effort(&model.model, effort)
+                })
+        } else {
+            !custom
+        };
+        if !supported {
+            return Err(format!(
+                "Reasoning effort {:?} is not advertised for {}; select default reasoning effort",
+                effort.as_str(),
+                model.id()
+            ));
+        }
+        Ok(())
     }
 
     pub(crate) async fn preflight_model_switch(
@@ -630,7 +705,7 @@ impl SelectableAdapter {
         if selection.provider == ProviderKind::Gemini {
             self.probe_gemini_model_detail(selection).await?;
         }
-        self.validate_model_switch(selection)
+        self.validate_model_switch(selection).map(|_| ())
     }
 
     pub(crate) async fn preflight_reasoning_effort(
@@ -650,11 +725,15 @@ impl SelectableAdapter {
         Ok(())
     }
 
-    pub(crate) fn validate_model_switch(&self, selection: &ModelSelection) -> Result<(), String> {
+    fn validate_model_switch(
+        &self,
+        selection: &ModelSelection,
+    ) -> Result<Option<ReasoningEffort>, String> {
         if !valid_model_id(&selection.model) {
             return Err("model name is outside canonical bounds".into());
         }
         let reasoning_effort = self.reasoning_effort()?;
+        self.validate_catalog_effort(selection, reasoning_effort)?;
         if selection.provider == ProviderKind::Gemini
             && reasoning_effort.is_some()
             && is_gemini_thinking_vetoed(&self.gemini_non_thinking, &selection.model)
@@ -674,15 +753,18 @@ impl SelectableAdapter {
             self.gemini_non_thinking.clone(),
             &self.inference,
         )?;
-        Ok(())
+        Ok(reasoning_effort)
     }
 
     pub fn select(&self, selection: ModelSelection) -> Result<(), String> {
-        self.validate_model_switch(&selection)?;
+        let validated_effort = self.validate_model_switch(&selection)?;
         let mut current = self
             .selection
             .lock()
             .map_err(|_| "session selection lock is poisoned")?;
+        if current.reasoning_effort != validated_effort {
+            return Err("reasoning effort changed during model selection; retry".into());
+        }
         // Same lock order and failure semantics as `select_reasoning_effort`.
         if let Some(observer) = &self.session_observer {
             observer.set_model_and_reasoning_effort(&selection.id(), current.reasoning_effort)?;
@@ -697,6 +779,7 @@ impl SelectableAdapter {
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<(), String> {
         let model = self.selection()?;
+        self.validate_catalog_effort(&model, reasoning_effort)?;
         if model.provider == ProviderKind::Gemini
             && reasoning_effort.is_some()
             && is_gemini_thinking_vetoed(&self.gemini_non_thinking, &model.model)
@@ -708,7 +791,7 @@ impl SelectableAdapter {
         }
         KitAdapter::new_with_inference(
             model.provider,
-            model.model,
+            model.model.clone(),
             self.credential_storage.clone(),
             reasoning_effort,
             self.openrouter_api_key.as_ref(),
@@ -720,6 +803,9 @@ impl SelectableAdapter {
             .selection
             .lock()
             .map_err(|_| "session selection lock is poisoned")?;
+        if current.model != model {
+            return Err("model changed during reasoning effort selection; retry".into());
+        }
         // Selection -> transcript writer is the only nested lock order. Persist
         // before publishing the new revision; a rejected write leaves selection
         // unchanged, while unwinding isolates this selection via poison. Disk
@@ -752,7 +838,7 @@ impl ModelAdapter for SelectableAdapter {
 
     async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
         let repair_inherited = self
-            .repair_inherited_gemini_effort
+            .repair_inherited_effort
             .swap(false, std::sync::atomic::Ordering::AcqRel);
         let mut active = self
             .selection
@@ -774,22 +860,9 @@ impl ModelAdapter for SelectableAdapter {
         .await
         {
             Ok(inner) => inner,
-            Err(error)
-                if repair_inherited
-                    && active.model.provider == ProviderKind::Gemini
-                    && active.reasoning_effort.is_some()
-                    && is_gemini_thinking_vetoed(
-                        &self.gemini_non_thinking,
-                        &active.model.model,
-                    ) =>
-            {
+            Err(error) if repair_inherited && self.inherited_effort_rejected(&active) => {
                 active.reasoning_effort = None;
-                if let Ok(mut guard) = self.selection.lock()
-                    && guard.revision == active.revision
-                {
-                    guard.reasoning_effort = None;
-                }
-                KitAdapter::new_with_inference(
+                let repaired = KitAdapter::new_with_inference(
                     active.model.provider,
                     active.model.model.clone(),
                     self.credential_storage.clone(),
@@ -802,7 +875,13 @@ impl ModelAdapter for SelectableAdapter {
                 .map_err(LoopError::InvalidState)?
                 .start_session(config.clone())
                 .await
-                .map_err(|_| error)?
+                .map_err(|_| error)?;
+                if let Ok(mut guard) = self.selection.lock()
+                    && guard.revision == active.revision
+                {
+                    guard.reasoning_effort = None;
+                }
+                repaired
             }
             Err(error) => return Err(error),
         };
@@ -1189,7 +1268,7 @@ impl KitAdapter {
         }
         let mut config = OpenRouterConfig::new(instance.authentication.clone(), model)
             .with_base_url(&instance.endpoint);
-        apply_openrouter_reasoning_effort(&mut config, effort);
+        apply_openrouter_reasoning_effort(&mut config, effort)?;
         let provider = SpeakeasyProvider {
             openrouter: OpenRouterProvider::from(config),
             api_key: String::new(),
@@ -1267,7 +1346,7 @@ impl KitAdapter {
                     openrouter_api_key,
                     |name| std::env::var(name),
                 )?;
-                apply_openrouter_reasoning_effort(&mut config, reasoning_effort);
+                apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let models_url = models_url(&config.base_url);
                 let inner = OpenRouterAdapter::new(config)
                     .map_err(|error| error.to_string())?
@@ -1320,7 +1399,7 @@ impl KitAdapter {
                     .ok_or_else(|| SPEAKEASY_AUTH_REQUIRED.to_string())?;
                 let mut config =
                     OpenRouterConfig::new("unused", model).with_base_url(SPEAKEASY_COMPLETIONS_URL);
-                apply_openrouter_reasoning_effort(&mut config, reasoning_effort);
+                apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let provider = SpeakeasyProvider {
                     openrouter: OpenRouterProvider::from(config),
                     api_key: credentials.api_key.clone(),
@@ -1448,14 +1527,16 @@ fn normalized_openrouter_base_url(value: &str) -> Option<url::Url> {
 fn apply_openrouter_reasoning_effort(
     config: &mut OpenRouterConfig,
     reasoning_effort: Option<ReasoningEffort>,
-) {
+) -> Result<(), String> {
     if let Some(reasoning_effort) = reasoning_effort {
         config.reasoning_effort = Some(match reasoning_effort {
             ReasoningEffort::Low => OpenRouterReasoningEffort::Low,
             ReasoningEffort::Medium => OpenRouterReasoningEffort::Medium,
             ReasoningEffort::High => OpenRouterReasoningEffort::High,
+            ReasoningEffort::Custom(_) => return Err("unsupported OpenRouter effort".into()),
         });
     }
+    Ok(())
 }
 
 #[async_trait]
@@ -2424,6 +2505,7 @@ fn anthropic_config(
             ReasoningEffort::Low => ("/effort/low/supported", OutputEffort::Low),
             ReasoningEffort::Medium => ("/effort/medium/supported", OutputEffort::Medium),
             ReasoningEffort::High => ("/effort/high/supported", OutputEffort::High),
+            ReasoningEffort::Custom(_) => return Err(unavailable()),
         };
         if !metadata.supports("/effort/supported") || !metadata.supports(path) {
             return Err(unavailable());
@@ -2441,6 +2523,7 @@ fn anthropic_config(
             ReasoningEffort::Low => 1024,
             ReasoningEffort::Medium => 4096,
             ReasoningEffort::High => 8192,
+            ReasoningEffort::Custom(_) => return Err(unavailable()),
         };
         let budget_tokens = desired.min(limit - 1).min(config.max_tokens - 1);
         Ok(config.with_thinking(ThinkingConfig::Enabled { budget_tokens }))
@@ -2575,7 +2658,7 @@ fn gemini_thinking_for_model(
     if normalized == "gemini-3.1-flash-image" || normalized.starts_with("gemini-3.1-flash-image-") {
         return match effort {
             ReasoningEffort::High => Ok(GeminiThinkingConfig::level(GeminiThinkingLevel::High)),
-            ReasoningEffort::Low | ReasoningEffort::Medium => Err(format!(
+            _ => Err(format!(
                 "Cannot configure {} reasoning effort for Gemini model {model:?}; select high or default reasoning effort",
                 effort.as_str()
             )),
@@ -2591,6 +2674,7 @@ fn gemini_thinking_for_model(
             ReasoningEffort::Low => 1024,
             ReasoningEffort::Medium => 4096,
             ReasoningEffort::High => 8192,
+            ReasoningEffort::Custom(_) => return Err("unsupported Gemini effort".into()),
         };
         return Ok(GeminiThinkingConfig::budget(budget));
     }
@@ -2607,6 +2691,7 @@ fn gemini_thinking_for_model(
             ReasoningEffort::Low => GeminiThinkingLevel::Low,
             ReasoningEffort::Medium => GeminiThinkingLevel::Medium,
             ReasoningEffort::High => GeminiThinkingLevel::High,
+            ReasoningEffort::Custom(_) => return Err("unsupported Gemini effort".into()),
         };
         return Ok(GeminiThinkingConfig::level(level));
     }
@@ -3159,18 +3244,81 @@ mod tests {
         stamp_context_window,
     };
 
+    #[tokio::test]
+    async fn subscription_effort_switches_validate_before_commit_and_repair_stale_resume() {
+        let (storage, cache, _dir) = crate::provider::chatgpt::catalog_tests::populated_catalog(
+            r#"{"models":[{"slug":"a","supported_reasoning_levels":[{"effort":"xhigh"}]},
+                          {"slug":"b","supported_reasoning_levels":[]}]}"#,
+        )
+        .await;
+        let provider = ProviderKind::OpenAiSubscription;
+        let xhigh = ReasoningEffort::from_id("xhigh").unwrap().unwrap();
+        let mut adapter =
+            SelectableAdapter::new_with_credentials(provider, "a", storage.clone()).unwrap();
+        adapter.openai_model_catalog = cache.clone();
+        assert_eq!(adapter.reasoning_efforts(), [xhigh]);
+        adapter.select_reasoning_effort(Some(xhigh)).unwrap();
+        assert!(adapter.select(ModelSelection::new(provider, "b")).is_err());
+        assert_eq!(adapter.selection().unwrap().model, "a");
+        assert_eq!(adapter.reasoning_effort().unwrap(), Some(xhigh));
+        adapter.select_reasoning_effort(None).unwrap();
+        adapter.select(ModelSelection::new(provider, "b")).unwrap();
+        assert!(adapter.reasoning_efforts().is_empty());
+
+        let mut stale =
+            SelectableAdapter::new_with_credentials_and_effort(provider, "b", storage, Some(xhigh))
+                .unwrap();
+        stale.openai_model_catalog = cache;
+        assert!(
+            stale
+                .start_session(SessionConfig::new("explicit"))
+                .await
+                .is_err()
+        );
+        assert_eq!(stale.reasoning_effort().unwrap(), Some(xhigh));
+        let resumed = stale.with_repair_inherited_effort(true);
+        resumed
+            .start_session(SessionConfig::new("resumed"))
+            .await
+            .unwrap();
+        assert_eq!(resumed.reasoning_effort().unwrap(), None);
+    }
+
+    #[test]
+    fn catalog_efforts_are_bounded_and_require_advertisement() {
+        for invalid in [
+            "",
+            "High",
+            "a b",
+            "a\0",
+            "persistent",
+            "ultra",
+            &"a".repeat(33),
+        ] {
+            assert!(ReasoningEffort::from_id(invalid).is_err());
+        }
+        let custom = ReasoningEffort::from_id("xhigh").unwrap().unwrap();
+        assert_eq!(custom.as_str(), "xhigh");
+        for provider in [ProviderKind::OpenAiSubscription, ProviderKind::OpenRouter] {
+            let adapter = SelectableAdapter::new(provider, "test").unwrap();
+            assert!(!adapter.reasoning_efforts().contains(&custom));
+            assert!(adapter.select_reasoning_effort(Some(custom)).is_err());
+            assert_eq!(adapter.reasoning_effort().unwrap(), None);
+        }
+    }
+
     #[test]
     fn openrouter_reasoning_effort_preserves_default_and_maps_explicit_value() {
         let mut config = OpenRouterConfig::new("test-key", "test/model");
         config.reasoning_effort = Some(OpenRouterReasoningEffort::Custom("env-default".into()));
 
-        apply_openrouter_reasoning_effort(&mut config, None);
+        apply_openrouter_reasoning_effort(&mut config, None).unwrap();
         assert_eq!(
             config.reasoning_effort,
             Some(OpenRouterReasoningEffort::Custom("env-default".into()))
         );
 
-        apply_openrouter_reasoning_effort(&mut config, Some(ReasoningEffort::High));
+        apply_openrouter_reasoning_effort(&mut config, Some(ReasoningEffort::High)).unwrap();
         assert_eq!(
             config.reasoning_effort,
             Some(OpenRouterReasoningEffort::High)

@@ -2870,28 +2870,6 @@ fn v2_config_options_for(
     reasoning: Option<crate::provider::ReasoningEffort>,
     catalog: &[crate::provider::ModelGroup],
 ) -> Vec<wire::SessionConfigOption> {
-    v2_config_options_with_filter(current, reasoning, catalog, |effort| {
-        adapter.supports_reasoning_effort(effort)
-    })
-}
-
-#[cfg(test)]
-fn v2_config_options(
-    current: &crate::provider::ModelSelection,
-    reasoning: Option<crate::provider::ReasoningEffort>,
-    catalog: &[crate::provider::ModelGroup],
-) -> Vec<wire::SessionConfigOption> {
-    v2_config_options_with_filter(current, reasoning, catalog, |effort| {
-        current.supports_reasoning_effort(effort)
-    })
-}
-
-fn v2_config_options_with_filter(
-    current: &crate::provider::ModelSelection,
-    reasoning: Option<crate::provider::ReasoningEffort>,
-    catalog: &[crate::provider::ModelGroup],
-    supports_effort: impl Fn(crate::provider::ReasoningEffort) -> bool,
-) -> Vec<wire::SessionConfigOption> {
     let groups = catalog
         .iter()
         .map(|group| {
@@ -2916,29 +2894,18 @@ fn v2_config_options_with_filter(
             wire::SessionConfigSelectGroup::new(group.provider.as_str(), name, options)
         })
         .collect::<Vec<_>>();
-    let effort_options = [
-        (None, "default", "Default"),
-        (Some(crate::provider::ReasoningEffort::Low), "low", "Low"),
-        (
-            Some(crate::provider::ReasoningEffort::Medium),
-            "medium",
-            "Medium",
-        ),
-        (Some(crate::provider::ReasoningEffort::High), "high", "High"),
-    ]
-    .into_iter()
-    .filter(|(effort, _, _)| {
-        effort.is_none_or(|effort| supports_effort(effort) || reasoning == Some(effort))
-    })
-    .map(|(_, value, name)| wire::SessionConfigSelectOption::new(value, name))
-    .collect();
+    let effort_options = super::effort_choices(adapter.reasoning_efforts(), reasoning)
+        .map(|(value, name)| wire::SessionConfigSelectOption::new(value, name))
+        .collect();
     vec![
         wire::SessionConfigOption::select(super::MODEL_CONFIG_ID, "Model", current.id(), groups)
             .category(wire::SessionConfigOptionCategory::Model),
         wire::SessionConfigOption::select(
             super::REASONING_EFFORT_CONFIG_ID,
             "Reasoning effort",
-            reasoning.map_or("default", crate::provider::ReasoningEffort::as_str),
+            reasoning
+                .as_ref()
+                .map_or("default", crate::provider::ReasoningEffort::as_str),
             vec![wire::SessionConfigSelectGroup::new(
                 "reasoning-effort",
                 "Reasoning effort",
@@ -9292,7 +9259,9 @@ for line in sys.stdin:
             models: vec!["test-model".into(), "other-model".into()],
         }];
 
-        let options = v2_config_options(
+        let adapter = SelectableAdapter::new(current.provider, &current.model).unwrap();
+        let options = v2_config_options_for(
+            &adapter,
             &current,
             Some(crate::provider::ReasoningEffort::High),
             &catalog,

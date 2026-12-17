@@ -174,22 +174,15 @@ enum CredentialStoreKind {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ReasoningEffortArg {
-    Default,
-    Low,
-    Medium,
-    High,
-}
+struct ReasoningEffortArg(Option<kit::ReasoningEffort>);
 
-impl ReasoningEffortArg {
-    const fn resolved(self) -> Option<kit::ReasoningEffort> {
-        match self {
-            Self::Default => None,
-            Self::Low => Some(kit::ReasoningEffort::Low),
-            Self::Medium => Some(kit::ReasoningEffort::Medium),
-            Self::High => Some(kit::ReasoningEffort::High),
-        }
-    }
+fn reasoning_effort_arg() -> clap::Arg {
+    clap::Arg::new("reasoning_effort")
+        .long("reasoning-effort")
+        .value_name("REASONING_EFFORT")
+        .value_parser(|id: &str| kit::ReasoningEffort::from_id(id).map(ReasoningEffortArg))
+        .action(clap::ArgAction::Set)
+        .help("Model-supported reasoning effort or `default` to use the provider default")
 }
 
 // Keep Clap's public builder and fallible accessors here: derive-generated lint
@@ -731,7 +724,7 @@ Root settings:
   root                              Working directory and project context
   model                             Default model ID
   provider                          Model provider: openai-subscription, openrouter, speakeasy, anthropic, gemini
-  reasoning_effort                  Reasoning effort: low, medium, high; unset for provider default
+  reasoning_effort                  Model-supported reasoning effort; unset for provider default
   a2a                               A2A listener bind address (e.g. 127.0.0.1:7331)
   mcp_config                        MCP server configuration path
   credential_store                  Credential backend: memory, keychain, file
@@ -947,14 +940,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set)
-                    .help("Reasoning effort (defaults to config or provider default)"),
-            );
+            let command = command.arg(reasoning_effort_arg());
             let command = command.arg(
                 clap::Arg::new("a2a")
                     .long("a2a")
@@ -1096,13 +1082,7 @@ impl Command {
                     .value_parser(clap::value_parser!(kit::ProviderKind))
                     .action(clap::ArgAction::Set),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set),
-            );
+            let command = command.arg(reasoning_effort_arg());
             let command = McpArgs::augment_command(command);
             let command = command.arg(
                 clap::Arg::new("session_id")
@@ -1200,13 +1180,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set),
-            );
+            let command = command.arg(reasoning_effort_arg());
             let command = McpArgs::augment_command(command);
             let command = command.arg(
                 clap::Arg::new("resume")
@@ -1275,13 +1249,7 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .help("Model provider (defaults to config or `openai-subscription`)"),
             );
-            let command = command.arg(
-                clap::Arg::new("reasoning_effort")
-                    .long("reasoning-effort")
-                    .value_name("REASONING_EFFORT")
-                    .value_parser(clap::value_parser!(ReasoningEffortArg))
-                    .action(clap::ArgAction::Set),
-            );
+            let command = command.arg(reasoning_effort_arg());
             let command = command.arg(
                 clap::Arg::new("a2a")
                     .long("a2a")
@@ -1430,20 +1398,6 @@ impl ValueEnum for CredentialStoreKind {
             Self::Memory => "memory",
             Self::Keychain => "keychain",
             Self::File => "file",
-        }))
-    }
-}
-
-impl ValueEnum for ReasoningEffortArg {
-    fn value_variants<'a>() -> &'a [Self] {
-        &[Self::Default, Self::Low, Self::Medium, Self::High]
-    }
-    fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
-        Some(clap::builder::PossibleValue::new(match self {
-            Self::Default => "default",
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
         }))
     }
 }
@@ -1750,7 +1704,7 @@ impl Config {
     }
 
     fn reasoning_effort(&self, value: Option<ReasoningEffortArg>) -> Option<kit::ReasoningEffort> {
-        value.map_or(self.reasoning_effort, ReasoningEffortArg::resolved)
+        value.map_or(self.reasoning_effort, |arg| arg.0)
     }
 
     fn a2a(&self, value: Option<String>) -> Option<String> {
@@ -3819,6 +3773,29 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_effort_accepts_model_ids_and_explicit_default() {
+        let config: Config = toml::from_str(r#"reasoning_effort = "xhigh""#).unwrap();
+        assert_eq!(config.reasoning_effort(None).unwrap().as_str(), "xhigh");
+        for (id, expected) in [("new_level", Some("new_level")), ("default", None)] {
+            let cli = Cli::try_parse_from(["kit", "serve", "--reasoning-effort", id]).unwrap();
+            let Command::Serve {
+                reasoning_effort, ..
+            } = cli.command
+            else {
+                panic!("expected serve command");
+            };
+            let resolved = config.reasoning_effort(reasoning_effort);
+            assert_eq!(
+                resolved.as_ref().map(kit::ReasoningEffort::as_str),
+                expected
+            );
+        }
+        for id in ["bad id", "persistent", "ultra"] {
+            assert!(Cli::try_parse_from(["kit", "serve", "--reasoning-effort", id]).is_err());
+        }
+    }
+
+    #[test]
     fn config_file_supplies_defaults_and_cli_values_win() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("config.toml");
@@ -3860,11 +3837,11 @@ credential_dir = "/configured/credentials"
             Some(kit::ReasoningEffort::Medium)
         );
         assert_eq!(
-            config.reasoning_effort(Some(ReasoningEffortArg::High)),
+            config.reasoning_effort(Some(ReasoningEffortArg(Some(kit::ReasoningEffort::High)))),
             Some(kit::ReasoningEffort::High)
         );
         assert_eq!(
-            config.reasoning_effort(Some(ReasoningEffortArg::Default)),
+            config.reasoning_effort(Some(ReasoningEffortArg(None))),
             None
         );
         assert_eq!(config.a2a(None).as_deref(), Some("127.0.0.1:7331"));
@@ -4643,7 +4620,7 @@ future_option = true
             for setting in [
                 "Default model ID",
                 "Model provider: openai-subscription, openrouter, speakeasy, anthropic, gemini",
-                "Reasoning effort: low, medium, high; unset for provider default",
+                "Model-supported reasoning effort; unset for provider default",
                 "A2A listener bind address (e.g. 127.0.0.1:7331)",
                 "Credential backend: memory, keychain, file",
                 "Directory for the file credential backend",

@@ -63,6 +63,13 @@ automatically and require no additional configuration. Kit retries temporary fai
 when it is safe to do so; if a request fails, it reports the error rather than risk
 silently repeating an accepted request.
 
+Run `/effort` in the TUI to see the reasoning levels Kit supports for the selected
+subscription model. For example, if the picker lists `xhigh`, use `/effort xhigh`
+or pass `--reasoning-effort xhigh` on the command line. When the catalog omits
+reasoning levels, Kit offers `low`, `medium`, and `high`. If the model lists no
+levels, use `default`. If a different model rejects your selection, run
+`/effort default` before switching models.
+
 Use `kit auth status openai` with the same credential-store options to check the credential.
 
 `kit auth logout openai` revokes the refresh token before local deletion and keeps
@@ -327,7 +334,7 @@ A representative configuration is:
 root = "/path/to/project"
 provider = "openai-subscription" # or "openrouter" or "speakeasy"
 model = "gpt-5.4"
-reasoning_effort = "medium" # low, medium, or high
+reasoning_effort = "medium" # choose a level listed by /effort
 a2a = "127.0.0.1:7331"
 capture_error_spans = false # optional local context in fatal error logs
 skill_poll_interval_seconds = 5 # 0 disables live skill catalog polling

@@ -64,6 +64,13 @@ struct Record {
     model: Option<String>,
 }
 
+fn recorded_effort(effort: Option<crate::ReasoningEffort>) -> String {
+    effort
+        .as_ref()
+        .map_or("default", crate::ReasoningEffort::as_str)
+        .into()
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SessionMetadata {
@@ -1337,11 +1344,7 @@ impl Writer {
             redirect: None,
             child: None,
             snapshot: None,
-            reasoning_effort: Some(
-                effort
-                    .map_or("default", crate::ReasoningEffort::as_str)
-                    .into(),
-            ),
+            reasoning_effort: Some(recorded_effort(effort)),
             model: None,
         };
         self.write_record(record, generation)?;
@@ -1401,11 +1404,7 @@ impl Writer {
             redirect: None,
             child: None,
             snapshot: None,
-            reasoning_effort: effort_changed.then(|| {
-                effort
-                    .map_or("default", crate::ReasoningEffort::as_str)
-                    .into()
-            }),
+            reasoning_effort: effort_changed.then(|| recorded_effort(effort)),
             model: model_changed.then(|| model.into()),
         };
         self.write_record(record, generation)?;
@@ -3367,11 +3366,7 @@ fn establish_scoped_authority(
                 replacement: None,
                 redirect: None,
                 child: None,
-                reasoning_effort: reasoning_effort.map(|effort| {
-                    effort
-                        .map_or("default", crate::ReasoningEffort::as_str)
-                        .into()
-                }),
+                reasoning_effort: reasoning_effort.map(recorded_effort),
                 model: model.map(str::to_owned),
                 snapshot: Some(ChildSnapshot {
                     replacement: items.to_vec(),
@@ -3396,11 +3391,7 @@ fn establish_scoped_authority(
                 replacement: Some(title_seed.to_vec()),
                 redirect: None,
                 child: None,
-                reasoning_effort: reasoning_effort.map(|effort| {
-                    effort
-                        .map_or("default", crate::ReasoningEffort::as_str)
-                        .into()
-                }),
+                reasoning_effort: reasoning_effort.map(recorded_effort),
                 model: model.map(str::to_owned),
                 snapshot: None,
             },
@@ -3423,11 +3414,7 @@ fn establish_scoped_authority(
             replacement: Some(items.to_vec()),
             redirect: None,
             child: None,
-            reasoning_effort: reasoning_effort.map(|effort| {
-                effort
-                    .map_or("default", crate::ReasoningEffort::as_str)
-                    .into()
-            }),
+            reasoning_effort: reasoning_effort.map(recorded_effort),
             model: model.map(str::to_owned),
             snapshot: None,
         },
@@ -3750,6 +3737,7 @@ mod tests {
             Some(crate::ReasoningEffort::Low),
             Some(crate::ReasoningEffort::Medium),
             Some(crate::ReasoningEffort::High),
+            crate::ReasoningEffort::from_id("xhigh").unwrap(),
             None,
         ] {
             opened.observer.set_reasoning_effort(effort).unwrap();
@@ -3817,7 +3805,7 @@ mod tests {
     fn reasoning_effort_records_validate_schema_payload_and_ids() {
         let base = json!({"schema_version": SCHEMA_VERSION, "session_id": "abc",
             "generation": 1, "replacement": [Item::text(ItemKind::System, "system")]});
-        for invalid in [json!("unknown"), json!(42), json!(null), json!({})] {
+        for invalid in [json!("bad id"), json!(42), json!(null), json!({})] {
             let record = json!({"schema_version": REASONING_SCHEMA_VERSION,
                 "session_id": "abc", "generation": 2, "workspace_root": "/workspace",
                 "reasoning_effort": invalid});
@@ -5933,8 +5921,10 @@ mod tests {
                 .collect();
             // Both histories revisit the other's final state, but neither is
             // an append prefix: base -> high -> low/default versus the reverse.
-            records[1]["reasoning_effort"] =
-                json!(last.map_or("default", crate::ReasoningEffort::as_str));
+            records[1]["reasoning_effort"] = json!(
+                last.as_ref()
+                    .map_or("default", crate::ReasoningEffort::as_str)
+            );
             records[2]["reasoning_effort"] = json!("high");
             let conflicting = records
                 .iter()

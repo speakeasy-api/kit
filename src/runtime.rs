@@ -2042,37 +2042,38 @@ impl Runtime {
             )?
             .with_inference(self.adapter.inference())
             .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
-            .with_repair_inherited_gemini_effort(opened.reasoning_effort.flatten().is_some())
+            .with_repair_inherited_effort(opened.reasoning_effort.flatten().is_some())
             .with_session_observer(opened.observer.clone(), !request.resume)?;
-            if request.resume && self.model_override && selection.provider != ProviderKind::Gemini {
+            let defer_override = selection.provider == ProviderKind::Gemini
+                || (selection.provider == ProviderKind::OpenAiSubscription
+                    && opened.reasoning_effort.flatten().is_some());
+            if request.resume && self.model_override && !defer_override {
                 opened
                     .observer
                     .set_model_and_reasoning_effort(&selection.id(), reasoning_effort)?;
             }
-            let pending_selection_persist = if request.resume
-                && self.model_override
-                && selection.provider == ProviderKind::Gemini
-            {
-                Some((
-                    opened.observer.clone(),
-                    Some(selection.id()),
-                    adapter.clone(),
-                ))
-            } else if request.resume
-                && !self.model_override
-                && restored.fallback.is_none()
-                && opened.reasoning_effort.is_some()
-            {
-                Some((opened.observer.clone(), None, adapter.clone()))
-            } else {
-                None
-            };
+            let pending_selection_persist =
+                if request.resume && self.model_override && defer_override {
+                    Some((
+                        opened.observer.clone(),
+                        Some(selection.id()),
+                        adapter.clone(),
+                    ))
+                } else if request.resume
+                    && !self.model_override
+                    && restored.fallback.is_none()
+                    && opened.reasoning_effort.is_some()
+                {
+                    Some((opened.observer.clone(), None, adapter.clone()))
+                } else {
+                    None
+                };
             let saved_reasoning_effort = opened.reasoning_effort;
             let pending_creation = (!request.resume).then(|| opened.observer.clone());
             let skills = self.fresh_skills();
             let compactor = self
                 .compactor(
-                    adapter.clone().with_repair_inherited_gemini_effort(false),
+                    adapter.clone().with_repair_inherited_effort(false),
                     Some(opened.observer.clone()),
                     session_id.clone(),
                     None,
@@ -2535,7 +2536,7 @@ impl Runtime {
             adapter
                 .with_inference(self.adapter.inference())
                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
-                .with_repair_inherited_gemini_effort(
+                .with_repair_inherited_effort(
                     !had_selected && opened.reasoning_effort.flatten().is_some(),
                 )
                 .with_session_observer(opened.observer.clone(), is_fork || !request.resume)
@@ -2547,7 +2548,7 @@ impl Runtime {
         let skill_catalog = current_skills.skills;
         let compactor = self
             .compactor(
-                adapter.clone().with_repair_inherited_gemini_effort(false),
+                adapter.clone().with_repair_inherited_effort(false),
                 Some(opened.observer.clone()),
                 session_id.clone(),
                 Some(context.activity.clone()),
