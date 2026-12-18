@@ -143,6 +143,83 @@ struct ModelEfforts {
     multi_agent: Option<ReasoningEffort>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedSubscriptionCatalog {
+    context_windows: HashMap<String, u64>,
+    visible_models: Vec<String>,
+    known_models: HashSet<String>,
+    efforts: HashMap<String, CachedModelEfforts>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedModelEfforts {
+    presets: Vec<String>,
+    persistent: bool,
+    multi_agent: Option<String>,
+}
+
+impl From<&SubscriptionModelCatalog> for CachedSubscriptionCatalog {
+    fn from(catalog: &SubscriptionModelCatalog) -> Self {
+        Self {
+            context_windows: catalog.context_windows.clone(),
+            visible_models: catalog.visible_models.clone(),
+            known_models: catalog.known_models.clone(),
+            efforts: catalog
+                .efforts
+                .iter()
+                .map(|(model, efforts)| {
+                    (
+                        model.clone(),
+                        CachedModelEfforts {
+                            presets: efforts
+                                .presets
+                                .iter()
+                                .map(|effort| effort.wire_id().to_owned())
+                                .collect(),
+                            persistent: efforts.persistent,
+                            multi_agent: efforts
+                                .multi_agent
+                                .map(|effort| effort.wire_id().to_owned()),
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
+impl CachedSubscriptionCatalog {
+    fn into_catalog(self) -> SubscriptionModelCatalog {
+        SubscriptionModelCatalog {
+            context_windows: self.context_windows,
+            visible_models: self.visible_models,
+            known_models: self.known_models,
+            efforts: self
+                .efforts
+                .into_iter()
+                .map(|(model, efforts)| {
+                    let presets = efforts
+                        .presets
+                        .into_iter()
+                        .filter_map(|id| ReasoningEffort::from_wire(&id).ok())
+                        .collect();
+                    let multi_agent = efforts
+                        .multi_agent
+                        .and_then(|id| ReasoningEffort::from_wire(&id).ok());
+                    (
+                        model,
+                        ModelEfforts {
+                            presets,
+                            persistent: efforts.persistent,
+                            multi_agent,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
+}
+
 impl ModelEfforts {
     fn for_modes(&self, modes: crate::ExecutionModes) -> Option<ReasoningEffort> {
         // Codex resolves the catalog preset `persistent` to the Responses API
@@ -378,36 +455,76 @@ impl OpenAiSubscriptionAdapter {
     ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
         let deadline = auth::checked_deadline(timeout)
             .map_err(|error| LoopError::Provider(error.to_string()))?;
-        let lookup = self.model_catalog.get_or_try_init(binding, || async {
-            match self.catalog_client.fetch(credentials, timeout).await {
-                Err(CatalogFetchError { refused: true, .. }) => {
-                    let storage = self.config.credential_storage.clone();
-                    let rejected = credentials.clone();
-                    let fresh = tokio::task::spawn_blocking(move || {
-                        auth::refresh_after_unauthorized(
-                            &storage,
-                            rejected.access_token(),
-                            deadline,
-                        )
-                    })
-                    .await
-                    .map_err(|_| LoopError::Provider("OpenAI authentication worker failed".into()))?
-                    .map_err(|error| LoopError::Provider(error.to_string()))?;
-                    // A concurrent login can replace even the same account's cache binding.
-                    let actual = fresh
-                        .binding()
-                        .map_err(|error| LoopError::Provider(error.to_string()))?;
-                    if &actual != binding {
-                        return Err(protocol("OpenAI credentials changed during catalog lookup"));
+        let cache_key = super::catalog_cache::cache_key(&[
+            b"openai-subscription",
+            self.catalog_client.endpoint.as_bytes(),
+            binding.account_id.as_bytes(),
+            binding.generation.as_bytes(),
+        ]);
+        let lookup =
+            self.model_catalog.get_or_try_init(binding, || async {
+                if let Some((cached, freshness)) = super::catalog_cache::load::<
+                    CachedSubscriptionCatalog,
+                >(
+                    &self.catalog_client.endpoint, &cache_key
+                ) {
+                    if freshness == super::catalog_cache::CacheFreshness::Stale {
+                        let client = self.catalog_client.clone();
+                        let creds = credentials.clone();
+                        let key = cache_key.clone();
+                        tokio::spawn(async move {
+                            if let Ok(fresh) =
+                                client.fetch(&creds, MODEL_CATALOG_AUTH_TIMEOUT).await
+                            {
+                                super::catalog_cache::store(
+                                    &client.endpoint,
+                                    &key,
+                                    &CachedSubscriptionCatalog::from(&fresh),
+                                );
+                            }
+                        });
                     }
-                    self.catalog_client
-                        .fetch(&fresh, timeout)
-                        .await
-                        .map_err(|error| error.error)
+                    return Ok(cached.into_catalog());
                 }
-                result => result.map_err(|error| error.error),
-            }
-        });
+                let catalog = match self.catalog_client.fetch(credentials, timeout).await {
+                    Err(CatalogFetchError { refused: true, .. }) => {
+                        let storage = self.config.credential_storage.clone();
+                        let rejected = credentials.clone();
+                        let fresh = tokio::task::spawn_blocking(move || {
+                            auth::refresh_after_unauthorized(
+                                &storage,
+                                rejected.access_token(),
+                                deadline,
+                            )
+                        })
+                        .await
+                        .map_err(|_| {
+                            LoopError::Provider("OpenAI authentication worker failed".into())
+                        })?
+                        .map_err(|error| LoopError::Provider(error.to_string()))?;
+                        // A concurrent login can replace even the same account's cache binding.
+                        let actual = fresh
+                            .binding()
+                            .map_err(|error| LoopError::Provider(error.to_string()))?;
+                        if &actual != binding {
+                            return Err(protocol(
+                                "OpenAI credentials changed during catalog lookup",
+                            ));
+                        }
+                        self.catalog_client
+                            .fetch(&fresh, timeout)
+                            .await
+                            .map_err(|error| error.error)?
+                    }
+                    result => result.map_err(|error| error.error)?,
+                };
+                super::catalog_cache::store(
+                    &self.catalog_client.endpoint,
+                    &cache_key,
+                    &CachedSubscriptionCatalog::from(&catalog),
+                );
+                Ok(catalog)
+            });
         tokio::time::timeout_at(deadline.into(), lookup)
             .await
             .map_err(|_| protocol("OpenAI model catalog lookup timed out"))?
@@ -441,10 +558,52 @@ impl OpenAiSubscriptionAdapter {
         proxy: &Proxy,
         timeout: Duration,
     ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
+        let cache_key = super::catalog_cache::cache_key(&[
+            b"openai-subscription-proxy",
+            self.catalog_client.endpoint.as_bytes(),
+            proxy.binding.account_id.as_bytes(),
+        ]);
         self.model_catalog
             .get_or_try_init(&proxy.binding, || async {
+                if let Some((cached, freshness)) = super::catalog_cache::load::<
+                    CachedSubscriptionCatalog,
+                >(
+                    &self.catalog_client.endpoint, &cache_key
+                ) {
+                    if freshness == super::catalog_cache::CacheFreshness::Stale {
+                        let client = self.catalog_client.clone();
+                        let proxy_endpoint = proxy.endpoint.clone();
+                        let proxy_auth = proxy.authentication.clone();
+                        let proxy_binding = proxy.binding.clone();
+                        let key = cache_key.clone();
+                        tokio::spawn(async move {
+                            let bg_proxy = Proxy {
+                                endpoint: proxy_endpoint,
+                                authentication: proxy_auth,
+                                binding: proxy_binding,
+                            };
+                            if let Ok(attempt) =
+                                authenticate_proxy(&bg_proxy, None, MODEL_CATALOG_AUTH_TIMEOUT)
+                                    .await
+                                && let Ok(fresh) = client
+                                    .fetch_with(
+                                        attempt.headers().clone(),
+                                        MODEL_CATALOG_AUTH_TIMEOUT,
+                                    )
+                                    .await
+                            {
+                                super::catalog_cache::store(
+                                    &client.endpoint,
+                                    &key,
+                                    &CachedSubscriptionCatalog::from(&fresh),
+                                );
+                            }
+                        });
+                    }
+                    return Ok(cached.into_catalog());
+                }
                 let attempt = authenticate_proxy(proxy, None, timeout).await?;
-                match self
+                let catalog = match self
                     .catalog_client
                     .fetch_with(attempt.headers().clone(), timeout)
                     .await
@@ -456,10 +615,16 @@ impl OpenAiSubscriptionAdapter {
                         self.catalog_client
                             .fetch_with(retry.headers().clone(), timeout)
                             .await
-                            .map_err(|error| error.error)
+                            .map_err(|error| error.error)?
                     }
-                    result => result.map_err(|error| error.error),
-                }
+                    result => result.map_err(|error| error.error)?,
+                };
+                super::catalog_cache::store(
+                    &self.catalog_client.endpoint,
+                    &cache_key,
+                    &CachedSubscriptionCatalog::from(&catalog),
+                );
+                Ok(catalog)
             })
             .await
     }

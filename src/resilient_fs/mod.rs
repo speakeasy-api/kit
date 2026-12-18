@@ -1233,10 +1233,8 @@ impl Fs {
             return Err(error(io::ErrorKind::NotFound, "removed ancestor"));
         }
         let path = Self::disk_path(s, path);
-        Ok(Metadata::disk(
-            self.service.backend.metadata(&path, false)?,
-            self.service.backend.identity(&path, false)?,
-        ))
+        let (meta, id) = self.service.backend.metadata_with_identity(&path, false)?;
+        Ok(Metadata::disk(meta, id))
     }
     fn object(&self, s: &mut State, path: &Path) -> io::Result<Obj> {
         if let Some(e) = s.entries.iter().find(|e| e.path == path) {
@@ -1918,15 +1916,47 @@ impl Fs {
         }
         Ok(())
     }
+    fn secure_path_disk(&self, path: &Path, final_link: bool) -> io::Result<()> {
+        let mut cur = PathBuf::new();
+        for c in path.components() {
+            cur.push(c.as_os_str());
+            if final_link && cur == path {
+                break;
+            }
+            match self.service.backend.metadata(&cur, false) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(error(
+                        io::ErrorKind::PermissionDenied,
+                        "symlink in managed path",
+                    ));
+                }
+                Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
     pub fn metadata<P: AsRef<Path>>(&self, path: P) -> io::Result<Metadata> {
         let path = self.norm(path.as_ref())?;
         let s = self.state()?;
+        if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
+            drop(s);
+            self.secure_path_disk(&path, false)?;
+            let (meta, id) = self.service.backend.metadata_with_identity(&path, false)?;
+            return Ok(Metadata::disk(meta, id));
+        }
         self.secure_path(&s, &path, false)?;
         self.lookup(&s, &path)
     }
     pub fn symlink_metadata<P: AsRef<Path>>(&self, path: P) -> io::Result<Metadata> {
         let path = self.norm(path.as_ref())?;
         let s = self.state()?;
+        if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
+            drop(s);
+            self.secure_path_disk(&path, true)?;
+            let (meta, id) = self.service.backend.metadata_with_identity(&path, false)?;
+            return Ok(Metadata::disk(meta, id));
+        }
         self.secure_path(&s, &path, true)?;
         self.lookup(&s, &path)
     }
@@ -1938,6 +1968,24 @@ impl Fs {
         }
     }
     pub fn read<P: AsRef<Path>>(&self, path: P) -> io::Result<Vec<u8>> {
+        let norm = self.norm(path.as_ref())?;
+        {
+            let s = self.state()?;
+            if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
+                drop(s);
+                self.secure_path_disk(&norm, false)?;
+                let mut f = self.service.backend.open(
+                    &norm,
+                    &DiskOpenOptions {
+                        read: true,
+                        ..Default::default()
+                    },
+                )?;
+                let mut data = Vec::new();
+                f.read_to_end(&mut data)?;
+                return Ok(data);
+            }
+        }
         let file = self.open(path)?;
         let _state = self.state()?;
         let image = lock(&file.object)?.image.clone();
@@ -2094,6 +2142,7 @@ pub struct DirEntry {
     fs: Fs,
     path: PathBuf,
     key: PathBuf,
+    file_type: Option<FileType>,
 }
 impl DirEntry {
     pub fn path(&self) -> PathBuf {
@@ -2106,6 +2155,9 @@ impl DirEntry {
         self.fs.symlink_metadata(&self.key)
     }
     pub fn file_type(&self) -> io::Result<FileType> {
+        if let Some(ft) = self.file_type {
+            return Ok(ft);
+        }
         Ok(self.metadata()?.file_type())
     }
 }
@@ -2120,9 +2172,21 @@ impl Iterator for ReadDir {
 }
 impl Fs {
     fn list(&self, s: &State, path: &Path) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .list_with_types(s, path)?
+            .into_iter()
+            .map(|(p, _)| p)
+            .collect())
+    }
+    fn list_with_types(
+        &self,
+        s: &State,
+        path: &Path,
+    ) -> io::Result<Vec<(PathBuf, Option<FileType>)>> {
         if !self.lookup(s, path)?.is_dir() {
             return Err(error(io::ErrorKind::NotADirectory, "not a directory"));
         }
+        let passthrough = s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty();
         let mut paths = Vec::new();
         match self.service.backend.read_dir(&Self::disk_path(s, path)) {
             Ok(entries) => {
@@ -2130,18 +2194,24 @@ impl Fs {
                     .try_reserve(entries.len())
                     .map_err(|_| allocation_oom())?;
                 for e in entries {
-                    let e = DiskEntry {
-                        path: path.join(e.file_name),
-                        file_name: OsString::new(),
-                    };
+                    let entry_path = path.join(e.file_name);
+                    if passthrough {
+                        let ft = e.file_type.map(|ft| FileType {
+                            file: ft.is_file(),
+                            dir: ft.is_dir(),
+                            symlink: ft.is_symlink(),
+                        });
+                        paths.push((entry_path, ft));
+                        continue;
+                    }
                     if s.pending
                         .iter()
-                        .any(|p| matches!(&p.action,Action::Put{temp,..} if *temp==e.path))
+                        .any(|p| matches!(&p.action,Action::Put{temp,..} if *temp==entry_path))
                     {
                         continue;
                     }
-                    match self.lookup(s, &e.path) {
-                        Ok(_) => paths.push(e.path),
+                    match self.lookup(s, &entry_path) {
+                        Ok(_) => paths.push((entry_path, None)),
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                         Err(e) => return Err(e),
                     }
@@ -2154,34 +2224,37 @@ impl Fs {
                         .any(|e| e.path == path && e.object.is_some()) => {}
             Err(e) => return Err(e),
         }
-        for e in &s.entries {
-            if e.path.parent() == Some(path)
-                && e.object.is_some()
-                && s.pending.iter().any(|p| p.action.touches(&e.path))
-                && !paths.contains(&e.path)
-            {
-                paths.try_reserve(1).map_err(|_| allocation_oom())?;
-                paths.push(e.path.clone());
+        if !passthrough {
+            for e in &s.entries {
+                if e.path.parent() == Some(path)
+                    && e.object.is_some()
+                    && s.pending.iter().any(|p| p.action.touches(&e.path))
+                    && !paths.iter().any(|(p, _)| p == &e.path)
+                {
+                    paths.try_reserve(1).map_err(|_| allocation_oom())?;
+                    paths.push((e.path.clone(), None));
+                }
             }
         }
-        paths.sort();
+        paths.sort_by(|(a, _), (b, _)| a.cmp(b));
         Ok(paths)
     }
     pub fn read_dir<P: AsRef<Path>>(&self, path: P) -> io::Result<ReadDir> {
         let p = self.norm(path.as_ref())?;
         let s = self.state()?;
         self.secure_path(&s, &p, false)?;
-        let paths = self.list(&s, &p)?;
+        let paths = self.list_with_types(&s, &p)?;
         let mut entries = Vec::new();
         entries
             .try_reserve_exact(paths.len())
             .map_err(|_| allocation_oom())?;
-        for key in paths {
+        for (key, file_type) in paths {
             let display = path.as_ref().join(key.file_name().unwrap_or_default());
             entries.push(Ok(DirEntry {
                 fs: self.clone(),
                 path: display,
                 key,
+                file_type,
             }));
         }
         Ok(ReadDir {

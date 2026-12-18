@@ -1,6 +1,6 @@
 //! Authenticated, bounded Gemini model discovery with no shared, cross-credential cache.
 use futures_util::StreamExt as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub(super) const MODELS_URL: &str = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -8,7 +8,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 2_000;
 const MAX_PAGES: usize = 20;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Model {
     pub name: String,

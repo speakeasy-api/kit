@@ -1,6 +1,6 @@
 //! Authenticated, bounded discovery with no shared, cross-credential cache.
 use futures_util::StreamExt as _;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
 
@@ -9,7 +9,7 @@ const MAX_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 2_000;
 const MAX_PAGES: usize = 20;
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Model {
     pub id: String,
     pub max_input_tokens: Option<u64>,

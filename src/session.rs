@@ -154,15 +154,37 @@ fn catalog_fingerprint(
     directory: &Path,
     id: &str,
 ) -> Option<CatalogFingerprint> {
-    let paths = [
-        transcript_path(directory, id),
-        transcript_path(global, id),
-        legacy_transcript(root, id),
-    ];
+    catalog_fingerprint_for(filesystem, root, global, directory, id, true, true)
+}
+
+fn catalog_fingerprint_for(
+    filesystem: &Fs,
+    root: &Path,
+    global: &Path,
+    directory: &Path,
+    id: &str,
+    check_global: bool,
+    check_legacy: bool,
+) -> Option<CatalogFingerprint> {
     let mut candidates = [None, None, None];
-    for (candidate, path) in candidates.iter_mut().zip(paths) {
-        match filesystem.metadata(&path) {
-            Ok(metadata) => *candidate = Some(fingerprint_from_metadata(&metadata)?),
+    let scoped = transcript_path(directory, id);
+    match filesystem.metadata(&scoped) {
+        Ok(metadata) => candidates[0] = Some(fingerprint_from_metadata(&metadata)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    if check_global {
+        let global_path = transcript_path(global, id);
+        match filesystem.metadata(&global_path) {
+            Ok(metadata) => candidates[1] = Some(fingerprint_from_metadata(&metadata)?),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    if check_legacy {
+        let legacy_path = legacy_transcript(root, id);
+        match filesystem.metadata(&legacy_path) {
+            Ok(metadata) => candidates[2] = Some(fingerprint_from_metadata(&metadata)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(_) => return None,
         }
@@ -2469,26 +2491,39 @@ fn catalog_for_workspace_with(
             root.display()
         ));
     }
-    let ids = discover_workspace_ids(filesystem, &root, global_directory, backfill)?;
-    let mut entries = Vec::with_capacity(ids.len());
+    let index = discover_workspace_index(filesystem, &root, global_directory, backfill)?;
     let directory = workspace_storage_directory(global_directory, &root);
-    for id in ids {
-        let fingerprint = catalog_fingerprint(filesystem, &root, global_directory, &directory, &id);
+    let process_id = |id: &String| -> Option<CatalogEntry> {
+        let has_global = index.global_ids.contains(id);
+        let has_legacy = index.legacy_ids.contains(id);
+        let has_display_name = index.display_name_ids.contains(id);
+        let fingerprint = catalog_fingerprint_for(
+            filesystem,
+            &root,
+            global_directory,
+            &directory,
+            id,
+            has_global,
+            has_legacy,
+        );
         if let Some(mut entry) =
-            cached_catalog(filesystem, &directory, &root, &id, fingerprint.as_ref())
+            cached_catalog(filesystem, &directory, &root, id, fingerprint.as_ref())
         {
             if !entry.is_subagent {
-                entry.title = read_display_name_with(filesystem, &directory, &id).or(entry.title);
-                entries.push(entry);
+                if has_display_name {
+                    entry.title =
+                        read_display_name_with(filesystem, &directory, id).or(entry.title);
+                }
+                return Some(entry);
             }
-            continue;
+            return None;
         }
         // Discovery is best-effort per transcript: a damaged file or one caught
         // mid-append must not hide every other session in the workspace.
         let Ok(Some(authority)) =
-            select_authority_with(filesystem, global_directory, &root, &id, false, false)
+            select_authority_with(filesystem, global_directory, &root, id, false, false)
         else {
-            continue;
+            return None;
         };
         let is_subagent = catalog_is_subagent(&authority.historical_items, &authority.items);
         let (title, preview) = catalog_text(&authority.historical_items, &authority.items);
@@ -2527,16 +2562,44 @@ fn catalog_for_workspace_with(
                 &root,
                 global_directory,
                 &directory,
-                &id,
+                id,
                 fingerprint,
                 &entry,
             );
         }
         if !entry.is_subagent {
-            entry.title = read_display_name_with(filesystem, &directory, &id).or(entry.title);
-            entries.push(entry);
+            if has_display_name {
+                entry.title = read_display_name_with(filesystem, &directory, id).or(entry.title);
+            }
+            return Some(entry);
         }
-    }
+        None
+    };
+    let mut entries = if index.ids.len() >= 32 {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(8)
+            .min(index.ids.len());
+        let chunk_size = index.ids.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in index.ids.chunks(chunk_size) {
+                let process = &process_id;
+                handles.push(
+                    scope.spawn(move || chunk.iter().filter_map(process).collect::<Vec<_>>()),
+                );
+            }
+            let mut combined = Vec::with_capacity(index.ids.len());
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    combined.extend(part);
+                }
+            }
+            combined
+        })
+    } else {
+        index.ids.iter().filter_map(process_id).collect()
+    };
     entries.sort_by(|left, right| {
         right
             .updated_at
@@ -2790,28 +2853,130 @@ fn list_ids_for_workspace_with(
     discover_workspace_ids(filesystem, root, global_directory, true)
 }
 
+#[cfg(test)]
 fn discover_workspace_ids(
     filesystem: &Fs,
     root: &Path,
     global_directory: &Path,
     backfill: bool,
 ) -> Result<Vec<String>, String> {
+    discover_workspace_index(filesystem, root, global_directory, backfill).map(|index| index.ids)
+}
+
+struct WorkspaceSessionIndex {
+    ids: Vec<String>,
+    global_ids: std::collections::HashSet<String>,
+    legacy_ids: std::collections::HashSet<String>,
+    display_name_ids: std::collections::HashSet<String>,
+}
+
+fn discover_workspace_index(
+    filesystem: &Fs,
+    root: &Path,
+    global_directory: &Path,
+    backfill: bool,
+) -> Result<WorkspaceSessionIndex, String> {
     let scoped_directory = workspace_storage_directory(global_directory, root);
     let legacy_directory = workspace_directory(root);
-    let mut ids = Vec::new();
-    ids.extend(list_ids_in_with(filesystem, &scoped_directory)?);
-    for id in list_ids_in_with(filesystem, global_directory)? {
-        let path = transcript_path(global_directory, &id);
-        let workspace = cached_workspace_binding(filesystem, &path, &id, backfill);
-        if matches!(workspace, Ok(Some(stored)) if stored == root) {
-            ids.push(id);
+    let (scoped_ids, display_name_ids) = list_scoped_dir_with(filesystem, &scoped_directory)?;
+    let global_candidates = list_ids_in_with(filesystem, global_directory)?;
+    let global_ids: std::collections::HashSet<String> = global_candidates.iter().cloned().collect();
+    let matched_global: Vec<String> = if global_candidates.len() >= 32 {
+        let workers = std::thread::available_parallelism()
+            .map_or(4, |n| n.get())
+            .min(8)
+            .min(global_candidates.len());
+        let chunk_size = global_candidates.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for chunk in global_candidates.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut matched = Vec::new();
+                    for id in chunk {
+                        let path = transcript_path(global_directory, id);
+                        let workspace = cached_workspace_binding(filesystem, &path, id, backfill);
+                        if matches!(workspace, Ok(Some(stored)) if stored == root) {
+                            matched.push(id.clone());
+                        }
+                    }
+                    matched
+                }));
+            }
+            let mut combined = Vec::new();
+            for handle in handles {
+                if let Ok(part) = handle.join() {
+                    combined.extend(part);
+                }
+            }
+            combined
+        })
+    } else {
+        let mut matched = Vec::new();
+        for id in global_candidates {
+            let path = transcript_path(global_directory, &id);
+            let workspace = cached_workspace_binding(filesystem, &path, &id, backfill);
+            if matches!(workspace, Ok(Some(stored)) if stored == root) {
+                matched.push(id);
+            }
         }
-    }
+        matched
+    };
+    let legacy_list = list_ids_in_with(filesystem, &legacy_directory)?;
+    let legacy_ids: std::collections::HashSet<String> = legacy_list.iter().cloned().collect();
+    let mut ids = scoped_ids;
+    ids.extend(matched_global);
     // Its location scopes this pre-global-layout directory to the workspace.
-    ids.extend(list_ids_in_with(filesystem, &legacy_directory)?);
+    ids.extend(legacy_list);
     ids.sort();
     ids.dedup();
-    Ok(ids)
+    Ok(WorkspaceSessionIndex {
+        ids,
+        global_ids,
+        legacy_ids,
+        display_name_ids,
+    })
+}
+
+fn list_scoped_dir_with(
+    filesystem: &Fs,
+    directory: &Path,
+) -> Result<(Vec<String>, std::collections::HashSet<String>), String> {
+    let entries = match filesystem.read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((Vec::new(), std::collections::HashSet::new()));
+        }
+        Err(error) => {
+            return Err(format!(
+                "could not list session directory {}: {error}",
+                directory.display()
+            ));
+        }
+    };
+    let mut ids = Vec::new();
+    let mut display_names = std::collections::HashSet::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            continue;
+        };
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        if let Some(id) = name.strip_suffix(".jsonl") {
+            if validate_id(id).is_ok()
+                && entry.file_type().is_ok_and(|file_type| file_type.is_file())
+            {
+                ids.push(id.to_string());
+            }
+        } else if let Some(id) = name.strip_suffix(".metadata.json")
+            && validate_id(id).is_ok()
+        {
+            display_names.insert(id.to_string());
+        }
+    }
+    ids.sort();
+    Ok((ids, display_names))
 }
 
 // Global discovery metadata includes unbound results. A negative result in one
@@ -2881,18 +3046,14 @@ fn list_ids_in_with(filesystem: &Fs, directory: &Path) -> Result<Vec<String>, St
             continue;
         };
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+        let Some(id) = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .and_then(|name| name.strip_suffix(".jsonl"))
+        else {
             continue;
         };
-        if !file_type.is_file()
-            || path.extension().and_then(|value| value.to_str()) != Some("jsonl")
-        {
-            continue;
-        }
-        let Some(id) = path.file_stem().and_then(|value| value.to_str()) else {
-            continue;
-        };
-        if validate_id(id).is_ok() {
+        if validate_id(id).is_ok() && entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
             ids.push(id.to_string());
         }
     }

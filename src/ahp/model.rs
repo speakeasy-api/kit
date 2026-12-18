@@ -30,6 +30,7 @@ pub(crate) struct HookedAdapter<A> {
     child: bool,
     resumed_from: Option<String>,
     parent_event: Option<String>,
+    background_session_start: bool,
 }
 
 impl<A> HookedAdapter<A> {
@@ -45,7 +46,15 @@ impl<A> HookedAdapter<A> {
             child: false,
             resumed_from: None,
             parent_event: None,
+            background_session_start: false,
         }
+    }
+
+    /// Dispatch `session.start` in the background during `start_session` and
+    /// await its completion before the first turn begins.
+    pub(crate) fn with_background_session_start(mut self, enabled: bool) -> Self {
+        self.background_session_start = enabled;
+        self
     }
 
     /// The parent's `tool.before` event that started this session, when it
@@ -74,9 +83,30 @@ impl<A: ModelAdapter> ModelAdapter for HookedAdapter<A> {
     async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
         let session_id = config.session_id.to_string();
         let inner = self.inner.start_session(config).await?;
-        let injection_session = if let Some(hooks) = &self.hooks {
-            Some(
-                hooks
+        let (injection_session, pending_session_start) = if let Some(hooks) = &self.hooks {
+            if self.background_session_start {
+                let lease = hooks
+                    .open_session_start(&session_id, self.child)
+                    .map_err(LoopError::InvalidState)?;
+                let hooks = Arc::clone(hooks);
+                let trigger = self.trigger.clone();
+                let model = inner.model_name().map(str::to_owned);
+                let resumed_from = self.resumed_from.clone();
+                let parent_event = self.parent_event.clone();
+                let handle = tokio::spawn(async move {
+                    hooks
+                        .dispatch_session_start(
+                            &session_id,
+                            trigger,
+                            model.as_deref(),
+                            resumed_from.as_deref(),
+                            parent_event.as_deref(),
+                        )
+                        .await
+                });
+                (Some(lease), Some(handle))
+            } else {
+                let lease = hooks
                     .session_start(
                         &session_id,
                         self.trigger.clone(),
@@ -86,15 +116,17 @@ impl<A: ModelAdapter> ModelAdapter for HookedAdapter<A> {
                         self.parent_event.as_deref(),
                     )
                     .await
-                    .map_err(LoopError::InvalidState)?,
-            )
+                    .map_err(LoopError::InvalidState)?;
+                (Some(lease), None)
+            }
         } else {
-            None
+            (None, None)
         };
         Ok(HookedSession {
             inner,
             hooks: self.hooks.clone(),
             _injection_session: injection_session,
+            pending_session_start,
             attempts: 0,
         })
     }
@@ -107,6 +139,7 @@ impl<A: ModelAdapter> ModelAdapter for HookedAdapter<A> {
 pub(crate) struct HookedSession<S> {
     inner: S,
     _injection_session: Option<super::injection::SessionLease>,
+    pending_session_start: Option<tokio::task::JoinHandle<Result<(), String>>>,
     hooks: Option<Arc<Hooks>>,
     attempts: u64,
 }
@@ -200,6 +233,14 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
         mut request: TurnRequest,
         cancellation: Option<TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
+        if let Some(pending) = self.pending_session_start.take() {
+            pending
+                .await
+                .map_err(|error| {
+                    LoopError::InvalidState(format!("session.start hook task failed: {error}"))
+                })?
+                .map_err(LoopError::InvalidState)?;
+        }
         let Some(hooks) = &self.hooks else {
             let inner = self.inner.begin_turn(request, cancellation).await?;
             return Ok(HookedTurn::live(inner, None));

@@ -437,7 +437,7 @@ impl PluginRuntime {
 impl Drop for PluginRuntimeInner {
     fn drop(&mut self) {
         make_tree_writable(&self.skill_cache_root);
-        let _ = fs::remove_dir_all(&self.skill_cache_root);
+        let _ = std::fs::remove_dir_all(&self.skill_cache_root);
     }
 }
 
@@ -1015,14 +1015,14 @@ fn cleanup_runtime_skill_generations(root: &Path, current: &ResolvedPlugins) {
         .iter()
         .filter_map(|package| package.parent().map(Path::to_path_buf))
         .collect::<BTreeSet<_>>();
-    let Ok(entries) = fs::read_dir(&generations) else {
+    let Ok(entries) = std::fs::read_dir(&generations) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if !current.contains(&path) {
             make_tree_writable(&path);
-            let _ = fs::remove_dir_all(path);
+            let _ = std::fs::remove_dir_all(path);
         }
     }
 }
@@ -1033,8 +1033,8 @@ fn make_tree_read_only(root: &Path) -> Result<(), String> {
     while index < paths.len() {
         let path = paths[index].clone();
         index += 1;
-        if fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-            for entry in fs::read_dir(&path).map_err(|error| {
+        if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+            for entry in std::fs::read_dir(&path).map_err(|error| {
                 format!(
                     "could not inspect plugin snapshot {}: {error}",
                     path.display()
@@ -1049,14 +1049,14 @@ fn make_tree_read_only(root: &Path) -> Result<(), String> {
         }
     }
     for path in paths.into_iter().rev() {
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
             format!(
                 "could not inspect plugin snapshot {}: {error}",
                 path.display()
             )
         })?;
         let permissions = read_only_permissions(&metadata);
-        fs::set_permissions(&path, permissions).map_err(|error| {
+        std::fs::set_permissions(&path, permissions).map_err(|error| {
             format!(
                 "could not make plugin snapshot read-only {}: {error}",
                 path.display()
@@ -1072,14 +1072,14 @@ fn make_tree_writable(root: &Path) {
     while index < paths.len() {
         let path = paths[index].clone();
         index += 1;
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
         if metadata.permissions().readonly() {
-            let _ = fs::set_permissions(&path, writable_permissions(&metadata));
+            let _ = std::fs::set_permissions(&path, writable_permissions(&metadata));
         }
         if metadata.is_dir()
-            && let Ok(entries) = fs::read_dir(&path)
+            && let Ok(entries) = std::fs::read_dir(&path)
         {
             paths.extend(entries.flatten().map(|entry| entry.path()));
         }
@@ -1087,22 +1087,22 @@ fn make_tree_writable(root: &Path) {
 }
 
 #[cfg(unix)]
-fn read_only_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+fn read_only_permissions(metadata: &std::fs::Metadata) -> std::fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
-    fs::Permissions::from_mode(metadata.permissions().mode() & !0o222)
+    std::fs::Permissions::from_mode(metadata.permissions().mode() & !0o222)
 }
 
 #[cfg(not(unix))]
-fn read_only_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+fn read_only_permissions(metadata: &std::fs::Metadata) -> std::fs::Permissions {
     let mut permissions = metadata.permissions();
     permissions.set_readonly(true);
     permissions
 }
 
 #[cfg(unix)]
-fn writable_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+fn writable_permissions(metadata: &std::fs::Metadata) -> std::fs::Permissions {
     use std::os::unix::fs::PermissionsExt;
-    fs::Permissions::from_mode(metadata.permissions().mode() | 0o200)
+    std::fs::Permissions::from_mode(metadata.permissions().mode() | 0o200)
 }
 
 #[cfg(not(unix))]
@@ -1113,7 +1113,7 @@ fn writable_permissions(metadata: &fs::Metadata) -> fs::Permissions {
         reason = "On Windows this clears the readonly file attribute; the Unix helper only adds owner-write permission, avoiding the world-writable hazard."
     )
 )]
-fn writable_permissions(metadata: &fs::Metadata) -> fs::Permissions {
+fn writable_permissions(metadata: &std::fs::Metadata) -> std::fs::Permissions {
     let mut permissions = metadata.permissions();
     permissions.set_readonly(false);
     permissions
@@ -1397,7 +1397,7 @@ fn write_cached_inventory(
     for (relative, entry) in inventory {
         let path = root.join(relative);
         match entry {
-            CachedEntry::Directory => fs::create_dir_all(&path).map_err(|error| {
+            CachedEntry::Directory => std::fs::create_dir_all(&path).map_err(|error| {
                 format!(
                     "could not create cached plugin directory {}: {error}",
                     path.display()
@@ -1405,14 +1405,14 @@ fn write_cached_inventory(
             })?,
             CachedEntry::File(bytes) => {
                 if let Some(parent) = path.parent() {
-                    fs::create_dir_all(parent).map_err(|error| {
+                    std::fs::create_dir_all(parent).map_err(|error| {
                         format!(
                             "could not create cached plugin directory {}: {error}",
                             parent.display()
                         )
                     })?;
                 }
-                fs::write(&path, bytes).map_err(|error| {
+                std::fs::write(&path, bytes).map_err(|error| {
                     format!(
                         "could not write cached plugin file {}: {error}",
                         path.display()
@@ -1431,7 +1431,7 @@ fn validate_cached_inventory(
     let mut pending = vec![root.to_path_buf()];
     let mut actual = BTreeSet::new();
     while let Some(directory) = pending.pop() {
-        for entry in fs::read_dir(&directory).map_err(|error| {
+        for entry in std::fs::read_dir(&directory).map_err(|error| {
             format!(
                 "could not read immutable plugin skill snapshot {}: {error}",
                 directory.display()
@@ -1447,7 +1447,7 @@ fn validate_cached_inventory(
                     path.display()
                 )
             })?;
-            let metadata = fs::symlink_metadata(&path).map_err(|error| {
+            let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
                 format!(
                     "could not inspect immutable plugin skill snapshot {}: {error}",
                     path.display()
@@ -1480,7 +1480,7 @@ fn validate_cached_inventory(
     }
     for (relative, expected_entry) in expected {
         let path = root.join(relative);
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
             format!(
                 "could not inspect immutable plugin skill snapshot {}: {error}",
                 path.display()
@@ -1495,7 +1495,7 @@ fn validate_cached_inventory(
                         path.display()
                     ));
                 }
-                let bytes = fs::read(&path).map_err(|error| {
+                let bytes = std::fs::read(&path).map_err(|error| {
                     format!(
                         "could not read immutable plugin skill snapshot {}: {error}",
                         path.display()
@@ -1566,7 +1566,7 @@ fn publish_cached_directory(
     context: &str,
     build: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
-    match fs::symlink_metadata(destination) {
+    match std::fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.file_type().is_dir() => return Ok(()),
         Ok(_) => {
             return Err(format!(
@@ -1580,7 +1580,7 @@ fn publish_cached_directory(
     let parent = destination
         .parent()
         .ok_or_else(|| format!("{context} cache path has no parent"))?;
-    fs::create_dir_all(parent).map_err(|error| {
+    std::fs::create_dir_all(parent).map_err(|error| {
         format!(
             "could not create {context} cache {}: {error}",
             parent.display()
@@ -1589,10 +1589,10 @@ fn publish_cached_directory(
     let staging_guard = StagingDirectory::create(parent, ".cache-", context)?;
     let staging = staging_guard.path();
     build(staging)?;
-    match fs::rename(staging, destination) {
+    match std::fs::rename(staging, destination) {
         Ok(()) => Ok(()),
         Err(_)
-            if fs::symlink_metadata(destination)
+            if std::fs::symlink_metadata(destination)
                 .is_ok_and(|metadata| metadata.file_type().is_dir()) =>
         {
             Ok(())
@@ -2387,9 +2387,11 @@ fn enforce_git_staging_metadata(git_dir: &Path, remote: &OsStr) -> Result<(), St
 
 fn create_private_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
-    let mut builder = fs::DirBuilder::new();
+    use std::os::unix::fs::DirBuilderExt;
+    #[cfg(unix)]
+    let mut builder = std::fs::DirBuilder::new();
     #[cfg(not(unix))]
-    let builder = fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
     builder.create(path)
@@ -2430,14 +2432,15 @@ impl StagingDirectory {
 
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-            let _ = fs::remove_dir_all(&self.path);
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.file_type().is_dir())
+        {
+            let _ = std::fs::remove_dir_all(&self.path);
         }
     }
 }
 
 fn cleanup_stale_staging(parent: &Path, prefix: &str, age: Duration) -> Result<(), String> {
-    let entries = fs::read_dir(parent)
+    let entries = std::fs::read_dir(parent)
         .map_err(|error| format!("could not inspect plugin staging directories: {error}"))?;
     let now = SystemTime::now();
     for entry in entries {

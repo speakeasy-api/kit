@@ -2780,15 +2780,37 @@ fn anthropic_model_group(
 async fn discover_anthropic(
     storage: &crate::credentials::CredentialStorage,
 ) -> Vec<super::anthropic_catalog::Model> {
-    match super::anthropic_auth::credentials(storage) {
-        Ok(Some(credentials)) => super::anthropic_catalog::discover(
-            super::anthropic_catalog::MODELS_URL,
-            credentials.api_key(),
-        )
-        .await
-        .unwrap_or_default(),
-        _ => Vec::new(),
+    let Ok(Some(credentials)) = super::anthropic_auth::credentials(storage) else {
+        return Vec::new();
+    };
+    let url = super::anthropic_catalog::MODELS_URL;
+    let key = super::catalog_cache::cache_key(&[
+        b"anthropic",
+        url.as_bytes(),
+        credentials.api_key().as_bytes(),
+    ]);
+    if let Some((cached, freshness)) =
+        super::catalog_cache::load::<Vec<super::anthropic_catalog::Model>>(url, &key)
+    {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let api_key = credentials.api_key().to_owned();
+            tokio::spawn(async move {
+                if let Ok(models) = super::anthropic_catalog::discover(url, &api_key).await
+                    && !models.is_empty()
+                {
+                    super::catalog_cache::store(url, &key, &models);
+                }
+            });
+        }
+        return cached;
     }
+    let models = super::anthropic_catalog::discover(url, credentials.api_key())
+        .await
+        .unwrap_or_default();
+    if !models.is_empty() {
+        super::catalog_cache::store(url, &key, &models);
+    }
+    models
 }
 
 fn record_gemini_thinking_list(
@@ -2990,15 +3012,37 @@ fn gemini_model_group(
 async fn discover_gemini(
     storage: &crate::credentials::CredentialStorage,
 ) -> Vec<super::gemini_catalog::Model> {
-    match super::gemini_auth::credentials(storage) {
-        Ok(Some(credentials)) => super::gemini_catalog::discover(
-            super::gemini_catalog::MODELS_URL,
-            credentials.api_key(),
-        )
-        .await
-        .unwrap_or_default(),
-        _ => Vec::new(),
+    let Ok(Some(credentials)) = super::gemini_auth::credentials(storage) else {
+        return Vec::new();
+    };
+    let url = super::gemini_catalog::MODELS_URL;
+    let key = super::catalog_cache::cache_key(&[
+        b"gemini",
+        url.as_bytes(),
+        credentials.api_key().as_bytes(),
+    ]);
+    if let Some((cached, freshness)) =
+        super::catalog_cache::load::<Vec<super::gemini_catalog::Model>>(url, &key)
+    {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let api_key = credentials.api_key().to_owned();
+            tokio::spawn(async move {
+                if let Ok(models) = super::gemini_catalog::discover(url, &api_key).await
+                    && !models.is_empty()
+                {
+                    super::catalog_cache::store(url, &key, &models);
+                }
+            });
+        }
+        return cached;
     }
+    let models = super::gemini_catalog::discover(url, credentials.api_key())
+        .await
+        .unwrap_or_default();
+    if !models.is_empty() {
+        super::catalog_cache::store(url, &key, &models);
+    }
+    models
 }
 
 fn openrouter_fallback() -> Vec<String> {
@@ -3008,7 +3052,7 @@ fn openrouter_fallback() -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct DiscoveredModels {
     models: Vec<String>,
     context_windows: std::collections::HashMap<String, u64>,
@@ -3033,6 +3077,24 @@ async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
     if cfg!(test) {
         return Err("model catalog discovery is disabled in unit tests".into());
     }
+    let key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
+    if let Some((cached, freshness)) = super::catalog_cache::load::<DiscoveredModels>(url, &key) {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let url_owned = url.to_owned();
+            tokio::spawn(async move {
+                if let Ok(models) = fetch_model_ids_live(&url_owned).await {
+                    super::catalog_cache::store(&url_owned, &key, &models);
+                }
+            });
+        }
+        return Ok(cached);
+    }
+    let models = fetch_model_ids_live(url).await?;
+    super::catalog_cache::store(url, &key, &models);
+    Ok(models)
+}
+
+async fn fetch_model_ids_live(url: &str) -> Result<DiscoveredModels, String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))

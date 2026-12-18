@@ -159,16 +159,22 @@ impl Hooks {
         Some(outcome)
     }
 
-    async fn session_start(
+    fn open_session_start(
+        &self,
+        session: &str,
+        child: bool,
+    ) -> Result<injection::SessionLease, String> {
+        self.injections.open(session, child)
+    }
+
+    async fn dispatch_session_start(
         &self,
         session: &str,
         trigger: SessionStartInputTrigger,
         model: Option<&str>,
-        child: bool,
         resumed_from: Option<&str>,
         parent_event: Option<&str>,
-    ) -> Result<injection::SessionLease, String> {
-        let lease = self.injections.open(session, child)?;
+    ) -> Result<(), String> {
         let producer = self.injections.producer(session);
         let mut input = SessionStartInput::new(
             Vec::new(),
@@ -190,6 +196,21 @@ impl Hooks {
         report(EventType::SessionStart, &outcome.diagnostics);
         self.deliver_messages(session, &outcome.outcome.messages);
         enqueue_injections(producer.as_ref(), &outcome.outcome)?;
+        Ok(())
+    }
+
+    async fn session_start(
+        &self,
+        session: &str,
+        trigger: SessionStartInputTrigger,
+        model: Option<&str>,
+        child: bool,
+        resumed_from: Option<&str>,
+        parent_event: Option<&str>,
+    ) -> Result<injection::SessionLease, String> {
+        let lease = self.open_session_start(session, child)?;
+        self.dispatch_session_start(session, trigger, model, resumed_from, parent_event)
+            .await?;
         Ok(lease)
     }
 

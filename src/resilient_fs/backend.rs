@@ -35,6 +35,7 @@ pub struct DiskOpenOptions {
 pub struct DiskEntry {
     pub path: PathBuf,
     pub file_name: OsString,
+    pub file_type: Option<fs::FileType>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaseMode {
@@ -51,6 +52,15 @@ pub struct LeaseRequest {
 pub trait Backend: Send + Sync {
     fn open(&self, path: &Path, options: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>>;
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<fs::Metadata>;
+    fn metadata_with_identity(
+        &self,
+        path: &Path,
+        follow: bool,
+    ) -> io::Result<(fs::Metadata, Option<FileIdentity>)> {
+        let meta = self.metadata(path, follow)?;
+        let id = self.identity(path, follow)?;
+        Ok((meta, id))
+    }
     fn identity(&self, path: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
         #[cfg(unix)]
         {
@@ -128,6 +138,18 @@ impl Backend for DiskBackend {
             fs::symlink_metadata(path)
         }
     }
+    fn metadata_with_identity(
+        &self,
+        path: &Path,
+        follow: bool,
+    ) -> io::Result<(fs::Metadata, Option<FileIdentity>)> {
+        let meta = self.metadata(path, follow)?;
+        #[cfg(unix)]
+        let id = Some(metadata_identity(&meta));
+        #[cfg(not(unix))]
+        let id = native::path_identity(path, follow).map(Some)?;
+        Ok((meta, id))
+    }
     fn identity(&self, path: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
         native::path_identity(path, follow).map(Some)
     }
@@ -141,9 +163,11 @@ impl Backend for DiskBackend {
                     "directory inventory allocation failed",
                 )
             })?;
+            let file_type = entry.file_type().ok();
             entries.push(DiskEntry {
                 path: entry.path(),
                 file_name: entry.file_name(),
+                file_type,
             });
         }
         Ok(entries)
