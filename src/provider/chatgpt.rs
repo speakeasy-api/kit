@@ -73,6 +73,7 @@ pub(crate) struct SubscriptionModelCatalogCache {
 struct SubscriptionModelCatalogCacheEntry {
     binding: auth::CredentialBinding,
     catalog: Arc<tokio::sync::OnceCell<Arc<SubscriptionModelCatalog>>>,
+    created_at: std::time::Instant,
 }
 
 impl SubscriptionModelCatalogCache {
@@ -91,6 +92,31 @@ impl SubscriptionModelCatalogCache {
         Some(self.cached().ok()??.efforts.get(model)?.presets.clone())
     }
 
+    /// Replace the cached snapshot only when the live binding still matches.
+    async fn publish_if_same_binding(
+        &self,
+        binding: &auth::CredentialBinding,
+        catalog: Arc<SubscriptionModelCatalog>,
+    ) {
+        let retired = {
+            let mut entry = self.entry.lock().await;
+            if entry
+                .as_ref()
+                .is_some_and(|current| current.binding == *binding)
+            {
+                let cell = Arc::new(tokio::sync::OnceCell::from(catalog));
+                entry.replace(SubscriptionModelCatalogCacheEntry {
+                    binding: binding.clone(),
+                    catalog: cell,
+                    created_at: std::time::Instant::now(),
+                })
+            } else {
+                None
+            }
+        };
+        drop(retired);
+    }
+
     async fn get_or_try_init<F, Fut>(
         &self,
         binding: &auth::CredentialBinding,
@@ -100,14 +126,17 @@ impl SubscriptionModelCatalogCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<SubscriptionModelCatalog, LoopError>>,
     {
-        // This is the only entry writer. Construct the complete replacement
-        // before publishing it; initialization and retired-value drops run
-        // outside the guard. Cancellation leaves either binding's complete
-        // cell, and OnceCell retries failed or cancelled initialization.
+        // Construct any replacement before publishing it; initialization and
+        // retired-value drops run outside the guard. Cancellation leaves either
+        // binding's complete cell, and OnceCell retries failed or cancelled init.
         let (catalog, retired) = {
             let mut entry = self.entry.lock().await;
+            let expired = entry.as_ref().is_some_and(|current| {
+                current.catalog.get().is_some_and(|cat| cat.from_disk)
+                    && current.created_at.elapsed() > super::catalog_cache::STALE_TTL
+            });
             match entry.as_ref() {
-                Some(current) if current.binding == *binding => {
+                Some(current) if current.binding == *binding && !expired => {
                     (Arc::clone(&current.catalog), None)
                 }
                 _ => {
@@ -115,6 +144,7 @@ impl SubscriptionModelCatalogCache {
                     let replacement = SubscriptionModelCatalogCacheEntry {
                         binding: binding.clone(),
                         catalog: Arc::clone(&catalog),
+                        created_at: std::time::Instant::now(),
                     };
                     (catalog, entry.replace(replacement))
                 }
@@ -134,6 +164,7 @@ pub(crate) struct SubscriptionModelCatalog {
     visible_models: Vec<String>,
     known_models: HashSet<String>,
     efforts: HashMap<String, ModelEfforts>,
+    from_disk: bool,
 }
 
 #[derive(Debug)]
@@ -216,6 +247,7 @@ impl CachedSubscriptionCatalog {
                     )
                 })
                 .collect(),
+            from_disk: true,
         }
     }
 }
@@ -244,6 +276,10 @@ impl ModelEfforts {
 }
 
 impl SubscriptionModelCatalog {
+    pub(super) fn is_from_disk(&self) -> bool {
+        self.from_disk
+    }
+
     pub(super) fn supports_effort(&self, model: &str, effort: ReasoningEffort) -> bool {
         self.efforts
             .get(model)
@@ -317,6 +353,7 @@ struct Proxy {
     endpoint: String,
     authentication: Authentication,
     binding: auth::CredentialBinding,
+    cache_scope: Option<String>,
 }
 
 #[derive(Clone)]
@@ -440,11 +477,78 @@ impl OpenAiSubscriptionAdapter {
         if catalog.supports_effort(&self.config.model, effort) {
             return Ok(Some(effort));
         }
+        if catalog.is_from_disk() {
+            match self.model_catalog_live().await {
+                Ok(live) if live.supports_effort(&self.config.model, effort) => {
+                    return Ok(Some(effort));
+                }
+                Ok(_) => {}
+                Err(error) if matches!(effort, ReasoningEffort::Custom(_)) => return Err(error),
+                Err(_) => return Ok(Some(effort)),
+            }
+        }
         Err(LoopError::Provider(format!(
             "OpenAI model {} does not advertise reasoning effort {}",
             self.config.model,
             effort.as_str()
         )))
+    }
+
+    async fn fetch_live_with_credentials(
+        catalog_client: &ModelCatalogClient,
+        storage: &crate::credentials::CredentialStorage,
+        credentials: &auth::TokenRecord,
+        binding: &auth::CredentialBinding,
+        timeout: Duration,
+        deadline: std::time::Instant,
+    ) -> Result<SubscriptionModelCatalog, LoopError> {
+        match catalog_client.fetch(credentials, timeout).await {
+            Err(CatalogFetchError { refused: true, .. }) => {
+                let storage = storage.clone();
+                let rejected = credentials.clone();
+                let fresh = tokio::task::spawn_blocking(move || {
+                    auth::refresh_after_unauthorized(&storage, rejected.access_token(), deadline)
+                })
+                .await
+                .map_err(|_| LoopError::Provider("OpenAI authentication worker failed".into()))?
+                .map_err(|error| LoopError::Provider(error.to_string()))?;
+                // A concurrent login can replace even the same account's cache binding.
+                let actual = fresh
+                    .binding()
+                    .map_err(|error| LoopError::Provider(error.to_string()))?;
+                if &actual != binding {
+                    return Err(protocol("OpenAI credentials changed during catalog lookup"));
+                }
+                catalog_client
+                    .fetch(&fresh, timeout)
+                    .await
+                    .map_err(|error| error.error)
+            }
+            result => result.map_err(|error| error.error),
+        }
+    }
+
+    async fn fetch_live_through_proxy(
+        catalog_client: &ModelCatalogClient,
+        proxy: &Proxy,
+        timeout: Duration,
+    ) -> Result<SubscriptionModelCatalog, LoopError> {
+        let attempt = authenticate_proxy(proxy, None, timeout).await?;
+        match catalog_client
+            .fetch_with(attempt.headers().clone(), timeout)
+            .await
+        {
+            // Like a refused response, a refused catalog request asks
+            // for a fresh token once.
+            Err(CatalogFetchError { refused: true, .. }) => {
+                let retry = authenticate_proxy(proxy, Some(&attempt), timeout).await?;
+                catalog_client
+                    .fetch_with(retry.headers().clone(), timeout)
+                    .await
+                    .map_err(|error| error.error)
+            }
+            result => result.map_err(|error| error.error),
+        }
     }
 
     async fn catalog_with_credentials(
@@ -470,54 +574,46 @@ impl OpenAiSubscriptionAdapter {
                 ) {
                     if freshness == super::catalog_cache::CacheFreshness::Stale {
                         let client = self.catalog_client.clone();
+                        let storage = self.config.credential_storage.clone();
                         let creds = credentials.clone();
+                        let binding_owned = binding.clone();
+                        let mem_cache = self.model_catalog.clone();
                         let key = cache_key.clone();
                         tokio::spawn(async move {
-                            if let Ok(fresh) =
-                                client.fetch(&creds, MODEL_CATALOG_AUTH_TIMEOUT).await
+                            if let Ok(bg_deadline) =
+                                auth::checked_deadline(MODEL_CATALOG_AUTH_TIMEOUT)
+                                && let Ok(fresh) = Self::fetch_live_with_credentials(
+                                    &client,
+                                    &storage,
+                                    &creds,
+                                    &binding_owned,
+                                    MODEL_CATALOG_AUTH_TIMEOUT,
+                                    bg_deadline,
+                                )
+                                .await
                             {
                                 super::catalog_cache::store(
                                     &client.endpoint,
                                     &key,
                                     &CachedSubscriptionCatalog::from(&fresh),
                                 );
+                                mem_cache
+                                    .publish_if_same_binding(&binding_owned, Arc::new(fresh))
+                                    .await;
                             }
                         });
                     }
                     return Ok(cached.into_catalog());
                 }
-                let catalog = match self.catalog_client.fetch(credentials, timeout).await {
-                    Err(CatalogFetchError { refused: true, .. }) => {
-                        let storage = self.config.credential_storage.clone();
-                        let rejected = credentials.clone();
-                        let fresh = tokio::task::spawn_blocking(move || {
-                            auth::refresh_after_unauthorized(
-                                &storage,
-                                rejected.access_token(),
-                                deadline,
-                            )
-                        })
-                        .await
-                        .map_err(|_| {
-                            LoopError::Provider("OpenAI authentication worker failed".into())
-                        })?
-                        .map_err(|error| LoopError::Provider(error.to_string()))?;
-                        // A concurrent login can replace even the same account's cache binding.
-                        let actual = fresh
-                            .binding()
-                            .map_err(|error| LoopError::Provider(error.to_string()))?;
-                        if &actual != binding {
-                            return Err(protocol(
-                                "OpenAI credentials changed during catalog lookup",
-                            ));
-                        }
-                        self.catalog_client
-                            .fetch(&fresh, timeout)
-                            .await
-                            .map_err(|error| error.error)?
-                    }
-                    result => result.map_err(|error| error.error)?,
-                };
+                let catalog = Self::fetch_live_with_credentials(
+                    &self.catalog_client,
+                    &self.config.credential_storage,
+                    credentials,
+                    binding,
+                    timeout,
+                    deadline,
+                )
+                .await?;
                 super::catalog_cache::store(
                     &self.catalog_client.endpoint,
                     &cache_key,
@@ -532,10 +628,20 @@ impl OpenAiSubscriptionAdapter {
 
     /// Sends requests through a proxy at `endpoint` (its Responses URL)
     /// instead of chatgpt.com. The model catalog is the sibling `models` URL.
+    #[cfg(test)]
     pub(crate) fn with_proxy(
+        self,
+        endpoint: &str,
+        authentication: Authentication,
+    ) -> Result<Self, String> {
+        self.with_proxy_scoped(endpoint, authentication, None)
+    }
+
+    pub(crate) fn with_proxy_scoped(
         mut self,
         endpoint: &str,
         authentication: Authentication,
+        cache_scope: Option<String>,
     ) -> Result<Self, String> {
         let models = endpoint
             .strip_suffix("/responses")
@@ -549,6 +655,7 @@ impl OpenAiSubscriptionAdapter {
                 account_id: format!("proxy:{endpoint}"),
                 generation: "proxy".into(),
             },
+            cache_scope,
         }));
         Ok(self)
     }
@@ -558,75 +665,139 @@ impl OpenAiSubscriptionAdapter {
         proxy: &Proxy,
         timeout: Duration,
     ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
-        let cache_key = super::catalog_cache::cache_key(&[
-            b"openai-subscription-proxy",
-            self.catalog_client.endpoint.as_bytes(),
-            proxy.binding.account_id.as_bytes(),
-        ]);
+        let cache_key = proxy.cache_scope.as_deref().map(|scope| {
+            super::catalog_cache::cache_key(&[
+                b"openai-subscription-proxy",
+                self.catalog_client.endpoint.as_bytes(),
+                scope.as_bytes(),
+            ])
+        });
         self.model_catalog
             .get_or_try_init(&proxy.binding, || async {
-                if let Some((cached, freshness)) = super::catalog_cache::load::<
-                    CachedSubscriptionCatalog,
-                >(
-                    &self.catalog_client.endpoint, &cache_key
-                ) {
+                if let Some(key) = cache_key.as_deref()
+                    && let Some((cached, freshness)) = super::catalog_cache::load::<
+                        CachedSubscriptionCatalog,
+                    >(
+                        &self.catalog_client.endpoint, key
+                    )
+                {
                     if freshness == super::catalog_cache::CacheFreshness::Stale {
                         let client = self.catalog_client.clone();
-                        let proxy_endpoint = proxy.endpoint.clone();
-                        let proxy_auth = proxy.authentication.clone();
-                        let proxy_binding = proxy.binding.clone();
-                        let key = cache_key.clone();
+                        let bg_proxy = Proxy {
+                            endpoint: proxy.endpoint.clone(),
+                            authentication: proxy.authentication.clone(),
+                            binding: proxy.binding.clone(),
+                            cache_scope: proxy.cache_scope.clone(),
+                        };
+                        let mem_cache = self.model_catalog.clone();
+                        let key = key.to_owned();
                         tokio::spawn(async move {
-                            let bg_proxy = Proxy {
-                                endpoint: proxy_endpoint,
-                                authentication: proxy_auth,
-                                binding: proxy_binding,
-                            };
-                            if let Ok(attempt) =
-                                authenticate_proxy(&bg_proxy, None, MODEL_CATALOG_AUTH_TIMEOUT)
-                                    .await
-                                && let Ok(fresh) = client
-                                    .fetch_with(
-                                        attempt.headers().clone(),
-                                        MODEL_CATALOG_AUTH_TIMEOUT,
-                                    )
-                                    .await
+                            if let Ok(fresh) = Self::fetch_live_through_proxy(
+                                &client,
+                                &bg_proxy,
+                                MODEL_CATALOG_AUTH_TIMEOUT,
+                            )
+                            .await
                             {
                                 super::catalog_cache::store(
                                     &client.endpoint,
                                     &key,
                                     &CachedSubscriptionCatalog::from(&fresh),
                                 );
+                                mem_cache
+                                    .publish_if_same_binding(&bg_proxy.binding, Arc::new(fresh))
+                                    .await;
                             }
                         });
                     }
                     return Ok(cached.into_catalog());
                 }
-                let attempt = authenticate_proxy(proxy, None, timeout).await?;
-                let catalog = match self
-                    .catalog_client
-                    .fetch_with(attempt.headers().clone(), timeout)
-                    .await
-                {
-                    // Like a refused response, a refused catalog request asks
-                    // for a fresh token once.
-                    Err(CatalogFetchError { refused: true, .. }) => {
-                        let retry = authenticate_proxy(proxy, Some(&attempt), timeout).await?;
-                        self.catalog_client
-                            .fetch_with(retry.headers().clone(), timeout)
-                            .await
-                            .map_err(|error| error.error)?
-                    }
-                    result => result.map_err(|error| error.error)?,
-                };
-                super::catalog_cache::store(
-                    &self.catalog_client.endpoint,
-                    &cache_key,
-                    &CachedSubscriptionCatalog::from(&catalog),
-                );
+                let catalog =
+                    Self::fetch_live_through_proxy(&self.catalog_client, proxy, timeout).await?;
+                if let Some(key) = cache_key.as_deref() {
+                    super::catalog_cache::store(
+                        &self.catalog_client.endpoint,
+                        key,
+                        &CachedSubscriptionCatalog::from(&catalog),
+                    );
+                }
                 Ok(catalog)
             })
             .await
+    }
+
+    /// Live catalog lookup bypassing disk cache; updates both memory and disk on success.
+    pub(crate) async fn model_catalog_live(
+        &self,
+    ) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {
+        if let Route::Proxy(proxy) = &self.route {
+            let catalog = tokio::time::timeout(
+                MODEL_CATALOG_AUTH_TIMEOUT,
+                Self::fetch_live_through_proxy(
+                    &self.catalog_client,
+                    proxy,
+                    MODEL_CATALOG_AUTH_TIMEOUT,
+                ),
+            )
+            .await
+            .map_err(|_| protocol("OpenAI model catalog lookup timed out"))??;
+            if let Some(scope) = proxy.cache_scope.as_deref() {
+                let key = super::catalog_cache::cache_key(&[
+                    b"openai-subscription-proxy",
+                    self.catalog_client.endpoint.as_bytes(),
+                    scope.as_bytes(),
+                ]);
+                super::catalog_cache::store(
+                    &self.catalog_client.endpoint,
+                    &key,
+                    &CachedSubscriptionCatalog::from(&catalog),
+                );
+            }
+            let arc = Arc::new(catalog);
+            self.model_catalog
+                .publish_if_same_binding(&proxy.binding, Arc::clone(&arc))
+                .await;
+            return Ok(arc);
+        }
+        let deadline = auth::checked_deadline(MODEL_CATALOG_AUTH_TIMEOUT)
+            .map_err(|error| LoopError::Provider(error.to_string()))?;
+        let credentials = load_credentials(
+            self.config.credential_storage.clone(),
+            MODEL_CATALOG_AUTH_TIMEOUT,
+        )
+        .await?;
+        let binding = credentials
+            .binding()
+            .map_err(|error| LoopError::Provider(error.to_string()))?;
+        let catalog = tokio::time::timeout_at(
+            deadline.into(),
+            Self::fetch_live_with_credentials(
+                &self.catalog_client,
+                &self.config.credential_storage,
+                &credentials,
+                &binding,
+                MODEL_CATALOG_AUTH_TIMEOUT,
+                deadline,
+            ),
+        )
+        .await
+        .map_err(|_| protocol("OpenAI model catalog lookup timed out"))??;
+        let key = super::catalog_cache::cache_key(&[
+            b"openai-subscription",
+            self.catalog_client.endpoint.as_bytes(),
+            binding.account_id.as_bytes(),
+            binding.generation.as_bytes(),
+        ]);
+        super::catalog_cache::store(
+            &self.catalog_client.endpoint,
+            &key,
+            &CachedSubscriptionCatalog::from(&catalog),
+        );
+        let arc = Arc::new(catalog);
+        self.model_catalog
+            .publish_if_same_binding(&binding, Arc::clone(&arc))
+            .await;
+        Ok(arc)
     }
 
     /// Foreground lookup: bounded as a whole, including waiting on a background
@@ -1793,6 +1964,7 @@ fn parse_model_catalog(value: &Value) -> Result<SubscriptionModelCatalog, LoopEr
         visible_models,
         known_models,
         efforts,
+        from_disk: false,
     })
 }
 

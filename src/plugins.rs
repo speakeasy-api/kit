@@ -998,7 +998,7 @@ fn snapshot_skills(
     }
     let parent = cache_root.join("skill-generations");
     let destination = parent.join(fingerprint.finalize().to_hex().as_str());
-    publish_cached_directory(&destination, "plugin skill generation", |staging| {
+    publish_native_cached_directory(&destination, "plugin skill generation", |staging| {
         write_cached_inventory(staging, &inventory)?;
         validate_skill_snapshot(staging, package_roots.len(), &expected_skills).map(|_| ())
     })?;
@@ -1027,13 +1027,65 @@ fn cleanup_runtime_skill_generations(root: &Path, current: &ResolvedPlugins) {
     }
 }
 
+#[cfg(unix)]
+fn set_snapshot_permissions(
+    path: &Path,
+    permissions_for: impl FnOnce(&std::fs::Metadata) -> std::fs::Permissions,
+) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).custom_flags(libc::O_NOFOLLOW);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "symlink in plugin snapshot",
+        ));
+    }
+    if metadata.is_file() && metadata.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "hard-linked file in plugin snapshot",
+        ));
+    }
+    file.set_permissions(permissions_for(&metadata))
+}
+
+#[cfg(not(unix))]
+fn set_snapshot_permissions(
+    path: &Path,
+    permissions_for: impl FnOnce(&std::fs::Metadata) -> std::fs::Permissions,
+) -> io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "symlink in plugin snapshot",
+        ));
+    }
+    std::fs::set_permissions(path, permissions_for(&metadata))
+}
+
 fn make_tree_read_only(root: &Path) -> Result<(), String> {
     let mut paths = vec![root.to_path_buf()];
     let mut index = 0;
     while index < paths.len() {
         let path = paths[index].clone();
         index += 1;
-        if std::fs::metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            format!(
+                "could not inspect plugin snapshot {}: {error}",
+                path.display()
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "plugin snapshot contains a symlink: {}",
+                path.display()
+            ));
+        }
+        if metadata.is_dir() {
             for entry in std::fs::read_dir(&path).map_err(|error| {
                 format!(
                     "could not inspect plugin snapshot {}: {error}",
@@ -1049,14 +1101,7 @@ fn make_tree_read_only(root: &Path) -> Result<(), String> {
         }
     }
     for path in paths.into_iter().rev() {
-        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
-            format!(
-                "could not inspect plugin snapshot {}: {error}",
-                path.display()
-            )
-        })?;
-        let permissions = read_only_permissions(&metadata);
-        std::fs::set_permissions(&path, permissions).map_err(|error| {
+        set_snapshot_permissions(&path, read_only_permissions).map_err(|error| {
             format!(
                 "could not make plugin snapshot read-only {}: {error}",
                 path.display()
@@ -1075,8 +1120,11 @@ fn make_tree_writable(root: &Path) {
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
         if metadata.permissions().readonly() {
-            let _ = std::fs::set_permissions(&path, writable_permissions(&metadata));
+            let _ = set_snapshot_permissions(&path, writable_permissions);
         }
         if metadata.is_dir()
             && let Ok(entries) = std::fs::read_dir(&path)
@@ -1566,6 +1614,49 @@ fn publish_cached_directory(
     context: &str,
     build: impl FnOnce(&Path) -> Result<(), String>,
 ) -> Result<(), String> {
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_dir() => return Ok(()),
+        Ok(_) => {
+            return Err(format!(
+                "{context} cache entry is not a real directory: {}",
+                destination.display()
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not inspect {context} cache entry: {error}")),
+    }
+    let parent = destination
+        .parent()
+        .ok_or_else(|| format!("{context} cache path has no parent"))?;
+    fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "could not create {context} cache {}: {error}",
+            parent.display()
+        )
+    })?;
+    let staging_guard = StagingDirectory::create(parent, ".cache-", context)?;
+    let staging = staging_guard.path();
+    build(staging)?;
+    match fs::rename(staging, destination) {
+        Ok(()) => Ok(()),
+        Err(_)
+            if fs::symlink_metadata(destination)
+                .is_ok_and(|metadata| metadata.file_type().is_dir()) =>
+        {
+            Ok(())
+        }
+        Err(error) => Err(format!("could not publish {context}: {error}")),
+    }
+}
+
+/// Publishes a disposable per-process cache directory using native filesystem
+/// operations so temporary skill snapshots never enter the strict recovery queue
+/// or incur per-file `fsync`s.
+fn publish_native_cached_directory(
+    destination: &Path,
+    context: &str,
+    build: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
     match std::fs::symlink_metadata(destination) {
         Ok(metadata) if metadata.file_type().is_dir() => return Ok(()),
         Ok(_) => {
@@ -1586,7 +1677,7 @@ fn publish_cached_directory(
             parent.display()
         )
     })?;
-    let staging_guard = StagingDirectory::create(parent, ".cache-", context)?;
+    let staging_guard = NativeStagingDirectory::create(parent, ".cache-", context)?;
     let staging = staging_guard.path();
     build(staging)?;
     match std::fs::rename(staging, destination) {
@@ -2387,6 +2478,16 @@ fn enforce_git_staging_metadata(git_dir: &Path, remote: &OsStr) -> Result<(), St
 
 fn create_private_directory(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(not(unix))]
+    let builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+fn create_native_private_directory(path: &Path) -> io::Result<()> {
+    #[cfg(unix)]
     use std::os::unix::fs::DirBuilderExt;
     #[cfg(unix)]
     let mut builder = std::fs::DirBuilder::new();
@@ -2432,6 +2533,40 @@ impl StagingDirectory {
 
 impl Drop for StagingDirectory {
     fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+struct NativeStagingDirectory {
+    path: PathBuf,
+}
+
+impl NativeStagingDirectory {
+    fn create(parent: &Path, prefix: &str, context: &str) -> Result<Self, String> {
+        for _ in 0..4 {
+            let path = parent.join(format!("{prefix}{}", random_suffix()?));
+            match create_native_private_directory(&path) {
+                Ok(()) => return Ok(Self { path }),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(format!(
+                        "could not create {context} staging directory: {error}"
+                    ));
+                }
+            }
+        }
+        Err(format!("could not allocate {context} staging directory"))
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for NativeStagingDirectory {
+    fn drop(&mut self) {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.file_type().is_dir())
         {
             let _ = std::fs::remove_dir_all(&self.path);
@@ -2440,7 +2575,7 @@ impl Drop for StagingDirectory {
 }
 
 fn cleanup_stale_staging(parent: &Path, prefix: &str, age: Duration) -> Result<(), String> {
-    let entries = std::fs::read_dir(parent)
+    let entries = fs::read_dir(parent)
         .map_err(|error| format!("could not inspect plugin staging directories: {error}"))?;
     let now = SystemTime::now();
     for entry in entries {

@@ -61,6 +61,36 @@ pub(crate) fn tool_event(request: &agentkit_tools_core::ToolRequest) -> Option<S
         .map(str::to_owned)
 }
 
+struct SessionStartEntry {
+    generation: u64,
+    result: tokio::sync::watch::Receiver<Option<Result<(), String>>>,
+    abort: tokio::task::AbortHandle,
+}
+
+pub(crate) struct SessionStartGuard {
+    session: String,
+    generation: u64,
+    entries: Arc<std::sync::Mutex<std::collections::HashMap<String, SessionStartEntry>>>,
+}
+
+impl Drop for SessionStartGuard {
+    fn drop(&mut self) {
+        let removed = self.entries.lock().ok().and_then(|mut map| {
+            if map
+                .get(&self.session)
+                .is_some_and(|entry| entry.generation == self.generation)
+            {
+                map.remove(&self.session)
+            } else {
+                None
+            }
+        });
+        if let Some(entry) = removed {
+            entry.abort.abort();
+        }
+    }
+}
+
 /// Registered hook backends with the event grants Kit implements.
 pub struct Hooks {
     sdk: Arc<agenthooksprotocol::Hooks>,
@@ -68,6 +98,7 @@ pub struct Hooks {
     injections: injection::Injections,
     messages: messages::Routes,
     turn_events: turn::TurnQueues,
+    session_starts: Arc<std::sync::Mutex<std::collections::HashMap<String, SessionStartEntry>>>,
     root: Option<std::path::PathBuf>,
 }
 
@@ -129,6 +160,7 @@ impl Hooks {
             injections: injection::Injections::default(),
             messages: messages::Routes::default(),
             turn_events: turn::TurnQueues::default(),
+            session_starts: Arc::default(),
             root: None,
         })
     }
@@ -165,6 +197,121 @@ impl Hooks {
         child: bool,
     ) -> Result<injection::SessionLease, String> {
         self.injections.open(session, child)
+    }
+
+    fn spawn_session_start(
+        self: &Arc<Self>,
+        session: String,
+        trigger: SessionStartInputTrigger,
+        model: Option<String>,
+        child: bool,
+        resumed_from: Option<String>,
+        parent_event: Option<String>,
+    ) -> Result<(injection::SessionLease, SessionStartGuard), String> {
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let lease = self.open_session_start(&session, child)?;
+        let producer = self.injections.producer(&session);
+        let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        let hooks = Arc::clone(self);
+        let task_session = session.clone();
+        let handle = tokio::spawn(async move {
+            let result = hooks
+                .dispatch_session_start_with_producer(
+                    &task_session,
+                    generation,
+                    producer,
+                    trigger,
+                    model.as_deref(),
+                    resumed_from.as_deref(),
+                    parent_event.as_deref(),
+                )
+                .await;
+            let _ = tx.send(Some(result));
+        });
+        let entry = SessionStartEntry {
+            generation,
+            result: rx,
+            abort: handle.abort_handle(),
+        };
+        let retired = self
+            .session_starts
+            .lock()
+            .map_err(|_| "hook session start registry is poisoned".to_string())?
+            .insert(session.clone(), entry);
+        if let Some(old) = retired {
+            old.abort.abort();
+        }
+        let guard = SessionStartGuard {
+            session,
+            generation,
+            entries: Arc::clone(&self.session_starts),
+        };
+        Ok((lease, guard))
+    }
+
+    pub(crate) async fn wait_session_start(&self, session: &str) -> Result<(), String> {
+        let rx = self
+            .session_starts
+            .lock()
+            .map_err(|_| "hook session start registry is poisoned".to_string())?
+            .get(session)
+            .map(|entry| entry.result.clone());
+        let Some(mut rx) = rx else {
+            return Ok(());
+        };
+        let settled = rx
+            .wait_for(|value| value.is_some())
+            .await
+            .map_err(|_| "session.start hook task terminated unexpectedly".to_string())?;
+        settled
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| Err("session.start hook result missing".to_string()))
+    }
+
+    fn is_current_session_start(&self, session: &str, generation: u64) -> bool {
+        self.session_starts.lock().ok().is_some_and(|map| {
+            map.get(session)
+                .is_some_and(|entry| entry.generation == generation)
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_session_start_with_producer(
+        &self,
+        session: &str,
+        generation: u64,
+        producer: Option<injection::Producer>,
+        trigger: SessionStartInputTrigger,
+        model: Option<&str>,
+        resumed_from: Option<&str>,
+        parent_event: Option<&str>,
+    ) -> Result<(), String> {
+        let mut input = SessionStartInput::new(
+            Vec::new(),
+            "allow-all".into(),
+            self.session(session),
+            trigger,
+        );
+        if let Some(model) = model {
+            input.session.model = Presence::Present(model.to_owned());
+        }
+        if let Some(source) = resumed_from {
+            input.resumed_from = Some(SessionStartInputResumedFrom::new(source));
+        }
+        // A subagent's session names the parent's tool call that started it.
+        input.parent_event_id = parent_event.map(str::to_owned);
+        let outcome = dispatch(self.sdk.session_start(input), None)
+            .await
+            .map_err(|error| format!("session.start hook dispatch failed: {error}"))?;
+        if !self.is_current_session_start(session, generation) {
+            return Ok(());
+        }
+        report(EventType::SessionStart, &outcome.diagnostics);
+        self.deliver_messages(session, &outcome.outcome.messages);
+        enqueue_injections(producer.as_ref(), &outcome.outcome)?;
+        Ok(())
     }
 
     async fn dispatch_session_start(
@@ -215,6 +362,16 @@ impl Hooks {
     }
 
     pub(crate) async fn session_end(&self, session: &str, outcome: SessionEndInputOutcome) {
+        // Cancel any still-pending background session.start before teardown so
+        // session.end never races an in-flight startup or leaks late effects.
+        let pending = self
+            .session_starts
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(session));
+        if let Some(entry) = pending {
+            entry.abort.abort();
+        }
         if let Err(error) = self.injections.close(session) {
             tracing::warn!(%error, "could not close hook injection session");
         }
@@ -239,6 +396,9 @@ impl Hooks {
         instructions: &str,
         cancellation: Option<&TurnCancellation>,
     ) -> Option<Compaction> {
+        if self.wait_session_start(session).await.is_err() {
+            return None;
+        }
         let producer = self.injections.producer(session);
         let trigger = if manual {
             ContextCompactBeforeInputTrigger::Manual

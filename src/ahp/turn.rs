@@ -45,6 +45,7 @@ impl Hooks {
 
     /// Delivers the turn observations queued for `session`, in order.
     pub(crate) async fn drain_turn_events(&self, session: &str) {
+        let _ = self.wait_session_start(session).await;
         let guard = self.turn_delivery(session).lock_owned().await;
         if lock(&self.turn_events)
             .get(session)

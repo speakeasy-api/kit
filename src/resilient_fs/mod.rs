@@ -1233,8 +1233,10 @@ impl Fs {
             return Err(error(io::ErrorKind::NotFound, "removed ancestor"));
         }
         let path = Self::disk_path(s, path);
-        let (meta, id) = self.service.backend.metadata_with_identity(&path, false)?;
-        Ok(Metadata::disk(meta, id))
+        Ok(Metadata::disk(
+            self.service.backend.metadata(&path, false)?,
+            self.service.backend.identity(&path, false)?,
+        ))
     }
     fn object(&self, s: &mut State, path: &Path) -> io::Result<Obj> {
         if let Some(e) = s.entries.iter().find(|e| e.path == path) {
@@ -1942,8 +1944,10 @@ impl Fs {
         if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
             drop(s);
             self.secure_path_disk(&path, false)?;
-            let (meta, id) = self.service.backend.metadata_with_identity(&path, false)?;
-            return Ok(Metadata::disk(meta, id));
+            return Ok(Metadata::disk(
+                self.service.backend.metadata(&path, false)?,
+                self.service.backend.identity(&path, false)?,
+            ));
         }
         self.secure_path(&s, &path, false)?;
         self.lookup(&s, &path)
@@ -1954,8 +1958,10 @@ impl Fs {
         if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
             drop(s);
             self.secure_path_disk(&path, true)?;
-            let (meta, id) = self.service.backend.metadata_with_identity(&path, false)?;
-            return Ok(Metadata::disk(meta, id));
+            return Ok(Metadata::disk(
+                self.service.backend.metadata(&path, false)?,
+                self.service.backend.identity(&path, false)?,
+            ));
         }
         self.secure_path(&s, &path, true)?;
         self.lookup(&s, &path)
@@ -1969,22 +1975,29 @@ impl Fs {
     }
     pub fn read<P: AsRef<Path>>(&self, path: P) -> io::Result<Vec<u8>> {
         let norm = self.norm(path.as_ref())?;
-        {
+        let fast = {
             let s = self.state()?;
             if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
-                drop(s);
-                self.secure_path_disk(&norm, false)?;
-                let mut f = self.service.backend.open(
+                self.secure_path(&s, &norm, false)?;
+                let f = self.service.backend.open(
                     &norm,
                     &DiskOpenOptions {
                         read: true,
                         ..Default::default()
                     },
                 )?;
-                let mut data = Vec::new();
-                f.read_to_end(&mut data)?;
-                return Ok(data);
+                let len = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
+                Some((f, len))
+            } else {
+                None
             }
+        };
+        if let Some((mut f, len)) = fast {
+            let mut data = Zeroizing::new(Vec::new());
+            data.try_reserve_exact(len).map_err(|_| allocation_oom())?;
+            data.resize(len, 0);
+            f.read_exact(&mut data)?;
+            return Ok(std::mem::take(&mut *data));
         }
         let file = self.open(path)?;
         let _state = self.state()?;
@@ -2155,10 +2168,15 @@ impl DirEntry {
         self.fs.symlink_metadata(&self.key)
     }
     pub fn file_type(&self) -> io::Result<FileType> {
+        Ok(self.metadata()?.file_type())
+    }
+    /// Returns the file type captured during `read_dir` inventory when available,
+    /// falling back to a live metadata check otherwise.
+    pub fn inventory_file_type(&self) -> io::Result<FileType> {
         if let Some(ft) = self.file_type {
             return Ok(ft);
         }
-        Ok(self.metadata()?.file_type())
+        self.file_type()
     }
 }
 pub struct ReadDir {
@@ -2188,15 +2206,19 @@ impl Fs {
         }
         let passthrough = s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty();
         let mut paths = Vec::new();
-        match self.service.backend.read_dir(&Self::disk_path(s, path)) {
+        match self
+            .service
+            .backend
+            .read_dir_with_types(&Self::disk_path(s, path))
+        {
             Ok(entries) => {
                 paths
                     .try_reserve(entries.len())
                     .map_err(|_| allocation_oom())?;
-                for e in entries {
+                for (e, file_type) in entries {
                     let entry_path = path.join(e.file_name);
                     if passthrough {
-                        let ft = e.file_type.map(|ft| FileType {
+                        let ft = file_type.map(|ft| FileType {
                             file: ft.is_file(),
                             dir: ft.is_dir(),
                             symlink: ft.is_symlink(),

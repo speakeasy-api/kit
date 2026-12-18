@@ -28,6 +28,7 @@ pub(crate) struct Instances(Arc<BTreeMap<String, Instance>>);
 pub(crate) struct Instance {
     pub endpoint: String,
     pub authentication: Authentication,
+    pub cache_scope: Option<String>,
 }
 impl Instances {
     pub(crate) fn new(configs: BTreeMap<String, Config>) -> Result<Self, String> {
@@ -47,13 +48,14 @@ impl Instances {
                         .into(),
                 );
             }
-            let (endpoint, authentication) =
+            let (endpoint, authentication, cache_scope) =
                 match (name.as_str(), config.workload, config.token_command) {
                     ("openrouter" | "speakeasy", Some(workload), None) => {
                         let session = Arc::new(crate::workload_auth::Session::new(workload)?);
                         (
                             config.endpoint,
                             Authentication::new(WorkloadAuthentication(session)),
+                            None,
                         )
                     }
                     ("openai-subscription", None, Some(command)) => {
@@ -63,11 +65,19 @@ impl Instances {
                                     .into(),
                             );
                         }
+                        let mut hasher = blake3::Hasher::new();
+                        hasher.update(b"token-command-v1");
+                        for arg in &command {
+                            hasher.update(&(arg.len() as u64).to_le_bytes());
+                            hasher.update(arg.as_bytes());
+                        }
+                        let scope = hasher.finalize().to_hex().to_string();
                         // The parsed form: parsing drops stray whitespace that
                         // the raw string would carry into the sibling URLs.
                         (
                             url.to_string(),
                             Authentication::new(CommandAuthentication::new(command)?),
+                            Some(scope),
                         )
                     }
                     ("openrouter" | "speakeasy", ..) => {
@@ -90,6 +100,7 @@ impl Instances {
                 Instance {
                     endpoint,
                     authentication,
+                    cache_scope,
                 },
             );
         }
@@ -400,6 +411,7 @@ pub(crate) mod test_support {
         let instance = super::Instance {
             endpoint,
             authentication: agentkit_http::Authentication::bearer("test-token"),
+            cache_scope: None,
         };
         super::Instances(std::sync::Arc::new(std::collections::BTreeMap::from([(
             "openai-subscription".into(),

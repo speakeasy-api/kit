@@ -2673,6 +2673,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = if matches!(stdio_protocol_version, AcpProtocolVersion::V2)
                 && !no_stdio
                 && !remote_acp
+                && no_a2a
             {
                 kit::Runtime::with_lazy_mcp_initialization(runtime)?
             } else {

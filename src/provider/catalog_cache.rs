@@ -7,15 +7,17 @@
 
 use std::{
     fs,
-    io::Write as _,
-    path::PathBuf,
+    io::{Read as _, Write as _},
+    path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-const FRESH_TTL: Duration = Duration::from_secs(15 * 60);
-const STALE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub(super) const FRESH_TTL: Duration = Duration::from_secs(15 * 60);
+pub(super) const STALE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const MAX_FUTURE_SKEW_SECS: u64 = 5 * 60;
+const MAX_CACHE_ENTRY_BYTES: u64 = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum CacheFreshness {
@@ -46,10 +48,20 @@ pub(super) fn is_loopback_url(url: &str) -> bool {
     let Ok(parsed) = reqwest::Url::parse(url) else {
         return true;
     };
-    matches!(
-        parsed.host_str(),
-        Some("localhost" | "127.0.0.1" | "::1" | "[::1]")
-    )
+    match parsed.host() {
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => {
+            ip.is_loopback() || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Some(url::Host::Domain(domain)) => {
+            let trimmed = domain.trim_end_matches('.');
+            trimmed.eq_ignore_ascii_case("localhost")
+                || trimmed
+                    .rsplit_once('.')
+                    .is_some_and(|(_, tld)| tld.eq_ignore_ascii_case("localhost"))
+        }
+        None => true,
+    }
 }
 
 pub(super) fn cache_key(parts: &[&[u8]]) -> String {
@@ -61,46 +73,122 @@ pub(super) fn cache_key(parts: &[&[u8]]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn entry_path(key: &str) -> Option<PathBuf> {
-    Some(cache_dir()?.join(format!("{key}.json")))
-}
-
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
 }
 
+fn classify_timestamp(cached_at_secs: u64, now_secs: u64) -> Option<CacheFreshness> {
+    if cached_at_secs > now_secs.saturating_add(MAX_FUTURE_SKEW_SECS) {
+        return None;
+    }
+    let age = now_secs.saturating_sub(cached_at_secs);
+    if age <= FRESH_TTL.as_secs() {
+        Some(CacheFreshness::Fresh)
+    } else if age <= STALE_TTL.as_secs() {
+        Some(CacheFreshness::Stale)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn is_private_dir_owned(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    // SAFETY: geteuid is a thread-safe POSIX syscall with no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    meta.uid() == euid && (meta.mode() & 0o077) == 0
+}
+
+#[cfg(not(unix))]
+fn is_private_dir_owned(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+}
+
+fn verify_cache_dir_chain(dir: &Path) -> bool {
+    if !is_private_dir_owned(dir) {
+        return false;
+    }
+    dir.parent().is_some_and(is_private_dir_owned)
+}
+
+fn read_verified_entry(dir: &Path, key: &str) -> Option<Vec<u8>> {
+    if !verify_cache_dir_chain(dir) {
+        return None;
+    }
+    let path = dir.join(format!("{key}.json"));
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_CACHE_ENTRY_BYTES {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        // SAFETY: geteuid is a thread-safe POSIX syscall with no preconditions.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid || (meta.mode() & 0o077) != 0 || meta.nlink() != 1 {
+            return None;
+        }
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_CACHE_ENTRY_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if (bytes.len() as u64) > MAX_CACHE_ENTRY_BYTES {
+        return None;
+    }
+    Some(bytes)
+}
+
 pub(super) fn load<T: DeserializeOwned>(url: &str, key: &str) -> Option<(T, CacheFreshness)> {
     if is_loopback_url(url) {
         return None;
     }
-    let path = entry_path(key)?;
-    let bytes = fs::read(&path).ok()?;
+    let dir = cache_dir()?;
+    load_from_dir(&dir, key, now_secs())
+}
+
+fn load_from_dir<T: DeserializeOwned>(
+    dir: &Path,
+    key: &str,
+    now: u64,
+) -> Option<(T, CacheFreshness)> {
+    let bytes = read_verified_entry(dir, key)?;
     let envelope: Envelope<T> = serde_json::from_slice(&bytes).ok()?;
-    let age = now_secs().saturating_sub(envelope.cached_at_secs);
-    if age <= FRESH_TTL.as_secs() {
-        Some((envelope.value, CacheFreshness::Fresh))
-    } else if age <= STALE_TTL.as_secs() {
-        Some((envelope.value, CacheFreshness::Stale))
-    } else {
-        None
-    }
+    let freshness = classify_timestamp(envelope.cached_at_secs, now)?;
+    Some((envelope.value, freshness))
 }
 
 pub(super) fn store<T: Serialize>(url: &str, key: &str, value: &T) {
     if is_loopback_url(url) {
         return;
     }
-    let Some(path) = entry_path(key) else {
+    let Some(dir) = cache_dir() else {
         return;
     };
-    let Some(dir) = path.parent() else {
-        return;
-    };
-    if create_private_dir(dir).is_err() {
+    store_in_dir(&dir, key, value);
+}
+
+fn store_in_dir<T: Serialize>(dir: &Path, key: &str, value: &T) {
+    if ensure_private_cache_dir_chain(dir).is_err() || !verify_cache_dir_chain(dir) {
         return;
     }
+    let path = dir.join(format!("{key}.json"));
     let envelope = Envelope {
         cached_at_secs: now_secs(),
         value,
@@ -136,15 +224,99 @@ pub(super) fn store<T: Serialize>(url: &str, key: &str, value: &T) {
     }
 }
 
-fn create_private_dir(path: &std::path::Path) -> std::io::Result<()> {
-    if path.is_dir() {
-        return Ok(());
-    }
-    fs::create_dir_all(path)?;
+fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt as _;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
     }
+    match builder.create(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn ensure_private_cache_dir_chain(dir: &Path) -> std::io::Result<()> {
+    let Some(parent) = dir.parent() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "cache directory has no parent",
+        ));
+    };
+    if let Some(grandparent) = parent.parent() {
+        fs::create_dir_all(grandparent)?;
+    }
+    ensure_private_dir(parent)?;
+    ensure_private_dir(dir)?;
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loopback_urls_cover_all_forms() {
+        for host in [
+            "127.0.0.1",
+            "127.0.0.2",
+            "127.255.255.254",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "localhost",
+            "LOCALHOST",
+            "localhost.",
+            "api.localhost",
+            "api.localhost.",
+        ] {
+            assert!(
+                is_loopback_url(&format!("http://{host}:8080/models")),
+                "expected loopback for {host}"
+            );
+        }
+        for url in [
+            "https://api.anthropic.com/v1/models",
+            "https://openrouter.ai/api/v1/models",
+            "https://192.0.2.1/models",
+        ] {
+            assert!(!is_loopback_url(url), "expected non-loopback for {url}");
+        }
+    }
+
+    #[test]
+    fn far_future_timestamps_are_rejected() {
+        let now = 10_000;
+        assert_eq!(classify_timestamp(now, now), Some(CacheFreshness::Fresh));
+        assert_eq!(
+            classify_timestamp(now + MAX_FUTURE_SKEW_SECS, now),
+            Some(CacheFreshness::Fresh)
+        );
+        assert_eq!(
+            classify_timestamp(now + MAX_FUTURE_SKEW_SECS + 1, now),
+            None
+        );
+        assert_eq!(classify_timestamp(now + 7 * 24 * 60 * 60, now), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn permissive_cache_directory_is_rejected() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("cache").join("v1");
+        store_in_dir(&dir, "k1", &vec!["m1".to_string()]);
+        let loaded: Option<(Vec<String>, CacheFreshness)> = load_from_dir(&dir, "k1", now_secs());
+        assert!(loaded.is_some());
+
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        let rejected: Option<(Vec<String>, CacheFreshness)> = load_from_dir(&dir, "k1", now_secs());
+        assert!(rejected.is_none());
+    }
 }
