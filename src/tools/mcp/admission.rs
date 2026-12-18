@@ -3,7 +3,7 @@
 use std::{
     collections::HashMap,
     fmt, io,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex},
 };
 
 use agentkit_mcp::{
@@ -73,18 +73,31 @@ pub(super) fn bearer(lease: Option<&Lease>, token: String) -> String {
     }
 }
 
-fn shared_http_client() -> Result<&'static reqwest::Client, Error> {
-    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
-    match CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .pool_max_idle_per_host(0)
-            .redirect(rmcp_redirects())
-            .build()
-            .map_err(|error| format!("could not build the MCP HTTP client: {error}"))
-    }) {
-        Ok(client) => Ok(client),
-        Err(message) => Err(Error::Io(io::Error::other(message.clone()))),
+fn shared_http_client() -> Result<reqwest::Client, Error> {
+    static CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
+    {
+        let guard = match CLIENT.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(client) = guard.as_ref() {
+            return Ok(client.clone());
+        }
     }
+    let built = reqwest::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(rmcp_redirects())
+        .build()
+        .map_err(|error| {
+            Error::Io(io::Error::other(format!(
+                "could not build the MCP HTTP client: {error}"
+            )))
+        })?;
+    let mut guard = match CLIENT.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    Ok(guard.get_or_insert(built).clone())
 }
 
 pub(super) fn install(
@@ -165,8 +178,8 @@ impl McpHttpClient for Client {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, Error> {
-        let bearer = self.admit(auth_header).await?;
         let http = shared_http_client()?;
+        let bearer = self.admit(auth_header).await?;
         let result = http
             .post_message(uri, message, session_id, bearer, custom_headers)
             .await;
@@ -196,8 +209,8 @@ impl McpHttpClient for Client {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), Error> {
-        let bearer = self.admit(auth_header).await?;
         let http = shared_http_client()?;
+        let bearer = self.admit(auth_header).await?;
         http.delete_session(uri, session_id, bearer, custom_headers)
             .await
     }
@@ -210,6 +223,7 @@ impl McpHttpClient for Client {
         auth_header: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<McpSseStream, Error> {
+        let http = shared_http_client()?;
         let bearer = self.admit(auth_header).await.map_err(|error| match error {
             // rmcp retries I/O failures on SSE reconnect. Its scope error is
             // terminal and carries no upgrade scope, so this login is never retried.
@@ -222,7 +236,6 @@ impl McpHttpClient for Client {
             }
             error => error,
         })?;
-        let http = shared_http_client()?;
         http.get_stream(uri, session_id, last_event_id, bearer, custom_headers)
             .await
     }

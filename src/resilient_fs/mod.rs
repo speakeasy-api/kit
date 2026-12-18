@@ -121,6 +121,7 @@ pub struct Metadata {
     identity: u64,
     disk_identity: Option<FileIdentity>,
     disk: Option<std::fs::Metadata>,
+    unix_ctime: Option<(i64, i64)>,
     kind: FileType,
     len: u64,
     permissions: Permissions,
@@ -128,9 +129,17 @@ pub struct Metadata {
 }
 impl Metadata {
     fn disk(m: std::fs::Metadata, disk_identity: Option<FileIdentity>) -> Self {
+        #[cfg(unix)]
+        let unix_ctime = {
+            use std::os::unix::fs::MetadataExt;
+            Some((m.ctime(), m.ctime_nsec()))
+        };
+        #[cfg(not(unix))]
+        let unix_ctime = None;
         Self {
             identity: 0,
             disk_identity,
+            unix_ctime,
             kind: FileType {
                 file: m.is_file(),
                 dir: m.is_dir(),
@@ -141,6 +150,30 @@ impl Metadata {
             modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             disk: Some(m),
         }
+    }
+    #[cfg(unix)]
+    fn from_disk_stat(stat: backend::DiskStat) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        Self {
+            identity: 0,
+            disk_identity: Some(stat.identity),
+            unix_ctime: Some((stat.ctime, stat.ctime_nsec)),
+            kind: FileType {
+                file: stat.is_file,
+                dir: stat.is_dir,
+                symlink: false,
+            },
+            len: stat.len,
+            permissions: Permissions::from_mode(stat.mode),
+            modified: stat.modified,
+            disk: None,
+        }
+    }
+    pub fn disk_identity(&self) -> Option<FileIdentity> {
+        self.disk_identity
+    }
+    pub fn unix_ctime(&self) -> Option<(i64, i64)> {
+        self.unix_ctime
     }
     pub fn is_file(&self) -> bool {
         self.kind.file
@@ -360,6 +393,7 @@ impl PreparationNamespace {
                 identity: next_identity(),
                 disk_identity: None,
                 disk: None,
+                unix_ctime: None,
                 kind: FileType {
                     file: false,
                     dir: true,
@@ -399,6 +433,7 @@ impl PreparationNamespace {
                 identity: next_identity(),
                 disk_identity: None,
                 disk: None,
+                unix_ctime: None,
                 kind: FileType {
                     file: true,
                     dir: false,
@@ -1965,45 +2000,16 @@ impl Fs {
             let s = self.state()?;
             s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
         };
-        if fast {
-            self.secure_path_disk(&dir_norm, false)?;
-            let mut results = Vec::with_capacity(names.len());
-            for name in names {
-                let mut components = Path::new(name).components();
-                let is_single_normal = matches!(components.next(), Some(Component::Normal(_)))
-                    && components.next().is_none();
-                if !is_single_normal {
-                    results.push(self.metadata(dir_norm.join(name)));
-                    continue;
-                }
-                let child = dir_norm.join(name);
-                let meta = match self.service.backend.metadata(&child, false) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        results.push(Err(e));
-                        continue;
-                    }
-                };
-                if meta.file_type().is_symlink() {
-                    results.push(Err(error(
-                        io::ErrorKind::PermissionDenied,
-                        "symlink in managed path",
-                    )));
-                    continue;
-                }
-                #[cfg(unix)]
-                let disk_identity = {
-                    use std::os::unix::fs::MetadataExt;
-                    Some(FileIdentity {
-                        volume: meta.dev(),
-                        file: meta.ino(),
-                    })
-                };
-                #[cfg(not(unix))]
-                let disk_identity = self.service.backend.identity(&child, false)?;
-                results.push(Ok(Metadata::disk(meta, disk_identity)));
-            }
-            return Ok(results);
+        if fast && let Some(batch) = self.service.backend.batch_stat_in_dir(&dir_norm, names) {
+            #[cfg(unix)]
+            return batch.map(|results| {
+                results
+                    .into_iter()
+                    .map(|res| res.map(Metadata::from_disk_stat))
+                    .collect()
+            });
+            #[cfg(not(unix))]
+            let _ = batch;
         }
         Ok(names
             .iter()
@@ -2115,6 +2121,7 @@ impl Fs {
             identity: next_identity(),
             disk_identity: None,
             disk: None,
+            unix_ctime: None,
             kind: FileType {
                 file: true,
                 dir: false,
@@ -2357,6 +2364,7 @@ impl Fs {
             identity: next_identity(),
             disk_identity: None,
             disk: None,
+            unix_ctime: None,
             kind: FileType {
                 file: false,
                 dir: true,
@@ -2794,6 +2802,7 @@ impl OpenOptions {
                 identity: next_identity(),
                 disk_identity: None,
                 disk: None,
+                unix_ctime: None,
                 kind: FileType {
                     file: true,
                     dir: false,

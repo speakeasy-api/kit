@@ -190,21 +190,108 @@ fn load_workspace_catalog_index(
     (index.entries, true)
 }
 
+fn is_real_index_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_dir() && !metadata.file_type().is_symlink())
+}
+
+fn lock_disposable_index(directory: &Path) -> Option<std::fs::File> {
+    if !is_real_index_dir(directory) {
+        return None;
+    }
+    let lock_path = directory.join(".catalog-index.lock");
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = options.open(&lock_path).ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
+fn write_disposable_index_locked(directory: &Path, target: &Path, bytes: &[u8]) {
+    if !is_real_index_dir(directory) {
+        return;
+    }
+    if std::fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_symlink()) {
+        return;
+    }
+    let mut random = [0u8; 8];
+    let suffix = if getrandom::fill(&mut random).is_ok() {
+        random
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    } else {
+        format!("{}", std::process::id())
+    };
+    let tmp = directory.join(format!(".catalog-index.{suffix}.tmp"));
+    let write_ok = (|| -> io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = options.open(&tmp)?;
+        file.write_all(bytes)?;
+        Ok(())
+    })()
+    .is_ok();
+    if write_ok {
+        if std::fs::rename(&tmp, target).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+fn remove_disposable_index(directory: &Path, target: &Path) {
+    let Some(_guard) = lock_disposable_index(directory) else {
+        return;
+    };
+    if std::fs::symlink_metadata(target).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+        let _ = std::fs::remove_file(target);
+    }
+}
+
 fn store_workspace_catalog_index(
-    filesystem: &Fs,
     directory: &Path,
     root: &Path,
-    entries: BTreeMap<String, WorkspaceCatalogRecord>,
+    mut entries: BTreeMap<String, WorkspaceCatalogRecord>,
 ) {
+    let Some(_guard) = lock_disposable_index(directory) else {
+        return;
+    };
+    let target = workspace_catalog_index_path(directory);
+    // Drop any entry whose transcript was concurrently deleted while this scan
+    // ran, so an in-flight scan can never restore deleted prompt excerpts.
+    entries.retain(|id, record| {
+        if record.fingerprint.candidates[0].is_some()
+            && std::fs::symlink_metadata(transcript_path(directory, id)).is_err()
+        {
+            return false;
+        }
+        true
+    });
+    if entries.is_empty() {
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&target);
+        }
+        return;
+    }
     let index = WorkspaceCatalogIndex {
         version: WORKSPACE_CATALOG_INDEX_VERSION,
         workspace: root.to_path_buf(),
         entries,
     };
-    if let Ok(output) = serde_json::to_vec(&index)
-        && filesystem.create_dir_all(directory).is_ok()
-    {
-        let _ = filesystem.replace_private(workspace_catalog_index_path(directory), &output);
+    if let Ok(output) = serde_json::to_vec(&index) {
+        write_disposable_index_locked(directory, &target, &output);
     }
 }
 
@@ -285,22 +372,22 @@ fn transcript_fingerprint(filesystem: &Fs, path: &Path) -> Option<TranscriptFing
 }
 
 fn fingerprint_from_metadata(metadata: &fs::Metadata) -> Option<TranscriptFingerprint> {
-    let disk = metadata.disk_metadata()?; // Never cache pending resilient-Fs images.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        let identity = metadata.disk_identity()?; // Never cache pending resilient-Fs images.
+        let (changed, changed_nsec) = metadata.unix_ctime()?;
         Some(TranscriptFingerprint {
             len: metadata.len(),
             modified: metadata.modified().ok()?,
-            device: disk.dev(),
-            inode: disk.ino(),
-            changed: disk.ctime(),
-            changed_nsec: disk.ctime_nsec(),
+            device: identity.volume,
+            inode: identity.file,
+            changed,
+            changed_nsec,
         })
     }
     #[cfg(not(unix))]
     {
-        let _ = disk;
+        let _ = metadata;
         None
     }
 }
@@ -691,6 +778,12 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         // parent-directory synchronization before touching the next history.
         finish_delete_recovery(&guarded)?;
     }
+    // Invalidate aggregate catalog and global-binding indexes while session
+    // locks are still held so deleted prompt excerpts and bindings cannot
+    // linger or be restored by an in-flight scan.
+    let scoped_dir = workspace_storage_directory(directory, &root);
+    remove_disposable_index(&scoped_dir, &workspace_catalog_index_path(&scoped_dir));
+    remove_disposable_index(directory, &global_bindings_index_path(directory));
     Ok(())
 }
 
@@ -1108,7 +1201,9 @@ fn open_with_initial_timestamps_in(
     if resume {
         let authority =
             authority.ok_or_else(|| format!("session {session_id:?} does not exist"))?;
-        if authority.path == path {
+        if authority.path == path
+            && authority.workspace_root.as_deref() == Some(workspace_root.as_path())
+        {
             direct_resume = Some((
                 authority.items,
                 authority.generation,
@@ -1161,12 +1256,7 @@ fn open_with_initial_timestamps_in(
         ));
     }
     let mut options = OpenOptions::new();
-    options.read(true).append(true);
-    if resume {
-        options.create(false);
-    } else {
-        options.create_new(true);
-    }
+    options.read(true).append(true).create(false);
     if !resume
         && fs::global()
             .try_exists(&path)
@@ -1176,33 +1266,114 @@ fn open_with_initial_timestamps_in(
             "session {session_id:?} already exists; use --resume"
         ));
     }
-    let file = match options.open_in(&filesystem, &path) {
-        Ok(file) => Some(file),
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists
-                || resume && error.kind() == io::ErrorKind::NotFound =>
-        {
-            return Err(format!("could not open {}: {error}", path.display()));
-        }
-        Err(_) => {
-            lock.check().map_err(|error| error.to_string())?;
-            let _ = filesystem.abandon_best_effort();
-            None
-        }
-    };
     let created = if !resume {
         let cleanup = fs::global()
             .guarded(&lock.lease)
             .map_err(|error| format!("session lock was lost: {error}"))?;
         Some(CreatedTranscript::new(
-            // The path was absent under our real lease. An unsuccessful open
-            // can still publish a native file before returning its error.
+            // The path was absent under our real lease. An unsuccessful publish
+            // can still leave a native file before returning its error.
             Some(path.clone()),
             filesystem.clone(),
             Some(cleanup),
         ))
     } else {
         None
+    };
+    let (
+        file,
+        transcript,
+        generation,
+        metadata,
+        reasoning_effort,
+        execution_modes,
+        model,
+        remaining_initial,
+    ) = if !resume {
+        let now = initial_options.stamp_items.then(Timestamp::now);
+        let mut batch_items = Vec::with_capacity(initial.len());
+        for mut item in initial {
+            if let Some(now) = now {
+                stamp_item(&mut item, now);
+            }
+            batch_items.push(item);
+        }
+        let encoded_batch = encode_initial_batch(
+            session_id,
+            &workspace_root,
+            0,
+            &metadata,
+            execution_modes,
+            reasoning_effort,
+            &model,
+            &batch_items,
+            initial_options.initial_settings.as_ref(),
+        )?;
+        // Publish the initial transcript atomically so disk-full fallback
+        // never leaves an acknowledged 0-byte transcript file on disk.
+        let file = match filesystem
+            .replace_private(&path, &encoded_batch.encoded)
+            .and_then(|()| options.open_in(&filesystem, &path))
+        {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(format!("could not open {}: {error}", path.display()));
+            }
+            Err(_) => {
+                lock.check().map_err(|error| error.to_string())?;
+                let _ = filesystem.abandon_best_effort();
+                None
+            }
+        };
+        let (gen_out, meta_out, modes_out, effort_out, model_out) = if file.is_some() {
+            (
+                encoded_batch.generation,
+                encoded_batch.metadata,
+                encoded_batch.execution_modes,
+                encoded_batch.reasoning_effort,
+                encoded_batch.model,
+            )
+        } else {
+            (
+                generation,
+                metadata,
+                execution_modes,
+                reasoning_effort,
+                model,
+            )
+        };
+        (
+            file,
+            batch_items,
+            gen_out,
+            meta_out,
+            effort_out,
+            modes_out,
+            model_out,
+            Vec::new(),
+        )
+    } else {
+        let file = match options.open_in(&filesystem, &path) {
+            Ok(file) => Some(file),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Err(format!("could not open {}: {error}", path.display()));
+            }
+            Err(_) => {
+                lock.check().map_err(|error| error.to_string())?;
+                let _ = filesystem.abandon_best_effort();
+                None
+            }
+        };
+        (
+            file,
+            transcript,
+            generation,
+            metadata,
+            reasoning_effort,
+            execution_modes,
+            model,
+            initial,
+        )
     };
     let writer = Writer {
         session_id: session_id.into(),
@@ -1224,7 +1395,7 @@ fn open_with_initial_timestamps_in(
         writer,
         transcript,
         children,
-        initial,
+        remaining_initial,
         resume,
         stored_workspace.is_none(),
         initial_options,
@@ -1819,78 +1990,22 @@ impl Writer {
         if items.is_empty() && initial_settings.is_none() {
             return Ok(());
         }
-        let mut generation = self.generation;
-        let mut metadata = self.metadata.clone();
-        let mut encoded = Vec::new();
-        for item in items {
-            generation = generation
-                .checked_add(1)
-                .ok_or_else(|| "session generation overflowed".to_string())?;
-            if metadata.title.is_none() {
-                metadata.title = catalog_text(&[], std::slice::from_ref(item)).0;
-            }
-            if let Some(timestamp) = item.created_at
-                && timestamp.0 <= MAX_RFC3339_MILLIS
-            {
-                metadata.updated_at = metadata.updated_at.max(timestamp.0);
-            }
-            let record = Record {
-                schema_version: SCHEMA_VERSION,
-                session_id: self.session_id.clone(),
-                generation,
-                workspace_root: Some(self.workspace_root.clone()),
-                item: Some(item.clone()),
-                replacement: None,
-                redirect: None,
-                child: None,
-                snapshot: None,
-                reasoning_effort: None,
-                execution_modes: None,
-                model: None,
-            };
-            serde_json::to_writer(&mut encoded, &record)
-                .map_err(|error| format!("could not encode transcript record: {error}"))?;
-            encoded.push(b'\n');
-        }
-        let mut next_modes = self.execution_modes;
-        let mut next_effort = self.reasoning_effort;
-        let mut next_model = self.model.clone();
-        if let Some(settings) = initial_settings {
-            let modes_changed = next_modes != Some(settings.execution_modes);
-            let model_changed = next_model.as_deref() != Some(settings.model.as_str());
-            generation = generation
-                .checked_add(1)
-                .ok_or_else(|| "session generation overflowed".to_string())?;
-            let record = Record {
-                schema_version: EXECUTION_SCHEMA_VERSION,
-                session_id: self.session_id.clone(),
-                generation,
-                workspace_root: Some(self.workspace_root.clone()),
-                item: None,
-                replacement: None,
-                redirect: None,
-                child: None,
-                snapshot: None,
-                reasoning_effort: Some(recorded_effort(settings.reasoning_effort)),
-                execution_modes: modes_changed.then_some(settings.execution_modes),
-                model: model_changed.then(|| settings.model.clone()),
-            };
-            serde_json::to_writer(&mut encoded, &record)
-                .map_err(|error| format!("could not encode transcript record: {error}"))?;
-            encoded.push(b'\n');
-            if modes_changed {
-                next_modes = Some(settings.execution_modes);
-            }
-            next_effort = Some(settings.reasoning_effort);
-            if model_changed {
-                next_model = Some(settings.model.clone());
-            }
-        }
+        let batch = encode_initial_batch(
+            &self.session_id,
+            &self.workspace_root,
+            self.generation,
+            &self.metadata,
+            self.execution_modes,
+            self.reasoning_effort,
+            &self.model,
+            items,
+            initial_settings,
+        )?;
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
         if file
-            .write_all(&encoded)
+            .write_all(&batch.encoded)
             .and_then(|_| file.sync_data())
             .is_err()
         {
@@ -1898,11 +2013,11 @@ impl Writer {
             self.file = None;
             return Ok(());
         }
-        self.generation = generation;
-        self.metadata = metadata;
-        self.execution_modes = next_modes;
-        self.reasoning_effort = next_effort;
-        self.model = next_model;
+        self.generation = batch.generation;
+        self.metadata = batch.metadata;
+        self.execution_modes = batch.execution_modes;
+        self.reasoning_effort = batch.reasoning_effort;
+        self.model = batch.model;
         Ok(())
     }
 
@@ -2106,6 +2221,104 @@ impl SessionLock {
             }
         })
     }
+}
+
+struct EncodedInitialBatch {
+    encoded: Vec<u8>,
+    generation: u64,
+    metadata: LiveSessionInfo,
+    execution_modes: Option<crate::ExecutionModes>,
+    reasoning_effort: Option<Option<crate::ReasoningEffort>>,
+    model: Option<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_initial_batch(
+    session_id: &str,
+    workspace_root: &Path,
+    start_generation: u64,
+    start_metadata: &LiveSessionInfo,
+    start_modes: Option<crate::ExecutionModes>,
+    start_effort: Option<Option<crate::ReasoningEffort>>,
+    start_model: &Option<String>,
+    items: &[Item],
+    initial_settings: Option<&InitialSettings>,
+) -> Result<EncodedInitialBatch, String> {
+    let mut generation = start_generation;
+    let mut metadata = start_metadata.clone();
+    let mut encoded = Vec::new();
+    for item in items {
+        generation = generation
+            .checked_add(1)
+            .ok_or_else(|| "session generation overflowed".to_string())?;
+        if metadata.title.is_none() {
+            metadata.title = catalog_text(&[], std::slice::from_ref(item)).0;
+        }
+        if let Some(timestamp) = item.created_at
+            && timestamp.0 <= MAX_RFC3339_MILLIS
+        {
+            metadata.updated_at = metadata.updated_at.max(timestamp.0);
+        }
+        let record = Record {
+            schema_version: SCHEMA_VERSION,
+            session_id: session_id.into(),
+            generation,
+            workspace_root: Some(workspace_root.to_path_buf()),
+            item: Some(item.clone()),
+            replacement: None,
+            redirect: None,
+            child: None,
+            snapshot: None,
+            reasoning_effort: None,
+            execution_modes: None,
+            model: None,
+        };
+        serde_json::to_writer(&mut encoded, &record)
+            .map_err(|error| format!("could not encode transcript record: {error}"))?;
+        encoded.push(b'\n');
+    }
+    let mut execution_modes = start_modes;
+    let mut reasoning_effort = start_effort;
+    let mut model = start_model.clone();
+    if let Some(settings) = initial_settings {
+        let modes_changed = execution_modes != Some(settings.execution_modes);
+        let model_changed = model.as_deref() != Some(settings.model.as_str());
+        generation = generation
+            .checked_add(1)
+            .ok_or_else(|| "session generation overflowed".to_string())?;
+        let record = Record {
+            schema_version: EXECUTION_SCHEMA_VERSION,
+            session_id: session_id.into(),
+            generation,
+            workspace_root: Some(workspace_root.to_path_buf()),
+            item: None,
+            replacement: None,
+            redirect: None,
+            child: None,
+            snapshot: None,
+            reasoning_effort: Some(recorded_effort(settings.reasoning_effort)),
+            execution_modes: modes_changed.then_some(settings.execution_modes),
+            model: model_changed.then(|| settings.model.clone()),
+        };
+        serde_json::to_writer(&mut encoded, &record)
+            .map_err(|error| format!("could not encode transcript record: {error}"))?;
+        encoded.push(b'\n');
+        if modes_changed {
+            execution_modes = Some(settings.execution_modes);
+        }
+        reasoning_effort = Some(settings.reasoning_effort);
+        if model_changed {
+            model = Some(settings.model.clone());
+        }
+    }
+    Ok(EncodedInitialBatch {
+        encoded,
+        generation,
+        metadata,
+        execution_modes,
+        reasoning_effort,
+        model,
+    })
 }
 
 fn stamp_item(item: &mut Item, now: Timestamp) {
@@ -2807,25 +3020,35 @@ fn catalog_for_workspace_with(
             let chunk_size = names.len().div_ceil(workers);
             std::thread::scope(
                 |scope| -> Result<Vec<Option<Option<TranscriptFingerprint>>>, String> {
-                    let mut handles = Vec::with_capacity(workers);
-                    let mut fallback = Vec::new();
+                    enum StatChunk<'scope> {
+                        Spawned(
+                            std::thread::ScopedJoinHandle<
+                                'scope,
+                                Vec<Option<Option<TranscriptFingerprint>>>,
+                            >,
+                        ),
+                        Inline(Vec<Option<Option<TranscriptFingerprint>>>),
+                    }
+                    let mut chunks_out = Vec::with_capacity(workers);
                     for chunk in names.chunks(chunk_size) {
                         match std::thread::Builder::new()
                             .spawn_scoped(scope, move || stat_chunk(chunk))
                         {
-                            Ok(handle) => handles.push(handle),
-                            Err(_) => fallback.extend(stat_chunk(chunk)),
+                            Ok(handle) => chunks_out.push(StatChunk::Spawned(handle)),
+                            Err(_) => chunks_out.push(StatChunk::Inline(stat_chunk(chunk))),
                         }
                     }
                     let mut combined = Vec::with_capacity(names.len());
-                    for handle in handles {
-                        combined.extend(
-                            handle
-                                .join()
-                                .map_err(|_| "session catalog stat worker panicked".to_string())?,
-                        );
+                    for result in chunks_out {
+                        match result {
+                            StatChunk::Spawned(handle) => {
+                                combined.extend(handle.join().map_err(|_| {
+                                    "session catalog stat worker panicked".to_string()
+                                })?)
+                            }
+                            StatChunk::Inline(values) => combined.extend(values),
+                        }
                     }
-                    combined.extend(fallback);
                     Ok(combined)
                 },
             )?
@@ -3007,20 +3230,34 @@ fn catalog_for_workspace_with(
     for (id, fingerprint, has_display_name) in &misses {
         // Discovery is best-effort per transcript: a damaged file or one caught
         // mid-append must not hide every other session in the workspace.
-        let Ok(Some(authority)) =
-            select_authority_with(filesystem, global_directory, &root, id, false, false)
-        else {
-            if backfill && let Some(fp) = fingerprint.clone() {
-                index_updates.push((
-                    id.clone(),
-                    WorkspaceCatalogRecord {
-                        fingerprint: fp,
-                        outcome: WorkspaceCatalogOutcome::Unreadable,
-                    },
-                ));
-            }
-            continue;
-        };
+        let authority =
+            match select_authority_with(filesystem, global_directory, &root, id, false, false) {
+                Ok(Some(authority)) => authority,
+                Ok(None) => continue,
+                Err(error) => {
+                    // Cache only deterministic validation/parse failures against the
+                    // verified snapshot; never hide a healthy session on transient I/O errors.
+                    let is_io_error = error.starts_with("could not read ")
+                        || error.starts_with("could not open ")
+                        || error.starts_with("could not inspect ");
+                    if backfill
+                        && !is_io_error
+                        && let Some(fp) = fingerprint.clone()
+                        && catalog_fingerprint(filesystem, &root, global_directory, &directory, id)
+                            .as_ref()
+                            == Some(&fp)
+                    {
+                        index_updates.push((
+                            id.clone(),
+                            WorkspaceCatalogRecord {
+                                fingerprint: fp,
+                                outcome: WorkspaceCatalogOutcome::Unreadable,
+                            },
+                        ));
+                    }
+                    continue;
+                }
+            };
         let is_subagent = catalog_is_subagent(&authority.historical_items, &authority.items);
         let (title, preview) = catalog_text(&authority.historical_items, &authority.items);
         let item_updated = authority
@@ -3052,8 +3289,9 @@ fn catalog_for_workspace_with(
             updated_at: item_updated.max(file_updated),
         };
         // Isolated startup readers remain read-only.
-        if backfill && let Some(fingerprint) = fingerprint.clone() {
-            backfill_catalog(
+        if backfill
+            && let Some(fingerprint) = fingerprint.clone()
+            && backfill_catalog(
                 filesystem,
                 &root,
                 global_directory,
@@ -3061,7 +3299,8 @@ fn catalog_for_workspace_with(
                 id,
                 fingerprint.clone(),
                 &entry,
-            );
+            )
+        {
             index_updates.push((
                 id.clone(),
                 WorkspaceCatalogRecord {
@@ -3077,18 +3316,24 @@ fn catalog_for_workspace_with(
             entries.push(entry);
         }
     }
-    if backfill && !index.ids.is_empty() {
-        let present: std::collections::HashSet<&String> = index.ids.iter().collect();
-        let mut next_entries = workspace_entries;
-        let before_len = next_entries.len();
-        next_entries.retain(|id, _| present.contains(id));
-        let pruned = next_entries.len() != before_len;
-        let updated = !index_updates.is_empty();
-        for (id, record) in index_updates {
-            next_entries.insert(id, record);
-        }
-        if !had_workspace_index || pruned || updated {
-            store_workspace_catalog_index(filesystem, &directory, &root, next_entries);
+    if backfill {
+        if index.ids.is_empty() {
+            if had_workspace_index {
+                remove_disposable_index(&directory, &workspace_catalog_index_path(&directory));
+            }
+        } else {
+            let present: std::collections::HashSet<&String> = index.ids.iter().collect();
+            let mut next_entries = workspace_entries;
+            let before_len = next_entries.len();
+            next_entries.retain(|id, _| present.contains(id));
+            let pruned = next_entries.len() != before_len;
+            let updated = !index_updates.is_empty();
+            for (id, record) in index_updates {
+                next_entries.insert(id, record);
+            }
+            if !had_workspace_index || pruned || updated {
+                store_workspace_catalog_index(&directory, &root, next_entries);
+            }
         }
     }
     entries.sort_by(|left, right| {
@@ -3129,9 +3374,9 @@ fn backfill_catalog(
     id: &str,
     fingerprint: CatalogFingerprint,
     entry: &CatalogEntry,
-) {
+) -> bool {
     if catalog_fingerprint(filesystem, root, global, directory, id).as_ref() != Some(&fingerprint) {
-        return;
+        return false;
     }
     let cache = CachedCatalog {
         fingerprint,
@@ -3143,6 +3388,7 @@ fn backfill_catalog(
     {
         let _ = filesystem.replace_private(catalog_metadata_path(directory, id), &output);
     }
+    true
 }
 
 // Cache publication must never replace authoritative display-name metadata.
@@ -3379,18 +3625,27 @@ fn load_global_bindings_index(
 }
 
 fn store_global_bindings_index(
-    filesystem: &Fs,
     global_directory: &Path,
-    entries: BTreeMap<String, CachedWorkspaceBinding>,
+    mut entries: BTreeMap<String, CachedWorkspaceBinding>,
 ) {
+    let Some(_guard) = lock_disposable_index(global_directory) else {
+        return;
+    };
+    let target = global_bindings_index_path(global_directory);
+    entries
+        .retain(|id, _| std::fs::symlink_metadata(transcript_path(global_directory, id)).is_ok());
+    if entries.is_empty() {
+        if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_symlink()) {
+            let _ = std::fs::remove_file(&target);
+        }
+        return;
+    }
     let index = GlobalBindingsIndex {
         version: GLOBAL_BINDINGS_INDEX_VERSION,
         entries,
     };
-    if let Ok(output) = serde_json::to_vec(&index)
-        && filesystem.create_dir_all(global_directory).is_ok()
-    {
-        let _ = filesystem.replace_private(global_bindings_index_path(global_directory), &output);
+    if let Ok(output) = serde_json::to_vec(&index) {
+        write_disposable_index_locked(global_directory, &target, &output);
     }
 }
 
@@ -3520,7 +3775,10 @@ fn discover_workspace_index(
         let path = transcript_path(global_directory, &id);
         let workspace = cached_workspace_binding(filesystem, &path, &id, backfill);
         if let Ok(stored) = workspace {
-            if backfill && let Some(fp) = global_fingerprints.get(idx).and_then(|f| f.as_ref()) {
+            if backfill
+                && let Some(fp) = global_fingerprints.get(idx).and_then(|f| f.as_ref())
+                && transcript_fingerprint(filesystem, &path).as_ref() == Some(fp)
+            {
                 global_binding_updates.push((
                     id.clone(),
                     CachedWorkspaceBinding {
@@ -3534,18 +3792,27 @@ fn discover_workspace_index(
             }
         }
     }
-    if backfill && !global_candidates.is_empty() {
-        let present: std::collections::HashSet<&String> = global_candidates.iter().collect();
-        let mut next_entries = global_index;
-        let before_len = next_entries.len();
-        next_entries.retain(|id, _| present.contains(id));
-        let pruned = next_entries.len() != before_len;
-        let updated = !global_binding_updates.is_empty();
-        for (id, binding) in global_binding_updates {
-            next_entries.insert(id, binding);
-        }
-        if !had_global_index || pruned || updated {
-            store_global_bindings_index(filesystem, global_directory, next_entries);
+    if backfill {
+        if global_candidates.is_empty() {
+            if std::fs::symlink_metadata(global_bindings_index_path(global_directory)).is_ok() {
+                remove_disposable_index(
+                    global_directory,
+                    &global_bindings_index_path(global_directory),
+                );
+            }
+        } else {
+            let present: std::collections::HashSet<&String> = global_candidates.iter().collect();
+            let mut next_entries = global_index;
+            let before_len = next_entries.len();
+            next_entries.retain(|id, _| present.contains(id));
+            let pruned = next_entries.len() != before_len;
+            let updated = !global_binding_updates.is_empty();
+            for (id, binding) in global_binding_updates {
+                next_entries.insert(id, binding);
+            }
+            if !had_global_index || pruned || updated {
+                store_global_bindings_index(global_directory, next_entries);
+            }
         }
     }
     let (legacy_list, legacy_present) = list_dir_index_with(filesystem, &legacy_directory)?;
@@ -9425,7 +9692,7 @@ mod tests {
         };
         opened.observer.set_execution_modes(modes).unwrap();
         let path = transcript_path(root.path(), "source");
-        assert!(std::fs::read(&path).unwrap().is_empty());
+        assert!(std::fs::read(&path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound));
         assert_eq!(load(root.path(), "source").unwrap().len(), 1);
         assert!(fs::best_effort_global().status().pending_operations > 0);
         assert_eq!(fs::global().status().pending_operations, 0);

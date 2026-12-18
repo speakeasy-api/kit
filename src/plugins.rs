@@ -92,6 +92,7 @@ pub struct ResolvedPlugins {
     pub skills: Vec<Skill>,
     pub mcp_plugins: Vec<ResolvedPluginMcp>,
     pub(crate) package_aliases: Vec<String>,
+    pub(crate) generation_lock: Option<Arc<std::fs::File>>,
 }
 
 #[derive(Deserialize)]
@@ -738,7 +739,7 @@ fn resolve_blocking(
             plugin_semantic_key(&plugin),
         ));
     }
-    let (package_roots, skill_directories) = snapshot_skills(
+    let (package_roots, skill_directories, generation_lock) = snapshot_skills(
         &resolved.package_roots,
         &resolved.package_aliases,
         &resolved.skill_directories,
@@ -759,6 +760,7 @@ fn resolve_blocking(
     }
     resolved.package_roots = package_roots;
     resolved.skill_directories = skill_directories;
+    resolved.generation_lock = generation_lock;
     Ok(BlockingResolution {
         resolved,
         git_revisions: verified_git_revisions,
@@ -852,14 +854,16 @@ enum CachedEntry {
     File(Vec<u8>),
 }
 
+type SkillSnapshotResult = (Vec<PathBuf>, Vec<PathBuf>, Option<Arc<std::fs::File>>);
+
 fn snapshot_skills(
     package_roots: &[PathBuf],
     package_aliases: &[String],
     skill_directories: &[PathBuf],
     cache_root: &Path,
-) -> Result<(Vec<PathBuf>, Vec<PathBuf>), String> {
+) -> Result<SkillSnapshotResult, String> {
     if skill_directories.is_empty() {
-        return Ok((Vec::new(), Vec::new()));
+        return Ok((Vec::new(), Vec::new(), None));
     }
     let mut inventory = BTreeMap::<PathBuf, CachedEntry>::new();
     let mut captured_bytes = 0_u64;
@@ -976,32 +980,205 @@ fn snapshot_skills(
         }
     }
     let parent = cache_root.join("skill-generations");
-    let destination = parent.join(fingerprint.finalize().to_hex().as_str());
-    if std::fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.file_type().is_dir()) {
-        if validate_cached_inventory(&destination, &inventory).is_ok()
-            && let Ok(published) =
+    let digest = fingerprint.finalize().to_hex().to_string();
+    let destination = parent.join(&digest);
+    std::fs::create_dir_all(&parent).map_err(|error| {
+        format!(
+            "could not create plugin skill generation cache {}: {error}",
+            parent.display()
+        )
+    })?;
+    if !is_real_directory(cache_root) || !is_real_directory(&parent) {
+        return Err(format!(
+            "plugin skill generation cache is not a real directory: {}",
+            parent.display()
+        ));
+    }
+    let lock_path = parent.join(format!("{digest}.lock"));
+    if let Ok(meta) = std::fs::symlink_metadata(&destination) {
+        if meta.file_type().is_dir()
+            && !meta.file_type().is_symlink()
+            && let Ok(shared_lock) = acquire_generation_shared_lock(&lock_path)
+            && validate_cached_inventory(&destination, &inventory).is_ok()
+            && validate_tree_immutable(&destination).is_ok()
+            && let Ok((roots, dirs)) =
                 validate_skill_snapshot(&destination, package_roots.len(), &expected_skills)
         {
-            return Ok(published);
+            return Ok((roots, dirs, Some(Arc::new(shared_lock))));
         }
-        // Rebuild a poisoned or partial shared generation rather than serving it.
-        make_tree_writable(&destination);
-        let _ = std::fs::remove_dir_all(&destination);
+        // Coordinate poison repair with live readers via an exclusive lock so we
+        // never delete a generation out from under another live runtime. If a
+        // live reader still holds the shared lock, publish into a fresh sibling
+        // directory rather than failing or clobbering the active reader.
+        let exclusive = try_acquire_generation_exclusive_lock(&lock_path);
+        if exclusive.is_some() {
+            if meta.file_type().is_dir() && !meta.file_type().is_symlink() {
+                make_tree_writable(&destination);
+                let _ = std::fs::remove_dir_all(&destination);
+            } else {
+                let _ = std::fs::remove_file(&destination);
+            }
+        } else {
+            let mut random = [0u8; 8];
+            let suffix = if getrandom::fill(&mut random).is_ok() {
+                random
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>()
+            } else {
+                format!("{}", std::process::id())
+            };
+            let fallback_digest = format!("{digest}-{suffix}");
+            let fallback_dest = parent.join(&fallback_digest);
+            let fallback_lock = parent.join(format!("{fallback_digest}.lock"));
+            publish_native_cached_directory(
+                &fallback_dest,
+                "plugin skill generation",
+                |staging| {
+                    write_cached_inventory(staging, &inventory)?;
+                    validate_skill_snapshot(staging, package_roots.len(), &expected_skills)
+                        .map(|_| ())?;
+                    make_tree_read_only(staging)
+                },
+            )?;
+            let shared_lock = acquire_generation_shared_lock(&fallback_lock)?;
+            validate_cached_inventory(&fallback_dest, &inventory)?;
+            let (roots, dirs) =
+                validate_skill_snapshot(&fallback_dest, package_roots.len(), &expected_skills)?;
+            make_tree_read_only(&fallback_dest)?;
+            return Ok((roots, dirs, Some(Arc::new(shared_lock))));
+        }
     }
     publish_native_cached_directory(&destination, "plugin skill generation", |staging| {
         write_cached_inventory(staging, &inventory)?;
         validate_skill_snapshot(staging, package_roots.len(), &expected_skills).map(|_| ())?;
         make_tree_read_only(staging)
     })?;
+    let shared_lock = acquire_generation_shared_lock(&lock_path)?;
     validate_cached_inventory(&destination, &inventory)?;
-    let published = validate_skill_snapshot(&destination, package_roots.len(), &expected_skills)?;
+    let (roots, dirs) =
+        validate_skill_snapshot(&destination, package_roots.len(), &expected_skills)?;
     make_tree_read_only(&destination)?;
-    Ok(published)
+    Ok((roots, dirs, Some(Arc::new(shared_lock))))
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|metadata| metadata.file_type().is_dir() && !metadata.file_type().is_symlink())
+}
+
+fn is_generation_digest_name(name: &OsStr) -> bool {
+    let is_hex = |s: &str, len: usize| {
+        s.len() == len
+            && s.bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+    };
+    name.to_str().is_some_and(|text| {
+        is_hex(text, 64)
+            || text
+                .split_once('-')
+                .is_some_and(|(digest, suffix)| is_hex(digest, 64) && is_hex(suffix, 16))
+    })
+}
+
+fn open_generation_lock_file(lock_path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    options.open(lock_path)
+}
+
+fn acquire_generation_shared_lock(lock_path: &Path) -> Result<std::fs::File, String> {
+    let file = open_generation_lock_file(lock_path).map_err(|error| {
+        format!(
+            "could not open plugin generation lock {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    file.lock_shared().map_err(|error| {
+        format!(
+            "could not acquire shared plugin generation lock {}: {error}",
+            lock_path.display()
+        )
+    })?;
+    Ok(file)
+}
+
+fn try_acquire_generation_exclusive_lock(lock_path: &Path) -> Option<std::fs::File> {
+    let file = open_generation_lock_file(lock_path).ok()?;
+    file.try_lock().ok()?;
+    Some(file)
+}
+
+fn validate_tree_immutable(root: &Path) -> Result<(), String> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(path) = pending.pop() {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
+            format!(
+                "could not inspect immutable plugin snapshot {}: {error}",
+                path.display()
+            )
+        })?;
+        if metadata.file_type().is_symlink() {
+            return Err(format!(
+                "symlink in immutable plugin snapshot: {}",
+                path.display()
+            ));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+            if (metadata.permissions().mode() & 0o222) != 0 {
+                return Err(format!(
+                    "writable entry in immutable plugin snapshot: {}",
+                    path.display()
+                ));
+            }
+            if metadata.is_file() && metadata.nlink() != 1 {
+                return Err(format!(
+                    "hard-linked file in immutable plugin snapshot: {}",
+                    path.display()
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        if !metadata.permissions().readonly() {
+            return Err(format!(
+                "writable entry in immutable plugin snapshot: {}",
+                path.display()
+            ));
+        }
+        if metadata.is_dir() {
+            let entries = std::fs::read_dir(&path).map_err(|error| {
+                format!(
+                    "could not read immutable plugin snapshot {}: {error}",
+                    path.display()
+                )
+            })?;
+            for entry in entries {
+                let entry = entry.map_err(|error| {
+                    format!("could not read immutable plugin snapshot entry: {error}")
+                })?;
+                pending.push(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 fn cleanup_runtime_skill_generations(root: &Path, current: &ResolvedPlugins) {
     const STALE_GENERATION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    if !is_real_directory(root) {
+        return;
+    }
     let generations = root.join("skill-generations");
+    if !is_real_directory(&generations) {
+        return;
+    }
     let current = current
         .package_roots
         .iter()
@@ -1012,19 +1189,33 @@ fn cleanup_runtime_skill_generations(root: &Path, current: &ResolvedPlugins) {
     };
     let now = SystemTime::now();
     for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !is_generation_digest_name(&name) {
+            continue;
+        }
         let path = entry.path();
         if current.contains(&path) {
             continue;
         }
-        let stale = entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+            continue;
+        }
+        let stale = metadata
+            .modified()
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age >= STALE_GENERATION_AGE);
         if stale {
+            let lock_path = generations.join(format!("{}.lock", name.to_string_lossy()));
+            let Some(_exclusive) = try_acquire_generation_exclusive_lock(&lock_path) else {
+                continue;
+            };
             make_tree_writable(&path);
-            let _ = std::fs::remove_dir_all(path);
+            let _ = std::fs::remove_dir_all(&path);
+            let _ = std::fs::remove_file(&lock_path);
         }
     }
 }
@@ -1395,71 +1586,16 @@ fn capture_snapshot_file(
     Ok(())
 }
 
-#[cfg(unix)]
 fn open_native_snapshot_file(package_root: &Path, source: &Path) -> Result<std::fs::File, String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt as _;
-    use std::os::unix::fs::OpenOptionsExt as _;
-    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
-
     let relative = source
         .strip_prefix(package_root)
         .map_err(|_| format!("plugin skill is outside its package: {}", source.display()))?;
-    let mut components = relative.components().peekable();
-    let mut dir = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-        .open(package_root)
-        .map_err(|error| {
-            format!(
-                "could not open plugin skill {} without following links: {error}",
-                source.display()
-            )
-        })?;
-    while let Some(component) = components.next() {
-        let Component::Normal(name) = component else {
-            return Err(format!(
-                "could not open plugin skill {} without following links: invalid path component",
-                source.display()
-            ));
-        };
-        let c_name = CString::new(name.as_bytes()).map_err(|_| {
-            format!(
-                "could not open plugin skill {} without following links: nul byte in path",
-                source.display()
-            )
-        })?;
-        let is_last = components.peek().is_none();
-        let flags = if is_last {
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
-        } else {
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
-        };
-        // SAFETY: dir is a valid open directory fd and c_name is a valid NUL-terminated string.
-        let fd = unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
-        if fd < 0 {
-            let error = io::Error::last_os_error();
-            return Err(format!(
-                "could not open plugin skill {} without following links: {error}",
-                source.display()
-            ));
-        }
-        // SAFETY: fd was returned by openat with O_CLOEXEC and is owned exclusively here.
-        let opened = unsafe { std::fs::File::from_raw_fd(fd) };
-        if is_last {
-            return Ok(opened);
-        }
-        dir = opened;
-    }
-    Err(format!(
-        "could not open plugin skill {} without following links: empty relative path",
-        source.display()
-    ))
-}
-
-#[cfg(not(unix))]
-fn open_native_snapshot_file(package_root: &Path, source: &Path) -> Result<fs::File, String> {
-    open_snapshot_file(package_root, source)
+    fs::open_checked_beneath(package_root, relative).map_err(|error| {
+        format!(
+            "could not open plugin skill {} without following links: {error}",
+            source.display()
+        )
+    })
 }
 
 #[cfg(unix)]
@@ -2015,11 +2151,13 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
             root.display()
         ));
     }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|error| format!("could not resolve plugin path {}: {error}", root.display()))?;
     let mut pending = vec![PathBuf::new()];
     let mut entries_seen = 0usize;
     let mut bytes_seen = 0u64;
     while let Some(relative_directory) = pending.pop() {
-        let directory = root.join(&relative_directory);
+        let directory = canonical_root.join(&relative_directory);
         let mut entries = std::fs::read_dir(&directory)
             .map_err(|error| {
                 format!(
@@ -2058,7 +2196,7 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                     .filter(|total| *total <= MAX_EXPANDED_BYTES)
                     .ok_or_else(|| "plugin path exceeds expanded size limit".to_string())?;
                 fingerprint.update(&before.len().to_le_bytes());
-                let mut file = std::fs::File::open(&path).map_err(|error| {
+                let mut file = fs::open_checked_regular(&path).map_err(|error| {
                     format!(
                         "could not open plugin path file {}: {error}",
                         path.display()

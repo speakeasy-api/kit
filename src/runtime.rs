@@ -1874,9 +1874,14 @@ impl Runtime {
             }
             Ok::<(), String>(())
         };
-        let discover = build_skill_registry(&self.root, &[], &[]).discover_skills();
-        let (refresh_result, registry) = futures_util::future::join(refresh, discover).await;
-        refresh_result?;
+        let discover = async {
+            Ok::<_, String>(
+                build_skill_registry(&self.root, &[], &[])
+                    .discover_skills()
+                    .await,
+            )
+        };
+        let ((), registry) = futures_util::future::try_join(refresh, discover).await?;
         let _generation = match &self.plugin_runtime {
             Some(plugins) => Some(plugins.generation_lease().await),
             None => None,
@@ -2716,8 +2721,6 @@ impl Runtime {
                 override_observer,
             ))
         };
-        let (setup_result, current_skills_result) =
-            futures_util::future::join(setup_session, self.current_skills()).await;
         let (
             opened,
             had_selected,
@@ -2726,8 +2729,8 @@ impl Runtime {
             unattributed_usage_applies,
             adapter,
             override_observer,
-        ) = setup_result?;
-        let current_skills = current_skills_result.map_err(AcpRuntimeError::Loop)?;
+        ) = setup_session.await?;
+        let current_skills = self.current_skills().await.map_err(AcpRuntimeError::Loop)?;
         let skills = self.fresh_skills();
         let skill_catalog = current_skills.skills;
         let compactor = self
