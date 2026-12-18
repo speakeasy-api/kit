@@ -3977,6 +3977,7 @@ fn capabilities(logout_authentication: bool) -> agentkit_acp::AgentCapabilities 
             serde_json::json!({}),
         )]))
         .load_session(true)
+        .mcp_capabilities(agentkit_acp::McpCapabilities::new().http(true))
         .prompt_capabilities(
             PromptCapabilities::new()
                 .image(true)
@@ -9454,6 +9455,7 @@ pub(super) mod tests {
                     .await?;
                 assert_eq!(initialized.protocol_version, ProtocolVersion::V1);
                 assert!(initialized.agent_capabilities.load_session);
+                assert!(initialized.agent_capabilities.mcp_capabilities.http);
                 let sessions = &initialized.agent_capabilities.session_capabilities;
                 assert!(sessions.list.is_some());
                 assert!(sessions.resume.is_none());
