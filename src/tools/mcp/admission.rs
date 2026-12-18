@@ -1,6 +1,10 @@
 //! Checks the interactive login generation before rmcp dispatches an HTTP request.
 
-use std::{collections::HashMap, fmt, io, sync::Arc};
+use std::{
+    collections::HashMap,
+    fmt, io,
+    sync::{Arc, OnceLock},
+};
 
 use agentkit_mcp::{
     ClientJsonRpcMessage, McpHttpClient, McpSseStream, StreamableHttpTransportConfig,
@@ -69,18 +73,26 @@ pub(super) fn bearer(lease: Option<&Lease>, token: String) -> String {
     }
 }
 
+fn shared_http_client() -> Result<&'static reqwest::Client, Error> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    match CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .redirect(rmcp_redirects())
+            .build()
+            .map_err(|error| format!("could not build the MCP HTTP client: {error}"))
+    }) {
+        Ok(client) => Ok(client),
+        Err(message) => Err(Error::Io(io::Error::other(message.clone()))),
+    }
+}
+
 pub(super) fn install(
     config: &mut StreamableHttpTransportConfig,
     authority: Authority,
 ) -> Result<Challenges, String> {
-    let http = reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .redirect(rmcp_redirects())
-        .build()
-        .map_err(|error| format!("could not build the MCP HTTP client: {error}"))?;
     let challenges = Challenges(broadcast::channel(4).0);
     config.http_client = Some(Arc::new(Client {
-        http,
         authority,
         challenges: challenges.clone(),
     }));
@@ -119,7 +131,6 @@ fn rmcp_redirects() -> Policy {
 
 struct Client {
     challenges: Challenges,
-    http: reqwest::Client,
     authority: Authority,
 }
 
@@ -155,8 +166,8 @@ impl McpHttpClient for Client {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<StreamableHttpPostResponse, Error> {
         let bearer = self.admit(auth_header).await?;
-        let result = self
-            .http
+        let http = shared_http_client()?;
+        let result = http
             .post_message(uri, message, session_id, bearer, custom_headers)
             .await;
         if let Err(error) = &result {
@@ -186,8 +197,8 @@ impl McpHttpClient for Client {
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), Error> {
         let bearer = self.admit(auth_header).await?;
-        self.http
-            .delete_session(uri, session_id, bearer, custom_headers)
+        let http = shared_http_client()?;
+        http.delete_session(uri, session_id, bearer, custom_headers)
             .await
     }
 
@@ -211,8 +222,8 @@ impl McpHttpClient for Client {
             }
             error => error,
         })?;
-        self.http
-            .get_stream(uri, session_id, last_event_id, bearer, custom_headers)
+        let http = shared_http_client()?;
+        http.get_stream(uri, session_id, last_event_id, bearer, custom_headers)
             .await
     }
 }

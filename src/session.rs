@@ -145,6 +145,94 @@ struct CachedCatalog {
     entry: CatalogEntry,
 }
 
+const WORKSPACE_CATALOG_INDEX_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceCatalogIndex {
+    version: u32,
+    workspace: PathBuf,
+    entries: BTreeMap<String, WorkspaceCatalogRecord>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WorkspaceCatalogRecord {
+    fingerprint: CatalogFingerprint,
+    outcome: WorkspaceCatalogOutcome,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum WorkspaceCatalogOutcome {
+    Entry(CatalogEntry),
+    Unreadable,
+}
+
+fn workspace_catalog_index_path(directory: &Path) -> PathBuf {
+    directory.join("workspace-catalog.v1.json")
+}
+
+fn load_workspace_catalog_index(
+    filesystem: &Fs,
+    directory: &Path,
+    root: &Path,
+) -> (BTreeMap<String, WorkspaceCatalogRecord>, bool) {
+    let Ok(bytes) = filesystem.read(workspace_catalog_index_path(directory)) else {
+        return (BTreeMap::new(), false);
+    };
+    let Ok(index) = serde_json::from_slice::<WorkspaceCatalogIndex>(&bytes) else {
+        return (BTreeMap::new(), false);
+    };
+    if index.version != WORKSPACE_CATALOG_INDEX_VERSION || index.workspace != root {
+        return (BTreeMap::new(), false);
+    }
+    (index.entries, true)
+}
+
+fn store_workspace_catalog_index(
+    filesystem: &Fs,
+    directory: &Path,
+    root: &Path,
+    entries: BTreeMap<String, WorkspaceCatalogRecord>,
+) {
+    let index = WorkspaceCatalogIndex {
+        version: WORKSPACE_CATALOG_INDEX_VERSION,
+        workspace: root.to_path_buf(),
+        entries,
+    };
+    if let Ok(output) = serde_json::to_vec(&index)
+        && filesystem.create_dir_all(directory).is_ok()
+    {
+        let _ = filesystem.replace_private(workspace_catalog_index_path(directory), &output);
+    }
+}
+
+fn valid_cached_catalog_entry(entry: &CatalogEntry, id: &str) -> bool {
+    if entry.id != id {
+        return false;
+    }
+    if !entry
+        .additional_directories
+        .iter()
+        .all(|path| valid_catalog_directory(path))
+    {
+        return false;
+    }
+    if entry
+        .title
+        .as_ref()
+        .is_some_and(|text| normalize_catalog_text(text) != *text || text.chars().count() > 81)
+        || entry
+            .preview
+            .as_ref()
+            .is_some_and(|text| normalize_catalog_text(text) != *text || text.chars().count() > 161)
+    {
+        return false;
+    }
+    true
+}
+
 // Unix inode + ctime catches same-sized replacement and preserved-mtime edits.
 // This is a freshness hint, not an integrity boundary for local files.
 fn catalog_fingerprint(
@@ -349,10 +437,18 @@ impl PreparedCreation {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
+pub(crate) struct InitialSettings {
+    pub(crate) execution_modes: crate::ExecutionModes,
+    pub(crate) reasoning_effort: Option<crate::ReasoningEffort>,
+    pub(crate) model: String,
+}
+
+#[derive(Clone, Default)]
 struct InitialTranscriptOptions {
     stamp_items: bool,
     commit_creation: bool,
+    initial_settings: Option<InitialSettings>,
 }
 
 impl CreatedTranscript {
@@ -663,6 +759,7 @@ pub(crate) fn clone_completed_in(
         InitialTranscriptOptions {
             stamp_items: false,
             commit_creation: false,
+            initial_settings: None,
         },
     )?;
     if let Some(effort) = reasoning_effort {
@@ -740,6 +837,7 @@ fn inherit_into(
         InitialTranscriptOptions {
             stamp_items: false,
             commit_creation: false,
+            initial_settings: None,
         },
     )?;
     if let Some(effort) = reasoning_effort {
@@ -835,6 +933,7 @@ pub(crate) fn open_in(
         InitialTranscriptOptions {
             stamp_items: true,
             commit_creation: true,
+            initial_settings: None,
         },
     )
 }
@@ -844,6 +943,16 @@ pub(crate) fn open_uncommitted(
     session_id: &str,
     force: bool,
     initial: Vec<Item>,
+) -> Result<OpenSession, String> {
+    open_uncommitted_with_settings(root, session_id, force, initial, None)
+}
+
+pub(crate) fn open_uncommitted_with_settings(
+    root: &Path,
+    session_id: &str,
+    force: bool,
+    initial: Vec<Item>,
+    initial_settings: Option<InitialSettings>,
 ) -> Result<OpenSession, String> {
     open_with_initial_timestamps_in(
         root,
@@ -855,6 +964,7 @@ pub(crate) fn open_uncommitted(
         InitialTranscriptOptions {
             stamp_items: true,
             commit_creation: false,
+            initial_settings,
         },
     )
 }
@@ -994,27 +1104,35 @@ fn open_with_initial_timestamps_in(
         .as_ref()
         .map(|a| a.children.clone())
         .unwrap_or_default();
+    let mut direct_resume = None;
     if resume {
         let authority =
             authority.ok_or_else(|| format!("session {session_id:?} does not exist"))?;
-        let title_seed = authority
-            .historical_items
-            .iter()
-            .find_map(|items| first_user_item_index(items).map(|index| items[..=index].to_vec()));
-        establish_scoped_authority(
-            &filesystem,
-            &path,
-            session_id,
-            &workspace_root,
-            &authority.items,
-            &authority.children,
-            (
-                title_seed.as_deref(),
-                reasoning_effort,
-                model.as_deref(),
-                execution_modes,
-            ),
-        )?;
+        if authority.path == path {
+            direct_resume = Some((
+                authority.items,
+                authority.generation,
+                authority.workspace_root,
+            ));
+        } else {
+            let title_seed = authority.historical_items.iter().find_map(|items| {
+                first_user_item_index(items).map(|index| items[..=index].to_vec())
+            });
+            establish_scoped_authority(
+                &filesystem,
+                &path,
+                session_id,
+                &workspace_root,
+                &authority.items,
+                &authority.children,
+                (
+                    title_seed.as_deref(),
+                    reasoning_effort,
+                    model.as_deref(),
+                    execution_modes,
+                ),
+            )?;
+        }
         for legacy in authority.legacy_histories {
             let source_fs = migration_filesystem(&legacy, &lock, &migration_locks)?;
             redirect_legacy_transcript(&source_fs, &legacy, &path, session_id, &workspace_root)?;
@@ -1024,15 +1142,15 @@ fn open_with_initial_timestamps_in(
             "session {session_id:?} already exists; use --resume"
         ));
     }
-    let (transcript, generation) = if resume {
-        read_records(&path, session_id)?
+    let (transcript, generation, stored_workspace) = if let Some(direct) = direct_resume {
+        direct
+    } else if resume {
+        let (transcript, generation) = read_records(&path, session_id)?;
+        let stored_workspace = transcript_workspace(&path, session_id)?;
+        (transcript, generation, stored_workspace)
     } else {
-        (Vec::new(), 0)
+        (Vec::new(), 0, None)
     };
-    let stored_workspace = resume
-        .then(|| transcript_workspace(&path, session_id))
-        .transpose()?
-        .flatten();
     if let Some(stored) = &stored_workspace
         && stored != &workspace_root
     {
@@ -1126,15 +1244,16 @@ fn finish_open(
         writer.replace(&transcript)?;
     }
     if !resume {
+        let mut batch_items = Vec::with_capacity(initial.len());
+        let now = initial_options.stamp_items.then(Timestamp::now);
         for mut item in initial {
-            if initial_options.stamp_items {
-                stamp_item(&mut item, Timestamp::now());
-                writer.append(&item)?;
-            } else {
-                writer.append_snapshot_item(&item)?;
+            if let Some(now) = now {
+                stamp_item(&mut item, now);
             }
-            transcript.push(item);
+            batch_items.push(item);
         }
+        writer.append_initial_batch(&batch_items, initial_options.initial_settings.as_ref())?;
+        transcript.extend(batch_items);
     }
     // Nothing guards a transcript between sessions: it is a plain file a user
     // can edit, truncate, or lose a write from, and a tool call left unanswered
@@ -1278,6 +1397,19 @@ impl SessionObserver {
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
             .set_model_and_reasoning_effort(model, effort)
+    }
+
+    /// Atomically records initial execution modes, reasoning effort, and model in one record.
+    pub(crate) fn set_initial_settings(
+        &self,
+        modes: crate::ExecutionModes,
+        effort: Option<crate::ReasoningEffort>,
+        model: &str,
+    ) -> Result<(), String> {
+        self.0
+            .lock()
+            .map_err(|_| "session transcript writer poisoned".to_string())?
+            .set_initial_settings(modes, effort, model)
     }
 
     /// Appends parent-owned child state under the transcript lease and generation lock.
@@ -1536,6 +1668,44 @@ impl Writer {
         Ok(())
     }
 
+    fn set_initial_settings(
+        &mut self,
+        modes: crate::ExecutionModes,
+        effort: Option<crate::ReasoningEffort>,
+        model: &str,
+    ) -> Result<(), String> {
+        self.ensure_lock()?;
+        let modes_changed = self.execution_modes != Some(modes);
+        let model_changed = self.model.as_deref() != Some(model);
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| "session generation overflowed".to_string())?;
+        let record = Record {
+            schema_version: EXECUTION_SCHEMA_VERSION,
+            session_id: self.session_id.clone(),
+            generation,
+            workspace_root: Some(self.workspace_root.clone()),
+            item: None,
+            replacement: None,
+            redirect: None,
+            child: None,
+            snapshot: None,
+            reasoning_effort: Some(recorded_effort(effort)),
+            execution_modes: modes_changed.then_some(modes),
+            model: model_changed.then(|| model.into()),
+        };
+        self.write_record(record, generation)?;
+        if modes_changed {
+            self.execution_modes = Some(modes);
+        }
+        self.reasoning_effort = Some(effort);
+        if model_changed {
+            self.model = Some(model.into());
+        }
+        Ok(())
+    }
+
     fn persist_child(&mut self, child: &DurableChild) -> Result<(), String> {
         child.validate()?;
         self.ensure_lock()?;
@@ -1638,6 +1808,102 @@ impl Writer {
             snapshot: None,
         };
         self.write_record(record, generation)
+    }
+
+    fn append_initial_batch(
+        &mut self,
+        items: &[Item],
+        initial_settings: Option<&InitialSettings>,
+    ) -> Result<(), String> {
+        self.ensure_lock()?;
+        if items.is_empty() && initial_settings.is_none() {
+            return Ok(());
+        }
+        let mut generation = self.generation;
+        let mut metadata = self.metadata.clone();
+        let mut encoded = Vec::new();
+        for item in items {
+            generation = generation
+                .checked_add(1)
+                .ok_or_else(|| "session generation overflowed".to_string())?;
+            if metadata.title.is_none() {
+                metadata.title = catalog_text(&[], std::slice::from_ref(item)).0;
+            }
+            if let Some(timestamp) = item.created_at
+                && timestamp.0 <= MAX_RFC3339_MILLIS
+            {
+                metadata.updated_at = metadata.updated_at.max(timestamp.0);
+            }
+            let record = Record {
+                schema_version: SCHEMA_VERSION,
+                session_id: self.session_id.clone(),
+                generation,
+                workspace_root: Some(self.workspace_root.clone()),
+                item: Some(item.clone()),
+                replacement: None,
+                redirect: None,
+                child: None,
+                snapshot: None,
+                reasoning_effort: None,
+                execution_modes: None,
+                model: None,
+            };
+            serde_json::to_writer(&mut encoded, &record)
+                .map_err(|error| format!("could not encode transcript record: {error}"))?;
+            encoded.push(b'\n');
+        }
+        let mut next_modes = self.execution_modes;
+        let mut next_effort = self.reasoning_effort;
+        let mut next_model = self.model.clone();
+        if let Some(settings) = initial_settings {
+            let modes_changed = next_modes != Some(settings.execution_modes);
+            let model_changed = next_model.as_deref() != Some(settings.model.as_str());
+            generation = generation
+                .checked_add(1)
+                .ok_or_else(|| "session generation overflowed".to_string())?;
+            let record = Record {
+                schema_version: EXECUTION_SCHEMA_VERSION,
+                session_id: self.session_id.clone(),
+                generation,
+                workspace_root: Some(self.workspace_root.clone()),
+                item: None,
+                replacement: None,
+                redirect: None,
+                child: None,
+                snapshot: None,
+                reasoning_effort: Some(recorded_effort(settings.reasoning_effort)),
+                execution_modes: modes_changed.then_some(settings.execution_modes),
+                model: model_changed.then(|| settings.model.clone()),
+            };
+            serde_json::to_writer(&mut encoded, &record)
+                .map_err(|error| format!("could not encode transcript record: {error}"))?;
+            encoded.push(b'\n');
+            if modes_changed {
+                next_modes = Some(settings.execution_modes);
+            }
+            next_effort = Some(settings.reasoning_effort);
+            if model_changed {
+                next_model = Some(settings.model.clone());
+            }
+        }
+        let Some(file) = self.file.as_mut() else {
+            return Ok(());
+        };
+        if file
+            .write_all(&encoded)
+            .and_then(|_| file.sync_data())
+            .is_err()
+        {
+            let _ = fs::best_effort_global().abandon_best_effort();
+            self.file = None;
+            return Ok(());
+        }
+        self.generation = generation;
+        self.metadata = metadata;
+        self.execution_modes = next_modes;
+        self.reasoning_effort = next_effort;
+        self.model = next_model;
+        Ok(())
     }
 
     fn write_record(&mut self, record: Record, generation: u64) -> Result<(), String> {
@@ -1879,6 +2145,7 @@ struct TranscriptHistory {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    workspace_root: Option<PathBuf>,
     children: Vec<DurableChild>,
     ancestry: Vec<(HistoryEntry, HistorySelection)>,
     items: Vec<Item>,
@@ -1957,6 +2224,7 @@ fn read_record_lines(
     let mut reasoning_effort = None;
     let mut execution_modes = None;
     let mut model = None;
+    let mut workspace_root: Option<PathBuf> = None;
     let mut expected = 1_u64;
     let mut states = Vec::new();
     let mut redirect = None;
@@ -1993,6 +2261,18 @@ fn read_record_lines(
                 "session redirect must be the final transcript line ({})",
                 path.display()
             ));
+        }
+        if let Some(record_workspace) = &record.workspace_root {
+            if workspace_root
+                .as_ref()
+                .is_some_and(|existing| existing != record_workspace)
+            {
+                return Err(format!(
+                    "conflicting workspace roots in transcript {}",
+                    path.display()
+                ));
+            }
+            workspace_root = Some(record_workspace.clone());
         }
         let selection = record
             .reasoning_effort
@@ -2140,6 +2420,7 @@ fn read_record_lines(
         reasoning_effort,
         execution_modes,
         model,
+        workspace_root,
         children: children.into_values().collect(),
         ancestry,
         items,
@@ -2493,42 +2774,147 @@ fn catalog_for_workspace_with(
     }
     let index = discover_workspace_index(filesystem, &root, global_directory, backfill)?;
     let directory = workspace_storage_directory(global_directory, &root);
+    let (workspace_entries, had_workspace_index) =
+        load_workspace_catalog_index(filesystem, &directory, &root);
+
+    // Pre-stat all scoped transcripts in batches so we verify the workspace
+    // directory chain once instead of repeating ancestor lstats per file.
+    let scoped_fingerprints: Vec<Option<Option<TranscriptFingerprint>>> = if index.ids.is_empty() {
+        Vec::new()
+    } else {
+        let names: Vec<String> = index.ids.iter().map(|id| format!("{id}.jsonl")).collect();
+        let stat_chunk = |chunk: &[String]| -> Vec<Option<Option<TranscriptFingerprint>>> {
+            match filesystem.batch_metadata(&directory, chunk) {
+                Ok(results) => results
+                    .into_iter()
+                    .map(|res| match res {
+                        Ok(metadata) => fingerprint_from_metadata(&metadata).map(Some),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => Some(None),
+                        Err(_) => None,
+                    })
+                    .collect(),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    vec![Some(None); chunk.len()]
+                }
+                Err(_) => vec![None; chunk.len()],
+            }
+        };
+        if names.len() >= 128 {
+            let workers = std::thread::available_parallelism()
+                .map_or(4, |n| n.get())
+                .min(8)
+                .min(names.len());
+            let chunk_size = names.len().div_ceil(workers);
+            std::thread::scope(
+                |scope| -> Result<Vec<Option<Option<TranscriptFingerprint>>>, String> {
+                    let mut handles = Vec::with_capacity(workers);
+                    let mut fallback = Vec::new();
+                    for chunk in names.chunks(chunk_size) {
+                        match std::thread::Builder::new()
+                            .spawn_scoped(scope, move || stat_chunk(chunk))
+                        {
+                            Ok(handle) => handles.push(handle),
+                            Err(_) => fallback.extend(stat_chunk(chunk)),
+                        }
+                    }
+                    let mut combined = Vec::with_capacity(names.len());
+                    for handle in handles {
+                        combined.extend(
+                            handle
+                                .join()
+                                .map_err(|_| "session catalog stat worker panicked".to_string())?,
+                        );
+                    }
+                    combined.extend(fallback);
+                    Ok(combined)
+                },
+            )?
+        } else {
+            stat_chunk(&names)
+        }
+    };
+
     enum CachedLookup {
-        Hit(CatalogEntry),
-        Subagent,
+        Hit(CatalogEntry, Option<(String, WorkspaceCatalogRecord)>),
+        Subagent(Option<(String, WorkspaceCatalogRecord)>),
+        Unreadable,
         Miss(String, Option<CatalogFingerprint>, bool),
     }
-    let check_cached = |id: &String| -> CachedLookup {
+    let check_cached = |idx: usize, id: &String| -> CachedLookup {
         let lower_transcript = format!("{id}.jsonl").to_ascii_lowercase();
         let lower_metadata = format!("{id}.metadata.json").to_ascii_lowercase();
         let has_global = index.global_present.contains(&lower_transcript);
         let has_legacy = index.legacy_present.contains(&lower_transcript);
         let has_display_name = index.metadata_present.contains(&lower_metadata);
-        let fingerprint = catalog_fingerprint_for(
-            filesystem,
-            &root,
-            global_directory,
-            &directory,
-            id,
-            has_global,
-            has_legacy,
-        );
+        let fingerprint = (|| -> Option<CatalogFingerprint> {
+            let mut candidates = [None, None, None];
+            candidates[0] = scoped_fingerprints.get(idx).cloned().flatten()?;
+            if has_global {
+                let global_path = transcript_path(global_directory, id);
+                match filesystem.metadata(&global_path) {
+                    Ok(metadata) => candidates[1] = Some(fingerprint_from_metadata(&metadata)?),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+            if has_legacy {
+                let legacy_path = legacy_transcript(&root, id);
+                match filesystem.metadata(&legacy_path) {
+                    Ok(metadata) => candidates[2] = Some(fingerprint_from_metadata(&metadata)?),
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+            }
+            Some(CatalogFingerprint { candidates })
+        })();
+        if let Some(fp) = fingerprint.as_ref()
+            && let Some(record) = workspace_entries.get(id)
+            && &record.fingerprint == fp
+        {
+            match &record.outcome {
+                WorkspaceCatalogOutcome::Entry(cached)
+                    if valid_cached_catalog_entry(cached, id) =>
+                {
+                    let mut entry = cached.clone();
+                    if !entry.is_subagent {
+                        if has_display_name {
+                            entry.title =
+                                read_display_name_with(filesystem, &directory, id).or(entry.title);
+                        }
+                        return CachedLookup::Hit(entry, None);
+                    }
+                    return CachedLookup::Subagent(None);
+                }
+                WorkspaceCatalogOutcome::Unreadable => return CachedLookup::Unreadable,
+                WorkspaceCatalogOutcome::Entry(_) => {}
+            }
+        }
         if let Some(mut entry) =
             cached_catalog(filesystem, &directory, &root, id, fingerprint.as_ref())
         {
+            let index_update = fingerprint.map(|fp| {
+                (
+                    id.clone(),
+                    WorkspaceCatalogRecord {
+                        fingerprint: fp,
+                        outcome: WorkspaceCatalogOutcome::Entry(entry.clone()),
+                    },
+                )
+            });
             if !entry.is_subagent {
                 if has_display_name {
                     entry.title =
                         read_display_name_with(filesystem, &directory, id).or(entry.title);
                 }
-                return CachedLookup::Hit(entry);
+                return CachedLookup::Hit(entry, index_update);
             }
-            return CachedLookup::Subagent;
+            return CachedLookup::Subagent(index_update);
         }
         CachedLookup::Miss(id.clone(), fingerprint, has_display_name)
     };
     let mut entries = Vec::with_capacity(index.ids.len());
     let mut misses: Vec<(String, Option<CatalogFingerprint>, bool)> = Vec::new();
+    let mut index_updates: Vec<(String, WorkspaceCatalogRecord)> = Vec::new();
     if index.ids.len() >= 32 {
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
@@ -2537,28 +2923,50 @@ fn catalog_for_workspace_with(
         let chunk_size = index.ids.len().div_ceil(workers);
         std::thread::scope(|scope| -> Result<(), String> {
             let mut handles = Vec::with_capacity(workers);
-            for chunk in index.ids.chunks(chunk_size) {
+            for (chunk_idx, chunk) in index.ids.chunks(chunk_size).enumerate() {
+                let start = chunk_idx * chunk_size;
                 let check = &check_cached;
                 match std::thread::Builder::new().spawn_scoped(scope, move || {
                     let mut hits = Vec::new();
                     let mut chunk_misses = Vec::new();
-                    for id in chunk {
-                        match check(id) {
-                            CachedLookup::Hit(entry) => hits.push(entry),
-                            CachedLookup::Subagent => {}
+                    let mut chunk_updates = Vec::new();
+                    for (offset, id) in chunk.iter().enumerate() {
+                        match check(start + offset, id) {
+                            CachedLookup::Hit(entry, update) => {
+                                hits.push(entry);
+                                if let Some(update) = update {
+                                    chunk_updates.push(update);
+                                }
+                            }
+                            CachedLookup::Subagent(update) => {
+                                if let Some(update) = update {
+                                    chunk_updates.push(update);
+                                }
+                            }
+                            CachedLookup::Unreadable => {}
                             CachedLookup::Miss(id, fp, has_dn) => {
                                 chunk_misses.push((id, fp, has_dn))
                             }
                         }
                     }
-                    (hits, chunk_misses)
+                    (hits, chunk_misses, chunk_updates)
                 }) {
                     Ok(handle) => handles.push(handle),
                     Err(_) => {
-                        for id in chunk {
-                            match check(id) {
-                                CachedLookup::Hit(entry) => entries.push(entry),
-                                CachedLookup::Subagent => {}
+                        for (offset, id) in chunk.iter().enumerate() {
+                            match check(start + offset, id) {
+                                CachedLookup::Hit(entry, update) => {
+                                    entries.push(entry);
+                                    if let Some(update) = update {
+                                        index_updates.push(update);
+                                    }
+                                }
+                                CachedLookup::Subagent(update) => {
+                                    if let Some(update) = update {
+                                        index_updates.push(update);
+                                    }
+                                }
+                                CachedLookup::Unreadable => {}
                                 CachedLookup::Miss(id, fp, has_dn) => misses.push((id, fp, has_dn)),
                             }
                         }
@@ -2566,19 +2974,30 @@ fn catalog_for_workspace_with(
                 }
             }
             for handle in handles {
-                let (hits, chunk_misses) = handle
+                let (hits, chunk_misses, chunk_updates) = handle
                     .join()
                     .map_err(|_| "session catalog worker panicked".to_string())?;
                 entries.extend(hits);
                 misses.extend(chunk_misses);
+                index_updates.extend(chunk_updates);
             }
             Ok(())
         })?;
     } else {
-        for id in &index.ids {
-            match check_cached(id) {
-                CachedLookup::Hit(entry) => entries.push(entry),
-                CachedLookup::Subagent => {}
+        for (idx, id) in index.ids.iter().enumerate() {
+            match check_cached(idx, id) {
+                CachedLookup::Hit(entry, update) => {
+                    entries.push(entry);
+                    if let Some(update) = update {
+                        index_updates.push(update);
+                    }
+                }
+                CachedLookup::Subagent(update) => {
+                    if let Some(update) = update {
+                        index_updates.push(update);
+                    }
+                }
+                CachedLookup::Unreadable => {}
                 CachedLookup::Miss(id, fp, has_dn) => misses.push((id, fp, has_dn)),
             }
         }
@@ -2591,6 +3010,15 @@ fn catalog_for_workspace_with(
         let Ok(Some(authority)) =
             select_authority_with(filesystem, global_directory, &root, id, false, false)
         else {
+            if backfill && let Some(fp) = fingerprint.clone() {
+                index_updates.push((
+                    id.clone(),
+                    WorkspaceCatalogRecord {
+                        fingerprint: fp,
+                        outcome: WorkspaceCatalogOutcome::Unreadable,
+                    },
+                ));
+            }
             continue;
         };
         let is_subagent = catalog_is_subagent(&authority.historical_items, &authority.items);
@@ -2631,15 +3059,36 @@ fn catalog_for_workspace_with(
                 global_directory,
                 &directory,
                 id,
-                fingerprint,
+                fingerprint.clone(),
                 &entry,
             );
+            index_updates.push((
+                id.clone(),
+                WorkspaceCatalogRecord {
+                    fingerprint,
+                    outcome: WorkspaceCatalogOutcome::Entry(entry.clone()),
+                },
+            ));
         }
         if !entry.is_subagent {
             if *has_display_name {
                 entry.title = read_display_name_with(filesystem, &directory, id).or(entry.title);
             }
             entries.push(entry);
+        }
+    }
+    if backfill && !index.ids.is_empty() {
+        let present: std::collections::HashSet<&String> = index.ids.iter().collect();
+        let mut next_entries = workspace_entries;
+        let before_len = next_entries.len();
+        next_entries.retain(|id, _| present.contains(id));
+        let pruned = next_entries.len() != before_len;
+        let updated = !index_updates.is_empty();
+        for (id, record) in index_updates {
+            next_entries.insert(id, record);
+        }
+        if !had_workspace_index || pruned || updated {
+            store_workspace_catalog_index(filesystem, &directory, &root, next_entries);
         }
     }
     entries.sort_by(|left, right| {
@@ -2662,26 +3111,11 @@ fn cached_catalog(
     let cache: CachedCatalog =
         serde_json::from_slice(&filesystem.read(catalog_metadata_path(directory, id)).ok()?)
             .ok()?;
-    if &cache.fingerprint != fingerprint || cache.workspace != root || cache.entry.id != id {
+    if &cache.fingerprint != fingerprint || cache.workspace != root {
         return None;
     }
     let entry = cache.entry;
-    if !entry
-        .additional_directories
-        .iter()
-        .all(|path| valid_catalog_directory(path))
-    {
-        return None;
-    }
-    if entry
-        .title
-        .as_ref()
-        .is_some_and(|text| normalize_catalog_text(text) != *text || text.chars().count() > 81)
-        || entry
-            .preview
-            .as_ref()
-            .is_some_and(|text| normalize_catalog_text(text) != *text || text.chars().count() > 161)
-    {
+    if !valid_cached_catalog_entry(&entry, id) {
         return None;
     }
     Some(entry)
@@ -2915,6 +3349,51 @@ struct WorkspaceSessionIndex {
     metadata_present: std::collections::HashSet<String>,
 }
 
+const GLOBAL_BINDINGS_INDEX_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GlobalBindingsIndex {
+    version: u32,
+    entries: BTreeMap<String, CachedWorkspaceBinding>,
+}
+
+fn global_bindings_index_path(global_directory: &Path) -> PathBuf {
+    global_directory.join("global-bindings.v1.json")
+}
+
+fn load_global_bindings_index(
+    filesystem: &Fs,
+    global_directory: &Path,
+) -> (BTreeMap<String, CachedWorkspaceBinding>, bool) {
+    let Ok(bytes) = filesystem.read(global_bindings_index_path(global_directory)) else {
+        return (BTreeMap::new(), false);
+    };
+    let Ok(index) = serde_json::from_slice::<GlobalBindingsIndex>(&bytes) else {
+        return (BTreeMap::new(), false);
+    };
+    if index.version != GLOBAL_BINDINGS_INDEX_VERSION {
+        return (BTreeMap::new(), false);
+    }
+    (index.entries, true)
+}
+
+fn store_global_bindings_index(
+    filesystem: &Fs,
+    global_directory: &Path,
+    entries: BTreeMap<String, CachedWorkspaceBinding>,
+) {
+    let index = GlobalBindingsIndex {
+        version: GLOBAL_BINDINGS_INDEX_VERSION,
+        entries,
+    };
+    if let Ok(output) = serde_json::to_vec(&index)
+        && filesystem.create_dir_all(global_directory).is_ok()
+    {
+        let _ = filesystem.replace_private(global_bindings_index_path(global_directory), &output);
+    }
+}
+
 fn discover_workspace_index(
     filesystem: &Fs,
     root: &Path,
@@ -2927,60 +3406,146 @@ fn discover_workspace_index(
     let (global_candidates, global_present) = list_dir_index_with(filesystem, global_directory)?;
     let mut matched_global = Vec::new();
     let mut uncached_global = Vec::new();
-    if global_candidates.len() >= 32 {
+    let mut global_binding_updates: Vec<(String, CachedWorkspaceBinding)> = Vec::new();
+    let (global_index, had_global_index) = if global_candidates.is_empty() {
+        (BTreeMap::new(), true)
+    } else {
+        load_global_bindings_index(filesystem, global_directory)
+    };
+    let global_fingerprints: Vec<Option<TranscriptFingerprint>> = if global_candidates.is_empty() {
+        Vec::new()
+    } else {
+        let names: Vec<String> = global_candidates
+            .iter()
+            .map(|id| format!("{id}.jsonl"))
+            .collect();
+        match filesystem.batch_metadata(global_directory, &names) {
+            Ok(results) => results
+                .into_iter()
+                .map(|res| res.ok().and_then(|m| fingerprint_from_metadata(&m)))
+                .collect(),
+            Err(_) => vec![None; names.len()],
+        }
+    };
+    let mut remaining_global: Vec<(usize, String)> = Vec::new();
+    for (idx, id) in global_candidates.iter().enumerate() {
+        if let Some(fp) = global_fingerprints.get(idx).and_then(|fp| fp.as_ref())
+            && let Some(cached) = global_index.get(id)
+            && &cached.fingerprint == fp
+        {
+            if cached.workspace.as_deref() == Some(root) {
+                matched_global.push(id.clone());
+            }
+            continue;
+        }
+        remaining_global.push((idx, id.clone()));
+    }
+    if remaining_global.len() >= 32 {
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(8)
-            .min(global_candidates.len());
-        let chunk_size = global_candidates.len().div_ceil(workers);
+            .min(remaining_global.len());
+        let chunk_size = remaining_global.len().div_ceil(workers);
+        let fps = &global_fingerprints;
         std::thread::scope(|scope| -> Result<(), String> {
             let mut handles = Vec::with_capacity(workers);
-            for chunk in global_candidates.chunks(chunk_size) {
+            for chunk in remaining_global.chunks(chunk_size) {
                 match std::thread::Builder::new().spawn_scoped(scope, move || {
                     let mut matched = Vec::new();
                     let mut misses = Vec::new();
-                    for id in chunk {
+                    let mut updates = Vec::new();
+                    for (idx, id) in chunk {
                         let path = transcript_path(global_directory, id);
-                        match cached_workspace_binding_hit(filesystem, &path) {
-                            Some(Some(stored)) if stored == root => matched.push(id.clone()),
-                            Some(_) => {}
-                            None => misses.push(id.clone()),
+                        let fp = fps.get(*idx).and_then(|f| f.as_ref());
+                        match cached_workspace_binding_hit_with_fp(filesystem, &path, fp) {
+                            Some(stored) => {
+                                if let Some(fp) = fp {
+                                    updates.push((
+                                        id.clone(),
+                                        CachedWorkspaceBinding {
+                                            fingerprint: fp.clone(),
+                                            workspace: stored.clone(),
+                                        },
+                                    ));
+                                }
+                                if stored.as_deref() == Some(root) {
+                                    matched.push(id.clone());
+                                }
+                            }
+                            None => misses.push((*idx, id.clone())),
                         }
                     }
-                    (matched, misses)
+                    (matched, misses, updates)
                 }) {
                     Ok(handle) => handles.push(handle),
                     Err(_) => {
-                        for id in chunk {
+                        for (idx, id) in chunk {
                             let path = transcript_path(global_directory, id);
-                            match cached_workspace_binding_hit(filesystem, &path) {
-                                Some(Some(stored)) if stored == root => {
-                                    matched_global.push(id.clone())
+                            let fp = fps.get(*idx).and_then(|f| f.as_ref());
+                            match cached_workspace_binding_hit_with_fp(filesystem, &path, fp) {
+                                Some(stored) => {
+                                    if let Some(fp) = fp {
+                                        global_binding_updates.push((
+                                            id.clone(),
+                                            CachedWorkspaceBinding {
+                                                fingerprint: fp.clone(),
+                                                workspace: stored.clone(),
+                                            },
+                                        ));
+                                    }
+                                    if stored.as_deref() == Some(root) {
+                                        matched_global.push(id.clone());
+                                    }
                                 }
-                                Some(_) => {}
-                                None => uncached_global.push(id.clone()),
+                                None => uncached_global.push((*idx, id.clone())),
                             }
                         }
                     }
                 }
             }
             for handle in handles {
-                let (matched, misses) = handle
+                let (matched, misses, updates) = handle
                     .join()
                     .map_err(|_| "session discovery worker panicked".to_string())?;
                 matched_global.extend(matched);
                 uncached_global.extend(misses);
+                global_binding_updates.extend(updates);
             }
             Ok(())
         })?;
     } else {
-        uncached_global = global_candidates;
+        uncached_global = remaining_global;
     }
-    for id in uncached_global {
+    for (idx, id) in uncached_global {
         let path = transcript_path(global_directory, &id);
         let workspace = cached_workspace_binding(filesystem, &path, &id, backfill);
-        if matches!(workspace, Ok(Some(stored)) if stored == root) {
-            matched_global.push(id);
+        if let Ok(stored) = workspace {
+            if backfill && let Some(fp) = global_fingerprints.get(idx).and_then(|f| f.as_ref()) {
+                global_binding_updates.push((
+                    id.clone(),
+                    CachedWorkspaceBinding {
+                        fingerprint: fp.clone(),
+                        workspace: stored.clone(),
+                    },
+                ));
+            }
+            if stored.as_deref() == Some(root) {
+                matched_global.push(id);
+            }
+        }
+    }
+    if backfill && !global_candidates.is_empty() {
+        let present: std::collections::HashSet<&String> = global_candidates.iter().collect();
+        let mut next_entries = global_index;
+        let before_len = next_entries.len();
+        next_entries.retain(|id, _| present.contains(id));
+        let pruned = next_entries.len() != before_len;
+        let updated = !global_binding_updates.is_empty();
+        for (id, binding) in global_binding_updates {
+            next_entries.insert(id, binding);
+        }
+        if !had_global_index || pruned || updated {
+            store_global_bindings_index(filesystem, global_directory, next_entries);
         }
     }
     let (legacy_list, legacy_present) = list_dir_index_with(filesystem, &legacy_directory)?;
@@ -2998,14 +3563,18 @@ fn discover_workspace_index(
     })
 }
 
-fn cached_workspace_binding_hit(filesystem: &Fs, path: &Path) -> Option<Option<PathBuf>> {
+fn cached_workspace_binding_hit_with_fp(
+    filesystem: &Fs,
+    path: &Path,
+    fingerprint: Option<&TranscriptFingerprint>,
+) -> Option<Option<PathBuf>> {
+    let fingerprint = fingerprint?;
     let metadata_path = path.with_extension("workspace.metadata.json");
     let cached = filesystem
         .read(&metadata_path)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<CachedWorkspaceBinding>(&bytes).ok())?;
-    let fingerprint = transcript_fingerprint(filesystem, path)?;
-    (cached.fingerprint == fingerprint).then_some(cached.workspace)
+    (&cached.fingerprint == fingerprint).then_some(cached.workspace)
 }
 
 fn list_dir_index_with(
@@ -3139,6 +3708,8 @@ struct Authority {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    workspace_root: Option<PathBuf>,
+    generation: u64,
     children: Vec<DurableChild>,
     items: Vec<Item>,
     historical_items: Vec<Vec<Item>>,
@@ -3401,6 +3972,8 @@ fn select_authority_with(
         reasoning_effort: candidate.history.reasoning_effort,
         execution_modes: candidate.history.execution_modes,
         model: candidate.history.model,
+        workspace_root: candidate.history.workspace_root,
+        generation: candidate.history.generation,
         children: candidate.history.children,
         items: candidate.history.items,
         historical_items: candidate.history.states,
@@ -5070,6 +5643,7 @@ mod tests {
             InitialTranscriptOptions {
                 stamp_items: true,
                 commit_creation: false,
+                initial_settings: None,
             },
         )
         .unwrap();
@@ -6887,6 +7461,7 @@ mod tests {
         );
         // The former single-file fingerprint shape is a cache miss, never an
         // artifact migration that could skip legacy conflict validation.
+        let _ = fs::remove_file(workspace_catalog_index_path(&directory));
         let mut old: serde_json::Value =
             serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         old["fingerprint"] = old["fingerprint"]["candidates"][0].clone();
@@ -6901,6 +7476,7 @@ mod tests {
             serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
         assert!(rebuilt.fingerprint.candidates[0].is_some());
         let renamed_metadata = fs::read(&path).unwrap();
+        let _ = fs::remove_file(workspace_catalog_index_path(&directory));
         fs::write(&cache_path, br#"{"broken":true}"#).unwrap();
         assert_eq!(
             catalog_for_workspace(root.path(), storage.path()).unwrap()[0]
@@ -6914,6 +7490,7 @@ mod tests {
             ("additional_directories", serde_json::json!(["relative"])),
             ("id", serde_json::json!("wrong-session")),
         ] {
+            let _ = fs::remove_file(workspace_catalog_index_path(&directory));
             let mut cache: serde_json::Value =
                 serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
             cache["entry"][field] = value;
@@ -6944,6 +7521,57 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_catalog_index_caches_entries_and_damaged_transcripts() {
+        let storage = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let root = canonical_workspace(root.path());
+        drop(
+            open_in(
+                &root,
+                storage.path(),
+                "good",
+                false,
+                false,
+                vec![Item::text(ItemKind::User, "Hello")],
+            )
+            .unwrap(),
+        );
+        let directory = workspace_storage_directory(storage.path(), &root);
+        let damaged = super::transcript_path(&directory, "damaged");
+        std::fs::write(&damaged, "not valid json\n").unwrap();
+
+        let disk = Fs::new(Arc::new(fs::DiskBackend));
+        let denied = Fs::new(Arc::new(TranscriptOpenFaults {
+            deny_transcript_read: true,
+            write_failure: Arc::new(AtomicU64::new(0)),
+        }));
+        let first = catalog_for_workspace_with(&disk, &root, storage.path(), true).unwrap();
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].id, "good");
+
+        // Remove per-session cache to prove warm lookups come from the workspace index
+        // and neither the good nor damaged transcript is re-opened.
+        let _ = std::fs::remove_file(catalog_metadata_path(&directory, "good"));
+        let second = catalog_for_workspace_with(&denied, &root, storage.path(), false).unwrap();
+        assert_eq!(second, first);
+
+        // Repairing the damaged transcript changes its fingerprint and invalidates
+        // the negative cache entry.
+        let record = serde_json::json!({
+            "schema_version": SCHEMA_VERSION,
+            "session_id": "damaged",
+            "generation": 1,
+            "workspace_root": root,
+            "item": Item::text(ItemKind::User, "Recovered"),
+        });
+        std::fs::write(&damaged, format!("{record}\n")).unwrap();
+        let recovered = catalog_for_workspace_with(&disk, &root, storage.path(), true).unwrap();
+        assert_eq!(recovered.len(), 2);
+        assert!(recovered.iter().any(|entry| entry.id == "damaged"));
     }
 
     #[cfg(feature = "tui")]
@@ -8637,6 +9265,7 @@ mod tests {
             InitialTranscriptOptions {
                 stamp_items: true,
                 commit_creation: false,
+                initial_settings: None,
             },
         )
         .unwrap();
@@ -8676,6 +9305,7 @@ mod tests {
             InitialTranscriptOptions {
                 stamp_items: true,
                 commit_creation: false,
+                initial_settings: None,
             },
         )
         .unwrap();
@@ -8934,6 +9564,7 @@ mod tests {
             InitialTranscriptOptions {
                 stamp_items: true,
                 commit_creation: false,
+                initial_settings: None,
             },
         )
         .unwrap();
@@ -9147,6 +9778,7 @@ mod tests {
             InitialTranscriptOptions {
                 stamp_items: true,
                 commit_creation: false,
+                initial_settings: None,
             },
         )
         .unwrap();
@@ -9209,6 +9841,7 @@ mod tests {
                 InitialTranscriptOptions {
                     stamp_items: true,
                     commit_creation: false,
+                    initial_settings: None,
                 },
             )
             .unwrap();

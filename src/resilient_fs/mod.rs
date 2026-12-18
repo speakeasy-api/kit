@@ -1952,6 +1952,64 @@ impl Fs {
         self.secure_path(&s, &path, false)?;
         self.lookup(&s, &path)
     }
+    /// Fetch metadata for multiple direct children of `dir`, amortizing
+    /// directory canonicalization and ancestor symlink checks on the clean-disk
+    /// fast path. Falls back to per-path `metadata` when overlay/pending state exists.
+    pub fn batch_metadata<P: AsRef<Path>>(
+        &self,
+        dir: P,
+        names: &[String],
+    ) -> io::Result<Vec<io::Result<Metadata>>> {
+        let dir_norm = self.norm(dir.as_ref())?;
+        let fast = {
+            let s = self.state()?;
+            s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
+        };
+        if fast {
+            self.secure_path_disk(&dir_norm, false)?;
+            let mut results = Vec::with_capacity(names.len());
+            for name in names {
+                let mut components = Path::new(name).components();
+                let is_single_normal = matches!(components.next(), Some(Component::Normal(_)))
+                    && components.next().is_none();
+                if !is_single_normal {
+                    results.push(self.metadata(dir_norm.join(name)));
+                    continue;
+                }
+                let child = dir_norm.join(name);
+                let meta = match self.service.backend.metadata(&child, false) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        results.push(Err(e));
+                        continue;
+                    }
+                };
+                if meta.file_type().is_symlink() {
+                    results.push(Err(error(
+                        io::ErrorKind::PermissionDenied,
+                        "symlink in managed path",
+                    )));
+                    continue;
+                }
+                #[cfg(unix)]
+                let disk_identity = {
+                    use std::os::unix::fs::MetadataExt;
+                    Some(FileIdentity {
+                        volume: meta.dev(),
+                        file: meta.ino(),
+                    })
+                };
+                #[cfg(not(unix))]
+                let disk_identity = self.service.backend.identity(&child, false)?;
+                results.push(Ok(Metadata::disk(meta, disk_identity)));
+            }
+            return Ok(results);
+        }
+        Ok(names
+            .iter()
+            .map(|name| self.metadata(dir_norm.join(name)))
+            .collect())
+    }
     pub fn symlink_metadata<P: AsRef<Path>>(&self, path: P) -> io::Result<Metadata> {
         let path = self.norm(path.as_ref())?;
         let s = self.state()?;
@@ -1977,22 +2035,18 @@ impl Fs {
         let norm = self.norm(path.as_ref())?;
         let fast = {
             let s = self.state()?;
-            if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
-                self.secure_path(&s, &norm, false)?;
-                let f = self.service.backend.open(
-                    &norm,
-                    &DiskOpenOptions {
-                        read: true,
-                        ..Default::default()
-                    },
-                )?;
-                let len = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
-                Some((f, len))
-            } else {
-                None
-            }
+            s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
         };
-        if let Some((mut f, len)) = fast {
+        if fast {
+            self.secure_path_disk(&norm, false)?;
+            let mut f = self.service.backend.open(
+                &norm,
+                &DiskOpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )?;
+            let len = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
             let mut data = Zeroizing::new(Vec::new());
             data.try_reserve_exact(len).map_err(|_| allocation_oom())?;
             data.resize(len, 0);

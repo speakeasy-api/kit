@@ -860,7 +860,10 @@ fn acquire_lease(request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
     initialize_lease(&mut lease, created, |file, token| {
         file.set_len(0)?;
         file.write_all(token)?;
-        file.sync_all()
+        // A lease is an ephemeral, process-bound OS lock: flushing dirty pages
+        // via sync_data surfaces writeback errors (ENOSPC/EIO) without paying a
+        // full NVMe barrier (F_FULLFSYNC on macOS) on every session attach.
+        file.sync_data()
     })?;
     lease.remove_on_drop = request.remove_on_drop;
     Ok(Box::new(lease))

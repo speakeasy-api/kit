@@ -301,25 +301,7 @@ impl PluginRuntime {
         data_root: PathBuf,
         initial: ResolvedPlugins,
     ) -> Self {
-        static NEXT_RUNTIME_CACHE: std::sync::atomic::AtomicU64 =
-            std::sync::atomic::AtomicU64::new(1);
-        let cache_id = NEXT_RUNTIME_CACHE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut random = [0_u8; 16];
-        let suffix = if getrandom::fill(&mut random).is_ok() {
-            random
-                .iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect::<String>()
-        } else {
-            format!(
-                "{}-{cache_id}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |duration| duration.as_nanos())
-            )
-        };
-        let skill_cache_root = cache_root.join("runtime-skill-generations").join(suffix);
+        let skill_cache_root = cache_root.clone();
         Self {
             inner: Arc::new(PluginRuntimeInner {
                 config_path,
@@ -435,10 +417,7 @@ impl PluginRuntime {
 }
 
 impl Drop for PluginRuntimeInner {
-    fn drop(&mut self) {
-        make_tree_writable(&self.skill_cache_root);
-        let _ = std::fs::remove_dir_all(&self.skill_cache_root);
-    }
+    fn drop(&mut self) {}
 }
 
 pub(crate) fn bounded_diagnostic(mut message: String) -> String {
@@ -998,9 +977,21 @@ fn snapshot_skills(
     }
     let parent = cache_root.join("skill-generations");
     let destination = parent.join(fingerprint.finalize().to_hex().as_str());
+    if std::fs::symlink_metadata(&destination).is_ok_and(|metadata| metadata.file_type().is_dir()) {
+        if validate_cached_inventory(&destination, &inventory).is_ok()
+            && let Ok(published) =
+                validate_skill_snapshot(&destination, package_roots.len(), &expected_skills)
+        {
+            return Ok(published);
+        }
+        // Rebuild a poisoned or partial shared generation rather than serving it.
+        make_tree_writable(&destination);
+        let _ = std::fs::remove_dir_all(&destination);
+    }
     publish_native_cached_directory(&destination, "plugin skill generation", |staging| {
         write_cached_inventory(staging, &inventory)?;
-        validate_skill_snapshot(staging, package_roots.len(), &expected_skills).map(|_| ())
+        validate_skill_snapshot(staging, package_roots.len(), &expected_skills).map(|_| ())?;
+        make_tree_read_only(staging)
     })?;
     validate_cached_inventory(&destination, &inventory)?;
     let published = validate_skill_snapshot(&destination, package_roots.len(), &expected_skills)?;
@@ -1009,6 +1000,7 @@ fn snapshot_skills(
 }
 
 fn cleanup_runtime_skill_generations(root: &Path, current: &ResolvedPlugins) {
+    const STALE_GENERATION_AGE: Duration = Duration::from_secs(24 * 60 * 60);
     let generations = root.join("skill-generations");
     let current = current
         .package_roots
@@ -1018,9 +1010,19 @@ fn cleanup_runtime_skill_generations(root: &Path, current: &ResolvedPlugins) {
     let Ok(entries) = std::fs::read_dir(&generations) else {
         return;
     };
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
-        if !current.contains(&path) {
+        if current.contains(&path) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_GENERATION_AGE);
+        if stale {
             make_tree_writable(&path);
             let _ = std::fs::remove_dir_all(path);
         }
@@ -1183,7 +1185,7 @@ fn collect_skill_inventory(
     inventory: &mut BTreeMap<PathBuf, CachedEntry>,
     captured_bytes: &mut u64,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(directory).map_err(|error| {
+    let canonical = std::fs::canonicalize(directory).map_err(|error| {
         format!(
             "could not resolve plugin skill {}: {error}",
             directory.display()
@@ -1195,7 +1197,7 @@ fn collect_skill_inventory(
             directory.display()
         ));
     }
-    let metadata = fs::symlink_metadata(directory).map_err(|error| {
+    let metadata = std::fs::symlink_metadata(directory).map_err(|error| {
         format!(
             "could not inspect plugin skill {}: {error}",
             directory.display()
@@ -1215,7 +1217,7 @@ fn collect_skill_inventory(
         )
     })?;
     inventory.insert(target_root.join(relative), CachedEntry::Directory);
-    let entries = fs::read_dir(directory).map_err(|error| {
+    let entries = std::fs::read_dir(directory).map_err(|error| {
         format!(
             "could not read plugin skill {}: {error}",
             directory.display()
@@ -1224,7 +1226,7 @@ fn collect_skill_inventory(
     for entry in entries {
         let entry = entry.map_err(|error| format!("could not read plugin skill entry: {error}"))?;
         let path = entry.path();
-        let metadata = fs::symlink_metadata(&path).map_err(|error| {
+        let metadata = std::fs::symlink_metadata(&path).map_err(|error| {
             format!("could not inspect plugin skill {}: {error}", path.display())
         })?;
         if metadata.file_type().is_symlink() {
@@ -1257,13 +1259,13 @@ fn collect_skill_inventory(
             ));
         }
     }
-    let after = fs::symlink_metadata(directory).map_err(|error| {
+    let after = std::fs::symlink_metadata(directory).map_err(|error| {
         format!(
             "could not recheck plugin skill {}: {error}",
             directory.display()
         )
     })?;
-    let canonical_after = fs::canonicalize(directory).map_err(|error| {
+    let canonical_after = std::fs::canonicalize(directory).map_err(|error| {
         format!(
             "could not re-resolve plugin skill {}: {error}",
             directory.display()
@@ -1271,7 +1273,7 @@ fn collect_skill_inventory(
     })?;
     if !after.is_dir()
         || after.file_type().is_symlink()
-        || !same_file_state(&metadata, &after)
+        || !same_std_file_state(&metadata, &after)
         || canonical_after != canonical
     {
         return Err(format!(
@@ -1289,7 +1291,7 @@ fn capture_snapshot_file(
     inventory: &mut BTreeMap<PathBuf, CachedEntry>,
     captured_bytes: &mut u64,
 ) -> Result<(), String> {
-    let canonical = fs::canonicalize(source).map_err(|error| {
+    let canonical = std::fs::canonicalize(source).map_err(|error| {
         format!(
             "could not resolve plugin skill {}: {error}",
             source.display()
@@ -1301,7 +1303,7 @@ fn capture_snapshot_file(
             source.display()
         ));
     }
-    let before = fs::symlink_metadata(source).map_err(|error| {
+    let before = std::fs::symlink_metadata(source).map_err(|error| {
         format!(
             "could not inspect plugin skill {}: {error}",
             source.display()
@@ -1313,14 +1315,14 @@ fn capture_snapshot_file(
             source.display()
         ));
     }
-    let mut file = open_snapshot_file(package_root, source)?;
+    let mut file = open_native_snapshot_file(package_root, source)?;
     let opened = file.metadata().map_err(|error| {
         format!(
             "could not inspect open plugin skill {}: {error}",
             source.display()
         )
     })?;
-    let after = fs::symlink_metadata(source).map_err(|error| {
+    let after = std::fs::symlink_metadata(source).map_err(|error| {
         format!(
             "could not recheck plugin skill {}: {error}",
             source.display()
@@ -1329,8 +1331,8 @@ fn capture_snapshot_file(
     if after.file_type().is_symlink()
         || !opened.is_file()
         || !after.is_file()
-        || !same_file(&before, &opened)
-        || !same_file(&opened, &after)
+        || !same_std_file(&before, &opened)
+        || !same_std_file(&opened, &after)
     {
         return Err(format!(
             "plugin skill changed while it was being captured: {}",
@@ -1370,15 +1372,15 @@ fn capture_snapshot_file(
             source.display()
         )
     })?;
-    let path_after = fs::symlink_metadata(source).map_err(|error| {
+    let path_after = std::fs::symlink_metadata(source).map_err(|error| {
         format!(
             "could not recheck plugin skill {}: {error}",
             source.display()
         )
     })?;
     if bytes != second
-        || !same_file_state(&before, &opened_after)
-        || !same_file_state(&opened_after, &path_after)
+        || !same_std_file_state(&before, &opened_after)
+        || !same_std_file_state(&opened_after, &path_after)
     {
         return Err(format!(
             "plugin skill changed while it was being captured: {}",
@@ -1393,6 +1395,91 @@ fn capture_snapshot_file(
     Ok(())
 }
 
+#[cfg(unix)]
+fn open_native_snapshot_file(package_root: &Path, source: &Path) -> Result<std::fs::File, String> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    use std::os::unix::io::{AsRawFd as _, FromRawFd as _};
+
+    let relative = source
+        .strip_prefix(package_root)
+        .map_err(|_| format!("plugin skill is outside its package: {}", source.display()))?;
+    let mut components = relative.components().peekable();
+    let mut dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(package_root)
+        .map_err(|error| {
+            format!(
+                "could not open plugin skill {} without following links: {error}",
+                source.display()
+            )
+        })?;
+    while let Some(component) = components.next() {
+        let Component::Normal(name) = component else {
+            return Err(format!(
+                "could not open plugin skill {} without following links: invalid path component",
+                source.display()
+            ));
+        };
+        let c_name = CString::new(name.as_bytes()).map_err(|_| {
+            format!(
+                "could not open plugin skill {} without following links: nul byte in path",
+                source.display()
+            )
+        })?;
+        let is_last = components.peek().is_none();
+        let flags = if is_last {
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        } else {
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC
+        };
+        // SAFETY: dir is a valid open directory fd and c_name is a valid NUL-terminated string.
+        let fd = unsafe { libc::openat(dir.as_raw_fd(), c_name.as_ptr(), flags) };
+        if fd < 0 {
+            let error = io::Error::last_os_error();
+            return Err(format!(
+                "could not open plugin skill {} without following links: {error}",
+                source.display()
+            ));
+        }
+        // SAFETY: fd was returned by openat with O_CLOEXEC and is owned exclusively here.
+        let opened = unsafe { std::fs::File::from_raw_fd(fd) };
+        if is_last {
+            return Ok(opened);
+        }
+        dir = opened;
+    }
+    Err(format!(
+        "could not open plugin skill {} without following links: empty relative path",
+        source.display()
+    ))
+}
+
+#[cfg(not(unix))]
+fn open_native_snapshot_file(package_root: &Path, source: &Path) -> Result<fs::File, String> {
+    open_snapshot_file(package_root, source)
+}
+
+#[cfg(unix)]
+fn same_std_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+    left.dev() == right.dev() && left.ino() == right.ino()
+}
+
+#[cfg(not(unix))]
+fn same_std_file(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    left.len() == right.len() && left.modified().ok() == right.modified().ok()
+}
+
+fn same_std_file_state(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {
+    same_std_file(left, right)
+        && left.len() == right.len()
+        && left.modified().ok() == right.modified().ok()
+}
+
+#[cfg(any(test, not(unix)))]
 fn open_snapshot_file(package_root: &Path, source: &Path) -> Result<fs::File, String> {
     let relative = source
         .strip_prefix(package_root)
@@ -1405,24 +1492,16 @@ fn open_snapshot_file(package_root: &Path, source: &Path) -> Result<fs::File, St
     })
 }
 
-fn same_file_state(left: &fs::Metadata, right: &fs::Metadata) -> bool {
-    same_file(left, right)
-        && left.len() == right.len()
-        && left.modified().ok() == right.modified().ok()
-}
-
+#[cfg(test)]
 fn same_file(left: &fs::Metadata, right: &fs::Metadata) -> bool {
     // Overlay objects have service identities, not invented physical inode numbers.
     left.same_identity(right)
 }
 
 #[cfg(windows)]
-fn symlink_kind(metadata: &fs::Metadata) -> u8 {
+fn std_symlink_kind(metadata: &std::fs::Metadata) -> u8 {
     use std::os::windows::fs::FileTypeExt;
 
-    let Some(metadata) = metadata.disk_metadata() else {
-        return 2;
-    };
     let file_type = metadata.file_type();
     if file_type.is_symlink_file() {
         0
@@ -1434,7 +1513,7 @@ fn symlink_kind(metadata: &fs::Metadata) -> u8 {
 }
 
 #[cfg(not(windows))]
-fn symlink_kind(_metadata: &fs::Metadata) -> u8 {
+fn std_symlink_kind(_metadata: &std::fs::Metadata) -> u8 {
     0
 }
 
@@ -1927,7 +2006,8 @@ fn local_plugin_tree_fingerprint(root: &Path) -> Result<blake3::Hash, String> {
 }
 
 fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(root)
+    require_plugin_disk(root)?;
+    let metadata = std::fs::symlink_metadata(root)
         .map_err(|error| format!("could not inspect plugin path {}: {error}", root.display()))?;
     if !metadata.file_type().is_dir() {
         return Err(format!(
@@ -1940,7 +2020,7 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
     let mut bytes_seen = 0u64;
     while let Some(relative_directory) = pending.pop() {
         let directory = root.join(&relative_directory);
-        let mut entries = fs::read_dir(&directory)
+        let mut entries = std::fs::read_dir(&directory)
             .map_err(|error| {
                 format!(
                     "could not read plugin path {}: {error}",
@@ -1959,7 +2039,7 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
             let relative = relative_directory.join(entry.file_name());
             hash_fingerprint_field(fingerprint, relative.as_os_str().as_encoded_bytes());
             let path = entry.path();
-            let before = fs::symlink_metadata(&path).map_err(|error| {
+            let before = std::fs::symlink_metadata(&path).map_err(|error| {
                 format!("could not inspect plugin path {}: {error}", path.display())
             })?;
             if before.file_type().is_dir() {
@@ -1978,7 +2058,7 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                     .filter(|total| *total <= MAX_EXPANDED_BYTES)
                     .ok_or_else(|| "plugin path exceeds expanded size limit".to_string())?;
                 fingerprint.update(&before.len().to_le_bytes());
-                let mut file = File::open(&path).map_err(|error| {
+                let mut file = std::fs::File::open(&path).map_err(|error| {
                     format!(
                         "could not open plugin path file {}: {error}",
                         path.display()
@@ -1991,8 +2071,8 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                     )
                 })?;
                 if !opened.is_file()
-                    || !same_file(&before, &opened)
-                    || !same_file_state(&before, &opened)
+                    || !same_std_file(&before, &opened)
+                    || !same_std_file_state(&before, &opened)
                 {
                     return Err(format!(
                         "plugin path changed while being fingerprinted: {}",
@@ -2032,15 +2112,15 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                         path.display()
                     ));
                 }
-                let after = fs::symlink_metadata(&path).map_err(|error| {
+                let after = std::fs::symlink_metadata(&path).map_err(|error| {
                     format!(
                         "could not recheck plugin path file {}: {error}",
                         path.display()
                     )
                 })?;
                 if !after.is_file()
-                    || !same_file(&before, &after)
-                    || !same_file_state(&before, &after)
+                    || !same_std_file(&before, &after)
+                    || !same_std_file_state(&before, &after)
                 {
                     return Err(format!(
                         "plugin path changed while being fingerprinted: {}",
@@ -2049,9 +2129,9 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                 }
             } else if before.file_type().is_symlink() {
                 // Hash the link itself rather than following it outside the package or into a cycle.
-                let before_kind = symlink_kind(&before);
+                let before_kind = std_symlink_kind(&before);
                 fingerprint.update(&[2, before_kind]);
-                let target = fs::read_link(&path).map_err(|error| {
+                let target = std::fs::read_link(&path).map_err(|error| {
                     format!(
                         "could not read plugin path symlink {}: {error}",
                         path.display()
@@ -2063,21 +2143,21 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                     .filter(|total| *total <= MAX_EXPANDED_BYTES)
                     .ok_or_else(|| "plugin path exceeds expanded size limit".to_string())?;
                 hash_fingerprint_field(fingerprint, target_bytes);
-                let after = fs::symlink_metadata(&path).map_err(|error| {
+                let after = std::fs::symlink_metadata(&path).map_err(|error| {
                     format!(
                         "could not recheck plugin path symlink {}: {error}",
                         path.display()
                     )
                 })?;
-                let target_after = fs::read_link(&path).map_err(|error| {
+                let target_after = std::fs::read_link(&path).map_err(|error| {
                     format!(
                         "could not recheck plugin path symlink {}: {error}",
                         path.display()
                     )
                 })?;
                 if !after.file_type().is_symlink()
-                    || symlink_kind(&after) != before_kind
-                    || !same_file_state(&before, &after)
+                    || std_symlink_kind(&after) != before_kind
+                    || !same_std_file_state(&before, &after)
                     || target != target_after
                 {
                     return Err(format!(
@@ -2569,6 +2649,7 @@ impl Drop for NativeStagingDirectory {
     fn drop(&mut self) {
         if std::fs::symlink_metadata(&self.path).is_ok_and(|metadata| metadata.file_type().is_dir())
         {
+            make_tree_writable(&self.path);
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }

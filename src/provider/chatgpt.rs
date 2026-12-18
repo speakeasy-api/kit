@@ -488,15 +488,21 @@ impl OpenAiSubscriptionAdapter {
         reasoning_effort: Option<ReasoningEffort>,
         model_catalog: SubscriptionModelCatalogCache,
     ) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            // The Responses transport accounts for wire bytes before parsing SSE.
-            .no_gzip()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|_| "could not build OpenAI subscription client".to_owned())?;
+        static SUBSCRIPTION_HTTP_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+            std::sync::OnceLock::new();
+        let client = SUBSCRIPTION_HTTP_CLIENT
+            .get_or_init(|| {
+                reqwest::Client::builder()
+                    // The Responses transport accounts for wire bytes before parsing SSE.
+                    .no_gzip()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(10))
+                    .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
+                    .build()
+                    .map_err(|_| "could not build OpenAI subscription client".to_owned())
+            })
+            .clone()?;
         let catalog_client = ModelCatalogClient {
             client: client.clone(),
             endpoint: MODELS_ENDPOINT.to_owned(),
