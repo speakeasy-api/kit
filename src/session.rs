@@ -577,17 +577,20 @@ fn mark_creation(strict: &Fs, path: &Path) -> io::Result<()> {
     strict.require_disk(&marker)
 }
 
+fn unlink_creation_marker(strict: &Fs, marker: &Path) -> Result<(), String> {
+    match strict.remove_file(marker) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!("could not remove {}: {error}", marker.display())),
+    }
+}
+
 fn clear_creation_marker(strict: &Fs, path: &Path) -> Result<(), String> {
     let marker = path.with_extension("creating");
-    let remove = || -> io::Result<()> {
-        match strict.remove_file(&marker) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        strict.require_disk(&marker)
-    };
-    remove().map_err(|error| format!("could not remove {}: {error}", marker.display()))
+    unlink_creation_marker(strict, &marker)?;
+    strict
+        .require_disk(&marker)
+        .map_err(|error| format!("could not remove {}: {error}", marker.display()))
 }
 
 impl Drop for CreatedTranscript {
@@ -784,13 +787,23 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
             "cannot delete session {session_id:?}: global transcript has no workspace binding"
         ));
     }
+    // Once the transcript is durably absent, the strict filesystem owns any
+    // queued marker unlink or directory sync under the lease. Reporting a
+    // retryable error after unlink would let an ID-only retry select another
+    // workspace: neither the transcript nor the marker identifies this one.
+    let finish_deletion = || {
+        unlink_creation_marker(
+            &locks[0].strict_filesystem()?,
+            &unique[0].with_extension("creating"),
+        )
+    };
     let Some(authority) =
         select_authority_with(filesystem, directory, &root, session_id, false, false)?
     else {
         // Recovery above drained queued transcript operations. Recheck under
         // the scoped writer lease before completing a marker-only deletion.
         if has_orphaned_creation_marker(&unique[0])? {
-            return clear_creation_marker(&locks[0].strict_filesystem()?, &unique[0]);
+            return finish_deletion();
         }
         return Err(format!(
             "session {session_id:?} does not exist in {}",
@@ -864,7 +877,7 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
     let scoped_dir = workspace_storage_directory(directory, &root);
     remove_disposable_index(&scoped_dir, &workspace_catalog_index_path(&scoped_dir));
     remove_disposable_index(directory, &global_bindings_index_path(directory));
-    clear_creation_marker(&locks[0].strict_filesystem()?, &unique[0])
+    finish_deletion()
 }
 
 fn finish_delete_recovery(filesystem: &Fs) -> Result<(), String> {
@@ -9446,7 +9459,8 @@ mod tests {
     struct TranscriptOpenFaults {
         deny_transcript_read: bool,
         // 0: healthy, 1: bufferable device I/O, 2: rejection, 3: directory sync,
-        // 4: bufferable transcript unlink, 5: rejected transcript unlink.
+        // 4: bufferable transcript unlink, 5: rejected transcript unlink,
+        // 6: fail directory sync only after a native creation-marker unlink.
         write_failure: Arc<AtomicU64>,
     }
 
@@ -9510,7 +9524,13 @@ mod tests {
                     _ => {}
                 }
             }
-            fs::DiskBackend.remove_file(path)
+            fs::DiskBackend.remove_file(path)?;
+            if path.extension().is_some_and(|ext| ext == "creating") {
+                let _ =
+                    self.write_failure
+                        .compare_exchange(6, 3, Ordering::SeqCst, Ordering::SeqCst);
+            }
+            Ok(())
         }
         fn remove_dir(&self, path: &Path) -> io::Result<()> {
             fs::DiskBackend.remove_dir(path)
@@ -9613,6 +9633,50 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn delete_does_not_request_retry_after_marker_unlink_when_sync_fails() {
+        if isolated_process("delete_does_not_request_retry_after_marker_unlink_when_sync_fails") {
+            return;
+        }
+        let failure = Arc::new(AtomicU64::new(0));
+        assert!(
+            fs::initialize_global(Fs::new(Arc::new(TranscriptOpenFaults {
+                deny_transcript_read: false,
+                write_failure: failure.clone(),
+            })))
+            .is_ok()
+        );
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let id = new_id();
+        let save = |root: &Path| {
+            let opened = super::open(
+                root,
+                &id,
+                false,
+                false,
+                vec![Item::text(ItemKind::User, "saved")],
+            )
+            .unwrap();
+            opened.observer.0.lock().unwrap().path.clone()
+        };
+        let other = save(a.path());
+        let original = std::fs::read(&other).unwrap();
+        let target = save(b.path());
+        let marker = target.with_extension("creating");
+        for marker_only in [false, true] {
+            std::fs::write(&marker, b"").unwrap();
+            failure.store(6, Ordering::SeqCst);
+            assert_eq!(!target.exists(), marker_only);
+            super::delete_workspace(b.path(), &id).unwrap();
+            assert!(!target.exists() && !marker.exists());
+            assert!(fs::global().require_disk(&marker).is_err());
+            failure.store(0, Ordering::SeqCst);
+            fs::global().require_disk(&marker).unwrap();
+            assert_eq!(std::fs::read(&other).unwrap(), original);
+        }
     }
 
     #[test]
