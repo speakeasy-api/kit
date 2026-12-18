@@ -401,7 +401,7 @@ impl SelectableAdapter {
     ) -> Result<Self, String> {
         if persist_initial {
             observer.set_initial_settings(
-                self.execution_modes()?,
+                self.saved_execution_modes()?,
                 self.reasoning_effort()?,
                 &self.selection()?.id(),
             )?;
@@ -423,6 +423,10 @@ impl SelectableAdapter {
 
     pub fn execution_modes(&self) -> Result<crate::ExecutionModes, String> {
         Ok(self.selection_snapshot()?.execution_modes)
+    }
+
+    pub(crate) fn saved_execution_modes(&self) -> Result<crate::ExecutionModes, String> {
+        Ok(self.selection_snapshot()?.saved_modes)
     }
 
     pub fn select_execution_modes(&self, modes: crate::ExecutionModes) -> Result<(), String> {

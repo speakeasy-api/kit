@@ -564,9 +564,13 @@ pub(crate) struct AcpForkState {
     pub execution_modes: crate::ExecutionModes,
     pub source_session_id: String,
     pub transcript: Vec<Item>,
-    pub selection: ModelSelection,
-    pub reasoning_effort: Option<ReasoningEffort>,
+    pub model: ForkModel,
     pub parent_context: Option<(String, String)>,
+}
+
+pub(crate) enum ForkModel {
+    Live(ModelSelection, Option<ReasoningEffort>),
+    Saved(Option<String>, Option<Option<ReasoningEffort>>),
 }
 
 pub(crate) struct AcpDriverContext<I = AcpIntegration> {
@@ -1150,12 +1154,8 @@ impl Runtime {
         Ok(Arc::new(runtime))
     }
 
-    async fn restored_model(
-        &self,
-        opened: &crate::session::OpenSession,
-    ) -> Result<RestoredModel, String> {
+    async fn restored_model(&self, recorded: Option<&str>) -> Result<RestoredModel, String> {
         let configured = ModelSelection::new(self.provider, self.model.clone());
-        let recorded = opened.model.as_deref();
         let (selection, fallback) = match recorded {
             Some(recorded) if !self.model_override && recorded != configured.id() => {
                 match ModelSelection::from_id(recorded) {
@@ -2083,7 +2083,7 @@ impl Runtime {
                     error,
                 )
             })?;
-            let restored = self.restored_model(&opened).await?;
+            let restored = self.restored_model(opened.model.as_deref()).await?;
             let reasoning_effort =
                 restored.effort(opened.reasoning_effort, self.adapter.reasoning_effort()?);
             let selection = restored.selection;
@@ -2469,6 +2469,27 @@ impl Runtime {
         })
     }
 
+    pub(crate) async fn persisted_fork(
+        &self,
+        source_session_id: String,
+        parent_context: Option<(String, String)>,
+    ) -> Result<AcpForkState, AcpRuntimeError> {
+        let root = self.root.clone();
+        let id = source_session_id.clone();
+        let source = tokio::task::spawn_blocking(move || crate::session::fork_snapshot(&root, &id))
+            .await
+            .map_err(|error| AcpRuntimeError::Loop(error.to_string()))?
+            .map_err(AcpRuntimeError::Loop)?
+            .ok_or_else(|| AcpRuntimeError::SessionNotFound(source_session_id.clone()))?;
+        Ok(AcpForkState {
+            source_session_id,
+            transcript: source.items,
+            model: ForkModel::Saved(source.model, source.reasoning_effort),
+            execution_modes: source.execution_modes.unwrap_or(self.mode_defaults),
+            parent_context,
+        })
+    }
+
     pub(crate) fn claim_session_fork(self: &Arc<Self>) -> Result<SessionClaim, AcpRuntimeError> {
         Ok(SessionClaim {
             runtime: Arc::clone(self),
@@ -2529,10 +2550,10 @@ impl Runtime {
         let session_id = request.id.clone();
         let fork_modes = forked.as_ref().map(|state| state.execution_modes);
         let fork_source = forked.as_ref().map(|state| state.source_session_id.clone());
-        let (forked_transcript, selected, parent_context) = match forked {
+        let (forked_transcript, fork_model, parent_context) = match forked {
             Some(forked) => (
                 Some(forked.transcript),
-                Some((forked.selection, forked.reasoning_effort)),
+                Some(forked.model),
                 forked.parent_context,
             ),
             None => (None, None, None),
@@ -2570,14 +2591,46 @@ impl Runtime {
                     .await
                     .map_err(AcpRuntimeError::Loop)?
             };
-            let had_selected = selected.is_some();
             let (mut opened, selection, model_fallback, unattributed_usage_applies, adapter) =
                 if !request.resume {
-                    let (selection, reasoning_effort) = match selected {
-                        Some((selection, reasoning_effort)) => (selection, reasoning_effort),
+                    let saved_fork = matches!(fork_model, Some(ForkModel::Saved(..)));
+                    let (
+                        selection,
+                        reasoning_effort,
+                        model_fallback,
+                        unattributed_usage_applies,
+                        repair_effort,
+                    ) = match fork_model {
+                        Some(ForkModel::Live(selection, effort)) => {
+                            (selection, effort, None, false, false)
+                        }
+                        Some(ForkModel::Saved(recorded, saved_effort)) => {
+                            let restored = self
+                                .restored_model(recorded.as_deref())
+                                .await
+                                .map_err(AcpRuntimeError::Loop)?;
+                            let effort = restored.effort(saved_effort, self.reasoning_effort);
+                            let repair = saved_effort
+                                .flatten()
+                                .as_ref()
+                                .is_some_and(ReasoningEffort::is_level)
+                                && (restored.selection.provider
+                                    != ProviderKind::OpenAiSubscription
+                                    || (!self.model_override && restored.fallback.is_none()));
+                            (
+                                restored.selection,
+                                effort,
+                                restored.fallback,
+                                restored.unattributed_usage_applies,
+                                repair,
+                            )
+                        }
                         None => (
                             ModelSelection::new(self.provider, self.model.clone()),
                             self.reasoning_effort,
+                            None,
+                            false,
+                            false,
                         ),
                     };
                     let adapter =
@@ -2591,7 +2644,12 @@ impl Runtime {
                         .and_then(|adapter| {
                             if !hook_child {
                                 if let Some(modes) = fork_modes {
-                                    adapter.select_execution_modes(modes)?;
+                                    if saved_fork {
+                                        adapter
+                                            .restore_execution_modes(modes, self.mode_overrides)?;
+                                    } else {
+                                        adapter.select_execution_modes(modes)?;
+                                    }
                                 } else {
                                     self.configure_session_modes(&adapter, None, false)?;
                                 }
@@ -2599,12 +2657,12 @@ impl Runtime {
                             Ok(adapter
                                 .with_inference(self.adapter.inference())
                                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
-                                .with_repair_inherited_effort(false))
+                                .with_repair_inherited_effort(repair_effort))
                         })
                         .map_err(AcpRuntimeError::Loop)?;
                     let initial_settings = crate::session::InitialSettings {
                         execution_modes: adapter
-                            .execution_modes()
+                            .saved_execution_modes()
                             .map_err(AcpRuntimeError::Loop)?,
                         reasoning_effort: adapter
                             .reasoning_effort()
@@ -2623,33 +2681,28 @@ impl Runtime {
                     let adapter = adapter
                         .with_session_observer(opened.observer.clone(), false)
                         .map_err(AcpRuntimeError::Loop)?;
-                    (opened, selection, None, false, adapter)
+                    (
+                        opened,
+                        selection,
+                        model_fallback,
+                        unattributed_usage_applies,
+                        adapter,
+                    )
                 } else {
                     let opened =
                         crate::session::open(&self.root, &request.id, true, request.force, initial)
                             .map_err(AcpRuntimeError::Loop)?;
                     // Every ACP route owns its model selection. Changing one session
                     // cannot redirect another session served by the same runtime.
-                    let (selection, reasoning_effort, model_fallback, unattributed_usage_applies) =
-                        match selected {
-                            Some((selection, reasoning_effort)) => {
-                                (selection, reasoning_effort, None, false)
-                            }
-                            None => {
-                                let restored = self
-                                    .restored_model(&opened)
-                                    .await
-                                    .map_err(AcpRuntimeError::Loop)?;
-                                let effort =
-                                    restored.effort(opened.reasoning_effort, self.reasoning_effort);
-                                (
-                                    restored.selection,
-                                    effort,
-                                    restored.fallback,
-                                    restored.unattributed_usage_applies,
-                                )
-                            }
-                        };
+                    let restored = self
+                        .restored_model(opened.model.as_deref())
+                        .await
+                        .map_err(AcpRuntimeError::Loop)?;
+                    let reasoning_effort =
+                        restored.effort(opened.reasoning_effort, self.reasoning_effort);
+                    let selection = restored.selection;
+                    let model_fallback = restored.fallback;
+                    let unattributed_usage_applies = restored.unattributed_usage_applies;
                     let adapter =
                         SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
                             selection.provider,
@@ -2660,26 +2713,21 @@ impl Runtime {
                         )
                         .and_then(|adapter| {
                             if !hook_child {
-                                if let Some(modes) = fork_modes {
-                                    adapter.select_execution_modes(modes)?;
-                                } else {
-                                    self.configure_session_modes(
-                                        &adapter,
-                                        opened.execution_modes,
-                                        true,
-                                    )?;
-                                }
+                                self.configure_session_modes(
+                                    &adapter,
+                                    opened.execution_modes,
+                                    true,
+                                )?;
                             }
                             adapter
                                 .with_inference(self.adapter.inference())
                                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
                                 .with_repair_inherited_effort(
-                                    !had_selected
-                                        && opened
-                                            .reasoning_effort
-                                            .flatten()
-                                            .as_ref()
-                                            .is_some_and(ReasoningEffort::is_level)
+                                    opened
+                                        .reasoning_effort
+                                        .flatten()
+                                        .as_ref()
+                                        .is_some_and(ReasoningEffort::is_level)
                                         && (selection.provider != ProviderKind::OpenAiSubscription
                                             || (!self.model_override && model_fallback.is_none())),
                                 )
@@ -2713,7 +2761,6 @@ impl Runtime {
             let override_observer = opened.observer.clone();
             Ok((
                 opened,
-                had_selected,
                 selection,
                 model_fallback,
                 unattributed_usage_applies,
@@ -2723,7 +2770,6 @@ impl Runtime {
         };
         let (
             opened,
-            had_selected,
             selection,
             model_fallback,
             unattributed_usage_applies,
@@ -2815,11 +2861,10 @@ impl Runtime {
             .await
             .map_err(|error| AcpRuntimeError::Loop(error.to_string()))?;
         let effective_effort = adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?;
-        if request.resume && self.model_override && !had_selected {
+        if request.resume && self.model_override {
             claim.pending_selection =
                 Some((override_observer, Some(selection.id()), effective_effort));
         } else if request.resume
-            && !had_selected
             && model_fallback.is_none()
             && selection.provider != ProviderKind::OpenAiSubscription
             && opened.reasoning_effort.is_some()
