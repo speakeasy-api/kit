@@ -680,8 +680,14 @@ fn resolve_delete_workspace_in(
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(format!("could not discover session workspace: {error}")),
     }
+    // A scoped directory name is a hash, not a reversible workspace path.
+    // Remember marker-only candidates even when no transcript identifies them.
+    let mut orphaned = std::collections::HashSet::new();
     for path in candidates {
         if !filesystem.try_exists(&path).map_err(|e| e.to_string())? {
+            if path.parent() != Some(directory) && has_orphaned_creation_marker(&path)? {
+                orphaned.insert(path);
+            }
             continue;
         }
         if let Some(workspace) = read_authority_candidate(filesystem, &path, session_id, false)?.0 {
@@ -704,18 +710,19 @@ fn resolve_delete_workspace_in(
     }
     let mut found = Vec::new();
     for root in roots {
-        // A failed delete may leave only the scoped marker. Count it during
-        // routing so a retry cannot silently target a different workspace.
         let scoped = transcript_path(&workspace_storage_directory(directory, &root), session_id);
+        let marker = orphaned.remove(&scoped);
         if select_authority_with(filesystem, directory, &root, session_id, false, false)?.is_some()
-            || has_orphaned_creation_marker(&scoped)?
+            || marker
         {
             found.push(root);
         }
     }
+    // An unmatched marker may belong to the workspace targeted by a previous
+    // delete. Never redirect its retry to another workspace's same-ID history.
     match found.as_slice() {
-        [root] => Ok(root.clone()),
-        [] => Err(format!("session {session_id:?} does not exist")),
+        [root] if orphaned.is_empty() => Ok(root.clone()),
+        [] if orphaned.is_empty() => Err(format!("session {session_id:?} does not exist")),
         _ => Err(format!(
             "session {session_id:?} is ambiguous across workspaces"
         )),
@@ -5638,11 +5645,13 @@ mod tests {
         assert!(marker.exists());
 
         drop(save(other.path()));
-        assert!(
-            super::delete(root.path(), &id)
-                .unwrap_err()
-                .contains("ambiguous")
-        );
+        // After the actor closes, an ID-only retry starts at the server's
+        // original cwd, which may be the workspace with surviving history.
+        for cwd in [root.path(), other.path()] {
+            assert!(super::delete(cwd, &id).unwrap_err().contains("ambiguous"));
+            assert!(marker.exists());
+            assert!(super::load(other.path(), &id).is_ok());
+        }
         super::delete_workspace(root.path(), &id).unwrap();
         assert!(!marker.exists());
         assert!(super::fork_snapshot(root.path(), &id).unwrap().is_none());
