@@ -48,6 +48,33 @@ pub struct LeaseRequest {
     pub mode: LeaseMode,
     pub remove_on_drop: bool,
 }
+#[derive(Clone, Copy, Debug)]
+pub struct DiskStat {
+    pub is_file: bool,
+    pub is_dir: bool,
+    pub len: u64,
+    pub modified: std::time::SystemTime,
+    pub identity: FileIdentity,
+    pub ctime: i64,
+    pub ctime_nsec: i64,
+    #[cfg(unix)]
+    pub mode: u32,
+}
+
+pub(crate) fn open_checked_beneath(root: &Path, relative: &Path) -> io::Result<File> {
+    native::open_beneath(root, relative)
+}
+
+pub(crate) fn open_checked_regular(path: &Path) -> io::Result<File> {
+    native::open(
+        path,
+        &DiskOpenOptions {
+            read: true,
+            ..Default::default()
+        },
+    )
+}
+
 pub trait Backend: Send + Sync {
     fn open(&self, path: &Path, options: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>>;
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<fs::Metadata>;
@@ -84,6 +111,13 @@ pub trait Backend: Send + Sync {
     fn sync_directory(&self, path: &Path) -> io::Result<()>;
     fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>>;
     fn open_beneath(&self, root: &Path, relative: &Path) -> io::Result<Box<dyn BackendFile>>;
+    fn batch_stat_in_dir(
+        &self,
+        _dir: &Path,
+        _names: &[String],
+    ) -> Option<io::Result<Vec<io::Result<DiskStat>>>> {
+        None
+    }
 }
 pub trait BackendFile: Read + Write + Seek + Send {
     fn metadata(&self) -> io::Result<fs::Metadata>;
@@ -212,6 +246,21 @@ impl Backend for DiskBackend {
     fn open_beneath(&self, root: &Path, relative: &Path) -> io::Result<Box<dyn BackendFile>> {
         Ok(Box::new(native::open_beneath(root, relative)?))
     }
+    fn batch_stat_in_dir(
+        &self,
+        dir: &Path,
+        names: &[String],
+    ) -> Option<io::Result<Vec<io::Result<DiskStat>>>> {
+        #[cfg(unix)]
+        {
+            Some(native::batch_stat_in_dir(dir, names))
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, names);
+            None
+        }
+    }
 }
 fn denied() -> io::Error {
     io::Error::new(
@@ -270,6 +319,77 @@ mod native {
             ));
         }
         Ok(dir)
+    }
+    pub(super) fn batch_stat_in_dir(
+        dir: &Path,
+        names: &[String],
+    ) -> io::Result<Vec<io::Result<DiskStat>>> {
+        let pinned = parent(&dir.join(".kit-root-anchor"))?.dir;
+        let mut out = Vec::with_capacity(names.len());
+        for name in names {
+            let mut components = Path::new(name).components();
+            let is_single_normal = matches!(components.next(), Some(Component::Normal(_)))
+                && components.next().is_none();
+            if !is_single_normal {
+                out.push(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a single normal filename",
+                )));
+                continue;
+            }
+            let Ok(c_name) = CString::new(name.as_bytes()) else {
+                out.push(Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "path contains NUL",
+                )));
+                continue;
+            };
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            // SAFETY: pinned is a valid open directory fd, c_name is NUL-terminated, st is valid.
+            let rc = unsafe {
+                libc::fstatat(
+                    pinned.as_raw_fd(),
+                    c_name.as_ptr(),
+                    &mut st,
+                    libc::AT_SYMLINK_NOFOLLOW,
+                )
+            };
+            if rc != 0 {
+                out.push(Err(io::Error::last_os_error()));
+                continue;
+            }
+            let file_type = st.st_mode & libc::S_IFMT;
+            if file_type == libc::S_IFLNK {
+                out.push(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "symlink in managed path",
+                )));
+                continue;
+            }
+            let secs = st.st_mtime;
+            let nsecs = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+            let modified = if secs >= 0 {
+                std::time::UNIX_EPOCH + std::time::Duration::new(secs as u64, nsecs)
+            } else {
+                std::time::UNIX_EPOCH
+                    .checked_sub(std::time::Duration::new(secs.unsigned_abs(), 0))
+                    .unwrap_or(std::time::UNIX_EPOCH)
+            };
+            out.push(Ok(DiskStat {
+                is_file: file_type == libc::S_IFREG,
+                is_dir: file_type == libc::S_IFDIR,
+                len: u64::try_from(st.st_size).unwrap_or(0),
+                modified,
+                identity: FileIdentity {
+                    volume: st.st_dev as u64,
+                    file: st.st_ino as u64,
+                },
+                ctime: st.st_ctime as i64,
+                ctime_nsec: st.st_ctime_nsec as i64,
+                mode: st.st_mode as u32,
+            }));
+        }
+        Ok(out)
     }
     pub(super) struct Parent {
         dir: File,
@@ -860,7 +980,10 @@ fn acquire_lease(request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
     initialize_lease(&mut lease, created, |file, token| {
         file.set_len(0)?;
         file.write_all(token)?;
-        file.sync_all()
+        // A lease is an ephemeral, process-bound OS lock: flushing dirty pages
+        // via sync_data surfaces writeback errors (ENOSPC/EIO) without paying a
+        // full NVMe barrier (F_FULLFSYNC on macOS) on every session attach.
+        file.sync_data()
     })?;
     lease.remove_on_drop = request.remove_on_drop;
     Ok(Box::new(lease))
