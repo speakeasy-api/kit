@@ -752,6 +752,58 @@ mod reasoning_effort_persistence {
         }
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persisted_fork_and_child_share_the_resolved_workspace() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let alias = b.path().join("current");
+        std::os::unix::fs::symlink(a.path(), &alias).unwrap();
+        let server = runtime(b.path(), None);
+        let workspace = server.for_workspace(&alias).await.unwrap();
+        let (source, _parent) = start(&workspace, workspace.claim_session().unwrap(), None).await;
+        let fork = workspace.persisted_fork(source, None).await.unwrap();
+        std::fs::remove_file(&alias).unwrap();
+        std::os::unix::fs::symlink(b.path(), &alias).unwrap();
+        let (id, _child) =
+            start(&workspace, server.claim_session_fork().unwrap(), Some(fork)).await;
+        assert!(crate::session::load(a.path(), &id).is_ok());
+        assert!(crate::session::load(b.path(), &id).is_err());
+    }
+
+    #[tokio::test]
+    async fn persisted_fork_keeps_launch_modes_out_of_saved_preferences() {
+        let root = tempfile::tempdir().unwrap();
+        let original = runtime(root.path(), None);
+        let (id, parent) = start(&original, original.claim_session().unwrap(), None).await;
+        let destination = Runtime::with_execution_modes(
+            runtime(root.path(), None),
+            Default::default(),
+            crate::ExecutionModeOverrides {
+                persistent: Some(true),
+                ultra: None,
+            },
+        )
+        .unwrap();
+        let fork = destination.persisted_fork(id, None).await.unwrap();
+        let (child_id, child) = start(
+            &destination,
+            destination.claim_session_fork().unwrap(),
+            Some(fork),
+        )
+        .await;
+        assert!(child.adapter.execution_modes().unwrap().persistent);
+        drop(child);
+        let (_, reopened) = start(
+            &original,
+            original.claim_session_load(&child_id).unwrap(),
+            None,
+        )
+        .await;
+        assert!(!reopened.adapter.execution_modes().unwrap().persistent);
+        assert!(!parent.adapter.execution_modes().unwrap().persistent);
+    }
+
     #[tokio::test]
     async fn persisted_fork_reports_model_fallback_without_rewriting_the_source() {
         let root = tempfile::tempdir().unwrap();
@@ -761,10 +813,7 @@ mod reasoning_effort_persistence {
         let source = crate::session::open(root.path(), &id, true, false, vec![]).unwrap();
         let unavailable = "retired-provider:model";
         source.observer.set_model(unavailable).unwrap();
-        let fork = runtime
-            .persisted_fork(root.path(), id.clone(), None)
-            .await
-            .unwrap();
+        let fork = runtime.persisted_fork(id.clone(), None).await.unwrap();
         let (_, child) = start(&runtime, runtime.claim_session_fork().unwrap(), Some(fork)).await;
         assert!(child.model_fallback.unwrap().contains(unavailable));
         assert_eq!(child.adapter.selection().unwrap().model, "test-model");

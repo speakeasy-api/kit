@@ -45,10 +45,23 @@ use super::activity::{ExecutionOrigin, SessionActivity};
 use super::model_switch;
 
 use super::{
-    AuthenticationRequiredData, CancelBackgroundRequest, CancelBackgroundResponse,
-    DetachComposeRequest, DetachComposeResponse, FileSearchRequest, FileSearchResponse,
+    AuthenticationRequiredData, CancelBackgroundRequest, CancelBackgroundResponse, ClosingSessions,
+    DetachComposeRequest, DetachComposeResponse, FileSearchRequest, FileSearchResponse, ForkSource,
     SessionRegistry, skill_catalog, terminal_auth_method_specs,
 };
+
+// The SDK drops cursorId unless its experimental cursor feature is enabled.
+// Keep it on the wire so unsupported fork points never become whole forks.
+#[derive(
+    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
+)]
+#[request(method = "session/fork", response = wire::ForkSessionResponse)]
+struct ForkRequest {
+    #[serde(rename = "cursorId", default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<Value>,
+    #[serde(flatten)]
+    request: wire::ForkSessionRequest,
+}
 
 /// Adds or updates client-owned servers without removing omitted registrations.
 #[derive(
@@ -809,6 +822,7 @@ struct SessionSetup {
 }
 
 struct Server {
+    closing: ClosingSessions,
     // Connection-local negotiated snapshot; only initialize writes it.
     form_elicitation: AtomicBool,
     runtime: Arc<Runtime>,
@@ -842,6 +856,7 @@ impl Server {
             runtime,
             integration: Arc::new(AcpIntegration::default()),
             registry,
+            closing: ClosingSessions::default(),
             sessions: Mutex::new(HashMap::new()),
             catalog_pages: crate::protocols::acp::session_pagination::CatalogPages::default(),
             file_search: Arc::new(Mutex::new(None)),
@@ -1190,14 +1205,12 @@ impl Server {
                     .map_err(|_| {
                         AcpRuntimeError::SessionNotFound(request.session_id.to_string())
                     })?;
-                rx.await.map_err(|_| {
+                ForkSource::Live(rx.await.map_err(|_| {
                     AcpRuntimeError::SessionNotFound(request.session_id.to_string())
-                })??
+                })??)
             }
             Err(AcpRuntimeError::SessionNotFound(id)) => {
-                self.runtime
-                    .persisted_fork(&request.cwd.0, id, parent_context)
-                    .await?
+                self.closing.detached_source(id, parent_context)?
             }
             Err(error) => return Err(error),
         };
@@ -1234,7 +1247,7 @@ impl Server {
         setup: SessionSetup,
         connection: V2ConnectionTo<Client>,
         mut claim: crate::runtime::SessionClaim,
-        forked: Option<AcpForkState>,
+        forked: Option<ForkSource>,
         commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
     ) -> Result<AttachedSession<C>, AcpRuntimeError> {
         let SessionSetup {
@@ -1245,6 +1258,11 @@ impl Server {
             replay_cursor,
         } = setup;
         let runtime = self.runtime.for_workspace(&cwd).await?;
+        // Resolve the workspace once for both the source and destination.
+        let forked = match forked {
+            Some(source) => Some(source.resolve(&runtime).await?),
+            None => None,
+        };
         let cwd = runtime.root().to_path_buf();
         let additional_directories = runtime.additional_directories(&additional_directories)?;
         // Reject exhaustion before admission or any binding, driver, or actor effects.
@@ -1673,6 +1691,7 @@ impl Server {
         session_id: wire::SessionId,
         delete: bool,
     ) -> Result<(), AcpRuntimeError> {
+        let closing = self.closing.begin(session_id.to_string())?;
         let owned = {
             let mut sessions = self
                 .sessions
@@ -1703,6 +1722,7 @@ impl Server {
         // cleanup or durable deletion. No map guard crosses an await.
         let workspace_pinned = owned.is_some();
         tokio::spawn(async move {
+            let _closing = closing;
             let root = if let Some((session, close)) = owned {
                 let root = session.cwd.clone();
                 let result = close().await;
@@ -3481,7 +3501,14 @@ pub(crate) fn component(
         .on_receive_request(
             {
                 let state = Arc::clone(&state);
-                async move |request: wire::ForkSessionRequest, responder, cx| {
+                async move |request: ForkRequest, responder, cx| {
+                    if request.cursor.is_some() {
+                        return responder.respond_with_result(Err(
+                            agent_client_protocol::Error::invalid_params()
+                                .data("unsupported fork cursor"),
+                        ));
+                    }
+                    let request = request.request;
                     let state = Arc::clone(&state);
                     let connection = cx.clone();
                     cx.spawn(async move {
@@ -7420,6 +7447,12 @@ mod tests {
                 });
                 accepted_rx.await.unwrap();
                 assert!(server.sessions.lock().unwrap().is_empty());
+                assert!(matches!(
+                    server
+                        .closing
+                        .detached_source("overlapping-close".into(), None),
+                    Err(AcpRuntimeError::SessionNotFound(_))
+                ));
                 if cancel_request {
                     request.abort();
                 }
@@ -7432,6 +7465,12 @@ mod tests {
                 }
                 acknowledge.send(()).unwrap();
                 acknowledged_rx.await.unwrap();
+                assert!(
+                    server
+                        .closing
+                        .detached_source("overlapping-close".into(), None)
+                        .is_err()
+                );
                 // An acknowledgement (including failure) is not actor exit.
                 if !reset_after_exit {
                     assert!(futures_util::poll!(reset.as_mut()).is_pending());
@@ -7470,6 +7509,12 @@ mod tests {
                 if cancel_request {
                     assert!(response.unwrap_err().is_cancelled());
                 } else {
+                    assert!(
+                        server
+                            .closing
+                            .detached_source("overlapping-close".into(), None)
+                            .is_ok()
+                    );
                     let response = response.unwrap();
                     assert_eq!(response.is_ok(), outcome == "ok");
                     if outcome == "checkpoint" {
@@ -8104,6 +8149,16 @@ mod tests {
                     .block_task()
                     .await?;
                 assert!(initialized.capabilities.session.unwrap().fork.is_some());
+                let invalid = cx
+                    .send_request(ForkRequest {
+                        cursor: Some(json!("unknown")),
+                        request: wire::ForkSessionRequest::new(source.clone(), workspace.clone()),
+                    })
+                    .block_task()
+                    .await
+                    .unwrap_err();
+                assert_eq!(invalid.code, wire::Error::invalid_params().code);
+                assert_eq!(crate::session::catalog(&workspace).unwrap().len(), 1);
                 let missing = cx
                     .send_request(wire::ForkSessionRequest::new("missing", workspace.clone()))
                     .block_task()

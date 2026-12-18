@@ -400,7 +400,7 @@ impl SelectableAdapter {
         persist_initial: bool,
     ) -> Result<Self, String> {
         if persist_initial {
-            observer.set_execution_modes(self.execution_modes()?)?;
+            observer.set_execution_modes(self.selection_snapshot()?.saved_modes)?;
             observer.set_reasoning_effort(self.reasoning_effort()?)?;
             observer.set_model(&self.selection()?.id())?;
         }

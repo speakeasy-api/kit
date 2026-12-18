@@ -2463,11 +2463,10 @@ impl Runtime {
 
     pub(crate) async fn persisted_fork(
         &self,
-        cwd: &Path,
         source_session_id: String,
         parent_context: Option<(String, String)>,
     ) -> Result<AcpForkState, AcpRuntimeError> {
-        let root = Self::workspace_root(cwd)?;
+        let root = self.root.clone();
         let id = source_session_id.clone();
         let source = tokio::task::spawn_blocking(move || crate::session::fork_snapshot(&root, &id))
             .await
@@ -2478,9 +2477,7 @@ impl Runtime {
             source_session_id,
             transcript: source.items,
             model: ForkModel::Saved(source.model, source.reasoning_effort),
-            execution_modes: self
-                .mode_overrides
-                .apply(source.execution_modes.unwrap_or(self.mode_defaults)),
+            execution_modes: source.execution_modes.unwrap_or(self.mode_defaults),
             parent_context,
         })
     }
@@ -2646,7 +2643,11 @@ impl Runtime {
         .and_then(|adapter| {
             if !hook_child {
                 if let Some(modes) = fork_modes {
-                    adapter.select_execution_modes(modes)?;
+                    if had_selected {
+                        adapter.select_execution_modes(modes)?;
+                    } else {
+                        adapter.restore_execution_modes(modes, self.mode_overrides)?;
+                    }
                 } else {
                     self.configure_session_modes(&adapter, opened.execution_modes, request.resume)?;
                 }

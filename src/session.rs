@@ -330,9 +330,7 @@ struct CreatedTranscript {
     path: Option<PathBuf>,
     cleanup: Option<Fs>,
     keep: bool,
-    // Held through rollback (including PreparedCreation::drop), independently
-    // of the writer lease, which remains held after successful publication.
-    _creating: Option<SessionLock>,
+    provisional: bool,
 }
 
 /// Exclusive ownership of a validated, not-yet-published creation. No writer
@@ -365,7 +363,7 @@ impl CreatedTranscript {
             filesystem,
             cleanup,
             keep: false,
-            _creating: None,
+            provisional: false,
         }
     }
 
@@ -374,18 +372,60 @@ impl CreatedTranscript {
     }
 }
 
+// Even the strict filesystem can queue capacity failures. A marker must be
+// visible to other processes before any provisional bytes reach disk.
+fn mark_creation(strict: &Fs, path: &Path) -> io::Result<()> {
+    let marker = path.with_extension("creating");
+    if !strict.try_exists(&marker)? {
+        strict.write(&marker, b"")?;
+    }
+    strict.require_disk(&marker)
+}
+
+fn clear_creation_marker(strict: &Fs, path: &Path) -> Result<(), String> {
+    let marker = path.with_extension("creating");
+    let remove = || -> io::Result<()> {
+        match strict.remove_file(&marker) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        strict.require_disk(&marker)
+    };
+    remove().map_err(|error| format!("could not remove {}: {error}", marker.display()))
+}
+
 impl Drop for CreatedTranscript {
     fn drop(&mut self) {
-        if !self.keep
-            && let Some(path) = &self.path
-            && self.filesystem.remove_file(path).is_err()
-            && self.filesystem.abandon_best_effort().is_ok()
-            && let Some(cleanup) = &self.cleanup
+        let Some(path) = &self.path else { return };
+        if !self.keep {
+            let deletion = if self.filesystem.remove_file(path).is_ok() {
+                &self.filesystem
+            } else {
+                // Rejected cleanup may leave writes queued. Fence replay before
+                // strict lease-guarded deletion; poison prevents abandonment.
+                let Some(cleanup) = &self.cleanup else { return };
+                if self.filesystem.abandon_best_effort().is_err()
+                    || cleanup.remove_file(path).is_err()
+                {
+                    return;
+                }
+                cleanup
+            };
+            // Leave the marker for recovery if unlink (including its parent
+            // sync) is still queued. Acceptance alone cannot authorize forks.
+            if self.provisional && deletion.require_disk(path).is_err() {
+                return;
+            }
+        }
+        if self.provisional
+            && let Some(strict) = &self.cleanup
         {
-            // Any rejected unlink can leave creation queued, even while the
-            // domain is Buffered. Fence replay before strict lease-guarded
-            // deletion. Poison prevents abandonment and is never inspected.
-            let _ = cleanup.remove_file(path);
+            // Response submission cannot be undone. Retry transient failures;
+            // a later successful open must reclaim any remaining marker.
+            if clear_creation_marker(strict, path).is_err() {
+                let _ = clear_creation_marker(strict, path);
+            }
         }
     }
 }
@@ -598,6 +638,9 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         // Acceptance is not durability. Retain all leases through replay and
         // parent-directory synchronization before touching the next history.
         finish_delete_recovery(&guarded)?;
+        if *path == &unique[0] {
+            clear_creation_marker(&lock.strict_filesystem()?, path)?;
+        }
     }
     Ok(())
 }
@@ -663,7 +706,7 @@ pub(crate) fn fork_snapshot(root: &Path, id: &str) -> Result<Option<ForkSnapshot
         Ok(())
     };
     check_publication()?;
-    let Some(mut source) = select_authority_with(filesystem, &directory, &root, id, false, false)?
+    let Some(mut source) = select_authority_with(filesystem, &directory, &root, id, false, true)?
     else {
         return Ok(None);
     };
@@ -1115,39 +1158,37 @@ fn open_with_initial_timestamps_in(
     }
     // An ACP source can be discovered by a different process before the
     // response is submitted. Mark provisional creations before the first byte.
-    let creating = (!resume && !initial_options.commit_creation)
-        .then(|| SessionLock::acquire(path.with_extension("creating"), true))
-        .transpose()?;
-    let file = match options.open_in(&filesystem, &path) {
-        Ok(file) => Some(file),
-        Err(error)
-            if error.kind() == io::ErrorKind::AlreadyExists
-                || resume && error.kind() == io::ErrorKind::NotFound =>
-        {
-            return Err(format!("could not open {}: {error}", path.display()));
-        }
-        Err(_) => {
-            lock.check().map_err(|error| error.to_string())?;
-            let _ = filesystem.abandon_best_effort();
-            None
-        }
-    };
-    let created = if !resume {
-        let cleanup = fs::global()
-            .guarded(&lock.lease)
-            .map_err(|error| format!("session lock was lost: {error}"))?;
-        let mut creation = CreatedTranscript::new(
-            // The path was absent under our real lease. An unsuccessful open
-            // can still publish a native file before returning its error.
-            Some(path.clone()),
-            filesystem.clone(),
-            Some(cleanup),
-        );
-        creation._creating = creating;
-        Some(creation)
-    } else {
+    let provisional = !resume && !initial_options.commit_creation;
+    let strict = lock.strict_filesystem()?;
+    let marked = !provisional || mark_creation(&strict, &path).is_ok();
+    let file = if !marked {
+        // Keep the in-memory session, but never open an unmarked transcript.
+        lock.check().map_err(|error| error.to_string())?;
+        let _ = clear_creation_marker(&strict, &path);
         None
+    } else {
+        match options.open_in(&filesystem, &path) {
+            Ok(file) => Some(file),
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    || resume && error.kind() == io::ErrorKind::NotFound =>
+            {
+                return Err(format!("could not open {}: {error}", path.display()));
+            }
+            Err(_) => {
+                lock.check().map_err(|error| error.to_string())?;
+                let _ = filesystem.abandon_best_effort();
+                None
+            }
+        }
     };
+    let created = (!resume).then(|| {
+        // Even an unsuccessful transcript open can publish a native file.
+        let mut creation =
+            CreatedTranscript::new(marked.then(|| path.clone()), filesystem, Some(strict));
+        creation.provisional = provisional;
+        creation
+    });
     let writer = Writer {
         session_id: session_id.into(),
         generation,
@@ -1209,14 +1250,8 @@ fn finish_open(
         writer.append(&item)?;
     }
     if initial_options.commit_creation {
-        // A crash can leave a marker alongside a recoverable transcript.
-        // Only a successful open under the writer lease may reclaim it.
-        let pending = writer.path.with_extension("creating");
-        let _recovered = fs::global()
-            .try_exists(&pending)
-            .map_err(|e| e.to_string())?
-            .then(|| SessionLock::acquire(pending, true))
-            .transpose()?;
+        // Confirm reclamation under the writer lease, including after a crash.
+        clear_creation_marker(&writer.lock.strict_filesystem()?, &writer.path)?;
         writer.commit_creation()?;
     }
     Ok(OpenSession {
@@ -1837,11 +1872,24 @@ impl Writer {
                 Ok(file)
             })
             .map_err(|error| format!("could not read open session transcript: {error}"))?;
+        let filesystem = self.lock.filesystem()?;
+        if let Some(created) = &mut self.created {
+            // Directory loss also invalidates the old guarded cleanup handles.
+            let strict = self.lock.strict_filesystem()?;
+            if strict.try_exists(&self.path).map_err(|e| e.to_string())? {
+                return Err("session transcript already exists during reconstruction".into());
+            }
+            if created.provisional {
+                mark_creation(&strict, &self.path).map_err(|e| e.to_string())?;
+            }
+            created.filesystem = filesystem.clone();
+            created.cleanup = Some(strict);
+        }
         let mut file = OpenOptions::new()
             .read(true)
             .append(true)
             .create_new(true)
-            .open_in(&self.lock.filesystem()?, &self.path)
+            .open_in(&filesystem, &self.path)
             .map_err(|error| format!("could not reconstruct {}: {error}", self.path.display()))?;
         // The caller retires persistence on any error, including failed cleanup,
         // rather than mistaking a partial reconstruction for complete history.
@@ -1893,6 +1941,12 @@ impl SessionLock {
                 }
             })?;
         Ok(Self { path, lease })
+    }
+
+    fn strict_filesystem(&self) -> Result<Fs, String> {
+        fs::global()
+            .guarded(&self.lease)
+            .map_err(|error| format!("session lock was lost: {error}"))
     }
 
     fn filesystem(&self) -> Result<Fs, String> {
@@ -4666,7 +4720,10 @@ mod tests {
         );
         let metadata = metadata_path(&scoped_directory(temp.path()), "delete-me");
         fs::write(&metadata, b"{\"display_name\":\"old name\"}").unwrap();
+        let pending = transcript_path(temp.path(), "delete-me").with_extension("creating");
+        std::fs::write(&pending, b"").unwrap();
         delete_in(&project, &directory, "delete-me").unwrap();
+        assert!(!pending.exists());
         assert!(load(temp.path(), "delete-me").is_err());
         assert!(
             catalog_for_workspace(&project, &directory)
@@ -8736,6 +8793,10 @@ mod tests {
             })))
             .is_ok()
         );
+        // Start with a durable marker so the fault hits transcript creation.
+        let marker = transcript_path(root.path(), "abc").with_extension("creating");
+        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+        std::fs::write(marker, b"").unwrap();
         let opened = open_with_initial_timestamps_in(
             &project_root(root.path()),
             &session_directory(root.path()),
@@ -9266,6 +9327,118 @@ mod tests {
     }
 
     #[test]
+    fn fork_snapshot_ignores_only_incomplete_last_records() {
+        let root = tempfile::tempdir().unwrap();
+        let id = new_id();
+        let source = super::open(
+            root.path(),
+            &id,
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "saved")],
+        )
+        .unwrap();
+        let path = source.observer.0.lock().unwrap().path.clone();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{");
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            super::fork_snapshot(root.path(), &id)
+                .unwrap()
+                .unwrap()
+                .items,
+            source.transcript
+        );
+        bytes.push(b'\n');
+        std::fs::write(&path, bytes).unwrap();
+        assert!(super::fork_snapshot(root.path(), &id).is_err());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn provisional_reconstruction_restores_marker_and_rollback_authority() {
+        let root = tempfile::tempdir().unwrap();
+        let id = new_id();
+        let source = super::open_uncommitted(
+            root.path(),
+            &id,
+            false,
+            vec![Item::text(ItemKind::User, "saved")],
+        )
+        .unwrap();
+        let path = source.observer.0.lock().unwrap().path.clone();
+        let marker = path.with_extension("creating");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        let prepared = source.observer.prepare_creation().unwrap();
+        assert!(path.exists() && marker.exists());
+        assert!(super::fork_snapshot(root.path(), &id).is_err());
+        drop(prepared);
+        assert!(!path.exists() && !marker.exists());
+    }
+
+    #[test]
+    fn buffered_rollback_keeps_marker_until_recovery() {
+        if isolated_process("buffered_rollback_keeps_marker_until_recovery") {
+            return;
+        }
+        let failure = Arc::new(AtomicU64::new(0));
+        assert!(
+            fs::initialize_global(Fs::new(Arc::new(TranscriptOpenFaults {
+                deny_transcript_read: false,
+                write_failure: failure.clone(),
+            })))
+            .is_ok()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let id = new_id();
+        let source = super::open_uncommitted(
+            root.path(),
+            &id,
+            false,
+            vec![Item::text(ItemKind::User, "saved")],
+        )
+        .unwrap();
+        let path = source.observer.0.lock().unwrap().path.clone();
+        let marker = path.with_extension("creating");
+        let prepared = source.observer.prepare_creation().unwrap();
+        failure.store(4, Ordering::SeqCst);
+        drop(prepared);
+        assert!(path.exists() && marker.exists());
+        assert!(super::fork_snapshot(root.path(), &id).is_err());
+        failure.store(0, Ordering::SeqCst);
+        fs::best_effort_global().require_disk(&path).unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn marker_creation_failure_keeps_only_in_memory_history() {
+        if isolated_process("marker_creation_failure_keeps_only_in_memory_history") {
+            return;
+        }
+        assert!(
+            fs::initialize_global(Fs::new(Arc::new(TranscriptOpenFaults {
+                deny_transcript_read: false,
+                write_failure: Arc::new(AtomicU64::new(1)),
+            })))
+            .is_ok()
+        );
+        let root = tempfile::tempdir().unwrap();
+        let id = new_id();
+        let source = super::open_uncommitted(
+            root.path(),
+            &id,
+            false,
+            vec![Item::text(ItemKind::User, "saved")],
+        )
+        .unwrap();
+        assert_eq!(source.transcript.len(), 1);
+        source.observer.prepare_creation().unwrap().commit();
+        assert!(!source.observer.0.lock().unwrap().path.exists());
+    }
+
+    #[test]
     fn fork_snapshot_recovers_after_resuming_an_abandoned_creation() {
         let root = tempfile::tempdir().unwrap();
         let id = new_id();
@@ -9285,9 +9458,14 @@ mod tests {
             .path
             .with_extension("creating");
         drop(source);
+        // A marker that cannot be unlinked must not yield a successful reopen.
+        std::fs::create_dir(&pending).unwrap();
+        assert!(super::open(root.path(), &id, true, false, vec![]).is_err());
+        std::fs::remove_dir(&pending).unwrap();
         std::fs::write(&pending, b"").unwrap();
         assert!(super::fork_snapshot(root.path(), &id).is_err());
         let resumed = super::open(root.path(), &id, true, false, vec![]).unwrap();
+        assert!(!pending.exists());
         assert_eq!(
             super::fork_snapshot(root.path(), &id)
                 .unwrap()

@@ -1533,7 +1533,73 @@ impl Drop for SessionPublicationRollback<'_> {
     }
 }
 
+enum ForkSource {
+    Live(AcpForkState),
+    Saved {
+        id: String,
+        parent_context: Option<(String, String)>,
+    },
+}
+
+impl ForkSource {
+    async fn resolve(self, runtime: &Runtime) -> Result<AcpForkState, AcpRuntimeError> {
+        match self {
+            Self::Live(state) => Ok(state),
+            Self::Saved { id, parent_context } => runtime.persisted_fork(id, parent_context).await,
+        }
+    }
+}
+
+// Close removes the local route before waiting for the actor. Reserve its ID
+// first and transfer the reservation to the cancellation-independent cleanup.
+#[derive(Clone, Default)]
+struct ClosingSessions(Arc<Mutex<std::collections::HashSet<String>>>);
+
+struct ClosingSession {
+    sessions: ClosingSessions,
+    id: String,
+}
+
+impl ClosingSessions {
+    fn begin(&self, id: String) -> Result<ClosingSession, AcpRuntimeError> {
+        let mut ids = self.0.lock().map_err(|_| AcpRuntimeError::ClientClosed)?;
+        if !ids.insert(id.clone()) {
+            return Err(AcpRuntimeError::SessionNotFound(id));
+        }
+        Ok(ClosingSession {
+            sessions: self.clone(),
+            id,
+        })
+    }
+
+    fn detached_source(
+        &self,
+        id: String,
+        parent_context: Option<(String, String)>,
+    ) -> Result<ForkSource, AcpRuntimeError> {
+        if self
+            .0
+            .lock()
+            .map_err(|_| AcpRuntimeError::ClientClosed)?
+            .contains(&id)
+        {
+            return Err(AcpRuntimeError::SessionNotFound(id));
+        }
+        Ok(ForkSource::Saved { id, parent_context })
+    }
+}
+
+impl Drop for ClosingSession {
+    fn drop(&mut self) {
+        // Poison isolates this connection: subsequent admissions fail closed.
+        if let Ok(mut ids) = self.sessions.0.lock() {
+            ids.remove(&self.id);
+        }
+    }
+}
+
 struct Server {
+    closing: ClosingSessions,
     // Connection-local snapshot. Only initialize writes; a new connection starts disabled.
     subagent_updates: AtomicBool,
     notices_supported: AtomicBool,
@@ -1570,6 +1636,7 @@ impl Server {
             runtime,
             integration: Arc::new(integration),
             registry,
+            closing: ClosingSessions::default(),
             sessions: Mutex::new(HashMap::new()),
             catalog_pages: session_pagination::CatalogPages::default(),
             file_search: Arc::new(Mutex::new(None)),
@@ -1858,14 +1925,12 @@ impl Server {
                     .map_err(|_| {
                         AcpRuntimeError::SessionNotFound(request.session_id.to_string())
                     })?;
-                rx.await.map_err(|_| {
+                ForkSource::Live(rx.await.map_err(|_| {
                     AcpRuntimeError::SessionNotFound(request.session_id.to_string())
-                })??
+                })??)
             }
             Err(AcpRuntimeError::SessionNotFound(id)) => {
-                self.runtime
-                    .persisted_fork(&request.cwd, id, parent_context)
-                    .await?
+                self.closing.detached_source(id, parent_context)?
             }
             Err(error) => return Err(error),
         };
@@ -1897,7 +1962,7 @@ impl Server {
         setup: SessionSetup,
         connection: ConnectionTo<Client>,
         mut claim: crate::runtime::SessionClaim,
-        forked: Option<AcpForkState>,
+        forked: Option<ForkSource>,
         commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
     ) -> Result<AttachedSession<C>, AcpRuntimeError> {
         let SessionSetup {
@@ -1911,6 +1976,11 @@ impl Server {
         serde_json::to_value(&additional_directories)
             .map_err(|error| AcpRuntimeError::Sdk(error.to_string()))?;
         let runtime = self.runtime.for_workspace(&cwd).await?;
+        // Resolve the workspace once for both the source and destination.
+        let forked = match forked {
+            Some(source) => Some(source.resolve(&runtime).await?),
+            None => None,
+        };
         let cwd = runtime.root().to_path_buf();
         let cwd_metadata =
             serde_json::to_value(&cwd).map_err(|error| AcpRuntimeError::Sdk(error.to_string()))?;
@@ -2255,6 +2325,7 @@ impl Server {
         session_id: agentkit_acp::SessionId,
         delete: bool,
     ) -> Result<(), AcpRuntimeError> {
+        let closing = self.closing.begin(session_id.to_string())?;
         let owned = {
             let mut sessions = self
                 .sessions
@@ -2282,6 +2353,7 @@ impl Server {
         // cleanup or durable deletion. No map guard crosses an await.
         let workspace_pinned = owned.is_some();
         tokio::spawn(async move {
+            let _closing = closing;
             let root = if let Some((session, close)) = owned {
                 let root = session.cwd.clone();
                 let _ = integration.interrupt_session(&session_id);
@@ -5689,6 +5761,12 @@ pub(super) mod tests {
                 });
                 accepted_rx.await.unwrap();
                 assert!(server.sessions.lock().unwrap().is_empty());
+                assert!(matches!(
+                    server
+                        .closing
+                        .detached_source("overlapping-close".into(), None),
+                    Err(AcpRuntimeError::SessionNotFound(_))
+                ));
                 if cancel_request {
                     request.abort();
                 }
@@ -5701,6 +5779,12 @@ pub(super) mod tests {
                 }
                 acknowledge.send(()).unwrap();
                 acknowledged_rx.await.unwrap();
+                assert!(
+                    server
+                        .closing
+                        .detached_source("overlapping-close".into(), None)
+                        .is_err()
+                );
                 // An acknowledgement (including failure) is not actor exit.
                 if !reset_after_exit {
                     assert!(futures_util::poll!(reset.as_mut()).is_pending());
@@ -5739,6 +5823,12 @@ pub(super) mod tests {
                 if cancel_request {
                     assert!(response.unwrap_err().is_cancelled());
                 } else {
+                    assert!(
+                        server
+                            .closing
+                            .detached_source("overlapping-close".into(), None)
+                            .is_ok()
+                    );
                     let response = response.unwrap();
                     assert_eq!(response.is_ok(), outcome == "ok");
                     if outcome == "checkpoint" {
