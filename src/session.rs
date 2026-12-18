@@ -262,6 +262,7 @@ fn remove_disposable_index(directory: &Path, target: &Path) {
 
 fn store_workspace_catalog_index(
     directory: &Path,
+    global_directory: &Path,
     root: &Path,
     mut entries: BTreeMap<String, WorkspaceCatalogRecord>,
 ) {
@@ -269,12 +270,23 @@ fn store_workspace_catalog_index(
         return;
     };
     let target = workspace_catalog_index_path(directory);
-    // Drop any entry whose transcript was concurrently deleted while this scan
-    // ran, so an in-flight scan can never restore deleted prompt excerpts.
+    // Drop any entry whose transcript candidate (scoped, global, or legacy) was
+    // concurrently deleted while this scan ran, so an in-flight scan can never
+    // restore deleted prompt excerpts.
     entries.retain(|id, record| {
-        if record.fingerprint.candidates[0].is_some()
-            && std::fs::symlink_metadata(transcript_path(directory, id)).is_err()
+        let [scoped, global, legacy] = &record.fingerprint.candidates;
+        if scoped.is_none() && global.is_none() && legacy.is_none() {
+            return false;
+        }
+        if scoped.is_some() && std::fs::symlink_metadata(transcript_path(directory, id)).is_err() {
+            return false;
+        }
+        if global.is_some()
+            && std::fs::symlink_metadata(transcript_path(global_directory, id)).is_err()
         {
+            return false;
+        }
+        if legacy.is_some() && std::fs::symlink_metadata(legacy_transcript(root, id)).is_err() {
             return false;
         }
         true
@@ -1391,6 +1403,10 @@ fn open_with_initial_timestamps_in(
         execution_modes,
         model,
     };
+    let mut finish_options = initial_options;
+    if !resume {
+        finish_options.initial_settings = None;
+    }
     finish_open(
         writer,
         transcript,
@@ -1398,7 +1414,7 @@ fn open_with_initial_timestamps_in(
         remaining_initial,
         resume,
         stored_workspace.is_none(),
-        initial_options,
+        finish_options,
     )
 }
 
@@ -3332,7 +3348,7 @@ fn catalog_for_workspace_with(
                 next_entries.insert(id, record);
             }
             if !had_workspace_index || pruned || updated {
-                store_workspace_catalog_index(&directory, &root, next_entries);
+                store_workspace_catalog_index(&directory, global_directory, &root, next_entries);
             }
         }
     }

@@ -1093,19 +1093,29 @@ fn open_generation_lock_file(lock_path: &Path) -> io::Result<std::fs::File> {
 }
 
 fn acquire_generation_shared_lock(lock_path: &Path) -> Result<std::fs::File, String> {
-    let file = open_generation_lock_file(lock_path).map_err(|error| {
-        format!(
-            "could not open plugin generation lock {}: {error}",
-            lock_path.display()
-        )
-    })?;
-    file.lock_shared().map_err(|error| {
-        format!(
-            "could not acquire shared plugin generation lock {}: {error}",
-            lock_path.display()
-        )
-    })?;
-    Ok(file)
+    for _ in 0..8 {
+        let file = open_generation_lock_file(lock_path).map_err(|error| {
+            format!(
+                "could not open plugin generation lock {}: {error}",
+                lock_path.display()
+            )
+        })?;
+        file.lock_shared().map_err(|error| {
+            format!(
+                "could not acquire shared plugin generation lock {}: {error}",
+                lock_path.display()
+            )
+        })?;
+        if let (Ok(opened), Ok(current)) = (file.metadata(), std::fs::symlink_metadata(lock_path))
+            && same_std_file(&opened, &current)
+        {
+            return Ok(file);
+        }
+    }
+    Err(format!(
+        "plugin generation lock {} changed during acquisition",
+        lock_path.display()
+    ))
 }
 
 fn try_acquire_generation_exclusive_lock(lock_path: &Path) -> Option<std::fs::File> {
@@ -1215,7 +1225,6 @@ fn cleanup_runtime_skill_generations(root: &Path, current: &ResolvedPlugins) {
             };
             make_tree_writable(&path);
             let _ = std::fs::remove_dir_all(&path);
-            let _ = std::fs::remove_file(&lock_path);
         }
     }
 }
