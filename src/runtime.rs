@@ -564,9 +564,13 @@ pub(crate) struct AcpForkState {
     pub execution_modes: crate::ExecutionModes,
     pub source_session_id: String,
     pub transcript: Vec<Item>,
-    pub selection: ModelSelection,
-    pub reasoning_effort: Option<ReasoningEffort>,
+    pub model: ForkModel,
     pub parent_context: Option<(String, String)>,
+}
+
+pub(crate) enum ForkModel {
+    Live(ModelSelection, Option<ReasoningEffort>),
+    Saved(Option<String>, Option<Option<ReasoningEffort>>),
 }
 
 pub(crate) struct AcpDriverContext<I = AcpIntegration> {
@@ -1150,12 +1154,8 @@ impl Runtime {
         Ok(Arc::new(runtime))
     }
 
-    async fn restored_model(
-        &self,
-        opened: &crate::session::OpenSession,
-    ) -> Result<RestoredModel, String> {
+    async fn restored_model(&self, recorded: Option<&str>) -> Result<RestoredModel, String> {
         let configured = ModelSelection::new(self.provider, self.model.clone());
-        let recorded = opened.model.as_deref();
         let (selection, fallback) = match recorded {
             Some(recorded) if !self.model_override && recorded != configured.id() => {
                 match ModelSelection::from_id(recorded) {
@@ -2075,7 +2075,7 @@ impl Runtime {
                     error,
                 )
             })?;
-            let restored = self.restored_model(&opened).await?;
+            let restored = self.restored_model(opened.model.as_deref()).await?;
             let reasoning_effort =
                 restored.effort(opened.reasoning_effort, self.adapter.reasoning_effort()?);
             let selection = restored.selection;
@@ -2461,6 +2461,30 @@ impl Runtime {
         })
     }
 
+    pub(crate) async fn persisted_fork(
+        &self,
+        cwd: &Path,
+        source_session_id: String,
+        parent_context: Option<(String, String)>,
+    ) -> Result<AcpForkState, AcpRuntimeError> {
+        let root = Self::workspace_root(cwd)?;
+        let id = source_session_id.clone();
+        let source = tokio::task::spawn_blocking(move || crate::session::fork_snapshot(&root, &id))
+            .await
+            .map_err(|error| AcpRuntimeError::Loop(error.to_string()))?
+            .map_err(AcpRuntimeError::Loop)?
+            .ok_or_else(|| AcpRuntimeError::SessionNotFound(source_session_id.clone()))?;
+        Ok(AcpForkState {
+            source_session_id,
+            transcript: source.items,
+            model: ForkModel::Saved(source.model, source.reasoning_effort),
+            execution_modes: self
+                .mode_overrides
+                .apply(source.execution_modes.unwrap_or(self.mode_defaults)),
+            parent_context,
+        })
+    }
+
     pub(crate) fn claim_session_fork(self: &Arc<Self>) -> Result<SessionClaim, AcpRuntimeError> {
         Ok(SessionClaim {
             runtime: Arc::clone(self),
@@ -2521,10 +2545,10 @@ impl Runtime {
         let session_id = request.id.clone();
         let fork_modes = forked.as_ref().map(|state| state.execution_modes);
         let fork_source = forked.as_ref().map(|state| state.source_session_id.clone());
-        let (forked_transcript, selected, parent_context) = match forked {
+        let (forked_transcript, fork_model, parent_context) = match forked {
             Some(forked) => (
                 Some(forked.transcript),
-                Some((forked.selection, forked.reasoning_effort)),
+                Some(forked.model),
                 forked.parent_context,
             ),
             None => (None, None, None),
@@ -2589,16 +2613,21 @@ impl Runtime {
         }
         // Every ACP route owns its model selection. Changing one session
         // cannot redirect another session served by the same runtime.
+        let (selected, recorded, saved_effort) = match fork_model {
+            Some(ForkModel::Live(selection, effort)) => (Some((selection, effort)), None, None),
+            Some(ForkModel::Saved(model, effort)) => (None, model, effort),
+            None => (None, opened.model.take(), opened.reasoning_effort),
+        };
         let had_selected = selected.is_some();
         let (selection, reasoning_effort, model_fallback, unattributed_usage_applies) =
             match selected {
                 Some((selection, reasoning_effort)) => (selection, reasoning_effort, None, false),
                 None => {
                     let restored = self
-                        .restored_model(&opened)
+                        .restored_model(recorded.as_deref())
                         .await
                         .map_err(AcpRuntimeError::Loop)?;
-                    let effort = restored.effort(opened.reasoning_effort, self.reasoning_effort);
+                    let effort = restored.effort(saved_effort, self.reasoning_effort);
                     (
                         restored.selection,
                         effort,
@@ -2627,8 +2656,7 @@ impl Runtime {
                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
                 .with_repair_inherited_effort(
                     !had_selected
-                        && opened
-                            .reasoning_effort
+                        && saved_effort
                             .flatten()
                             .as_ref()
                             .is_some_and(ReasoningEffort::is_level)

@@ -73,7 +73,9 @@ use crate::{
         ModelGroup, ModelSelection, ProviderKind, ReasoningEffort, SelectableAdapter,
         authentication_method_id,
     },
-    runtime::{AcpDriverContext, AcpForkState, BackgroundJobs, DetachRegistration, Runtime},
+    runtime::{
+        AcpDriverContext, AcpForkState, BackgroundJobs, DetachRegistration, ForkModel, Runtime,
+    },
 };
 
 const ULTRA_CONFIG_ID: &str = "ultra";
@@ -1842,18 +1844,31 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<PreparedFork, AcpRuntimeError> {
         let parent_context = fork_parent_context(request.meta.as_ref());
-        let sender = self.sender(&request.session_id).await?;
-        let (tx, rx) = oneshot::channel();
-        sender
-            .send(Command::Fork {
-                parent_context,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| AcpRuntimeError::SessionNotFound(request.session_id.to_string()))?;
-        let forked = rx
-            .await
-            .map_err(|_| AcpRuntimeError::SessionNotFound(request.session_id.to_string()))??;
+        // Only a missing route permits a disk snapshot. A live actor's admission
+        // rejection or shutdown must never fall back to stale history.
+        let forked = match self.sender(&request.session_id).await {
+            Ok(sender) => {
+                let (tx, rx) = oneshot::channel();
+                sender
+                    .send(Command::Fork {
+                        parent_context,
+                        reply: tx,
+                    })
+                    .await
+                    .map_err(|_| {
+                        AcpRuntimeError::SessionNotFound(request.session_id.to_string())
+                    })?;
+                rx.await.map_err(|_| {
+                    AcpRuntimeError::SessionNotFound(request.session_id.to_string())
+                })??
+            }
+            Err(AcpRuntimeError::SessionNotFound(id)) => {
+                self.runtime
+                    .persisted_fork(&request.cwd, id, parent_context)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
         let claim = self.runtime.claim_session_fork()?;
         let attached = self
             .attach_session(
@@ -2700,12 +2715,12 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                         Ok(AcpForkState {
                             source_session_id: session_id.to_string(),
                             transcript,
-                            selection: adapter.selection().map_err(AcpRuntimeError::Loop)?,
+                            model: ForkModel::Live(
+                                adapter.selection().map_err(AcpRuntimeError::Loop)?,
+                                adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?,
+                            ),
                             execution_modes: adapter
                                 .execution_modes()
-                                .map_err(AcpRuntimeError::Loop)?,
-                            reasoning_effort: adapter
-                                .reasoning_effort()
                                 .map_err(AcpRuntimeError::Loop)?,
                             parent_context,
                         })
@@ -8322,6 +8337,100 @@ pub(super) mod tests {
             .await
             .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_server_forks_persisted_session_without_loading_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().to_path_buf();
+        let parent = crate::session::new_id();
+        // A different ACP process may still own the writer lock.
+        let source = crate::session::open(
+            &workspace,
+            &parent,
+            false,
+            false,
+            vec![
+                Item::text(ItemKind::System, "system"),
+                Item::text(ItemKind::User, "remember me"),
+                Item::text(ItemKind::Assistant, "remembered"),
+            ],
+        )
+        .unwrap();
+
+        let modes = crate::ExecutionModes {
+            ultra: true,
+            persistent: false,
+        };
+        source.observer.set_execution_modes(modes).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let credentials = crate::credentials::CredentialStorage::Memory;
+        crate::provider::store_openrouter_test_credentials(&credentials);
+        let runtime = Runtime::new_with_provider_and_credentials(
+            other.path(),
+            "test-model",
+            crate::ProviderKind::OpenRouter,
+            credentials,
+        )
+        .unwrap();
+        let parent_id = parent.clone();
+        let (client_transport, agent_transport) = Channel::duplex();
+        let server = tokio::spawn(serve_transport(runtime, agent_transport));
+
+        agent_client_protocol::Client
+            .v1()
+            .connect_with(client_transport, async move |connection| {
+                connection
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                connection
+                    .send_request(ForkSessionRequest::new(
+                        crate::session::new_id(),
+                        workspace.clone(),
+                    ))
+                    .block_task()
+                    .await
+                    .expect_err("missing parent must not create a session");
+                connection
+                    .send_request(ForkSessionRequest::new(parent.clone(), other.path().to_path_buf()))
+                    .block_task()
+                    .await
+                    .expect_err("parent must belong to the requested workspace");
+                assert!(crate::session::catalog(other.path()).unwrap().is_empty());
+                assert_eq!(crate::session::catalog(&workspace).unwrap().len(), 1);
+
+                let fork = connection
+                    .send_request(ForkSessionRequest::new(parent.clone(), workspace.clone()))
+                    .block_task()
+                    .await?;
+                let child = fork.session_id.to_string();
+                assert_ne!(child, parent);
+                connection
+                    .send_request(CloseSessionRequest::new(fork.session_id))
+                    .block_task()
+                    .await?;
+                let saved = crate::session::fork_snapshot(&workspace, &child).unwrap().unwrap();
+                assert_eq!(saved.execution_modes, Some(modes));
+                let items = saved.items;
+                for (kind, expected) in [
+                    (ItemKind::User, "remember me"),
+                    (ItemKind::Assistant, "remembered"),
+                ] {
+                    assert!(items.iter().any(|item| {
+                        item.kind == kind
+                            && matches!(item.parts.as_slice(), [Part::Text(text)] if text.text == expected)
+                    }));
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        server.abort();
+        assert_eq!(
+            crate::session::load(root.path(), &parent_id).unwrap(),
+            source.transcript
+        );
     }
 
     #[tokio::test]

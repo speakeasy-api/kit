@@ -38,7 +38,7 @@ use tracing::Instrument as _;
 
 use crate::{
     provider::{ProviderKind, SelectableAdapter, authentication_method_id},
-    runtime::{AcpDriverContext, AcpForkState, BackgroundJobs, Runtime},
+    runtime::{AcpDriverContext, AcpForkState, BackgroundJobs, ForkModel, Runtime},
 };
 
 use super::activity::{ExecutionOrigin, SessionActivity};
@@ -1176,18 +1176,31 @@ impl Server {
         connection: V2ConnectionTo<Client>,
     ) -> Result<PreparedFork, AcpRuntimeError> {
         let parent_context = super::fork_parent_context(request.meta.as_ref());
-        let (sender, _, _) = self.prompt_route(&request.session_id)?;
-        let (tx, rx) = oneshot::channel();
-        sender
-            .send(Command::Fork {
-                parent_context,
-                reply: tx,
-            })
-            .await
-            .map_err(|_| AcpRuntimeError::SessionNotFound(request.session_id.to_string()))?;
-        let forked = rx
-            .await
-            .map_err(|_| AcpRuntimeError::SessionNotFound(request.session_id.to_string()))??;
+        // Only a missing route permits a disk snapshot. A live actor's admission
+        // rejection or shutdown must never fall back to stale history.
+        let forked = match self.prompt_route(&request.session_id) {
+            Ok((sender, _, _)) => {
+                let (tx, rx) = oneshot::channel();
+                sender
+                    .send(Command::Fork {
+                        parent_context,
+                        reply: tx,
+                    })
+                    .await
+                    .map_err(|_| {
+                        AcpRuntimeError::SessionNotFound(request.session_id.to_string())
+                    })?;
+                rx.await.map_err(|_| {
+                    AcpRuntimeError::SessionNotFound(request.session_id.to_string())
+                })??
+            }
+            Err(AcpRuntimeError::SessionNotFound(id)) => {
+                self.runtime
+                    .persisted_fork(&request.cwd.0, id, parent_context)
+                    .await?
+            }
+            Err(error) => return Err(error),
+        };
         let claim = self.runtime.claim_session_fork()?;
         let attached = self
             .attach_session(
@@ -2136,12 +2149,12 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                         Ok(AcpForkState {
                             source_session_id: session_id.to_string(),
                             transcript,
-                            selection: adapter.selection().map_err(AcpRuntimeError::Loop)?,
+                            model: ForkModel::Live(
+                                adapter.selection().map_err(AcpRuntimeError::Loop)?,
+                                adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?,
+                            ),
                             execution_modes: adapter
                                 .execution_modes()
-                                .map_err(AcpRuntimeError::Loop)?,
-                            reasoning_effort: adapter
-                                .reasoning_effort()
                                 .map_err(AcpRuntimeError::Loop)?,
                             parent_context,
                         })
@@ -8153,6 +8166,24 @@ mod tests {
                 assert_eq!(
                     serde_json::to_value(original).unwrap(),
                     serde_json::to_value(forked).unwrap()
+                );
+                // Closing the route leaves a durable source that can still be forked.
+                let detached = cx
+                    .send_request(wire::ForkSessionRequest::new(
+                        source.clone(),
+                        workspace.clone(),
+                    ))
+                    .block_task()
+                    .await?;
+                let detached_id = detached.session_id.to_string();
+                assert_ne!(detached_id, source);
+                assert_ne!(detached_id, child.session_id.to_string());
+                cx.send_request(wire::CloseSessionRequest::new(detached.session_id))
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    crate::session::load(&workspace, &detached_id).unwrap(),
+                    crate::session::load(&workspace, &source).unwrap()
                 );
                 Ok(())
             });

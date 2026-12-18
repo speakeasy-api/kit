@@ -330,6 +330,9 @@ struct CreatedTranscript {
     path: Option<PathBuf>,
     cleanup: Option<Fs>,
     keep: bool,
+    // Held through rollback (including PreparedCreation::drop), independently
+    // of the writer lease, which remains held after successful publication.
+    _creating: Option<SessionLock>,
 }
 
 /// Exclusive ownership of a validated, not-yet-published creation. No writer
@@ -362,6 +365,7 @@ impl CreatedTranscript {
             filesystem,
             cleanup,
             keep: false,
+            _creating: None,
         }
     }
 
@@ -629,6 +633,57 @@ pub(crate) fn load_in(
         .items;
     crate::transcript::repair_unanswered_tool_calls(&mut items);
     Ok(items)
+}
+
+pub(crate) struct ForkSnapshot {
+    pub items: Vec<Item>,
+    pub model: Option<String>,
+    pub reasoning_effort: Option<Option<crate::ReasoningEffort>>,
+    pub execution_modes: Option<crate::ExecutionModes>,
+}
+
+/// Read history and settings from one workspace-bound revision. The source
+/// may still be owned by another ACP server; never open it for writing.
+pub(crate) fn fork_snapshot(root: &Path, id: &str) -> Result<Option<ForkSnapshot>, String> {
+    validate_id(id)?;
+    let directory = default_directory()?;
+    let root = canonical_workspace(root);
+    let scoped = workspace_storage_directory(&directory, &root);
+    let path = transcript_path(&scoped, id);
+    let pending = path.with_extension("creating");
+    let filesystem = fs::best_effort_global();
+    let existed = filesystem.try_exists(&path).map_err(|e| e.to_string())?;
+    let check_publication = || {
+        if fs::global()
+            .try_exists(&pending)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("session creation is awaiting publication".to_string());
+        }
+        Ok(())
+    };
+    check_publication()?;
+    let Some(mut source) = select_authority_with(filesystem, &directory, &root, id, false, false)?
+    else {
+        return Ok(None);
+    };
+    // A creator can start during discovery. Recheck after the read, including
+    // the case where rollback removed the file before releasing the marker.
+    check_publication()?;
+    if (!existed && source.path == path)
+        || !filesystem
+            .try_exists(&source.path)
+            .map_err(|e| e.to_string())?
+    {
+        return Ok(None);
+    }
+    crate::transcript::repair_unanswered_tool_calls(&mut source.items);
+    Ok(Some(ForkSnapshot {
+        items: source.items,
+        model: source.model,
+        reasoning_effort: source.reasoning_effort,
+        execution_modes: source.execution_modes,
+    }))
 }
 
 /// Copies a completed transcript into a new built-in child session.
@@ -1058,6 +1113,11 @@ fn open_with_initial_timestamps_in(
             "session {session_id:?} already exists; use --resume"
         ));
     }
+    // An ACP source can be discovered by a different process before the
+    // response is submitted. Mark provisional creations before the first byte.
+    let creating = (!resume && !initial_options.commit_creation)
+        .then(|| SessionLock::acquire(path.with_extension("creating"), true))
+        .transpose()?;
     let file = match options.open_in(&filesystem, &path) {
         Ok(file) => Some(file),
         Err(error)
@@ -1076,13 +1136,15 @@ fn open_with_initial_timestamps_in(
         let cleanup = fs::global()
             .guarded(&lock.lease)
             .map_err(|error| format!("session lock was lost: {error}"))?;
-        Some(CreatedTranscript::new(
+        let mut creation = CreatedTranscript::new(
             // The path was absent under our real lease. An unsuccessful open
             // can still publish a native file before returning its error.
             Some(path.clone()),
             filesystem.clone(),
             Some(cleanup),
-        ))
+        );
+        creation._creating = creating;
+        Some(creation)
     } else {
         None
     };
@@ -1147,6 +1209,14 @@ fn finish_open(
         writer.append(&item)?;
     }
     if initial_options.commit_creation {
+        // A crash can leave a marker alongside a recoverable transcript.
+        // Only a successful open under the writer lease may reclaim it.
+        let pending = writer.path.with_extension("creating");
+        let _recovered = fs::global()
+            .try_exists(&pending)
+            .map_err(|e| e.to_string())?
+            .then(|| SessionLock::acquire(pending, true))
+            .transpose()?;
         writer.commit_creation()?;
     }
     Ok(OpenSession {
@@ -9193,6 +9263,69 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), original);
         drop(opened);
         assert!(!path.exists(), "failed creation must still roll back");
+    }
+
+    #[test]
+    fn fork_snapshot_recovers_after_resuming_an_abandoned_creation() {
+        let root = tempfile::tempdir().unwrap();
+        let id = new_id();
+        let source = super::open(
+            root.path(),
+            &id,
+            false,
+            false,
+            vec![Item::text(ItemKind::System, "system")],
+        )
+        .unwrap();
+        let pending = source
+            .observer
+            .0
+            .lock()
+            .unwrap()
+            .path
+            .with_extension("creating");
+        drop(source);
+        std::fs::write(&pending, b"").unwrap();
+        assert!(super::fork_snapshot(root.path(), &id).is_err());
+        let resumed = super::open(root.path(), &id, true, false, vec![]).unwrap();
+        assert_eq!(
+            super::fork_snapshot(root.path(), &id)
+                .unwrap()
+                .unwrap()
+                .items,
+            resumed.transcript
+        );
+    }
+
+    #[test]
+    fn fork_snapshot_requires_publication_even_while_the_writer_is_alive() {
+        let root = tempfile::tempdir().unwrap();
+        for commit in [false, true] {
+            let id = new_id();
+            let source = super::open_uncommitted(
+                root.path(),
+                &id,
+                false,
+                vec![Item::text(ItemKind::System, "system")],
+            )
+            .unwrap();
+            assert!(super::fork_snapshot(root.path(), &id).is_err());
+            let prepared = source.observer.prepare_creation().unwrap();
+            assert!(super::fork_snapshot(root.path(), &id).is_err());
+            if commit {
+                prepared.commit();
+                assert_eq!(
+                    super::fork_snapshot(root.path(), &id)
+                        .unwrap()
+                        .unwrap()
+                        .items,
+                    source.transcript
+                );
+            } else {
+                drop(prepared);
+                assert!(super::fork_snapshot(root.path(), &id).unwrap().is_none());
+            }
+        }
     }
 
     #[test]

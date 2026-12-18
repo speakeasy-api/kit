@@ -753,6 +753,32 @@ mod reasoning_effort_persistence {
     }
 
     #[tokio::test]
+    async fn persisted_fork_reports_model_fallback_without_rewriting_the_source() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = runtime(root.path(), None);
+        let (id, parent) = start(&runtime, runtime.claim_session().unwrap(), None).await;
+        drop(parent);
+        let source = crate::session::open(root.path(), &id, true, false, vec![]).unwrap();
+        let unavailable = "retired-provider:model";
+        source.observer.set_model(unavailable).unwrap();
+        let fork = runtime
+            .persisted_fork(root.path(), id.clone(), None)
+            .await
+            .unwrap();
+        let (_, child) = start(&runtime, runtime.claim_session_fork().unwrap(), Some(fork)).await;
+        assert!(child.model_fallback.unwrap().contains(unavailable));
+        assert_eq!(child.adapter.selection().unwrap().model, "test-model");
+        assert_eq!(
+            crate::session::fork_snapshot(root.path(), &id)
+                .unwrap()
+                .unwrap()
+                .model
+                .as_deref(),
+            Some(unavailable)
+        );
+    }
+
+    #[tokio::test]
     async fn fork_effort_is_persisted_and_reset_is_session_local() {
         let root = tempfile::tempdir().unwrap();
         let mut original = runtime(root.path(), Some(ReasoningEffort::Low));
@@ -774,8 +800,10 @@ mod reasoning_effort_persistence {
             execution_modes: parent.adapter.execution_modes().unwrap(),
             source_session_id: parent_id.to_string(),
             transcript: parent.canonical_transcript.clone(),
-            selection: parent.adapter.selection().unwrap(),
-            reasoning_effort: parent.adapter.reasoning_effort().unwrap(),
+            model: crate::runtime::ForkModel::Live(
+                parent.adapter.selection().unwrap(),
+                parent.adapter.reasoning_effort().unwrap(),
+            ),
             parent_context: None,
         };
         let (fork_id, fork) = start(
