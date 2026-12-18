@@ -509,7 +509,11 @@ fn resolve_delete_workspace_in(
     }
     let mut found = Vec::new();
     for root in roots {
+        // A failed delete may leave only the scoped marker. Count it during
+        // routing so a retry cannot silently target a different workspace.
+        let scoped = transcript_path(&workspace_storage_directory(directory, &root), session_id);
         if select_authority_with(filesystem, directory, &root, session_id, false, false)?.is_some()
+            || has_orphaned_creation_marker(&scoped)?
         {
             found.push(root);
         }
@@ -521,6 +525,13 @@ fn resolve_delete_workspace_in(
             "session {session_id:?} is ambiguous across workspaces"
         )),
     }
+}
+
+fn has_orphaned_creation_marker(scoped: &Path) -> Result<bool, String> {
+    let strict = fs::global();
+    let marker = scoped.with_extension("creating");
+    Ok(strict.try_exists(&marker).map_err(|e| e.to_string())?
+        && !strict.try_exists(scoped).map_err(|e| e.to_string())?)
 }
 
 pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Result<(), String> {
@@ -571,13 +582,19 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
             "cannot delete session {session_id:?}: global transcript has no workspace binding"
         ));
     }
-    let authority = select_authority_with(filesystem, directory, &root, session_id, false, false)?
-        .ok_or_else(|| {
-            format!(
-                "session {session_id:?} does not exist in {}",
-                root.display()
-            )
-        })?;
+    let Some(authority) =
+        select_authority_with(filesystem, directory, &root, session_id, false, false)?
+    else {
+        // Recovery above drained queued transcript operations. Recheck under
+        // the scoped writer lease before completing a marker-only deletion.
+        if has_orphaned_creation_marker(&unique[0])? {
+            return clear_creation_marker(&locks[0].strict_filesystem()?, &unique[0]);
+        }
+        return Err(format!(
+            "session {session_id:?} does not exist in {}",
+            root.display()
+        ));
+    };
 
     // Validate every candidate before mutation; preserve foreign global files.
     let mut owned = Vec::new();
@@ -4732,6 +4749,55 @@ mod tests {
         );
         assert!(!metadata.exists());
         assert!(!transcript_path(temp.path(), "delete-me").exists());
+    }
+
+    #[test]
+    fn delete_retry_clears_only_the_orphaned_workspace_marker() {
+        let root = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let id = new_id();
+        let save = |workspace: &Path| {
+            super::open(
+                workspace,
+                &id,
+                false,
+                false,
+                vec![Item::text(ItemKind::User, "history")],
+            )
+            .unwrap()
+        };
+        let source = save(root.path());
+        let path = source.observer.0.lock().unwrap().path.clone();
+        let marker = path.with_extension("creating");
+        drop(source);
+
+        // A directory in place of the marker makes unlink fail after the
+        // transcript has already been removed. Restore a removable marker.
+        std::fs::create_dir(&marker).unwrap();
+        assert!(super::delete_workspace(root.path(), &id).is_err());
+        assert!(!path.exists());
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, b"").unwrap();
+        assert!(super::fork_snapshot(root.path(), &id).is_err());
+        assert!(super::delete_workspace(other.path(), &id).is_err());
+        assert!(marker.exists());
+
+        drop(save(other.path()));
+        assert!(
+            super::delete(root.path(), &id)
+                .unwrap_err()
+                .contains("ambiguous")
+        );
+        super::delete_workspace(root.path(), &id).unwrap();
+        assert!(!marker.exists());
+        assert!(super::fork_snapshot(root.path(), &id).unwrap().is_none());
+        assert!(super::delete_workspace(root.path(), &id).is_err());
+        assert!(super::load(other.path(), &id).is_ok());
+        super::delete_workspace(other.path(), &id).unwrap();
+
+        std::fs::write(&marker, b"").unwrap();
+        super::delete(root.path(), &id).unwrap();
+        assert!(!marker.exists());
     }
 
     #[test]
