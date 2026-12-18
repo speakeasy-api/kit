@@ -213,9 +213,13 @@ impl Hooks {
         let producer = self.injections.producer(&session);
         let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (tx, rx) = tokio::sync::watch::channel(None);
+        let (registered_tx, registered_rx) = tokio::sync::oneshot::channel::<()>();
         let hooks = Arc::clone(self);
         let task_session = session.clone();
         let handle = tokio::spawn(async move {
+            if registered_rx.await.is_err() {
+                return;
+            }
             let result = hooks
                 .dispatch_session_start_with_producer(
                     &task_session,
@@ -239,6 +243,7 @@ impl Hooks {
             .lock()
             .map_err(|_| "hook session start registry is poisoned".to_string())?
             .insert(session.clone(), entry);
+        let _ = registered_tx.send(());
         if let Some(old) = retired {
             old.abort.abort();
         }

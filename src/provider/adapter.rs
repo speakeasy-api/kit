@@ -536,11 +536,7 @@ impl SelectableAdapter {
         )
         .and_then(
             |adapter| match self.inference.get(ProviderKind::OpenAiSubscription) {
-                Some(proxy) => adapter.with_proxy_scoped(
-                    &proxy.endpoint,
-                    proxy.authentication.clone(),
-                    proxy.cache_scope.clone(),
-                ),
+                Some(proxy) => adapter.with_proxy(&proxy.endpoint, proxy.authentication.clone()),
                 None => Ok(adapter),
             },
         )
@@ -1512,11 +1508,7 @@ impl KitAdapter {
             return OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
                 config, effort, catalog,
             )?
-            .with_proxy_scoped(
-                &instance.endpoint,
-                instance.authentication.clone(),
-                instance.cache_scope.clone(),
-            )
+            .with_proxy(&instance.endpoint, instance.authentication.clone())
             .map(Self::OpenAiSubscription);
         }
         let mut config = OpenRouterConfig::new(instance.authentication.clone(), model)

@@ -73,13 +73,13 @@ pub(super) fn cache_key(parts: &[&[u8]]) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-fn now_secs() -> u64 {
+pub(super) fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |duration| duration.as_secs())
 }
 
-fn classify_timestamp(cached_at_secs: u64, now_secs: u64) -> Option<CacheFreshness> {
+pub(super) fn classify_timestamp(cached_at_secs: u64, now_secs: u64) -> Option<CacheFreshness> {
     if cached_at_secs > now_secs.saturating_add(MAX_FUTURE_SKEW_SECS) {
         return None;
     }
@@ -156,22 +156,38 @@ fn read_verified_entry(dir: &Path, key: &str) -> Option<Vec<u8>> {
 }
 
 pub(super) fn load<T: DeserializeOwned>(url: &str, key: &str) -> Option<(T, CacheFreshness)> {
+    load_with_timestamp(url, key).map(|(value, freshness, _)| (value, freshness))
+}
+
+pub(super) fn load_with_timestamp<T: DeserializeOwned>(
+    url: &str,
+    key: &str,
+) -> Option<(T, CacheFreshness, u64)> {
     if is_loopback_url(url) {
         return None;
     }
     let dir = cache_dir()?;
-    load_from_dir(&dir, key, now_secs())
+    load_from_dir_with_timestamp(&dir, key, now_secs())
 }
 
+#[cfg(test)]
 fn load_from_dir<T: DeserializeOwned>(
     dir: &Path,
     key: &str,
     now: u64,
 ) -> Option<(T, CacheFreshness)> {
+    load_from_dir_with_timestamp(dir, key, now).map(|(value, freshness, _)| (value, freshness))
+}
+
+fn load_from_dir_with_timestamp<T: DeserializeOwned>(
+    dir: &Path,
+    key: &str,
+    now: u64,
+) -> Option<(T, CacheFreshness, u64)> {
     let bytes = read_verified_entry(dir, key)?;
     let envelope: Envelope<T> = serde_json::from_slice(&bytes).ok()?;
     let freshness = classify_timestamp(envelope.cached_at_secs, now)?;
-    Some((envelope.value, freshness))
+    Some((envelope.value, freshness, envelope.cached_at_secs))
 }
 
 pub(super) fn store<T: Serialize>(url: &str, key: &str, value: &T) {
