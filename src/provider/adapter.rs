@@ -525,12 +525,11 @@ impl SelectableAdapter {
             .map_err(|_| "session selection lock is poisoned".into())
     }
 
-    async fn discovered_openai_models(&self) -> DiscoveredModels {
-        let config = match SubscriptionConfig::new(OPENAI_FALLBACK[0].to_string()) {
-            Ok(config) => config.with_credential_storage(self.credential_storage.clone()),
-            Err(_) => return DiscoveredModels::default(),
-        };
-        let adapter = match OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
+    fn openai_catalog_adapter(&self) -> Option<OpenAiSubscriptionAdapter> {
+        let config = SubscriptionConfig::new(OPENAI_FALLBACK[0].to_string())
+            .ok()?
+            .with_credential_storage(self.credential_storage.clone());
+        OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
             config,
             None,
             self.openai_model_catalog.clone(),
@@ -540,9 +539,13 @@ impl SelectableAdapter {
                 Some(proxy) => adapter.with_proxy(&proxy.endpoint, proxy.authentication.clone()),
                 None => Ok(adapter),
             },
-        ) {
-            Ok(adapter) => adapter,
-            Err(_) => return DiscoveredModels::default(),
+        )
+        .ok()
+    }
+
+    async fn discovered_openai_models(&self) -> DiscoveredModels {
+        let Some(adapter) = self.openai_catalog_adapter() else {
+            return DiscoveredModels::default();
         };
         adapter
             .model_catalog()
@@ -625,7 +628,33 @@ impl SelectableAdapter {
         }
         match selection.provider {
             ProviderKind::OpenAiSubscription => {
-                listed(&self.discovered_openai_models().await, &selection.model)
+                let Some(adapter) = self.openai_catalog_adapter() else {
+                    return true;
+                };
+                match adapter.model_catalog().await {
+                    Ok(catalog) => {
+                        let discovered = DiscoveredModels {
+                            models: catalog.visible_models().to_vec(),
+                            context_windows: catalog.context_windows().clone(),
+                            hidden_models: catalog.known_models().clone(),
+                        };
+                        if listed(&discovered, &selection.model) {
+                            return true;
+                        }
+                        if catalog.is_from_disk() {
+                            return adapter.model_catalog_live().await.map_or(true, |live| {
+                                let live_discovered = DiscoveredModels {
+                                    models: live.visible_models().to_vec(),
+                                    context_windows: live.context_windows().clone(),
+                                    hidden_models: live.known_models().clone(),
+                                };
+                                listed(&live_discovered, &selection.model)
+                            });
+                        }
+                        false
+                    }
+                    Err(_) => true,
+                }
             }
             ProviderKind::OpenRouter => {
                 let url = match std::env::var_os("OPENROUTER_BASE_URL") {
@@ -633,15 +662,51 @@ impl SelectableAdapter {
                     Some(url) => url.to_str().and_then(|url| catalog_models_url(Some(url))),
                 };
                 match url {
-                    Some(url) => fetch_model_ids(&url)
-                        .await
-                        .map_or(true, |models| listed(&models, &selection.model)),
+                    Some(url) => match fetch_model_ids_with_provenance(&url).await {
+                        Ok((models, from_cache)) => {
+                            if listed(&models, &selection.model) {
+                                true
+                            } else if from_cache {
+                                fetch_model_ids_live(&url).await.map_or(true, |live| {
+                                    let key = super::catalog_cache::cache_key(&[
+                                        b"openrouter",
+                                        url.as_bytes(),
+                                    ]);
+                                    super::catalog_cache::store(&url, &key, &live);
+                                    listed(&live, &selection.model)
+                                })
+                            } else {
+                                false
+                            }
+                        }
+                        Err(_) => true,
+                    },
                     None => true,
                 }
             }
-            ProviderKind::Speakeasy => fetch_model_ids(OPENROUTER_MODELS_URL)
-                .await
-                .map_or(true, |models| listed(&models, &selection.model)),
+            ProviderKind::Speakeasy => {
+                match fetch_model_ids_with_provenance(OPENROUTER_MODELS_URL).await {
+                    Ok((models, from_cache)) => {
+                        if listed(&models, &selection.model) {
+                            true
+                        } else if from_cache {
+                            fetch_model_ids_live(OPENROUTER_MODELS_URL)
+                                .await
+                                .map_or(true, |live| {
+                                    let key = super::catalog_cache::cache_key(&[
+                                        b"openrouter",
+                                        OPENROUTER_MODELS_URL.as_bytes(),
+                                    ]);
+                                    super::catalog_cache::store(OPENROUTER_MODELS_URL, &key, &live);
+                                    listed(&live, &selection.model)
+                                })
+                        } else {
+                            false
+                        }
+                    }
+                    Err(_) => true,
+                }
+            }
             ProviderKind::Anthropic => {
                 let models = discover_anthropic(&self.credential_storage).await;
                 if models.is_empty() || models.iter().any(|model| model.id == selection.model) {
@@ -2780,14 +2845,34 @@ fn anthropic_model_group(
 async fn discover_anthropic(
     storage: &crate::credentials::CredentialStorage,
 ) -> Vec<super::anthropic_catalog::Model> {
-    match super::anthropic_auth::credentials(storage) {
-        Ok(Some(credentials)) => super::anthropic_catalog::discover(
-            super::anthropic_catalog::MODELS_URL,
-            credentials.api_key(),
-        )
-        .await
-        .unwrap_or_default(),
-        _ => Vec::new(),
+    let Ok(Some(credentials)) = super::anthropic_auth::credentials(storage) else {
+        return Vec::new();
+    };
+    let url = super::anthropic_catalog::MODELS_URL;
+    let key = super::catalog_cache::cache_key(&[
+        b"anthropic",
+        url.as_bytes(),
+        credentials.api_key().as_bytes(),
+    ]);
+    if let Some((cached, freshness)) =
+        super::catalog_cache::load::<Vec<super::anthropic_catalog::Model>>(url, &key)
+    {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let api_key = credentials.api_key().to_owned();
+            tokio::spawn(async move {
+                if let Ok(models) = super::anthropic_catalog::discover(url, &api_key).await {
+                    super::catalog_cache::store(url, &key, &models);
+                }
+            });
+        }
+        return cached;
+    }
+    match super::anthropic_catalog::discover(url, credentials.api_key()).await {
+        Ok(models) => {
+            super::catalog_cache::store(url, &key, &models);
+            models
+        }
+        Err(_) => Vec::new(),
     }
 }
 
@@ -2990,14 +3075,34 @@ fn gemini_model_group(
 async fn discover_gemini(
     storage: &crate::credentials::CredentialStorage,
 ) -> Vec<super::gemini_catalog::Model> {
-    match super::gemini_auth::credentials(storage) {
-        Ok(Some(credentials)) => super::gemini_catalog::discover(
-            super::gemini_catalog::MODELS_URL,
-            credentials.api_key(),
-        )
-        .await
-        .unwrap_or_default(),
-        _ => Vec::new(),
+    let Ok(Some(credentials)) = super::gemini_auth::credentials(storage) else {
+        return Vec::new();
+    };
+    let url = super::gemini_catalog::MODELS_URL;
+    let key = super::catalog_cache::cache_key(&[
+        b"gemini",
+        url.as_bytes(),
+        credentials.api_key().as_bytes(),
+    ]);
+    if let Some((cached, freshness)) =
+        super::catalog_cache::load::<Vec<super::gemini_catalog::Model>>(url, &key)
+    {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let api_key = credentials.api_key().to_owned();
+            tokio::spawn(async move {
+                if let Ok(models) = super::gemini_catalog::discover(url, &api_key).await {
+                    super::catalog_cache::store(url, &key, &models);
+                }
+            });
+        }
+        return cached;
+    }
+    match super::gemini_catalog::discover(url, credentials.api_key()).await {
+        Ok(models) => {
+            super::catalog_cache::store(url, &key, &models);
+            models
+        }
+        Err(_) => Vec::new(),
     }
 }
 
@@ -3008,7 +3113,7 @@ fn openrouter_fallback() -> Vec<String> {
         .collect()
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 struct DiscoveredModels {
     models: Vec<String>,
     context_windows: std::collections::HashMap<String, u64>,
@@ -3029,10 +3134,34 @@ fn fallback_catalog() -> DiscoveredModels {
 }
 
 async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
+    fetch_model_ids_with_provenance(url)
+        .await
+        .map(|(models, _)| models)
+}
+
+async fn fetch_model_ids_with_provenance(url: &str) -> Result<(DiscoveredModels, bool), String> {
     // Unit tests must see one deterministic catalog, never the live public listing.
     if cfg!(test) {
         return Err("model catalog discovery is disabled in unit tests".into());
     }
+    let key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
+    if let Some((cached, freshness)) = super::catalog_cache::load::<DiscoveredModels>(url, &key) {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let url_owned = url.to_owned();
+            tokio::spawn(async move {
+                if let Ok(models) = fetch_model_ids_live(&url_owned).await {
+                    super::catalog_cache::store(&url_owned, &key, &models);
+                }
+            });
+        }
+        return Ok((cached, true));
+    }
+    let models = fetch_model_ids_live(url).await?;
+    super::catalog_cache::store(url, &key, &models);
+    Ok((models, false))
+}
+
+async fn fetch_model_ids_live(url: &str) -> Result<DiscoveredModels, String> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(5))

@@ -104,6 +104,10 @@ impl PromptHook {
         trigger: TurnStartInputTrigger,
         admitted: bool,
     ) -> Result<bool, LoopError> {
+        self.hooks
+            .wait_session_start(&ctx.session_id.to_string())
+            .await
+            .map_err(LoopError::InvalidState)?;
         let message = index.map(|index| super::message(&cursor[index], index));
         let original: String = message
             .iter()

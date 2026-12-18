@@ -1199,11 +1199,7 @@ impl Runtime {
         owner_session: String,
         activity: Option<crate::protocols::acp::activity::SessionActivity>,
     ) -> Result<crate::compaction::AutomaticCompactor, String> {
-        let hooks_compaction = match &self.hooks {
-            Some(hooks) => hooks.intercepts_compaction().await?,
-            None => false,
-        };
-        let prepare = self.base_depth == 0 && persistence.is_some() && !hooks_compaction;
+        let prepare = self.base_depth == 0 && persistence.is_some();
         let compactor_session = if persistence.is_some() {
             format!("compaction-{}", crate::session::new_id())
         } else {
@@ -2692,7 +2688,8 @@ impl Runtime {
                     inner: HookedAdapter::new(adapter.clone(), self.hooks.clone(), trigger)
                         .with_child(hook_child)
                         .with_resumed_from(fork_source)
-                        .with_parent_event(hook_parent_event),
+                        .with_parent_event(hook_parent_event)
+                        .with_background_session_start(!is_fork),
                 },
             })
             .telemetry(self.agentkit_telemetry())

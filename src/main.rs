@@ -2670,6 +2670,15 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let runtime = kit::Runtime::with_telemetry(runtime, telemetry_settings.clone())?;
             let (harnesses, default_harness) = config.harnesses()?;
             let runtime = kit::Runtime::with_acp_harnesses(runtime, harnesses, default_harness)?;
+            let runtime = if matches!(stdio_protocol_version, AcpProtocolVersion::V2)
+                && !no_stdio
+                && !remote_acp
+                && no_a2a
+            {
+                kit::Runtime::with_lazy_mcp_initialization(runtime)?
+            } else {
+                runtime
+            };
             let runtime = if mcp.legacy_mcp_config {
                 kit::Runtime::with_mcp_config(
                     runtime,
@@ -2985,7 +2994,6 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let voice_enabled = config.experimental.voice;
             let prepared = stop
                 .until(async {
-                    let _ = config.plugin_runtime(&root).await?;
                     let config_path = config.config_path.clone();
                     tokio::task::spawn_blocking(move || {
                         if let Some(path) = config_path {

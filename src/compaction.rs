@@ -1295,11 +1295,12 @@ where
             telemetry,
             session_id,
             owner_session_id,
-            hooks,
+            hooks.clone(),
             policy,
         ),
         persistence,
         mirror: None,
+        hooks,
         policy,
         preparation: None,
     })
@@ -2110,6 +2111,7 @@ pub struct AutomaticCompactor {
     inner: StrategyCompactor,
     persistence: Option<SessionObserver>,
     mirror: Option<crate::session::TransientTranscript>,
+    hooks: Option<Arc<crate::ahp::Hooks>>,
     policy: CompactionConfig,
     preparation: Option<background::Preparation>,
 }
@@ -2250,7 +2252,13 @@ impl AutomaticCompactor {
             .or_else(|| self.inner.should_compact(cursor.as_slice(), ctx.point));
         let Some(reason) = reason else {
             if let Some(preparation) = &self.preparation {
-                preparation.arm(cursor.as_slice(), &self.policy, ctx.cancellation.clone());
+                let hooks_compaction = match &self.hooks {
+                    Some(hooks) => hooks.intercepts_compaction().await.unwrap_or(true),
+                    None => false,
+                };
+                if !hooks_compaction {
+                    preparation.arm(cursor.as_slice(), &self.policy, ctx.cancellation.clone());
+                }
             }
             return Ok(());
         };
@@ -2815,6 +2823,7 @@ mod tests {
             .with_backend(summary_backend),
             persistence: None,
             mirror: None,
+            hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
         };
@@ -2885,6 +2894,7 @@ mod tests {
             .with_backend(summary_backend),
             persistence: None,
             mirror: None,
+            hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
         };
@@ -3200,6 +3210,7 @@ mod tests {
             .with_backend(FixedBackend),
             persistence: Some(opened.observer),
             mirror: None,
+            hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
         };
@@ -3285,6 +3296,7 @@ mod tests {
             ),
             persistence: None,
             mirror: None,
+            hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
         };
@@ -3628,6 +3640,7 @@ mod tests {
             .with_backend(FixedBackend),
             persistence: None,
             mirror: Some(mirror.clone()),
+            hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
         };
@@ -3860,6 +3873,7 @@ mod tests {
             .with_backend(FixedBackend),
             persistence: None,
             mirror: None,
+            hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
         };

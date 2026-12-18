@@ -64,6 +64,16 @@ pub trait Backend: Send + Sync {
         }
     }
     fn read_dir(&self, path: &Path) -> io::Result<Vec<DiskEntry>>;
+    fn read_dir_with_types(
+        &self,
+        path: &Path,
+    ) -> io::Result<Vec<(DiskEntry, Option<fs::FileType>)>> {
+        Ok(self
+            .read_dir(path)?
+            .into_iter()
+            .map(|entry| (entry, None))
+            .collect())
+    }
     fn read_link(&self, path: &Path) -> io::Result<PathBuf>;
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
     fn create_dir(&self, path: &Path, private: bool) -> io::Result<()>;
@@ -145,6 +155,30 @@ impl Backend for DiskBackend {
                 path: entry.path(),
                 file_name: entry.file_name(),
             });
+        }
+        Ok(entries)
+    }
+    fn read_dir_with_types(
+        &self,
+        path: &Path,
+    ) -> io::Result<Vec<(DiskEntry, Option<fs::FileType>)>> {
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(path)? {
+            let entry = entry?;
+            entries.try_reserve(1).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::OutOfMemory,
+                    "directory inventory allocation failed",
+                )
+            })?;
+            let file_type = entry.file_type().ok();
+            entries.push((
+                DiskEntry {
+                    path: entry.path(),
+                    file_name: entry.file_name(),
+                },
+                file_type,
+            ));
         }
         Ok(entries)
     }
