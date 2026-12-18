@@ -121,6 +121,7 @@ pub struct Metadata {
     identity: u64,
     disk_identity: Option<FileIdentity>,
     disk: Option<std::fs::Metadata>,
+    unix_ctime: Option<(i64, i64)>,
     kind: FileType,
     len: u64,
     permissions: Permissions,
@@ -128,9 +129,17 @@ pub struct Metadata {
 }
 impl Metadata {
     fn disk(m: std::fs::Metadata, disk_identity: Option<FileIdentity>) -> Self {
+        #[cfg(unix)]
+        let unix_ctime = {
+            use std::os::unix::fs::MetadataExt;
+            Some((m.ctime(), m.ctime_nsec()))
+        };
+        #[cfg(not(unix))]
+        let unix_ctime = None;
         Self {
             identity: 0,
             disk_identity,
+            unix_ctime,
             kind: FileType {
                 file: m.is_file(),
                 dir: m.is_dir(),
@@ -141,6 +150,30 @@ impl Metadata {
             modified: m.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             disk: Some(m),
         }
+    }
+    #[cfg(unix)]
+    fn from_disk_stat(stat: backend::DiskStat) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        Self {
+            identity: 0,
+            disk_identity: Some(stat.identity),
+            unix_ctime: Some((stat.ctime, stat.ctime_nsec)),
+            kind: FileType {
+                file: stat.is_file,
+                dir: stat.is_dir,
+                symlink: false,
+            },
+            len: stat.len,
+            permissions: Permissions::from_mode(stat.mode),
+            modified: stat.modified,
+            disk: None,
+        }
+    }
+    pub fn disk_identity(&self) -> Option<FileIdentity> {
+        self.disk_identity
+    }
+    pub fn unix_ctime(&self) -> Option<(i64, i64)> {
+        self.unix_ctime
     }
     pub fn is_file(&self) -> bool {
         self.kind.file
@@ -360,6 +393,7 @@ impl PreparationNamespace {
                 identity: next_identity(),
                 disk_identity: None,
                 disk: None,
+                unix_ctime: None,
                 kind: FileType {
                     file: false,
                     dir: true,
@@ -399,6 +433,7 @@ impl PreparationNamespace {
                 identity: next_identity(),
                 disk_identity: None,
                 disk: None,
+                unix_ctime: None,
                 kind: FileType {
                     file: true,
                     dir: false,
@@ -1952,6 +1987,35 @@ impl Fs {
         self.secure_path(&s, &path, false)?;
         self.lookup(&s, &path)
     }
+    /// Fetch metadata for multiple direct children of `dir`, amortizing
+    /// directory canonicalization and ancestor symlink checks on the clean-disk
+    /// fast path. Falls back to per-path `metadata` when overlay/pending state exists.
+    pub fn batch_metadata<P: AsRef<Path>>(
+        &self,
+        dir: P,
+        names: &[String],
+    ) -> io::Result<Vec<io::Result<Metadata>>> {
+        let dir_norm = self.norm(dir.as_ref())?;
+        let fast = {
+            let s = self.state()?;
+            s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
+        };
+        if fast && let Some(batch) = self.service.backend.batch_stat_in_dir(&dir_norm, names) {
+            #[cfg(unix)]
+            return batch.map(|results| {
+                results
+                    .into_iter()
+                    .map(|res| res.map(Metadata::from_disk_stat))
+                    .collect()
+            });
+            #[cfg(not(unix))]
+            let _ = batch;
+        }
+        Ok(names
+            .iter()
+            .map(|name| self.metadata(dir_norm.join(name)))
+            .collect())
+    }
     pub fn symlink_metadata<P: AsRef<Path>>(&self, path: P) -> io::Result<Metadata> {
         let path = self.norm(path.as_ref())?;
         let s = self.state()?;
@@ -1977,22 +2041,18 @@ impl Fs {
         let norm = self.norm(path.as_ref())?;
         let fast = {
             let s = self.state()?;
-            if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
-                self.secure_path(&s, &norm, false)?;
-                let f = self.service.backend.open(
-                    &norm,
-                    &DiskOpenOptions {
-                        read: true,
-                        ..Default::default()
-                    },
-                )?;
-                let len = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
-                Some((f, len))
-            } else {
-                None
-            }
+            s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
         };
-        if let Some((mut f, len)) = fast {
+        if fast {
+            self.secure_path_disk(&norm, false)?;
+            let mut f = self.service.backend.open(
+                &norm,
+                &DiskOpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )?;
+            let len = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
             let mut data = Zeroizing::new(Vec::new());
             data.try_reserve_exact(len).map_err(|_| allocation_oom())?;
             data.resize(len, 0);
@@ -2061,6 +2121,7 @@ impl Fs {
             identity: next_identity(),
             disk_identity: None,
             disk: None,
+            unix_ctime: None,
             kind: FileType {
                 file: true,
                 dir: false,
@@ -2303,6 +2364,7 @@ impl Fs {
             identity: next_identity(),
             disk_identity: None,
             disk: None,
+            unix_ctime: None,
             kind: FileType {
                 file: false,
                 dir: true,
@@ -2740,6 +2802,7 @@ impl OpenOptions {
                 identity: next_identity(),
                 disk_identity: None,
                 disk: None,
+                unix_ctime: None,
                 kind: FileType {
                     file: true,
                     dir: false,

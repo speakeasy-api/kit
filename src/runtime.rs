@@ -1864,20 +1864,28 @@ impl Runtime {
     }
 
     async fn scan_skills(&self, refresh_remote: bool) -> Result<CurrentSkills, String> {
-        if self.plugin_runtime.is_some() {
-            if refresh_remote {
-                self.mcp.refresh().await?;
-            } else {
-                self.mcp.refresh_for_skill_poll().await?;
+        let refresh = async {
+            if self.plugin_runtime.is_some() {
+                if refresh_remote {
+                    self.mcp.refresh().await?;
+                } else {
+                    self.mcp.refresh_for_skill_poll().await?;
+                }
             }
-        }
+            Ok::<(), String>(())
+        };
+        let discover = async {
+            Ok::<_, String>(
+                build_skill_registry(&self.root, &[], &[])
+                    .discover_skills()
+                    .await,
+            )
+        };
+        let ((), registry) = futures_util::future::try_join(refresh, discover).await?;
         let _generation = match &self.plugin_runtime {
             Some(plugins) => Some(plugins.generation_lease().await),
             None => None,
         };
-        let registry = build_skill_registry(&self.root, &[], &[])
-            .discover_skills()
-            .await;
         let mut skills = registry.skills().into_iter().cloned().collect::<Vec<_>>();
         if let Some(plugins) = &self.plugin_runtime {
             let mut names = skills
@@ -2544,101 +2552,184 @@ impl Runtime {
             .ok()
             .and_then(|mut event| event.take())
             .filter(|_| !is_fork);
-        let initial = if let Some(mut transcript) = forked_transcript {
-            if request.resume {
-                return Err(AcpRuntimeError::Loop(
-                    "a forked transcript requires a new session identity".into(),
-                ));
-            }
-            crate::transcript::rebind_forked_transcript(&mut transcript, &request.id);
-            transcript.retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
-            transcript
-        } else if request.resume {
-            vec![Item::text(ItemKind::System, self.system_prompt())]
-        } else {
-            self.initial_transcript(self.base_depth)
+        let setup_session = async {
+            let initial = if let Some(mut transcript) = forked_transcript {
+                if request.resume {
+                    return Err(AcpRuntimeError::Loop(
+                        "a forked transcript requires a new session identity".into(),
+                    ));
+                }
+                crate::transcript::rebind_forked_transcript(&mut transcript, &request.id);
+                transcript
+                    .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
+                transcript
+            } else if request.resume {
+                vec![Item::text(ItemKind::System, self.system_prompt())]
+            } else {
+                self.initial_transcript(self.base_depth)
+                    .await
+                    .map_err(AcpRuntimeError::Loop)?
+            };
+            let had_selected = selected.is_some();
+            let (mut opened, selection, model_fallback, unattributed_usage_applies, adapter) =
+                if !request.resume {
+                    let (selection, reasoning_effort) = match selected {
+                        Some((selection, reasoning_effort)) => (selection, reasoning_effort),
+                        None => (
+                            ModelSelection::new(self.provider, self.model.clone()),
+                            self.reasoning_effort,
+                        ),
+                    };
+                    let adapter =
+                        SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
+                            selection.provider,
+                            selection.model.clone(),
+                            self.credential_storage.clone(),
+                            reasoning_effort,
+                            self.openrouter_api_key.clone(),
+                        )
+                        .and_then(|adapter| {
+                            if !hook_child {
+                                if let Some(modes) = fork_modes {
+                                    adapter.select_execution_modes(modes)?;
+                                } else {
+                                    self.configure_session_modes(&adapter, None, false)?;
+                                }
+                            }
+                            Ok(adapter
+                                .with_inference(self.adapter.inference())
+                                .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
+                                .with_repair_inherited_effort(false))
+                        })
+                        .map_err(AcpRuntimeError::Loop)?;
+                    let initial_settings = crate::session::InitialSettings {
+                        execution_modes: adapter
+                            .execution_modes()
+                            .map_err(AcpRuntimeError::Loop)?,
+                        reasoning_effort: adapter
+                            .reasoning_effort()
+                            .map_err(AcpRuntimeError::Loop)?,
+                        model: selection.id(),
+                    };
+                    let opened = crate::session::open_uncommitted_with_settings(
+                        &self.root,
+                        &request.id,
+                        if is_fork { false } else { request.force },
+                        initial,
+                        Some(initial_settings),
+                    )
+                    .map_err(AcpRuntimeError::Loop)?;
+                    claim.guard_uncommitted_transcript(&opened.observer);
+                    let adapter = adapter
+                        .with_session_observer(opened.observer.clone(), false)
+                        .map_err(AcpRuntimeError::Loop)?;
+                    (opened, selection, None, false, adapter)
+                } else {
+                    let opened =
+                        crate::session::open(&self.root, &request.id, true, request.force, initial)
+                            .map_err(AcpRuntimeError::Loop)?;
+                    // Every ACP route owns its model selection. Changing one session
+                    // cannot redirect another session served by the same runtime.
+                    let (selection, reasoning_effort, model_fallback, unattributed_usage_applies) =
+                        match selected {
+                            Some((selection, reasoning_effort)) => {
+                                (selection, reasoning_effort, None, false)
+                            }
+                            None => {
+                                let restored = self
+                                    .restored_model(&opened)
+                                    .await
+                                    .map_err(AcpRuntimeError::Loop)?;
+                                let effort =
+                                    restored.effort(opened.reasoning_effort, self.reasoning_effort);
+                                (
+                                    restored.selection,
+                                    effort,
+                                    restored.fallback,
+                                    restored.unattributed_usage_applies,
+                                )
+                            }
+                        };
+                    let adapter =
+                        SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
+                            selection.provider,
+                            selection.model.clone(),
+                            self.credential_storage.clone(),
+                            reasoning_effort,
+                            self.openrouter_api_key.clone(),
+                        )
+                        .and_then(|adapter| {
+                            if !hook_child {
+                                if let Some(modes) = fork_modes {
+                                    adapter.select_execution_modes(modes)?;
+                                } else {
+                                    self.configure_session_modes(
+                                        &adapter,
+                                        opened.execution_modes,
+                                        true,
+                                    )?;
+                                }
+                            }
+                            adapter
+                                .with_inference(self.adapter.inference())
+                                .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
+                                .with_repair_inherited_effort(
+                                    !had_selected
+                                        && opened
+                                            .reasoning_effort
+                                            .flatten()
+                                            .as_ref()
+                                            .is_some_and(ReasoningEffort::is_level)
+                                        && (selection.provider != ProviderKind::OpenAiSubscription
+                                            || (!self.model_override && model_fallback.is_none())),
+                                )
+                                .with_session_observer(opened.observer.clone(), false)
+                        })
+                        .map_err(AcpRuntimeError::Loop)?;
+                    (
+                        opened,
+                        selection,
+                        model_fallback,
+                        unattributed_usage_applies,
+                        adapter,
+                    )
+                };
+            // The workspace context is session-owned, not runtime-global. Refresh it
+            // for load/resume/fork too; an empty request removes previous extra roots.
+            if refresh_workspace_context(&mut opened.transcript, &additional_directories)
                 .await
                 .map_err(AcpRuntimeError::Loop)?
-        };
-        let mut opened = if is_fork {
-            crate::session::open_uncommitted(&self.root, &request.id, false, initial)
-        } else if request.resume {
-            crate::session::open(&self.root, &request.id, true, request.force, initial)
-        } else {
-            crate::session::open_uncommitted(&self.root, &request.id, request.force, initial)
-        }
-        .map_err(AcpRuntimeError::Loop)?;
-        if is_fork || !request.resume {
-            claim.guard_uncommitted_transcript(&opened.observer);
-        }
-        // The workspace context is session-owned, not runtime-global. Refresh it
-        // for load/resume/fork too; an empty request removes previous extra roots.
-        if refresh_workspace_context(&mut opened.transcript, &additional_directories)
-            .await
-            .map_err(AcpRuntimeError::Loop)?
-        {
-            if claim.uncommitted_observer.is_some() {
-                opened
-                    .observer
-                    .replace(&opened.transcript)
-                    .map_err(AcpRuntimeError::Loop)?;
-            } else {
-                claim.pending_workspace =
-                    Some((opened.observer.clone(), opened.transcript.clone()));
-            }
-        }
-        // Every ACP route owns its model selection. Changing one session
-        // cannot redirect another session served by the same runtime.
-        let had_selected = selected.is_some();
-        let (selection, reasoning_effort, model_fallback, unattributed_usage_applies) =
-            match selected {
-                Some((selection, reasoning_effort)) => (selection, reasoning_effort, None, false),
-                None => {
-                    let restored = self
-                        .restored_model(&opened)
-                        .await
+            {
+                if claim.uncommitted_observer.is_some() {
+                    opened
+                        .observer
+                        .replace(&opened.transcript)
                         .map_err(AcpRuntimeError::Loop)?;
-                    let effort = restored.effort(opened.reasoning_effort, self.reasoning_effort);
-                    (
-                        restored.selection,
-                        effort,
-                        restored.fallback,
-                        restored.unattributed_usage_applies,
-                    )
-                }
-            };
-        let adapter = SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
-            selection.provider,
-            selection.model.clone(),
-            self.credential_storage.clone(),
-            reasoning_effort,
-            self.openrouter_api_key.clone(),
-        )
-        .and_then(|adapter| {
-            if !hook_child {
-                if let Some(modes) = fork_modes {
-                    adapter.select_execution_modes(modes)?;
                 } else {
-                    self.configure_session_modes(&adapter, opened.execution_modes, request.resume)?;
+                    claim.pending_workspace =
+                        Some((opened.observer.clone(), opened.transcript.clone()));
                 }
             }
-            adapter
-                .with_inference(self.adapter.inference())
-                .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
-                .with_repair_inherited_effort(
-                    !had_selected
-                        && opened
-                            .reasoning_effort
-                            .flatten()
-                            .as_ref()
-                            .is_some_and(ReasoningEffort::is_level)
-                        && (selection.provider != ProviderKind::OpenAiSubscription
-                            || (!self.model_override && model_fallback.is_none())),
-                )
-                .with_session_observer(opened.observer.clone(), is_fork || !request.resume)
-        })
-        .map_err(AcpRuntimeError::Loop)?;
-        let override_observer = opened.observer.clone();
+            let override_observer = opened.observer.clone();
+            Ok((
+                opened,
+                had_selected,
+                selection,
+                model_fallback,
+                unattributed_usage_applies,
+                adapter,
+                override_observer,
+            ))
+        };
+        let (
+            opened,
+            had_selected,
+            selection,
+            model_fallback,
+            unattributed_usage_applies,
+            adapter,
+            override_observer,
+        ) = setup_session.await?;
         let current_skills = self.current_skills().await.map_err(AcpRuntimeError::Loop)?;
         let skills = self.fresh_skills();
         let skill_catalog = current_skills.skills;
