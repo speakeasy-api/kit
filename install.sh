@@ -36,16 +36,22 @@ trap 'rm -rf "$tmp"; [ -z "$stage" ] || rm -rf "$stage"' EXIT
 
 fetch_latest_release() {
   api="https://api.github.com/repos/$REPO/releases/latest"
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
+  # The composite action supplies a best-effort token for this public API.
+  token=${GITHUB_TOKEN:-${KIT_INSTALL_TOKEN:-}}
+  if [ -n "$token" ]; then
     status=$(curl -sSL -o "$tmp/release.json" -w '%{http_code}' \
-      -H "Authorization: Bearer $GITHUB_TOKEN" "$api") || {
-      # A curl config with --fail returns 22 even when -w reports the 401.
+      -H "Authorization: Bearer $token" "$api") || {
+      # A curl config with --fail returns 22 even when -w reports the HTTP status.
       rc=$?
-      [ "$rc" = 22 ] && [ "$status" = 401 ] || return "$rc"
+      [ "$rc" = 22 ] || return "$rc"
     }
     case "$status" in
       200) return 0 ;;
       401) log "GitHub rejected GITHUB_TOKEN; retrying anonymously" ;;
+      403|429)
+        [ -z "${GITHUB_TOKEN:-}" ] || die "could not resolve the latest release tag (HTTP $status)"
+        log "GitHub declined the action token (HTTP $status); retrying anonymously"
+        ;;
       *) die "could not resolve the latest release tag (HTTP $status)" ;;
     esac
   fi
