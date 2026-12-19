@@ -2362,12 +2362,15 @@ impl AutomaticCompactor {
         }
         let mut metadata = MetadataMap::new();
         metadata.insert("reason".into(), reason_label.into());
-        metadata.insert(
-            "millis".into(),
-            u64::try_from(started.elapsed().as_millis())
-                .unwrap_or(u64::MAX)
-                .into(),
-        );
+        let timed = |mut metadata: MetadataMap| {
+            metadata.insert(
+                "millis".into(),
+                u64::try_from(started.elapsed().as_millis())
+                    .unwrap_or(u64::MAX)
+                    .into(),
+            );
+            metadata
+        };
         metadata.insert(
             "prepared_reused".into(),
             (used_prepared && result.is_ok()).into(),
@@ -2383,17 +2386,17 @@ impl AutomaticCompactor {
                     .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
                 if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
                     metadata.insert("cancelled".into(), true.into());
-                    lifecycle.finish(false, metadata);
+                    lifecycle.finish(false, timed(metadata));
                     return Err(LoopError::Cancelled);
                 }
                 if compacted == **cursor {
-                    lifecycle.finish(false, metadata);
+                    lifecycle.finish(false, timed(metadata));
                     return Ok(());
                 }
                 if compacted.is_empty() {
                     let error = "cannot persist an empty transcript replacement".to_string();
                     metadata.insert("error".into(), error.clone().into());
-                    lifecycle.finish(false, metadata);
+                    lifecycle.finish(false, timed(metadata));
                     return Err(LoopError::Mutator(error));
                 }
                 if ctx.recovery.is_none()
@@ -2428,7 +2431,7 @@ impl AutomaticCompactor {
                     metadata.insert("summary".into(), text.into());
                 }
                 **cursor = compacted;
-                lifecycle.finish(true, metadata);
+                lifecycle.finish(true, timed(metadata));
                 Ok(())
             }
             Err(error) => {
@@ -2437,7 +2440,7 @@ impl AutomaticCompactor {
                     matches!(error, CompactionError::Cancelled).into(),
                 );
                 metadata.insert("error".into(), error.to_string().into());
-                lifecycle.finish(false, metadata);
+                lifecycle.finish(false, timed(metadata));
                 match error {
                     CompactionError::Cancelled => Err(LoopError::Cancelled),
                     other => Err(LoopError::Mutator(other.to_string())),

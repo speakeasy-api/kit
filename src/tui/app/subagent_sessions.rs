@@ -238,7 +238,10 @@ impl App {
             .and_then(|value| {
                 serde_json::from_value::<crate::events::SubagentRuntime>(value.clone()).ok()
             });
-        if let (Some(lifecycle), Some(runtime)) = (lifecycle, &runtime) {
+        if parent != root && self.child_roster_retired(parent) {
+            self.cleaned_agent_ids.insert(id.clone());
+            self.agents.remove(&id);
+        } else if let (Some(lifecycle), Some(runtime)) = (lifecycle, &runtime) {
             let parent_id = (parent != root).then(|| parent.to_owned());
             self.apply_runtime(RuntimeEvent::SubagentStateChanged {
                 id: id.clone(),
@@ -956,6 +959,48 @@ mod tests {
             "root",
             json!({"sessionUpdate":"subagent_update", "sessionId":id,
                 "_meta":{"kit/subagent/usage":usage}}),
+        );
+    }
+
+    #[test]
+    fn removal_fences_descendants_announced_through_a_rowless_child() {
+        let mut app = app();
+        runtime_state(&mut app, "a", 1, SubagentStatus::Working, None);
+        runtime_state(&mut app, "a", 1, SubagentStatus::Removed, None);
+        announce(&mut app, "a", "b");
+        let runtime = crate::events::SubagentRuntime {
+            harness: "acp.kit".into(),
+            lifecycle: Some(crate::events::SubagentLifecycle {
+                status: SubagentStatus::Working,
+                outcome: None,
+                generation: 1,
+            }),
+            ..Default::default()
+        };
+        send(
+            &mut app,
+            "b",
+            json!({"sessionUpdate":"subagent_update", "sessionId":"c", "title":"c",
+                "state":{"state":"running"}, "_meta":{"kit/subagent/runtime":runtime}}),
+        );
+        assert!(!app.agents.contains_key("b"));
+        assert!(!app.agents.contains_key("c"));
+    }
+
+    #[test]
+    fn usage_metadata_refreshes_an_open_child_view() {
+        let mut app = app();
+        announce(&mut app, "root", "child");
+        runtime_state(&mut app, "child", 1, SubagentStatus::Working, None);
+        chunk(&mut app, "child", "answer");
+        runtime_usage(
+            &mut app,
+            "child",
+            &json!({"sessionUpdate":"usage_update","used":7,"size":100}),
+        );
+        assert_eq!(
+            app.child_views["child"].app.usage.map(|usage| usage.used),
+            Some(7)
         );
     }
 

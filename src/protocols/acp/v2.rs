@@ -3893,6 +3893,7 @@ pub(crate) fn component(
         .on_receive_request(
             {
                 let state = Arc::clone(&state);
+                let storage_epoch = Arc::new(AtomicU64::new(0));
                 async move |request: wire::InitializeRequest, responder, cx| {
                     let span = crate::telemetry::incoming::span(request.meta.as_ref());
                     let storage_state = request.capabilities.meta.as_ref().is_some_and(|meta| {
@@ -3903,23 +3904,16 @@ pub(crate) fn component(
                     }
                     .instrument(span)
                     .await?;
+                    let current = storage_epoch.fetch_add(1, Ordering::AcqRel) + 1;
                     if storage_state {
                         let connection = cx.clone();
+                        let epoch = Arc::clone(&storage_epoch);
                         cx.spawn(async move {
-                            let mut state = crate::storage_runtime::subscribe();
-                            loop {
-                                let current = *state.borrow_and_update();
-                                if connection
-                                    .send_notification(super::StorageStateNotification {
-                                        pending: current.pending,
-                                        exhausted: current.exhausted,
-                                    })
-                                    .is_err()
-                                    || state.changed().await.is_err()
-                                {
-                                    return Ok(());
-                                }
-                            }
+                            super::storage_feed(epoch, current, |state| {
+                                connection.send_notification(state).is_ok()
+                            })
+                            .await;
+                            Ok(())
                         })?;
                     }
                     Ok(())

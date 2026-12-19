@@ -2942,6 +2942,9 @@ impl App {
                     }
                     _ => {}
                 }
+                if let Some(view) = self.child_views.get_mut(&id) {
+                    view.app.usage = Some(ContextUsage { used, size });
+                }
                 if let Some(row) = self.agents.get_mut(&id) {
                     row.usage = Some(ContextUsage { used, size });
                 }

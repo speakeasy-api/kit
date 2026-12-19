@@ -8,17 +8,16 @@ final class ACPProcessTests: XCTestCase {
     func testFixtureStreamsRichUpdatesEncodesMediaTimesOutAndCloses() throws {
         let client = makeClient(promptTimeout: 1.0)
         let ready = expectation(description: "ready")
-        let runtime = expectation(description: "runtime events"); runtime.expectedFulfillmentCount = 2
+        let compacted = expectation(description: "compaction updates"); compacted.expectedFulfillmentCount = 2
         let diagnostic = expectation(description: "diagnostic")
         let exited = expectation(description: "exited")
         var updates: [DesktopUpdate] = []
-        var runtimeEvents: [[String: Any]] = []
         var diagnostics: [String] = []
         var idleExpectation: XCTestExpectation?
-        client.onRuntimeEvent = { runtimeEvents.append($0); runtime.fulfill() }
         client.onDiagnostic = { diagnostics.append($0); if $0 == "mock diagnostic" { diagnostic.fulfill() } }
         client.onUpdate = { update in
             updates.append(update)
+            if case .compaction = update { compacted.fulfill() }
             if case .state(let state) = update, state.state == "idle" { idleExpectation?.fulfill(); idleExpectation = nil }
         }
         client.onExit = { _ in exited.fulfill() }
@@ -35,7 +34,7 @@ final class ACPProcessTests: XCTestCase {
             if case .failure(let error) = result { XCTFail(error.localizedDescription) }
             rich.fulfill()
         }
-        wait(for: [rich, richIdle, runtime, diagnostic], timeout: 3)
+        wait(for: [rich, richIdle, compacted, diagnostic], timeout: 3)
         XCTAssertTrue(updates.contains { if case .agentThought = $0 { true } else { false } })
         XCTAssertTrue(updates.contains { if case .toolCallUpdate = $0 { true } else { false } })
         XCTAssertTrue(updates.contains { if case .usage = $0 { true } else { false } })
@@ -44,8 +43,7 @@ final class ACPProcessTests: XCTestCase {
             return message.content
         }
         XCTAssertEqual(richBlocks, [.image(data: "aGVsbG8=", mimeType: "image/png", uri: nil), .text("rich done")])
-        XCTAssertEqual(runtimeEvents.compactMap { $0["event"] as? String }, ["compaction_started", "compaction_finished"])
-        XCTAssertEqual(runtimeEvents.last?["ok"] as? Bool, true)
+        XCTAssertEqual(updates.compactMap { if case .compaction(let compaction) = $0 { compaction.status } else { nil } }, ["in_progress", "completed"])
         XCTAssertTrue(diagnostics.contains("mock diagnostic"))
 
         let directory = temporaryDirectory()

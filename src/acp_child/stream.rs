@@ -35,6 +35,47 @@ struct State {
     history_bytes: usize,
     steering: HashMap<String, Steering>,
 }
+impl State {
+    fn retained_meta(&mut self, id: &str) -> Option<&mut serde_json::Map<String, Value>> {
+        let position = *self.positions.get(id)?;
+        self.nodes[position].1.get_mut("_meta")?.as_object_mut()
+    }
+
+    /// Drop the oldest removed direct child and everything it owned. Its
+    /// steering entry stays, so a late report cannot announce it again.
+    fn reclaim(&mut self) {
+        let Some(retired) = self.nodes.iter().find_map(|(owner, update)| {
+            let id = update["sessionId"].as_str()?;
+            (owner.is_empty() && self.steering.get(id).is_some_and(|entry| entry.removed))
+                .then(|| id.to_owned())
+        }) else {
+            return;
+        };
+        let mut dropped = std::collections::HashSet::from([retired]);
+        self.nodes.retain(|(owner, update)| {
+            let id = update["sessionId"].as_str().unwrap_or_default();
+            if dropped.contains(id) {
+                return false;
+            }
+            if dropped.contains(owner) {
+                dropped.insert(id.to_owned());
+                return false;
+            }
+            true
+        });
+        self.positions = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(position, (_, update))| {
+                Some((update["sessionId"].as_str()?.to_owned(), position))
+            })
+            .collect();
+        self.history
+            .retain(|((owner, _), _)| !dropped.contains(owner));
+        self.history_bytes = self.history.iter().map(|(_, size)| size).sum();
+    }
+}
 impl Stream {
     pub(crate) fn subscribe(
         &self,
@@ -126,15 +167,17 @@ impl Stream {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        if state
-            .steering
-            .get(id)
-            .is_some_and(|prior| prior.generation > generation)
-        {
+        let removed = matches!(status, crate::events::SubagentStatus::Removed);
+        if state.steering.get(id).is_some_and(|prior| {
+            prior.generation > generation || (prior.removed && prior.generation == generation)
+        }) {
             return;
         }
         if !state.positions.contains_key(id) && state.nodes.len() == NODES {
-            return;
+            state.reclaim();
+            if state.nodes.len() == NODES {
+                return;
+            }
         }
         let supported = state
             .steering
@@ -144,6 +187,7 @@ impl Stream {
             generation,
             supported,
             active: matches!(status, crate::events::SubagentStatus::Working),
+            removed,
         };
         update["_meta"] = steering.meta();
         if let Ok(runtime) = serde_json::to_value(runtime) {
@@ -174,8 +218,10 @@ impl Stream {
         Self::publish(&mut state, "", update);
     }
 
-    /// Patch one roster metadata key on a direct child's association. A later
+    /// Report one roster metadata key on a direct child's association. A later
     /// generation's announcement fences reports from the turn it replaced.
+    /// Activity is a live delta and is not replayed; replayed usage keeps the
+    /// last reported cost, or its retraction, when a report omits one.
     pub(crate) fn meta(&self, id: &str, generation: u64, key: &str, value: Value) {
         let Ok(mut state) = self.state.lock() else {
             return;
@@ -193,7 +239,23 @@ impl Stream {
             return;
         };
         update["_meta"] = Value::Object(serde_json::Map::from_iter([(key.to_owned(), value)]));
+        let cost = state.retained_meta(id).and_then(|meta| {
+            meta.get(crate::events::SUBAGENT_USAGE_META)?
+                .get("cost")
+                .cloned()
+        });
         Self::publish(&mut state, "", update);
+        let Some(meta) = state.retained_meta(id) else {
+            return;
+        };
+        if key == crate::events::SUBAGENT_ACTIVITY_META {
+            meta.remove(key);
+        } else if key == crate::events::SUBAGENT_USAGE_META
+            && let Some(cost) = cost
+            && let Some(usage) = meta.get_mut(key).and_then(Value::as_object_mut)
+        {
+            usage.entry("cost").or_insert(cost);
+        }
     }
 
     pub(crate) fn parent(&self, owner: &str) -> Option<String> {
@@ -383,6 +445,7 @@ struct Steering {
     generation: u64,
     supported: bool,
     active: bool,
+    removed: bool,
 }
 impl Steering {
     fn meta(&self) -> Value {
@@ -813,6 +876,156 @@ mod tests {
         assert!(rx.try_recv().is_err());
         stream.forward("child", json!({"sessionUpdate":"plan","entries":[]}));
         assert_eq!(rx.try_recv().unwrap().1["sessionUpdate"], "plan");
+    }
+
+    #[test]
+    fn removal_outlives_a_late_report_from_the_same_generation() {
+        let stream = Stream::default();
+        let runtime = crate::events::SubagentRuntime::default();
+        let mut live = stream.subscribe("parent".into(), false);
+        stream.announce(
+            "child",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            1,
+            &runtime,
+        );
+        stream.announce(
+            "child",
+            "worker",
+            "task",
+            SubagentStatus::Removed,
+            1,
+            &runtime,
+        );
+        let removed = std::iter::from_fn(|| live.try_recv().ok())
+            .last()
+            .unwrap()
+            .1;
+        stream.announce("child", "worker", "task", SubagentStatus::Idle, 1, &runtime);
+        assert!(live.try_recv().is_err());
+        let replayed = stream
+            .subscribe("parent".into(), false)
+            .try_recv()
+            .unwrap()
+            .1;
+        assert_eq!(replayed["state"], removed["state"]);
+        stream.announce(
+            "child",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            2,
+            &runtime,
+        );
+        assert_eq!(live.try_recv().unwrap().1["state"]["state"], "running");
+    }
+
+    #[test]
+    fn replay_carries_current_usage_and_no_activity_delta() {
+        let stream = Stream::default();
+        let runtime = crate::events::SubagentRuntime::default();
+        stream.announce(
+            "child",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            1,
+            &runtime,
+        );
+        let mut live = stream.subscribe("parent".into(), false);
+        live.try_recv().unwrap();
+        let activity = json!({"kind":"tool","id":"a","title":"Reading","running":true});
+        stream.meta(
+            "child",
+            1,
+            crate::events::SUBAGENT_ACTIVITY_META,
+            activity.clone(),
+        );
+        assert_eq!(
+            live.try_recv().unwrap().1["_meta"][crate::events::SUBAGENT_ACTIVITY_META],
+            activity
+        );
+        let cost = json!({"amount":1.5,"currency":"USD"});
+        let usage = |stream: &Stream, value| {
+            stream.meta("child", 1, crate::events::SUBAGENT_USAGE_META, value);
+            stream
+                .subscribe("parent".into(), false)
+                .try_recv()
+                .unwrap()
+                .1["_meta"]
+                .clone()
+        };
+        usage(&stream, json!({"used":1,"size":10,"cost":cost}));
+        let replayed = usage(&stream, json!({"used":2,"size":10}));
+        assert!(
+            replayed
+                .get(crate::events::SUBAGENT_ACTIVITY_META)
+                .is_none()
+        );
+        assert_eq!(
+            replayed[crate::events::SUBAGENT_USAGE_META],
+            json!({"used":2,"size":10,"cost":cost})
+        );
+        usage(&stream, json!({"used":3,"size":10,"cost":null}));
+        assert_eq!(
+            usage(&stream, json!({"used":4,"size":10}))[crate::events::SUBAGENT_USAGE_META],
+            json!({"used":4,"size":10,"cost":null})
+        );
+    }
+
+    #[test]
+    fn removed_children_yield_their_slots_to_new_ones() {
+        let stream = Stream::default();
+        let runtime = crate::events::SubagentRuntime::default();
+        for index in 0..NODES {
+            let id = format!("child-{index}");
+            stream.announce(&id, "worker", "task", SubagentStatus::Idle, 1, &runtime);
+        }
+        let ids = |stream: &Stream| {
+            let mut snapshot = stream.subscribe("parent".into(), false);
+            std::iter::from_fn(|| snapshot.try_recv().ok())
+                .map(|(_, update)| update["sessionId"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        stream.announce(
+            "late",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            1,
+            &runtime,
+        );
+        assert!(!ids(&stream).contains(&"late".to_owned()));
+        stream.announce(
+            "child-0",
+            "worker",
+            "task",
+            SubagentStatus::Removed,
+            1,
+            &runtime,
+        );
+        stream.announce(
+            "late",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            1,
+            &runtime,
+        );
+        stream.announce(
+            "child-0",
+            "worker",
+            "task",
+            SubagentStatus::Idle,
+            1,
+            &runtime,
+        );
+        let ids = ids(&stream);
+        assert_eq!(ids.len(), NODES);
+        assert!(ids.contains(&"late".to_owned()));
+        assert!(!ids.contains(&"child-0".to_owned()));
     }
 
     #[test]

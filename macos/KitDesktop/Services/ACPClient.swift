@@ -486,12 +486,6 @@ final class ACPClient {
         return events
     }
 
-    static func compactionEvent(_ update: Dictionary) -> Dictionary? {
-        guard update["sessionUpdate"] as? String == "compaction_update", let status = update["status"] as? String else { return nil }
-        if status == "in_progress" { return ["event": "compaction_started"] }
-        return ["event": "compaction_finished", "ok": status == "completed"]
-    }
-
     private func handleLocked(_ message: RPCEnvelope) {
         if let method = message.method {
             if method == "session/update", let params = message.params, let update = params["update"] as? Dictionary {
@@ -505,10 +499,6 @@ final class ACPClient {
                             self.onRuntimeEvent?(event)
                         }
                     }
-                    return
-                }
-                if let event = Self.compactionEvent(update) {
-                    DispatchQueue.main.async { self.onRuntimeEvent?(event) }
                     return
                 }
                 do {

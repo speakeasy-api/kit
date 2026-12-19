@@ -663,7 +663,7 @@ final class ConversationController: ObservableObject {
     }
 
     func applyRuntime(_ event: [String: Any]) {
-        guard let kind = event["event"] as? String, expectedRuntimeSessionID != nil else { return }
+        guard event["event"] is String, expectedRuntimeSessionID != nil else { return }
         var roster = agentRoster
         let applied = roster.apply(event: event, nowMS: Self.nowMilliseconds())
         // Rejected rows can still teach us ownership needed to fence later
@@ -672,14 +672,7 @@ final class ConversationController: ObservableObject {
             if !client.childSessions.roster.rowsByID.isEmpty { roster.syncStreamed(client.childSessions.roster) }
             agentRoster = roster
             scheduleRosterPrune()
-            return
         }
-        switch kind {
-        case "compaction_started": status = "Compacting context…"
-        case "compaction_finished": status = (event["ok"] as? Bool == true) ? "Context compaction finished" : "Context compaction failed"
-        default: return
-        }
-        transcriptRevision += 1
     }
 
     private func appendChunk(role: TranscriptRole, content: DesktopContentBlock) {

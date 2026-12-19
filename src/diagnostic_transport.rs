@@ -5,12 +5,14 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Receiver, SyncSender},
+        mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
 };
 
 const CAPACITY: usize = 256;
 const MAX_FRAME_BYTES: usize = 16 * 1024;
+// A loss recorded after the queue drained has no later frame to report it.
+const LOSS_CHECK: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Clone)]
 pub(crate) struct Transport {
@@ -63,16 +65,17 @@ fn write_loop(
     receiver: Receiver<Vec<u8>>,
     diagnostics_lost: &AtomicBool,
 ) -> io::Result<()> {
-    while let Ok(frame) = receiver.recv() {
+    loop {
+        let frame = receiver.recv_timeout(LOSS_CHECK);
         if diagnostics_lost.swap(false, Ordering::AcqRel) {
             writer.write_all(b"kit: some child diagnostics were dropped\n")?;
         }
-        writer.write_all(&frame)?;
+        match frame {
+            Ok(frame) => writer.write_all(&frame)?,
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return Ok(()),
+        }
     }
-    if diagnostics_lost.swap(false, Ordering::AcqRel) {
-        writer.write_all(b"kit: some child diagnostics were dropped\n")?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]

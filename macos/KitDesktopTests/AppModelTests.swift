@@ -490,6 +490,13 @@ final class AgentRosterTests: XCTestCase {
         XCTAssertEqual(roster.counts, AgentRosterCounts(total: 1, starting: 1, working: 0, idle: 0))
     }
 
+    func testRosterNamesAParentFromItsRow() {
+        var roster = AgentRoster()
+        XCTAssertTrue(roster.apply(event: event(id: "outer", name: "Researcher", status: "working"), nowMS: 100))
+        XCTAssertTrue(roster.apply(event: event(id: "inner", name: "Verifier", status: "working", parentID: "outer", created: 20), nowMS: 100))
+        XCTAssertEqual(roster.rowsByID["inner"]?.parentName, "Researcher")
+    }
+
     func testTreePreservesAncestryAndMarksMissingParents() throws {
         var roster = AgentRoster()
         XCTAssertTrue(roster.apply(event: event(id: "child", name: "Builder", status: "working", parentID: "parent", parentName: "Lead", created: 20), nowMS: 100))

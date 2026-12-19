@@ -137,6 +137,11 @@ pub fn start_recovery_worker() {
                         let _ = std::io::stderr().write_all(
                             b"kit: internal storage memory budget exhausted; cancelling work and shutting down. Unpersisted data cannot survive process exit.\n",
                         );
+                        // Shutdown drops client connections; let observers
+                        // deliver the exhaustion they were just woken for.
+                        if !shutdown_token().is_cancelled() && state().receiver_count() > 0 {
+                            std::thread::sleep(EXHAUSTION_NOTICE_GRACE);
+                        }
                         request_shutdown();
                     }
                     if status.pending_operations > 0 {
@@ -186,6 +191,8 @@ pub fn start_recovery_worker() {
     });
 }
 
+const EXHAUSTION_NOTICE_GRACE: Duration = Duration::from_millis(250);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct StorageState {
     pub(crate) pending: bool,
@@ -197,7 +204,8 @@ fn state() -> &'static tokio::sync::watch::Sender<StorageState> {
     STATE.get_or_init(|| tokio::sync::watch::channel(StorageState::default()).0)
 }
 
-/// Current process-wide durability state followed by every later change.
+/// Latest process-wide durability state. Observers see the newest value, not
+/// every intermediate transition.
 pub(crate) fn subscribe() -> tokio::sync::watch::Receiver<StorageState> {
     state().subscribe()
 }

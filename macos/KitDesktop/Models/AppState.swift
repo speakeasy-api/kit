@@ -288,7 +288,7 @@ struct AgentRosterRow: Identifiable, Equatable {
     let generation: UInt64
     let task: String
     let parentID: String?
-    let parentName: String?
+    var parentName: String?
     let harness: String
     let model: String?
     let createdAtMS: UInt64
@@ -456,7 +456,10 @@ struct AgentRoster: Equatable {
     mutating func apply(event: [String: Any], nowMS: UInt64) -> Bool {
         switch event["event"] as? String {
         case "subagent_state_changed":
-            guard let row = Self.parseRow(event) else { return false }
+            guard var row = Self.parseRow(event) else { return false }
+            if row.parentName == nil, let parentID = row.parentID {
+                row.parentName = rowsByID[parentID]?.name ?? rowsByID[row.id].flatMap { $0.parentID == parentID ? $0.parentName : nil }
+            }
             if let parentID = row.parentID { parentsByID[row.id] = parentID }
             removeCleanedDescendants()
             guard !cleanedIDs.contains(row.id) else { return false }
