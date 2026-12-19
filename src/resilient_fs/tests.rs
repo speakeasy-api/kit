@@ -3120,4 +3120,21 @@ fn buffered_create_new_conflict_keeps_ancestor_directory_rename_and_unrelated_wr
     handle.write_all(b"!").unwrap();
     handle.sync_data().unwrap();
     assert_eq!(native::read(src2.join("lost")).unwrap(), b"new file!");
+
+    // An in-place buffered `Fs::write` reuses the same logical object while
+    // replacing its `meta.identity`; conflict recovery must still detach the
+    // stale handle so later mutations on it cannot truncate the competing file.
+    let overwritten = t.path("overwritten");
+    t.faults.arm(Point::Rename, libc::ENOSPC);
+    t.fs.create_new(&overwritten, b"ours").unwrap();
+    let stale_handle = OpenOptions::new()
+        .write(true)
+        .open_in(&t.fs, &overwritten)
+        .unwrap();
+    t.fs.write(&overwritten, b"updated").unwrap();
+    native::write(&overwritten, b"other writer").unwrap();
+    t.faults.clear();
+    assert_eq!(t.fs.recover().remaining_operations, 0);
+    stale_handle.set_len(0).unwrap();
+    assert_eq!(native::read(&overwritten).unwrap(), b"other writer");
 }

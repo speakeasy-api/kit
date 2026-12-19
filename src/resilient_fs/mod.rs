@@ -683,7 +683,7 @@ enum Action {
         image: Image,
         permissions: Permissions,
         create_new: bool,
-        object_identity: Option<u64>,
+        object: Option<std::sync::Weak<Mutex<Object>>>,
         stage: u8,
     },
     Mkdir {
@@ -1548,7 +1548,7 @@ impl Fs {
         image: Image,
         permissions: Permissions,
         create_new: bool,
-        object_identity: Option<u64>,
+        object: Option<std::sync::Weak<Mutex<Object>>>,
     ) -> Action {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         s.next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1573,7 +1573,7 @@ impl Fs {
             image,
             permissions,
             create_new,
-            object_identity,
+            object,
             stage: 0,
         }
     }
@@ -1840,28 +1840,28 @@ impl Fs {
             s.lost_creates.push_back(path.to_path_buf());
         }
     }
-    fn detach_lost_object(s: &mut State, lost_identity: Option<u64>) {
-        let Some(lost_identity) = lost_identity else {
+    fn detach_lost_object(s: &mut State, lost_object: Option<&std::sync::Weak<Mutex<Object>>>) {
+        let Some(lost_object) = lost_object.and_then(std::sync::Weak::upgrade) else {
             return;
         };
-        for object in s.objects.iter().filter_map(|w| w.upgrade()) {
-            if let Ok(mut object) = lock(&object)
-                && object.meta.identity == lost_identity
-            {
-                object.path = None;
-            }
+        if let Ok(mut object) = lock(&lost_object) {
+            object.path = None;
         }
         s.entries.retain(|entry| {
             !entry
                 .object
                 .as_ref()
-                .and_then(|o| lock(o).ok())
-                .is_some_and(|o| o.meta.identity == lost_identity)
+                .is_some_and(|o| Arc::ptr_eq(o, &lost_object))
         });
     }
-    fn discard_create_conflict(&self, s: &mut State, lost_path: &Path, lost_identity: Option<u64>) {
+    fn discard_create_conflict(
+        &self,
+        s: &mut State,
+        lost_path: &Path,
+        lost_object: Option<std::sync::Weak<Mutex<Object>>>,
+    ) {
         let mut tracked = vec![lost_path.to_path_buf()];
-        Self::detach_lost_object(s, lost_identity);
+        Self::detach_lost_object(s, lost_object.as_ref());
         Self::record_lost_create(s, lost_path);
 
         let mut remaining = VecDeque::with_capacity(s.pending.len());
@@ -1891,16 +1891,24 @@ impl Fs {
                         remaining.push_back(pending);
                     }
                 }
-                Action::Put { path, .. }
-                | Action::Mkdir { path, .. }
+                Action::Put { path, object, .. } => {
+                    if tracked.iter().any(|p| path == p || path.starts_with(p)) {
+                        Self::detach_lost_object(s, object.as_ref());
+                        self.abandon(&pending.action);
+                    } else {
+                        // An independent later mutation reusing a vacated source path
+                        // supersedes any earlier lost-create marker at that path.
+                        s.lost_creates.retain(|lost| lost != path);
+                        remaining.push_back(pending);
+                    }
+                }
+                Action::Mkdir { path, .. }
                 | Action::Unlink { path, .. }
                 | Action::Chmod { path, .. }
                 | Action::Sync { path } => {
                     if tracked.iter().any(|p| path == p || path.starts_with(p)) {
                         self.abandon(&pending.action);
                     } else {
-                        // An independent later mutation reusing a vacated source path
-                        // supersedes any earlier lost-create marker at that path.
                         s.lost_creates.retain(|lost| lost != path);
                         remaining.push_back(pending);
                     }
@@ -1949,7 +1957,7 @@ impl Fs {
                                 Action::Put {
                                     path,
                                     create_new: true,
-                                    object_identity,
+                                    object,
                                     stage: 2,
                                     ..
                                 },
@@ -1957,11 +1965,11 @@ impl Fs {
                         }) = s.pending.front()
                     {
                         let lost_path = path.clone();
-                        let lost_identity = *object_identity;
+                        let lost_object = object.clone();
                         if let Some(lost) = s.pending.pop_front() {
                             self.abandon(&lost.action);
                         }
-                        self.discard_create_conflict(s, &lost_path, lost_identity);
+                        self.discard_create_conflict(s, &lost_path, lost_object);
                         discarded_conflict.get_or_insert((lost_path, e));
                         continue;
                     }
@@ -1989,7 +1997,7 @@ impl Fs {
                 image,
                 permissions,
                 create_new,
-                object_identity: _,
+                object: _,
                 stage,
             } => {
                 let directory = path.parent().ok_or_else(|| {
@@ -2366,7 +2374,7 @@ impl Fs {
             Image::memory(data.clone()),
             perms,
             create_new,
-            Some(meta.identity),
+            None,
         );
         self.submit(&mut s, a)?;
         if new_object {
@@ -2385,6 +2393,19 @@ impl Fs {
         } else {
             Arc::new(Mutex::new(Object::memory(data.clone(), meta)))
         };
+        if let Some(Pending {
+            action:
+                Action::Put {
+                    path: pending_path,
+                    object: slot,
+                    ..
+                },
+            ..
+        }) = s.pending.back_mut()
+            && pending_path == &path
+        {
+            *slot = Some(Arc::downgrade(&object));
+        }
         Self::entry(&mut s, path.clone(), Some(object))?;
         self.rebase(&mut s)?;
         Self::prune(&mut s);
@@ -3078,7 +3099,7 @@ impl OpenOptions {
                 Image::memory(data.clone()),
                 perms,
                 o.create_new,
-                Some(meta.identity),
+                None,
             );
             fs.submit(&mut s, a)?;
             let object = if let Some(obj) = obj {
@@ -3087,6 +3108,19 @@ impl OpenOptions {
             } else {
                 Arc::new(Mutex::new(Object::memory(data.clone(), meta)))
             };
+            if let Some(Pending {
+                action:
+                    Action::Put {
+                        path: pending_path,
+                        object: slot,
+                        ..
+                    },
+                ..
+            }) = s.pending.back_mut()
+                && pending_path == &p
+            {
+                *slot = Some(Arc::downgrade(&object));
+            }
             Fs::entry(&mut s, p.clone(), Some(object))?;
         }
         fs.rebase(&mut s)?;
@@ -3223,7 +3257,14 @@ impl File {
         if let Some(path) = &path {
             s.entries.try_reserve(1).map_err(|_| allocation_oom())?;
             s.objects.try_reserve(1).map_err(|_| allocation_oom())?;
-            let action = Fs::put_action(&mut s, path, image.clone(), perms, false, None);
+            let action = Fs::put_action(
+                &mut s,
+                path,
+                image.clone(),
+                perms,
+                false,
+                Some(Arc::downgrade(&self.object)),
+            );
             self.fs.submit(&mut s, action)
         } else {
             self.fs.reserve(&mut s, image.payload_bytes(), 0)?;
