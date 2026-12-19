@@ -651,15 +651,17 @@ fn historical_references_and_envelopes_migrate_without_rewriting() {
     assert_eq!(f.store.resolve("session", &reference).unwrap(), bytes);
     assert_eq!(f.store.resolve("session", &decoded).unwrap(), bytes);
     assert_eq!(disk::read(f.object(&reference)).unwrap(), envelope);
-    let mut migrated = legacy;
-    migrate_file_reference(&mut migrated);
-    let once = migrated.clone();
-    migrate_file_reference(&mut migrated);
+    let migrated =
+        serde_json::to_value(serde_json::from_value::<FileReference>(legacy).unwrap()).unwrap();
+    let once =
+        serde_json::to_value(serde_json::from_value::<FileReference>(migrated.clone()).unwrap())
+            .unwrap();
     assert_eq!(migrated, once);
     assert!(migrated["path"].is_null());
-    let mut current = json!(reference);
-    let before = current.clone();
-    migrate_file_reference(&mut current);
+    let before = json!(reference);
+    let current =
+        serde_json::to_value(serde_json::from_value::<FileReference>(before.clone()).unwrap())
+            .unwrap();
     assert_eq!(current, before);
     for invalid in [
         json!("relative.png"),

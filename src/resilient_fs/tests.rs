@@ -2743,3 +2743,41 @@ fn prepared_replace_preserves_preflight_file_validation() {
     );
     assert_eq!(native::read(&path).unwrap(), b"old");
 }
+
+#[test]
+#[cfg(unix)]
+fn append_durable_writes_in_place_when_healthy_and_buffers_on_outage() {
+    use std::os::unix::fs::MetadataExt;
+    let t = Fixture::new();
+    let path = t.path("transcript.jsonl");
+    t.fs.create_new_private(&path, b"header\n").unwrap();
+    assert_eq!(
+        t.fs.create_new_private(&path, b"dup").unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    let initial_ino = native::metadata(&path).unwrap().ino();
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open_in(&t.fs, &path)
+        .unwrap();
+    file.append_durable(b"line1\n").unwrap();
+    file.append_durable(b"line2\n").unwrap();
+    // Healthy in-place append avoids temp-file rename and full-file copy.
+    assert_eq!(native::metadata(&path).unwrap().ino(), initial_ino);
+    assert_eq!(native::read(&path).unwrap(), b"header\nline1\nline2\n");
+    assert_eq!(file.metadata().unwrap().len(), 19);
+
+    // Outage rolls back and buffers via resilient fallback, then recovers.
+    t.faults.arm(Point::Write, libc::ENOSPC);
+    file.append_durable(b"line3\n").unwrap();
+    assert_eq!(t.fs.status().pending_operations, 1);
+    assert_eq!(t.fs.read(&path).unwrap(), b"header\nline1\nline2\nline3\n");
+    assert_eq!(native::read(&path).unwrap(), b"header\nline1\nline2\n");
+    t.faults.clear();
+    t.fs.require_disk(&path).unwrap();
+    assert_eq!(
+        native::read(&path).unwrap(),
+        b"header\nline1\nline2\nline3\n"
+    );
+}

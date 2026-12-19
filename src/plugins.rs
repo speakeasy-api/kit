@@ -3789,6 +3789,7 @@ fn resolve_archive(
     match fs::symlink_metadata(&destination) {
         Ok(metadata) if metadata.file_type().is_dir() => {
             verify_cached_archive(&destination, &bytes)?;
+            return select_package_root(&destination, subdir.as_deref());
         }
         Ok(_) => {
             return Err(format!(
@@ -4162,25 +4163,26 @@ fn validate_relative_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 fn write_entry(reader: &mut impl Read, output: &Path, declared_size: u64) -> Result<(), String> {
+    if declared_size > MAX_FILE_BYTES {
+        return Err(format!("invalid extracted size for {}", output.display()));
+    }
     if let Some(parent) = output.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(output)
-        .map_err(|error| {
-            format!(
-                "could not create extracted file {}: {error}",
-                output.display()
-            )
-        })?;
-    let copied = io::copy(&mut reader.take(MAX_FILE_BYTES + 1), &mut file)
+    let mut bytes = Vec::with_capacity(declared_size as usize);
+    reader
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
         .map_err(|error| format!("could not extract {}: {error}", output.display()))?;
-    if copied != declared_size || copied > MAX_FILE_BYTES {
+    if bytes.len() as u64 != declared_size || bytes.len() as u64 > MAX_FILE_BYTES {
         return Err(format!("invalid extracted size for {}", output.display()));
     }
-    file.flush().map_err(|error| error.to_string())
+    fs::create_new(output, &bytes).map_err(|error| {
+        format!(
+            "could not create extracted file {}: {error}",
+            output.display()
+        )
+    })
 }
 
 fn select_package_root(extraction: &Path, subdir: Option<&Path>) -> Result<PathBuf, String> {

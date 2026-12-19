@@ -31,6 +31,50 @@ pub(super) fn render_copyable_at_width(
 
 /// Render the complete document while retaining source ranges for viewport placement.
 /// A table is one layout unit: its source range belongs to its final rendered line.
+/// Computes the byte and line lengths of the stable completed prefix of
+/// `suffix` that cannot change when additional text is streamed. Completed
+/// prose lines (including inline code and links) and fully closed fenced code
+/// blocks are stable; unclosed fences, potential tables, inline images (when
+/// reserved), and incomplete trailing lines remain in the re-rendered suffix.
+pub(super) fn stable_prefix_split(suffix: &str, reserve_images: bool) -> (usize, usize) {
+    let mut stable_bytes = 0;
+    let mut stable_lines = 0;
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut pending_bytes = 0;
+    let mut pending_lines = 0;
+    for line in suffix.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let raw = line.strip_suffix('\n').unwrap_or(line);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((marker, length)) = open_fence {
+            pending_bytes += line.len();
+            pending_lines += 1;
+            if fence_line(raw).is_some_and(|candidate| closing_fence(candidate, marker, length)) {
+                stable_bytes += pending_bytes;
+                stable_lines += pending_lines;
+                pending_bytes = 0;
+                pending_lines = 0;
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some((marker, length, _)) = fence_line(raw).and_then(opening_fence) {
+            open_fence = Some((marker, length));
+            pending_bytes = line.len();
+            pending_lines = 1;
+            continue;
+        }
+        if line.contains('|') || (reserve_images && line.contains("![")) {
+            break;
+        }
+        stable_bytes += line.len();
+        stable_lines += 1;
+    }
+    (stable_bytes, stable_lines)
+}
+
 pub(super) fn render_copyable_with_sources(
     source: &str,
     max_width: Option<usize>,
@@ -129,7 +173,7 @@ pub(super) fn render_copyable_with_sources(
             continue;
         }
         let mut line = block_line(raw, trimmed);
-        if split_images {
+        if split_images && line.spans.iter().any(|span| span.image_end) {
             // Parse the whole line first, so emphasis spanning a preview retains
             // its style. Only prose is split: tables and fences remain intact.
             let mut references = image_references(raw).into_iter();
@@ -280,7 +324,7 @@ fn table_cells(line: &str) -> Option<Vec<String>> {
         return None;
     }
     let line = line.trim();
-    if line.is_empty() {
+    if line.is_empty() || !line.contains('|') {
         return None;
     }
 
@@ -540,6 +584,9 @@ impl DelimiterMatches {
             image_parentheses: std::collections::HashMap::new(),
             link_destinations: std::collections::HashMap::new(),
         };
+        if !source.contains('[') && !source.contains('(') {
+            return matches;
+        }
         let mut raw_brackets = Vec::new();
         let mut image_parentheses = Vec::new();
         let mut brackets = Vec::new();
@@ -970,6 +1017,20 @@ fn inline_with_link_destinations_and_ranges(
     mut destinations: Option<&mut Vec<(Range<usize>, String)>>,
     labels: &[(Range<usize>, String)],
 ) -> Vec<LinkedSpan> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    if labels.is_empty()
+        && !source.contains(['`', '*', '_', '[', '!', '\n'])
+        && !source.contains("http://")
+        && !source.contains("https://")
+    {
+        return vec![LinkedSpan {
+            span: Span::styled(source.to_owned(), base),
+            url: None,
+            image_end: false,
+        }];
+    }
     let mut spans = Vec::new();
     let mut plain = String::new();
     let mut rest = source;
@@ -992,17 +1053,21 @@ fn inline_with_link_destinations_and_ranges(
         .peekable();
     // A failed underscore closer search must not rescan the remaining line for
     // every opener. These are precisely the old parser's eligible closers.
-    let underscore_closers: Vec<_> = source
-        .match_indices('_')
-        .filter_map(|(index, _)| {
-            (!source[..index].ends_with(char::is_whitespace)
-                && source[index + 1..]
-                    .chars()
-                    .next()
-                    .is_none_or(|character| !character.is_alphanumeric()))
-            .then_some(index)
-        })
-        .collect();
+    let underscore_closers: Vec<_> = if source.contains('_') {
+        source
+            .match_indices('_')
+            .filter_map(|(index, _)| {
+                (!source[..index].ends_with(char::is_whitespace)
+                    && source[index + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|character| !character.is_alphanumeric()))
+                .then_some(index)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     while !rest.is_empty() {
         let relative = source.len() - rest.len();
         while markers.peek().is_some_and(|(index, _)| *index < relative) {

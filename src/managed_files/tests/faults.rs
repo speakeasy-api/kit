@@ -226,7 +226,7 @@ fn fault_child() {
     let error = store.import("session", &manifest.source, None).unwrap_err();
     assert_eq!(error, manifest.mode.expected_error());
     let directory = store.session_directory("session");
-    let object = disk::read_dir(&directory)
+    let native_object = disk::read_dir(&directory)
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find(|path| {
@@ -235,20 +235,35 @@ fn fault_child() {
                 .to_str()
                 .unwrap()
                 .starts_with("file_")
-        })
-        .expect("native managed object was created before the fault");
+        });
     match manifest.mode {
-        Mode::Write => assert!(disk::read(&object).unwrap().is_empty()),
-        Mode::Sync => {
-            // The native payload was written before the injected sync error.
-            // Fs then abandons the unpublished replacement, retaining only the
-            // previously durable empty object, not unsynced payload contents.
-            assert!(disk::read(&object).unwrap().is_empty());
+        Mode::Write | Mode::Sync => {
+            // Single-shot atomic create_new_private never leaves an empty or
+            // partial native object behind when write or sync faults.
+            assert!(
+                native_object.is_none(),
+                "atomic create_new_private must not leave a native object on fault: {native_object:?}"
+            );
         }
         Mode::NoSpace => {
             // Show that writes were accepted as a complete memory-backed envelope
             // while native storage cannot retain it. This is real Fs behavior,
             // not a callback asserting which implementation method was called.
+            assert!(
+                native_object.is_none(),
+                "atomic create_new_private must not leave a partial native object on ENOSPC: {native_object:?}"
+            );
+            let object = fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .find(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_str()
+                        .unwrap()
+                        .starts_with("file_")
+                })
+                .expect("memory-backed managed object exists in resilient_fs overlay");
             let accepted = fs::read(&object).unwrap();
             assert!(accepted.starts_with(MAGIC));
             let header_len = u32::from_le_bytes(accepted[8..12].try_into().unwrap()) as usize;
@@ -257,7 +272,7 @@ fn fault_child() {
             assert_eq!(payload, disk::read(&manifest.source).unwrap());
             assert_eq!(payload.len() as u64, header.file.size_bytes);
             assert_eq!(blake3::hash(payload).to_hex().as_str(), header.digest);
-            assert!(disk::metadata(&object).unwrap().len() < accepted.len() as u64);
+            assert!(disk::metadata(&object).is_err());
             assert!(fs::global().status().pending_operations > 0);
             assert_eq!(
                 fs::require_disk(&object).unwrap_err().raw_os_error(),

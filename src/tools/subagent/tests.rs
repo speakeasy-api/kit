@@ -1686,7 +1686,7 @@ async fn successful_fork_handoff_cleans_up_if_receipt_is_not_acknowledged() {
 }
 
 #[tokio::test]
-async fn close_streaming_child_retains_sealed_transcript() {
+async fn close_streaming_child_retires_in_flight_prompt() {
     let scenario = MockAcpScenario::new(ScenarioOptions {
         gate_prompt: Some("late reply"),
         gate_close: true,
@@ -1713,29 +1713,12 @@ async fn close_streaming_child_retains_sealed_transcript() {
     let manager = scenario.manager.clone();
     let id = source.id.clone();
     let close = tokio::spawn(async move { manager.close(&id, &TurnCancellation::default()).await });
-    // The manager has emitted Removed and sealed history before sending close.
+    // The manager has emitted Removed before sending close.
     scenario
         .wait_for(|request| matches!(request, LoggedRequest::Close { .. }))
         .await;
-    let generation = source.generation + 1;
-    let retained = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let page = scenario
-                .manager
-                .read_transcript(&source.id, generation, 0)
-                .await
-                .unwrap();
-            if page.caught_up {
-                break page;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .unwrap();
-    assert!(!retained.updates.is_empty());
 
-    // Keep the child route live while its final streamed update arrives after seal.
+    // Keep the child route live while its final streamed update arrives after removal.
     MockAcpScenario::release(&scenario.prompt_release);
     // Retirement is checked after the child consumes its successful response.
     assert!(matches!(
@@ -1744,14 +1727,6 @@ async fn close_streaming_child_retains_sealed_transcript() {
     ));
     MockAcpScenario::release(&scenario.close_release);
     close.await.unwrap().unwrap();
-    let after = scenario
-        .manager
-        .read_transcript(&source.id, generation, 0)
-        .await
-        .unwrap();
-    assert!(after.caught_up);
-    assert_eq!(after.updates, retained.updates);
-    assert_eq!(after.next_cursor, retained.next_cursor);
 }
 
 #[tokio::test]

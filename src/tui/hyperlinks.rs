@@ -196,9 +196,15 @@ fn invalidate(buffer: &Buffer, old: &Links, new: &Links) -> Vec<(u16, u16, Cell)
     if old == new {
         return forced;
     }
-    // Walk grapheme starts, never the continuation cell or an image's Skip cell.
-    // A former link may now lie inside a *different* wide grapheme.
-    for y in buffer.area.top()..buffer.area.bottom() {
+    let touched_rows: std::collections::BTreeSet<u16> = old
+        .keys()
+        .chain(new.keys())
+        .map(|&(_, y)| y)
+        .filter(|&y| y >= buffer.area.top() && y < buffer.area.bottom())
+        .collect();
+    // Walk grapheme starts only on rows with old or new links, never the
+    // continuation cell or an image's Skip cell.
+    for y in touched_rows {
         let mut x = buffer.area.left();
         while x < buffer.area.right() {
             let cell = &buffer[(x, y)];
@@ -239,6 +245,9 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
         let mut metadata = self.metadata.borrow_mut();
         let forced = std::mem::take(&mut metadata.forced);
         let links = &metadata.links;
+        if forced.is_empty() && links.is_empty() {
+            return self.inner.draw(content);
+        }
         // Merge metadata-only updates with the real diff before printing. Using
         // AlwaysUpdate on the frame would persist in Ratatui's previous buffer
         // and cause a redundant repaint when that marker disappears next frame.

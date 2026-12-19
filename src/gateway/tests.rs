@@ -1113,7 +1113,7 @@ fn resident_snapshot_follows_replay_and_precedes_success() {
         .unwrap()
         .events
         .iter()
-        .map(|(_, m)| m)
+        .map(|(_, m, _)| m)
         .collect();
     assert_eq!(events.len(), 5);
     assert_eq!(events[1]["params"]["update"]["id"], "done");
@@ -1903,9 +1903,13 @@ fn resident_startup_omitted_or_empty_mcp_retains_overlay() {
                 let response = &attachment.events.back().unwrap().1;
                 assert_eq!(response["id"], 71);
                 assert_eq!(response["result"]["sessionId"], "resident");
-                assert!(attachment.events.iter().any(
-                    |(_, message)| message["params"]["update"]["state"] == actor.state["state"]
-                ));
+                assert!(
+                    attachment
+                        .events
+                        .iter()
+                        .any(|(_, message, _)| message["params"]["update"]["state"]
+                            == actor.state["state"])
+                );
             }
         }
     }

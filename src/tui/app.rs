@@ -2289,11 +2289,18 @@ impl App {
         }
         self.blocks.iter().find_map(|block| match block {
             Block::User(message) => {
-                let text = message
-                    .text
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+                // Header display truncates well below 256 bytes; avoid scanning
+                // and collecting tens of kilobytes of pasted prompt text per frame.
+                let mut text = String::new();
+                for word in message.text.split_whitespace() {
+                    if !text.is_empty() {
+                        text.push(' ');
+                    }
+                    text.push_str(word);
+                    if text.len() >= 256 {
+                        break;
+                    }
+                }
                 (!text.is_empty()).then_some(text)
             }
             _ => None,

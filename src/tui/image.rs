@@ -168,8 +168,12 @@ impl ImageRuntime {
         let loader = self.loader.as_mut()?;
         // Remember failures so redraw does not repeatedly contact an endpoint.
         // Successful entries use the bounded decoded-image LRU cache.
+        if loader.seen.len() >= 4096 {
+            loader.seen.retain(|seen_key| {
+                self.cache.contains_key(seen_key) || loader.pending.contains(seen_key)
+            });
+        }
         if !loader.seen.contains(&key)
-            && loader.seen.len() < 4096
             && loader.pending.len() < 3
             && loader.requests.try_send((key, source())).is_ok()
         {

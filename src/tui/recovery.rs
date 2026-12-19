@@ -94,10 +94,15 @@ pub(super) fn notification(
     route: &Arc<Mutex<ActiveSessionRoute>>,
 ) -> Option<QueuedUpdate> {
     let addressed_session = notification.session_id.to_string();
-    let mut size = Size(0);
-    let sized = serde_json::to_writer(&mut size, &notification).is_ok();
     let marker = notification.meta.as_ref().and_then(|meta| meta.get(META));
     let parsed = marker.and_then(|marker| serde_json::from_value::<Marker>(marker.clone()).ok());
+    let (size, sized) = if parsed.as_ref().is_some_and(|m| m.kind == Kind::Replay) {
+        let mut size = Size(0);
+        let sized = serde_json::to_writer(&mut size, &notification).is_ok();
+        (size, sized)
+    } else {
+        (Size(0), true)
+    };
     let mut ingress = ingress.lock().ok()?;
     let mut route = route.lock().ok()?;
     // Recovery is scoped to the attached root, while child events retain

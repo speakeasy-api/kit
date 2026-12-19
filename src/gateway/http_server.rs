@@ -600,10 +600,9 @@ impl Connection {
                 };
                 self.flush_with_response(&channel, response).await?;
                 drop(charged_frame);
+            } else {
+                self.flush(&channel).await?;
             }
-            // Drain after every inbound frame as well as idle ticks; a busy
-            // client cannot starve updates or let its own controller lease lapse.
-            self.flush(&channel).await?;
         }
     }
 }

@@ -1,5 +1,5 @@
 use std::{
-    io::{self, Write as _},
+    io,
     path::{Path, PathBuf},
 };
 
@@ -43,19 +43,8 @@ pub(crate) fn write(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
         } else {
             path.with_file_name(format!("{stem}-{attempt}.{extension}"))
         };
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .private(true)
-            .open(&candidate)
-        {
-            Ok(mut file) => {
-                if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
-                    let _ = fs::remove_file(&candidate);
-                    return Err(error);
-                }
-                return Ok(candidate);
-            }
+        match fs::create_new_private(&candidate, bytes) {
+            Ok(()) => return Ok(candidate),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }

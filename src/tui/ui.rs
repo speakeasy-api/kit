@@ -1332,7 +1332,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
         spans
     };
     let width = |left: &[(u8, Vec<Span<'static>>)], right: &[(u8, Vec<Span<'static>>)]| {
-        Line::from(prefix.clone()).width()
+        spans_width(&prefix)
             + Line::from(join(left, " ")).width()
             + 2
             + Line::from(join(right, " ▏ ")).width()
@@ -1367,9 +1367,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
     spans.extend(join(&left, " "));
     let right_spans = join(&right, " ▏ ");
     let gap = (area.width as usize)
-        .saturating_sub(
-            Line::from(spans.clone()).width() + Line::from(right_spans.clone()).width() + 1,
-        )
+        .saturating_sub(spans_width(&spans) + spans_width(&right_spans) + 1)
         .max(1);
     spans.push(Span::raw(" ".repeat(gap)));
     // The session id is a click target: where it starts is where the fields
@@ -1378,13 +1376,13 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
         .get(session_field)
         .filter(|(priority, _)| *priority == 3)
         .map(|(_, field)| {
-            let before = Line::from(spans.clone()).width()
+            let before = spans_width(&spans)
                 + Line::from(join(&right[..session_field], " ▏ ")).width()
                 + if session_field > 0 { 3 } else { 0 };
             Rect::new(
                 area.x + u16::try_from(before).unwrap_or(u16::MAX),
                 area.y,
-                u16::try_from(Line::from(field.clone()).width()).unwrap_or(u16::MAX),
+                u16::try_from(spans_width(field)).unwrap_or(u16::MAX),
                 1,
             )
         });
@@ -1891,15 +1889,7 @@ fn incremental_agent_rows(
         });
     let offset = cached.stable_prefix.len();
     let suffix = &text[offset..];
-    let mut stable_bytes = 0;
-    let mut stable_lines = 0;
-    for line in suffix.split_inclusive('\n') {
-        if !line.ends_with('\n') || line.contains(['`', '~', '|', '[']) {
-            break;
-        }
-        stable_bytes += line.len();
-        stable_lines += 1;
-    }
+    let (stable_bytes, stable_lines) = markdown::stable_prefix_split(suffix, reserve_images);
     cached.rows.truncate(cached.prefix_rows);
     let (mut rows, mut images) = agent_block_rows(suffix, block, width, reserve_images);
     let new_prefix_rows = rows
@@ -1980,7 +1970,7 @@ fn agent_block_rows(
 ) -> (Vec<CachedTranscriptRow>, Vec<CachedTranscriptImage>) {
     let mut rows = Vec::new();
     let mut placements = Vec::new();
-    if !reserve_images {
+    if !reserve_images || !text.contains("![") {
         append_agent_rows(&mut rows, text, 0, block_index, width);
         return (rows, placements);
     }
@@ -2023,6 +2013,10 @@ fn agent_block_rows(
         }
     }
     (rows, placements)
+}
+
+fn spans_width(spans: &[Span<'_>]) -> usize {
+    spans.iter().map(Span::width).sum()
 }
 
 fn append_agent_rows(
@@ -2353,7 +2347,7 @@ fn spread(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize)
     if right.is_empty() {
         return Line::from(left);
     }
-    let used = Line::from(left.clone()).width() + Line::from(right.clone()).width();
+    let used = spans_width(&left) + spans_width(&right);
     let gap = if used + 2 <= width { width - used } else { 2 };
     left.push(Span::raw(" ".repeat(gap)));
     left.extend(right);
@@ -2764,7 +2758,7 @@ fn tool_header(
     }
     // The title gives way before the meta wraps onto a second row.
     let room = width
-        .saturating_sub(2 + UnicodeWidthStr::width(kind) + 2 + Line::from(right.clone()).width())
+        .saturating_sub(2 + UnicodeWidthStr::width(kind) + 2 + spans_width(&right))
         .max(8);
     left.push(Span::styled(
         truncate_to_width(call.display_title(), room),
@@ -2939,7 +2933,7 @@ fn agent_lines(
         span.content = truncate_to_width(&span.content, prefix_room).into();
         prefix_room = prefix_room.saturating_sub(span.width());
     }
-    let prefix_width = Line::from(first.clone()).width();
+    let prefix_width = spans_width(&first);
     let identity_room = width.saturating_sub(prefix_width + 4 + gap + generation_width + 2);
     let identity = truncate_to_width(&identity.join(" · "), identity_room);
     let mut right = Vec::new();
@@ -2948,12 +2942,12 @@ fn agent_lines(
         right.push(Span::raw("  "));
     }
     right.push(Span::styled(generation, theme::faint()));
-    let name_room = width.saturating_sub(prefix_width + Line::from(right.clone()).width() + gap);
+    let name_room = width.saturating_sub(prefix_width + spans_width(&right) + gap);
     first.push(Span::styled(
         truncate_to_width(&format!("{}{ancestry}", row.name), name_room),
         theme::text(),
     ));
-    let used = Line::from(first.clone()).width() + Line::from(right.clone()).width();
+    let used = spans_width(&first) + spans_width(&right);
     first.push(Span::raw(" ".repeat(width.saturating_sub(used))));
     first.extend(right);
     let first = Line::from(first);
@@ -2998,7 +2992,7 @@ fn agent_lines(
     if let Some(cost) = &row.cost {
         tail.push(cost_label(cost.amount, &cost.currency));
     }
-    let used = Line::from(third.clone()).width();
+    let used = spans_width(&third);
     third.push(Span::styled(
         truncate_to_width(&tail.join(" · "), width.saturating_sub(used)),
         theme::faint(),
@@ -3189,7 +3183,7 @@ fn draw_dock(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool) {
                 "↵ send · esc cancel "
             };
             let right = vec![Span::styled(hint, theme::faint())];
-            let right_width = Line::from(right.clone()).width();
+            let right_width = spans_width(&right);
             let prefix = " ↳ branch before ";
             let room = width
                 .saturating_sub(UnicodeWidthStr::width(prefix) + right_width + 4)
@@ -3212,9 +3206,7 @@ fn draw_dock(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool) {
             right.push(Span::styled("   ^k stop", theme::faint()));
         }
         right.push(Span::raw(" "));
-        let room = width
-            .saturating_sub(15 + Line::from(right.clone()).width() + 2)
-            .max(8);
+        let room = width.saturating_sub(15 + spans_width(&right) + 2).max(8);
         let left = vec![
             Span::styled(" ◔ ", Style::default().fg(theme::warn_color())),
             Span::styled("background  ", theme::dim()),

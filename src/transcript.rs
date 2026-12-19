@@ -162,36 +162,38 @@ fn is_interrupted_assistant(item: &Item) -> bool {
         )
 }
 
-fn hash_value(hasher: &mut blake3::Hasher, value: &impl serde::Serialize) {
-    if let Ok(bytes) = serde_json::to_vec(value) {
-        hasher.update(&(bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+fn hash_value(hasher: &mut blake3::Hasher, scratch: &mut Vec<u8>, value: &impl serde::Serialize) {
+    scratch.clear();
+    if serde_json::to_writer(&mut *scratch, value).is_ok() {
+        hasher.update(&(scratch.len() as u64).to_le_bytes());
+        hasher.update(scratch);
     }
 }
 
-fn user_occurrence_digest(id: &str, item: &Item) -> String {
+fn user_occurrence_digest(scratch: &mut Vec<u8>, id: &str, item: &Item) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kit-fork-occ-v1:bu:");
     hasher.update(id.as_bytes());
-    hash_value(&mut hasher, &item.id);
-    hash_value(&mut hasher, &item.created_at);
-    hash_value(&mut hasher, &item.parts);
+    hash_value(&mut hasher, scratch, &item.id);
+    hash_value(&mut hasher, scratch, &item.created_at);
+    hash_value(&mut hasher, scratch, &item.parts);
     hasher.finalize().to_hex().to_string()
 }
 
-fn agent_occurrence_digest(id: &str, items: &[&Item]) -> String {
+fn agent_occurrence_digest(scratch: &mut Vec<u8>, id: &str, items: &[&Item]) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kit-fork-occ-v1:aa:");
     hasher.update(id.as_bytes());
     for item in items {
-        hash_value(&mut hasher, &item.id);
-        hash_value(&mut hasher, &item.created_at);
-        hash_value(&mut hasher, &item.parts);
+        hash_value(&mut hasher, scratch, &item.id);
+        hash_value(&mut hasher, scratch, &item.created_at);
+        hash_value(&mut hasher, scratch, &item.parts);
     }
     hasher.finalize().to_hex().to_string()
 }
 
 fn tool_occurrence_digest(
+    scratch: &mut Vec<u8>,
     call_id: &str,
     call_item: &Item,
     call: &ToolCallPart,
@@ -200,13 +202,13 @@ fn tool_occurrence_digest(
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"kit-fork-occ-v1:at:");
     hasher.update(call_id.as_bytes());
-    hash_value(&mut hasher, &call_item.id);
-    hash_value(&mut hasher, &call_item.created_at);
-    hash_value(&mut hasher, &call_item.parts);
-    hash_value(&mut hasher, &call.name);
-    hash_value(&mut hasher, &call.input);
-    hash_value(&mut hasher, &result_item.id);
-    hash_value(&mut hasher, &result_item.created_at);
+    hash_value(&mut hasher, scratch, &call_item.id);
+    hash_value(&mut hasher, scratch, &call_item.created_at);
+    hash_value(&mut hasher, scratch, &call_item.parts);
+    hash_value(&mut hasher, scratch, &call.name);
+    hash_value(&mut hasher, scratch, &call.input);
+    hash_value(&mut hasher, scratch, &result_item.id);
+    hash_value(&mut hasher, scratch, &result_item.created_at);
     hasher.finalize().to_hex().to_string()
 }
 
@@ -224,6 +226,7 @@ pub(crate) fn fork_boundaries(
     is_replayable_part: impl Fn(&Part) -> bool,
 ) -> Vec<ForkBoundary> {
     let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
+    let mut hash_scratch = Vec::with_capacity(4096);
     let active: Vec<usize> = transcript
         .iter()
         .enumerate()
@@ -380,7 +383,7 @@ pub(crate) fn fork_boundaries(
                         boundaries.push(ForkBoundary {
                             kind: ForkBoundaryKind::BeforeUserMessage(id.to_owned()),
                             prefix_len: active[group_start],
-                            occurrence_digest: user_occurrence_digest(id, item),
+                            occurrence_digest: user_occurrence_digest(&mut hash_scratch, id, item),
                         });
                     }
                 }
@@ -443,7 +446,11 @@ pub(crate) fn fork_boundaries(
                     boundaries.push(ForkBoundary {
                         kind: ForkBoundaryKind::AfterAgentMessage(id.to_owned()),
                         prefix_len: run_end_idx + 1,
-                        occurrence_digest: agent_occurrence_digest(id, &run_items),
+                        occurrence_digest: agent_occurrence_digest(
+                            &mut hash_scratch,
+                            id,
+                            &run_items,
+                        ),
                     });
                 }
             }
@@ -479,6 +486,7 @@ pub(crate) fn fork_boundaries(
                         kind: ForkBoundaryKind::AfterToolCall(anchor_id.to_owned()),
                         prefix_len: idx + 1,
                         occurrence_digest: tool_occurrence_digest(
+                            &mut hash_scratch,
                             anchor_id,
                             &transcript[call_item_idx],
                             call,

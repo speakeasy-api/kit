@@ -1462,6 +1462,14 @@ impl Fs {
         Ok(())
     }
     fn preflight(&self, s: &State, path: &Path) -> io::Result<()> {
+        self.preflight_open(s, path, false).map(|_| ())
+    }
+    fn preflight_open(
+        &self,
+        s: &State,
+        path: &Path,
+        append: bool,
+    ) -> io::Result<Option<Box<dyn BackendFile>>> {
         self.authority(path)?;
         self.secure_path(s, path, false)?;
         self.parent(s, path)?;
@@ -1491,20 +1499,24 @@ impl Fs {
                 path,
                 &DiskOpenOptions {
                     write: true,
+                    append,
                     ..Default::default()
                 },
             ) {
-                Ok(_) => {}
-                Err(e) if self.bufferable(&e) => {}
+                Ok(file) => return Ok(Some(file)),
+                Err(e) if self.bufferable(&e) => return Ok(None),
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
                         && s.entries
                             .iter()
-                            .any(|e| e.path == path && e.object.is_some()) => {}
+                            .any(|e| e.path == path && e.object.is_some()) =>
+                {
+                    return Ok(None);
+                }
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(None)
     }
     fn put_action(s: &mut State, path: &Path, image: Image, permissions: Permissions) -> Action {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -2074,13 +2086,19 @@ impl Fs {
             .map_err(|e| error(io::ErrorKind::InvalidData, &e.to_string()))
     }
     pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, contents: C) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents.as_ref(), false, false)
+        self.replace_impl(path.as_ref(), contents.as_ref(), false, false, false)
     }
     pub fn replace<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true)
+        self.replace_impl(path.as_ref(), contents, false, true, false)
     }
     pub fn replace_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true)
+        self.replace_impl(path.as_ref(), contents, true, true, false)
+    }
+    pub fn create_new<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
+        self.replace_impl(path.as_ref(), contents, false, true, true)
+    }
+    pub fn create_new_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
+        self.replace_impl(path.as_ref(), contents, true, true, true)
     }
     fn replace_impl(
         &self,
@@ -2088,10 +2106,18 @@ impl Fs {
         contents: &[u8],
         private: bool,
         new_object: bool,
+        create_new: bool,
     ) -> io::Result<()> {
         let path = self.norm(path)?;
         let mut s = self.state()?;
         self.recover_before(&mut s)?;
+        if create_new {
+            match self.lookup(&s, &path) {
+                Ok(_) => return Err(error(io::ErrorKind::AlreadyExists, "path exists")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         self.preflight(&s, &path)?;
         s.entries.try_reserve(1).map_err(|_| allocation_oom())?;
         s.objects.try_reserve(1).map_err(|_| allocation_oom())?;
@@ -2400,6 +2426,28 @@ impl Fs {
     }
     fn mkdir_all(&self, path: &Path, private: bool) -> io::Result<()> {
         let p = self.norm(path)?;
+        match self.metadata(&p) {
+            Ok(m) if m.is_dir() => {
+                #[cfg(unix)]
+                if private {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (m.permissions().mode() & 0o777) != 0o700 {
+                        self.set_permissions(&p, permissions(true, true))?;
+                    } else if self.lease.is_some() {
+                        self.authority(&p)?;
+                    }
+                }
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(error(
+                    io::ErrorKind::NotADirectory,
+                    "ancestor is not a directory",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let mut cur = PathBuf::new();
         for c in p.components() {
             cur.push(c.as_os_str());
@@ -2983,6 +3031,101 @@ impl File {
         self.fs.rebase(&mut s)?;
         Ok(data.len())
     }
+    /// Append bytes durably to an append-only log (such as JSONL transcripts
+    /// that tolerate incomplete trailing records on abrupt crash). On a healthy
+    /// disk this writes only the appended bytes via O_APPEND + sync_data in O(k)
+    /// instead of copying the entire file; on bufferable storage failure it
+    /// rolls back any partial bytes and falls back to the resilient queue.
+    pub fn append_durable(&self, data: &[u8]) -> io::Result<()> {
+        if !self.write || !self.append {
+            return Err(error(
+                io::ErrorKind::PermissionDenied,
+                "handle is not appendable",
+            ));
+        }
+        if data.is_empty() {
+            return self.sync_data();
+        }
+        {
+            let mut s = self.fs.state()?;
+            self.fs.recover_before(&mut s)?;
+            if s.pending.is_empty() {
+                let mut cursor = lock(&self.cursor)?;
+                let mut object = lock(&self.object)?;
+                if !object.dirty
+                    && let Source::Native(native) = &object.image.source
+                    && let Some(path) = object.path.clone()
+                {
+                    let (meta, disk_identity) = {
+                        let native = lock(native)?;
+                        (native.metadata()?, native.identity()?)
+                    };
+                    if disk_identity.is_none() {
+                        return Err(error(
+                            io::ErrorKind::PermissionDenied,
+                            "native file identity unavailable",
+                        ));
+                    }
+                    let same_named = match self.fs.service.backend.identity(&path, false) {
+                        Ok(named) if same_disk_identity(disk_identity, named) => true,
+                        Ok(None) => {
+                            return Err(error(
+                                io::ErrorKind::PermissionDenied,
+                                "native identity unavailable",
+                            ));
+                        }
+                        Ok(_) => {
+                            object.path = None;
+                            false
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            object.path = None;
+                            false
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if same_named {
+                        let start = meta.len();
+                        let end = start
+                            .checked_add(data.len() as u64)
+                            .ok_or_else(allocation_oom)?;
+                        object.image.base_len = start;
+                        object.image.len = start;
+                        let identity = object.meta.identity;
+                        object.meta = Metadata::disk(meta, disk_identity);
+                        object.meta.identity = identity;
+                        drop(object);
+                        let writable = self.fs.preflight_open(&s, &path, true)?;
+                        if let Some(mut writable) = writable
+                            && same_disk_identity(disk_identity, writable.identity()?)
+                            && writable.metadata()?.len() == start
+                        {
+                            match writable.write_all(data).and_then(|()| writable.sync_data()) {
+                                Ok(()) => {
+                                    let mut object = lock(&self.object)?;
+                                    object.image.base_len = end;
+                                    object.image.len = end;
+                                    object.meta.len = end;
+                                    object.meta.modified = SystemTime::now();
+                                    object.meta.disk = None;
+                                    *cursor = end;
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    let _ = writable.set_len(start);
+                                    if !self.fs.bufferable(&e) {
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.mutate(None, data, None)?;
+        self.sync_data()
+    }
     pub fn set_len(&self, size: u64) -> io::Result<()> {
         self.mutate(None, &[], Some(size)).map(|_| ())
     }
@@ -3114,6 +3257,12 @@ pub fn replace<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
 }
 pub fn replace_private<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
     global().replace_private(path, contents)
+}
+pub fn create_new<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
+    global().create_new(path, contents)
+}
+pub fn create_new_private<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
+    global().create_new_private(path, contents)
 }
 pub fn set_permissions<P: AsRef<Path>>(path: P, p: Permissions) -> io::Result<()> {
     global().set_permissions(path, p)

@@ -180,10 +180,17 @@ fn wrap_linked_line(line: &LinkedLine, width: usize) -> Vec<(Vec<LinkedSpan>, St
             });
             continue;
         }
+        let mut run = String::new();
         for character in chunk.chars() {
-            let character = character.to_string();
-            let character_width = character.width();
+            let character_width = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
             if used + character_width > width {
+                if !run.is_empty() {
+                    spans.push(LinkedSpan {
+                        span: Span::styled(std::mem::take(&mut run), style),
+                        url: url.clone(),
+                        image_end: false,
+                    });
+                }
                 let before = std::mem::take(&mut separator);
                 let trailing = trim_linked_and_push(&mut lines, &mut spans, before);
                 separator.push_str(&trailing);
@@ -197,9 +204,12 @@ fn wrap_linked_line(line: &LinkedLine, width: usize) -> Vec<(Vec<LinkedSpan>, St
                 }
             }
             used += character_width;
+            run.push(character);
+        }
+        if !run.is_empty() {
             spans.push(LinkedSpan {
-                span: Span::styled(character, style),
-                url: url.clone(),
+                span: Span::styled(run, style),
+                url,
                 image_end: false,
             });
         }

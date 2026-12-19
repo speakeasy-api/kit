@@ -2,7 +2,7 @@
 //! capabilities within their importing session; the path is a movable local copy.
 use std::{
     collections::HashMap,
-    io::{Cursor, Read as _, Write as _},
+    io::{Cursor, Read as _},
     path::{Path, PathBuf},
 };
 
@@ -50,8 +50,6 @@ impl<'de> Deserialize<'de> for FileReference {
     fn deserialize<D: serde::Deserializer<'de>>(
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
-        let mut value = Value::deserialize(deserializer)?;
-        migrate_file_reference(&mut value);
         #[derive(Deserialize)]
         #[serde(remote = "FileReference", deny_unknown_fields)]
         struct Current {
@@ -60,20 +58,15 @@ impl<'de> Deserialize<'de> for FileReference {
             version: u32,
             id: String,
             name: String,
+            #[serde(default)]
             path: Option<String>,
             mime_type: String,
             size_bytes: u64,
             image: ImageDimensions,
         }
-        let reference = Current::deserialize(value).map_err(serde::de::Error::custom)?;
+        let reference = Current::deserialize(deserializer)?;
         reference.validate().map_err(serde::de::Error::custom)?;
         Ok(reference)
-    }
-}
-
-fn migrate_file_reference(value: &mut Value) {
-    if let Some(object) = value.as_object_mut() {
-        object.entry("path").or_insert(Value::Null);
     }
 }
 
@@ -132,7 +125,7 @@ impl FileStore {
         if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
             return Err("read_file requires a regular file no larger than 8 MiB".into());
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(metadata.len() as usize);
         file.take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(display)?;
@@ -226,31 +219,17 @@ impl FileStore {
         // No descriptor is published until all durability barriers succeed.
         // Partial and cancelled imports may leave unreachable objects, never a
         // reference that claims an in-memory-only snapshot survived a restart.
-        let mut output = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .private(true)
-            .open(&destination)
-            .map_err(display)?;
-        output.write_all(MAGIC).map_err(display)?;
-        output
-            .write_all(&(header.len() as u32).to_le_bytes())
-            .map_err(display)?;
-        output.write_all(&header).map_err(display)?;
-        output.write_all(bytes).map_err(display)?;
-        output.sync_all().map_err(display)?;
+        let mut envelope = Vec::with_capacity(MAGIC.len() + 4 + header.len() + bytes.len());
+        envelope.extend_from_slice(MAGIC);
+        envelope.extend_from_slice(&(header.len() as u32).to_le_bytes());
+        envelope.extend_from_slice(&header);
+        envelope.extend_from_slice(bytes);
+        fs::create_new_private(&destination, &envelope).map_err(display)?;
         fs::require_disk(&destination).map_err(display)?;
         if source.is_none() {
             let exports = directory.join("exports");
             fs::create_private_dir_all(&exports).map_err(display)?;
-            let mut output = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .private(true)
-                .open(&export)
-                .map_err(display)?;
-            output.write_all(bytes).map_err(display)?;
-            output.sync_all().map_err(display)?;
+            fs::create_new_private(&export, bytes).map_err(display)?;
             fs::require_disk(&export).map_err(display)?;
             fs::sync_directory(&exports).map_err(display)?;
             fs::require_disk(&exports).map_err(display)?;
@@ -297,7 +276,7 @@ impl FileStore {
         if length != 12 + header_length as u64 + selected.size_bytes {
             return Err("managed file envelope length does not match its payload".into());
         }
-        let mut bytes = Vec::new();
+        let mut bytes = Vec::with_capacity(selected.size_bytes as usize);
         file.take(MAX_FILE_BYTES + 1)
             .read_to_end(&mut bytes)
             .map_err(display)?;
@@ -318,7 +297,8 @@ impl FileStore {
         cancellation: Option<&TurnCancellation>,
     ) -> Result<Vec<Part>> {
         let mut selection = Selection::default();
-        selection.walk(value, String::new(), 0)?;
+        let mut pointer = String::new();
+        selection.walk(value, &mut pointer, 0)?;
         let mut validated: HashMap<String, FileReference> = HashMap::new();
         let mut selected = Vec::new();
         let mut label_bytes = 0_usize;
@@ -461,7 +441,7 @@ struct Selection {
 }
 
 impl Selection {
-    fn walk(&mut self, value: &Value, pointer: String, depth: usize) -> Result<()> {
+    fn walk(&mut self, value: &Value, pointer: &mut String, depth: usize) -> Result<()> {
         self.nodes += 1;
         if self.nodes > MAX_NODES || depth > MAX_DEPTH || pointer.len() > 2048 {
             return Err("compose return exceeds file-selection traversal budget".into());
@@ -472,7 +452,7 @@ impl Selection {
                     return Err("compose return exceeds 64 File reference occurrences".into());
                 }
                 self.files
-                    .push((pointer, FileReference::from_value(value)?));
+                    .push((pointer.clone(), FileReference::from_value(value)?));
             }
             Value::Object(object) => {
                 // Check before allocating a sorted traversal frontier.
@@ -481,23 +461,35 @@ impl Selection {
                 }
                 let mut entries = object.iter().collect::<Vec<_>>();
                 entries.sort_unstable_by_key(|(a, _)| *a);
+                let saved = pointer.len();
                 for (key, child) in entries {
                     if key.len() > MAX_HEADER_BYTES {
                         return Err("compose return key exceeds file-selection label budget".into());
                     }
-                    self.walk(
-                        child,
-                        format!("{pointer}/{}", key.replace('~', "~0").replace('/', "~1")),
-                        depth + 1,
-                    )?;
+                    pointer.push('/');
+                    for ch in key.chars() {
+                        match ch {
+                            '~' => pointer.push_str("~0"),
+                            '/' => pointer.push_str("~1"),
+                            _ => pointer.push(ch),
+                        }
+                    }
+                    let result = self.walk(child, pointer, depth + 1);
+                    pointer.truncate(saved);
+                    result?;
                 }
             }
             Value::Array(array) => {
                 if array.len() > MAX_NODES - self.nodes {
                     return Err("compose return exceeds file-selection traversal budget".into());
                 }
+                let saved = pointer.len();
                 for (index, child) in array.iter().enumerate() {
-                    self.walk(child, format!("{pointer}/{index}"), depth + 1)?;
+                    use std::fmt::Write as _;
+                    let _ = write!(pointer, "/{index}");
+                    let result = self.walk(child, pointer, depth + 1);
+                    pointer.truncate(saved);
+                    result?;
                 }
             }
             _ => {}
