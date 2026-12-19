@@ -19,10 +19,7 @@ use std::{
     time::Instant,
 };
 
-use crate::{
-    events::{self, RuntimeEvent},
-    session::SessionObserver,
-};
+use crate::session::SessionObserver;
 
 mod background;
 pub mod policy;
@@ -2316,24 +2313,6 @@ impl AutomaticCompactor {
         };
         let reason_label = format!("{reason:?}");
         let started = Instant::now();
-        let report_runtime = self.persistence.is_some();
-        if report_runtime {
-            events::emit(&RuntimeEvent::CompactionStarted {
-                reason: reason_label.clone(),
-                at: events::now_millis(),
-            });
-        }
-        let finish = |ok, compacted| {
-            if report_runtime {
-                events::emit(&RuntimeEvent::CompactionFinished {
-                    reason: reason_label.clone(),
-                    ok,
-                    compacted,
-                    millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                });
-            }
-        };
-
         let before = cursor.len();
         let preparation_wait_started = Instant::now();
         let prepared = if let Some(preparation) = &self.preparation {
@@ -2382,7 +2361,13 @@ impl AutomaticCompactor {
             preparation.cancel(result.is_ok());
         }
         let mut metadata = MetadataMap::new();
-        metadata.insert("reason".into(), format!("{reason:?}").into());
+        metadata.insert("reason".into(), reason_label.into());
+        metadata.insert(
+            "millis".into(),
+            u64::try_from(started.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .into(),
+        );
         metadata.insert(
             "prepared_reused".into(),
             (used_prepared && result.is_ok()).into(),
@@ -2399,19 +2384,16 @@ impl AutomaticCompactor {
                 if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
                     metadata.insert("cancelled".into(), true.into());
                     lifecycle.finish(false, metadata);
-                    finish(false, false);
                     return Err(LoopError::Cancelled);
                 }
                 if compacted == **cursor {
                     lifecycle.finish(false, metadata);
-                    finish(true, false);
                     return Ok(());
                 }
                 if compacted.is_empty() {
                     let error = "cannot persist an empty transcript replacement".to_string();
                     metadata.insert("error".into(), error.clone().into());
                     lifecycle.finish(false, metadata);
-                    finish(false, false);
                     return Err(LoopError::Mutator(error));
                 }
                 if ctx.recovery.is_none()
@@ -2447,7 +2429,6 @@ impl AutomaticCompactor {
                 }
                 **cursor = compacted;
                 lifecycle.finish(true, metadata);
-                finish(true, true);
                 Ok(())
             }
             Err(error) => {
@@ -2457,7 +2438,6 @@ impl AutomaticCompactor {
                 );
                 metadata.insert("error".into(), error.to_string().into());
                 lifecycle.finish(false, metadata);
-                finish(false, false);
                 match error {
                     CompactionError::Cancelled => Err(LoopError::Cancelled),
                     other => Err(LoopError::Mutator(other.to_string())),

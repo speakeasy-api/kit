@@ -1012,6 +1012,13 @@ impl Server {
             .meta
             .get_or_insert_with(Map::new)
             .insert("kit/fork/replay".into(), serde_json::json!({}));
+        capabilities.meta.get_or_insert_with(Map::new).insert(
+            crate::events::STORAGE_STATE_CAPABILITY.into(),
+            Value::Object(Map::from_iter([(
+                "method".into(),
+                Value::String(crate::events::STORAGE_STATE_METHOD.into()),
+            )])),
+        );
         capabilities
             .session
             .get_or_insert_with(wire::SessionCapabilities::new)
@@ -1441,9 +1448,8 @@ impl Server {
             token,
             completed,
         };
-        let subagent_updates = driver
-            .subagents
-            .subscribe_updates(session_id.to_string(), replay_history);
+        let subagents = driver.subagents.clone();
+        let subagent_updates = subagents.subscribe_updates(session_id.to_string(), replay_history);
         let initial_cancellation = handle.cancellation_handle().checkpoint();
         let actor_task = tokio::spawn(async move {
             let _guard = guard;
@@ -1468,7 +1474,15 @@ impl Server {
                 }
                 let actor = std::pin::pin!(super::subagents::with_updates(
                     session_actor(actor, initial_cancellation),
-                    Some(subagent_updates),
+                    {
+                        let mut first = Some(subagent_updates);
+                        let session_id = session_id.to_string();
+                        move || {
+                            first.take().or_else(|| {
+                                Some(subagents.subscribe_updates(session_id.clone(), false))
+                            })
+                        }
+                    },
                     |session_id, update| {
                         if let Some(update) = super::subagents::v2_update(update) {
                             connection.send_notification(wire::UpdateSessionNotification::new(
@@ -1569,9 +1583,6 @@ impl Server {
                 });
             }
         };
-        crate::events::emit(&crate::events::RuntimeEvent::SessionStarted {
-            session_id: session_id.to_string(),
-        });
         drop(actor_task);
         Ok(AttachedSession {
             creation,
@@ -3882,13 +3893,36 @@ pub(crate) fn component(
         .on_receive_request(
             {
                 let state = Arc::clone(&state);
-                async move |request: wire::InitializeRequest, responder, _cx| {
+                async move |request: wire::InitializeRequest, responder, cx| {
                     let span = crate::telemetry::incoming::span(request.meta.as_ref());
+                    let storage_state = request.capabilities.meta.as_ref().is_some_and(|meta| {
+                        meta.contains_key(crate::events::STORAGE_STATE_CAPABILITY)
+                    });
                     async {
                         responder.respond_with_result(state.initialize(request).map_err(sdk_error))
                     }
                     .instrument(span)
-                    .await
+                    .await?;
+                    if storage_state {
+                        let connection = cx.clone();
+                        cx.spawn(async move {
+                            let mut state = crate::storage_runtime::subscribe();
+                            loop {
+                                let current = *state.borrow_and_update();
+                                if connection
+                                    .send_notification(super::StorageStateNotification {
+                                        pending: current.pending,
+                                        exhausted: current.exhausted,
+                                    })
+                                    .is_err()
+                                    || state.changed().await.is_err()
+                                {
+                                    return Ok(());
+                                }
+                            }
+                        })?;
+                    }
+                    Ok(())
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -8276,6 +8310,76 @@ mod tests {
         server.abort();
         let _ = server.await;
         result.expect("exhaustion client timed out").unwrap();
+    }
+
+    #[tokio::test]
+    async fn v2_storage_state_is_sent_only_to_clients_that_ask() {
+        for opted_in in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let runtime = Runtime::with_session_provider_and_credentials(
+                root.path(),
+                "gpt-5.4",
+                crate::ProviderKind::OpenAiSubscription,
+                crate::runtime::SessionRequest {
+                    id: crate::session::new_id(),
+                    resume: false,
+                    force: false,
+                },
+                crate::credentials::CredentialStorage::Memory,
+            )
+            .unwrap();
+            let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+            let router = v2_router(runtime, SessionRegistry::new());
+            let server = tokio::spawn(async move { router.connect_to(agent_transport).await });
+            let (states, mut received) = tokio::sync::mpsc::unbounded_channel();
+            let client = agent_client_protocol::Client
+                .v2()
+                .on_receive_notification(
+                    async move |state: crate::protocols::acp::StorageStateNotification, _cx| {
+                        let _ = states.send(state);
+                        Ok(())
+                    },
+                    agent_client_protocol::on_receive_notification!(),
+                )
+                .connect_with(client_transport, async move |connection| {
+                    let initialize = || {
+                        let mut capabilities = wire::ClientCapabilities::new();
+                        if opted_in {
+                            capabilities = capabilities.meta(Map::from_iter([(
+                                crate::events::STORAGE_STATE_CAPABILITY.to_owned(),
+                                json!({}),
+                            )]));
+                        }
+                        wire::InitializeRequest::new(
+                            wire::ProtocolVersion::V2,
+                            wire::Implementation::new("storage-test", "0"),
+                        )
+                        .capabilities(capabilities)
+                    };
+                    let response = connection.send_request(initialize()).block_task().await?;
+                    assert_eq!(
+                        response.capabilities.meta.as_ref().unwrap()
+                            [crate::events::STORAGE_STATE_CAPABILITY]["method"],
+                        crate::events::STORAGE_STATE_METHOD
+                    );
+                    if opted_in {
+                        let state = received.recv().await.unwrap();
+                        let current = *crate::storage_runtime::subscribe().borrow();
+                        assert_eq!(
+                            (state.pending, state.exhausted),
+                            (current.pending, current.exhausted)
+                        );
+                    } else {
+                        connection.send_request(initialize()).block_task().await?;
+                        assert!(received.try_recv().is_err());
+                    }
+                    Ok(())
+                });
+            let result = timeout(Duration::from_secs(2), client).await;
+            server.abort();
+            let _ = server.await;
+            result.expect("storage state client timed out").unwrap();
+        }
     }
 
     #[tokio::test]

@@ -200,6 +200,15 @@ impl App {
         {
             return;
         }
+        let incoming = |key: &str| update.meta.value().and_then(|meta| meta.get(key)).cloned();
+        let lifecycle = incoming(crate::events::SUBAGENT_RUNTIME_META)
+            .and_then(|value| serde_json::from_value::<crate::events::SubagentRuntime>(value).ok())
+            .and_then(|runtime| runtime.lifecycle);
+        let activity = incoming(crate::events::SUBAGENT_ACTIVITY_META).and_then(|value| {
+            serde_json::from_value::<crate::events::SubagentActivity>(value).ok()
+        });
+        let usage = incoming(crate::events::SUBAGENT_USAGE_META)
+            .and_then(|value| serde_json::from_value::<crate::events::SubagentUsage>(value).ok());
         let association = self
             .child_sessions
             .entry(id.clone())
@@ -229,6 +238,42 @@ impl App {
             .and_then(|value| {
                 serde_json::from_value::<crate::events::SubagentRuntime>(value.clone()).ok()
             });
+        if let (Some(lifecycle), Some(runtime)) = (lifecycle, &runtime) {
+            let parent_id = (parent != root).then(|| parent.to_owned());
+            self.apply_runtime(RuntimeEvent::SubagentStateChanged {
+                id: id.clone(),
+                name: title.clone().unwrap_or_else(|| id.clone()),
+                status: lifecycle.status,
+                outcome: lifecycle.outcome,
+                generation: lifecycle.generation,
+                task: description.clone().unwrap_or_default(),
+                parent_name: parent_id
+                    .as_ref()
+                    .and_then(|parent| self.agents.get(parent))
+                    .map(|row| row.name.clone()),
+                parent_id,
+                harness: runtime.harness.clone(),
+                vendor: runtime.vendor,
+                model: runtime.model.clone(),
+                created_at_unix_ms: runtime.created_at_unix_ms,
+                generation_started_at_unix_ms: runtime.generation_started_at_unix_ms,
+                generation_finished_at_unix_ms: runtime.generation_finished_at_unix_ms,
+            });
+        }
+        if let Some(activity) = activity {
+            self.apply_runtime(RuntimeEvent::SubagentActivity {
+                id: id.clone(),
+                activity,
+            });
+        }
+        if let Some(usage) = usage {
+            self.apply_runtime(RuntimeEvent::SubagentUsage {
+                id: id.clone(),
+                used: usage.used,
+                size: usage.size,
+                cost: usage.cost,
+            });
+        }
         if self.child_roster_retired(&id) {
             if let Some(view) = self.child_views.get_mut(&id) {
                 view.disable("Child removed; retained transcript is read-only");
@@ -265,7 +310,7 @@ impl App {
             row.generation_started_at_unix_ms = runtime.generation_started_at_unix_ms;
             row.generation_finished_at_unix_ms = runtime.generation_finished_at_unix_ms;
         }
-        if state_changed {
+        if state_changed && lifecycle.is_none() {
             row.status = work_status(state.as_ref());
             if row.status != SubagentStatus::Working {
                 row.focus_can_steer = false;
@@ -874,28 +919,43 @@ mod tests {
         status: SubagentStatus,
         outcome: Option<GenerationOutcome>,
     ) {
-        app.apply(Update::Runtime(RuntimeEvent::SessionStarted {
-            session_id: "root".into(),
-        }));
-        app.apply_runtime_at(
-            RuntimeEvent::SubagentStateChanged {
-                id: id.into(),
-                name: id.into(),
+        let runtime = crate::events::SubagentRuntime {
+            harness: "acp.kit".into(),
+            vendor: HarnessVendor::Kit,
+            model: None,
+            created_at_unix_ms: 100,
+            generation_started_at_unix_ms: 100,
+            generation_finished_at_unix_ms: (status == SubagentStatus::Removed)
+                .then(crate::events::now_millis),
+            lifecycle: Some(crate::events::SubagentLifecycle {
                 status,
                 outcome,
                 generation,
-                task: "task".into(),
-                parent_id: None,
-                parent_name: None,
-                harness: "acp.kit".into(),
-                vendor: HarnessVendor::Kit,
-                model: None,
-                created_at_unix_ms: 100,
-                generation_started_at_unix_ms: 100,
-                generation_finished_at_unix_ms: (status == SubagentStatus::Removed)
-                    .then_some(10_000),
-            },
-            10_000,
+            }),
+        };
+        let state = match status {
+            SubagentStatus::Starting | SubagentStatus::Working => "running",
+            SubagentStatus::Idle => "idle",
+            SubagentStatus::Removed => "unknown",
+        };
+        send(
+            app,
+            "root",
+            json!({"sessionUpdate":"subagent_update", "sessionId":id, "title":id, "description":"task",
+                "state":{"state":state}, "_meta":{
+                    "kit/subagent/steer":{"generation":generation,"canSteer":false},
+                    "kit/subagent/runtime":runtime
+            }}),
+        );
+    }
+
+    fn runtime_usage(app: &mut App, id: &str, update: &Value) {
+        let usage = crate::acp_child::subagent_usage(update).unwrap();
+        send(
+            app,
+            "root",
+            json!({"sessionUpdate":"subagent_update", "sessionId":id,
+                "_meta":{"kit/subagent/usage":usage}}),
         );
     }
 
@@ -967,32 +1027,25 @@ mod tests {
     }
 
     #[test]
-    fn descendant_cleanup_fences_known_and_late_announced_descendants() {
+    fn removed_parent_fences_known_and_late_announced_descendants() {
         for cleanup_first in [false, true] {
             let mut app = app();
             announce(&mut app, "root", "parent");
             announce(&mut app, "parent", "nested");
             chunk(&mut app, "nested", "history");
-            app.apply(Update::Runtime(RuntimeEvent::SessionStarted {
-                session_id: "root".into(),
-            }));
             if cleanup_first {
-                app.apply(Update::Runtime(RuntimeEvent::SubagentDescendantsRemoved {
-                    ancestor_id: "parent".into(),
-                }));
+                runtime_state(&mut app, "parent", 1, SubagentStatus::Removed, None);
                 announce(&mut app, "parent", "nested");
             } else {
                 announce(&mut app, "parent", "nested");
-                app.apply(Update::Runtime(RuntimeEvent::SubagentDescendantsRemoved {
-                    ancestor_id: "parent".into(),
-                }));
+                runtime_state(&mut app, "parent", 1, SubagentStatus::Removed, None);
             }
             announce(&mut app, "nested", "late-grandchild");
             announce(&mut app, "parent", "late-child");
             assert!(!app.agents.contains_key("nested"));
             assert!(!app.agents.contains_key("late-grandchild"));
             assert!(!app.agents.contains_key("late-child"));
-            assert!(app.agents.contains_key("parent"));
+            assert!(!app.agents.contains_key("parent"));
             assert!(app.child_views.contains_key("nested"));
             assert!(!app.child_views["nested"].can_steer);
         }
@@ -1060,9 +1113,7 @@ mod tests {
             if let Some(cost) = cost {
                 update["cost"] = cost;
             }
-            app.apply(Update::Runtime(
-                crate::acp_child::subagent_usage("child", &update).unwrap(),
-            ));
+            runtime_usage(&mut app, "child", &update);
             assert_eq!(
                 app.child_views["child"]
                     .app
@@ -1088,14 +1139,12 @@ mod tests {
                 chunk(&mut app, "child", "before");
             }
             runtime_state(&mut app, "child", 1, SubagentStatus::Working, None);
-            app.apply(Update::Runtime(RuntimeEvent::SubagentUsage {
-                id: "child".into(),
-                used: 1,
-                size: 10,
-                cost: agent_client_protocol::schema::MaybeUndefined::Value(wire::Cost::new(
-                    3.0, "USD",
-                )),
-            }));
+            runtime_usage(
+                &mut app,
+                "child",
+                &json!({"sessionUpdate":"usage_update","used":1,"size":10,
+                    "cost":{"amount":3.0,"currency":"USD"}}),
+            );
             chunk(&mut app, "child", "after");
             assert_eq!(app.agents["child"].cost.as_ref().unwrap().amount, 3.0);
             send(

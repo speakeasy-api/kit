@@ -8,7 +8,7 @@ final class ACPProcessTests: XCTestCase {
     func testFixtureStreamsRichUpdatesEncodesMediaTimesOutAndCloses() throws {
         let client = makeClient(promptTimeout: 1.0)
         let ready = expectation(description: "ready")
-        let runtime = expectation(description: "runtime events"); runtime.expectedFulfillmentCount = 3
+        let runtime = expectation(description: "runtime events"); runtime.expectedFulfillmentCount = 2
         let diagnostic = expectation(description: "diagnostic")
         let exited = expectation(description: "exited")
         var updates: [DesktopUpdate] = []
@@ -44,8 +44,8 @@ final class ACPProcessTests: XCTestCase {
             return message.content
         }
         XCTAssertEqual(richBlocks, [.image(data: "aGVsbG8=", mimeType: "image/png", uri: nil), .text("rich done")])
-        XCTAssertEqual(runtimeEvents.compactMap { $0["event"] as? String }, ["session_started", "child_started", "child_finished"])
-        XCTAssertEqual(runtimeEvents.first?["session_id"] as? String, "desktop-new")
+        XCTAssertEqual(runtimeEvents.compactMap { $0["event"] as? String }, ["compaction_started", "compaction_finished"])
+        XCTAssertEqual(runtimeEvents.last?["ok"] as? Bool, true)
         XCTAssertTrue(diagnostics.contains("mock diagnostic"))
 
         let directory = temporaryDirectory()

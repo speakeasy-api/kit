@@ -604,6 +604,15 @@ pub(crate) struct TurnStateNotification {
     pub error: Option<String>,
 }
 
+/// Kit-private process-wide durability state, sent once on request and then on
+/// every change to clients that advertise [`crate::events::STORAGE_STATE_CAPABILITY`].
+#[derive(Debug, Clone, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification)]
+#[notification(method = "_kit/storage/state")]
+pub(crate) struct StorageStateNotification {
+    pub pending: bool,
+    pub exhausted: bool,
+}
+
 fn sdk_error(error: AcpRuntimeError) -> agent_client_protocol::Error {
     let detail = error.to_string();
     match authentication_method_id(&detail) {
@@ -2138,11 +2147,14 @@ impl Server {
             token,
             completed,
         };
-        let subagent_updates = self.subagent_updates.load(Ordering::Acquire).then(|| {
-            driver
-                .subagents
-                .subscribe_updates(session_id.to_string(), replay_history)
-        });
+        let subagents = self
+            .subagent_updates
+            .load(Ordering::Acquire)
+            .then(|| driver.subagents.clone());
+        let subagent_parent = session_id.to_string();
+        let subagent_updates = subagents
+            .as_ref()
+            .map(|subagents| subagents.subscribe_updates(subagent_parent.clone(), replay_history));
         let notices_supported = self.notices_supported.load(Ordering::Acquire);
         let actor_task = tokio::spawn(async move {
             let _shutdown_bridge = shutdown_bridge;
@@ -2166,7 +2178,16 @@ impl Server {
                 }
                 let actor = std::pin::pin!(subagents::with_updates(
                     session_actor(actor),
-                    subagent_updates,
+                    {
+                        let mut first = subagent_updates;
+                        move || {
+                            first.take().or_else(|| {
+                                subagents.as_ref().map(|subagents| {
+                                    subagents.subscribe_updates(subagent_parent.clone(), false)
+                                })
+                            })
+                        }
+                    },
                     |session_id, update| {
                         // A child negotiates notice support independently. Do not
                         // forward that update type to a v1 parent without support.
@@ -2236,9 +2257,6 @@ impl Server {
                 });
             }
         };
-        crate::events::emit(&crate::events::RuntimeEvent::SessionStarted {
-            session_id: session_id.to_string(),
-        });
         drop(actor_task);
         Ok(AttachedSession {
             session_id,

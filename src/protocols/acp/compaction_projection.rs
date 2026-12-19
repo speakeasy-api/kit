@@ -35,7 +35,10 @@ impl Projection {
                 ))]
             }
             AgentEvent::MutationFinished {
-                mutator, metadata, ..
+                mutator,
+                metadata,
+                dirty,
+                ..
             } if mutator == "automatic-compaction" => {
                 let id = self.0.swap(0, Ordering::AcqRel);
                 if id == 0 {
@@ -69,6 +72,23 @@ impl Projection {
                 let mut completed = CompactionUpdate::new(id, status);
                 if let Some(error) = error {
                     completed = completed.error(error.to_owned());
+                }
+                if let Ok(outcome) = serde_json::to_value(crate::events::CompactionOutcome {
+                    reason: metadata
+                        .get("reason")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned(),
+                    compacted: *dirty,
+                    millis: metadata
+                        .get("millis")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or_default(),
+                }) {
+                    completed = completed.meta(serde_json::Map::from_iter([(
+                        crate::events::COMPACTION_META.to_owned(),
+                        outcome,
+                    )]));
                 }
                 updates.push(SessionUpdate::CompactionUpdate(completed));
                 updates

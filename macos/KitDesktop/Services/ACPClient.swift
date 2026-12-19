@@ -386,7 +386,6 @@ final class ACPClient {
         var environment = ShellPreferences.environment(
             inheriting: ProcessInfo.processInfo.environment
         )
-        environment["KIT_RUNTIME_EVENTS"] = "1"
         for (key, value) in environmentOverrides { environment[key] = value }
         installReaders()
         let pid = try spawn(executable: executable, arguments: arguments, environment: environment, workingDirectory: root)
@@ -453,16 +452,44 @@ final class ACPClient {
     }
 
     private func emitStderrLineLocked(_ data: Data) {
-        guard var line = String(data: data, encoding: .utf8) else { return }
-        if line.hasPrefix("\u{1}kit-runtime\u{1}") {
-            line.removeFirst(13)
-            if let bytes = line.data(using: .utf8), let event = try? JSONSerialization.jsonObject(with: bytes) as? Dictionary {
-                DispatchQueue.main.async { self.onRuntimeEvent?(event) }
-            }
-        } else {
-            let capped = String(line.prefix(4096))
-            DispatchQueue.main.async { self.onDiagnostic?(capped) }
+        guard let line = String(data: data, encoding: .utf8) else { return }
+        let capped = String(line.prefix(4096))
+        DispatchQueue.main.async { self.onDiagnostic?(capped) }
+    }
+
+    /// Roster observations Kit attaches to a subagent association, most
+    /// authoritative first: lifecycle, then the subtree a removal takes with it.
+    static func runtimeEvents(root: String, session: String, update: Dictionary) -> [Dictionary] {
+        guard let id = update["sessionId"] as? String, let meta = update["_meta"] as? Dictionary else { return [] }
+        var events: [Dictionary] = []
+        if let runtime = meta["kit/subagent/runtime"] as? Dictionary,
+           let lifecycle = runtime["lifecycle"] as? Dictionary, let status = lifecycle["status"] as? String {
+            var event: Dictionary = [
+                "event": "subagent_state_changed", "id": id, "status": status,
+                "name": update["title"] as? String ?? id, "task": update["description"] as? String ?? "",
+            ]
+            if session != root { event["parent_id"] = session }
+            for (key, source) in [("outcome", "outcome"), ("generation", "generation")] { event[key] = lifecycle[source] }
+            for (key, source) in [
+                ("harness", "harness"), ("model", "model"), ("created_at_unix_ms", "createdAtUnixMs"),
+                ("generation_started_at_unix_ms", "generationStartedAtUnixMs"),
+                ("generation_finished_at_unix_ms", "generationFinishedAtUnixMs"),
+            ] { event[key] = runtime[source] }
+            events.append(event)
+            if status == "removed" { events.append(["event": "subagent_descendants_removed", "ancestor_id": id]) }
         }
+        if var usage = meta["kit/subagent/usage"] as? Dictionary {
+            usage["event"] = "subagent_usage"
+            usage["id"] = id
+            events.append(usage)
+        }
+        return events
+    }
+
+    static func compactionEvent(_ update: Dictionary) -> Dictionary? {
+        guard update["sessionUpdate"] as? String == "compaction_update", let status = update["status"] as? String else { return nil }
+        if status == "in_progress" { return ["event": "compaction_started"] }
+        return ["event": "compaction_finished", "ok": status == "completed"]
     }
 
     private func handleLocked(_ message: RPCEnvelope) {
@@ -471,10 +498,17 @@ final class ACPClient {
                 guard let routed = params["sessionId"] as? String, let root = sessionID else { return }
                 if routed != root || update["sessionUpdate"] as? String == "subagent_update" {
                     DispatchQueue.main.async {
-                        if self.childSessions.receive(root: root, session: routed, update: update) {
-                            self.onChildUpdate?()
+                        guard self.childSessions.receive(root: root, session: routed, update: update) else { return }
+                        self.onChildUpdate?()
+                        guard update["sessionUpdate"] as? String == "subagent_update" else { return }
+                        for event in Self.runtimeEvents(root: root, session: routed, update: update) {
+                            self.onRuntimeEvent?(event)
                         }
                     }
+                    return
+                }
+                if let event = Self.compactionEvent(update) {
+                    DispatchQueue.main.async { self.onRuntimeEvent?(event) }
                     return
                 }
                 do {

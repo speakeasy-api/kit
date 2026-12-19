@@ -452,14 +452,6 @@ struct AgentRoster: Equatable {
 
     mutating func reset() { self = AgentRoster() }
 
-    /// A transport gap invalidates live observations, not accumulated provider spend.
-    mutating func invalidateLiveState() {
-        rowsByID.removeAll()
-        usageByID.removeAll()
-        steerableGenerations.removeAll()
-        versions.removeAll()
-    }
-
     @discardableResult
     mutating func apply(event: [String: Any], nowMS: UInt64) -> Bool {
         switch event["event"] as? String {
@@ -471,6 +463,7 @@ struct AgentRoster: Equatable {
             let incoming = Version(generation: row.generation, statusRank: row.status.rank)
             if let current = versions[row.id], incoming <= current { return false }
             versions[row.id] = incoming
+            if row.status != .removed { cleanedAncestors.remove(row.id) }
             if row.status != .working || steerableGenerations[row.id] != row.generation {
                 steerableGenerations.removeValue(forKey: row.id)
             }

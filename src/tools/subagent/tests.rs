@@ -65,28 +65,54 @@ fn listing_id(value: &SubagentListing) -> &str {
     &value.id
 }
 
-type EventLog = Arc<Mutex<Vec<events::RuntimeEvent>>>;
+type Updates = tokio::sync::broadcast::Receiver<(String, Value)>;
+type EventLog = Arc<Mutex<(Updates, Vec<events::RuntimeEvent>)>>;
 
-fn observe_events(mut manager: Subagents) -> (Subagents, EventLog) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let captured = Arc::clone(&events);
-    manager.event_sink = Arc::new(move |event| {
-        captured.lock().unwrap().push(event.clone());
-        Ok(())
-    });
-    (manager, events)
+fn observe_events(manager: Subagents) -> (Subagents, EventLog) {
+    let updates = manager.subscribe_updates("parent".into(), false);
+    (manager, Arc::new(Mutex::new((updates, Vec::new()))))
 }
 
+/// Lifecycle transitions announced to ACP subscribers so far, in order.
 fn emitted(events: &EventLog) -> Vec<events::RuntimeEvent> {
-    events.lock().unwrap().clone()
+    use tokio::sync::broadcast::error::TryRecvError;
+    let mut log = events.lock().unwrap();
+    let (updates, seen) = &mut *log;
+    loop {
+        let update = match updates.try_recv() {
+            Ok((owner, update)) if owner == "parent" => update,
+            Ok(_) | Err(TryRecvError::Lagged(_)) => continue,
+            Err(_) => break,
+        };
+        let Ok(runtime) = serde_json::from_value::<events::SubagentRuntime>(
+            update["_meta"][events::SUBAGENT_RUNTIME_META].clone(),
+        ) else {
+            continue;
+        };
+        let Some(lifecycle) = runtime.lifecycle else {
+            continue;
+        };
+        seen.push(events::RuntimeEvent::SubagentStateChanged {
+            id: update["sessionId"].as_str().unwrap().into(),
+            name: update["title"].as_str().unwrap().into(),
+            status: lifecycle.status,
+            outcome: lifecycle.outcome,
+            generation: lifecycle.generation,
+            task: update["description"].as_str().unwrap().into(),
+            parent_id: None,
+            parent_name: None,
+            harness: runtime.harness,
+            vendor: runtime.vendor,
+            model: runtime.model,
+            created_at_unix_ms: runtime.created_at_unix_ms,
+            generation_started_at_unix_ms: runtime.generation_started_at_unix_ms,
+            generation_finished_at_unix_ms: runtime.generation_finished_at_unix_ms,
+        });
+    }
+    seen.clone()
 }
 
 impl Subagents {
-    fn with_event_sink_for_test(mut self, event_sink: EventSink) -> Self {
-        self.event_sink = event_sink;
-        self
-    }
-
     async fn insert_starting_for_test(&self) -> String {
         let now = events::now_millis();
         let state = self
@@ -1099,27 +1125,6 @@ mod lifecycle_events {
     }
 
     #[tokio::test]
-    async fn nested_runtime_events_include_only_the_immediate_parent() {
-        let root = tempfile::tempdir().unwrap();
-        let base = manager_with_generic_harness(root.path(), Vec::new());
-        let mut config = base.child_config();
-        config.parent_id = Some("s-parent".into());
-        config.parent_name = Some("偵察 🦀".into());
-        let (manager, events) = observe_events(Subagents::new(config));
-
-        manager.insert_starting_for_test().await;
-
-        assert!(matches!(
-            emitted(&events).as_slice(),
-            [events::RuntimeEvent::SubagentStateChanged {
-                parent_id: Some(parent_id),
-                parent_name: Some(parent_name),
-                ..
-            }] if parent_id == "s-parent" && parent_name == "偵察 🦀"
-        ));
-    }
-
-    #[tokio::test]
     async fn emits_committed_create_prompt_failure_and_close_transitions() {
         let root = tempfile::tempdir().unwrap();
         let (manager, events) = observe_events(manager_with_generic_harness(
@@ -1199,45 +1204,6 @@ mod lifecycle_events {
         assert!(
             matches!(emitted.last(), Some(events::RuntimeEvent::SubagentStateChanged { id, name, status: SubagentStatus::Removed, generation_finished_at_unix_ms: Some(_), .. }) if id.as_str() == handle.id.as_str() && Some(name.as_str()) == handle.name.as_deref())
         );
-    }
-
-    #[tokio::test]
-    async fn failing_event_transport_does_not_change_subagent_operations() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let root = tempfile::tempdir().unwrap();
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let sink_attempts = Arc::clone(&attempts);
-        let manager = manager_with_generic_harness(root.path(), vec!["--no-fork".into()])
-            .with_event_sink_for_test(Arc::new(move |_| {
-                sink_attempts.fetch_add(1, Ordering::Relaxed);
-                Err(())
-            }));
-
-        let handle = manager
-            .create(
-                "create".into(),
-                CreateOptions::default(),
-                0,
-                TurnCancellation::default(),
-                None,
-            )
-            .await
-            .expect("event failure must not fail create");
-        let handle = manager
-            .prompt(handle, "continue".into(), TurnCancellation::default(), None)
-            .await
-            .expect("event failure must not fail prompt");
-        assert_eq!(
-            manager.lookup(&handle).unwrap().lock().await.status,
-            SubagentStatus::Idle
-        );
-        manager
-            .close(&handle.id, &TurnCancellation::default())
-            .await
-            .expect("event failure must not fail close");
-        assert!(manager.lookup(&handle).is_err());
-        assert!(attempts.load(Ordering::Relaxed) >= 6);
     }
 
     #[tokio::test]
@@ -2617,44 +2583,6 @@ async fn status_counts_startup_and_retained_reservations_without_waiting_on_chil
     assert_eq!(manager.active_count().unwrap(), 1);
     state.lock().await.status = SubagentStatus::Idle;
     assert_eq!(manager.active_count().unwrap(), 0);
-}
-
-#[tokio::test]
-async fn status_keeps_orphaned_startup_and_unmatched_capacity_after_callback_panic() {
-    let mut scenario = MockAcpScenario::new(ScenarioOptions::default());
-    let source = scenario.create("source").await;
-    scenario.manager.event_sink = Arc::new(|event| {
-        if matches!(
-            event,
-            events::RuntimeEvent::SubagentStateChanged {
-                status: SubagentStatus::Starting,
-                ..
-            }
-        ) {
-            panic!("startup event sink failed");
-        }
-        Ok(())
-    });
-    assert!(
-        scenario
-            .spawn_fork(source.clone(), "branch")
-            .await
-            .unwrap()
-            .is_err()
-    );
-    // The real callback unwound the fork task after publication. The source's
-    // fork claim and orphaned Starting entry both remain nonsettled, but the
-    // orphan's expired identity must not consume unrelated capacity.
-    assert_eq!(
-        scenario.manager.capacity.available_permits(),
-        MAX_LIVE_SUBAGENTS - 1
-    );
-    assert_eq!(scenario.manager.active_count().unwrap(), 2);
-    let unrelated = scenario.manager.acquire_permit().unwrap();
-    assert_eq!(scenario.manager.active_count().unwrap(), 3);
-    drop(unrelated);
-    assert_eq!(scenario.manager.active_count().unwrap(), 2);
-    assert!(scenario.manager.shutdown().await.is_err());
 }
 
 #[tokio::test]

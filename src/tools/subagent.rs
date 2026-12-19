@@ -214,15 +214,12 @@ use crate::{
     session,
 };
 
-type EventSink = Arc<dyn Fn(&events::RuntimeEvent) -> Result<(), ()> + Send + Sync>;
-
 #[derive(Clone)]
 pub struct Subagents {
     config: ChildConfig,
     tree_slots: TreeSlots,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     capacity: Arc<Semaphore>,
-    event_sink: EventSink,
     transcripts: Arc<transcript::Transcripts>,
     observer: Option<session::SessionObserver>,
     /// Signalled on every lifecycle event so deliveries can wait for a turn to end.
@@ -281,23 +278,56 @@ struct Admitted {
     generation: u64,
 }
 
+/// One committed lifecycle transition, announced to ACP subscribers.
+struct Transition {
+    id: String,
+    name: String,
+    task: String,
+    status: SubagentStatus,
+    generation: u64,
+    runtime: events::SubagentRuntime,
+}
+
+impl Transition {
+    fn announce(&self, transcripts: &transcript::Transcripts) {
+        transcripts.stream.announce(
+            &self.id,
+            &self.name,
+            &self.task,
+            self.status,
+            self.generation,
+            &self.runtime,
+        );
+        transcripts.start(&self.id, self.generation);
+        if matches!(self.status, SubagentStatus::Removed)
+            && let Ok(transcript) = transcripts.get(&self.id, self.generation)
+        {
+            transcript.finish();
+        }
+    }
+}
+
 impl State {
-    fn runtime_event(&self, id: String) -> events::RuntimeEvent {
-        events::RuntimeEvent::SubagentStateChanged {
+    fn transition(&self, id: String) -> Transition {
+        Transition {
             id,
             name: self.name.clone(),
-            status: self.status,
-            outcome: self.outcome,
-            generation: self.generation,
             task: self.task.clone(),
-            parent_id: None,
-            parent_name: None,
-            harness: self.harness.clone(),
-            vendor: self.vendor,
-            model: self.model.clone(),
-            created_at_unix_ms: self.created_at_unix_ms,
-            generation_started_at_unix_ms: self.generation_started_at_unix_ms,
-            generation_finished_at_unix_ms: self.generation_finished_at_unix_ms,
+            status: self.status,
+            generation: self.generation,
+            runtime: events::SubagentRuntime {
+                harness: self.harness.clone(),
+                vendor: self.vendor,
+                model: self.model.clone(),
+                created_at_unix_ms: self.created_at_unix_ms,
+                generation_started_at_unix_ms: self.generation_started_at_unix_ms,
+                generation_finished_at_unix_ms: self.generation_finished_at_unix_ms,
+                lifecycle: Some(events::SubagentLifecycle {
+                    status: self.status,
+                    outcome: self.outcome,
+                    generation: self.generation,
+                }),
+            },
         }
     }
 }
@@ -438,10 +468,6 @@ impl Subagents {
             transcripts: Arc::default(),
             changed: Arc::default(),
             transient_parent: None,
-            event_sink: Arc::new(|event| {
-                events::emit(event);
-                Ok(())
-            }),
         }
     }
 
@@ -504,51 +530,9 @@ impl Subagents {
         Ok(page)
     }
 
-    fn emit_event(&self, mut event: events::RuntimeEvent) {
+    fn emit_event(&self, transition: Transition) {
         self.changed.notify_waiters();
-        if let events::RuntimeEvent::SubagentStateChanged {
-            id,
-            generation,
-            status,
-            name,
-            task,
-            harness,
-            vendor,
-            model,
-            created_at_unix_ms,
-            generation_started_at_unix_ms,
-            generation_finished_at_unix_ms,
-            ..
-        } = &event
-        {
-            let runtime = events::SubagentRuntime {
-                harness: harness.clone(),
-                vendor: *vendor,
-                model: model.clone(),
-                created_at_unix_ms: *created_at_unix_ms,
-                generation_started_at_unix_ms: *generation_started_at_unix_ms,
-                generation_finished_at_unix_ms: *generation_finished_at_unix_ms,
-            };
-            self.transcripts
-                .stream
-                .announce(id, name, task, *status, *generation, &runtime);
-            self.transcripts.start(id, *generation);
-            if matches!(status, SubagentStatus::Removed)
-                && let Ok(transcript) = self.transcripts.get(id, *generation)
-            {
-                transcript.finish();
-            }
-        }
-        if let events::RuntimeEvent::SubagentStateChanged {
-            parent_id,
-            parent_name,
-            ..
-        } = &mut event
-        {
-            *parent_id = self.config.parent_id.clone();
-            *parent_name = self.config.parent_name.clone();
-        }
-        let _ = (self.event_sink)(&event);
+        transition.announce(&self.transcripts);
     }
 
     fn harness_references(&self) -> Vec<String> {
@@ -726,7 +710,7 @@ impl Subagents {
                     .cleanup_installed_child(&id, &state, &child, error)
                     .await);
             }
-            self.emit_event(locked.runtime_event(id.clone()));
+            self.emit_event(locked.transition(id.clone()));
         }
         self.monitor_child_exit(id.clone(), &state, &child);
         let output = match child
@@ -757,7 +741,7 @@ impl Subagents {
                 .await);
         }
         let name = locked.name.clone();
-        let event = locked.runtime_event(id.clone());
+        let event = locked.transition(id.clone());
         drop(locked);
         self.emit_event(event);
         Ok(SubagentValue {
@@ -931,7 +915,7 @@ impl Subagents {
             .clone()
             .ok_or_else(|| ChildError::Failed("subagent session is still starting".into()))?;
         let name = locked.name.clone();
-        let event = locked.runtime_event(prior.id.clone());
+        let event = locked.transition(prior.id.clone());
         drop(locked);
         self.emit_event(event);
         Ok(Some(Admitted {
@@ -989,7 +973,7 @@ impl Subagents {
                         .cleanup_installed_child(&prior.id, &state, &child, error)
                         .await);
                 }
-                let event = locked.runtime_event(prior.id.clone());
+                let event = locked.transition(prior.id.clone());
                 drop(locked);
                 self.emit_event(event);
                 Ok(SubagentValue {
@@ -1014,7 +998,7 @@ impl Subagents {
                     // A failed call returns no replacement handle, so preserve the
                     // accepted handle generation for a retry while keeping lifecycle
                     // generations monotonic.
-                    let event = locked.runtime_event(prior.id.clone());
+                    let event = locked.transition(prior.id.clone());
                     drop(locked);
                     self.emit_event(event);
                 }
@@ -1127,7 +1111,7 @@ impl Subagents {
                 locked.status = SubagentStatus::Idle;
                 locked.outcome = Some(GenerationOutcome::Success);
                 locked.generation_finished_at_unix_ms = Some(events::now_millis());
-                let event = locked.runtime_event(success.value.id.clone());
+                let event = locked.transition(success.value.id.clone());
                 drop(locked);
                 if success.acknowledge.send(()).is_err() {
                     self.cleanup_abandoned_fork(&success.value).await;
@@ -1300,7 +1284,7 @@ impl Subagents {
                     .cleanup_installed_child(&id, &state, &child, error)
                     .await);
             }
-            self.emit_event(locked.runtime_event(id.clone()));
+            self.emit_event(locked.transition(id.clone()));
         }
         self.monitor_child_exit(id.clone(), &state, &child);
 
@@ -1527,7 +1511,7 @@ impl Subagents {
                 }
                 locked.status = SubagentStatus::Removed;
                 locked.forking = None;
-                Some(locked.runtime_event(id.clone()))
+                Some(locked.transition(id.clone()))
             };
             // Move, rather than clone: a harness without session/close can
             // release its process only when this is the sole command sender.
@@ -1616,7 +1600,7 @@ impl Subagents {
         locked.status = SubagentStatus::Removed;
         locked.forking = None;
         let child = locked.child.take();
-        let event = locked.runtime_event(id.to_string());
+        let event = locked.transition(id.to_string());
         drop(locked);
         self.remove_if_same(id, &state);
         self.emit_event(event);
@@ -1698,7 +1682,7 @@ impl Subagents {
         let preferred = std::mem::take(&mut state.name);
         let name = allocate_display_name(&mut used, Some(&preferred))?;
         state.name.clone_from(&name);
-        let event = state.runtime_event(id.clone());
+        let event = state.transition(id.clone());
         let state = Arc::new(AsyncMutex::new(state));
         sessions.insert(
             id,
@@ -1732,7 +1716,7 @@ impl Subagents {
                     state
                         .generation_finished_at_unix_ms
                         .get_or_insert_with(events::now_millis);
-                    removed_events.push(state.runtime_event(id.clone()));
+                    removed_events.push(state.transition(id.clone()));
                 }
                 false
             })
@@ -1863,7 +1847,7 @@ impl Subagents {
         locked.generation_finished_at_unix_ms = Some(window.1);
         let _ = self.persist_state(&locked, session::ChildLifecycle::Idle);
         let name = locked.name.clone();
-        let event = locked.runtime_event(id.to_string());
+        let event = locked.transition(id.to_string());
         drop(locked);
         self.emit_event(event);
         failed_turn(id, &name, window, error)
@@ -1884,7 +1868,7 @@ impl Subagents {
             locked.forking = None;
             locked.outcome = Some(GenerationOutcome::Failed);
             locked.generation_finished_at_unix_ms = Some(events::now_millis());
-            Some(locked.runtime_event(id.to_string()))
+            Some(locked.transition(id.to_string()))
         };
         drop(locked);
         self.remove_if_same(id, state);
@@ -1957,11 +1941,8 @@ impl Subagents {
         // processes (including native-fork siblings) can terminate.
         let sessions = Arc::downgrade(&self.sessions);
         let state = Arc::downgrade(state);
-        let event_sink = Arc::clone(&self.event_sink);
         let changed = Arc::clone(&self.changed);
         let transcripts = Arc::downgrade(&self.transcripts);
-        let parent_id = self.config.parent_id.clone();
-        let parent_name = self.config.parent_name.clone();
         let mut closed = child.closed_signal();
         tokio::spawn(async move {
             if !*closed.borrow() {
@@ -1982,14 +1963,11 @@ impl Subagents {
             locked
                 .generation_finished_at_unix_ms
                 .get_or_insert_with(events::now_millis);
-            let mut event = locked.runtime_event(id.clone());
-            let generation = locked.generation;
+            let transition = locked.transition(id.clone());
             drop(locked);
             changed.notify_waiters();
-            if let Some(transcripts) = transcripts.upgrade()
-                && let Ok(transcript) = transcripts.get(&id, generation)
-            {
-                transcript.finish();
+            if let Some(transcripts) = transcripts.upgrade() {
+                transition.announce(&transcripts);
             }
             if let Some(sessions) = sessions.upgrade()
                 && let Ok(mut sessions) = sessions.lock()
@@ -1999,16 +1977,6 @@ impl Subagents {
             {
                 sessions.remove(&id);
             }
-            if let events::RuntimeEvent::SubagentStateChanged {
-                parent_id: event_parent_id,
-                parent_name: event_parent_name,
-                ..
-            } = &mut event
-            {
-                *event_parent_id = parent_id;
-                *event_parent_name = parent_name;
-            }
-            let _ = event_sink(&event);
         });
     }
 
@@ -2021,7 +1989,7 @@ impl Subagents {
             locked.forking = None;
             locked.outcome = Some(GenerationOutcome::Failed);
             locked.generation_finished_at_unix_ms = Some(events::now_millis());
-            Some(locked.runtime_event(id.to_string()))
+            Some(locked.transition(id.to_string()))
         };
         drop(locked);
         self.remove_if_same(id, state);

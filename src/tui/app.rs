@@ -941,8 +941,6 @@ pub struct App {
     pub agents_selected: Option<String>,
     pub agents_keyboard_focus: bool,
     pub child_back_area: Rect,
-    runtime_last_frame: Option<Instant>,
-    runtime_status_unavailable: bool,
     pub root: PathBuf,
     pub provider: String,
     pub model: String,
@@ -977,8 +975,6 @@ pub struct App {
     command_completion_dismissed: Option<String>,
     pub a2a: String,
     pub session_id: Option<String>,
-    /// Session currently associated with the ordered runtime side channel.
-    runtime_session_id: Option<String>,
     pub blocks: Vec<Block>,
     pub session_presentation: SessionPresentation,
     pub(super) session_setup: Option<SessionSetup>,
@@ -1261,8 +1257,6 @@ impl App {
             agents_selected: None,
             agents_keyboard_focus: false,
             child_back_area: Rect::default(),
-            runtime_last_frame: None,
-            runtime_status_unavailable: false,
             root,
             provider,
             model,
@@ -1294,7 +1288,6 @@ impl App {
             command_completion_dismissed: None,
             a2a,
             session_id: None,
-            runtime_session_id: None,
             blocks: Vec::new(),
             session_presentation: SessionPresentation::Welcome,
             session_setup: None,
@@ -1609,10 +1602,7 @@ impl App {
     /// Whether periodic polling must run maintenance or advance animations.
     /// This does not mean that every poll needs a terminal frame.
     pub fn needs_redraw_tick(&self) -> bool {
-        (!self.runtime_status_unavailable && self.runtime_last_frame.is_some())
-            || !self.elicitations.is_empty()
-            || self.toast.is_some()
-            || self.has_tick_animation()
+        !self.elicitations.is_empty() || self.toast.is_some() || self.has_tick_animation()
     }
 
     fn has_tick_animation(&self) -> bool {
@@ -1637,16 +1627,10 @@ impl App {
             .retain(|pending| !pending.reply.is_closed());
         let forms_changed = self.elicitations.len() != pending_count;
         let animated = self.has_tick_animation();
-        let unavailable = self.runtime_status_unavailable;
         let toast = self.toast.is_some();
         let agents = self.agents.len();
-        self.runtime_tick_at(Instant::now());
         self.tick_at(crate::events::now_millis());
-        animated
-            || forms_changed
-            || unavailable != self.runtime_status_unavailable
-            || toast != self.toast.is_some()
-            || agents != self.agents.len()
+        animated || forms_changed || toast != self.toast.is_some() || agents != self.agents.len()
     }
 
     fn tick_at(&mut self, now_unix_ms: u64) {
@@ -2765,9 +2749,7 @@ impl App {
             Update::ProcessExited(error) => {
                 self.mark_pending_outcome_unknown();
                 self.elicitations.clear();
-                // Confirmed process exit can retire known roster rows. A mere
-                // diagnostic gap cannot claim those terminal outcomes.
-                self.invalidate_runtime_status();
+                self.clear_runtime_status();
                 self.finish_turn_with_outcome(false, None);
                 self.retire_active_agents_at(crate::events::now_millis());
                 self.push_block(Block::Error(error));
@@ -2778,17 +2760,7 @@ impl App {
         }
     }
 
-    fn disable_runtime(&mut self) {
-        // Cost reports remain valid historical observations after transport loss.
-        self.agents.clear();
-        self.invalidate_runtime_status();
-    }
-
-    fn invalidate_runtime_status(&mut self) {
-        if self.runtime_status_unavailable {
-            return;
-        }
-        self.runtime_status_unavailable = true;
+    fn clear_runtime_status(&mut self) {
         self.child_sessions.clear();
         for view in self.child_views.values_mut() {
             view.disable("Child connection unavailable; retained transcript is read-only");
@@ -2796,39 +2768,13 @@ impl App {
         for row in self.agents.values_mut() {
             row.focus_can_steer = false;
         }
-        // All these fields depend on the same lossy side channel. Absence is
-        // unknown, not idle/success/healthy; the UI exposes unavailability.
         self.agent_versions.clear();
         self.cleaned_agent_ids.clear();
         self.cleaned_agent_ancestors.clear();
         self.agents_scroll = 0;
-        // Attachment identity survives transport loss; ACP emits it only when
-        // attaching. Keep it distinct from session_id to reject another session.
         self.compacting = false;
         self.storage_pending = false;
         self.storage_exhausted = false;
-    }
-
-    pub(super) fn runtime_unavailable(&self) -> bool {
-        self.runtime_status_unavailable
-    }
-
-    /// Monotonic transport deadline, also checked before accepting new traffic.
-    pub(super) fn runtime_tick_at(&mut self, now: Instant) {
-        if !self.runtime_status_unavailable
-            && self.runtime_last_frame.is_some_and(|last| {
-                now.saturating_duration_since(last) >= crate::diagnostic_transport::LEASE
-            })
-        {
-            self.disable_runtime();
-        }
-    }
-    fn runtime_activity(&mut self) {
-        let now = Instant::now();
-        self.runtime_tick_at(now);
-        if !self.runtime_status_unavailable {
-            self.runtime_last_frame = Some(now);
-        }
     }
 
     fn apply_runtime(&mut self, event: RuntimeEvent) {
@@ -2836,40 +2782,12 @@ impl App {
     }
 
     fn apply_runtime_at(&mut self, event: RuntimeEvent, now_unix_ms: u64) {
-        // Check expiry before any frame can refresh the lease or revive a
-        // lifecycle map. Loss applies to every diagnostic lifecycle event.
-        self.runtime_activity();
-        if let RuntimeEvent::RunletTransport { available } = event {
-            if available {
-                if self.runtime_status_unavailable {
-                    // A heartbeat restores transport, not the observations lost
-                    // during the gap. Keep cleared state.
-                    self.note("Runtime status resumed; earlier agent, compaction and storage state remains unknown");
-                }
-                self.runtime_status_unavailable = false;
-                self.runtime_last_frame = Some(Instant::now());
-            } else {
-                self.disable_runtime();
-            }
-            return;
-        }
-        // Attachment markers identify the stream even during a gap, but do not
-        // restore transport health or any lifecycle observations.
-        if let RuntimeEvent::SessionStarted { session_id } = event {
-            self.runtime_session_id = Some(session_id);
-            return;
-        }
-        if self.runtime_unavailable() {
-            return;
-        }
         match event {
-            RuntimeEvent::RunletTransport { .. } | RuntimeEvent::SessionStarted { .. } => (),
             RuntimeEvent::StorageStatus { pending, exhausted } => {
                 self.storage_pending = pending;
                 self.storage_exhausted = exhausted;
             }
-            _ if self.session_id.is_some() && self.runtime_session_id != self.session_id => (),
-            RuntimeEvent::CompactionStarted { .. } => {
+            RuntimeEvent::CompactionStarted => {
                 self.compacting = true;
             }
             RuntimeEvent::CompactionFinished {
@@ -2929,6 +2847,11 @@ impl App {
                 }
                 self.agent_versions
                     .insert(id.clone(), (generation, incoming_rank));
+                if status == SubagentStatus::Removed {
+                    self.remove_agent_descendants(&id);
+                } else {
+                    self.cleaned_agent_ancestors.remove(&id);
+                }
                 if status == SubagentStatus::Removed
                     && (outcome != Some(GenerationOutcome::Failed)
                         || generation_finished_at_unix_ms
@@ -3023,34 +2946,38 @@ impl App {
                     row.usage = Some(ContextUsage { used, size });
                 }
             }
-            RuntimeEvent::SubagentDescendantsRemoved { ancestor_id } => {
-                let mut removed = HashSet::new();
-                loop {
-                    let before = removed.len();
-                    for row in self.agents.values() {
-                        if row.id != ancestor_id
-                            && row.parent_id.as_deref().is_some_and(|parent| {
-                                parent == ancestor_id || removed.contains(parent)
-                            })
-                        {
-                            removed.insert(row.id.clone());
-                        }
-                    }
-                    if removed.len() == before {
-                        break;
-                    }
+        }
+    }
+
+    /// A removed subagent takes its whole subtree with it, including
+    /// descendants announced after the removal.
+    fn remove_agent_descendants(&mut self, ancestor_id: &str) {
+        let mut removed = HashSet::new();
+        loop {
+            let before = removed.len();
+            for row in self.agents.values() {
+                if row.id != ancestor_id
+                    && row
+                        .parent_id
+                        .as_deref()
+                        .is_some_and(|parent| parent == ancestor_id || removed.contains(parent))
+                {
+                    removed.insert(row.id.clone());
                 }
-                for id in &removed {
-                    if let Some(view) = self.child_views.get_mut(id) {
-                        view.disable("Child removed; retained transcript is read-only");
-                    }
-                }
-                self.agents.retain(|id, _| !removed.contains(id));
-                self.cleaned_agent_ancestors.insert(ancestor_id);
-                self.cleaned_agent_ids.extend(removed);
-                self.clamp_agents_scroll();
+            }
+            if removed.len() == before {
+                break;
             }
         }
+        for id in &removed {
+            if let Some(view) = self.child_views.get_mut(id) {
+                view.disable("Child removed; retained transcript is read-only");
+            }
+        }
+        self.agents.retain(|id, _| !removed.contains(id));
+        self.cleaned_agent_ancestors.insert(ancestor_id.to_owned());
+        self.cleaned_agent_ids.extend(removed);
+        self.clamp_agents_scroll();
     }
 
     pub(super) fn tool_call(&self, id: &str) -> Option<&ToolCall> {
@@ -7671,10 +7598,7 @@ mod tests {
             used: 80,
             size: 100,
         });
-        app.apply(Update::Runtime(RuntimeEvent::CompactionStarted {
-            reason: "TokenThreshold".into(),
-            at: 0,
-        }));
+        app.apply(Update::Runtime(RuntimeEvent::CompactionStarted));
         assert!(app.compacting);
 
         app.apply(Update::Runtime(RuntimeEvent::CompactionFinished {
@@ -7689,29 +7613,6 @@ mod tests {
             app.blocks.last(),
             Some(Block::Compacted { reason, millis: 12 }) if reason == "TokenThreshold"
         ));
-    }
-
-    #[test]
-    fn runtime_events_do_not_cross_session_transitions() {
-        let mut app = app();
-        app.start_session("new-session".into());
-        app.apply(Update::Runtime(RuntimeEvent::SessionStarted {
-            session_id: "old-session".into(),
-        }));
-        app.apply(Update::Runtime(RuntimeEvent::CompactionStarted {
-            reason: "TokenThreshold".into(),
-            at: 0,
-        }));
-        assert!(!app.compacting);
-
-        app.apply(Update::Runtime(RuntimeEvent::SessionStarted {
-            session_id: "new-session".into(),
-        }));
-        app.apply(Update::Runtime(RuntimeEvent::CompactionStarted {
-            reason: "TokenThreshold".into(),
-            at: 0,
-        }));
-        assert!(app.compacting);
     }
 
     #[test]
@@ -11741,82 +11642,6 @@ mod tests {
     }
 
     #[test]
-    fn idle_runtime_lease_keeps_timer_scheduled_until_state_is_invalidated() {
-        use crate::events::{GenerationOutcome, SubagentStatus};
-
-        let mut app = app();
-        assert!(!app.needs_redraw_tick());
-        app.apply(Update::Runtime(RuntimeEvent::RunletTransport {
-            available: true,
-        }));
-        app.apply(Update::Runtime(agent_event(
-            "idle",
-            "Completed worker",
-            SubagentStatus::Idle,
-            Some(GenerationOutcome::Success),
-            1,
-            None,
-            (10, 20, Some(30)),
-        )));
-        app.apply(Update::Runtime(RuntimeEvent::StorageStatus {
-            pending: true,
-            exhausted: true,
-        }));
-        assert!(!app.working());
-        assert!(app.transcript_dynamic.is_empty());
-        assert!(app.toast.is_none());
-        assert!(!app.runtime_unavailable());
-        assert_eq!(app.agent_counts().total, 1);
-        assert!(app.needs_redraw_tick());
-        assert!(!app.tick(), "a healthy lease needs polling, not a frame");
-        assert!(!app.runtime_unavailable());
-        assert_eq!(app.agent_counts().total, 1);
-
-        // Advance the lease age without sleeping, then use the same scheduling
-        // predicate and tick entry point as both event loops. No new traffic.
-        app.runtime_last_frame = Some(Instant::now() - crate::diagnostic_transport::LEASE);
-        assert!(app.needs_redraw_tick());
-        if app.needs_redraw_tick() {
-            assert!(app.tick(), "lease expiration must become visible");
-        }
-        assert!(app.runtime_unavailable());
-        assert_eq!(app.agent_counts().total, 0);
-        assert!(!app.storage_pending && !app.storage_exhausted);
-        assert!(!app.needs_redraw_tick());
-    }
-
-    #[test]
-    fn healthy_heartbeat_expires_old_state_before_renewing_lease() {
-        let mut app = app();
-        app.apply(Update::Runtime(RuntimeEvent::StorageStatus {
-            pending: true,
-            exhausted: true,
-        }));
-        app.runtime_last_frame = Some(Instant::now() - crate::diagnostic_transport::LEASE);
-        app.apply(Update::Runtime(RuntimeEvent::RunletTransport {
-            available: true,
-        }));
-        assert!(!app.runtime_unavailable());
-        assert!(!app.storage_pending && !app.storage_exhausted);
-        assert!(app.needs_redraw_tick());
-        assert!(
-            matches!(app.blocks.last(), Some(Block::Notice(text)) if text.contains("state remains unknown"))
-        );
-
-        let blocks = app.blocks.len();
-        app.apply(Update::Runtime(RuntimeEvent::RunletTransport {
-            available: true,
-        }));
-        assert_eq!(app.blocks.len(), blocks);
-        app.tick();
-        assert!(!app.runtime_unavailable());
-
-        app.runtime_last_frame = Some(Instant::now() - crate::diagnostic_transport::LEASE);
-        app.tick();
-        assert!(app.runtime_unavailable());
-    }
-
-    #[test]
     fn maintenance_ticks_redraw_only_for_visible_changes() {
         let mut app = app();
         assert!(!app.tick());
@@ -12105,10 +11930,6 @@ mod tests {
             });
             assert_eq!(app.cost.as_ref().unwrap().amount, 2.0);
         }
-        app.apply(Update::Runtime(RuntimeEvent::RunletTransport {
-            available: false,
-        }));
-        assert_eq!(app.cost.as_ref().unwrap().amount, 2.0);
         app.start_session("replacement".into());
         assert!(app.cost.is_none());
     }
@@ -12138,15 +11959,18 @@ mod tests {
             if let Some(cost) = cost {
                 update["cost"] = cost;
             }
-            let event = crate::acp_child::subagent_usage("child", &update).unwrap();
-            // Exercise the stderr transport encoding, not just an in-memory event.
-            let line = format!(
-                "{}{}",
-                crate::events::EVENT_MARKER,
-                serde_json::to_string(&event).unwrap()
+            let usage = crate::acp_child::subagent_usage(&update).unwrap();
+            let wire = serde_json::to_value(&usage).unwrap();
+            let usage: crate::events::SubagentUsage = serde_json::from_value(wire).unwrap();
+            app.apply_runtime_at(
+                RuntimeEvent::SubagentUsage {
+                    id: "child".into(),
+                    used: usage.used,
+                    size: usage.size,
+                    cost: usage.cost,
+                },
+                11,
             );
-            let parsed = crate::events::parse(&line).unwrap();
-            app.apply_runtime_at(parsed, 11);
             assert_eq!(
                 app.agent_costs.get("child").map(|cost| cost.amount),
                 expected
@@ -12228,14 +12052,6 @@ mod tests {
         assert_eq!(totals["USD"], 2.0);
         assert_eq!(totals["EUR"], 0.0);
         app.apply_runtime_at(
-            RuntimeEvent::SubagentDescendantsRemoved {
-                ancestor_id: "scout".into(),
-            },
-            13,
-        );
-        assert!(!app.agents.contains_key("nested"));
-        assert_eq!(app.subagent_cost_totals(), totals);
-        app.apply_runtime_at(
             agent_event(
                 "scout",
                 "Scout",
@@ -12247,10 +12063,7 @@ mod tests {
             ),
             14,
         );
-        assert_eq!(app.subagent_cost_totals(), totals);
-        app.apply(Update::Runtime(RuntimeEvent::RunletTransport {
-            available: false,
-        }));
+        assert!(!app.agents.contains_key("nested"));
         assert_eq!(app.subagent_cost_totals(), totals);
         app.start_session("replacement".into());
         assert!(app.subagent_cost_totals().is_empty());
@@ -12535,8 +12348,7 @@ mod tests {
         assert!(app.needs_redraw_tick());
         app.tick_at(5_000);
         assert!(!app.agents.contains_key("failed"));
-        // Runtime traffic established a lease even after the animation ends.
-        assert!(app.needs_redraw_tick());
+        assert!(!app.needs_redraw_tick());
     }
 
     #[test]
@@ -12835,18 +12647,18 @@ mod tests {
             100,
         );
         app.apply_runtime_at(
-            RuntimeEvent::SubagentDescendantsRemoved {
-                ancestor_id: "root".into(),
-            },
+            agent_event(
+                "root",
+                "Root",
+                SubagentStatus::Removed,
+                None,
+                1,
+                None,
+                (1, 1, Some(2)),
+            ),
             100,
         );
-        assert_eq!(
-            app.agents()
-                .iter()
-                .map(|row| row.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["root"]
-        );
+        assert!(app.agents().is_empty());
         app.apply_runtime_at(
             agent_event(
                 "child",
@@ -12873,7 +12685,7 @@ mod tests {
             ),
             1_000,
         );
-        assert_eq!(app.agent_counts().total, 1);
+        assert_eq!(app.agent_counts().total, 0);
         assert!(app.agents().iter().any(|row| row.id == "failed"));
         app.tick_at(4_999);
         assert!(app.agents().iter().any(|row| row.id == "failed"));
@@ -12909,9 +12721,20 @@ mod tests {
     }
 
     #[test]
-    fn descendant_cleanup_suppresses_late_children_but_not_ancestor_updates() {
+    fn removed_ancestor_fences_late_descendants_until_it_restarts() {
         use crate::events::SubagentStatus;
         let mut app = app();
+        let child = |id: &'static str, parent: (&'static str, &'static str)| {
+            agent_event(
+                id,
+                id,
+                SubagentStatus::Working,
+                None,
+                1,
+                Some(parent),
+                (4, 4, None),
+            )
+        };
         app.apply_runtime_at(
             agent_event(
                 "root",
@@ -12925,11 +12748,21 @@ mod tests {
             100,
         );
         app.apply_runtime_at(
-            RuntimeEvent::SubagentDescendantsRemoved {
-                ancestor_id: "root".into(),
-            },
+            agent_event(
+                "root",
+                "Root",
+                SubagentStatus::Removed,
+                None,
+                1,
+                None,
+                (1, 1, Some(2)),
+            ),
             100,
         );
+        app.apply_runtime_at(child("late-child", ("root", "Root")), 100);
+        app.apply_runtime_at(child("late-grand", ("late-child", "late-child")), 100);
+        assert!(app.agents().is_empty());
+
         app.apply_runtime_at(
             agent_event(
                 "root",
@@ -12942,37 +12775,14 @@ mod tests {
             ),
             100,
         );
-        for event in [
-            agent_event(
-                "late-child",
-                "Late child",
-                SubagentStatus::Working,
-                None,
-                1,
-                Some(("root", "Root")),
-                (4, 4, None),
-            ),
-            agent_event(
-                "late-grand",
-                "Late grandchild",
-                SubagentStatus::Working,
-                None,
-                1,
-                Some(("late-child", "Late child")),
-                (5, 5, None),
-            ),
-        ] {
-            app.apply_runtime_at(event, 100);
-        }
-
-        assert!(app.agents().iter().any(|row| {
-            row.id == "root" && row.status == SubagentStatus::Working && row.generation == 2
-        }));
-        assert!(
-            app.agents()
-                .iter()
-                .all(|row| row.id != "late-child" && row.id != "late-grand")
-        );
+        app.apply_runtime_at(child("late-child", ("root", "Root")), 100);
+        app.apply_runtime_at(child("next-child", ("root", "Root")), 100);
+        let ids = app
+            .agents()
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids, std::collections::HashSet::from(["root", "next-child"]));
     }
 
     #[test]
@@ -13020,9 +12830,15 @@ mod tests {
             app.apply_runtime_at(event, 100);
         }
         app.apply_runtime_at(
-            RuntimeEvent::SubagentDescendantsRemoved {
-                ancestor_id: "root".into(),
-            },
+            agent_event(
+                "root",
+                "Root",
+                SubagentStatus::Removed,
+                None,
+                1,
+                None,
+                (1, 1, Some(2)),
+            ),
             100,
         );
 
@@ -13059,13 +12875,7 @@ mod tests {
         ] {
             app.apply_runtime_at(event, 100);
         }
-        assert_eq!(
-            app.agents()
-                .iter()
-                .map(|row| row.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["root"]
-        );
+        assert!(app.agents().is_empty());
 
         app.apply_runtime_at(
             agent_event(
@@ -13120,12 +12930,6 @@ mod tests {
         assert!(!app.show_agents());
 
         app.start_session("replacement".into());
-        app.apply_runtime_at(
-            RuntimeEvent::SessionStarted {
-                session_id: "replacement".into(),
-            },
-            13,
-        );
         app.apply_runtime_at(launch, 13);
         assert!(app.show_agents());
     }

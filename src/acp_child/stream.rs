@@ -174,6 +174,28 @@ impl Stream {
         Self::publish(&mut state, "", update);
     }
 
+    /// Patch one roster metadata key on a direct child's association. A later
+    /// generation's announcement fences reports from the turn it replaced.
+    pub(crate) fn meta(&self, id: &str, generation: u64, key: &str, value: Value) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if state
+            .steering
+            .get(id)
+            .is_none_or(|steering| steering.generation != generation)
+        {
+            return;
+        }
+        let Ok(mut update) = serde_json::to_value(SessionUpdate::SubagentUpdate(
+            acp::SubagentUpdate::new(id.to_owned()),
+        )) else {
+            return;
+        };
+        update["_meta"] = Value::Object(serde_json::Map::from_iter([(key.to_owned(), value)]));
+        Self::publish(&mut state, "", update);
+    }
+
     pub(crate) fn parent(&self, owner: &str) -> Option<String> {
         let state = self.state.lock().ok()?;
         let position = *state.positions.get(owner)?;
@@ -695,6 +717,7 @@ mod tests {
             created_at_unix_ms: 10,
             generation_started_at_unix_ms: 20,
             generation_finished_at_unix_ms: Some(30),
+            lifecycle: None,
         };
         stream.announce("child", "worker", "task", SubagentStatus::Idle, 1, &runtime);
         stream.capabilities("child", 1, true);

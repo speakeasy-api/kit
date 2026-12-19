@@ -174,6 +174,20 @@ impl Transcript {
         }
     }
 
+    pub(crate) fn stream_meta(
+        &self,
+        owner: &str,
+        generation: u64,
+        key: &str,
+        value: &impl serde::Serialize,
+    ) {
+        if let Some(stream) = &self.stream
+            && let Ok(value) = serde_json::to_value(value)
+        {
+            stream.meta(owner, generation, key, value);
+        }
+    }
+
     pub(crate) fn stream_parent(&self, owner: &str) -> Option<String> {
         self.stream.as_ref()?.parent(owner)
     }

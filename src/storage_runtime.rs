@@ -127,13 +127,12 @@ pub fn start_recovery_worker() {
                 let mut best_effort_status = None;
                 let mut delay = 1;
                 let mut warned = false;
-                let mut emitted_status = None;
                 loop {
                     let best_status = recover_best_effort(best_effort);
                     report_best_effort(best_status, &mut best_effort_status);
                     let best_pending = best_status == Some(crate::resilient_fs::BestEffortStatus::Buffered);
                     let status = fs.status();
-                    publish_status(status.pending_operations > 0 || best_pending, status.exhausted, &mut emitted_status);
+                    publish_status(status.pending_operations > 0 || best_pending, status.exhausted);
                     if status.exhausted {
                         let _ = std::io::stderr().write_all(
                             b"kit: internal storage memory budget exhausted; cancelling work and shutting down. Unpersisted data cannot survive process exit.\n",
@@ -149,7 +148,7 @@ pub fn start_recovery_worker() {
                         }
                         let _ = fs.recover();
                         let recovered = fs.status();
-                        publish_status(recovered.pending_operations > 0 || best_pending, recovered.exhausted, &mut emitted_status);
+                        publish_status(recovered.pending_operations > 0 || best_pending, recovered.exhausted);
                         if recovered.pending_operations == 0 {
                             let _ = std::io::stderr().write_all(
                                 b"kit: internal storage recovered; pending changes are persisted.\n",
@@ -187,11 +186,29 @@ pub fn start_recovery_worker() {
     });
 }
 
-fn publish_status(pending: bool, exhausted: bool, previous: &mut Option<(bool, bool)>) {
-    if *previous != Some((pending, exhausted)) {
-        crate::events::emit(&crate::events::RuntimeEvent::StorageStatus { pending, exhausted });
-        *previous = Some((pending, exhausted));
-    }
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StorageState {
+    pub(crate) pending: bool,
+    pub(crate) exhausted: bool,
+}
+
+fn state() -> &'static tokio::sync::watch::Sender<StorageState> {
+    static STATE: OnceLock<tokio::sync::watch::Sender<StorageState>> = OnceLock::new();
+    STATE.get_or_init(|| tokio::sync::watch::channel(StorageState::default()).0)
+}
+
+/// Current process-wide durability state followed by every later change.
+pub(crate) fn subscribe() -> tokio::sync::watch::Receiver<StorageState> {
+    state().subscribe()
+}
+
+fn publish_status(pending: bool, exhausted: bool) {
+    let next = StorageState { pending, exhausted };
+    state().send_if_modified(|current| {
+        let changed = *current != next;
+        *current = next;
+        changed
+    });
 }
 
 #[cfg(test)]
