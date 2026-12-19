@@ -33,7 +33,7 @@ use futures_util::future::{Either, select};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncBufReadExt, BufReader},
     process::Command,
     sync::{mpsc, oneshot, watch},
     task::JoinSet,
@@ -516,14 +516,13 @@ impl std::fmt::Display for ChildError {
 
 // Parse the raw v2 shape before v1 normalization collapses null and omission.
 // The same shape accepts v1 usage values while retaining explicit v2 retractions.
-pub(crate) fn subagent_usage(owner: &str, update: &Value) -> Option<crate::events::RuntimeEvent> {
-    if owner.is_empty() || update["sessionUpdate"] != "usage_update" {
+pub(crate) fn subagent_usage(update: &Value) -> Option<crate::events::SubagentUsage> {
+    if update["sessionUpdate"] != "usage_update" {
         return None;
     }
     let usage: agent_client_protocol::v2::schema::UsageUpdate =
         serde_json::from_value(update.clone()).ok()?;
-    Some(crate::events::RuntimeEvent::SubagentUsage {
-        id: owner.to_owned(),
+    Some(crate::events::SubagentUsage {
         used: usage.used,
         size: usage.size,
         cost: usage.cost,
@@ -690,7 +689,6 @@ enum Startup {
 struct Ready {
     session_id: SessionId,
     capabilities: agentkit_acp::AgentCapabilities,
-    descendant_parent: Option<String>,
     replay: ChildOutput,
 }
 
@@ -1221,7 +1219,6 @@ pub(crate) struct ChildSession {
     capabilities: agentkit_acp::AgentCapabilities,
     serial: Arc<tokio::sync::Mutex<SessionPromptState>>,
     closed: watch::Receiver<bool>,
-    descendant_parent: Option<String>,
 }
 
 impl ChildSession {
@@ -1344,7 +1341,6 @@ impl ChildSession {
                         capabilities: ready.capabilities,
                         serial: Arc::default(),
                         closed: closed_rx,
-                        descendant_parent: ready.descendant_parent,
                     },
                     ready.replay,
                 )),
@@ -1387,11 +1383,6 @@ impl ChildSession {
 
     async fn close_session(&self, discard: bool) -> Result<Option<ChildError>, ChildError> {
         let delete = discard && self.capabilities.session_capabilities.delete.is_some();
-        if let Some(ancestor_id) = &self.descendant_parent {
-            crate::events::emit(&crate::events::RuntimeEvent::SubagentDescendantsRemoved {
-                ancestor_id: ancestor_id.clone(),
-            });
-        }
         if self.capabilities.session_capabilities.close.is_none() {
             if self.tx.strong_count() != 1 {
                 return Err(ChildError::Failed(
@@ -1445,7 +1436,6 @@ impl ChildSession {
                 "ACP harness does not support session/fork".into(),
             ));
         }
-        let descendant_parent = parent.as_ref().map(|(id, _)| id.clone());
         let (reply, response) = oneshot::channel();
         // Admission transfers the gate to the actor; cancellation while the
         // channel is full instead drops the unsent request and releases it.
@@ -1476,7 +1466,6 @@ impl ChildSession {
             capabilities: self.capabilities.clone(),
             serial: Arc::default(),
             closed: self.closed.clone(),
-            descendant_parent,
         })
     }
 
@@ -1568,17 +1557,6 @@ struct RunConfig {
     depth: usize,
     context: LaunchContext,
     offer: protocol::Version,
-}
-
-/// Keeps a nested harness's private runtime events out of the parent runtime.
-fn harness_diagnostic(label: &str, line: &str) -> Option<String> {
-    if matches!(
-        crate::events::parse(line),
-        Some(crate::events::RuntimeEvent::RunletTransport { .. })
-    ) {
-        return None;
-    }
-    Some(format!("ACP harness {label}: {line}"))
 }
 
 /// Authentication diagnostics omit child messages and arbitrary data, which may
@@ -1674,28 +1652,13 @@ async fn run(
         .take()
         .ok_or("could not open ACP harness stderr")?;
     let label = harness.clone();
-    let ancestor_id = config.parent_id.clone();
-    let descendant_parent = ancestor_id.clone();
     tokio::spawn(async move {
-        forward_stderr(
-            stderr,
-            &label,
-            ancestor_id.as_deref(),
-            |output| match output {
-                ForwardedStderr::RuntimeLine(line) => {
-                    if let Some(transport) = crate::diagnostic_transport::global() {
-                        transport.publish_runtime_line(&line);
-                    }
-                }
-                ForwardedStderr::Diagnostic(line) => {
-                    if let Some(transport) = crate::diagnostic_transport::global() {
-                        transport.publish_line(&line);
-                    }
-                }
-                ForwardedStderr::Cleanup(event) => crate::events::emit(&event),
-            },
-        )
-        .await;
+        let mut lines = BufReader::new(stderr).lines();
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(transport) = crate::diagnostic_transport::global() {
+                transport.publish_line(&format!("ACP harness {label}: {line}"));
+            }
+        }
     });
     let transport = ByteStreams::new(stdin.compat_write(), stdout.compat());
     let routes = Arc::new(Mutex::new(HashMap::<SessionId, Route>::new()));
@@ -1777,13 +1740,13 @@ async fn run(
                 }
                 // Reuse normalized configuration identifiers for captured output.
                 let Some(notification) = notification else { return Ok(()); };
-                if !route.owner.is_empty() && let Some(activity) = roster_activity(&notification.update) {
-                    crate::events::emit(&crate::events::RuntimeEvent::SubagentActivity {
-                        id: route.owner.clone(), activity,
-                    });
-                }
-                if let Some(usage) = subagent_usage(&route.owner, &params["update"]) {
-                    crate::events::emit(&usage);
+                if !route.owner.is_empty() && let Some(transcript) = &route.transcript {
+                    if let Some(activity) = roster_activity(&notification.update) {
+                        transcript.stream_meta(&route.owner, route.generation, crate::events::SUBAGENT_ACTIVITY_META, &activity);
+                    }
+                    if let Some(usage) = subagent_usage(&params["update"]) {
+                        transcript.stream_meta(&route.owner, route.generation, crate::events::SUBAGENT_USAGE_META, &usage);
+                    }
                 }
                 if !tool_update {
                     route.record_output(|output| output.record(notification.update))?;
@@ -1927,7 +1890,6 @@ async fn run(
             let _ = ready.send(Ok(Startup::Session(Box::new(Ready {
                 session_id: session.session_id,
                 capabilities,
-                descendant_parent,
                 replay,
             }))));
             let mut next_branch = 0;
@@ -2208,14 +2170,9 @@ async fn run(
                             if let Ok(mut routes) = routes.lock() {
                                 routes.insert(session_id.clone(), Route { transcript: prompt.transcript.clone(), inspection_segments: Arc::new(Mutex::new(InspectionSegments::default())), owner: prompt.owner.clone(), generation: prompt.generation, capture: Arc::clone(&capture), boundary_changed });
                             }
-                            if !prompt.owner.is_empty() {
-                                crate::events::emit(&crate::events::RuntimeEvent::SubagentCapabilities {
-                                    id: prompt.owner.clone(), generation: prompt.generation, can_steer: supports_steer,
-                                });
-                                if let Some(transcript) = &prompt.transcript {
-                                    transcript.stream_capabilities(&prompt.owner, prompt.generation, supports_steer);
-                                    transcript.record_submitted_prompt(&prompt.owner, prompt.generation, &prompt.content);
-                                }
+                            if !prompt.owner.is_empty() && let Some(transcript) = &prompt.transcript {
+                                transcript.stream_capabilities(&prompt.owner, prompt.generation, supports_steer);
+                                transcript.record_submitted_prompt(&prompt.owner, prompt.generation, &prompt.content);
                             }
                             let request = async {
                                 let request_error = |error| ChildError::Failed(child_request_error(error, &auth_methods));
@@ -2346,97 +2303,6 @@ async fn run(
     })
 }
 
-#[derive(Debug, PartialEq)]
-enum ForwardedStderr {
-    RuntimeLine(String),
-    Diagnostic(String),
-    Cleanup(crate::events::RuntimeEvent),
-}
-
-async fn forward_stderr(
-    stderr: impl AsyncRead + Unpin,
-    label: &str,
-    ancestor_id: Option<&str>,
-    mut output: impl FnMut(ForwardedStderr),
-) {
-    let mut ancestors = ancestor_id
-        .into_iter()
-        .map(str::to_owned)
-        .collect::<BTreeSet<_>>();
-    let mut lines = BufReader::new(stderr).lines();
-    let mut deadline = None;
-    let mut unavailable = false;
-    loop {
-        // A nested Kit transport has its own lease. The parent's healthy
-        // heartbeat cannot certify a stalled or failed descendant publisher.
-        let next = if let Some(expires) = deadline {
-            if tokio::time::Instant::now() >= expires {
-                Err(())
-            } else {
-                tokio::time::timeout_at(expires, lines.next_line())
-                    .await
-                    .map_err(|_| ())
-            }
-        } else {
-            Ok(lines.next_line().await)
-        };
-        let line = match next {
-            Ok(Ok(Some(line))) => line,
-            Ok(_) => break,
-            Err(()) => {
-                unavailable = true;
-                deadline = None;
-                output(ForwardedStderr::Cleanup(
-                    crate::events::RuntimeEvent::RunletTransport { available: false },
-                ));
-                continue;
-            }
-        };
-        if let Some(event) = crate::events::parse(&line) {
-            if unavailable {
-                continue;
-            }
-            match event {
-                crate::events::RuntimeEvent::RunletTransport { available: true } => {
-                    deadline =
-                        Some(tokio::time::Instant::now() + crate::diagnostic_transport::LEASE);
-                    continue;
-                }
-                crate::events::RuntimeEvent::RunletTransport { available: false } => {
-                    unavailable = true;
-                    deadline = None;
-                    output(ForwardedStderr::RuntimeLine(line));
-                    continue;
-                }
-                _ => {}
-            }
-            if deadline.is_some() {
-                deadline = Some(tokio::time::Instant::now() + crate::diagnostic_transport::LEASE);
-            }
-            if event.forward_from_child() {
-                if let crate::events::RuntimeEvent::SubagentStateChanged {
-                    parent_id: Some(parent_id),
-                    ..
-                } = event
-                {
-                    ancestors.insert(parent_id);
-                }
-                // Preserve recursively forwarded private events byte-for-byte.
-                output(ForwardedStderr::RuntimeLine(line));
-                continue;
-            }
-        }
-        if let Some(line) = harness_diagnostic(label, &line) {
-            output(ForwardedStderr::Diagnostic(line));
-        }
-    }
-    for ancestor_id in ancestors {
-        output(ForwardedStderr::Cleanup(
-            crate::events::RuntimeEvent::SubagentDescendantsRemoved { ancestor_id },
-        ));
-    }
-}
-
 fn pre_handshake_exit(context: &LaunchContext, status: std::process::ExitStatus) -> String {
     context.error(
         "pre-handshake exit",
@@ -2508,7 +2374,6 @@ mod test_support {
                     capabilities: agentkit_acp::AgentCapabilities::default(),
                     serial: Arc::default(),
                     closed: watch::channel(false).1,
-                    descendant_parent: None,
                 },
                 closed_rx,
             )
@@ -2523,7 +2388,6 @@ mod test_support {
                 capabilities: agentkit_acp::AgentCapabilities::default(),
                 serial: Arc::default(),
                 closed: watch::channel(false).1,
-                descendant_parent: None,
             }
         }
     }
@@ -2673,31 +2537,9 @@ mod tests {
                 capabilities,
                 serial: Arc::default(),
                 closed: watch::channel(false).1,
-                descendant_parent: None,
             },
             rx,
         )
-    }
-
-    #[tokio::test]
-    async fn close_with_stalled_stderr() {
-        if !crate::events::test_support::with_stalled_stderr(
-            "acp_child::tests::close_with_stalled_stderr",
-        ) {
-            return;
-        }
-        let (mut session, mut requests) = admission_test_session();
-        session.descendant_parent = Some("ancestor".into());
-        session.capabilities.session_capabilities.close = Some(Default::default());
-        let actor = async {
-            let Some(Request::Close(close)) = requests.recv().await else {
-                panic!("expected actual child close request");
-            };
-            assert_eq!(close.session_id.to_string(), "test");
-            close.reply.send(Ok(None)).unwrap();
-        };
-        let (result, ()) = tokio::join!(session.close(), actor);
-        result.unwrap();
     }
 
     #[tokio::test]
@@ -3007,22 +2849,6 @@ mod tests {
             .unwrap();
             assert!(result.is_ok());
         }
-    }
-
-    #[test]
-    fn nested_runtime_events_are_not_forwarded_as_parent_events() {
-        let event = crate::events::RuntimeEvent::RunletTransport { available: true };
-        let line = format!(
-            "{}{}",
-            crate::events::EVENT_MARKER,
-            serde_json::to_string(&event).unwrap()
-        );
-
-        assert_eq!(harness_diagnostic("kit", &line), None);
-        assert_eq!(
-            harness_diagnostic("kit", "ordinary diagnostic").as_deref(),
-            Some("ACP harness kit: ordinary diagnostic")
-        );
     }
 
     #[test]
@@ -6068,215 +5894,6 @@ for line in sys.stdin:
                 .unwrap_err()
                 .contains("is not allowed")
         );
-    }
-
-    mod forwards_subagent_events {
-        use super::*;
-
-        #[tokio::test(start_paused = true)]
-        async fn nested_transport_loss_preserves_diagnostics_not_stale_lifecycle() {
-            use crate::events::{EVENT_MARKER, RuntimeEvent};
-            use tokio::io::AsyncWriteExt;
-            for explicit in [false, true] {
-                let (mut writer, reader) = tokio::io::duplex(4096);
-                let (tx, mut rx) = mpsc::unbounded_channel();
-                let forward = tokio::spawn(async move {
-                    forward_stderr(reader, "acp.kit", None, |item| {
-                        tx.send(item).unwrap();
-                    })
-                    .await;
-                });
-                let heartbeat = format!(
-                    "{EVENT_MARKER}{}\n",
-                    serde_json::to_string(&RuntimeEvent::RunletTransport { available: true })
-                        .unwrap()
-                );
-                let started = RuntimeEvent::SubagentDescendantsRemoved {
-                    ancestor_id: "parent".into(),
-                };
-                let start = format!(
-                    "{EVENT_MARKER}{}\n",
-                    serde_json::to_string(&started).unwrap()
-                );
-                writer
-                    .write_all(format!("{heartbeat}{start}").as_bytes())
-                    .await
-                    .unwrap();
-                assert!(matches!(
-                    rx.recv().await.unwrap(),
-                    ForwardedStderr::RuntimeLine(_)
-                ));
-                if explicit {
-                    let reset = format!(
-                        "{EVENT_MARKER}{}\n",
-                        serde_json::to_string(&RuntimeEvent::RunletTransport { available: false })
-                            .unwrap()
-                    );
-                    writer.write_all(reset.as_bytes()).await.unwrap();
-                } else {
-                    tokio::time::advance(crate::diagnostic_transport::LEASE).await;
-                }
-                let reset = match rx.recv().await.unwrap() {
-                    ForwardedStderr::RuntimeLine(line) => crate::events::parse(&line).unwrap(),
-                    ForwardedStderr::Cleanup(event) => event,
-                    _ => panic!("expected nested invalidation"),
-                };
-                assert_eq!(reset, RuntimeEvent::RunletTransport { available: false });
-                writer
-                    .write_all(format!("{heartbeat}{start}later child error\n").as_bytes())
-                    .await
-                    .unwrap();
-                assert!(
-                    matches!(rx.recv().await.unwrap(), ForwardedStderr::Diagnostic(line) if line.contains("later child error"))
-                );
-                drop(writer);
-                forward.await.unwrap();
-                assert!(rx.try_recv().is_err());
-            }
-        }
-
-        #[tokio::test]
-        async fn preserves_nested_roster_event_lines_exactly() {
-            let event = crate::events::RuntimeEvent::SubagentStateChanged {
-                id: "s-child".into(),
-                name: "Scout".into(),
-                status: crate::events::SubagentStatus::Working,
-                outcome: None,
-                generation: 2,
-                task: "inspect".into(),
-                parent_id: Some("s-parent".into()),
-                parent_name: Some("Pip".into()),
-                harness: BUILTIN_HARNESS.into(),
-                vendor: crate::events::HarnessVendor::Kit,
-                model: Some("model".into()),
-                created_at_unix_ms: 10,
-                generation_started_at_unix_ms: 20,
-                generation_finished_at_unix_ms: None,
-            };
-            let line = format!(
-                "{}{}",
-                crate::events::EVENT_MARKER,
-                serde_json::to_string(&event).unwrap()
-            );
-            let input = format!("{line}\n");
-            let mut output = Vec::new();
-            forward_stderr(input.as_bytes(), "acp.kit", Some("s-owner"), |item| {
-                output.push(item)
-            })
-            .await;
-
-            assert!(matches!(&output[0], ForwardedStderr::RuntimeLine(actual) if actual == &line));
-            assert!(matches!(
-                &output[1],
-                ForwardedStderr::Cleanup(crate::events::RuntimeEvent::SubagentDescendantsRemoved { ancestor_id })
-                    if ancestor_id == "s-owner"
-            ));
-        }
-    }
-
-    mod removes_descendants_on_exit {
-        use super::*;
-
-        fn cleanup_count(output: &[ForwardedStderr]) -> usize {
-            output
-                .iter()
-                .filter(|item| matches!(item, ForwardedStderr::Cleanup(_)))
-                .count()
-        }
-
-        #[tokio::test]
-        async fn abrupt_child_exit_forwards_exact_roster_lines_and_cleans_descendants_once() {
-            let nested = crate::events::RuntimeEvent::SubagentStateChanged {
-                id: "s-nested".into(),
-                name: "Scout".into(),
-                status: crate::events::SubagentStatus::Working,
-                outcome: None,
-                generation: 3,
-                task: "inspect".into(),
-                parent_id: Some("s-owner".into()),
-                parent_name: Some("Pip".into()),
-                harness: BUILTIN_HARNESS.into(),
-                vendor: crate::events::HarnessVendor::Kit,
-                model: None,
-                created_at_unix_ms: 10,
-                generation_started_at_unix_ms: 20,
-                generation_finished_at_unix_ms: None,
-            };
-            let nested_cleanup = crate::events::RuntimeEvent::SubagentDescendantsRemoved {
-                ancestor_id: "s-nested".into(),
-            };
-            let lines = [nested, nested_cleanup]
-                .map(|event| {
-                    format!(
-                        "{}{}",
-                        crate::events::EVENT_MARKER,
-                        serde_json::to_string(&event).unwrap()
-                    )
-                })
-                .to_vec();
-            let payload = format!("{}\n", lines.join("\n"));
-            let mut child = Command::new("python3")
-                .arg("-c")
-                .arg("import os; os.write(2, os.environ['PAYLOAD'].encode()); os._exit(23)")
-                .env("PAYLOAD", payload)
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let stderr = child.stderr.take().unwrap();
-            let mut output = Vec::new();
-
-            forward_stderr(stderr, "acp.kit", Some("s-owner"), |item| output.push(item)).await;
-            let status = child.wait().await.unwrap();
-
-            assert_eq!(status.code(), Some(23));
-            let forwarded = output
-                .iter()
-                .filter_map(|item| match item {
-                    ForwardedStderr::RuntimeLine(line) => Some(line.clone()),
-                    ForwardedStderr::Diagnostic(_) | ForwardedStderr::Cleanup(_) => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(forwarded, lines);
-            assert_eq!(cleanup_count(&output), 1);
-            assert!(matches!(
-                output.last(),
-                Some(ForwardedStderr::Cleanup(
-                    crate::events::RuntimeEvent::SubagentDescendantsRemoved { ancestor_id }
-                )) if ancestor_id == "s-owner"
-            ));
-            assert!(!output.iter().any(|item| match item {
-                ForwardedStderr::RuntimeLine(line) => matches!(
-                    crate::events::parse(line),
-                    Some(crate::events::RuntimeEvent::SubagentStateChanged { id, .. })
-                        if id == "s-owner"
-                ),
-                ForwardedStderr::Cleanup(crate::events::RuntimeEvent::SubagentStateChanged {
-                    id,
-                    ..
-                }) => id == "s-owner",
-                ForwardedStderr::Diagnostic(_) | ForwardedStderr::Cleanup(_) => false,
-            }));
-        }
-
-        #[tokio::test]
-        async fn emits_cleanup_once_on_normal_eof() {
-            let mut output = Vec::new();
-            forward_stderr(&b""[..], "acp.kit", Some("s-owner"), |item| {
-                output.push(item)
-            })
-            .await;
-            assert_eq!(cleanup_count(&output), 1);
-        }
-
-        #[tokio::test]
-        async fn emits_cleanup_once_on_abrupt_stream_error() {
-            let mut output = Vec::new();
-            forward_stderr(&b"\xff"[..], "acp.kit", Some("s-owner"), |item| {
-                output.push(item)
-            })
-            .await;
-            assert_eq!(cleanup_count(&output), 1);
-        }
     }
 
     mod subagent_parent_context {

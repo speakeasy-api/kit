@@ -604,6 +604,45 @@ pub(crate) struct TurnStateNotification {
     pub error: Option<String>,
 }
 
+/// Kit-private process-wide durability state for clients that advertise
+/// [`crate::events::STORAGE_STATE_CAPABILITY`]: the current value after each
+/// `initialize`, then the latest value whenever it differs from the last sent.
+#[derive(Debug, Clone, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification)]
+#[notification(method = "_kit/storage/state")]
+pub(crate) struct StorageStateNotification {
+    pub pending: bool,
+    pub exhausted: bool,
+}
+
+/// One feed per connection: a later `initialize` advances `epoch` and retires
+/// the feed an earlier one started.
+async fn storage_feed(
+    epoch: Arc<AtomicU64>,
+    current: u64,
+    mut send: impl FnMut(StorageStateNotification) -> bool,
+) {
+    let mut state = crate::storage_runtime::subscribe();
+    let mut sent = None;
+    loop {
+        let latest = *state.borrow_and_update();
+        if epoch.load(Ordering::Acquire) != current {
+            return;
+        }
+        if sent != Some(latest) {
+            if !send(StorageStateNotification {
+                pending: latest.pending,
+                exhausted: latest.exhausted,
+            }) {
+                return;
+            }
+            sent = Some(latest);
+        }
+        if state.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
 fn sdk_error(error: AcpRuntimeError) -> agent_client_protocol::Error {
     let detail = error.to_string();
     match authentication_method_id(&detail) {
@@ -2138,11 +2177,14 @@ impl Server {
             token,
             completed,
         };
-        let subagent_updates = self.subagent_updates.load(Ordering::Acquire).then(|| {
-            driver
-                .subagents
-                .subscribe_updates(session_id.to_string(), replay_history)
-        });
+        let subagents = self
+            .subagent_updates
+            .load(Ordering::Acquire)
+            .then(|| driver.subagents.clone());
+        let subagent_parent = session_id.to_string();
+        let subagent_updates = subagents
+            .as_ref()
+            .map(|subagents| subagents.subscribe_updates(subagent_parent.clone(), replay_history));
         let notices_supported = self.notices_supported.load(Ordering::Acquire);
         let actor_task = tokio::spawn(async move {
             let _shutdown_bridge = shutdown_bridge;
@@ -2166,7 +2208,16 @@ impl Server {
                 }
                 let actor = std::pin::pin!(subagents::with_updates(
                     session_actor(actor),
-                    subagent_updates,
+                    {
+                        let mut first = subagent_updates;
+                        move || {
+                            first.take().or_else(|| {
+                                subagents.as_ref().map(|subagents| {
+                                    subagents.subscribe_updates(subagent_parent.clone(), false)
+                                })
+                            })
+                        }
+                    },
                     |session_id, update| {
                         // A child negotiates notice support independently. Do not
                         // forward that update type to a v1 parent without support.
@@ -2236,9 +2287,6 @@ impl Server {
                 });
             }
         };
-        crate::events::emit(&crate::events::RuntimeEvent::SessionStarted {
-            session_id: session_id.to_string(),
-        });
         drop(actor_task);
         Ok(AttachedSession {
             session_id,
@@ -3661,11 +3709,33 @@ fn component(
         .on_receive_request(
             {
                 let state = Arc::clone(&state);
-                async move |request: InitializeRequest, responder, _cx| {
+                let storage_epoch = Arc::new(AtomicU64::new(0));
+                async move |request: InitializeRequest, responder, cx| {
                     let span = crate::telemetry::incoming::span(request.meta.as_ref());
+                    let storage_state =
+                        request
+                            .client_capabilities
+                            .meta
+                            .as_ref()
+                            .is_some_and(|meta| {
+                                meta.contains_key(crate::events::STORAGE_STATE_CAPABILITY)
+                            });
                     async { responder.respond(state.initialize(request).await) }
                         .instrument(span)
-                        .await
+                        .await?;
+                    let current = storage_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                    if storage_state {
+                        let connection = cx.clone();
+                        let epoch = Arc::clone(&storage_epoch);
+                        cx.spawn(async move {
+                            storage_feed(epoch, current, |state| {
+                                connection.send_notification(state).is_ok()
+                            })
+                            .await;
+                            Ok(())
+                        })?;
+                    }
+                    Ok(())
                 }
             },
             agent_client_protocol::on_receive_request!(),
@@ -3982,10 +4052,16 @@ fn fork_parent_context(
 
 fn capabilities(logout_authentication: bool) -> agentkit_acp::AgentCapabilities {
     let capabilities = agentkit_acp::AgentCapabilities::new()
-        .meta(Map::from_iter([(
-            "kit/subagent/steer".into(),
-            serde_json::json!({}),
-        )]))
+        .meta(Map::from_iter([
+            ("kit/subagent/steer".into(), serde_json::json!({})),
+            (
+                crate::events::STORAGE_STATE_CAPABILITY.into(),
+                Value::Object(Map::from_iter([(
+                    "method".into(),
+                    Value::String(crate::events::STORAGE_STATE_METHOD.into()),
+                )])),
+            ),
+        ]))
         .load_session(true)
         .mcp_capabilities(agentkit_acp::McpCapabilities::new().http(true))
         .prompt_capabilities(
@@ -5448,6 +5524,65 @@ pub(super) mod tests {
             .await
             .unwrap();
         serving.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn v1_storage_state_reaches_clients_that_ask() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::with_session_provider_and_credentials(
+            root.path(),
+            "gpt-5.4",
+            crate::ProviderKind::OpenAiSubscription,
+            crate::runtime::SessionRequest {
+                id: crate::session::new_id(),
+                resume: false,
+                force: false,
+            },
+            crate::credentials::CredentialStorage::Memory,
+        )
+        .unwrap();
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let router = component(runtime, SessionRegistry::new()).unwrap();
+        let server = tokio::spawn(async move { router.connect_to(agent_transport).await });
+        let (states, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let client = agent_client_protocol::Client
+            .v1()
+            .on_receive_notification(
+                async move |state: StorageStateNotification, _cx| {
+                    let _ = states.send(state);
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_transport, async move |connection| {
+                let response = connection
+                    .send_request(
+                        InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+                            agentkit_acp::ClientCapabilities::new().meta(Map::from_iter([(
+                                crate::events::STORAGE_STATE_CAPABILITY.to_owned(),
+                                serde_json::json!({}),
+                            )])),
+                        ),
+                    )
+                    .block_task()
+                    .await?;
+                assert_eq!(
+                    response.agent_capabilities.meta.as_ref().unwrap()
+                        [crate::events::STORAGE_STATE_CAPABILITY]["method"],
+                    crate::events::STORAGE_STATE_METHOD
+                );
+                let state = received.recv().await.unwrap();
+                let current = *crate::storage_runtime::subscribe().borrow();
+                assert_eq!(
+                    (state.pending, state.exhausted),
+                    (current.pending, current.exhausted)
+                );
+                Ok(())
+            });
+        let result = tokio::time::timeout(std::time::Duration::from_secs(2), client).await;
+        server.abort();
+        let _ = server.await;
+        result.expect("storage state client timed out").unwrap();
     }
 
     #[tokio::test]

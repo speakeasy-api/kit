@@ -2,9 +2,9 @@
 //!
 //! The client owns a `kit serve` child process and talks ACP to it over that
 //! process's stdio, so the UI runs against exactly the protocol surface any
-//! other editor would use. The child's stderr carries two things: ordinary
-//! diagnostics, shown in the log pane, and the runtime side channel
-//! ([`crate::events`]) that reports tool-call and subagent activity.
+//! other editor would use. The child's stderr carries only ordinary diagnostics,
+//! shown in the log pane; subagent, compaction and storage status arrive over
+//! ACP ([`crate::events`]).
 
 mod app;
 mod attachment;
@@ -80,7 +80,6 @@ use wire::{
 };
 
 use crate::{
-    events::{self, EVENTS_ENV},
     protocols::acp::{
         FileSearchRequest, MODEL_CONFIG_ID, REASONING_EFFORT_CONFIG_ID, model_switch,
     },
@@ -1009,9 +1008,14 @@ fn credential_storage_for_launch(
 }
 
 fn client_capabilities(credential_storage: &CredentialStorage) -> wire::ClientCapabilities {
-    let capabilities = wire::ClientCapabilities::new().elicitation(
-        wire::ElicitationCapabilities::new().form(wire::ElicitationFormCapabilities::new()),
-    );
+    let capabilities = wire::ClientCapabilities::new()
+        .elicitation(
+            wire::ElicitationCapabilities::new().form(wire::ElicitationFormCapabilities::new()),
+        )
+        .meta(serde_json::Map::from_iter([(
+            crate::events::STORAGE_STATE_CAPABILITY.to_owned(),
+            serde_json::json!({}),
+        )]));
     if credential_storage.is_persistent() {
         capabilities.auth(
             wire::ClientAuthCapabilities::new().terminal(wire::TerminalAuthCapabilities::new()),
@@ -2111,7 +2115,6 @@ async fn run_client(
         let auth_invocation = AgentInvocation::from_command(command.as_std());
         detach_from_controlling_terminal(&mut command);
         let mut child = command
-            .env(EVENTS_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2131,9 +2134,7 @@ async fn run_client(
         let stderr_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
             while let Ok(Some(line)) = lines.next_line().await {
-                let Some(update) = stderr_update(line) else {
-                    continue;
-                };
+                let update = stderr_update(line);
                 if let Update::Log(line) = &update
                     && let Ok(mut recent) = recorder.lock()
                 {
@@ -2208,6 +2209,7 @@ async fn run_client(
             let auth_invocation = auth_invocation.clone();
             let initial_session = initial_session.clone();
             let fork_updates_tx = updates_tx.clone();
+            let storage_updates = updates_tx.clone();
             agent_client_protocol::Client
         .v2()
         .on_receive_request(
@@ -2215,6 +2217,18 @@ async fn run_client(
                 questions.dispatch(request, responder)
             },
             agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            async move |state: crate::protocols::acp::StorageStateNotification, _cx| {
+                let _ = storage_updates.send(QueuedUpdate::global(Update::Runtime(
+                    crate::events::RuntimeEvent::StorageStatus {
+                        pending: state.pending,
+                        exhausted: state.exhausted,
+                    },
+                )));
+                Ok(())
+            },
+            agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_notification(
             async move |notification: UpdateSessionNotification, _cx| {
@@ -3935,15 +3949,10 @@ impl std::fmt::Display for Failure {
 
 impl std::error::Error for Failure {}
 
-/// ACP owns tool cards, but the stderr transport lease and general diagnostics
-/// still drive runtime availability, subagent status, storage, and failure reports.
-fn stderr_update(line: String) -> Option<Update> {
-    match events::parse(&line) {
-        Some(event) => Some(Update::Runtime(event)),
-        None if line.starts_with("A2A listening on ") => Some(Update::A2aAddress(
-            line.trim_start_matches("A2A listening on ").to_string(),
-        )),
-        None => Some(Update::Log(line)),
+fn stderr_update(line: String) -> Update {
+    match line.strip_prefix("A2A listening on ") {
+        Some(address) => Update::A2aAddress(address.to_string()),
+        None => Update::Log(line),
     }
 }
 
@@ -5096,6 +5105,32 @@ fn translate(notification: UpdateSessionNotification) -> (String, Vec<Update>) {
             cost: usage.cost,
         }],
         SessionUpdate::StateUpdate(state) => vec![Update::State(state)],
+        SessionUpdate::CompactionUpdate(update) => match update.status {
+            MaybeUndefined::Value(wire::CompactionStatus::InProgress) => {
+                vec![Update::Runtime(
+                    crate::events::RuntimeEvent::CompactionStarted,
+                )]
+            }
+            MaybeUndefined::Value(status) => {
+                let outcome = update
+                    .meta
+                    .value()
+                    .and_then(|meta| meta.get(crate::events::COMPACTION_META))
+                    .and_then(|value| {
+                        serde_json::from_value::<crate::events::CompactionOutcome>(value.clone())
+                            .ok()
+                    });
+                vec![Update::Runtime(
+                    crate::events::RuntimeEvent::CompactionFinished {
+                        ok: status == wire::CompactionStatus::Completed,
+                        compacted: outcome.as_ref().is_some_and(|outcome| outcome.compacted),
+                        millis: outcome.as_ref().map_or(0, |outcome| outcome.millis),
+                        reason: outcome.map(|outcome| outcome.reason).unwrap_or_default(),
+                    },
+                )]
+            }
+            _ => Vec::new(),
+        },
         SessionUpdate::CursorUpdate(cursor) => {
             let anchor = cursor.anchor.map(|anchor| match anchor {
                 wire::CursorAnchor::UserMessage(anchor)
@@ -5623,58 +5658,76 @@ mod tests {
     }
 
     #[test]
-    fn stderr_filter_preserves_transport_recovery_and_general_diagnostics() {
+    fn stderr_lines_are_diagnostics_or_the_a2a_address() {
         use super::stderr_update;
-        use crate::events::{self, RuntimeEvent};
 
-        let line = |event: RuntimeEvent| {
-            format!(
-                "{}{}",
-                events::EVENT_MARKER,
-                serde_json::to_string(&event).unwrap()
+        assert!(
+            matches!(stderr_update("ordinary diagnostic".into()), Update::Log(line) if line == "ordinary diagnostic")
+        );
+        assert!(
+            matches!(stderr_update("A2A listening on localhost:1234".into()), Update::A2aAddress(address) if address == "localhost:1234")
+        );
+    }
+
+    #[test]
+    fn compaction_updates_drive_runtime_status_for_the_current_session_only() {
+        use crate::events::RuntimeEvent;
+
+        let update = |session: &str, update: serde_json::Value| {
+            super::translate_for_session(
+                serde_json::from_value(serde_json::json!({"sessionId": session, "update": update}))
+                    .unwrap(),
+                "current",
             )
         };
-        let mut app = App::new(
-            PathBuf::from("/tmp"),
-            "provider".into(),
-            "model".into(),
-            "a2a".into(),
+        let started = serde_json::json!({
+            "sessionUpdate": "compaction_update", "compactionId": "c", "status": "in_progress"
+        });
+        assert!(matches!(
+            update("current", started.clone()).as_slice(),
+            [Update::Runtime(RuntimeEvent::CompactionStarted)]
+        ));
+        assert!(update("other", started).is_empty());
+        let finished = update(
+            "current",
+            serde_json::json!({
+                "sessionUpdate": "compaction_update", "compactionId": "c", "status": "completed",
+                "_meta": {"kit/compaction": {"reason": "TokenThreshold", "compacted": true, "millis": 12}}
+            }),
         );
-        let heartbeat = || line(RuntimeEvent::RunletTransport { available: true });
-        app.apply(stderr_update(heartbeat()).unwrap());
-        assert!(!app.runtime_unavailable());
-        app.runtime_tick_at(std::time::Instant::now() + crate::diagnostic_transport::LEASE);
-        assert!(app.runtime_unavailable());
-        app.apply(stderr_update(heartbeat()).unwrap());
-        assert!(
-            !app.runtime_unavailable(),
-            "stderr heartbeats must recover the status lease"
+        assert!(matches!(
+            finished.as_slice(),
+            [Update::Runtime(RuntimeEvent::CompactionFinished { reason, ok: true, compacted: true, millis: 12 })]
+                if reason == "TokenThreshold"
+        ));
+        let replayed = update(
+            "current",
+            serde_json::json!({
+                "sessionUpdate": "compaction_update", "compactionId": "c", "status": "completed"
+            }),
         );
-        app.apply(stderr_update(line(RuntimeEvent::RunletTransport { available: false })).unwrap());
-        assert!(app.runtime_unavailable());
-        for event in [
-            RuntimeEvent::SessionStarted {
-                session_id: "session".into(),
-            },
-            RuntimeEvent::StorageStatus {
-                pending: true,
-                exhausted: false,
-            },
-        ] {
-            assert!(
-                matches!(stderr_update(line(event.clone())), Some(Update::Runtime(actual)) if actual == event)
-            );
-        }
-        assert!(
-            matches!(stderr_update("ordinary diagnostic".into()), Some(Update::Log(line)) if line == "ordinary diagnostic")
+        assert!(matches!(
+            replayed.as_slice(),
+            [Update::Runtime(RuntimeEvent::CompactionFinished {
+                ok: true,
+                compacted: false,
+                ..
+            })]
+        ));
+        let failed = update(
+            "current",
+            serde_json::json!({
+                "sessionUpdate": "compaction_update", "compactionId": "c", "status": "failed"
+            }),
         );
-        assert!(
-            matches!(stderr_update("A2A listening on localhost:1234".into()), Some(Update::A2aAddress(address)) if address == "localhost:1234")
-        );
-        let malformed = format!("{}not json", events::EVENT_MARKER);
-        assert!(
-            matches!(stderr_update(malformed.clone()), Some(Update::Log(line)) if line == malformed)
-        );
+        assert!(matches!(
+            failed.as_slice(),
+            [Update::Runtime(RuntimeEvent::CompactionFinished {
+                ok: false,
+                compacted: false,
+                ..
+            })]
+        ));
     }
 
     #[test]

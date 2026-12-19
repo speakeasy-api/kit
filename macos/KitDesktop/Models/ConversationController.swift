@@ -24,7 +24,6 @@ final class ConversationController: ObservableObject {
     @Published var contextSize: Int?
     @Published var tokenUsage: DesktopTokenUsage?
     @Published var sessionCost: DesktopCost?
-    @Published private(set) var runtimeTransportAvailable: Bool?
     let transcriptProjection = TranscriptProjection()
     private var changedTranscriptIndices: Set<Int> = []
     private var entryIndices: [UUID: Int] = [:]
@@ -47,7 +46,6 @@ final class ConversationController: ObservableObject {
     @Published private(set) var isRetryable = false
     @Published private(set) var isLocked = false
     @Published private(set) var agentRoster = AgentRoster()
-    @Published private(set) var runtimeSessionID: String?
     @Published private(set) var pendingSteers: [PendingSteer] = []
     @Published private(set) var savedDrafts: [SavedDraft] = []
     @Published private(set) var canSteer = false
@@ -91,16 +89,7 @@ final class ConversationController: ObservableObject {
         case shutdown
     }
     var shouldPresentAgentRoster: Bool {
-        !client.childSessions.roster.rowsByID.isEmpty || runtimeTransportAvailable != false && Self.shouldPresentAgentRoster(
-            expectedSessionID: expectedRuntimeSessionID, runtimeSessionID: runtimeSessionID,
-            transcriptIsEmpty: entries.isEmpty
-        )
-    }
-
-    static func shouldPresentAgentRoster(
-        expectedSessionID: String?, runtimeSessionID: String?, transcriptIsEmpty: Bool
-    ) -> Bool {
-        expectedSessionID != nil && runtimeSessionID == expectedSessionID && !transcriptIsEmpty
+        !client.childSessions.roster.rowsByID.isEmpty || expectedRuntimeSessionID != nil && !entries.isEmpty
     }
 
     private var client: ACPClient
@@ -136,8 +125,6 @@ final class ConversationController: ObservableObject {
     private var startupUpdates: [DesktopUpdate]?
     private var expectedRuntimeSessionID: String?
     private var rosterPruneWorkItem: DispatchWorkItem?
-    private var runtimeLeaseWorkItem: DispatchWorkItem?
-    private var runtimeLastFrame: ContinuousClock.Instant?
 
     var subagentClient: FocusedSubagentTransport { client }
 
@@ -467,9 +454,6 @@ final class ConversationController: ObservableObject {
     func removeAttachment(_ id: UUID) { attachments.removeAll { $0.id == id } }
 
     func close(completion: (() -> Void)? = nil) {
-        runtimeLeaseWorkItem?.cancel()
-        runtimeLeaseWorkItem = nil
-        runtimeLastFrame = nil
         isUpdatingConfig = false
         let hadActiveTurn = !activeTurns.isEmpty
         reduceSettlement(.shutdown)
@@ -679,20 +663,7 @@ final class ConversationController: ObservableObject {
     }
 
     func applyRuntime(_ event: [String: Any]) {
-        guard let kind = event["event"] as? String, expectedRuntimeSessionID != nil else { return }
-        let now = clock.now
-        expireRuntimeLease(at: now)
-        if kind == "runlet_transport", let available = event["available"] as? Bool {
-            setRuntimeTransportAvailable(available)
-            if available { refreshRuntimeLease(at: now) }
-            return
-        }
-        if runtimeTransportAvailable != false { refreshRuntimeLease(at: now) }
-        if kind == "session_started" {
-            runtimeSessionID = event["session_id"] as? String
-            return
-        }
-        guard runtimeTransportAvailable != false, runtimeSessionID == expectedRuntimeSessionID else { return }
+        guard event["event"] is String, expectedRuntimeSessionID != nil else { return }
         var roster = agentRoster
         let applied = roster.apply(event: event, nowMS: Self.nowMilliseconds())
         // Rejected rows can still teach us ownership needed to fence later
@@ -701,28 +672,7 @@ final class ConversationController: ObservableObject {
             if !client.childSessions.roster.rowsByID.isEmpty { roster.syncStreamed(client.childSessions.roster) }
             agentRoster = roster
             scheduleRosterPrune()
-            return
         }
-        switch kind {
-        case "child_started":
-            guard let call = event["call"] as? String, let parent = Self.parentCall(call), let index = toolEntryIDs[parent].flatMap({ transcriptIndex(for: $0) }) else { return }
-            changedTranscriptIndices.insert(index)
-            entries[index].children.append(RuntimeChild(id: call, tool: event["tool"] as? String ?? "tool", summary: event["summary"] as? String ?? "", running: true, succeeded: nil, durationMS: nil))
-        case "child_finished":
-            guard let call = event["call"] as? String, let parent = Self.parentCall(call), let entry = toolEntryIDs[parent].flatMap({ transcriptIndex(for: $0) }), let child = entries[entry].children.firstIndex(where: { $0.id == call }) else { return }
-            changedTranscriptIndices.insert(entry)
-            entries[entry].children[child].running = false
-            changedTranscriptIndices.insert(entry)
-            entries[entry].children[child].succeeded = event["ok"] as? Bool
-            changedTranscriptIndices.insert(entry)
-            entries[entry].children[child].summary = event["summary"] as? String ?? entries[entry].children[child].summary
-            changedTranscriptIndices.insert(entry)
-            entries[entry].children[child].durationMS = (event["millis"] as? NSNumber)?.intValue
-        case "compaction_started": status = "Compacting context…"
-        case "compaction_finished": status = (event["ok"] as? Bool == true) ? "Context compaction finished" : "Context compaction failed"
-        default: return
-        }
-        transcriptRevision += 1
     }
 
     private func appendChunk(role: TranscriptRole, content: DesktopContentBlock) {
@@ -1180,65 +1130,12 @@ final class ConversationController: ObservableObject {
         rosterPruneWorkItem?.cancel()
         rosterPruneWorkItem = nil
         expectedRuntimeSessionID = sessionID
-        runtimeSessionID = nil
-        runtimeLeaseWorkItem?.cancel()
-        runtimeLeaseWorkItem = nil
-        runtimeLastFrame = nil
-        runtimeTransportAvailable = nil
         isUpdatingConfig = false
         agentRoster = AgentRoster()
         canSteer = false
         ordinaryPromptPending = false
         steerAcceptedWhileIdle = false
         pendingSteers.removeAll()
-    }
-
-    // Matches diagnostic_transport::LEASE. Check before accepting each frame as well
-    // as on the timer: a delayed main queue must not refresh an already-expired lease.
-    func expireRuntimeLease(at now: ContinuousClock.Instant) {
-        if runtimeTransportAvailable != false, let last = runtimeLastFrame,
-           last.duration(to: now) >= .seconds(5) {
-            setRuntimeTransportAvailable(false)
-        }
-    }
-
-    private func refreshRuntimeLease(at now: ContinuousClock.Instant) {
-        runtimeLastFrame = now
-        runtimeLeaseWorkItem?.cancel()
-        let work = DispatchWorkItem { [weak self] in
-            guard let self else { return }
-            self.expireRuntimeLease(at: self.clock.now)
-        }
-        runtimeLeaseWorkItem = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: work)
-    }
-
-    private func setRuntimeTransportAvailable(_ available: Bool) {
-        guard runtimeTransportAvailable != available else { return }
-        let wasUnavailable = runtimeTransportAvailable == false
-        runtimeTransportAvailable = available
-        if !available {
-            runtimeLeaseWorkItem?.cancel()
-            runtimeLeaseWorkItem = nil
-            if client.childSessions.roster.rowsByID.isEmpty { agentRoster.invalidateLiveState() }
-            else { agentRoster.syncStreamed(client.childSessions.roster) }
-            rosterPruneWorkItem?.cancel()
-            // Tool status itself is ACP-authoritative. Only nested runtime child
-            // observations become unknown when the diagnostic stream is lost.
-            for index in entries.indices where entries[index].children.contains(where: { $0.running }) {
-                changedTranscriptIndices.insert(index)
-                for child in entries[index].children.indices where entries[index].children[child].running {
-                    entries[index].children[child].running = false
-                    entries[index].children[child].succeeded = nil
-                    entries[index].children[child].summary += " (live status unavailable)"
-                }
-            }
-            status = "Runtime connection unavailable"
-            appendEntry(TranscriptEntry(role: .error, title: "Runtime connection", text: status))
-        } else if wasUnavailable {
-            status = "Runtime connection restored; earlier live state remains unknown"
-            appendEntry(TranscriptEntry(role: .status, title: "Runtime connection", text: status))
-        }
     }
 
     private func scheduleRosterPrune() {

@@ -427,7 +427,6 @@ final class AgentRosterTests: XCTestCase {
         XCTAssertNil(roster.rowsByID["child"])
         _ = roster.apply(event: ["event": "subagent_descendants_removed", "ancestor_id": "parent"], nowMS: 101)
         XCTAssertFalse(roster.apply(event: event(id: "unseen", name: "Unseen", status: "working", parentID: "child"), nowMS: 102))
-        roster.invalidateLiveState()
         XCTAssertFalse(roster.apply(event: event(id: "later", name: "Later", status: "working", parentID: "unseen"), nowMS: 103))
         XCTAssertTrue(roster.rowsByID.isEmpty)
         roster.reset()
@@ -439,7 +438,6 @@ final class AgentRosterTests: XCTestCase {
         let client = ACPClient()
         let controller = ConversationController(conversation: Conversation(workspaceID: UUID()), workspacePath: "/tmp", client: client)
         controller.prepareRuntimeSession("root")
-        controller.applyRuntime(["event": "session_started", "session_id": "root"])
         controller.applyRuntime(["event": "subagent_descendants_removed", "ancestor_id": "parent"])
         controller.applyRuntime(event(id: "child", name: "Child", status: "working", parentID: "parent"))
         XCTAssertNil(controller.agentRoster.rowsByID["child"])
@@ -457,7 +455,6 @@ final class AgentRosterTests: XCTestCase {
         let client = ACPClient()
         let controller = ConversationController(conversation: Conversation(workspaceID: UUID()), workspacePath: "/tmp", client: client)
         controller.prepareRuntimeSession("root")
-        controller.applyRuntime(["event": "session_started", "session_id": "root"])
         client.childSessions.receive(root: "root", session: "root", update: streamed("child"))
         var working = event(id: "child", name: "Child", status: "working")
         working["model"] = "runtime-model"
@@ -491,6 +488,13 @@ final class AgentRosterTests: XCTestCase {
         XCTAssertEqual(row.status, .starting)
         XCTAssertEqual(row.generation, 2)
         XCTAssertEqual(roster.counts, AgentRosterCounts(total: 1, starting: 1, working: 0, idle: 0))
+    }
+
+    func testRosterNamesAParentFromItsRow() {
+        var roster = AgentRoster()
+        XCTAssertTrue(roster.apply(event: event(id: "outer", name: "Researcher", status: "working"), nowMS: 100))
+        XCTAssertTrue(roster.apply(event: event(id: "inner", name: "Verifier", status: "working", parentID: "outer", created: 20), nowMS: 100))
+        XCTAssertEqual(roster.rowsByID["inner"]?.parentName, "Researcher")
     }
 
     func testTreePreservesAncestryAndMarksMissingParents() throws {
@@ -574,15 +578,13 @@ final class AgentRosterTests: XCTestCase {
     }
 
     @MainActor
-    func testControllerRejectsStaleSessionEventsAndResetsRosterState() {
+    func testControllerIgnoresEventsBeforeASessionAndResetsRosterState() {
         let conversation = Conversation(workspaceID: UUID())
         let controller = ConversationController(conversation: conversation, workspacePath: "/tmp")
-        controller.prepareRuntimeSession("s-current")
-        controller.applyRuntime(["event": "session_started", "session_id": "s-stale"])
-        controller.applyRuntime(event(id: "stale", name: "Stale", status: "working"))
+        controller.applyRuntime(event(id: "early", name: "Early", status: "working"))
         XCTAssertTrue(controller.agentRoster.rowsByID.isEmpty)
 
-        controller.applyRuntime(["event": "session_started", "session_id": "s-current"])
+        controller.prepareRuntimeSession("s-current")
         controller.applyRuntime(event(id: "current", name: "Current", status: "working"))
         XCTAssertEqual(controller.agentRoster.rowsByID["current"]?.name, "Current")
 
@@ -590,16 +592,45 @@ final class AgentRosterTests: XCTestCase {
         XCTAssertEqual(controller.agentRoster.rowsByID.count, 1)
         controller.prepareRuntimeSession("s-next")
         XCTAssertTrue(controller.agentRoster.rowsByID.isEmpty)
-        XCTAssertNil(controller.runtimeSessionID)
     }
 
-    @MainActor
-    func testRosterPresentationIsAvailableForMatchingSessionWithTranscript() {
-        XCTAssertFalse(ConversationController.shouldPresentAgentRoster(expectedSessionID: nil, runtimeSessionID: nil, transcriptIsEmpty: false))
-        XCTAssertFalse(ConversationController.shouldPresentAgentRoster(expectedSessionID: "s-1", runtimeSessionID: nil, transcriptIsEmpty: false))
-        XCTAssertFalse(ConversationController.shouldPresentAgentRoster(expectedSessionID: "s-1", runtimeSessionID: "s-old", transcriptIsEmpty: false))
-        XCTAssertFalse(ConversationController.shouldPresentAgentRoster(expectedSessionID: "s-1", runtimeSessionID: "s-1", transcriptIsEmpty: true))
-        XCTAssertTrue(ConversationController.shouldPresentAgentRoster(expectedSessionID: "s-1", runtimeSessionID: "s-1", transcriptIsEmpty: false))
+    func testSubagentAssociationMetadataBecomesRosterEvents() {
+        let update: [String: Any] = [
+            "sessionUpdate": "subagent_update", "sessionId": "child", "title": "Scout", "description": "inspect",
+            "_meta": [
+                "kit/subagent/runtime": [
+                    "harness": "acp.kit", "model": "gpt", "createdAtUnixMs": 1, "generationStartedAtUnixMs": 2,
+                    "generationFinishedAtUnixMs": 3,
+                    "lifecycle": ["status": "removed", "outcome": "failed", "generation": 4],
+                ],
+                "kit/subagent/usage": ["used": 5, "size": 10],
+            ],
+        ]
+        let events = ACPClient.runtimeEvents(root: "root", session: "parent", update: update)
+        XCTAssertEqual(events.compactMap { $0["event"] as? String }, ["subagent_state_changed", "subagent_descendants_removed", "subagent_usage"])
+        var roster = AgentRoster()
+        XCTAssertTrue(roster.apply(event: events[0], nowMS: 3))
+        let row = roster.rowsByID["child"]
+        XCTAssertEqual(row?.name, "Scout")
+        XCTAssertEqual(row?.status, .removed)
+        XCTAssertEqual(row?.outcome, .failed)
+        XCTAssertEqual(row?.generation, 4)
+        XCTAssertEqual(row?.parentID, "parent")
+        XCTAssertEqual(row?.model, "gpt")
+        XCTAssertEqual(events[1]["ancestor_id"] as? String, "child")
+        XCTAssertEqual(events[2]["id"] as? String, "child")
+        XCTAssertNil(ACPClient.runtimeEvents(root: "root", session: "root", update: update)[0]["parent_id"])
+        XCTAssertTrue(ACPClient.runtimeEvents(root: "root", session: "root", update: ["sessionUpdate": "subagent_update", "sessionId": "child"]).isEmpty)
+    }
+
+    func testRemovedAncestorAdmitsNewDescendantsAfterItRestarts() {
+        var roster = AgentRoster()
+        _ = roster.apply(event: event(id: "parent", name: "Parent", status: "removed", outcome: "success", finished: 1), nowMS: 1)
+        _ = roster.apply(event: ["event": "subagent_descendants_removed", "ancestor_id": "parent"], nowMS: 1)
+        XCTAssertFalse(roster.apply(event: event(id: "late", name: "Late", status: "working", parentID: "parent"), nowMS: 2))
+        XCTAssertTrue(roster.apply(event: event(id: "parent", name: "Parent", status: "working", generation: 2), nowMS: 3))
+        XCTAssertFalse(roster.apply(event: event(id: "late", name: "Late", status: "working", parentID: "parent"), nowMS: 4))
+        XCTAssertTrue(roster.apply(event: event(id: "next", name: "Next", status: "working", parentID: "parent"), nowMS: 5))
     }
 
     private func event(

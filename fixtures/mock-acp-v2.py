@@ -417,12 +417,21 @@ def prompt(request):
                 "method": "session/update",
                 "params": {"sessionId": session_id, "update": update},
             })
+            compaction = None
             if update["sessionUpdate"] == "tool_call_update" and "title" in update:
-                sys.stderr.write("\x01kit-runtime\x01" + json.dumps({"event": "child_started", "call": "call-1:compose:shell", "tool": "shell", "summary": "echo mock", "at": 1}) + "\n")
-                sys.stderr.flush()
+                compaction = "in_progress"
             elif update["sessionUpdate"] == "tool_call_update" and "status" in update:
-                sys.stderr.write("\x01kit-runtime\x01" + json.dumps({"event": "child_finished", "call": "call-1:compose:shell", "tool": "shell", "ok": True, "summary": "done", "millis": 2}) + "\nmock diagnostic\n")
+                compaction = "completed"
+                sys.stderr.write("mock diagnostic\n")
                 sys.stderr.flush()
+            if compaction:
+                send({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": session_id, "update": {
+                        "sessionUpdate": "compaction_update", "compactionId": "mock-compaction", "status": compaction,
+                    }},
+                })
         text = "rich done"
     if "MOCK_SHARED_MESSAGE_IDS" in text:
         for role, value in [("user_message", "User text"), ("agent_thought_chunk", "Thought text"), ("agent_message_chunk", "Assistant text")]:
@@ -531,9 +540,6 @@ for line in sys.stdin:
         session_id = argument_value("--session-id") or "base"
         selected_models[session_id] = model_ids[0]
         result = {"sessionId": session_id}
-        if os.environ.get("KIT_RUNTIME_EVENTS"):
-            sys.stderr.write("\x01kit-runtime\x01" + json.dumps({"event": "session_started", "session_id": result["sessionId"]}) + "\n")
-            sys.stderr.flush()
         if os.environ.get("MOCK_EXIT_TAIL"):
             sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}))
             sys.stdout.flush()
@@ -599,9 +605,6 @@ for line in sys.stdin:
             })
             continue
         session_id = request["params"]["sessionId"]
-        if os.environ.get("KIT_RUNTIME_EVENTS"):
-            sys.stderr.write("\x01kit-runtime\x01" + json.dumps({"event": "session_started", "session_id": session_id}) + "\n")
-            sys.stderr.flush()
         selected_models[session_id] = model_ids[0]
         replay_updates = [
             {"sessionUpdate": "user_message_chunk", "messageId": "user-1", "content": {"type": "text", "text": "replayed user"}},

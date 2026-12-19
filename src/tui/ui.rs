@@ -209,9 +209,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime) {
 }
 
 fn durability_warning(app: &App) -> Option<&'static str> {
-    if app.runtime_unavailable() {
-        Some(" Runtime status unavailable: agent, child, compaction and storage state unknown")
-    } else if app.storage_exhausted {
+    if app.storage_exhausted {
         Some(" Storage exhausted: shutting down; unpersisted data is at risk")
     } else if app.storage_pending {
         Some(" Memory-only storage: awaiting disk recovery; data at risk on exit")
@@ -5518,8 +5516,6 @@ mod tests {
         assert_eq!(right, 79);
     }
 
-    include!("runtime_health_tests.rs");
-
     const SCRIPT: &str = "files = shell({ command: \"ls src\" })\n\
         checked = for file in files.lines {\n\
             return shell({ command: \"cargo check\" })\n\
@@ -6274,10 +6270,7 @@ mod tests {
             "127.0.0.1:7331".into(),
         );
         app.push_user("continue".into());
-        app.apply(Update::Runtime(RuntimeEvent::CompactionStarted {
-            reason: "TokenThreshold".into(),
-            at: 0,
-        }));
+        app.apply(Update::Runtime(RuntimeEvent::CompactionStarted));
         let frame = render(&mut app, 80, 20);
         assert!(frame.contains("compacting context"));
     }

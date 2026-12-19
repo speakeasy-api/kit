@@ -91,29 +91,4 @@ final class TranscriptProjectionTests: XCTestCase {
             XCTAssertLessThanOrEqual(blocks.reduce(0) { $0 + TranscriptContentBuffer.byteCount($1) }, TranscriptContentBuffer.maximumTextBytes)
         }
     }
-
-    @MainActor
-    func testRuntimeLossRejectsBufferedEventsAndHealthyHeartbeatDoesNotResurrectRoster() {
-        let controller = ConversationController(conversation: Conversation(workspaceID: UUID()), workspacePath: "/tmp")
-        controller.prepareRuntimeSession("current")
-        // Heartbeat is process-scoped and may precede attachment identity.
-        controller.applyRuntime(["event": "runlet_transport", "available": true])
-        controller.applyRuntime(["event": "session_started", "session_id": "current"])
-        let event: [String: Any] = ["event": "subagent_state_changed", "id": "child", "name": "Child", "status": "working", "generation": 1, "task": "task", "harness": "acp.kit", "created_at_unix_ms": 1, "generation_started_at_unix_ms": 2]
-        controller.applyRuntime(event)
-        XCTAssertEqual(controller.agentRoster.rowsByID.count, 1)
-        controller.expireRuntimeLease(at: ContinuousClock().now.advanced(by: .seconds(6)))
-        XCTAssertEqual(controller.runtimeTransportAvailable, false)
-        XCTAssertTrue(controller.agentRoster.rowsByID.isEmpty)
-        controller.applyRuntime(event)
-        XCTAssertTrue(controller.agentRoster.rowsByID.isEmpty)
-        XCTAssertGreaterThan(controller.transcriptProjection.items.last?.errorCount ?? 0, 0)
-        controller.applyRuntime(["event": "runlet_transport", "available": true])
-        XCTAssertTrue(controller.agentRoster.rowsByID.isEmpty)
-        controller.applyRuntime(event)
-        XCTAssertEqual(controller.agentRoster.rowsByID.count, 1)
-        controller.prepareRuntimeSession("next")
-        XCTAssertNil(controller.runtimeTransportAvailable)
-        XCTAssertTrue(controller.agentRoster.rowsByID.isEmpty)
-    }
 }

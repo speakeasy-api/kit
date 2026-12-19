@@ -49,12 +49,14 @@ pub(super) fn v2_update(update: Value) -> Option<agentkit_acp::v2::wire::Session
 /// cannot leave a detached sender holding the old connection alive. Runtime
 /// events must include the enclosing session ID, not only the direct child ID,
 /// and must announce associations before any event references those children.
+/// A lagged receiver is replaced by `subscribe`, whose snapshot re-announces
+/// every association with its current state before later events.
 pub(super) async fn with_updates(
     actor: impl Future<Output = ()>,
-    updates: Option<broadcast::Receiver<(String, Value)>>,
+    mut subscribe: impl FnMut() -> Option<broadcast::Receiver<(String, Value)>>,
     mut send: impl FnMut(String, Value) -> Result<(), agent_client_protocol::Error>,
 ) {
-    let Some(mut updates) = updates else {
+    let Some(mut updates) = subscribe() else {
         actor.await;
         return;
     };
@@ -77,22 +79,25 @@ pub(super) async fn with_updates(
                 }
                 return;
             }
-            Some(update) => {
-                match update {
-                    Ok((session_id, update)) => {
-                        if send(session_id, update).is_err() {
-                            actor.await;
-                            return;
-                        }
-                    }
-                    Err(_) => {
-                        // On lag, stop rather than send an event whose association
-                        // may have been dropped. Parent execution remains available.
+            Some(update) => match update {
+                Ok((session_id, update)) => {
+                    if send(session_id, update).is_err() {
                         actor.await;
                         return;
                     }
                 }
-            }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let Some(resumed) = subscribe() else {
+                        actor.await;
+                        return;
+                    };
+                    updates = resumed;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    actor.await;
+                    return;
+                }
+            },
         }
     }
 }
@@ -107,6 +112,39 @@ pub(super) async fn with_updates(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn once(
+        receiver: broadcast::Receiver<(String, Value)>,
+    ) -> impl FnMut() -> Option<broadcast::Receiver<(String, Value)>> {
+        let mut receiver = Some(receiver);
+        move || receiver.take()
+    }
+
+    #[tokio::test]
+    async fn lagged_forwarding_resumes_from_a_fresh_subscription() {
+        let (tx, rx) = broadcast::channel(1);
+        tx.send(("root".to_owned(), json!({"lost": true}))).unwrap();
+        tx.send(("root".to_owned(), json!({"lost": true}))).unwrap();
+        let (resumed_tx, resumed_rx) = broadcast::channel(4);
+        resumed_tx
+            .send(("root".to_owned(), json!({"snapshot": true})))
+            .unwrap();
+        drop((tx, resumed_tx));
+        let mut subscriptions = vec![resumed_rx, rx];
+        let mut sent = Vec::new();
+        let forwarded = tokio::sync::Notify::new();
+        with_updates(
+            forwarded.notified(),
+            || subscriptions.pop(),
+            |_, update| {
+                sent.push(update);
+                forwarded.notify_one();
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(sent, [json!({"snapshot": true})]);
+    }
 
     #[test]
     fn upstream_types_preserve_association_patches_and_directed_messages() {
@@ -231,7 +269,7 @@ mod tests {
                 async {
                     finish.await.unwrap();
                 },
-                Some(rx),
+                once(rx),
                 |id, update| {
                     if let Some(update) = project(update) {
                         let complete =
@@ -274,7 +312,7 @@ mod tests {
             assert!(tx.send(((*id).to_owned(), update.clone())).is_ok());
         }
         let mut sent = Vec::new();
-        with_updates(async {}, Some(rx), |session_id, update| {
+        with_updates(async {}, once(rx), |session_id, update| {
             sent.push((session_id, update));
             Ok(())
         })
@@ -284,6 +322,6 @@ mod tests {
 
     #[tokio::test]
     async fn unsupported_clients_receive_no_subagent_updates() {
-        with_updates(async {}, None, |_, _| panic!("unexpected update")).await;
+        with_updates(async {}, || None, |_, _| panic!("unexpected update")).await;
     }
 }

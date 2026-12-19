@@ -51,20 +51,6 @@ final class DesktopUsageTests: XCTestCase {
         XCTAssertFalse(roster.canSteer(id: "child", generation: 2))
         roster.apply(event: ["event": "subagent_capabilities", "id": "child", "generation": 2, "can_steer": true], nowMS: 6)
         XCTAssertTrue(roster.canSteer(id: "child", generation: 2))
-        roster.invalidateLiveState()
-        XCTAssertFalse(roster.canSteer(id: "child", generation: 2))
-    }
-
-    func testTransportGapInvalidatesOnlyLiveObservations() {
-        var roster = AgentRoster()
-        roster.apply(event: lifecycle(status: "working", generation: 1), nowMS: 1)
-        roster.apply(event: usage("child", amount: 1), nowMS: 2)
-        roster.invalidateLiveState()
-        XCTAssertTrue(roster.rowsByID.isEmpty)
-        XCTAssertTrue(roster.usageByID.isEmpty)
-        XCTAssertEqual(roster.costTotals, ["USD": 1])
-        XCTAssertTrue(roster.apply(event: lifecycle(status: "idle", generation: 1), nowMS: 3))
-        XCTAssertEqual(roster.rowsByID["child"]?.status, .idle)
     }
 
     func testInvalidCostsDoNotReplaceValidSnapshots() {
