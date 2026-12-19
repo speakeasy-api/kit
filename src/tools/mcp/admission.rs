@@ -1,10 +1,6 @@
 //! Checks the interactive login generation before rmcp dispatches an HTTP request.
 
-use std::{
-    collections::HashMap,
-    fmt, io,
-    sync::{Arc, Mutex},
-};
+use std::{collections::HashMap, fmt, io, sync::Arc};
 
 use agentkit_mcp::{
     ClientJsonRpcMessage, McpHttpClient, McpSseStream, StreamableHttpTransportConfig,
@@ -74,30 +70,19 @@ pub(super) fn bearer(lease: Option<&Lease>, token: String) -> String {
 }
 
 fn shared_http_client() -> Result<reqwest::Client, Error> {
-    static CLIENT: Mutex<Option<reqwest::Client>> = Mutex::new(None);
-    {
-        let guard = match CLIENT.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(client) = guard.as_ref() {
-            return Ok(client.clone());
-        }
-    }
-    let built = reqwest::Client::builder()
-        .pool_max_idle_per_host(0)
-        .redirect(rmcp_redirects())
-        .build()
-        .map_err(|error| {
-            Error::Io(io::Error::other(format!(
-                "could not build the MCP HTTP client: {error}"
-            )))
-        })?;
-    let mut guard = match CLIENT.lock() {
-        Ok(guard) => guard,
-        Err(poisoned) => poisoned.into_inner(),
-    };
-    Ok(guard.get_or_insert(built).clone())
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(0)
+            .redirect(rmcp_redirects())
+            .build()
+            .map_err(|error| {
+                Error::Io(io::Error::other(format!(
+                    "could not build the MCP HTTP client: {error}"
+                )))
+            })
+    })
 }
 
 pub(super) fn install(

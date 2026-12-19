@@ -42,6 +42,74 @@ pub(crate) const SUBAGENT_SESSION_ORIGIN: &str = "subagent";
 pub(crate) const TOP_LEVEL_SESSION_ORIGIN: &str = "top_level";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Borrowed mirror of [`Record`] for zero-clone JSONL serialization on hot
+/// append, replacement, and initial-batch paths. Field order and serde
+/// attributes must stay identical to [`Record`].
+#[derive(Serialize)]
+struct RecordRef<'a> {
+    schema_version: u32,
+    session_id: &'a str,
+    generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_root: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    item: Option<&'a Item>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    replacement: Option<&'a [&'a Item]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    redirect: Option<&'a Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    child: Option<&'a DurableChild>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<&'a ChildSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_modes: Option<crate::ExecutionModes>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session_incarnation: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forked_from: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    forked_from_incarnation: Option<&'a str>,
+}
+
+impl<'a> RecordRef<'a> {
+    fn new(
+        schema_version: u32,
+        session_id: &'a str,
+        generation: u64,
+        workspace_root: Option<&'a Path>,
+    ) -> Self {
+        Self {
+            schema_version,
+            session_id,
+            generation,
+            workspace_root,
+            item: None,
+            replacement: None,
+            redirect: None,
+            child: None,
+            snapshot: None,
+            reasoning_effort: None,
+            model: None,
+            execution_modes: None,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
+        }
+    }
+}
+
+fn encode_record_ref(record: &RecordRef<'_>) -> Result<Vec<u8>, String> {
+    let mut encoded = serde_json::to_vec(record)
+        .map_err(|error| format!("could not encode transcript record: {error}"))?;
+    encoded.push(b'\n');
+    Ok(encoded)
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     schema_version: u32,
@@ -492,17 +560,23 @@ impl LiveSessionInfo {
         timestamp_rfc3339(self.updated_at)
     }
 
-    fn from_items(historical: &HistoricalSummary, current: &[Item]) -> Self {
-        Self {
-            title: catalog_text(historical, current).0,
-            updated_at: current
-                .iter()
-                .filter_map(|item| item.created_at)
-                .map(|timestamp| timestamp.0)
-                .filter(|timestamp| *timestamp <= MAX_RFC3339_MILLIS)
-                .max()
-                .unwrap_or(0),
+    fn from_items<'a>(
+        historical: &HistoricalSummary,
+        current: impl IntoIterator<Item = &'a Item>,
+    ) -> Self {
+        let mut title = historical.title.clone();
+        let mut updated_at = 0u64;
+        for item in current {
+            if title.is_none() {
+                title = first_user_text_in_item(item).and_then(catalog_title);
+            }
+            if let Some(timestamp) = item.created_at
+                && timestamp.0 <= MAX_RFC3339_MILLIS
+            {
+                updated_at = updated_at.max(timestamp.0);
+            }
         }
+        Self { title, updated_at }
     }
 }
 
@@ -1756,7 +1830,8 @@ fn finish_open(
     initial_options: InitialTranscriptOptions,
 ) -> Result<OpenSession, String> {
     if resume && bind_workspace {
-        writer.replace(&transcript)?;
+        let refs: Vec<&Item> = transcript.iter().collect();
+        writer.replace(&refs)?;
     }
     if !resume {
         let mut batch_items = Vec::with_capacity(initial.len());
@@ -1973,10 +2048,9 @@ impl SessionObserver {
     /// Existing append records remain intact, while readers treat this record as
     /// a new canonical snapshot.
     pub fn replace(&self, transcript: &[Item]) -> Result<(), String> {
-        let filtered: Vec<_> = transcript
+        let filtered: Vec<&Item> = transcript
             .iter()
             .filter(|item| !crate::protocols::acp::model_switch::is_compact_marker(item))
-            .cloned()
             .collect();
         if filtered.is_empty() {
             return Err("cannot persist an empty transcript replacement".into());
@@ -2070,24 +2144,15 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: EXECUTION_SCHEMA_VERSION,
-            session_id: self.session_id.clone(),
+        let mut record = RecordRef::new(
+            EXECUTION_SCHEMA_VERSION,
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: None,
-            replacement: None,
-            redirect: None,
-            child: None,
-            snapshot: None,
-            reasoning_effort: None,
-            model: None,
-            execution_modes: Some(modes),
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)?;
+            Some(&self.workspace_root),
+        );
+        record.execution_modes = Some(modes);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, self.metadata.clone(), generation)?;
         self.execution_modes = Some(modes);
         Ok(())
     }
@@ -2101,24 +2166,16 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: EXECUTION_SCHEMA_VERSION,
-            session_id: self.session_id.clone(),
+        let effort_text = recorded_effort(effort);
+        let mut record = RecordRef::new(
+            EXECUTION_SCHEMA_VERSION,
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: None,
-            replacement: None,
-            redirect: None,
-            child: None,
-            snapshot: None,
-            reasoning_effort: Some(recorded_effort(effort)),
-            execution_modes: None,
-            model: None,
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)?;
+            Some(&self.workspace_root),
+        );
+        record.reasoning_effort = Some(&effort_text);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, self.metadata.clone(), generation)?;
         self.reasoning_effort = Some(effort);
         Ok(())
     }
@@ -2132,24 +2189,15 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: MODEL_SCHEMA_VERSION,
-            session_id: self.session_id.clone(),
+        let mut record = RecordRef::new(
+            MODEL_SCHEMA_VERSION,
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: None,
-            replacement: None,
-            redirect: None,
-            child: None,
-            snapshot: None,
-            reasoning_effort: None,
-            execution_modes: None,
-            model: Some(model.into()),
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)?;
+            Some(&self.workspace_root),
+        );
+        record.model = Some(model);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, self.metadata.clone(), generation)?;
         self.model = Some(model.into());
         Ok(())
     }
@@ -2169,28 +2217,21 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: if effort_changed {
+        let effort_text = effort_changed.then(|| recorded_effort(effort));
+        let mut record = RecordRef::new(
+            if effort_changed {
                 EXECUTION_SCHEMA_VERSION
             } else {
                 MODEL_SCHEMA_VERSION
             },
-            session_id: self.session_id.clone(),
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: None,
-            replacement: None,
-            redirect: None,
-            child: None,
-            snapshot: None,
-            reasoning_effort: effort_changed.then(|| recorded_effort(effort)),
-            execution_modes: None,
-            model: model_changed.then(|| model.into()),
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)?;
+            Some(&self.workspace_root),
+        );
+        record.reasoning_effort = effort_text.as_deref();
+        record.model = model_changed.then_some(model);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, self.metadata.clone(), generation)?;
         if model_changed {
             self.model = Some(model.into());
         }
@@ -2213,24 +2254,18 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: EXECUTION_SCHEMA_VERSION,
-            session_id: self.session_id.clone(),
+        let effort_text = recorded_effort(effort);
+        let mut record = RecordRef::new(
+            EXECUTION_SCHEMA_VERSION,
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: None,
-            replacement: None,
-            redirect: None,
-            child: None,
-            snapshot: None,
-            reasoning_effort: Some(recorded_effort(effort)),
-            execution_modes: modes_changed.then_some(modes),
-            model: model_changed.then(|| model.into()),
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)?;
+            Some(&self.workspace_root),
+        );
+        record.reasoning_effort = Some(&effort_text);
+        record.execution_modes = modes_changed.then_some(modes);
+        record.model = model_changed.then_some(model);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, self.metadata.clone(), generation)?;
         if modes_changed {
             self.execution_modes = Some(modes);
         }
@@ -2251,24 +2286,15 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: CHILD_SCHEMA_VERSION,
-            session_id: self.session_id.clone(),
+        let mut record = RecordRef::new(
+            CHILD_SCHEMA_VERSION,
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: None,
-            replacement: None,
-            redirect: None,
-            child: Some(child.clone()),
-            reasoning_effort: None,
-            execution_modes: None,
-            model: None,
-            snapshot: None,
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)?;
+            Some(&self.workspace_root),
+        );
+        record.child = Some(child);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, self.metadata.clone(), generation)?;
         if self.file.is_none() {
             return Err("child checkpoint could not be persisted".into());
         }
@@ -2308,50 +2334,44 @@ impl Writer {
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: SCHEMA_VERSION,
-            session_id: self.session_id.clone(),
+        let mut metadata = self.metadata.clone();
+        if metadata.title.is_none() {
+            metadata.title = first_user_text_in_item(item).and_then(catalog_title);
+        }
+        if let Some(timestamp) = item.created_at
+            && timestamp.0 <= MAX_RFC3339_MILLIS
+        {
+            metadata.updated_at = metadata.updated_at.max(timestamp.0);
+        }
+        let mut record = RecordRef::new(
+            SCHEMA_VERSION,
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: Some(item.clone()),
-            replacement: None,
-            redirect: None,
-            child: None,
-            reasoning_effort: None,
-            execution_modes: None,
-            model: None,
-            snapshot: None,
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)
+            Some(&self.workspace_root),
+        );
+        record.item = Some(item);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, metadata, generation)
     }
 
-    fn replace(&mut self, transcript: &[Item]) -> Result<(), String> {
+    fn replace(&mut self, transcript: &[&Item]) -> Result<(), String> {
         self.ensure_lock()?;
         let generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: SCHEMA_VERSION,
-            session_id: self.session_id.clone(),
+        let mut metadata =
+            LiveSessionInfo::from_items(&HistoricalSummary::default(), transcript.iter().copied());
+        metadata.title = self.metadata.title.clone().or(metadata.title);
+        let mut record = RecordRef::new(
+            SCHEMA_VERSION,
+            &self.session_id,
             generation,
-            workspace_root: Some(self.workspace_root.clone()),
-            item: None,
-            replacement: Some(transcript.to_vec()),
-            redirect: None,
-            child: None,
-            reasoning_effort: None,
-            execution_modes: None,
-            model: None,
-            snapshot: None,
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
-        self.write_record(record, generation)
+            Some(&self.workspace_root),
+        );
+        record.replacement = Some(transcript);
+        let encoded = encode_record_ref(&record)?;
+        self.write_encoded_record(encoded, metadata, generation)
     }
 
     fn append_initial_batch(
@@ -2400,34 +2420,12 @@ impl Writer {
         Ok(())
     }
 
-    fn write_record(&mut self, record: Record, generation: u64) -> Result<(), String> {
-        // Prepare all allocating summary work before the append. Publish only
-        // with the committed generation; failure/disabled storage keeps the old
-        // summary. Replacement retains historical title but resets item time.
-        let metadata = if let Some(items) = &record.replacement {
-            let mut next = LiveSessionInfo::from_items(&HistoricalSummary::default(), items);
-            next.title = self.metadata.title.clone().or(next.title);
-            next
-        } else if let Some(item) = &record.item {
-            let mut next = self.metadata.clone();
-            if next.title.is_none() {
-                next.title =
-                    catalog_text(&HistoricalSummary::default(), std::slice::from_ref(item)).0;
-            }
-            if let Some(timestamp) = item.created_at
-                && timestamp.0 <= MAX_RFC3339_MILLIS
-            {
-                next.updated_at = next.updated_at.max(timestamp.0);
-            }
-            next
-        } else {
-            self.metadata.clone()
-        };
-        // Encode before touching the append-only file, so serialization
-        // failures can never leave a partial JSON record behind.
-        let mut encoded = serde_json::to_vec(&record)
-            .map_err(|error| format!("could not encode transcript record: {error}"))?;
-        encoded.push(b'\n');
+    fn write_encoded_record(
+        &mut self,
+        encoded: Vec<u8>,
+        metadata: LiveSessionInfo,
+        generation: u64,
+    ) -> Result<(), String> {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
@@ -2683,25 +2681,14 @@ fn encode_initial_batch(
             metadata.updated_at = metadata.updated_at.max(timestamp.0);
         }
         let first_record = generation == 1;
-        let record = Record {
-            schema_version: SCHEMA_VERSION,
-            session_id: session_id.into(),
-            generation,
-            workspace_root: Some(workspace_root.to_path_buf()),
-            item: Some(item.clone()),
-            replacement: None,
-            redirect: None,
-            child: None,
-            snapshot: None,
-            reasoning_effort: None,
-            execution_modes: None,
-            model: None,
-            session_incarnation: first_record.then(|| session_incarnation.clone()).flatten(),
-            forked_from: first_record.then(|| forked_from.clone()).flatten(),
-            forked_from_incarnation: first_record
-                .then(|| forked_from_incarnation.clone())
-                .flatten(),
-        };
+        let mut record =
+            RecordRef::new(SCHEMA_VERSION, session_id, generation, Some(workspace_root));
+        record.item = Some(item);
+        if first_record {
+            record.session_incarnation = session_incarnation.as_deref();
+            record.forked_from = forked_from.as_deref();
+            record.forked_from_incarnation = forked_from_incarnation.as_deref();
+        }
         serde_json::to_writer(&mut encoded, &record)
             .map_err(|error| format!("could not encode transcript record: {error}"))?;
         encoded.push(b'\n');
@@ -2715,23 +2702,16 @@ fn encode_initial_batch(
         generation = generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
-        let record = Record {
-            schema_version: EXECUTION_SCHEMA_VERSION,
-            session_id: session_id.into(),
+        let effort_text = recorded_effort(settings.reasoning_effort);
+        let mut record = RecordRef::new(
+            EXECUTION_SCHEMA_VERSION,
+            session_id,
             generation,
-            workspace_root: Some(workspace_root.to_path_buf()),
-            item: None,
-            replacement: None,
-            redirect: None,
-            child: None,
-            snapshot: None,
-            reasoning_effort: Some(recorded_effort(settings.reasoning_effort)),
-            execution_modes: modes_changed.then_some(settings.execution_modes),
-            model: model_changed.then(|| settings.model.clone()),
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        };
+            Some(workspace_root),
+        );
+        record.reasoning_effort = Some(&effort_text);
+        record.execution_modes = modes_changed.then_some(settings.execution_modes);
+        record.model = model_changed.then_some(settings.model.as_str());
         serde_json::to_writer(&mut encoded, &record)
             .map_err(|error| format!("could not encode transcript record: {error}"))?;
         encoded.push(b'\n');
@@ -4263,31 +4243,24 @@ fn has_catalog_text(text: &str) -> bool {
         .any(|ch| !ch.is_control() && !ch.is_whitespace() && !is_default_ignorable(ch))
 }
 
-fn first_user_item_index(items: &[Item]) -> Option<usize> {
-    items.iter().position(|item| {
-        item.kind == ItemKind::User
-            && !crate::compaction::is_compaction_summary(item)
-            && item.parts.iter().any(|part| {
-                matches!(
-                    part,
-                    Part::Text(text) if has_catalog_text(&text.text)
-                )
-            })
+fn first_user_text_in_item(item: &Item) -> Option<&str> {
+    if item.kind != ItemKind::User || crate::compaction::is_compaction_summary(item) {
+        return None;
+    }
+    item.parts.iter().find_map(|part| match part {
+        Part::Text(text) if has_catalog_text(&text.text) => Some(text.text.as_str()),
+        _ => None,
     })
 }
 
-fn first_user_item(items: &[Item]) -> Option<&Item> {
-    first_user_item_index(items).map(|index| &items[index])
+fn first_user_item_index(items: &[Item]) -> Option<usize> {
+    items
+        .iter()
+        .position(|item| first_user_text_in_item(item).is_some())
 }
 
 fn first_user_text(items: &[Item]) -> Option<&str> {
-    first_user_item(items)?
-        .parts
-        .iter()
-        .find_map(|part| match part {
-            Part::Text(text) if has_catalog_text(&text.text) => Some(text.text.as_str()),
-            _ => None,
-        })
+    items.iter().find_map(first_user_text_in_item)
 }
 
 fn normalize_catalog_text_bounded(text: &str, limit: usize) -> Option<String> {
@@ -12085,5 +12058,80 @@ mod tests {
         );
         assert_eq!(legacy_migration.title.as_deref(), Some("hello"));
         assert_eq!(legacy_migration.title_seed.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn record_ref_serializes_identically_to_record() {
+        let item = Item::text(ItemKind::User, "hello");
+        let root = PathBuf::from("/workspace/demo");
+        let owned = Record {
+            schema_version: EXECUTION_SCHEMA_VERSION,
+            session_id: "sess-1".into(),
+            generation: 7,
+            workspace_root: Some(root.clone()),
+            item: Some(item.clone()),
+            replacement: None,
+            redirect: None,
+            child: None,
+            snapshot: None,
+            reasoning_effort: Some("high".into()),
+            model: Some("openai:gpt-5.4".into()),
+            execution_modes: Some(crate::ExecutionModes {
+                ultra: true,
+                persistent: false,
+            }),
+            session_incarnation: Some("inc-1".into()),
+            forked_from: Some("parent-1".into()),
+            forked_from_incarnation: Some("inc-0".into()),
+        };
+        let mut borrowed = RecordRef::new(EXECUTION_SCHEMA_VERSION, "sess-1", 7, Some(&root));
+        borrowed.item = Some(&item);
+        borrowed.reasoning_effort = Some("high");
+        borrowed.model = Some("openai:gpt-5.4");
+        borrowed.execution_modes = Some(crate::ExecutionModes {
+            ultra: true,
+            persistent: false,
+        });
+        borrowed.session_incarnation = Some("inc-1");
+        borrowed.forked_from = Some("parent-1");
+        borrowed.forked_from_incarnation = Some("inc-0");
+        assert_eq!(
+            serde_json::to_vec(&borrowed).unwrap(),
+            serde_json::to_vec(&owned).unwrap()
+        );
+
+        let items = [item.clone(), Item::text(ItemKind::Assistant, "world")];
+        let item_refs: Vec<&Item> = items.iter().collect();
+        let redirect = PathBuf::from("/workspace/redirected");
+        let snapshot = ChildSnapshot {
+            replacement: items.to_vec(),
+            children: Vec::new(),
+            title_seed: Some(vec![item.clone()]),
+        };
+        let owned_replace = Record {
+            schema_version: SCHEMA_VERSION,
+            session_id: "sess-1".into(),
+            generation: 8,
+            workspace_root: Some(root.clone()),
+            item: None,
+            replacement: Some(items.to_vec()),
+            redirect: Some(redirect.clone()),
+            child: None,
+            snapshot: Some(snapshot),
+            reasoning_effort: None,
+            model: None,
+            execution_modes: None,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
+        };
+        let mut borrowed_replace = RecordRef::new(SCHEMA_VERSION, "sess-1", 8, Some(&root));
+        borrowed_replace.replacement = Some(&item_refs);
+        borrowed_replace.redirect = Some(&redirect);
+        borrowed_replace.snapshot = owned_replace.snapshot.as_ref();
+        assert_eq!(
+            serde_json::to_vec(&borrowed_replace).unwrap(),
+            serde_json::to_vec(&owned_replace).unwrap()
+        );
     }
 }

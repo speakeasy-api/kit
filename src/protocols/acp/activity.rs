@@ -255,6 +255,14 @@ impl SessionActivity {
     }
 
     pub(super) fn observe(&self, event: &AgentEvent) {
+        if !matches!(
+            event,
+            AgentEvent::TurnStarted { .. }
+                | AgentEvent::ResponseAttemptSuperseded
+                | AgentEvent::TurnFinished(_)
+        ) {
+            return;
+        }
         let Ok(mut state) = self.state.lock() else {
             return;
         };

@@ -372,7 +372,9 @@ impl<S> ResponseReplacementSink<S> {
                 } else if let Some(replacement) = current.replacement.as_mut() {
                     chunk.message_id = replacement.message_id(ReplacementMessageKind::Thought);
                 }
-                if !current.thoughts.contains(&chunk.message_id) {
+                if current.thoughts.last() != Some(&chunk.message_id)
+                    && !current.thoughts.contains(&chunk.message_id)
+                {
                     current.thoughts.push(chunk.message_id.clone());
                 }
             }
@@ -3633,6 +3635,7 @@ fn transcript_replay(
     transcript: &[Item],
 ) -> Vec<wire::UpdateSessionNotification> {
     let mut replay = Vec::new();
+    let mut message_indices: HashMap<(wire::MessageId, bool), usize> = HashMap::new();
     let mut presentation_order: HashMap<wire::MessageId, (String, usize)> = HashMap::new();
     for (item_index, item) in transcript.iter().enumerate() {
         if model_switch::is_compact_marker(item) {
@@ -3748,25 +3751,26 @@ fn transcript_replay(
                 for (id, thought, content) in messages {
                     // One streamed message can span multiple assistant items. Replay
                     // emits a full replacement, so accumulate rather than overwrite it.
-                    let existing = replay.iter_mut().find_map(|update| match update {
-                        wire::SessionUpdate::AgentMessage(message)
-                            if !thought && message.message_id == id =>
+                    if let Some(&index) = message_indices.get(&(id.clone(), thought)) {
+                        let existing = match &mut replay[index] {
+                            wire::SessionUpdate::AgentMessage(message) if !thought => {
+                                Some(&mut message.content)
+                            }
+                            wire::SessionUpdate::AgentThought(message) if thought => {
+                                Some(&mut message.content)
+                            }
+                            _ => None,
+                        };
+                        if let Some(agent_client_protocol::schema::MaybeUndefined::Value(
+                            existing,
+                        )) = existing
                         {
-                            Some(&mut message.content)
+                            existing.extend(content);
+                            continue;
                         }
-                        wire::SessionUpdate::AgentThought(message)
-                            if thought && message.message_id == id =>
-                        {
-                            Some(&mut message.content)
-                        }
-                        _ => None,
-                    });
-                    if let Some(agent_client_protocol::schema::MaybeUndefined::Value(existing)) =
-                        existing
-                    {
-                        existing.extend(content);
-                        continue;
                     }
+                    let index = replay.len();
+                    message_indices.insert((id.clone(), thought), index);
                     replay.push(if thought {
                         wire::SessionUpdate::AgentThought(
                             wire::AgentThought::new(id).content(content),
@@ -3849,8 +3853,66 @@ fn transcript_replay(
 }
 
 fn replay_content(part: &Part) -> Option<wire::ContentBlock> {
-    let content = super::user_replay_content(part)?.content;
-    serde_json::from_value(serde_json::to_value(content).ok()?).ok()
+    if let Part::Text(text) = part {
+        return Some(wire::ContentBlock::Text(wire::TextContent::new(
+            text.text.clone(),
+        )));
+    }
+    match super::user_replay_content(part)?.content {
+        agent_client_protocol::v1::schema::ContentBlock::Text(text) => {
+            Some(wire::ContentBlock::Text(wire::TextContent::new(text.text)))
+        }
+        agent_client_protocol::v1::schema::ContentBlock::Image(image) => Some(
+            wire::ContentBlock::Image(wire::ImageContent::new(image.data, image.mime_type)),
+        ),
+        agent_client_protocol::v1::schema::ContentBlock::Audio(audio) => Some(
+            wire::ContentBlock::Audio(wire::AudioContent::new(audio.data, audio.mime_type)),
+        ),
+        agent_client_protocol::v1::schema::ContentBlock::ResourceLink(link) => {
+            let mut converted = wire::ResourceLink::new(link.name, link.uri);
+            if let Some(mime_type) = link.mime_type {
+                converted = converted.mime_type(mime_type);
+            }
+            Some(wire::ContentBlock::ResourceLink(converted))
+        }
+        agent_client_protocol::v1::schema::ContentBlock::Resource(embedded) => {
+            let resource = match embedded.resource {
+                agent_client_protocol::v1::schema::EmbeddedResourceResource::TextResourceContents(
+                    text,
+                ) => {
+                    let mut converted = wire::TextResourceContents::new(text.text, text.uri);
+                    if let Some(mime_type) = text.mime_type {
+                        converted = converted.mime_type(mime_type);
+                    }
+                    wire::EmbeddedResourceResource::TextResourceContents(converted)
+                }
+                agent_client_protocol::v1::schema::EmbeddedResourceResource::BlobResourceContents(
+                    blob,
+                ) => {
+                    let mut converted = wire::BlobResourceContents::new(blob.blob, blob.uri);
+                    if let Some(mime_type) = blob.mime_type {
+                        converted = converted.mime_type(mime_type);
+                    }
+                    wire::EmbeddedResourceResource::BlobResourceContents(converted)
+                }
+                other => {
+                    return serde_json::from_value(
+                        serde_json::to_value(
+                            agent_client_protocol::v1::schema::ContentBlock::Resource(
+                                agent_client_protocol::v1::schema::EmbeddedResource::new(other),
+                            ),
+                        )
+                        .ok()?,
+                    )
+                    .ok();
+                }
+            };
+            Some(wire::ContentBlock::Resource(wire::EmbeddedResource::new(
+                resource,
+            )))
+        }
+        other => serde_json::from_value(serde_json::to_value(other).ok()?).ok(),
+    }
 }
 
 fn replay_tool_output_content(output: &ToolOutput) -> Option<Vec<wire::ToolCallContent>> {
@@ -10539,6 +10601,55 @@ for line in sys.stdin:
             content.as_slice(),
             [wire::ContentBlock::Image(image)] if image.data == "AQID"
         ));
+    }
+
+    #[test]
+    fn replay_content_matches_v1_wire_json() {
+        let file = |name: &str, mime: &str, data: DataRef| {
+            let mut part = agentkit_core::FilePart::named(name, data);
+            part.mime_type = Some(mime.into());
+            Part::File(part)
+        };
+        let parts = [
+            Part::text("hello world"),
+            Part::media(
+                Modality::Image,
+                "image/png",
+                DataRef::inline_bytes(vec![1, 2, 3]),
+            ),
+            Part::media(
+                Modality::Audio,
+                "audio/wav",
+                DataRef::inline_bytes(vec![4, 5, 6]),
+            ),
+            file(
+                "doc.pdf",
+                "application/pdf",
+                DataRef::uri("https://example.com/doc.pdf"),
+            ),
+            file(
+                "notes.txt",
+                "text/plain",
+                DataRef::inline_text("plain body"),
+            ),
+            file(
+                "raw.bin",
+                "application/octet-stream",
+                DataRef::inline_bytes(vec![7, 8]),
+            ),
+        ];
+        for part in &parts {
+            let direct = replay_content(part).expect("expected replay content");
+            let expected: wire::ContentBlock = serde_json::from_value(
+                serde_json::to_value(super::super::user_replay_content(part).unwrap().content)
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::to_value(&direct).unwrap(),
+                serde_json::to_value(&expected).unwrap()
+            );
+        }
     }
 
     #[derive(Clone)]
