@@ -32,6 +32,7 @@ const CHILD_SCHEMA_VERSION: u32 = 5;
 const REASONING_SCHEMA_VERSION: u32 = 6;
 const MODEL_SCHEMA_VERSION: u32 = 7;
 const EXECUTION_SCHEMA_VERSION: u32 = 8;
+const FORK_LINEAGE_SCHEMA_VERSION: u32 = 9;
 pub const SCHEMA_VERSION: u32 = 3;
 const REDIRECT_SCHEMA_VERSION: u32 = 4;
 const PREVIOUS_SCHEMA_VERSION: u32 = 2;
@@ -69,6 +70,8 @@ struct Record {
         deserialize_with = "recorded_modes"
     )]
     execution_modes: Option<crate::ExecutionModes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from: Option<String>,
 }
 
 // Missing means inherit configuration. A present value must specify both flags,
@@ -145,7 +148,7 @@ struct CachedCatalog {
     entry: CatalogEntry,
 }
 
-const WORKSPACE_CATALOG_INDEX_VERSION: u32 = 1;
+const WORKSPACE_CATALOG_INDEX_VERSION: u32 = 2;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -412,6 +415,7 @@ pub struct OpenSession {
     pub(crate) reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     pub(crate) execution_modes: Option<crate::ExecutionModes>,
     pub(crate) model: Option<String>,
+    pub forked_from: Option<String>,
 }
 
 /// Read-only metadata for one durable session in a workspace.
@@ -427,6 +431,9 @@ pub struct CatalogEntry {
     pub additional_directories: Vec<PathBuf>,
     /// Last activity as milliseconds since the Unix epoch.
     pub updated_at: u64,
+    /// Parent session ID recorded when this session was created by forking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from: Option<String>,
 }
 
 impl CatalogEntry {
@@ -502,6 +509,7 @@ struct Writer {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    forked_from: Option<String>,
 }
 
 struct SessionLock {
@@ -542,6 +550,7 @@ pub(crate) struct InitialSettings {
     pub(crate) execution_modes: crate::ExecutionModes,
     pub(crate) reasoning_effort: Option<crate::ReasoningEffort>,
     pub(crate) model: String,
+    pub(crate) forked_from: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -1259,6 +1268,7 @@ fn open_with_initial_timestamps_in(
         let reasoning_effort = authority.as_ref().and_then(|a| a.reasoning_effort);
         let execution_modes = authority.as_ref().and_then(|a| a.execution_modes);
         let model = authority.as_ref().and_then(|a| a.model.clone());
+        let forked_from = authority.as_ref().and_then(|a| a.forked_from.clone());
         let children = authority
             .as_ref()
             .map(|a| a.children.clone())
@@ -1290,6 +1300,7 @@ fn open_with_initial_timestamps_in(
             reasoning_effort,
             execution_modes,
             model,
+            forked_from,
         };
         return finish_open(
             writer,
@@ -1337,6 +1348,7 @@ fn open_with_initial_timestamps_in(
     let reasoning_effort = authority.as_ref().and_then(|a| a.reasoning_effort);
     let execution_modes = authority.as_ref().and_then(|a| a.execution_modes);
     let model = authority.as_ref().and_then(|a| a.model.clone());
+    let forked_from = authority.as_ref().and_then(|a| a.forked_from.clone());
     let children = authority
         .as_ref()
         .map(|a| a.children.clone())
@@ -1369,6 +1381,7 @@ fn open_with_initial_timestamps_in(
                     reasoning_effort,
                     model.as_deref(),
                     execution_modes,
+                    forked_from.as_deref(),
                 ),
             )?;
         }
@@ -1432,6 +1445,7 @@ fn open_with_initial_timestamps_in(
         reasoning_effort,
         execution_modes,
         model,
+        forked_from,
         remaining_initial,
     ) = if !resume {
         let now = initial_options.stamp_items.then(Timestamp::now);
@@ -1450,6 +1464,7 @@ fn open_with_initial_timestamps_in(
             execution_modes,
             reasoning_effort,
             &model,
+            &forked_from,
             &batch_items,
             initial_options.initial_settings.as_ref(),
         )?;
@@ -1476,23 +1491,26 @@ fn open_with_initial_timestamps_in(
                 }
             }
         };
-        let (gen_out, meta_out, modes_out, effort_out, model_out) = if file.is_some() {
-            (
-                encoded_batch.generation,
-                encoded_batch.metadata,
-                encoded_batch.execution_modes,
-                encoded_batch.reasoning_effort,
-                encoded_batch.model,
-            )
-        } else {
-            (
-                generation,
-                metadata,
-                execution_modes,
-                reasoning_effort,
-                model,
-            )
-        };
+        let (gen_out, meta_out, modes_out, effort_out, model_out, forked_from_out) =
+            if file.is_some() {
+                (
+                    encoded_batch.generation,
+                    encoded_batch.metadata,
+                    encoded_batch.execution_modes,
+                    encoded_batch.reasoning_effort,
+                    encoded_batch.model,
+                    encoded_batch.forked_from,
+                )
+            } else {
+                (
+                    generation,
+                    metadata,
+                    execution_modes,
+                    reasoning_effort,
+                    model,
+                    forked_from,
+                )
+            };
         (
             file,
             batch_items,
@@ -1501,6 +1519,7 @@ fn open_with_initial_timestamps_in(
             effort_out,
             modes_out,
             model_out,
+            forked_from_out,
             Vec::new(),
         )
     } else {
@@ -1523,6 +1542,7 @@ fn open_with_initial_timestamps_in(
             reasoning_effort,
             execution_modes,
             model,
+            forked_from,
             initial,
         )
     };
@@ -1541,6 +1561,7 @@ fn open_with_initial_timestamps_in(
         reasoning_effort,
         execution_modes,
         model,
+        forked_from,
     };
     let mut finish_options = initial_options;
     if !resume {
@@ -1600,6 +1621,7 @@ fn finish_open(
         reasoning_effort: writer.reasoning_effort,
         execution_modes: writer.execution_modes,
         model: writer.model.clone(),
+        forked_from: writer.forked_from.clone(),
         children,
         transcript,
         observer: SessionObserver(Arc::new(Mutex::new(writer))),
@@ -1891,6 +1913,7 @@ impl Writer {
             reasoning_effort: None,
             model: None,
             execution_modes: Some(modes),
+            forked_from: None,
         };
         self.write_record(record, generation)?;
         self.execution_modes = Some(modes);
@@ -1919,6 +1942,7 @@ impl Writer {
             reasoning_effort: Some(recorded_effort(effort)),
             execution_modes: None,
             model: None,
+            forked_from: None,
         };
         self.write_record(record, generation)?;
         self.reasoning_effort = Some(effort);
@@ -1947,6 +1971,7 @@ impl Writer {
             reasoning_effort: None,
             execution_modes: None,
             model: Some(model.into()),
+            forked_from: None,
         };
         self.write_record(record, generation)?;
         self.model = Some(model.into());
@@ -1985,6 +2010,7 @@ impl Writer {
             reasoning_effort: effort_changed.then(|| recorded_effort(effort)),
             execution_modes: None,
             model: model_changed.then(|| model.into()),
+            forked_from: None,
         };
         self.write_record(record, generation)?;
         if model_changed {
@@ -2022,6 +2048,7 @@ impl Writer {
             reasoning_effort: Some(recorded_effort(effort)),
             execution_modes: modes_changed.then_some(modes),
             model: model_changed.then(|| model.into()),
+            forked_from: None,
         };
         self.write_record(record, generation)?;
         if modes_changed {
@@ -2057,6 +2084,7 @@ impl Writer {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         self.write_record(record, generation)?;
         if self.file.is_none() {
@@ -2111,6 +2139,7 @@ impl Writer {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         self.write_record(record, generation)
     }
@@ -2134,6 +2163,7 @@ impl Writer {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         self.write_record(record, generation)
     }
@@ -2155,6 +2185,7 @@ impl Writer {
             self.execution_modes,
             self.reasoning_effort,
             &self.model,
+            &self.forked_from,
             items,
             initial_settings,
         )?;
@@ -2175,6 +2206,7 @@ impl Writer {
         self.execution_modes = batch.execution_modes;
         self.reasoning_effort = batch.reasoning_effort;
         self.model = batch.model;
+        self.forked_from = batch.forked_from;
         Ok(())
     }
 
@@ -2406,6 +2438,7 @@ struct EncodedInitialBatch {
     execution_modes: Option<crate::ExecutionModes>,
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     model: Option<String>,
+    forked_from: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2417,6 +2450,7 @@ fn encode_initial_batch(
     start_modes: Option<crate::ExecutionModes>,
     start_effort: Option<Option<crate::ReasoningEffort>>,
     start_model: &Option<String>,
+    start_forked_from: &Option<String>,
     items: &[Item],
     initial_settings: Option<&InitialSettings>,
 ) -> Result<EncodedInitialBatch, String> {
@@ -2448,6 +2482,7 @@ fn encode_initial_batch(
             reasoning_effort: None,
             execution_modes: None,
             model: None,
+            forked_from: None,
         };
         serde_json::to_writer(&mut encoded, &record)
             .map_err(|error| format!("could not encode transcript record: {error}"))?;
@@ -2456,14 +2491,27 @@ fn encode_initial_batch(
     let mut execution_modes = start_modes;
     let mut reasoning_effort = start_effort;
     let mut model = start_model.clone();
+    let mut forked_from = start_forked_from.clone();
     if let Some(settings) = initial_settings {
+        if let Some(parent) = settings.forked_from.as_deref() {
+            validate_id(parent)?;
+            if parent == session_id {
+                return Err("session cannot record itself as its fork parent".into());
+            }
+        }
         let modes_changed = execution_modes != Some(settings.execution_modes);
         let model_changed = model.as_deref() != Some(settings.model.as_str());
+        let recorded_parent = settings.forked_from.clone();
+        let schema_version = if recorded_parent.is_some() {
+            FORK_LINEAGE_SCHEMA_VERSION
+        } else {
+            EXECUTION_SCHEMA_VERSION
+        };
         generation = generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
         let record = Record {
-            schema_version: EXECUTION_SCHEMA_VERSION,
+            schema_version,
             session_id: session_id.into(),
             generation,
             workspace_root: Some(workspace_root.to_path_buf()),
@@ -2475,6 +2523,7 @@ fn encode_initial_batch(
             reasoning_effort: Some(recorded_effort(settings.reasoning_effort)),
             execution_modes: modes_changed.then_some(settings.execution_modes),
             model: model_changed.then(|| settings.model.clone()),
+            forked_from: recorded_parent.clone(),
         };
         serde_json::to_writer(&mut encoded, &record)
             .map_err(|error| format!("could not encode transcript record: {error}"))?;
@@ -2486,6 +2535,9 @@ fn encode_initial_batch(
         if model_changed {
             model = Some(settings.model.clone());
         }
+        if recorded_parent.is_some() {
+            forked_from = recorded_parent;
+        }
     }
     Ok(EncodedInitialBatch {
         encoded,
@@ -2494,6 +2546,7 @@ fn encode_initial_batch(
         execution_modes,
         reasoning_effort,
         model,
+        forked_from,
     })
 }
 
@@ -2528,12 +2581,14 @@ type HistorySelection = (
     Option<Option<crate::ReasoningEffort>>,
     Option<String>,
     Option<crate::ExecutionModes>,
+    Option<String>,
 );
 
 struct TranscriptHistory {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    forked_from: Option<String>,
     workspace_root: Option<PathBuf>,
     children: Vec<DurableChild>,
     ancestry: Vec<(HistoryEntry, HistorySelection)>,
@@ -2543,7 +2598,7 @@ struct TranscriptHistory {
 }
 
 enum StoredTranscript {
-    History(TranscriptHistory),
+    History(Box<TranscriptHistory>),
     Redirect(PathBuf),
 }
 
@@ -2613,6 +2668,7 @@ fn read_record_lines(
     let mut reasoning_effort = None;
     let mut execution_modes = None;
     let mut model = None;
+    let mut forked_from: Option<String> = None;
     let mut workspace_root: Option<PathBuf> = None;
     let mut expected = 1_u64;
     let mut states = Vec::new();
@@ -2631,12 +2687,13 @@ fn read_record_lines(
                 | REASONING_SCHEMA_VERSION
                 | MODEL_SCHEMA_VERSION
                 | EXECUTION_SCHEMA_VERSION
+                | FORK_LINEAGE_SCHEMA_VERSION
         ) {
             return Err(format!(
                 "unsupported session schema version {} on line {} (Kit supports {})",
                 record.schema_version,
                 index + 1,
-                EXECUTION_SCHEMA_VERSION
+                FORK_LINEAGE_SCHEMA_VERSION
             ));
         }
         if record.session_id != session_id || record.generation != expected {
@@ -2680,14 +2737,37 @@ fn read_record_lines(
         if selected_model.as_deref().is_some_and(str::is_empty) {
             return Err("invalid session model record".into());
         }
-        let selects =
-            selection.is_some() || selected_model.is_some() || record.execution_modes.is_some();
+        let record_forked_from = record.forked_from;
+        if let Some(parent) = record_forked_from.as_deref() {
+            validate_id(parent)?;
+            if parent == session_id {
+                return Err("invalid self-referential fork lineage record".into());
+            }
+            if forked_from
+                .as_deref()
+                .is_some_and(|existing| existing != parent)
+            {
+                return Err("conflicting fork lineage in session transcript".into());
+            }
+        }
+        let selects = selection.is_some()
+            || selected_model.is_some()
+            || record.execution_modes.is_some()
+            || record_forked_from.is_some();
         if selects {
             let version_allowed = match record.schema_version {
-                EXECUTION_SCHEMA_VERSION => record.execution_modes.is_some() || selection.is_some(),
-                MODEL_SCHEMA_VERSION => record.execution_modes.is_none(),
+                FORK_LINEAGE_SCHEMA_VERSION => record_forked_from.is_some(),
+                EXECUTION_SCHEMA_VERSION => {
+                    record_forked_from.is_none()
+                        && (record.execution_modes.is_some() || selection.is_some())
+                }
+                MODEL_SCHEMA_VERSION => {
+                    record_forked_from.is_none() && record.execution_modes.is_none()
+                }
                 REASONING_SCHEMA_VERSION => {
-                    record.execution_modes.is_none() && selected_model.is_none()
+                    record_forked_from.is_none()
+                        && record.execution_modes.is_none()
+                        && selected_model.is_none()
                 }
                 _ => false,
             };
@@ -2708,13 +2788,26 @@ fn read_record_lines(
             if selected_model.is_some() {
                 model = selected_model;
             }
+            if record_forked_from.is_some() {
+                forked_from = record_forked_from;
+            }
         } else if matches!(
             record.schema_version,
-            REASONING_SCHEMA_VERSION | MODEL_SCHEMA_VERSION | EXECUTION_SCHEMA_VERSION
+            REASONING_SCHEMA_VERSION
+                | MODEL_SCHEMA_VERSION
+                | EXECUTION_SCHEMA_VERSION
+                | FORK_LINEAGE_SCHEMA_VERSION
         ) {
             return Err("session selection record missing selection".into());
         }
-        let current_selection = || (reasoning_effort, model.clone(), execution_modes);
+        let current_selection = || {
+            (
+                reasoning_effort,
+                model.clone(),
+                execution_modes,
+                forked_from.clone(),
+            )
+        };
         match (
             record.item,
             record.replacement,
@@ -2734,6 +2827,7 @@ fn read_record_lines(
                         | REASONING_SCHEMA_VERSION
                         | MODEL_SCHEMA_VERSION
                         | EXECUTION_SCHEMA_VERSION
+                        | FORK_LINEAGE_SCHEMA_VERSION
                 ) && !replacement.is_empty() =>
             {
                 if !items.is_empty() {
@@ -2763,6 +2857,7 @@ fn read_record_lines(
                         | REASONING_SCHEMA_VERSION
                         | MODEL_SCHEMA_VERSION
                         | EXECUTION_SCHEMA_VERSION
+                        | FORK_LINEAGE_SCHEMA_VERSION
                 ) && record.workspace_root.is_some()
                     && !snapshot.replacement.is_empty() =>
             {
@@ -2805,17 +2900,18 @@ fn read_record_lines(
         return Err(format!("session transcript {} is empty", path.display()));
     }
     states.push(items.clone());
-    Ok(StoredTranscript::History(TranscriptHistory {
+    Ok(StoredTranscript::History(Box::new(TranscriptHistory {
         reasoning_effort,
         execution_modes,
         model,
+        forked_from,
         workspace_root,
         children: children.into_values().collect(),
         ancestry,
         items,
         generation: expected - 1,
         states,
-    }))
+    })))
 }
 
 fn canonical_workspace(root: &Path) -> PathBuf {
@@ -3463,6 +3559,7 @@ fn catalog_for_workspace_with(
                 &authority.items,
             ),
             updated_at: item_updated.max(file_updated),
+            forked_from: authority.forked_from,
         };
         // Isolated startup readers remain read-only.
         if backfill
@@ -4151,6 +4248,7 @@ struct Authority {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    forked_from: Option<String>,
     workspace_root: Option<PathBuf>,
     generation: u64,
     children: Vec<DurableChild>,
@@ -4178,7 +4276,7 @@ fn history_descends_from(history: &TranscriptHistory, ancestor: &TranscriptHisto
     let mut children: BTreeMap<&str, &DurableChild> = BTreeMap::new();
     // A match must hold at one committed record boundary. In particular, a
     // catalog title seed must never supply transcript ancestry for a snapshot.
-    for (entry, (reasoning_effort, model, execution_modes)) in &history.ancestry {
+    for (entry, (reasoning_effort, model, execution_modes, forked_from)) in &history.ancestry {
         match entry {
             HistoryEntry::Settings => {}
             HistoryEntry::Item(item) => items.push(item),
@@ -4208,6 +4306,7 @@ fn history_descends_from(history: &TranscriptHistory, ancestor: &TranscriptHisto
             && *reasoning_effort == ancestor.reasoning_effort
             && *model == ancestor.model
             && *execution_modes == ancestor.execution_modes
+            && *forked_from == ancestor.forked_from
             && children.len() == ancestor.children.len()
             && children
                 .values()
@@ -4322,7 +4421,7 @@ fn select_authority_with(
             StoredTranscript::History(history) => {
                 let candidate = HistoryCandidate {
                     path: path.clone(),
-                    history,
+                    history: *history,
                 };
                 if is_unbound_global {
                     unbound_global = Some(candidate);
@@ -4366,7 +4465,7 @@ fn select_authority_with(
                 };
                 histories.push(HistoryCandidate {
                     path: target,
-                    history,
+                    history: *history,
                 });
             }
         }
@@ -4393,7 +4492,8 @@ fn select_authority_with(
             (true, true)
                 if candidate.history.reasoning_effort == current.history.reasoning_effort
                     && candidate.history.model == current.history.model
-                    && candidate.history.execution_modes == current.history.execution_modes =>
+                    && candidate.history.execution_modes == current.history.execution_modes
+                    && candidate.history.forked_from == current.history.forked_from =>
             {
                 if candidate.path == scoped {
                     *current = candidate;
@@ -4415,6 +4515,7 @@ fn select_authority_with(
         reasoning_effort: candidate.history.reasoning_effort,
         execution_modes: candidate.history.execution_modes,
         model: candidate.history.model,
+        forked_from: candidate.history.forked_from,
         workspace_root: candidate.history.workspace_root,
         generation: candidate.history.generation,
         children: candidate.history.children,
@@ -4683,6 +4784,7 @@ type MigrationMetadata<'a> = (
     Option<Option<crate::ReasoningEffort>>,
     Option<&'a str>,
     Option<crate::ExecutionModes>,
+    Option<&'a str>,
 );
 
 fn establish_scoped_authority(
@@ -4694,9 +4796,11 @@ fn establish_scoped_authority(
     children: &[DurableChild],
     metadata: MigrationMetadata<'_>,
 ) -> Result<(), String> {
-    let (title_seed, reasoning_effort, model, execution_modes) = metadata;
+    let (title_seed, reasoning_effort, model, execution_modes, forked_from) = metadata;
     let schema_version = |fallback| {
-        if execution_modes.is_some() || reasoning_effort.is_some() {
+        if forked_from.is_some() {
+            FORK_LINEAGE_SCHEMA_VERSION
+        } else if execution_modes.is_some() || reasoning_effort.is_some() {
             EXECUTION_SCHEMA_VERSION
         } else if model.is_some() {
             MODEL_SCHEMA_VERSION
@@ -4713,6 +4817,7 @@ fn establish_scoped_authority(
                 if history.reasoning_effort == reasoning_effort
                     && history.model.as_deref() == model
                     && history.execution_modes == execution_modes
+                    && history.forked_from.as_deref() == forked_from
                     && history.items == items
                     && history.children == children
                     && transcript_workspace(path, session_id)?.as_deref() == Some(root) =>
@@ -4755,6 +4860,7 @@ fn establish_scoped_authority(
                 reasoning_effort: reasoning_effort.map(recorded_effort),
                 execution_modes,
                 model: model.map(str::to_owned),
+                forked_from: forked_from.map(str::to_owned),
                 snapshot: Some(ChildSnapshot {
                     replacement: items.to_vec(),
                     children: children.to_vec(),
@@ -4781,6 +4887,7 @@ fn establish_scoped_authority(
                 reasoning_effort: reasoning_effort.map(recorded_effort),
                 execution_modes,
                 model: model.map(str::to_owned),
+                forked_from: forked_from.map(str::to_owned),
                 snapshot: None,
             },
             create,
@@ -4805,6 +4912,7 @@ fn establish_scoped_authority(
             reasoning_effort: reasoning_effort.map(recorded_effort),
             execution_modes,
             model: model.map(str::to_owned),
+            forked_from: forked_from.map(str::to_owned),
             snapshot: None,
         },
         create,
@@ -4848,6 +4956,7 @@ fn redirect_legacy_transcript(
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         },
         false,
     )
@@ -5105,6 +5214,173 @@ mod tests {
 
         transcript.replace(&[system, Item::text(ItemKind::User, "summary")]);
         assert_eq!(transcript.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn fork_lineage_round_trips_and_validates_schema_v9() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let parent_id = new_id();
+        let child_id = new_id();
+
+        // Ordinary non-forked session stays on schema v8.
+        let plain = open_with_initial_timestamps_in(
+            &workspace,
+            directory.path(),
+            &parent_id,
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "parent question")],
+            InitialTranscriptOptions {
+                stamp_items: true,
+                commit_creation: true,
+                initial_settings: Some(InitialSettings {
+                    execution_modes: crate::ExecutionModes::default(),
+                    reasoning_effort: None,
+                    model: "openai:gpt-5.4".into(),
+                    forked_from: None,
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(plain.forked_from, None);
+        drop(plain);
+
+        let scoped = workspace_storage_directory(directory.path(), &workspace);
+        let parent_lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(super::transcript_path(&scoped, &parent_id))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert!(
+            parent_lines
+                .iter()
+                .all(|rec| rec["schema_version"].as_u64()
+                    <= Some(u64::from(EXECUTION_SCHEMA_VERSION)))
+        );
+
+        // Forked session persists parent lineage in schema v9.
+        let child = open_with_initial_timestamps_in(
+            &workspace,
+            directory.path(),
+            &child_id,
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "parent question")],
+            InitialTranscriptOptions {
+                stamp_items: true,
+                commit_creation: true,
+                initial_settings: Some(InitialSettings {
+                    execution_modes: crate::ExecutionModes::default(),
+                    reasoning_effort: None,
+                    model: "openai:gpt-5.4".into(),
+                    forked_from: Some(parent_id.clone()),
+                }),
+            },
+        )
+        .unwrap();
+        assert_eq!(child.forked_from.as_deref(), Some(parent_id.as_str()));
+        drop(child);
+
+        // Resume preserves forked_from.
+        let resumed = open_with_initial_timestamps_in(
+            &workspace,
+            directory.path(),
+            &child_id,
+            true,
+            false,
+            Vec::new(),
+            InitialTranscriptOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(resumed.forked_from.as_deref(), Some(parent_id.as_str()));
+        drop(resumed);
+
+        // Catalog and cached workspace index expose forked_from cleanly across cold & warm scans.
+        for _ in 0..2 {
+            let entries = catalog_for_workspace(&workspace, directory.path()).unwrap();
+            let parent_entry = entries.iter().find(|e| e.id == parent_id).unwrap();
+            let child_entry = entries.iter().find(|e| e.id == child_id).unwrap();
+            assert_eq!(parent_entry.forked_from, None);
+            assert_eq!(child_entry.forked_from.as_deref(), Some(parent_id.as_str()));
+        }
+
+        // Self-referential fork lineage is rejected at write time.
+        let self_id = new_id();
+        assert!(
+            open_with_initial_timestamps_in(
+                &workspace,
+                directory.path(),
+                &self_id,
+                false,
+                false,
+                vec![Item::text(ItemKind::User, "self")],
+                InitialTranscriptOptions {
+                    stamp_items: true,
+                    commit_creation: true,
+                    initial_settings: Some(InitialSettings {
+                        execution_modes: crate::ExecutionModes::default(),
+                        reasoning_effort: None,
+                        model: "openai:gpt-5.4".into(),
+                        forked_from: Some(self_id.clone()),
+                    }),
+                },
+            )
+            .is_err()
+        );
+
+        // Schema validation rejects v8 with forked_from, v9 without forked_from, self-parent, and conflicting parents.
+        let raw_child =
+            std::fs::read_to_string(super::transcript_path(&scoped, &child_id)).unwrap();
+        let mut records: Vec<serde_json::Value> = raw_child
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        let settings_idx = records
+            .iter()
+            .position(|rec| rec.get("forked_from").is_some())
+            .unwrap();
+        let mut wrong_ver = records.clone();
+        wrong_ver[settings_idx]["schema_version"] = serde_json::json!(EXECUTION_SCHEMA_VERSION);
+        let encode = |recs: &[serde_json::Value]| {
+            recs.iter()
+                .map(|r| serde_json::to_string(r).unwrap())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(
+            read_records_bytes(Path::new("bad"), &child_id, encode(&wrong_ver).as_bytes()).is_err()
+        );
+
+        let mut missing_parent = records.clone();
+        missing_parent[settings_idx]
+            .as_object_mut()
+            .unwrap()
+            .remove("forked_from");
+        assert!(
+            read_records_bytes(
+                Path::new("bad"),
+                &child_id,
+                encode(&missing_parent).as_bytes()
+            )
+            .is_err()
+        );
+
+        let mut self_ref = records.clone();
+        self_ref[settings_idx]["forked_from"] = serde_json::json!(child_id);
+        assert!(
+            read_records_bytes(Path::new("bad"), &child_id, encode(&self_ref).as_bytes()).is_err()
+        );
+
+        let mut conflict_line = records[settings_idx].clone();
+        conflict_line["generation"] = serde_json::json!(records.len() as u64 + 1);
+        conflict_line["forked_from"] = serde_json::json!("different-parent");
+        records.push(conflict_line);
+        assert!(
+            read_records_bytes(Path::new("bad"), &child_id, encode(&records).as_bytes()).is_err()
+        );
     }
 
     #[test]
@@ -5453,7 +5729,7 @@ mod tests {
                 Path::new("/workspace"),
                 &items,
                 &[],
-                (None, None, model, None),
+                (None, None, model, None, None),
             )
             .unwrap();
             let StoredTranscript::History(history) = read_records_direct(&path, "abc").unwrap()
@@ -5484,7 +5760,13 @@ mod tests {
             Path::new("/workspace"),
             &items,
             &[],
-            (None, Some(Some(crate::ReasoningEffort::High)), None, None),
+            (
+                None,
+                Some(Some(crate::ReasoningEffort::High)),
+                None,
+                None,
+                None,
+            ),
         )
         .unwrap();
         let StoredTranscript::History(high) = read_records_direct(&path, "abc").unwrap() else {
@@ -5501,7 +5783,7 @@ mod tests {
             Path::new("/workspace"),
             &items,
             &[],
-            (None, Some(None), None, None),
+            (None, Some(None), None, None, None),
         )
         .unwrap();
         let StoredTranscript::History(reset) = read_records_direct(&path, "abc").unwrap() else {
@@ -5517,7 +5799,13 @@ mod tests {
             Path::new("/workspace"),
             &items,
             &[],
-            (None, Some(Some(crate::ReasoningEffort::High)), None, None),
+            (
+                None,
+                Some(Some(crate::ReasoningEffort::High)),
+                None,
+                None,
+                None,
+            ),
         )
         .unwrap();
         let StoredTranscript::History(high_again) = read_records_direct(&path, "abc").unwrap()
@@ -5855,6 +6143,7 @@ mod tests {
                     execution_modes: None,
                     model: None,
                     snapshot: None,
+                    forked_from: None,
                 })
                 .unwrap()
             })
@@ -5909,7 +6198,7 @@ mod tests {
         else {
             panic!("expected history");
         };
-        history
+        *history
     }
 
     #[test]
@@ -6002,7 +6291,7 @@ mod tests {
             Path::new("/workspace"),
             &items,
             &authority.children,
-            (None, None, None, None),
+            (None, None, None, None, None),
         )
         .unwrap();
         let complete = fs::read_to_string(&path).unwrap();
@@ -6036,7 +6325,7 @@ mod tests {
                 Path::new("/workspace"),
                 &items,
                 &authority.children,
-                (None, None, None, None),
+                (None, None, None, None, None),
             )
             .unwrap();
             let restored = parsed_child_history(&fs::read(&path).unwrap());
@@ -6294,6 +6583,7 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                forked_from: None,
             },
             false,
         )
@@ -6948,6 +7238,7 @@ mod tests {
                     execution_modes: None,
                     model: None,
                     snapshot: None,
+                    forked_from: None,
                 };
                 let mut contents = fs::read_to_string(&path).unwrap();
                 contents.push_str(&serde_json::to_string(&redirect).unwrap());
@@ -7012,6 +7303,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         fs::write(
             legacy.join("abc.jsonl"),
@@ -7147,6 +7439,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
 
         let error = write_migration_record_with(
@@ -7165,7 +7458,7 @@ mod tests {
         assert_eq!(fs::read(&path).unwrap(), before);
         assert!(matches!(
             read_records_direct(&path, "abc").unwrap(),
-            StoredTranscript::History(TranscriptHistory { generation: 1, .. })
+            StoredTranscript::History(history) if history.generation == 1
         ));
     }
 
@@ -7249,7 +7542,7 @@ mod tests {
             &workspace,
             &expected,
             &[],
-            (Some(&expected[..2]), None, None, None),
+            (Some(&expected[..2]), None, None, None, None),
         )
         .unwrap();
         drop(scoped_lock);
@@ -7319,6 +7612,7 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                forked_from: None,
             },
             false,
         )
@@ -7354,6 +7648,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         let encoded = serde_json::to_vec(&record).unwrap();
         fs::write(&scoped, &encoded[..encoded.len() / 2]).unwrap();
@@ -7397,6 +7692,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         let encoded = serde_json::to_vec(&record).unwrap();
         OpenOptions::new()
@@ -7450,6 +7746,7 @@ mod tests {
                     execution_modes: None,
                     model: None,
                     snapshot: None,
+                    forked_from: None,
                 },
                 false,
             )
@@ -7570,6 +7867,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         fs::write(
             legacy.join("abc.jsonl"),
@@ -8428,6 +8726,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         let mut encoded = serde_json::to_vec(&record).unwrap();
         encoded.push(b'\n');
@@ -8866,6 +9165,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         let original_user = Record {
             schema_version: SCHEMA_VERSION,
@@ -8880,6 +9180,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         let current = vec![
             Item::text(ItemKind::System, "summary"),
@@ -8898,6 +9199,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         let legacy = super::transcript_path(storage.path(), id);
         fs::write(
@@ -8986,6 +9288,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         fs::write(
             super::transcript_path(storage.path(), "legacy"),
@@ -9044,6 +9347,7 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                forked_from: None,
             },
             Record {
                 schema_version: SCHEMA_VERSION,
@@ -9058,6 +9362,7 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                forked_from: None,
             },
         ];
         let transcript = records
@@ -9111,6 +9416,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         fs::write(
             super::transcript_path(storage.path(), id),
@@ -9255,6 +9561,7 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            forked_from: None,
         };
         let unscoped = super::transcript_path(storage.path(), "legacy-id");
         fs::write(

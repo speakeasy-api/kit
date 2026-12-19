@@ -156,6 +156,7 @@ mod tests {
                 is_subagent: false,
                 additional_directories: vec![],
                 updated_at: 0,
+                forked_from: None,
             })
             .collect()
     }

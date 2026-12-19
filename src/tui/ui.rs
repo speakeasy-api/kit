@@ -630,7 +630,18 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
         .take(visible)
         .enumerate()
         .map(|(offset, entry)| {
-            let is_selected = start + offset == selected;
+            let row_index = start + offset;
+            let is_selected = row_index == selected;
+            let prefix = app
+                .session_choice_prefixes
+                .get(row_index)
+                .map(String::as_str)
+                .unwrap_or("");
+            let orphan_tag = if prefix.is_empty() {
+                entry.forked_from.as_deref()
+            } else {
+                None
+            };
             let label = entry
                 .title
                 .as_deref()
@@ -645,13 +656,25 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
                     |preview| format!("{label} — {preview}"),
                 );
             let updated = entry.updated_at_rfc3339();
-            let text = format!(
-                "{}{} · {} · {}",
-                if is_selected { "› " } else { "  " },
-                &updated[..10],
-                entry.id,
-                detail
-            );
+            let text = match orphan_tag {
+                Some(parent) => format!(
+                    "{}{}{} · {} (↳ {}) · {}",
+                    if is_selected { "› " } else { "  " },
+                    prefix,
+                    &updated[..10],
+                    entry.id,
+                    parent,
+                    detail
+                ),
+                None => format!(
+                    "{}{}{} · {} · {}",
+                    if is_selected { "› " } else { "  " },
+                    prefix,
+                    &updated[..10],
+                    entry.id,
+                    detail
+                ),
+            };
             Line::from(Span::styled(
                 truncate_to_width(&text, list.width as usize),
                 if is_selected {
@@ -5494,6 +5517,7 @@ mod tests {
             preview: Some("Preview remains available".into()),
             is_subagent: false,
             updated_at: 0,
+            forked_from: None,
         }];
         app.session_dialog = Some(SessionDialog {
             selected: 0,
@@ -5547,6 +5571,42 @@ mod tests {
         app.session_dialog.as_mut().unwrap().rename = None;
         let narrow = render(&mut app, 20, 6);
         assert!(narrow.contains('…'), "{narrow}");
+
+        // Lineage tree connectors and orphan fork indicators render in /sessions.
+        app.apply(crate::tui::app::Update::SessionCatalog(Ok(vec![
+            crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: "fork-child".into(),
+                title: Some("Branch B".into()),
+                preview: None,
+                is_subagent: false,
+                updated_at: 2_000,
+                forked_from: Some("root-parent".into()),
+            },
+            crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: "root-parent".into(),
+                title: Some("Original".into()),
+                preview: None,
+                is_subagent: false,
+                updated_at: 1_000,
+                forked_from: None,
+            },
+            crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: "orphan-fork".into(),
+                title: Some("Orphan".into()),
+                preview: None,
+                is_subagent: false,
+                updated_at: 500,
+                forked_from: Some("gone-parent".into()),
+            },
+        ])));
+        let tree = render(&mut app, 88, 10);
+        assert!(tree.contains("root-parent"), "{tree}");
+        assert!(tree.contains("└─ "), "{tree}");
+        assert!(tree.contains("fork-child"), "{tree}");
+        assert!(tree.contains("↳ gone-parent"), "{tree}");
     }
 
     #[test]

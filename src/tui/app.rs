@@ -898,6 +898,7 @@ pub struct App {
     pub effort_choices: Vec<EffortChoice>,
     pub effort_dialog: Option<EffortDialog>,
     pub session_choices: Vec<crate::session::CatalogEntry>,
+    pub session_choice_prefixes: Vec<String>,
     pub session_dialog: Option<SessionDialog>,
     pub file_picker: Option<FilePickerDialog>,
     session_catalog_pending: bool,
@@ -1211,6 +1212,7 @@ impl App {
             effort_choices: Vec::new(),
             effort_dialog: None,
             session_choices: Vec::new(),
+            session_choice_prefixes: Vec::new(),
             session_dialog: None,
             file_picker: None,
             session_catalog_pending: false,
@@ -2348,7 +2350,9 @@ impl App {
                         self.toast("no sessions found for this workspace");
                     }
                     Ok(entries) => {
-                        self.session_choices = entries;
+                        let (ordered, prefixes) = arrange_session_lineage(entries);
+                        self.session_choices = ordered;
+                        self.session_choice_prefixes = prefixes;
                         self.file_picker = None;
                         self.session_dialog = Some(SessionDialog {
                             selected: 0,
@@ -5497,6 +5501,153 @@ fn open_url(url: &str) {
 fn open_url(_url: &str) {}
 
 /// Fixtures and test accessors; not an alternate live event protocol.
+/// Groups sessions into a cycle-safe lineage forest ordered by each family's
+/// most recent activity, returning display-ordered entries and tree prefixes.
+/// When no entry has `forked_from`, the original order is preserved with empty
+/// prefixes.
+pub(crate) fn arrange_session_lineage(
+    entries: Vec<crate::session::CatalogEntry>,
+) -> (Vec<crate::session::CatalogEntry>, Vec<String>) {
+    let count = entries.len();
+    if count == 0 || entries.iter().all(|entry| entry.forked_from.is_none()) {
+        return (entries, vec![String::new(); count]);
+    }
+    let id_to_index: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.id.as_str(), index))
+        .collect();
+    let mut parent_of: Vec<Option<usize>> = vec![None; count];
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(parent_id) = entry.forked_from.as_deref() else {
+            continue;
+        };
+        let Some(&parent_idx) = id_to_index.get(parent_id) else {
+            continue;
+        };
+        if parent_idx == index {
+            continue;
+        }
+        // Reject edges that would close a cycle in the accepted forest.
+        let mut cursor = Some(parent_idx);
+        let mut creates_cycle = false;
+        while let Some(node) = cursor {
+            if node == index {
+                creates_cycle = true;
+                break;
+            }
+            cursor = parent_of[node];
+        }
+        if !creates_cycle {
+            parent_of[index] = Some(parent_idx);
+        }
+    }
+
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut roots: Vec<usize> = Vec::new();
+    for (index, parent) in parent_of.iter().enumerate() {
+        if let Some(parent_idx) = *parent {
+            children[parent_idx].push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+
+    fn compute_max(
+        node: usize,
+        entries: &[crate::session::CatalogEntry],
+        children: &[Vec<usize>],
+        memo: &mut [Option<u64>],
+    ) -> u64 {
+        if let Some(cached) = memo[node] {
+            return cached;
+        }
+        let mut best = entries[node].updated_at;
+        for &child in &children[node] {
+            best = best.max(compute_max(child, entries, children, memo));
+        }
+        memo[node] = Some(best);
+        best
+    }
+
+    let mut subtree_max = vec![None; count];
+    for index in 0..count {
+        compute_max(index, &entries, &children, &mut subtree_max);
+    }
+    let key = |index: usize| (std::cmp::Reverse(subtree_max[index].unwrap_or(0)), index);
+    roots.sort_by_key(|&index| key(index));
+    for list in &mut children {
+        list.sort_by_key(|&index| key(index));
+    }
+
+    const MAX_RENDER_DEPTH: usize = 4;
+    fn emit(
+        node: usize,
+        children: &[Vec<usize>],
+        ancestors_have_more: &mut Vec<bool>,
+        is_root: bool,
+        is_last: bool,
+        order: &mut Vec<usize>,
+        prefixes: &mut Vec<String>,
+    ) {
+        order.push(node);
+        if is_root {
+            prefixes.push(String::new());
+        } else {
+            let mut prefix = String::new();
+            let capped = ancestors_have_more.len().min(MAX_RENDER_DEPTH);
+            for &has_more in &ancestors_have_more[..capped] {
+                prefix.push_str(if has_more { "│  " } else { "   " });
+            }
+            prefix.push_str(if is_last { "└─ " } else { "├─ " });
+            prefixes.push(prefix);
+        }
+        let child_list = &children[node];
+        if !child_list.is_empty() {
+            if !is_root {
+                ancestors_have_more.push(!is_last);
+            }
+            let last_idx = child_list.len() - 1;
+            for (pos, &child) in child_list.iter().enumerate() {
+                emit(
+                    child,
+                    children,
+                    ancestors_have_more,
+                    false,
+                    pos == last_idx,
+                    order,
+                    prefixes,
+                );
+            }
+            if !is_root {
+                ancestors_have_more.pop();
+            }
+        }
+    }
+
+    let mut order = Vec::with_capacity(count);
+    let mut prefixes = Vec::with_capacity(count);
+    let mut rails = Vec::new();
+    for root in roots {
+        emit(
+            root,
+            &children,
+            &mut rails,
+            true,
+            true,
+            &mut order,
+            &mut prefixes,
+        );
+    }
+    let mut slots: Vec<Option<crate::session::CatalogEntry>> =
+        entries.into_iter().map(Some).collect();
+    let ordered: Vec<crate::session::CatalogEntry> = order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect();
+    (ordered, prefixes)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -9250,6 +9401,7 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                forked_from: None,
             },
         ])));
         assert_eq!(app.session_choices[0].id, "saved");
@@ -9269,6 +9421,7 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                forked_from: None,
             })
             .collect();
         app.session_dialog = Some(super::SessionDialog {
@@ -9296,6 +9449,7 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                forked_from: None,
             })
             .collect();
         app.session_dialog = Some(super::SessionDialog {
@@ -9479,6 +9633,50 @@ mod tests {
     }
 
     #[test]
+    fn arrange_session_lineage_groups_forks_newest_first_and_handles_orphans_and_cycles() {
+        let entry =
+            |id: &str, updated_at: u64, forked_from: Option<&str>| crate::session::CatalogEntry {
+                id: id.into(),
+                title: Some(id.into()),
+                preview: None,
+                is_subagent: false,
+                additional_directories: Vec::new(),
+                updated_at,
+                forked_from: forked_from.map(str::to_owned),
+            };
+        let (ordered, prefixes) = super::arrange_session_lineage(vec![
+            entry("fork-new", 500, Some("root-old")),
+            entry("solo", 400, None),
+            entry("orphan", 300, Some("deleted-parent")),
+            entry("fork-older", 200, Some("root-old")),
+            entry("root-old", 100, None),
+        ]);
+        let rows: Vec<(&str, &str)> = ordered
+            .iter()
+            .zip(prefixes.iter())
+            .map(|(e, p)| (e.id.as_str(), p.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("root-old", ""),
+                ("fork-new", "├─ "),
+                ("fork-older", "└─ "),
+                ("solo", ""),
+                ("orphan", ""),
+            ]
+        );
+
+        // Cycles never drop entries or loop infinitely.
+        let (cyclic, cyclic_prefixes) = super::arrange_session_lineage(vec![
+            entry("a", 200, Some("b")),
+            entry("b", 100, Some("a")),
+        ]);
+        assert_eq!(cyclic.len(), 2);
+        assert_eq!(cyclic_prefixes.len(), 2);
+    }
+
+    #[test]
     fn session_dialog_renames_in_place_and_preserves_selection() {
         let mut app = app();
         app.session_choices = ["newer", "older"]
@@ -9490,6 +9688,7 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                forked_from: None,
             })
             .collect();
         app.session_dialog = Some(super::SessionDialog {
@@ -9547,6 +9746,7 @@ mod tests {
             preview: None,
             is_subagent: false,
             updated_at: 0,
+            forked_from: None,
         }];
         app.session_dialog = Some(super::SessionDialog {
             selected: 0,

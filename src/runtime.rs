@@ -2668,6 +2668,7 @@ impl Runtime {
                             .reasoning_effort()
                             .map_err(AcpRuntimeError::Loop)?,
                         model: selection.id(),
+                        forked_from: fork_source.clone(),
                     };
                     let opened = crate::session::open_uncommitted_with_settings(
                         &self.root,

@@ -7438,6 +7438,7 @@ mod tests {
                     preview: None,
                     is_subagent: false,
                     updated_at: 0,
+                    forked_from: None,
                 },
             ])));
             handle(

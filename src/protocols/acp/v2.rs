@@ -3050,11 +3050,18 @@ fn catalog_session_info(entry: &crate::session::CatalogEntry, cwd: &Path) -> wir
             .additional_directories(entry.additional_directories.clone())
             .title(entry.title.as_deref().map(str::to_owned))
             .updated_at(entry.updated_at_rfc3339());
+    let mut meta = serde_json::Map::new();
     if entry.is_subagent {
-        info = info.meta(serde_json::Map::from_iter([(
-            "dev.kit.subagent".into(),
-            serde_json::Value::Bool(true),
-        )]));
+        meta.insert("dev.kit.subagent".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(parent) = &entry.forked_from {
+        meta.insert(
+            "dev.kit.forked_from".into(),
+            serde_json::Value::String(parent.clone()),
+        );
+    }
+    if !meta.is_empty() {
+        info = info.meta(meta);
     }
     info
 }
@@ -9603,6 +9610,7 @@ for line in sys.stdin:
                 preview: Some("Saved session preview".into()),
                 is_subagent: true,
                 updated_at: 0,
+                forked_from: Some("parent-session".into()),
             },
             &PathBuf::from("/workspace"),
         );
@@ -9612,6 +9620,7 @@ for line in sys.stdin:
         assert_eq!(encoded["title"], "Saved session");
         assert_eq!(encoded["updatedAt"], "1970-01-01T00:00:00.000Z");
         assert_eq!(encoded["_meta"]["dev.kit.subagent"], true);
+        assert_eq!(encoded["_meta"]["dev.kit.forked_from"], "parent-session");
     }
 
     #[tokio::test]
