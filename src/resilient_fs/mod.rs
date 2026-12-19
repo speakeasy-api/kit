@@ -954,6 +954,12 @@ impl Fs {
             ));
         }
         let mut s = self.service.acquire().map(|(state, _)| state)?;
+        let changed = !s.dropped
+            || !s.pending.is_empty()
+            || !s.entries.is_empty()
+            || !s.redirects.is_empty()
+            || !s.objects.is_empty()
+            || !s.leases.is_empty();
         s.dropped = true;
         let pending = std::mem::take(&mut s.pending);
         let entries = std::mem::take(&mut s.entries);
@@ -967,6 +973,9 @@ impl Fs {
             self.abandon(&p.action);
         }
         drop((pending, entries, redirects, objects, leases));
+        if changed {
+            crate::storage_runtime::notify_recovery_worker();
+        }
         Ok(())
     }
 
@@ -1204,9 +1213,11 @@ impl Fs {
                 // No individual operation may be dropped while its dependent
                 // tail survives. This tombstone also fences existing handles.
                 s.dropped = true;
+                crate::storage_runtime::notify_recovery_worker();
                 return Err(io::Error::other(DroppedScope));
             }
             s.exhausted = true;
+            crate::storage_runtime::notify_recovery_worker();
             return Err(oom());
         }
         s.objects.retain(|w| w.strong_count() > 0);
@@ -1215,6 +1226,7 @@ impl Fs {
             || s.objects.try_reserve(entries).is_err()
         {
             s.exhausted = true;
+            crate::storage_runtime::notify_recovery_worker();
             return Err(allocation_oom());
         }
         Ok(())
@@ -1624,6 +1636,7 @@ impl Fs {
                     return Err(e);
                 }
                 s.pending.push_back(Pending { action, lease });
+                crate::storage_runtime::notify_recovery_worker();
                 Ok(())
             }
         }
@@ -1645,7 +1658,26 @@ impl Fs {
             let _ = self.service.backend.remove_file(temp);
         }
     }
+    pub(crate) fn has_pending_rebase(&self) -> bool {
+        let Ok(s) = lock(&self.service.state) else {
+            return true;
+        };
+        if s.dropped {
+            return false;
+        }
+        s.objects.iter().filter_map(|w| w.upgrade()).any(|obj| {
+            lock(&obj).map_or(true, |object| {
+                object.dirty && object.meta.is_file() && object.path.is_some()
+            })
+        })
+    }
+
     fn rebase(&self, s: &mut State) -> io::Result<()> {
+        self.rebase_inner(s, true)
+    }
+
+    fn rebase_inner(&self, s: &mut State, notify_if_dirty: bool) -> io::Result<()> {
+        let mut still_dirty = false;
         for object in s.objects.iter().filter_map(|w| w.upgrade()) {
             let mut object = lock(&object)?;
             let Some(path) = object.path.as_ref() else {
@@ -1704,6 +1736,9 @@ impl Fs {
                 object.meta.identity = identity;
                 object.dirty = false;
             }
+            if object.dirty {
+                still_dirty = true;
+            }
         }
         // Successful publication (including a pending directory sync) can shed
         // the action image before the caller installs its logical object. If a
@@ -1712,7 +1747,11 @@ impl Fs {
         // even with an empty queue; healthy rebases retain no payload charge.
         if self.service.best_effort && Self::retained(s)? > self.service.max_bytes {
             s.dropped = true;
+            crate::storage_runtime::notify_recovery_worker();
             return Err(io::Error::other(DroppedScope));
+        }
+        if notify_if_dirty && still_dirty {
+            crate::storage_runtime::notify_recovery_worker();
         }
         Ok(())
     }
@@ -1826,10 +1865,15 @@ impl Fs {
             };
         }
         let mut report = self.recover_locked(&mut s);
-        if let Err(e) = self.rebase(&mut s) {
+        if let Err(e) = self.rebase_inner(&mut s, false) {
             report.blocked = Some(e);
         }
         Self::prune(&mut s);
+        let notify = report.completed_operations > 0 && s.pending.is_empty();
+        drop(s);
+        if notify {
+            crate::storage_runtime::notify_recovery_worker();
+        }
         report
     }
     fn record_lost_create(s: &mut State, path: &Path) {

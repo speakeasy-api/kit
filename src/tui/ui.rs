@@ -54,7 +54,7 @@ const START_LOGO_GAP: u16 = 2;
 const START_PROMPT_CHROME_ROWS: u16 = 4;
 const START_MIN_PROMPT_ROWS: u16 = START_PROMPT_CHROME_ROWS + 1;
 /// Rows of raw tool output rendered when a card is opened.
-const MAX_OUTPUT_ROWS: usize = 400;
+const MAX_OUTPUT_ROWS: usize = super::app::MAX_TOOL_OUTPUT_ROWS;
 
 type TranscriptTag = (Option<String>, Option<CodeHit>, Option<usize>);
 type TaggedTranscriptLine = (LinkedLine, TranscriptTag);
@@ -1518,10 +1518,10 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     );
     let mut user_rules = Vec::new();
     let mut visible_images: Vec<(usize, usize, Option<String>, i16)> = Vec::new();
-    let mut materialize = |row: &crate::tui::app::CachedTranscriptRow| {
+    let mut materialize = |row: &crate::tui::app::CachedTranscriptRow, code: Option<CodeHit>| {
         visible.push(row.0.clone());
         app.row_calls.push(row.1.0.clone());
-        app.row_code.push(row.1.1.clone());
+        app.row_code.push(code);
         app.row_links.push(row.2.clone());
     };
     if offset < transcript_rows && !app.blocks.is_empty() {
@@ -1541,7 +1541,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             }
             let separator_rows = usize::from(span_start > 0);
             if separator_rows > 0 && offset <= span_start && span_start < end {
-                materialize(&separator);
+                materialize(&separator, None);
             }
             let content_start = span_start + separator_rows;
             if let Some(block) = &app.transcript_cache[block_index] {
@@ -1551,7 +1551,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                     if absolute >= end {
                         break;
                     }
-                    materialize(row);
+                    materialize(row, block.resolved_code_hit(row_index));
                     if matches!(app.blocks[block_index], Block::User(_))
                         && row_index + 1 == block.rows.len()
                     {
@@ -1578,7 +1578,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     if !working_rows.is_empty() && transcript_rows < end {
         let separator_row = transcript_rows;
         if offset <= separator_row && separator_row < end {
-            materialize(&separator);
+            materialize(&separator, None);
         }
         let content_start = separator_row + 1;
         let first_row = offset.saturating_sub(content_start);
@@ -1586,7 +1586,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             if content_start + row_index >= end {
                 break;
             }
-            materialize(row);
+            materialize(row, row.1.1.clone());
         }
     }
     let row_widths: Vec<usize> = visible.iter().map(ratatui::text::Line::width).collect();
@@ -1830,6 +1830,9 @@ fn refresh_transcript_cache_pass(
                 prefix_rows: 0,
                 prefix_lines: 0,
                 prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
+                prefix_open_fence: None,
+                open_fence_start_row: None,
+                open_fence_end: None,
             }
         };
         if missing || cached.rows.len() != old_count {
@@ -1888,28 +1891,67 @@ fn incremental_agent_rows(
             prefix_rows: 0,
             prefix_lines: 0,
             prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
+            prefix_open_fence: None,
+            open_fence_start_row: None,
+            open_fence_end: None,
         });
     let offset = cached.stable_prefix.len();
     let suffix = &text[offset..];
-    let (stable_bytes, stable_lines) = markdown::stable_prefix_split(suffix, reserve_images);
+    let (stable_bytes, stable_lines) =
+        markdown::stable_prefix_split(suffix, reserve_images, cached.prefix_open_fence.as_ref());
     cached.rows.truncate(cached.prefix_rows);
-    let (mut rows, mut images, next_budget) = agent_block_rows_with_budget(
-        suffix,
+    let initial_fence = cached.prefix_open_fence.take();
+    let rendered = agent_block_rows_incremental(
+        text,
+        offset,
         block,
         width,
         reserve_images,
         cached.prefix_syntax_budget,
+        initial_fence,
         stable_lines,
     );
+    let mut rows = rendered.rows;
+    let mut images = rendered.images;
     let new_prefix_rows = rows
         .iter()
         .take_while(|row| row.1.2.is_some_and(|line| line < stable_lines))
         .count();
-    for row in &mut rows {
-        if let Some(hit) = &mut row.1.1 {
-            hit.range.start += offset;
-            hit.range.end += offset;
+    let next_open_fence_start_row = if rendered.fence_after_prefix.is_some() {
+        if let Some(opened_line) = rendered.opened_fence_line {
+            let offset_row = rows
+                .iter()
+                .position(|row| row.1.2 == Some(opened_line))
+                .unwrap_or(0);
+            Some(cached.prefix_rows + offset_row)
+        } else {
+            cached.open_fence_start_row
         }
+    } else {
+        None
+    };
+    let fence_closed =
+        rendered.fence_after_prefix.is_none() || rendered.opened_fence_line.is_some();
+    if fence_closed
+        && let (Some(start_row), Some(content_end)) =
+            (cached.open_fence_start_row, rendered.continued_fence_end)
+    {
+        for row in &mut cached.rows[start_row..cached.prefix_rows] {
+            if let Some(hit) = &mut row.1.1 {
+                hit.range.end = content_end;
+            }
+        }
+    }
+    let next_open_fence_end = if rendered.fence_after_prefix.is_some() {
+        if rendered.opened_fence_line.is_some() {
+            None
+        } else {
+            rendered.continued_fence_end
+        }
+    } else {
+        None
+    };
+    for row in &mut rows {
         if let Some(line) = &mut row.1.2 {
             *line += cached.prefix_lines;
         }
@@ -1922,7 +1964,10 @@ fn incremental_agent_rows(
     cached.stable_prefix.push_str(&suffix[..stable_bytes]);
     cached.prefix_rows += new_prefix_rows;
     cached.prefix_lines += stable_lines;
-    cached.prefix_syntax_budget = next_budget;
+    cached.prefix_syntax_budget = rendered.budget_after_prefix;
+    cached.prefix_open_fence = rendered.fence_after_prefix;
+    cached.open_fence_start_row = next_open_fence_start_row;
+    cached.open_fence_end = next_open_fence_end;
     cached.revision = revision;
     cached
 }
@@ -1972,54 +2017,86 @@ fn user_block_rows(message: &UserMessage, width: usize) -> Vec<CachedTranscriptR
 
 /// Place viewports at complete image boundaries before wrapping following prose.
 /// Preserve inline style context and keep tables intact as layout units.
+struct IncrementalAgentRows {
+    rows: Vec<CachedTranscriptRow>,
+    images: Vec<CachedTranscriptImage>,
+    budget_after_prefix: usize,
+    fence_after_prefix: Option<markdown::OpenFenceState>,
+    continued_fence_end: Option<usize>,
+    opened_fence_line: Option<usize>,
+}
+
 fn agent_block_rows(
     text: &str,
     block_index: usize,
     width: usize,
     reserve_images: bool,
 ) -> (Vec<CachedTranscriptRow>, Vec<CachedTranscriptImage>) {
-    let (rows, placements, _) = agent_block_rows_with_budget(
+    let rendered = agent_block_rows_incremental(
         text,
+        0,
         block_index,
         width,
         reserve_images,
         markdown::SYNTAX_DOCUMENT_BUDGET,
+        None,
         0,
     );
-    (rows, placements)
+    (rendered.rows, rendered.images)
 }
 
-fn agent_block_rows_with_budget(
-    text: &str,
+#[allow(clippy::too_many_arguments)]
+fn agent_block_rows_incremental(
+    full_text: &str,
+    base_offset: usize,
     block_index: usize,
     width: usize,
     reserve_images: bool,
     syntax_budget: usize,
+    initial_fence: Option<markdown::OpenFenceState>,
     prefix_lines: usize,
-) -> (Vec<CachedTranscriptRow>, Vec<CachedTranscriptImage>, usize) {
+) -> IncrementalAgentRows {
+    let text = &full_text[base_offset..];
     let mut rows = Vec::new();
     let mut placements = Vec::new();
-    if !reserve_images || !text.contains("![") {
-        let remaining = append_agent_rows_with_budget(
-            &mut rows,
-            text,
-            0,
-            block_index,
-            width,
-            syntax_budget,
-            prefix_lines,
-        );
-        return (rows, placements, remaining);
-    }
-    let mut references = markdown::image_references(text).into_iter().peekable();
-    let (rendered, remaining) = markdown::render_copyable_with_sources_with_budget(
-        text,
+    let scan_images = reserve_images && text.contains("![");
+    let initial_fence_marker = initial_fence.as_ref().map(|f| (f.marker, f.length));
+    let rendered = markdown::render_copyable_incremental(
+        full_text,
+        base_offset,
         Some(width),
-        true,
+        scan_images,
         syntax_budget,
+        initial_fence,
         prefix_lines,
     );
-    for (line_index, (line, code, source)) in rendered.into_iter().enumerate() {
+    if !scan_images {
+        let lines = rendered
+            .lines
+            .into_iter()
+            .enumerate()
+            .map(|(line_index, (line, code, _))| {
+                let code = code.map(|range| CodeHit {
+                    block: block_index,
+                    range,
+                });
+                (line, (None, code, Some(line_index)))
+            })
+            .collect::<Vec<TaggedTranscriptLine>>();
+        rows.extend(wrap_linked_tagged(&lines, width));
+        return IncrementalAgentRows {
+            rows,
+            images: placements,
+            budget_after_prefix: rendered.budget_after_prefix,
+            fence_after_prefix: rendered.fence_after_prefix,
+            continued_fence_end: rendered.continued_fence_end,
+            opened_fence_line: rendered.opened_fence_line,
+        };
+    }
+    let mut references = markdown::image_references_with_fence(text, initial_fence_marker)
+        .into_iter()
+        .peekable();
+    for (line_index, (line, code, source)) in rendered.lines.into_iter().enumerate() {
         let code = code.map(|range| CodeHit {
             block: block_index,
             range,
@@ -2052,7 +2129,14 @@ fn agent_block_rows_with_budget(
             });
         }
     }
-    (rows, placements, remaining)
+    IncrementalAgentRows {
+        rows,
+        images: placements,
+        budget_after_prefix: rendered.budget_after_prefix,
+        fence_after_prefix: rendered.fence_after_prefix,
+        continued_fence_end: rendered.continued_fence_end,
+        opened_fence_line: rendered.opened_fence_line,
+    }
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
@@ -2066,36 +2150,20 @@ fn append_agent_rows(
     block: usize,
     width: usize,
 ) {
-    append_agent_rows_with_budget(
-        rows,
+    let rendered = markdown::render_copyable_incremental(
         text,
-        offset,
-        block,
-        width,
+        0,
+        Some(width),
+        false,
         markdown::SYNTAX_DOCUMENT_BUDGET,
+        None,
         0,
     );
-}
-
-fn append_agent_rows_with_budget(
-    rows: &mut Vec<CachedTranscriptRow>,
-    text: &str,
-    offset: usize,
-    block: usize,
-    width: usize,
-    syntax_budget: usize,
-    prefix_lines: usize,
-) -> usize {
-    let (rendered, remaining) = markdown::render_copyable_at_width_with_budget(
-        text,
-        Some(width),
-        syntax_budget,
-        prefix_lines,
-    );
     let lines = rendered
+        .lines
         .into_iter()
         .enumerate()
-        .map(|(line_index, (line, code))| {
+        .map(|(line_index, (line, code, _))| {
             let code = code.map(|range| CodeHit {
                 block,
                 range: range.start + offset..range.end + offset,
@@ -2104,7 +2172,6 @@ fn append_agent_rows_with_budget(
         })
         .collect::<Vec<TaggedTranscriptLine>>();
     rows.extend(wrap_linked_tagged(&lines, width));
-    remaining
 }
 
 fn agent_parts_rows(
@@ -2643,9 +2710,9 @@ fn lane_line(
             Style::default().fg(theme::error_color()),
         ));
     }
-    if !call.output.is_empty() && !call.expanded {
+    if call.output_line_count() > 0 && !call.expanded {
         right.push(Span::styled(
-            format!(" ▸ {}", call.output.len()),
+            format!(" ▸ {}", call.output_line_count()),
             theme::faint(),
         ));
     }
@@ -2706,7 +2773,7 @@ fn completed_compose_lines(call: &ToolCall) -> Vec<Line<'static>> {
     if !call.expanded {
         return Vec::new();
     }
-    let count = call.output.len();
+    let count = call.output_line_count();
     let mut left = vec![Span::styled("   ┃ ▾ ", theme::dim())];
     left.push(Span::styled(
         match call.compose_view {
@@ -2729,10 +2796,10 @@ fn completed_compose_lines(call: &ToolCall) -> Vec<Line<'static>> {
 /// machine-shaped, often thousands of lines, and unreadable inline. A click
 /// or `^o` opens it.
 fn expanded_output_lines(call: &ToolCall) -> Vec<Line<'static>> {
-    if call.output.is_empty() {
+    let count = call.output_line_count();
+    if count == 0 {
         return Vec::new();
     }
-    let count = call.output.len();
     let mut lines = vec![Line::from(vec![
         Span::styled("   ┃ ▾ ", theme::dim()),
         Span::styled(
@@ -2745,7 +2812,7 @@ fn expanded_output_lines(call: &ToolCall) -> Vec<Line<'static>> {
 }
 
 fn output_body(call: &ToolCall) -> Vec<Line<'static>> {
-    let count = call.output.len();
+    let count = call.output_line_count();
     let mut lines: Vec<_> = call
         .output
         .iter()
@@ -2816,8 +2883,8 @@ fn tool_header(
             Style::default().fg(theme::error_color()),
         ));
     }
-    if !call.output.is_empty() && !call.expanded {
-        let count = call.output.len();
+    let count = call.output_line_count();
+    if count > 0 && !call.expanded {
         right.push(Span::styled(
             format!(" ▸ {count} {}", plural("line", count)),
             theme::faint(),
@@ -3947,6 +4014,34 @@ mod tests {
             .collect()
     }
 
+    fn assert_cached_block_rows_equal(
+        cached: &super::CachedTranscriptBlock,
+        expected: &[super::CachedTranscriptRow],
+    ) {
+        assert_eq!(cached.rows.len(), expected.len());
+        if cached.prefix_open_fence.is_none() {
+            assert_eq!(cached.open_fence_end, None);
+        }
+        for (index, (actual, expected)) in cached.rows.iter().zip(expected).enumerate() {
+            assert_eq!(actual.0, expected.0);
+            assert_eq!(actual.1.0, expected.1.0);
+            let resolved = cached.resolved_code_hit(index);
+            assert_eq!(
+                resolved.as_ref().map(|hit| (hit.block, &hit.range)),
+                expected.1.1.as_ref().map(|hit| (hit.block, &hit.range))
+            );
+            if cached.prefix_open_fence.is_none() {
+                assert_eq!(
+                    actual.1.1.as_ref().map(|hit| (hit.block, &hit.range)),
+                    expected.1.1.as_ref().map(|hit| (hit.block, &hit.range))
+                );
+            }
+            assert_eq!(actual.1.2, expected.1.2);
+            assert_eq!(actual.2, expected.2);
+            assert_eq!(actual.3, expected.3);
+        }
+    }
+
     fn assert_transcript_rows_equal(
         actual: &[super::CachedTranscriptRow],
         expected: &[super::CachedTranscriptRow],
@@ -4193,6 +4288,8 @@ mod tests {
                 "[multiline\nlink](https://example.com) after",
                 "**bold** and `inline`\nnext",
                 "Example: `syntax\n![plot](plot.png)`\nafter",
+                "```rust\nlet x = 1;\n```extra\n```\nafter",
+                "```rust\n![not_an_image](plot.png)\n```\n![real](real.png)\n",
             ] {
                 let mut app = App::new(
                     PathBuf::from("/tmp/kit"),
@@ -4216,7 +4313,7 @@ mod tests {
                     let (expected, placements) =
                         super::transcript_block_rows(&app, 0, 19, reserve_images);
                     let cached = app.transcript_cache[0].as_ref().unwrap();
-                    assert_transcript_rows_equal(&cached.rows, &expected);
+                    assert_cached_block_rows_equal(cached, &expected);
                     assert_eq!(
                         cached
                             .images
@@ -4237,8 +4334,8 @@ mod tests {
                         append: false,
                     });
                     refresh_transcript_cache_with_images(&mut app, &mut images, width);
-                    assert_transcript_rows_equal(
-                        &app.transcript_cache[0].as_ref().unwrap().rows,
+                    assert_cached_block_rows_equal(
+                        app.transcript_cache[0].as_ref().unwrap(),
                         &super::transcript_block_rows(&app, 0, width, reserve_images).0,
                     );
                 }

@@ -17,6 +17,7 @@ fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
+#[derive(Clone)]
 pub(super) struct CodeSyntax {
     parser: Option<ParseState>,
     scopes: ScopeStack,
@@ -88,13 +89,17 @@ impl CodeSyntax {
 }
 
 fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
-    let text = text.replace('\t', "    ");
+    let expanded = if text.contains('\t') {
+        std::borrow::Cow::Owned(text.replace('\t', "    "))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     if let Some(last) = spans.last_mut()
         && last.style == style
     {
-        last.content.to_mut().push_str(&text);
+        last.content.to_mut().push_str(&expanded);
     } else {
-        spans.push(Span::styled(text, style));
+        spans.push(Span::styled(expanded.into_owned(), style));
     }
 }
 

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
@@ -282,7 +283,7 @@ impl Tool for EditTool {
                 let original = fs::read_to_string(&path).map_err(io_error)?;
                 let crlf = original.contains("\r\n");
                 let mut content = if crlf {
-                    normalize_newlines(&original)
+                    normalize_newlines(&original).into_owned()
                 } else {
                     original.clone()
                 };
@@ -384,8 +385,12 @@ fn rooted(root: &Path, value: &str) -> Result<PathBuf, ToolError> {
     })
 }
 
-fn normalize_newlines(value: &str) -> String {
-    value.replace("\r\n", "\n")
+fn normalize_newlines(value: &str) -> Cow<'_, str> {
+    if value.contains("\r\n") {
+        Cow::Owned(value.replace("\r\n", "\n"))
+    } else {
+        Cow::Borrowed(value)
+    }
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
