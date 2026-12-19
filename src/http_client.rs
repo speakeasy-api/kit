@@ -95,18 +95,19 @@ const TRUST_RACY_CLEAN_WINDOW: std::time::Duration = std::time::Duration::from_s
 
 #[cfg(target_os = "linux")]
 const LINUX_TRUST_PATHS: &[&str] = &[
+    // Complete Linux `CERTIFICATE_FILE_NAMES` from pinned `openssl-probe` 0.2.1:
     "/etc/ssl/certs/ca-certificates.crt",
+    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
     "/etc/pki/tls/certs/ca-bundle.crt",
     "/etc/ssl/ca-bundle.pem",
     "/etc/pki/tls/cacert.pem",
-    "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
     "/etc/ssl/cert.pem",
-    "/var/lib/ca-certificates/ca-bundle.pem",
+    "/opt/etc/ssl/certs/ca-certificates.crt",
+    "/etc/ssl/certs/cacert.pem",
+    // Complete Linux `CERTIFICATE_DIRS` from pinned `openssl-probe` 0.2.1:
     "/etc/ssl/certs",
     "/etc/pki/tls/certs",
-    "/etc/ca-certificates/trust-source/anchors",
-    "/usr/local/share/ca-certificates",
-    "/etc/pki/ca-trust/source/anchors",
+    "/etc/security/certificates",
 ];
 
 #[cfg(target_os = "linux")]
@@ -380,5 +381,28 @@ mod tests {
         )
         .unwrap();
         assert_ne!(dir_sig1, dir_sig2);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_trust_paths_cover_all_openssl_probe_candidates() {
+        for required in [
+            "/etc/ssl/certs/ca-certificates.crt",
+            "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+            "/etc/pki/tls/certs/ca-bundle.crt",
+            "/etc/ssl/ca-bundle.pem",
+            "/etc/pki/tls/cacert.pem",
+            "/etc/ssl/cert.pem",
+            "/opt/etc/ssl/certs/ca-certificates.crt",
+            "/etc/ssl/certs/cacert.pem",
+            "/etc/ssl/certs",
+            "/etc/pki/tls/certs",
+            "/etc/security/certificates",
+        ] {
+            assert!(
+                super::LINUX_TRUST_PATHS.contains(&required),
+                "missing Linux trust candidate {required}"
+            );
+        }
     }
 }
