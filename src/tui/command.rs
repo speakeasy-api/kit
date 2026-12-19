@@ -10,6 +10,7 @@ enum Kind {
     Usage,
     New,
     Clear,
+    Fork,
     Resume,
     Sessions,
     Close,
@@ -68,6 +69,11 @@ const LOCAL_COMMANDS: &[Spec] = &[
         token: "/clear",
         description: "Clear conversation context and start a new session",
         kind: Kind::Clear,
+    },
+    Spec {
+        token: "/fork",
+        description: "Fork the current session into a new independent session",
+        kind: Kind::Fork,
     },
     Spec {
         token: "/resume",
@@ -131,6 +137,7 @@ pub enum Parsed<'a> {
     Usage { provider: Option<&'a str> },
     New { prompt: Option<&'a str> },
     Clear { prompt: Option<&'a str> },
+    Fork { prompt: Option<&'a str> },
     Resume { session_id: Option<&'a str> },
     Sessions,
     Close,
@@ -177,6 +184,7 @@ pub fn parse(input: &str, login_available: bool) -> Parsed<'_> {
         },
         Kind::New => Parsed::New { prompt },
         Kind::Clear => Parsed::Clear { prompt },
+        Kind::Fork => Parsed::Fork { prompt },
         Kind::Resume => Parsed::Resume { session_id: prompt },
         Kind::Sessions => Parsed::Sessions,
         Kind::Close => Parsed::Close,
@@ -477,6 +485,7 @@ mod tests {
                 "/voice",
                 "/new",
                 "/clear",
+                "/fork",
                 "/resume",
                 "/sessions",
                 "/close",
@@ -499,6 +508,30 @@ mod tests {
             "Start a new session"
         );
         assert_eq!(matches.last().unwrap().description, "Compact context");
+    }
+
+    #[test]
+    fn fork_uses_exact_token_boundaries_and_optional_prompt() {
+        assert_eq!(parse("/fork"), Parsed::Fork { prompt: None });
+        assert_eq!(parse("/fork  "), Parsed::Fork { prompt: None });
+        assert_eq!(
+            parse("/fork try approach B"),
+            Parsed::Fork {
+                prompt: Some("try approach B")
+            }
+        );
+        for input in ["/forked", "/fork/path", " /fork", "/Fork"] {
+            assert_eq!(parse(input), Parsed::Prompt(input));
+        }
+        assert_eq!(known_token("/fork", &[]), Some(0..5));
+        let matches = completions("/fo", 3, &[Command::new("fork", "Agent fork")]);
+        assert_eq!(
+            matches,
+            [Command::new(
+                "/fork",
+                "Fork the current session into a new independent session"
+            )]
+        );
     }
 
     #[test]

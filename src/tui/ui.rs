@@ -670,7 +670,33 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
         Some(SessionRename::Editing(_)) => "enter save · esc cancel",
         Some(SessionRename::ConfirmClear) => "enter clear name · esc cancel",
         Some(SessionRename::Saving) => "saving…",
-        None => "↑/↓ select · enter resume · r rename · esc close",
+        None => {
+            let candidates: &[&str] = if app.session_picker_fork_on_enter {
+                &[
+                    "↑/↓ select · enter fork · r rename · esc close",
+                    "↑/↓ · ↵ fork · r rename · esc close",
+                    "↵ fork · esc close",
+                ]
+            } else if app.can_fork {
+                &[
+                    "↑/↓ select · enter resume · f fork · r rename · esc close",
+                    "↑/↓ · ↵ resume · f fork · r rename · esc close",
+                    "↵ resume · f fork · esc close",
+                ]
+            } else {
+                &[
+                    "↑/↓ select · enter resume · r rename · esc close",
+                    "↑/↓ · ↵ resume · r rename · esc close",
+                    "↵ resume · esc close",
+                ]
+            };
+            let max_width = footer.width as usize;
+            candidates
+                .iter()
+                .copied()
+                .find(|candidate| UnicodeWidthStr::width(*candidate) <= max_width)
+                .unwrap_or(candidates[candidates.len() - 1])
+        }
     };
     frame.render_widget(
         Paragraph::new(Span::styled(footer_text, theme::dim())),
@@ -5479,6 +5505,24 @@ mod tests {
         assert!(browsing.contains("Preview remains available"), "{browsing}");
 
         assert!(browsing.contains("r rename"), "{browsing}");
+        assert!(!browsing.contains("f fork"), "{browsing}");
+
+        app.can_fork = true;
+        let forkable = render(&mut app, 88, 10);
+        assert!(forkable.contains("f fork"), "{forkable}");
+        assert!(forkable.contains("esc close"), "{forkable}");
+
+        let narrow_forkable = render(&mut app, 56, 10);
+        assert!(narrow_forkable.contains("f fork"), "{narrow_forkable}");
+        assert!(narrow_forkable.contains("esc close"), "{narrow_forkable}");
+
+        app.session_picker_fork_on_enter = true;
+        let startup_fork = render(&mut app, 88, 10);
+        assert!(startup_fork.contains("enter fork"), "{startup_fork}");
+        assert!(!startup_fork.contains("f fork"), "{startup_fork}");
+        app.session_picker_fork_on_enter = false;
+        app.can_fork = false;
+
         let tiny_browsing = render(&mut app, 40, 3);
         assert!(tiny_browsing.contains("s-abc123"), "{tiny_browsing}");
 

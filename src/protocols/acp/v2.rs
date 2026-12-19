@@ -716,6 +716,7 @@ struct AttachedSession<C = ()> {
 
 struct PreparedFork {
     response: wire::ForkSessionResponse,
+    replay_updates: Vec<wire::UpdateSessionNotification>,
     activation: oneshot::Sender<()>,
     creation: crate::session::SessionObserver,
 }
@@ -725,6 +726,7 @@ impl PreparedFork {
     /// infallible publication and actor activation may follow a success response.
     fn submit<E>(
         self,
+        mut send_update: impl FnMut(wire::UpdateSessionNotification) -> Result<(), E>,
         respond: impl FnOnce(
             Result<wire::ForkSessionResponse, agent_client_protocol::Error>,
         ) -> Result<(), E>,
@@ -736,6 +738,9 @@ impl PreparedFork {
                 return Ok(None);
             }
         };
+        for update in self.replay_updates {
+            send_update(update)?;
+        }
         let session_id = self.response.session_id.clone();
         respond(Ok(self.response))?;
         creation.commit();
@@ -1006,6 +1011,10 @@ impl Server {
             .get_or_insert_with(Map::new)
             .insert("kit/subagent/steer".into(), serde_json::json!({}));
         capabilities
+            .meta
+            .get_or_insert_with(Map::new)
+            .insert("kit/fork/replay".into(), serde_json::json!({}));
+        capabilities
             .session
             .get_or_insert_with(wire::SessionCapabilities::new)
             .mcp = Some(
@@ -1191,6 +1200,12 @@ impl Server {
         connection: V2ConnectionTo<Client>,
     ) -> Result<PreparedFork, AcpRuntimeError> {
         let parent_context = super::fork_parent_context(request.meta.as_ref());
+        let replay_history = request
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("kit/fork/replay"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         // Only a missing route permits a disk snapshot. A live actor's admission
         // rejection or shutdown must never fall back to stale history.
         let forked = match self.prompt_route(&request.session_id) {
@@ -1218,7 +1233,7 @@ impl Server {
         let attached = self
             .attach_session(
                 SessionSetup {
-                    replay_history: false,
+                    replay_history,
                     replay_cursor: None,
                     cwd: request.cwd.0,
                     additional_directories: request
@@ -1237,6 +1252,7 @@ impl Server {
         Ok(PreparedFork {
             response: wire::ForkSessionResponse::new(attached.session_id)
                 .config_options(attached.config_options),
+            replay_updates: attached.replay_updates,
             activation: attached.activation,
             creation: attached.creation,
         })
@@ -3514,8 +3530,10 @@ pub(crate) fn component(
                     cx.spawn(async move {
                         match state.fork_session(request, connection.clone()).await {
                             Ok(prepared) => {
-                                prepared
-                                    .submit(|response| responder.respond_with_result(response))?;
+                                prepared.submit(
+                                    |update| connection.send_notification(update),
+                                    |response| responder.respond_with_result(response),
+                                )?;
                                 Ok(())
                             }
                             Err(error) => responder.respond_with_result(Err(sdk_error(error))),
@@ -7892,30 +7910,34 @@ mod tests {
             let (activation, mut activated) = oneshot::channel();
             let prepared = PreparedFork {
                 response: wire::ForkSessionResponse::new(id.clone()),
+                replay_updates: Vec::new(),
                 activation,
                 creation: opened.observer.clone(),
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                prepared.submit(|response| {
-                    if delivery == "rejected" {
-                        assert!(response.is_err(), "invalid creation cannot report success");
-                        return Ok(());
-                    }
-                    assert!(response.is_ok());
-                    // Response callbacks cannot invalidate the prepared writer.
-                    assert!(
-                        opened
-                            .observer
-                            .replace(&[Item::text(ItemKind::User, "reentry")])
-                            .is_err()
-                    );
-                    assert!(crate::session::load(root.path(), &id).is_ok());
-                    match delivery {
-                        "failure" => Err("response closed"),
-                        "unwind" => panic!("response interrupted"),
-                        _ => Ok(()),
-                    }
-                })
+                prepared.submit(
+                    |_| Ok(()),
+                    |response| {
+                        if delivery == "rejected" {
+                            assert!(response.is_err(), "invalid creation cannot report success");
+                            return Ok(());
+                        }
+                        assert!(response.is_ok());
+                        // Response callbacks cannot invalidate the prepared writer.
+                        assert!(
+                            opened
+                                .observer
+                                .replace(&[Item::text(ItemKind::User, "reentry")])
+                                .is_err()
+                        );
+                        assert!(crate::session::load(root.path(), &id).is_ok());
+                        match delivery {
+                            "failure" => Err("response closed"),
+                            "unwind" => panic!("response interrupted"),
+                            _ => Ok(()),
+                        }
+                    },
+                )
             }));
             match delivery {
                 "success" => {
@@ -8240,6 +8262,27 @@ mod tests {
                     crate::session::load(&workspace, &detached_id).unwrap(),
                     crate::session::load(&workspace, &source).unwrap()
                 );
+                // Opt-in `kit/fork/replay` replays canonical history before returning
+                // the response while keeping the original fork attachment active.
+                assert!(
+                    initialized
+                        .capabilities
+                        .meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.contains_key("kit/fork/replay"))
+                );
+                let mut replay_meta = Map::new();
+                replay_meta.insert("kit/fork/replay".into(), Value::Bool(true));
+                let replayed = cx
+                    .send_request(
+                        wire::ForkSessionRequest::new(source.clone(), workspace.clone())
+                            .meta(replay_meta),
+                    )
+                    .block_task()
+                    .await?;
+                cx.send_request(wire::CloseSessionRequest::new(replayed.session_id))
+                    .block_task()
+                    .await?;
                 Ok(())
             });
         let result = timeout(Duration::from_secs(10), client).await;
