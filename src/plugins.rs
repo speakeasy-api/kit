@@ -135,10 +135,18 @@ enum GitSourceRevision<'a> {
 }
 
 #[derive(Clone, Debug)]
+struct CachedPathStat {
+    stat_signature: blake3::Hash,
+    tree_fingerprint: blake3::Hash,
+    computed_at: std::time::SystemTime,
+}
+
+#[derive(Clone, Debug)]
 struct SourceFingerprint {
     candidate: blake3::Hash,
     resolved: blake3::Hash,
     remote_revisions: BTreeMap<(String, Option<String>), PlannedGitRevision>,
+    path_stats: BTreeMap<PathBuf, CachedPathStat>,
     loaded: BTreeSet<String>,
     complete: bool,
 }
@@ -152,6 +160,7 @@ struct PlannedPathSource {
 #[derive(Clone)]
 struct SourcePlan {
     remote_revisions: BTreeMap<(String, Option<String>), PlannedGitRevision>,
+    path_stats: BTreeMap<PathBuf, CachedPathStat>,
     candidate_fingerprint: blake3::Hash,
     path_sources: BTreeMap<String, PlannedPathSource>,
     git_revisions: BTreeMap<String, PlannedGitRevision>,
@@ -254,6 +263,7 @@ impl SourcePlan {
             candidate: self.candidate_fingerprint,
             resolved: fingerprint.finalize(),
             remote_revisions: self.remote_revisions.clone(),
+            path_stats: self.path_stats.clone(),
             loaded: configs
                 .keys()
                 .filter(|alias| !self.skipped.contains(*alias))
@@ -514,6 +524,7 @@ async fn stage_with_skill_cache(
             &cache_root,
             runner.as_ref(),
             cached.map(|fingerprint| &fingerprint.remote_revisions),
+            cached.map(|fingerprint| &fingerprint.path_stats),
             refresh_remote,
             cached
                 .map(|fingerprint| fingerprint.loaded.clone())
@@ -523,6 +534,7 @@ async fn stage_with_skill_cache(
             fingerprint.complete && fingerprint.candidate == source_plan.candidate_fingerprint
         }) {
             source_fingerprint.remote_revisions = source_plan.remote_revisions;
+            source_fingerprint.path_stats = source_plan.path_stats;
             return Ok(BlockingStage::Reused {
                 resolved: published.resolved,
                 source_fingerprint,
@@ -1999,21 +2011,25 @@ fn source_plan(
         cache_root,
         runner,
         None,
+        None,
         false,
         BTreeSet::new(),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn source_plan_with_cached_revisions(
     configs: &BTreeMap<String, PluginConfig>,
     runtime_root: &Path,
     cache_root: &Path,
     runner: &dyn GitRunner,
     cached: Option<&BTreeMap<(String, Option<String>), PlannedGitRevision>>,
+    cached_path_stats: Option<&BTreeMap<PathBuf, CachedPathStat>>,
     refresh_remote: bool,
     loaded: BTreeSet<String>,
 ) -> Result<SourcePlan, String> {
     let mut remote_revisions = BTreeMap::new();
+    let mut path_stats = BTreeMap::new();
     let mut fingerprint = blake3::Hasher::new();
     let mut path_sources = BTreeMap::new();
     let mut git_revisions = BTreeMap::new();
@@ -2029,7 +2045,32 @@ fn source_plan_with_cached_revisions(
                     entry.update(&[0]);
                     let root = resolve_path(path, runtime_root)?;
                     hash_fingerprint_field(&mut entry, root.as_os_str().as_encoded_bytes());
-                    let tree_fingerprint = local_plugin_tree_fingerprint(&root)?;
+                    let tree_fingerprint = if !refresh_remote
+                        && let Some(cached_stat) =
+                            cached_path_stats.and_then(|stats| stats.get(&root))
+                        && let Some(cutoff) =
+                            cached_stat.computed_at.checked_sub(Duration::from_secs(2))
+                        && local_plugin_tree_stat_signature(&root, Some(cutoff))?
+                            == Some(cached_stat.stat_signature)
+                    {
+                        path_stats.insert(root.clone(), cached_stat.clone());
+                        cached_stat.tree_fingerprint
+                    } else {
+                        let computed_at = std::time::SystemTime::now();
+                        let (tree_fingerprint, stat_signature) =
+                            local_plugin_tree_fingerprint_with_stat(&root)?;
+                        if let Some(stat_signature) = stat_signature {
+                            path_stats.insert(
+                                root.clone(),
+                                CachedPathStat {
+                                    stat_signature,
+                                    tree_fingerprint,
+                                    computed_at,
+                                },
+                            );
+                        }
+                        tree_fingerprint
+                    };
                     hash_fingerprint_field(&mut entry, tree_fingerprint.as_bytes());
                     path_sources.insert(
                         alias.clone(),
@@ -2127,6 +2168,7 @@ fn source_plan_with_cached_revisions(
     }
     Ok(SourcePlan {
         remote_revisions,
+        path_stats,
         candidate_fingerprint: fingerprint.finalize(),
         path_sources,
         git_revisions,
@@ -2143,14 +2185,114 @@ fn skip_failed_plugin(alias: &str, error: String, strict: bool) -> Result<(), St
     Ok(())
 }
 
-fn local_plugin_tree_fingerprint(root: &Path) -> Result<blake3::Hash, String> {
-    let mut fingerprint = blake3::Hasher::new();
-    fingerprint.update(b"kit-plugin-path-tree-v1");
-    hash_local_plugin_tree(root, &mut fingerprint)?;
-    Ok(fingerprint.finalize())
+fn init_plugin_stat_hasher(canonical_root: &Path, root_meta: &std::fs::Metadata) -> blake3::Hasher {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kit-plugin-path-stat-v1");
+    hash_fingerprint_field(&mut hasher, canonical_root.as_os_str().as_encoded_bytes());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hasher.update(&root_meta.dev().to_le_bytes());
+        hasher.update(&root_meta.ino().to_le_bytes());
+    }
+    #[cfg(not(unix))]
+    let _ = root_meta;
+    hasher
 }
 
-fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Result<(), String> {
+/// Feeds one tree entry's stat metadata into `hasher`. Returns `false` if the
+/// entry cannot be safely stat-cached (missing/pre-epoch timestamp or racily
+/// clean relative to `stable_before`).
+fn hash_plugin_entry_stat(
+    hasher: &mut blake3::Hasher,
+    relative: &Path,
+    meta: &std::fs::Metadata,
+    symlink_target: Option<&[u8]>,
+    stable_before: Option<std::time::SystemTime>,
+) -> bool {
+    hash_fingerprint_field(hasher, relative.as_os_str().as_encoded_bytes());
+    if meta.file_type().is_dir() {
+        hasher.update(&[0]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hasher.update(&meta.dev().to_le_bytes());
+            hasher.update(&meta.ino().to_le_bytes());
+        }
+        true
+    } else if meta.file_type().is_file() {
+        hasher.update(&[1]);
+        let Ok(modified) = meta.modified() else {
+            return false;
+        };
+        if let Some(cutoff) = stable_before {
+            if modified >= cutoff {
+                return false;
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let Ok(cutoff_since_epoch) = cutoff.duration_since(std::time::UNIX_EPOCH) else {
+                    return false;
+                };
+                let ctime_secs = meta.ctime();
+                let ctime_nanos = meta.ctime_nsec();
+                if ctime_secs < 0
+                    || ctime_nanos < 0
+                    || (ctime_secs as u64, ctime_nanos as u32)
+                        >= (
+                            cutoff_since_epoch.as_secs(),
+                            cutoff_since_epoch.subsec_nanos(),
+                        )
+                {
+                    return false;
+                }
+            }
+        }
+        hasher.update(&meta.len().to_le_bytes());
+        let Ok(since_epoch) = modified.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        hasher.update(&since_epoch.as_secs().to_le_bytes());
+        hasher.update(&since_epoch.subsec_nanos().to_le_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hasher.update(&meta.dev().to_le_bytes());
+            hasher.update(&meta.ino().to_le_bytes());
+            hasher.update(&meta.ctime().to_le_bytes());
+            hasher.update(&meta.ctime_nsec().to_le_bytes());
+            hasher.update(&meta.mode().to_le_bytes());
+        }
+        true
+    } else if meta.file_type().is_symlink() {
+        let Some(target_bytes) = symlink_target else {
+            return false;
+        };
+        let kind = std_symlink_kind(meta);
+        hasher.update(&[2, kind]);
+        hash_fingerprint_field(hasher, target_bytes);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            hasher.update(&meta.dev().to_le_bytes());
+            hasher.update(&meta.ino().to_le_bytes());
+            hasher.update(&meta.ctime().to_le_bytes());
+            hasher.update(&meta.ctime_nsec().to_le_bytes());
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// Computes a stat-only tree signature for poll fast-pathing. Returns `Ok(None)`
+/// if any file's timestamp is at or newer than `stable_before` ("racily clean"
+/// relative to the cached snapshot) so the caller falls back to full content hashing.
+fn local_plugin_tree_stat_signature(
+    root: &Path,
+    stable_before: Option<std::time::SystemTime>,
+) -> Result<Option<blake3::Hash>, String> {
     require_plugin_disk(root)?;
     let metadata = std::fs::symlink_metadata(root)
         .map_err(|error| format!("could not inspect plugin path {}: {error}", root.display()))?;
@@ -2162,6 +2304,135 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
     }
     let canonical_root = std::fs::canonicalize(root)
         .map_err(|error| format!("could not resolve plugin path {}: {error}", root.display()))?;
+    let canonical_meta = std::fs::symlink_metadata(&canonical_root).map_err(|error| {
+        format!(
+            "could not inspect plugin path {}: {error}",
+            canonical_root.display()
+        )
+    })?;
+    let mut hasher = init_plugin_stat_hasher(&canonical_root, &canonical_meta);
+    let mut pending = vec![PathBuf::new()];
+    let mut entries_seen = 0usize;
+    let mut bytes_seen = 0u64;
+    while let Some(relative_directory) = pending.pop() {
+        let directory = canonical_root.join(&relative_directory);
+        let mut entries = std::fs::read_dir(&directory)
+            .map_err(|error| {
+                format!(
+                    "could not read plugin path {}: {error}",
+                    directory.display()
+                )
+            })?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("could not read plugin path entry: {error}"))?;
+        entries.sort_by_key(|entry| entry.file_name());
+        let mut child_directories = Vec::new();
+        for entry in entries {
+            entries_seen = entries_seen
+                .checked_add(1)
+                .filter(|count| *count <= MAX_ARCHIVE_ENTRIES)
+                .ok_or_else(|| "plugin path exceeds entry limit".to_string())?;
+            let relative = relative_directory.join(entry.file_name());
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|error| {
+                format!("could not inspect plugin path {}: {error}", path.display())
+            })?;
+            if meta.file_type().is_dir() {
+                if !hash_plugin_entry_stat(&mut hasher, &relative, &meta, None, stable_before) {
+                    return Ok(None);
+                }
+                child_directories.push(relative);
+            } else if meta.file_type().is_file() {
+                if meta.len() > MAX_FILE_BYTES {
+                    return Err(format!(
+                        "plugin path file exceeds size limit: {}",
+                        path.display()
+                    ));
+                }
+                bytes_seen = bytes_seen
+                    .checked_add(meta.len())
+                    .filter(|total| *total <= MAX_EXPANDED_BYTES)
+                    .ok_or_else(|| "plugin path exceeds expanded size limit".to_string())?;
+                if !hash_plugin_entry_stat(&mut hasher, &relative, &meta, None, stable_before) {
+                    return Ok(None);
+                }
+            } else if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).map_err(|error| {
+                    format!(
+                        "could not read plugin path symlink {}: {error}",
+                        path.display()
+                    )
+                })?;
+                let target_bytes = target.as_os_str().as_encoded_bytes();
+                bytes_seen = bytes_seen
+                    .checked_add(target_bytes.len() as u64)
+                    .filter(|total| *total <= MAX_EXPANDED_BYTES)
+                    .ok_or_else(|| "plugin path exceeds expanded size limit".to_string())?;
+                if !hash_plugin_entry_stat(
+                    &mut hasher,
+                    &relative,
+                    &meta,
+                    Some(target_bytes),
+                    stable_before,
+                ) {
+                    return Ok(None);
+                }
+            } else {
+                return Err(format!(
+                    "plugin path contains an unsupported entry: {}",
+                    path.display()
+                ));
+            }
+        }
+        child_directories.reverse();
+        pending.extend(child_directories);
+    }
+    Ok(Some(hasher.finalize()))
+}
+
+fn local_plugin_tree_fingerprint(root: &Path) -> Result<blake3::Hash, String> {
+    let mut fingerprint = blake3::Hasher::new();
+    fingerprint.update(b"kit-plugin-path-tree-v1");
+    hash_local_plugin_tree(root, &mut fingerprint, false)?;
+    Ok(fingerprint.finalize())
+}
+
+fn local_plugin_tree_fingerprint_with_stat(
+    root: &Path,
+) -> Result<(blake3::Hash, Option<blake3::Hash>), String> {
+    let mut fingerprint = blake3::Hasher::new();
+    fingerprint.update(b"kit-plugin-path-tree-v1");
+    let stat_signature = hash_local_plugin_tree(root, &mut fingerprint, true)?;
+    Ok((fingerprint.finalize(), stat_signature))
+}
+
+fn hash_local_plugin_tree(
+    root: &Path,
+    fingerprint: &mut blake3::Hasher,
+    collect_stat: bool,
+) -> Result<Option<blake3::Hash>, String> {
+    require_plugin_disk(root)?;
+    let metadata = std::fs::symlink_metadata(root)
+        .map_err(|error| format!("could not inspect plugin path {}: {error}", root.display()))?;
+    if !metadata.file_type().is_dir() {
+        return Err(format!(
+            "plugin path is not a real directory: {}",
+            root.display()
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(root)
+        .map_err(|error| format!("could not resolve plugin path {}: {error}", root.display()))?;
+    let mut stat_hasher = if collect_stat {
+        let canonical_meta = std::fs::symlink_metadata(&canonical_root).map_err(|error| {
+            format!(
+                "could not inspect plugin path {}: {error}",
+                canonical_root.display()
+            )
+        })?;
+        Some(init_plugin_stat_hasher(&canonical_root, &canonical_meta))
+    } else {
+        None
+    };
     let mut pending = vec![PathBuf::new()];
     let mut entries_seen = 0usize;
     let mut bytes_seen = 0u64;
@@ -2191,6 +2462,11 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
             })?;
             if before.file_type().is_dir() {
                 fingerprint.update(&[0]);
+                if let Some(hasher) = stat_hasher.as_mut()
+                    && !hash_plugin_entry_stat(hasher, &relative, &before, None, None)
+                {
+                    stat_hasher = None;
+                }
                 child_directories.push(relative);
             } else if before.file_type().is_file() {
                 fingerprint.update(&[1]);
@@ -2274,6 +2550,11 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                         path.display()
                     ));
                 }
+                if let Some(hasher) = stat_hasher.as_mut()
+                    && !hash_plugin_entry_stat(hasher, &relative, &after, None, None)
+                {
+                    stat_hasher = None;
+                }
             } else if before.file_type().is_symlink() {
                 // Hash the link itself rather than following it outside the package or into a cycle.
                 let before_kind = std_symlink_kind(&before);
@@ -2312,6 +2593,11 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
                         path.display()
                     ));
                 }
+                if let Some(hasher) = stat_hasher.as_mut()
+                    && !hash_plugin_entry_stat(hasher, &relative, &after, Some(target_bytes), None)
+                {
+                    stat_hasher = None;
+                }
             } else {
                 return Err(format!(
                     "plugin path contains an unsupported entry: {}",
@@ -2322,7 +2608,7 @@ fn hash_local_plugin_tree(root: &Path, fingerprint: &mut blake3::Hasher) -> Resu
         child_directories.reverse();
         pending.extend(child_directories);
     }
-    Ok(())
+    Ok(stat_hasher.map(|hasher| hasher.finalize()))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4641,6 +4927,94 @@ mod tests {
         assert_ne!(
             first,
             local_plugin_tree_fingerprint(directory.path()).unwrap()
+        );
+    }
+
+    #[test]
+    fn local_path_stat_signature_reuses_stable_snapshot_and_invalidates_racy_or_changed_trees() {
+        let directory = tempfile::tempdir().unwrap();
+        let package = directory.path().join("plugin");
+        fs::create_dir(&package).unwrap();
+        let manifest = package.join("plugin.json");
+        fs::write(&manifest, MANIFEST).unwrap();
+
+        let (fingerprint, stat_signature) =
+            local_plugin_tree_fingerprint_with_stat(&package).unwrap();
+        let stat_signature =
+            stat_signature.expect("fresh local tree should produce stat signature");
+
+        // A file modified within the 2s racy-clean window falls back to content hashing.
+        let recent_cutoff = std::time::SystemTime::now()
+            .checked_sub(Duration::from_secs(2))
+            .unwrap();
+        assert_eq!(
+            local_plugin_tree_stat_signature(&package, Some(recent_cutoff)).unwrap(),
+            None
+        );
+
+        // Once the cached snapshot is clearly newer than all file timestamps, the
+        // stat-only check reproduces the exact same signature without reading file bytes.
+        let future_cutoff = std::time::SystemTime::now() + Duration::from_secs(10);
+        assert_eq!(
+            local_plugin_tree_stat_signature(&package, Some(future_cutoff)).unwrap(),
+            Some(stat_signature)
+        );
+
+        // Verify source_plan_with_cached_revisions reuses the cached fingerprint on a
+        // stable stat match and invalidates when any entry changes.
+        let mut configs = BTreeMap::new();
+        configs.insert(
+            "local".to_string(),
+            PluginConfig::Path {
+                path: package.clone(),
+            },
+        );
+        let canonical_root = resolve_path(&package, directory.path()).unwrap();
+        let mut cached_stats = BTreeMap::new();
+        cached_stats.insert(
+            canonical_root.clone(),
+            CachedPathStat {
+                stat_signature,
+                tree_fingerprint: fingerprint,
+                computed_at: std::time::SystemTime::now() + Duration::from_secs(12),
+            },
+        );
+        let reused = source_plan_with_cached_revisions(
+            &configs,
+            directory.path(),
+            directory.path(),
+            &SystemGitRunner::default(),
+            None,
+            Some(&cached_stats),
+            false,
+            BTreeSet::new(),
+        )
+        .unwrap();
+        assert_eq!(reused.path_sources["local"].tree_fingerprint, fingerprint);
+
+        // Adding a file changes the stat signature and triggers fresh content hashing.
+        let extra = package.join("extra.txt");
+        fs::write(&extra, "hello").unwrap();
+        let added_sig = local_plugin_tree_stat_signature(&package, None).unwrap();
+        assert_ne!(added_sig, Some(stat_signature));
+        let updated = source_plan_with_cached_revisions(
+            &configs,
+            directory.path(),
+            directory.path(),
+            &SystemGitRunner::default(),
+            None,
+            Some(&cached_stats),
+            false,
+            BTreeSet::new(),
+        )
+        .unwrap();
+        assert_ne!(updated.path_sources["local"].tree_fingerprint, fingerprint);
+
+        // Removing the added file changes the stat signature again.
+        fs::remove_file(&extra).unwrap();
+        assert_ne!(
+            local_plugin_tree_stat_signature(&package, None).unwrap(),
+            added_sig
         );
     }
 

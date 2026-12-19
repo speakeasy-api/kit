@@ -20,52 +20,63 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 pub(super) const SYNTAX_DOCUMENT_BUDGET: usize = syntax::DOCUMENT_BUDGET;
+#[cfg(test)]
 pub(super) type CopyableLine = (LinkedLine, Option<Range<usize>>);
 pub(super) type SourcedLine = (LinkedLine, Option<Range<usize>>, Range<usize>);
+
+#[derive(Clone)]
+pub(super) struct OpenFenceState {
+    pub language: String,
+    pub marker: char,
+    pub length: usize,
+    pub content_start: usize,
+    syntax: syntax::CodeSyntax,
+}
+
+pub(super) struct IncrementalRender {
+    pub lines: Vec<SourcedLine>,
+    pub budget_after_prefix: usize,
+    pub fence_after_prefix: Option<OpenFenceState>,
+    /// Updated `content_end` for an already-open fence carried in from `initial_fence`.
+    pub continued_fence_end: Option<usize>,
+    /// First `lines` index belonging to `fence_after_prefix` if it opened inside `suffix`.
+    pub opened_fence_line: Option<usize>,
+}
 
 #[cfg(test)]
 pub(super) fn render_copyable_at_width(
     source: &str,
     max_width: Option<usize>,
 ) -> Vec<CopyableLine> {
-    render_copyable_at_width_with_budget(source, max_width, syntax::DOCUMENT_BUDGET, 0).0
-}
-
-pub(super) fn render_copyable_at_width_with_budget(
-    source: &str,
-    max_width: Option<usize>,
-    syntax_budget: usize,
-    prefix_lines: usize,
-) -> (Vec<CopyableLine>, usize) {
-    let (lines, remaining) = render_copyable_with_sources_with_budget(
+    render_copyable_incremental(
         source,
+        0,
         max_width,
         false,
-        syntax_budget,
-        prefix_lines,
-    );
-    (
-        lines
-            .into_iter()
-            .map(|(line, code, _)| (line, code))
-            .collect(),
-        remaining,
+        syntax::DOCUMENT_BUDGET,
+        None,
+        0,
     )
+    .lines
+    .into_iter()
+    .map(|(line, code, _)| (line, code))
+    .collect()
 }
 
-/// Render the complete document while retaining source ranges for viewport placement.
-/// A table is one layout unit: its source range belongs to its final rendered line.
 /// Computes the byte and line lengths of the stable completed prefix of
-/// `suffix` that cannot change when additional text is streamed. Completed
-/// prose lines (including inline code and links) and fully closed fenced code
-/// blocks are stable; unclosed fences, potential tables, inline images (when
-/// reserved), and incomplete trailing lines remain in the re-rendered suffix.
-pub(super) fn stable_prefix_split(suffix: &str, reserve_images: bool) -> (usize, usize) {
+/// `suffix` that cannot change its rendered spans when additional text is
+/// streamed. Completed prose lines (including balanced inline code and links)
+/// and completed lines inside fenced code blocks are stable; potential tables,
+/// inline images (when reserved), unclosed backticks (when reserving images),
+/// and the incomplete trailing line remain in the re-rendered suffix.
+pub(super) fn stable_prefix_split(
+    suffix: &str,
+    reserve_images: bool,
+    initial_fence: Option<&OpenFenceState>,
+) -> (usize, usize) {
     let mut stable_bytes = 0;
     let mut stable_lines = 0;
-    let mut open_fence: Option<(char, usize)> = None;
-    let mut pending_bytes = 0;
-    let mut pending_lines = 0;
+    let mut open_fence = initial_fence.map(|fence| (fence.marker, fence.length));
     for line in suffix.split_inclusive('\n') {
         if !line.ends_with('\n') {
             break;
@@ -73,21 +84,17 @@ pub(super) fn stable_prefix_split(suffix: &str, reserve_images: bool) -> (usize,
         let raw = line.strip_suffix('\n').unwrap_or(line);
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         if let Some((marker, length)) = open_fence {
-            pending_bytes += line.len();
-            pending_lines += 1;
+            stable_bytes += line.len();
+            stable_lines += 1;
             if fence_line(raw).is_some_and(|candidate| closing_fence(candidate, marker, length)) {
-                stable_bytes += pending_bytes;
-                stable_lines += pending_lines;
-                pending_bytes = 0;
-                pending_lines = 0;
                 open_fence = None;
             }
             continue;
         }
         if let Some((marker, length, _)) = fence_line(raw).and_then(opening_fence) {
             open_fence = Some((marker, length));
-            pending_bytes = line.len();
-            pending_lines = 1;
+            stable_bytes += line.len();
+            stable_lines += 1;
             continue;
         }
         if line.contains('|')
@@ -137,13 +144,20 @@ fn line_has_unclosed_backtick(raw: &str) -> bool {
     false
 }
 
-pub(super) fn render_copyable_with_sources_with_budget(
-    source: &str,
+/// Render `&full_source[base_offset..]` while retaining source ranges (relative
+/// to `base_offset`) and absolute code-copy ranges. When `initial_fence` is
+/// supplied, rendering resumes inside an already-open fenced code block with its
+/// saved `syntect` parser state and remaining document syntax budget.
+pub(super) fn render_copyable_incremental(
+    full_source: &str,
+    base_offset: usize,
     max_width: Option<usize>,
     split_images: bool,
     mut syntax_budget: usize,
+    initial_fence: Option<OpenFenceState>,
     prefix_lines: usize,
-) -> (Vec<SourcedLine>, usize) {
+) -> IncrementalRender {
+    let source = &full_source[base_offset..];
     let mut next_offset = 0;
     let raw_lines: Vec<(usize, &str)> = source
         .split('\n')
@@ -154,11 +168,55 @@ pub(super) fn render_copyable_with_sources_with_budget(
         })
         .collect();
     let mut lines = Vec::new();
-    let mut fence: Option<(String, char, usize, Range<usize>)> = None;
     let mut code_syntax = syntax::CodeSyntax::plain();
+    let mut continued_fence_end = None;
+    let mut fence_opened_line: Option<usize> = None;
+    let mut fence: Option<(String, char, usize, Range<usize>)> =
+        if let Some(initial) = initial_fence {
+            let closing_offset = raw_lines
+                .iter()
+                .find(|(_, line)| {
+                    fence_line(line)
+                        .is_some_and(|line| closing_fence(line, initial.marker, initial.length))
+                })
+                .map(|(offset, _)| base_offset + *offset);
+            let content_end = closing_offset
+                .map(|end| {
+                    let before = &full_source[..end];
+                    let line_ending = if before.ends_with("\r\n") { 2 } else { 1 };
+                    end.saturating_sub(line_ending).max(initial.content_start)
+                })
+                .unwrap_or(full_source.len());
+            continued_fence_end = Some(content_end);
+            code_syntax = initial.syntax;
+            Some((
+                initial.language,
+                initial.marker,
+                initial.length,
+                initial.content_start..content_end,
+            ))
+        } else {
+            None
+        };
     let mut budget_after_prefix = syntax_budget;
+    let mut fence_after_prefix: Option<OpenFenceState> = None;
+    let mut opened_fence_line: Option<usize> = None;
     let mut table_end = 0;
     for (index, (offset, raw)) in raw_lines.iter().copied().enumerate() {
+        if index == prefix_lines {
+            budget_after_prefix = syntax_budget;
+            fence_after_prefix =
+                fence
+                    .as_ref()
+                    .map(|(language, marker, length, content)| OpenFenceState {
+                        language: language.clone(),
+                        marker: *marker,
+                        length: *length,
+                        content_start: content.start,
+                        syntax: code_syntax.clone(),
+                    });
+            opened_fence_line = fence_opened_line;
+        }
         if index < table_end {
             continue;
         }
@@ -180,35 +238,34 @@ pub(super) fn render_copyable_with_sources_with_budget(
                     source_range,
                 ));
                 fence = None;
+                fence_opened_line = None;
             } else {
                 lines.push((
                     code_line(raw, &mut code_syntax, &mut syntax_budget),
                     Some(content.clone()),
                     source_range,
                 ));
-                if index < prefix_lines {
-                    budget_after_prefix = syntax_budget;
-                }
             }
             continue;
         }
         if let Some((marker, length, language)) = candidate.and_then(opening_fence) {
-            let content_start = (offset + raw.len() + 1).min(source.len());
+            let content_start = (base_offset + offset + raw.len() + 1).min(full_source.len());
             let closing_offset = raw_lines[index + 1..]
                 .iter()
                 .find(|(_, line)| {
                     fence_line(line).is_some_and(|line| closing_fence(line, marker, length))
                 })
-                .map(|(offset, _)| *offset);
+                .map(|(offset, _)| base_offset + *offset);
             let content_end = closing_offset
                 .map(|end| {
-                    let before = &source[..end];
+                    let before = &full_source[..end];
                     let line_ending = if before.ends_with("\r\n") { 2 } else { 1 };
                     end.saturating_sub(line_ending).max(content_start)
                 })
-                .unwrap_or(source.len());
+                .unwrap_or(full_source.len());
             let content = content_start..content_end;
             let language = language.trim().to_string();
+            fence_opened_line = Some(lines.len());
             lines.push((
                 code_frame(&format!(
                     "┌─ {}",
@@ -282,7 +339,13 @@ pub(super) fn render_copyable_with_sources_with_budget(
             source.len()..source.len(),
         ));
     }
-    (lines, budget_after_prefix)
+    IncrementalRender {
+        lines,
+        budget_after_prefix,
+        fence_after_prefix,
+        continued_fence_end,
+        opened_fence_line,
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -724,7 +787,14 @@ impl DelimiterMatches {
 /// Reference-style images are left literal. Destinations may contain local-path spaces;
 /// Markdown punctuation escapes are decoded, but URI validation belongs to the caller.
 pub(super) fn image_references(source: &str) -> Vec<(Range<usize>, String)> {
-    image_references_before(source, source.len(), false, 0, None)
+    image_references_with_fence(source, None)
+}
+
+pub(super) fn image_references_with_fence(
+    source: &str,
+    initial_fence: Option<(char, usize)>,
+) -> Vec<(Range<usize>, String)> {
+    image_references_before(source, source.len(), false, 0, None, initial_fence)
 }
 
 // Only search starts before the next competing token. Keep the complete source
@@ -735,6 +805,7 @@ fn image_references_before(
     first_only: bool,
     first_newline: usize,
     matches: Option<&DelimiterMatches>,
+    initial_fence: Option<(char, usize)>,
 ) -> Vec<(Range<usize>, String)> {
     // Fence segmentation takes priority even over image syntax that starts on
     // an earlier line. Retain the document scanner for multiline helper input.
@@ -746,12 +817,15 @@ fn image_references_before(
             .collect();
     }
     let mut images = Vec::new();
-    let mut fence = None;
-    let mut prose_start = 0;
+    let mut fence = initial_fence;
+    let mut prose_start = if fence.is_some() { source.len() } else { 0 };
     let mut offset = 0;
     // A line without a fence needs no line-end scan before finding its first
     // image. This common path also avoids repeatedly splitting a long line.
-    if first_only && before <= first_newline && fence_line(source).and_then(opening_fence).is_none()
+    if first_only
+        && fence.is_none()
+        && before <= first_newline
+        && fence_line(source).and_then(opening_fence).is_none()
     {
         collect_inline_images(source, 0, before, true, &mut images, matches);
         return images;
@@ -1168,6 +1242,7 @@ fn inline_with_link_destinations_and_ranges(
                     .peek()
                     .map_or(rest.len(), |index| *index - relative),
                 Some(&matches),
+                None,
             )
             .into_iter()
             .next()

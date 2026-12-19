@@ -967,6 +967,7 @@ impl Fs {
             self.abandon(&p.action);
         }
         drop((pending, entries, redirects, objects, leases));
+        crate::storage_runtime::notify_recovery_worker();
         Ok(())
     }
 
@@ -1204,9 +1205,11 @@ impl Fs {
                 // No individual operation may be dropped while its dependent
                 // tail survives. This tombstone also fences existing handles.
                 s.dropped = true;
+                crate::storage_runtime::notify_recovery_worker();
                 return Err(io::Error::other(DroppedScope));
             }
             s.exhausted = true;
+            crate::storage_runtime::notify_recovery_worker();
             return Err(oom());
         }
         s.objects.retain(|w| w.strong_count() > 0);
@@ -1215,6 +1218,7 @@ impl Fs {
             || s.objects.try_reserve(entries).is_err()
         {
             s.exhausted = true;
+            crate::storage_runtime::notify_recovery_worker();
             return Err(allocation_oom());
         }
         Ok(())
@@ -1624,6 +1628,7 @@ impl Fs {
                     return Err(e);
                 }
                 s.pending.push_back(Pending { action, lease });
+                crate::storage_runtime::notify_recovery_worker();
                 Ok(())
             }
         }
@@ -1712,6 +1717,7 @@ impl Fs {
         // even with an empty queue; healthy rebases retain no payload charge.
         if self.service.best_effort && Self::retained(s)? > self.service.max_bytes {
             s.dropped = true;
+            crate::storage_runtime::notify_recovery_worker();
             return Err(io::Error::other(DroppedScope));
         }
         Ok(())
@@ -1830,6 +1836,11 @@ impl Fs {
             report.blocked = Some(e);
         }
         Self::prune(&mut s);
+        let notify = report.completed_operations > 0 && s.pending.is_empty();
+        drop(s);
+        if notify {
+            crate::storage_runtime::notify_recovery_worker();
+        }
         report
     }
     fn record_lost_create(s: &mut State, path: &Path) {

@@ -105,6 +105,7 @@ for line in sys.stdin:
             .kill_on_drop(true)
             .spawn()
             .unwrap();
+        let (activity_tx, activity) = watch::channel(0u64);
         let actor = Actor {
             id: id.to_owned(),
             root: self.gateway.roots[0].clone(),
@@ -120,6 +121,7 @@ for line in sys.stdin:
             journal: VecDeque::new(),
             journal_bytes: 0,
             replay_complete: true,
+            activity: activity_tx,
         };
         let (sender, receiver) = mpsc::channel(32);
         let (completion, stopped) = watch::channel(());
@@ -133,6 +135,7 @@ for line in sys.stdin:
                 root: self.gateway.roots[0].clone(),
                 sender,
                 stopped,
+                activity,
             },
         );
     }
@@ -273,6 +276,7 @@ async fn closed_command_receiver_does_not_reclaim_unfinished_actor() {
     let harness = Harness::new().await;
     let (sender, receiver) = mpsc::channel(1);
     let (completion, stopped) = watch::channel(());
+    let (_activity, activity) = watch::channel(0);
     drop(receiver);
     harness.gateway.sessions.lock().await.insert(
         "stopping".into(),
@@ -280,6 +284,7 @@ async fn closed_command_receiver_does_not_reclaim_unfinished_actor() {
             root: harness.gateway.roots[0].clone(),
             sender,
             stopped,
+            activity,
         },
     );
     let rows = harness.call(json!({"op":"list"})).await;
@@ -462,6 +467,7 @@ pub(super) fn isolated_actor() -> Actor {
         journal: VecDeque::new(),
         journal_bytes: 0,
         replay_complete: true,
+        activity: watch::channel(0).0,
     }
 }
 

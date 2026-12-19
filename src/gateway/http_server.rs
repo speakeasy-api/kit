@@ -82,6 +82,9 @@ impl Control {
     }
 
     async fn poll(&mut self) -> Result<Vec<Value>, Failure> {
+        // Observe the current activity generation BEFORE requesting events so
+        // any emission arriving concurrently with this poll wakes the next wait.
+        let _ = self.entry.activity.borrow_and_update();
         let result = self
             .call(Request::Poll {
                 session: self.session.clone(),
@@ -406,7 +409,11 @@ impl Connection {
                             return Ok(());
                         }
                     }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(100),
+                        control.entry.activity.changed(),
+                    )
+                    .await;
                 }
             })
             .await
@@ -553,12 +560,31 @@ impl Connection {
     }
 
     async fn run(mut self, mut channel: BoundedChannel) -> agent_client_protocol::Result<()> {
-        let mut tick = tokio::time::interval(Duration::from_millis(25));
+        // Keep active controller leases renewed well inside the 15s LEASE window
+        // while relying on actor activity notifications for immediate output delivery.
+        let mut lease_tick = tokio::time::interval(super::LEASE / 3);
+        lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut pending_ack = false;
         loop {
             let frame = {
                 let received = std::pin::pin!(channel.rx.next());
-                let ticked = std::pin::pin!(tick.tick());
-                match select(received, ticked).await {
+                let has_controls = !self.controls.is_empty();
+                let activity = std::pin::pin!(async {
+                    if pending_ack && has_controls {
+                        tokio::task::yield_now().await;
+                    } else {
+                        wait_any_control_activity(&mut self.controls).await;
+                    }
+                });
+                let ticked = std::pin::pin!(async {
+                    if has_controls {
+                        lease_tick.tick().await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                });
+                let wakeup = std::pin::pin!(select(activity, ticked));
+                match select(received, wakeup).await {
                     Either::Left((frame, _)) => Some(frame),
                     Either::Right(_) => None,
                 }
@@ -602,18 +628,31 @@ impl Connection {
                         ]))
                     }
                 };
-                let delivered = self.flush_with_response(&channel, response).await?;
+                pending_ack = self.flush_with_response(&channel, response).await?;
                 drop(charged_frame);
-                // If the poll delivered updates and advanced a cursor, acknowledge
-                // them immediately so the actor reclaims queue budget before the next tick.
-                if delivered {
-                    self.flush(&channel).await?;
-                }
             } else {
-                self.flush(&channel).await?;
+                pending_ack = self.flush_with_response(&channel, None).await?;
             }
         }
     }
+}
+
+async fn wait_any_control_activity(controls: &mut HashMap<String, Control>) {
+    if controls.is_empty() {
+        std::future::pending::<()>().await;
+        return;
+    }
+    if controls.len() == 1
+        && let Some(control) = controls.values_mut().next()
+    {
+        let _ = control.entry.activity.changed().await;
+        return;
+    }
+    let waiters: Vec<_> = controls
+        .values_mut()
+        .map(|control| Box::pin(control.entry.activity.changed()))
+        .collect();
+    let _ = futures_util::future::select_all(waiters).await;
 }
 
 fn sdk_error(error: impl std::fmt::Display) -> agent_client_protocol::Error {
@@ -828,6 +867,7 @@ mod tests {
                         root: PathBuf::new(),
                         sender,
                         stopped,
+                        activity: watch::channel(0).1,
                     },
                     cursor: 0,
                     closed: false,
@@ -960,6 +1000,7 @@ mod tests {
                     root: PathBuf::new(),
                     sender,
                     stopped,
+                    activity: watch::channel(0).1,
                 },
                 cursor: 0,
                 closed: false,
@@ -1022,7 +1063,7 @@ mod tests {
             connection.controls.insert(session.into(), Control {
                 session: session.into(),
                 attachment: attached["attachment"].as_str().unwrap().into(),
-                entry: Entry { root: actor.root.clone(), sender, stopped },
+                entry: Entry { root: actor.root.clone(), sender, stopped, activity: actor.activity.subscribe() },
                 cursor: actor.attachment.as_ref().unwrap().next,
                 closed: false,
                 pending: HashMap::new(),
@@ -1140,9 +1181,13 @@ mod tests {
             .await
             .unwrap();
 
-        let [mut replaced, mut active] = ["replaced", "active"].map(|session| {
+        let [
+            (mut replaced, _replaced_activity),
+            (mut active, _active_activity),
+        ] = ["replaced", "active"].map(|session| {
             let (sender, receiver) = mpsc::channel::<Envelope>(2);
             let (_stopped, stopped) = watch::channel(());
+            let (activity_tx, activity) = watch::channel(0);
             connection.controls.insert(
                 session.into(),
                 Control {
@@ -1152,13 +1197,14 @@ mod tests {
                         root: PathBuf::new(),
                         sender,
                         stopped,
+                        activity,
                     },
                     cursor: 0,
                     closed: false,
                     pending: HashMap::from([(json!(session).to_string(), json!(session))]),
                 },
             );
-            receiver
+            (receiver, activity_tx)
         });
         // Queue the late notification before the adapter can poll either actor.
         send(
@@ -1250,6 +1296,7 @@ mod tests {
     async fn pending_request_capacity_preserves_response_lane() {
         let (sender, mut receiver) = mpsc::channel::<Envelope>(1);
         let (_stopped, stopped) = watch::channel(());
+        let (_activity, activity) = watch::channel(0);
         let mut control = Control {
             session: "session".into(),
             attachment: "attachment".into(),
@@ -1257,6 +1304,7 @@ mod tests {
                 root: PathBuf::new(),
                 sender,
                 stopped,
+                activity,
             },
             cursor: 0,
             closed: false,
@@ -1309,5 +1357,78 @@ mod tests {
                 .is_err()
         );
         drop(accepted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn connection_wakes_immediately_on_actor_activity_without_lease_tick() {
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().join("token");
+        std::fs::write(&token, "test-token").unwrap();
+        let gateway = Arc::new(Gateway {
+            stopping: AtomicBool::new(false),
+            token: BearerToken::load(&token).unwrap(),
+            roots: Vec::new(),
+            sessions: Mutex::new(HashMap::new()),
+        });
+        let (sender, mut receiver) = mpsc::channel::<Envelope>(4);
+        let (_stopped, stopped) = watch::channel(());
+        let (activity_tx, activity) = watch::channel(0u64);
+        let mut connection = Connection::new(gateway);
+        connection.controls.insert(
+            "session-1".into(),
+            Control {
+                session: "session-1".into(),
+                attachment: "att-1".into(),
+                entry: Entry {
+                    root: PathBuf::new(),
+                    sender,
+                    stopped,
+                    activity,
+                },
+                cursor: 0,
+                closed: false,
+                pending: HashMap::new(),
+            },
+        );
+        let (channel, mut peer) = BoundedChannel::duplex(limits()).unwrap();
+        let run = tokio::spawn(connection.run(channel));
+
+        // Initial lease tick at t=0 performs the first poll; reply with no events.
+        let initial = receiver.recv().await.unwrap();
+        assert!(matches!(initial.request, Request::Poll { cursor: 0, .. }));
+        initial.reply.send(Ok(json!({"events": []}))).unwrap();
+
+        // Advance past nothing: emit activity without advancing paused time toward the 5s lease tick.
+        let started = tokio::time::Instant::now();
+        activity_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+
+        let woke = receiver.recv().await.unwrap();
+        assert!(matches!(woke.request, Request::Poll { cursor: 0, .. }));
+        assert_eq!(
+            tokio::time::Instant::now(),
+            started,
+            "activity wakeup must not wait for the 5s lease interval"
+        );
+        woke.reply
+            .send(Ok(json!({
+                "events": [{
+                    "cursor": 1,
+                    "message": {"jsonrpc": "2.0", "method": "session/update", "params": {"n": 1}}
+                }]
+            })))
+            .unwrap();
+
+        let delivered = peer.rx.next().await.unwrap();
+        let frame = serde_json::from_slice::<Value>(delivered.as_bytes()).unwrap();
+        assert_eq!(frame["params"]["n"], 1);
+
+        // The immediate follow-up ack poll advances cursor to 1 without waiting for lease tick.
+        let ack = receiver.recv().await.unwrap();
+        assert!(matches!(ack.request, Request::Poll { cursor: 1, .. }));
+        assert_eq!(tokio::time::Instant::now(), started);
+        ack.reply.send(Ok(json!({"events": []}))).unwrap();
+
+        drop(peer);
+        let _ = run.await;
     }
 }
