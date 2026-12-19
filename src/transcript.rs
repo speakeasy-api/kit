@@ -207,7 +207,6 @@ fn tool_occurrence_digest(
     hash_value(&mut hasher, &call.input);
     hash_value(&mut hasher, &result_item.id);
     hash_value(&mut hasher, &result_item.created_at);
-    hash_value(&mut hasher, &result_item.parts);
     hasher.finalize().to_hex().to_string()
 }
 

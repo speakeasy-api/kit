@@ -3245,7 +3245,7 @@ struct SessionCursorTracker {
     announced: std::collections::HashSet<wire::CursorId>,
     active_order: Vec<wire::CursorId>,
     active_set: std::collections::HashSet<wire::CursorId>,
-    hidden_occurrences: std::collections::HashSet<(crate::session::ForkCursorKind, String, String)>,
+    hidden_anchors: std::collections::HashSet<(crate::session::ForkCursorKind, String)>,
 }
 
 impl Default for SessionCursorTracker {
@@ -3257,7 +3257,7 @@ impl Default for SessionCursorTracker {
             announced: std::collections::HashSet::new(),
             active_order: Vec::new(),
             active_set: std::collections::HashSet::new(),
-            hidden_occurrences: std::collections::HashSet::new(),
+            hidden_anchors: std::collections::HashSet::new(),
         }
     }
 }
@@ -3286,7 +3286,7 @@ impl SessionCursorTracker {
             announced: std::collections::HashSet::new(),
             active_order: Vec::new(),
             active_set: std::collections::HashSet::new(),
-            hidden_occurrences: std::collections::HashSet::new(),
+            hidden_anchors: std::collections::HashSet::new(),
         };
 
         let current = current_fork_boundaries(canonical_transcript);
@@ -3338,13 +3338,68 @@ impl SessionCursorTracker {
             }
         }
 
+        // Any pre-existing entity not delivered during replay must never have a
+        // cursor announced on this attachment, even if compaction later rewrites
+        // parts of that item.
+        for item in canonical_transcript {
+            match item.kind {
+                ItemKind::User => {
+                    if let Some(id) = item
+                        .metadata
+                        .get(identity::KEY)
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty())
+                    {
+                        let key = (
+                            crate::session::ForkCursorKind::BeforeUserMessage,
+                            id.to_owned(),
+                        );
+                        if !replayed_entities.contains(&key) {
+                            tracker.hidden_anchors.insert(key);
+                        }
+                    }
+                }
+                ItemKind::Assistant => {
+                    for part in &item.parts {
+                        match part {
+                            Part::Text(text) => {
+                                if let Some(id) = text
+                                    .metadata
+                                    .get(identity::KEY)
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.is_empty())
+                                {
+                                    let key = (
+                                        crate::session::ForkCursorKind::AfterAgentMessage,
+                                        id.to_owned(),
+                                    );
+                                    if !replayed_entities.contains(&key) {
+                                        tracker.hidden_anchors.insert(key);
+                                    }
+                                }
+                            }
+                            Part::ToolCall(call) if !call.id.0.is_empty() => {
+                                let key = (
+                                    crate::session::ForkCursorKind::AfterToolCall,
+                                    call.id.0.clone(),
+                                );
+                                if !replayed_entities.contains(&key) {
+                                    tracker.hidden_anchors.insert(key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
         let mut updates = Vec::new();
         for boundary in current {
             let (kind, entity_id, anchor) = boundary_descriptor(&boundary.kind);
             if !replayed_entities.contains(&(kind, entity_id.clone())) {
-                tracker
-                    .hidden_occurrences
-                    .insert((kind, entity_id, boundary.occurrence_digest));
+                tracker.hidden_anchors.insert((kind, entity_id));
                 continue;
             }
             let Some(cursor_id) =
@@ -3469,11 +3524,7 @@ impl SessionCursorTracker {
         // Announce newly committed boundaries visible to this attachment in timeline order.
         for boundary in current {
             let (kind, entity_id, anchor) = boundary_descriptor(&boundary.kind);
-            if self.hidden_occurrences.contains(&(
-                kind,
-                entity_id.clone(),
-                boundary.occurrence_digest.clone(),
-            )) {
+            if self.hidden_anchors.contains(&(kind, entity_id.clone())) {
                 continue;
             }
             let Some(cursor_id) = self.ensure_issued(kind, entity_id, boundary.occurrence_digest)
@@ -8964,6 +9015,69 @@ mod tests {
             no_replay_live.len(),
             2,
             "only newly committed turns may be announced on a no-replay attachment"
+        );
+
+        // Shortening/truncating a retained tool result during compaction must
+        // preserve the previously issued tool cursor and must not announce a
+        // replacement cursor on an attachment that never received the tool call.
+        let mut retained_tail_shortened = full_transcript.clone();
+        retained_tail_shortened[4] = Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                "call-2",
+                ToolOutput::text("second result [truncated]"),
+            ))],
+        );
+        let (mut full_tracker, full_initial_updates) = SessionCursorTracker::open(
+            None,
+            &source_session,
+            None,
+            &full_transcript,
+            &transcript_replay(&source_session, &full_transcript),
+        );
+        let original_tool_cursor = full_initial_updates
+            .iter()
+            .find_map(|n| match &n.update {
+                wire::SessionUpdate::CursorUpdate(cursor)
+                    if matches!(
+                        &cursor.anchor,
+                        Some(wire::CursorAnchor::ToolCall(a))
+                            if a.tool_call_id.to_string() == "call-2"
+                    ) =>
+                {
+                    Some(cursor.cursor_id.clone())
+                }
+                _ => None,
+            })
+            .expect("expected initial tool cursor for call-2");
+        let mut shortened_updates = Vec::new();
+        full_tracker.sync(&source_session, &retained_tail_shortened, |update| {
+            shortened_updates.push(update);
+        });
+        assert!(
+            shortened_updates.is_empty(),
+            "shortening a retained tool output must not revoke or replace its cursor: {shortened_updates:?}"
+        );
+        assert_eq!(
+            full_tracker
+                .resolve_fork_prefix(&retained_tail_shortened, &original_tool_cursor)
+                .unwrap(),
+            5
+        );
+        let mut partial_shortened_updates = Vec::new();
+        let (mut partial_tracker_2, _) = SessionCursorTracker::open(
+            None,
+            &source_session,
+            None,
+            &full_transcript,
+            &partial_replay,
+        );
+        partial_tracker_2.sync(&source_session, &retained_tail_shortened, |update| {
+            partial_shortened_updates.push(update);
+        });
+        assert!(
+            partial_shortened_updates.is_empty(),
+            "partial replay attachment must not announce an unseen tool anchor after output projection: {partial_shortened_updates:?}"
         );
 
         // Prompt with attached Context resources stamped via identity::stamp_user
