@@ -488,6 +488,10 @@ pub enum Action {
         prompt: Option<String>,
         presentation: SessionPresentation,
     },
+    Fork {
+        session_id: Option<String>,
+        prompt: Option<String>,
+    },
     ListSessions,
     RenameSession {
         session_id: String,
@@ -941,6 +945,7 @@ pub struct App {
     observation_time: Option<Option<Instant>>,
     pub can_steer: bool,
     pub can_queue: bool,
+    pub can_fork: bool,
     pub(super) selected_prompt: Option<super::wire::RequestId>,
     pub(super) queue_focused: bool,
     /// Asynchronous selector closure must not redirect stale destructive keys.
@@ -1247,6 +1252,7 @@ impl App {
             observation_time: None,
             can_steer: false,
             can_queue: false,
+            can_fork: false,
             selected_prompt: None,
             queue_focused: false,
             queue_handoff: false,
@@ -3194,6 +3200,49 @@ impl App {
         self.session_setup = None;
     }
 
+    /// Adopts a newly created fork of the currently displayed session.
+    ///
+    /// Keeps the rendered transcript and its incremental caches intact while
+    /// resetting session-scoped ephemeral state (subagents, elicitations,
+    /// pending prompts, and composer attachments).
+    pub fn adopt_forked_session(&mut self, session_id: String) {
+        self.session_id = Some(session_id);
+        self.session_setup = None;
+        self.elicitations.clear();
+        self.model_switch = None;
+        self.selected_prompt = None;
+        self.queue_focused = false;
+        self.queue_handoff = false;
+        self.session_catalog_pending = false;
+        self.session_dialog = None;
+        self.file_picker = None;
+        self.clear_attachments();
+        self.phase = Phase::Idle;
+        self.turn_started = None;
+        self.prompt_started = None;
+        self.prompt_seen = false;
+        self.pending_prompts.clear();
+        self.compacting = false;
+        self.child_focus = None;
+        self.session_messages.clear();
+        self.child_sessions.clear();
+        self.child_views.clear();
+        self.agents_selected = None;
+        self.agents_keyboard_focus = false;
+        self.child_back_area = Rect::default();
+        self.agents_auto_opened = false;
+        self.cost = None;
+        self.agent_costs.clear();
+        self.agents.clear();
+        self.agent_versions.clear();
+        self.cleaned_agent_ids.clear();
+        self.cleaned_agent_ancestors.clear();
+        self.agents_scroll = 0;
+        self.agents_viewport = 0;
+        self.agents_area = Rect::default();
+        self.press = None;
+    }
+
     /// Reset the view before ACP assigns the replacement session an ID.
     pub fn begin_session(&mut self, presentation: SessionPresentation) {
         self.session_setup = Some(SessionSetup::Loading);
@@ -3994,6 +4043,16 @@ impl App {
                 dialog.selected =
                     (dialog.selected + 1).min(self.session_choices.len().saturating_sub(1));
             }
+            KeyCode::Char('f' | 'F') if self.can_fork => {
+                if let Some(entry) = self.session_choices.get(dialog.selected) {
+                    let id = entry.id.clone();
+                    self.session_dialog = None;
+                    return Action::Fork {
+                        session_id: Some(id),
+                        prompt: None,
+                    };
+                }
+            }
             KeyCode::Char('r' | 'R') => {
                 dialog.rename = Some(SessionRename::Editing(String::new()));
             }
@@ -4706,6 +4765,17 @@ impl App {
                         prompt: prompt.map(str::to_string),
                         presentation: SessionPresentation::Conversation,
                     },
+                    Parsed::Fork { prompt } => {
+                        if !self.can_fork {
+                            self.toast("this agent does not support session forking");
+                            Action::None
+                        } else {
+                            Action::Fork {
+                                session_id: None,
+                                prompt: prompt.map(str::to_string),
+                            }
+                        }
+                    }
                     Parsed::Resume {
                         session_id: Some(session_id),
                     } => Action::Resume(session_id.to_string()),
@@ -9188,6 +9258,104 @@ mod tests {
             Action::Resume(id) if id == "older"
         ));
         assert!(app.session_dialog.is_none());
+    }
+
+    #[test]
+    fn session_dialog_forks_selected_session_only_when_supported() {
+        let mut app = app();
+        app.session_choices = ["newer", "older"]
+            .into_iter()
+            .map(|id| crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: id.into(),
+                title: Some(format!("{id} title")),
+                preview: None,
+                is_subagent: false,
+                updated_at: 0,
+            })
+            .collect();
+        app.session_dialog = Some(super::SessionDialog {
+            selected: 1,
+            rename: None,
+        });
+
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Char('f'))),
+            Action::None
+        ));
+        assert!(app.session_dialog.is_some());
+
+        app.can_fork = true;
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Char('f'))),
+            Action::Fork {
+                session_id: Some(id),
+                prompt: None,
+            } if id == "older"
+        ));
+        assert!(app.session_dialog.is_none());
+    }
+
+    #[test]
+    fn fork_slash_command_requires_capability_and_idle_state() {
+        let mut app = app();
+        app.paste("/fork try plan B");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(toast, _)| toast.contains("does not support session forking"))
+        );
+
+        app.can_fork = true;
+        app.phase = Phase::Working;
+        app.paste("/fork");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert_eq!(
+            app.toast.as_ref().map(|(toast, _)| toast.as_str()),
+            Some("commands are available only while idle")
+        );
+
+        app.phase = Phase::Idle;
+        app.editor.clear();
+        app.paste("/fork try plan B");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: None,
+                prompt: Some(prompt),
+            } if prompt == "try plan B"
+        ));
+    }
+
+    #[test]
+    fn adopt_forked_session_preserves_transcript_and_clears_ephemeral_state() {
+        let mut app = app();
+        app.start_session("source".into());
+        app.apply(Update::UserMessage {
+            id: "u1".into(),
+            text: "keep this history".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::AgentMessage {
+            id: "a1".into(),
+            text: "assistant reply".into(),
+            append: false,
+        });
+        let block_count = app.blocks.len();
+        app.adopt_forked_session("fork-1".into());
+        assert_eq!(app.session_id.as_deref(), Some("fork-1"));
+        assert_eq!(app.blocks.len(), block_count);
+        assert!(app.phase == Phase::Idle);
+        assert!(app.child_sessions.is_empty());
+        assert!(app.agents.is_empty());
     }
 
     #[test]

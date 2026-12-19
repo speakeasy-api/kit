@@ -317,7 +317,7 @@ impl Cli {
         let replayable = matches.subcommand_matches("tui").is_some_and(|tui| {
             // Global options are propagated to the subcommand by Clap.
             tui.ids().all(|id| {
-                matches!(id.as_str(), "root" | "resume" | "force")
+                matches!(id.as_str(), "root" | "resume" | "fork" | "force")
                     || tui.value_source(id.as_str()) != Some(clap::parser::ValueSource::CommandLine)
             })
         });
@@ -1273,7 +1273,7 @@ impl Command {
             let command = command
                 .arg(clap::Arg::new("remote").long("remote").value_name("URL")
                     .requires_all(["remote_credential_file", "root"])
-                    .conflicts_with_all(["resume", "force", "model", "provider", "reasoning_effort", "ultra", "persistent", "a2a"])
+                    .conflicts_with_all(["resume", "fork", "force", "model", "provider", "reasoning_effort", "ultra", "persistent", "a2a"])
                     .help("Connect to a remote Kit gateway"))
                 .arg(clap::Arg::new("remote_credential_file").long("remote-credential-file")
                     .value_name("FILE").value_parser(clap::value_parser!(PathBuf)).requires("remote"))
@@ -1327,6 +1327,16 @@ impl Command {
                     .action(clap::ArgAction::Set)
                     .num_args(0..=1)
                     .help("Resume a persisted session by ID, or open the session picker without an ID"),
+            );
+            let command = command.arg(
+                clap::Arg::new("fork")
+                    .long("fork")
+                    .value_name("SESSION_ID")
+                    .value_parser(clap::value_parser!(String))
+                    .action(clap::ArgAction::Set)
+                    .num_args(0..=1)
+                    .conflicts_with_all(["resume", "force"])
+                    .help("Fork a persisted session by ID, or open the session picker without an ID"),
             );
             command.arg(
                 clap::Arg::new("force")
@@ -1440,6 +1450,10 @@ impl Command {
                 resume: matches
                     .contains_id("resume")
                     .then(|| optional_arg(matches, "resume"))
+                    .transpose()?,
+                fork: matches
+                    .contains_id("fork")
+                    .then(|| optional_arg(matches, "fork"))
                     .transpose()?,
                 force: required_arg(matches, "force")?,
             }),
@@ -2093,6 +2107,8 @@ enum Command {
         mcp: McpArgs,
         /// Resume by ID, or open the workspace session picker without an ID.
         resume: Option<Option<String>>,
+        /// Fork by ID, or open the workspace session picker without an ID.
+        fork: Option<Option<String>>,
         /// Override the resumed session's stale lock.
         force: bool,
     },
@@ -2957,6 +2973,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             a2a,
             mcp,
             resume,
+            fork,
             force,
         } => {
             if let Some(url) = remote {
@@ -2976,13 +2993,21 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let _ = config.harnesses()?;
             let root = config.root(root);
             let mut stop = kit::tui::Stop::new()?;
-            let resume = match resume {
-                Some(None) => match kit::tui::pick_session(&root, &mut stop).await? {
-                    Some(id) => Some(id),
+            let initial_session = match (resume, fork) {
+                (Some(None), None) => match kit::tui::pick_session(&root, &mut stop).await? {
+                    Some(id) => kit::tui::InitialSession::Resume(id),
                     None => return Ok(()),
                 },
-                Some(Some(id)) => Some(id),
-                None => None,
+                (Some(Some(id)), None) => kit::tui::InitialSession::Resume(id),
+                (None, Some(None)) => match kit::tui::pick_session(&root, &mut stop).await? {
+                    Some(id) => kit::tui::InitialSession::Fork(id),
+                    None => return Ok(()),
+                },
+                (None, Some(Some(id))) => kit::tui::InitialSession::Fork(id),
+                (None, None) => kit::tui::InitialSession::New,
+                (Some(_), Some(_)) => {
+                    return Err("--resume and --fork cannot be used together".into());
+                }
             };
             let model_override = model.is_some() || provider.is_some();
             let model = config.model(model);
@@ -3009,7 +3034,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 return Ok(());
             };
             prepared?;
-            kit::tui::run_with_execution_modes(
+            kit::tui::run_with_initial_session(
                 &root,
                 &model,
                 provider,
@@ -3019,7 +3044,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 &credential_storage,
                 &telemetry_settings,
                 openrouter_api_key.as_ref().map(|(key, _)| key),
-                resume.as_deref(),
+                initial_session,
                 force,
                 voice_enabled,
                 model_override,
@@ -3263,7 +3288,50 @@ mod tests {
             .unwrap()
             .to_string();
         assert!(help.contains("--resume [<RESUME>]"));
+        assert!(help.contains("--fork [<SESSION_ID>]"));
         assert!(help.contains("session picker without an ID"));
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_fork_flag_supports_picker_and_id_and_rejects_conflicts() {
+        for (args, expected) in [
+            (vec!["kit", "tui", "--fork"], Some(None)),
+            (
+                vec!["kit", "tui", "--fork", "session-1"],
+                Some(Some("session-1".to_string())),
+            ),
+            (
+                vec!["kit", "tui", "--fork=-draft"],
+                Some(Some("-draft".to_string())),
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            assert!(cli.replayable);
+            let Command::Tui { fork, resume, .. } = cli.command else {
+                panic!("expected TUI");
+            };
+            assert_eq!(fork, expected);
+            assert!(resume.is_none());
+        }
+        for conflicting in [
+            vec!["kit", "tui", "--fork", "s1", "--resume", "s2"],
+            vec!["kit", "tui", "--fork", "s1", "--force"],
+            vec![
+                "kit",
+                "tui",
+                "--fork",
+                "s1",
+                "--remote",
+                "https://gateway.example",
+                "--remote-credential-file",
+                "/tmp/cred",
+                "--root",
+                "/tmp",
+            ],
+        ] {
+            assert!(Cli::try_parse_from(conflicting).is_err());
+        }
     }
 
     #[test]

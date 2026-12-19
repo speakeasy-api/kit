@@ -1191,26 +1191,68 @@ async fn request_failure(
     agent_client_protocol::Error::into_internal_error(std::io::Error::other(detail))
 }
 
+/// How the TUI opens its first ACP session on startup.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum InitialSession {
+    #[default]
+    New,
+    Resume(String),
+    Fork(String),
+}
+
 async fn request_initial_session(
     connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
-    resume_id: Option<&str>,
+    initial: &InitialSession,
+    can_fork: bool,
+    transition_session: &Arc<Mutex<ActiveSessionRoute>>,
     root: &Path,
 ) -> Result<(wire::SessionId, Vec<SessionConfigOption>), agent_client_protocol::Error> {
-    if let Some(resume_id) = resume_id {
-        let response = connection
-            .send_request(
-                wire::ResumeSessionRequest::new(resume_id, root.to_path_buf())
-                    .replay_from(wire::ReplayFrom::Start(wire::ReplayFromStart::new())),
-            )
-            .block_task()
-            .await?;
-        Ok((wire::SessionId::new(resume_id), response.config_options))
-    } else {
-        let response = connection
-            .send_request(wire::NewSessionRequest::new(root.to_path_buf()))
-            .block_task()
-            .await?;
-        Ok((response.session_id, response.config_options))
+    match initial {
+        InitialSession::New => {
+            let response = connection
+                .send_request(wire::NewSessionRequest::new(root.to_path_buf()))
+                .block_task()
+                .await?;
+            Ok((response.session_id, response.config_options))
+        }
+        InitialSession::Resume(resume_id) => {
+            let response = connection
+                .send_request(
+                    wire::ResumeSessionRequest::new(resume_id.clone(), root.to_path_buf())
+                        .replay_from(wire::ReplayFrom::Start(wire::ReplayFromStart::new())),
+                )
+                .block_task()
+                .await?;
+            Ok((
+                wire::SessionId::new(resume_id.clone()),
+                response.config_options,
+            ))
+        }
+        InitialSession::Fork(source_id) => {
+            if !can_fork {
+                return Err(agent_client_protocol::Error::into_internal_error(
+                    std::io::Error::other("this agent does not support session forking"),
+                ));
+            }
+            let forked = connection
+                .send_request(wire::ForkSessionRequest::new(
+                    source_id.clone(),
+                    root.to_path_buf(),
+                ))
+                .block_task()
+                .await?;
+            let fork_id = forked.session_id;
+            let persisted_id = durable_session_id(&fork_id).map_err(|error| {
+                agent_client_protocol::Error::into_internal_error(std::io::Error::other(error))
+            })?;
+            connection
+                .send_request(CloseSessionRequest::new(fork_id.clone()))
+                .block_task()
+                .await?;
+            transition_route(transition_session, persisted_id);
+            let resumed = request_resume(connection, fork_id.clone(), root.to_path_buf()).await?;
+            Ok((fork_id, resumed.config_options))
+        }
     }
 }
 
@@ -1264,6 +1306,7 @@ async fn recover_session_draft<W: std::io::Write>(
 async fn replace_session(
     connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
     session_id: &mut wire::SessionId,
+    transition_session: &Arc<Mutex<ActiveSessionRoute>>,
     root: &Path,
     model: Option<&str>,
 ) -> Result<Vec<SessionConfigOption>, agent_client_protocol::Error> {
@@ -1271,7 +1314,14 @@ async fn replace_session(
         .send_request(CloseSessionRequest::new(session_id.clone()))
         .block_task()
         .await?;
-    let (id, mut options) = request_initial_session(connection, None, root).await?;
+    let (id, mut options) = request_initial_session(
+        connection,
+        &InitialSession::New,
+        false,
+        transition_session,
+        root,
+    )
+    .await?;
     // Exit cleanup must close the replacement even if restoring defaults fails.
     *session_id = id;
     if let Some(choice) = model {
@@ -1683,6 +1733,48 @@ pub async fn run_with_execution_modes(
     stop: &mut Stop,
     execution_modes: crate::ExecutionModeOverrides,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let initial = resume
+        .map(|id| InitialSession::Resume(id.to_string()))
+        .unwrap_or(InitialSession::New);
+    run_with_initial_session(
+        root,
+        model,
+        provider,
+        reasoning_effort,
+        a2a,
+        mcp_config,
+        credential_storage,
+        telemetry,
+        openrouter_api_key,
+        initial,
+        force,
+        voice_enabled,
+        model_override,
+        stop,
+        execution_modes,
+    )
+    .await
+}
+
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub async fn run_with_initial_session(
+    root: &Path,
+    model: &str,
+    provider: crate::ProviderKind,
+    reasoning_effort: Option<crate::ReasoningEffort>,
+    a2a: Option<&str>,
+    mcp_config: Option<&Path>,
+    credential_storage: &CredentialStorage,
+    telemetry: &crate::telemetry::Settings,
+    openrouter_api_key: Option<&crate::provider::OpenRouterApiKey>,
+    initial: InitialSession,
+    force: bool,
+    voice_enabled: bool,
+    model_override: bool,
+    stop: &mut Stop,
+    execution_modes: crate::ExecutionModeOverrides,
+) -> Result<(), Box<dyn std::error::Error>> {
     run_client(
         root,
         model,
@@ -1693,7 +1785,7 @@ pub async fn run_with_execution_modes(
         credential_storage,
         telemetry,
         openrouter_api_key,
-        resume,
+        initial,
         force,
         voice_enabled,
         model_override,
@@ -1760,7 +1852,7 @@ pub async fn run_remote(
         &CredentialStorage::Memory,
         &crate::telemetry::Settings::default(),
         None,
-        None,
+        InitialSession::New,
         false,
         false,
         false,
@@ -1783,7 +1875,7 @@ async fn run_client(
     credential_storage: &CredentialStorage,
     telemetry: &crate::telemetry::Settings,
     openrouter_api_key: Option<&crate::provider::OpenRouterApiKey>,
-    resume: Option<&str>,
+    initial_session: InitialSession,
     force: bool,
     voice_enabled: bool,
     model_override: bool,
@@ -1795,17 +1887,20 @@ async fn run_client(
     // the gateway host and must never be resolved against the client filesystem.
     let is_remote = remote.is_some();
     let initial_remote_resume = remote.is_some_and(|remote| remote.session.is_some());
+    let resume_session_id = match &initial_session {
+        InitialSession::Resume(id) => Some(id.clone()),
+        InitialSession::New | InitialSession::Fork(_) => None,
+    };
     let recovery_ingress = Arc::new(Mutex::new(recovery::Ingress::for_session(
         remote
             .and_then(|remote| remote.session.clone())
-            .or_else(|| resume.map(str::to_owned)),
+            .or_else(|| resume_session_id.clone()),
     )));
     let voice_enabled = voice_enabled && !is_remote;
     let root = &client_root(root, is_remote)?;
     let credential_storage =
         credential_storage_for_launch(credential_storage, std::env::current_dir)?;
     let credential_storage = &credential_storage;
-    let resume_session_id = resume.map(str::to_string);
     // Seed routing before the handshake so an attached session's replay uses
     // its real ID even though the bridge converts NewSession into Resume.
     let persisted_session_id = resume_session_id
@@ -1970,7 +2065,7 @@ async fn run_client(
             let model = model.clone();
             let a2a = a2a.clone();
             let auth_invocation = auth_invocation.clone();
-            let resume_session_id = resume_session_id.clone();
+            let initial_session = initial_session.clone();
             agent_client_protocol::Client
         .v2()
         .on_receive_request(
@@ -2056,11 +2151,18 @@ async fn run_client(
                 .and_then(|prompt| prompt.delivery.as_ref());
             let can_steer = delivery.is_some_and(|modes| modes.steer.is_some());
             let can_queue = delivery.is_some_and(|modes| modes.queue.is_some());
+            let can_fork = initialized
+                .capabilities
+                .session
+                .as_ref()
+                .is_some_and(|session| session.fork.is_some());
 
             let initial = match bounded_cancellable_request(
                 request_initial_session(
                     &connection,
-                    resume_session_id.as_deref(),
+                    &initial_session,
+                    can_fork,
+                    &transition_session,
                     &root,
                 ),
                 &mut exit_rx,
@@ -2107,6 +2209,7 @@ async fn run_client(
             app.voice_enabled = voice_enabled;
             app.can_steer = can_steer;
             app.can_queue = can_queue;
+            app.can_fork = can_fork;
             app.auth_methods = auth_methods;
             // TerminalSession restores modes if spawning the reader fails.
             let mut events = input::Events::new().map_err(agent_client_protocol::Error::into_internal_error)?;
@@ -2221,7 +2324,9 @@ async fn run_client(
                                             let requested = bounded_cancellable_request(
                                                 request_initial_session(
                                                     &connection,
-                                                    resume_session_id.as_deref(),
+                                                    &initial_session,
+                                                    can_fork,
+                                                    &transition_session,
                                                     &root,
                                                 ),
                                                 &mut exit_rx,
@@ -2327,6 +2432,9 @@ async fn run_client(
                 active.id = active_session_id.clone();
             }
             app.start_session(active_session_id.clone());
+            if let InitialSession::Fork(source_id) = &initial_session {
+                app.toast(format!("forked session {source_id} → {active_session_id}"));
+            }
             reports.resume(&app);
             if is_remote {
                 recovery_ingress.lock().map_err(|_| agent_client_protocol::Error::internal_error().data("recovery admission poisoned"))?.confirm_session(&active_session_id);
@@ -2561,7 +2669,7 @@ async fn run_client(
                                     app.toast("Gateway reconnecting; mutations disabled. Previous acceptance may be unknown.");
                                 }
                                 Action::Usage(_) | Action::Voice(_) | Action::Login(_)
-                                | Action::New { .. } | Action::ListSessions | Action::RenameSession { .. }
+                                | Action::New { .. } | Action::Fork { .. } | Action::ListSessions | Action::RenameSession { .. }
                                 | Action::Resume(_) if is_remote => {
                                     app.note("This action is unavailable in a remote attachment. Use kit gateway list, then restart kit tui with --remote-session to switch; omit --remote-session to create. Configure provider authentication on the gateway host.");
                                 }
@@ -2666,7 +2774,7 @@ async fn run_client(
                                     let config_options = {
                                         let model = saved_model_default.as_ref().map(|choice| choice.id.as_str());
                                         let mut replacement = pin!(replace_session(
-                                            &connection, &mut session_id, &root, model,
+                                            &connection, &mut session_id, &transition_session, &root, model,
                                         ));
                                         loop {
                                             let edited = {
@@ -2722,6 +2830,179 @@ async fn run_client(
                                         } else {
                                             app.paste(&text);
                                             app.note("Could not submit the first prompt; it remains in the composer.");
+                                        }
+                                    }
+                                }
+                                Action::Fork {
+                                    session_id: requested_target,
+                                    prompt: first_prompt,
+                                } => {
+                                    voice.stop();
+                                    voice.notify_state(&connection, &session_id);
+                                    let current_persisted_id = match durable_session_id(&session_id) {
+                                        Ok(id) => id,
+                                        Err(error) => {
+                                            if let Some(text) = first_prompt {
+                                                app.paste(&text);
+                                            }
+                                            app.note(format!("could not fork session: {error}"));
+                                            continue;
+                                        }
+                                    };
+                                    let target_id = requested_target
+                                        .unwrap_or_else(|| current_persisted_id.clone());
+                                    if let Err(error) = crate::session::validate_id(&target_id) {
+                                        if let Some(text) = first_prompt {
+                                            app.paste(&text);
+                                        }
+                                        app.note(format!("invalid session id: {error}"));
+                                        continue;
+                                    }
+                                    let forking_active = target_id == current_persisted_id;
+                                    let fork_request = wire::ForkSessionRequest::new(
+                                        wire::SessionId::new(target_id.clone()),
+                                        root.clone(),
+                                    );
+                                    let forked = match connection
+                                        .send_request(fork_request)
+                                        .block_task()
+                                        .await
+                                    {
+                                        Ok(response) => response,
+                                        Err(error) => {
+                                            if let Some(text) = first_prompt {
+                                                app.paste(&text);
+                                            }
+                                            app.note(format!(
+                                                "could not fork session {target_id}: {}",
+                                                error_detail(&error)
+                                            ));
+                                            continue;
+                                        }
+                                    };
+                                    let new_persisted_id = match durable_session_id(&forked.session_id) {
+                                        Ok(id) => id,
+                                        Err(error) => {
+                                            let _ = connection
+                                                .send_request(CloseSessionRequest::new(forked.session_id))
+                                                .block_task()
+                                                .await;
+                                            if let Some(text) = first_prompt {
+                                                app.paste(&text);
+                                            }
+                                            app.note(format!("could not fork session: {error}"));
+                                            continue;
+                                        }
+                                    };
+                                    if forking_active {
+                                        let previous_session_id = session_id.clone();
+                                        session_id = forked.session_id;
+                                        transition_route(&transition_session, new_persisted_id.clone());
+                                        let close_warning = connection
+                                            .send_request(CloseSessionRequest::new(previous_session_id))
+                                            .block_task()
+                                            .await
+                                            .err()
+                                            .map(|error| error.message);
+                                        app.adopt_forked_session(new_persisted_id.clone());
+                                        reports.resume(&app);
+                                        refresh_config_state(&mut app, Some(&forked.config_options));
+                                        if let Some(warning) = close_warning {
+                                            app.note(format!(
+                                                "forked session {current_persisted_id} → {new_persisted_id} (warning: could not close previous session: {warning})"
+                                            ));
+                                        } else {
+                                            app.note(format!(
+                                                "forked session {current_persisted_id} → {new_persisted_id}"
+                                            ));
+                                        }
+                                        if let Some(text) = first_prompt {
+                                            let generation = transition_session.lock().ok().map(|route| route.generation);
+                                            if let Some(generation) = generation {
+                                                let blocks = vec![ContentBlock::Text(wire::TextContent::new(text.clone()))];
+                                                let prompt = SubmittedPrompt { text, attachments: Vec::new() };
+                                                submit_prompt(
+                                                    &mut app, &connection, generation, &updates_tx, prompt,
+                                                    wire::PromptRequest::new(session_id.clone(), blocks),
+                                                );
+                                            } else {
+                                                app.paste(&text);
+                                                app.note("Could not submit the first prompt; it remains in the composer.");
+                                            }
+                                        }
+                                    } else {
+                                        // Forking a saved non-active session requires replaying its history.
+                                        // Close the newly attached fork first while the current session is still untouched.
+                                        if let Err(error) = connection
+                                            .send_request(CloseSessionRequest::new(forked.session_id.clone()))
+                                            .block_task()
+                                            .await
+                                        {
+                                            app.note(format!(
+                                                "forked session {target_id} → {new_persisted_id}, but could not prepare replay: {}",
+                                                error.message
+                                            ));
+                                            continue;
+                                        }
+                                        let previous_session_id = session_id.clone();
+                                        if let Err(error) = connection
+                                            .send_request(CloseSessionRequest::new(previous_session_id.clone()))
+                                            .block_task()
+                                            .await
+                                        {
+                                            app.note(format!(
+                                                "forked session {target_id} → {new_persisted_id}, but could not close the current session: {}",
+                                                error.message
+                                            ));
+                                            continue;
+                                        }
+                                        session_id = forked.session_id;
+                                        transition_route(&transition_session, new_persisted_id.clone());
+                                        images.clear();
+                                        app.start_session(new_persisted_id.clone());
+                                        match request_resume(&connection, session_id.clone(), root.clone()).await {
+                                            Ok(response) => {
+                                                reports.resume(&app);
+                                                refresh_config_state(&mut app, Some(&response.config_options));
+                                                app.toast(format!(
+                                                    "forked session {target_id} → {new_persisted_id}"
+                                                ));
+                                            }
+                                            Err(error) => {
+                                                session_id = previous_session_id;
+                                                transition_route(
+                                                    &transition_session,
+                                                    current_persisted_id.clone(),
+                                                );
+                                                images.clear();
+                                                app.start_session(current_persisted_id);
+                                                let restored = request_resume(
+                                                    &connection,
+                                                    session_id.clone(),
+                                                    root.clone(),
+                                                )
+                                                .await;
+                                                match restored {
+                                                    Ok(response) => {
+                                                        refresh_config_state(
+                                                            &mut app,
+                                                            Some(&response.config_options),
+                                                        );
+                                                        app.note(format!(
+                                                            "forked session {target_id} → {new_persisted_id}, but could not open it: {}",
+                                                            error.message
+                                                        ));
+                                                    }
+                                                    Err(restore_error) => {
+                                                        return Err(agent_client_protocol::Error::into_internal_error(
+                                                            std::io::Error::other(format!(
+                                                                "could not open forked session {new_persisted_id}: {}; could not restore the previous session: {}",
+                                                                error.message, restore_error.message
+                                                            )),
+                                                        ));
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -3723,6 +4004,7 @@ fn recovery_mutation(action: &Action) -> bool {
             | Action::DetachCompose(_)
             | Action::CancelBackground(_)
             | Action::New { .. }
+            | Action::Fork { .. }
             | Action::Resume(_)
             | Action::RenameSession { .. }
             | Action::Login(_)
@@ -8546,9 +8828,14 @@ a = [still text]
                     .block_task()
                     .await?;
                 let mut current = active_session.session_id.clone();
+                let route = Arc::new(Mutex::new(ActiveSessionRoute {
+                    id: current.to_string(),
+                    generation: 0,
+                }));
                 let result = super::replace_session(
                     &connection,
                     &mut current,
+                    &route,
                     &workspace,
                     Some("openrouter:missing"),
                 )
@@ -8565,6 +8852,146 @@ a = [still text]
             .unwrap();
         server.abort();
         let _ = server.await;
+    }
+
+    #[tokio::test]
+    async fn initial_fork_replays_persisted_session_and_routes_updates() {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = root.path().canonicalize().unwrap();
+        let source_id = crate::session::new_id();
+        {
+            let _opened = crate::session::open(
+                &workspace,
+                &source_id,
+                false,
+                false,
+                vec![
+                    agentkit_core::Item::text(agentkit_core::ItemKind::User, "hello from source"),
+                    agentkit_core::Item::text(
+                        agentkit_core::ItemKind::Assistant,
+                        "reply from source",
+                    ),
+                ],
+            )
+            .unwrap();
+        }
+        let credentials = crate::credentials::CredentialStorage::Memory;
+        crate::provider::store_openrouter_test_credentials(&credentials);
+        let runtime = crate::runtime::Runtime::new_with_provider_credentials_and_effort(
+            &workspace,
+            "same-model",
+            crate::ProviderKind::OpenRouter,
+            credentials,
+            None,
+        )
+        .unwrap();
+        let registry = crate::protocols::acp::SessionRegistry::new();
+        let agent = crate::protocols::acp::v2::component(runtime, registry);
+        let (client_transport, agent_transport) = Channel::duplex();
+        let server = tokio::spawn(async move { agent.connect_to(agent_transport).await });
+
+        let route = Arc::new(Mutex::new(ActiveSessionRoute {
+            id: "placeholder".into(),
+            generation: 0,
+        }));
+        let notification_route = Arc::clone(&route);
+        let client_route = Arc::clone(&route);
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedUpdate>();
+        let notifications = updates_tx.clone();
+        let workspace_for_client = workspace.clone();
+        let source_for_client = source_id.clone();
+
+        let forked_id = agent_client_protocol::Client
+            .v2()
+            .on_receive_notification(
+                async move |notification: UpdateSessionNotification, _cx| {
+                    let current = notification_route.lock().ok().map(|route| route.clone());
+                    for update in current.as_ref().map_or_else(Vec::new, |route| {
+                        super::subagent_sessions::translate(notification, &route.id)
+                    }) {
+                        let _ = notifications.send(QueuedUpdate::for_session(
+                            current.as_ref().map_or(0, |route| route.generation),
+                            update,
+                        ));
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_transport, async move |connection| {
+                let initialized = connection
+                    .send_request(wire::InitializeRequest::new(
+                        ProtocolVersion::V2,
+                        wire::Implementation::new("test", "0"),
+                    ))
+                    .block_task()
+                    .await?;
+                let can_fork = initialized
+                    .capabilities
+                    .session
+                    .as_ref()
+                    .is_some_and(|session| session.fork.is_some());
+                assert!(can_fork);
+
+                // Capability check fails closed when agent does not advertise fork.
+                let denied = super::request_initial_session(
+                    &connection,
+                    &super::InitialSession::Fork(source_for_client.clone()),
+                    false,
+                    &client_route,
+                    &workspace_for_client,
+                )
+                .await;
+                assert!(denied.is_err());
+
+                let (fork_id, _options) = super::request_initial_session(
+                    &connection,
+                    &super::InitialSession::Fork(source_for_client.clone()),
+                    can_fork,
+                    &client_route,
+                    &workspace_for_client,
+                )
+                .await?;
+                assert_ne!(fork_id.to_string(), source_for_client);
+                let active = client_route.lock().unwrap().clone();
+                assert_eq!(active.id, fork_id.to_string());
+                assert_eq!(active.generation, 1);
+
+                connection
+                    .send_request(wire::CloseSessionRequest::new(fork_id.clone()))
+                    .block_task()
+                    .await?;
+                Ok::<_, agent_client_protocol::Error>(fork_id.to_string())
+            })
+            .await
+            .unwrap();
+        server.abort();
+        let _ = server.await;
+
+        let mut app = App::new(
+            workspace.clone(),
+            "openrouter".into(),
+            "same-model".into(),
+            String::new(),
+        );
+        app.start_session(forked_id.clone());
+        while let Ok(queued) = updates_rx.try_recv() {
+            if let Some(update) = accept_queued_update(&route, queued) {
+                app.apply(update);
+            }
+        }
+        assert!(app.blocks.iter().any(|block| matches!(
+            block,
+            super::app::Block::User(message) if message.text.contains("hello from source")
+        )));
+        assert!(app.blocks.iter().any(|block| matches!(
+            block,
+            super::app::Block::Agent(text) if text.contains("reply from source")
+        )));
+
+        // Cleanup durable transcripts created in default session directory.
+        let _ = crate::session::delete(&workspace, &source_id);
+        let _ = crate::session::delete(&workspace, &forked_id);
     }
 
     #[test]

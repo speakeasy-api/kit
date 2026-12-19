@@ -670,6 +670,7 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
         Some(SessionRename::Editing(_)) => "enter save · esc cancel",
         Some(SessionRename::ConfirmClear) => "enter clear name · esc cancel",
         Some(SessionRename::Saving) => "saving…",
+        None if app.can_fork => "↑/↓ select · enter resume · f fork · r rename · esc close",
         None => "↑/↓ select · enter resume · r rename · esc close",
     };
     frame.render_widget(
@@ -5479,6 +5480,13 @@ mod tests {
         assert!(browsing.contains("Preview remains available"), "{browsing}");
 
         assert!(browsing.contains("r rename"), "{browsing}");
+        assert!(!browsing.contains("f fork"), "{browsing}");
+
+        app.can_fork = true;
+        let forkable = render(&mut app, 88, 10);
+        assert!(forkable.contains("f fork"), "{forkable}");
+        app.can_fork = false;
+
         let tiny_browsing = render(&mut app, 40, 3);
         assert!(tiny_browsing.contains("s-abc123"), "{tiny_browsing}");
 

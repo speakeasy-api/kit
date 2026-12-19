@@ -10,14 +10,16 @@ Start an interactive session at a project root with the installed binary:
 kit tui --root /path/to/project
 ```
 
-Open the session picker at startup, or resume a known ID directly:
+Open the session picker at startup, or resume or fork a known ID directly:
 
 ```sh
 kit tui --root /path/to/project --resume
 kit tui --root /path/to/project --resume <session-id>
+kit tui --root /path/to/project --fork
+kit tui --root /path/to/project --fork <session-id>
 ```
 
-Without an ID, `--resume` opens the same workspace-scoped, newest-first picker as `/sessions`, with the same session names, selection, and inline rename interactions. It resolves `--root` and configured root defaults just like normal startup. No new persisted session is created to display the picker; a session is resumed only after selection. Plain `kit tui` still starts normally.
+Without an ID, `--resume` and `--fork` open the same workspace-scoped, newest-first picker as `/sessions`, with the same session names, selection, and inline rename interactions. `--fork` creates a new independent session from the selected conversation's saved history, leaving the original session intact; it cannot be combined with `--resume`, `--force`, or `--remote`. It resolves `--root` and configured root defaults just like normal startup. No new persisted session is created to display the picker; a session is opened only after selection. Plain `kit tui` still starts normally.
 
 At the top-level picker, `Esc` or `Ctrl+C` cancels startup and exits successfully without creating or resuming a session; `Esc` during inline rename only cancels the rename. An empty catalog reports that the workspace has no resumable sessions and exits successfully. Catalog read failures report an actionable error and exit unsuccessfully. If the selected session disappears, becomes invalid, or is locked before resume, Kit reports the resume error rather than starting a new session.
 
@@ -180,12 +182,14 @@ Wide terminals show the roster beside the transcript. Narrow terminals show a co
 
 ## Manage sessions and compact from the TUI
 
-The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/pursue`, `/usage`, and `/agents` as exact local slash-command tokens. It also discovers agent commands through ACP and highlights them without interpreting them locally:
+The TUI handles `/new`, `/clear`, `/fork`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/pursue`, `/usage`, and `/agents` as exact local slash-command tokens. It also discovers agent commands through ACP and highlights them without interpreting them locally:
 
 ```text
 /clear
 /new
 /new Start by reviewing the tests
+/fork
+/fork Try an alternative implementation
 /resume <session-id>
 /sessions
 /close
@@ -205,7 +209,7 @@ The TUI handles `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/
 
 `/usage [provider]` displays provider usage and quota as local informational output, using the credential storage and OpenRouter key resolved when this TUI launched. It does not send a model prompt or query a remote agent’s credentials. The check runs in the background, so input and model updates remain responsive. It is available while idle or during a turn; repeated requests are ignored while a check is in progress. Omit the provider to check authenticated supported providers. See [provider usage](getting-started-and-configuration.md#provider-usage).
 
-The other commands listed above are available only while the session is idle. `/agents` toggles the agent roster without starting a model turn. `/clear` clears conversation context by starting a fresh persisted session rather than compacting the old conversation. It keeps the active-session layout with an empty transcript, without returning to the welcome screen. `/new` also starts a fresh persisted session, but returns to the welcome screen when no first prompt is supplied. Both commands close the current session and clear the visible transcript without deleting or altering the previous session, which remains resumable by its ID. Text following `/new` or `/clear` becomes the new session's first prompt. `/resume <session-id>` closes the current session, resumes the requested durable session, and replays its transcript; selecting the already-active ID is a no-op. `/sessions` opens a visible newest-first selector for the same workspace. Up and Down move, Enter uses the existing resume flow, `R` opens an inline rename field, and Esc cancels renaming or closes the dialog. Submit an empty rename and confirm to clear the custom name. After a save, the picker remains open on the selected session and refreshes its displayed name. `/close` closes the current session and exits the TUI.
+The other commands listed above are available only while the session is idle. `/agents` toggles the agent roster without starting a model turn. `/clear` clears conversation context by starting a fresh persisted session rather than compacting the old conversation. It keeps the active-session layout with an empty transcript, without returning to the welcome screen. `/new` also starts a fresh persisted session, but returns to the welcome screen when no first prompt is supplied. Both commands close the current session and clear the visible transcript without deleting or altering the previous session, which remains resumable by its ID. Text following `/new` or `/clear` becomes the new session's first prompt. `/fork` creates a new independent session containing the current conversation's settled history, switches to the fork, and preserves the original session intact; text following `/fork` is submitted as the next prompt on the forked session. Forking requires settled background work and active subagents, and changes conversation context only (files and external effects are not rolled back). `/resume <session-id>` closes the current session, resumes the requested durable session, and replays its transcript; selecting the already-active ID is a no-op. `/sessions` opens a visible newest-first selector for the same workspace. Up and Down move, Enter uses the existing resume flow, `F` forks the selected session into a new independent session and opens it, `R` opens an inline rename field, and Esc cancels renaming or closes the dialog. Submit an empty rename and confirm to clear the custom name. After a save, the picker remains open on the selected session and refreshes its displayed name. `/close` closes the current session and exits the TUI.
 
 Use `/pursue` while idle to keep working on the current conversation’s goal. To give Kit a specific goal, type it after the command. Both forms enable Persistent mode and start work in the current session. The mode stays on for later prompts. Cancel to interrupt the current run, then use `/persistent off` to stop automatic follow-ups on future prompts.
 
