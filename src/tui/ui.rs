@@ -1827,6 +1827,7 @@ fn refresh_transcript_cache_pass(
                 rows,
                 images: cached_images,
                 stable_prefix_len: 0,
+                prefix_valid: true,
                 prefix_rows: 0,
                 prefix_lines: 0,
                 prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
@@ -1883,7 +1884,8 @@ fn incremental_agent_rows(
 ) -> CachedTranscriptBlock {
     let mut cached = previous
         .filter(|cached| {
-            cached.stable_prefix_len <= text.len()
+            cached.prefix_valid
+                && cached.stable_prefix_len <= text.len()
                 && text.is_char_boundary(cached.stable_prefix_len)
         })
         .unwrap_or_else(|| CachedTranscriptBlock {
@@ -1891,6 +1893,7 @@ fn incremental_agent_rows(
             rows: Vec::new(),
             images: Vec::new(),
             stable_prefix_len: 0,
+            prefix_valid: true,
             prefix_rows: 0,
             prefix_lines: 0,
             prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
@@ -8448,6 +8451,36 @@ mod tests {
                     "session"
                 )
                 .is_empty()
+            );
+        }
+
+        #[test]
+        fn replacement_reflow_clears_stale_transcript_selection() {
+            let mut app = app();
+            app.apply(Update::AgentMessage {
+                id: "m1".into(),
+                text: "short first\n".into(),
+                append: false,
+            });
+            app.apply(Update::AgentMessage {
+                id: "m2".into(),
+                text: "second message".into(),
+                append: false,
+            });
+            refresh_transcript_cache_with_images(&mut app, &mut ImageRuntime::disabled(), 40);
+            app.selection = Some(crate::tui::app::Selection {
+                anchor: (2, 0),
+                head: (2, 5),
+            });
+            app.apply(Update::AgentMessage {
+                id: "m1".into(),
+                text: "replaced line one\nreplaced line two\nreplaced line three\n".into(),
+                append: false,
+            });
+            refresh_transcript_cache_with_images(&mut app, &mut ImageRuntime::disabled(), 40);
+            assert!(
+                app.selection.is_none(),
+                "reflowing replacement above a selection must clear stale coordinates"
             );
         }
     }

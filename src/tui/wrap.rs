@@ -186,7 +186,6 @@ fn wrap_linked_line(line: &LinkedLine, width: usize) -> Vec<(Vec<LinkedSpan>, St
                     url,
                     is_gutter,
                     preserve_gutter && lines.is_empty(),
-                    width,
                 );
                 return;
             }
@@ -251,8 +250,24 @@ fn wrap_linked_line(line: &LinkedLine, width: usize) -> Vec<(Vec<LinkedSpan>, St
     lines
 }
 
+fn is_printable_ascii(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte)
+}
+
+fn can_coalesce_boundary(left: &str, right: &str) -> bool {
+    left.as_bytes()
+        .last()
+        .copied()
+        .is_some_and(is_printable_ascii)
+        && right
+            .as_bytes()
+            .first()
+            .copied()
+            .is_some_and(is_printable_ascii)
+}
+
 fn display_width(text: &str) -> usize {
-    if text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+    if text.bytes().all(is_printable_ascii) {
         text.len()
     } else {
         UnicodeWidthStr::width(text)
@@ -266,7 +281,6 @@ fn push_linked_chunk(
     url: Option<&str>,
     is_gutter: bool,
     keep_first_gutter: bool,
-    row_width: usize,
 ) {
     let block_coalesce = is_gutter || (keep_first_gutter && spans.len() == 1);
     if !block_coalesce
@@ -274,18 +288,12 @@ fn push_linked_chunk(
         && last.span.style == style
         && last.url.as_deref() == url
         && !last.image_end
+        && can_coalesce_boundary(last.span.content.as_ref(), chunk)
     {
         last.span.content.to_mut().push_str(chunk);
     } else {
-        let cap = if is_gutter {
-            chunk.len()
-        } else {
-            chunk.len().max(row_width.min(128))
-        };
-        let mut content = String::with_capacity(cap);
-        content.push_str(chunk);
         spans.push(LinkedSpan {
-            span: Span::styled(content, style),
+            span: Span::styled(chunk.to_owned(), style),
             url: url.map(str::to_owned),
             image_end: false,
         });
@@ -306,6 +314,7 @@ fn push_linked_owned(
         && last.span.style == style
         && last.url.as_deref() == url
         && !last.image_end
+        && can_coalesce_boundary(last.span.content.as_ref(), &chunk)
     {
         last.span.content.to_mut().push_str(&chunk);
     } else {
@@ -628,5 +637,31 @@ mod tests {
         ] {
             assert_eq!(super::display_width(sample), UnicodeWidthStr::width(sample));
         }
+    }
+
+    #[test]
+    fn preserves_unicode_span_boundaries_that_would_change_width_when_merged() {
+        use unicode_width::UnicodeWidthStr;
+        let line = LinkedLine::plain(Line::from(vec![
+            Span::raw("\u{2764}"),
+            Span::raw("\u{fe0f}"),
+            Span::raw(" abcd tail"),
+        ]));
+        let rows = wrap_linked_tagged(&[(line, ())], 6);
+        let first_width: usize = rows[0]
+            .0
+            .spans
+            .iter()
+            .map(|span| UnicodeWidthStr::width(span.content.as_ref()))
+            .sum();
+        assert_eq!(first_width, 6);
+        assert!(rows[0].0.spans.len() >= 2);
+        let joined_first: String = rows[0]
+            .0
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(joined_first, "\u{2764}\u{fe0f} abcd");
     }
 }

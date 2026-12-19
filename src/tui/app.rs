@@ -816,8 +816,10 @@ pub(super) struct CachedTranscriptBlock {
     pub rows: Vec<CachedTranscriptRow>,
     pub images: Vec<CachedTranscriptImage>,
     /// Byte length of the frozen prefix inside the block's text; replacements
-    /// invalidate the cache slot so append-only streaming needs no duplicate copy.
+    /// clear `prefix_valid` so append-only streaming needs no duplicate copy
+    /// while preserving `rows.len()` for reflow interaction clearing.
     pub stable_prefix_len: usize,
+    pub prefix_valid: bool,
     pub prefix_rows: usize,
     pub prefix_lines: usize,
     pub prefix_syntax_budget: usize,
@@ -2009,8 +2011,8 @@ impl App {
         };
         if let Some(index) = existing {
             self.blocks[index] = block;
-            if !append && let Some(slot) = self.transcript_cache.get_mut(index) {
-                *slot = None;
+            if !append && let Some(Some(cached)) = self.transcript_cache.get_mut(index) {
+                cached.prefix_valid = false;
             }
             self.mark_block_dirty(index);
         } else {
@@ -2169,8 +2171,8 @@ impl App {
                             self.latest_agent_source = text.clone();
                         }
                         *existing = text.clone();
-                        if let Some(slot) = self.transcript_cache.get_mut(index) {
-                            *slot = None;
+                        if let Some(Some(cached)) = self.transcript_cache.get_mut(index) {
+                            cached.prefix_valid = false;
                         }
                     }
                     changed = true;

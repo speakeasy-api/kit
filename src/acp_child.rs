@@ -1611,13 +1611,19 @@ async fn run(
                 let session_id: SessionId = <SessionId as serde::Deserialize>::deserialize(&message.params["sessionId"])?;
                 let mut params = message.params;
                 protocol::normalize_config_options(&mut params["update"]);
-                if params["update"]["sessionUpdate"].as_str() == Some("config_option_update")
-                    && let Ok(notification) = <SessionNotification as serde::Deserialize>::deserialize(&params)
-                    && let SessionUpdate::ConfigOptionUpdate(update) = &notification.update
+                let is_config_update =
+                    params["update"]["sessionUpdate"].as_str() == Some("config_option_update");
+                if is_config_update
+                    && let Ok(notification) =
+                        <SessionNotification as serde::Deserialize>::deserialize(&params)
+                    && let SessionUpdate::ConfigOptionUpdate(update) = notification.update
                 {
-                    notification_snapshots.set(notification.session_id.clone(), update.config_options.clone())?;
+                    notification_snapshots.set(notification.session_id, update.config_options)?;
                 }
                 notification_stream_routes.forward(&session_id.to_string(), params["update"].clone());
+                if is_config_update {
+                    return Ok(());
+                }
                 let state = protocol::foreground(&params)?;
                 let repeated_idle = if let Some(state) = &state {
                     notification_snapshots.repeated_idle(&session_id, state)?

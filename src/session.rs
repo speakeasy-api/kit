@@ -767,7 +767,16 @@ fn resolve_delete_workspace_in(
     for root in roots {
         let scoped = transcript_path(&workspace_storage_directory(directory, &root), session_id);
         let marker = orphaned.remove(&scoped);
-        if select_authority_with(filesystem, directory, &root, session_id, false, false)?.is_some()
+        if select_authority_with(
+            filesystem,
+            directory,
+            &root,
+            session_id,
+            false,
+            false,
+            HistoricalCapture::None,
+        )?
+        .is_some()
             || marker
         {
             found.push(root);
@@ -849,8 +858,15 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
             &unique[0].with_extension("creating"),
         )
     };
-    let Some(authority) =
-        select_authority_with(filesystem, directory, &root, session_id, false, false)?
+    let Some(authority) = select_authority_with(
+        filesystem,
+        directory,
+        &root,
+        session_id,
+        false,
+        false,
+        HistoricalCapture::None,
+    )?
     else {
         // Recovery above drained queued transcript operations. Recheck under
         // the scoped writer lease before completing a marker-only deletion.
@@ -1000,7 +1016,15 @@ pub(crate) fn fork_snapshot(root: &Path, id: &str) -> Result<Option<ForkSnapshot
         Ok(())
     };
     check_publication()?;
-    let Some(mut source) = select_authority_with(filesystem, &directory, &root, id, false, true)?
+    let Some(mut source) = select_authority_with(
+        filesystem,
+        &directory,
+        &root,
+        id,
+        false,
+        true,
+        HistoricalCapture::None,
+    )?
     else {
         return Ok(None);
     };
@@ -1339,6 +1363,11 @@ fn open_with_initial_timestamps_in(
                 session_id,
                 true,
                 false,
+                if resume {
+                    HistoricalCapture::Catalog
+                } else {
+                    HistoricalCapture::None
+                },
             )?;
             if authority.as_ref().is_none_or(|authority| {
                 authority.legacy_histories.iter().all(|path| {
@@ -1436,7 +1465,21 @@ fn open_with_initial_timestamps_in(
             &lock,
             &sources,
         )?;
-        let authority = select_authority(directory, &workspace_root, session_id)?;
+        let authority = select_authority_with(
+            fs::best_effort_global(),
+            directory,
+            &workspace_root,
+            session_id,
+            true,
+            false,
+            if resume {
+                HistoricalCapture::Migration {
+                    only_if_unbound: false,
+                }
+            } else {
+                HistoricalCapture::None
+            },
+        )?;
         // A legacy creator can publish a history while sources are discovered.
         // Never use a newly discovered mutable history without its real lock.
         let all_locked = authority.as_ref().is_none_or(|authority| {
@@ -1481,7 +1524,7 @@ fn open_with_initial_timestamps_in(
                 authority.workspace_root,
             ));
         } else {
-            let title_seed = authority.historical.title_seed.clone().or_else(|| {
+            let title_seed = authority.historical.title_seed.or_else(|| {
                 first_user_item_index(&authority.items)
                     .map(|index| authority.items[..=index].to_vec())
             });
@@ -2750,28 +2793,102 @@ struct HistorySelection {
     forked_from_incarnation: Option<String>,
 }
 
+/// Controls how much pre-compaction state `read_record_lines` summarizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HistoricalCapture {
+    /// Do not summarize superseded pre-compaction states.
+    None,
+    /// Summarize catalog metadata (`is_subagent`, bounded `title`, latest
+    /// `acp.additional_directories`) without retaining pre-compaction items.
+    Catalog,
+    /// Summarize `Catalog` metadata plus `title_seed` for legacy migration.
+    /// When `only_if_unbound` is true, skip `title_seed` once a record binds
+    /// the transcript to a workspace root.
+    Migration { only_if_unbound: bool },
+}
+
+impl HistoricalCapture {
+    fn for_scoped(self) -> Self {
+        match self {
+            Self::Migration { .. } => Self::Migration {
+                only_if_unbound: true,
+            },
+            other => other,
+        }
+    }
+
+    fn capture_title_seed(self, has_workspace_root: bool) -> bool {
+        match self {
+            Self::Migration { only_if_unbound } => !only_if_unbound || !has_workspace_root,
+            Self::None | Self::Catalog => false,
+        }
+    }
+}
+
 /// Streaming summary of pre-compaction transcript states so multi-compaction
 /// session reads do not retain every superseded `Vec<Item>` in memory.
 #[derive(Default)]
 struct HistoricalSummary {
     is_subagent: bool,
-    first_user_text: Option<String>,
+    title: Option<String>,
     title_seed: Option<Vec<Item>>,
     latest_additional_directories: Option<serde_json::Value>,
 }
 
 impl HistoricalSummary {
-    fn observe(&mut self, items: &[Item]) {
+    fn observe_owned(
+        &mut self,
+        mut items: Vec<Item>,
+        capture: HistoricalCapture,
+        has_workspace_root: bool,
+    ) {
+        if capture == HistoricalCapture::None {
+            return;
+        }
         if !self.is_subagent && items.iter().any(is_subagent_item) {
             self.is_subagent = true;
         }
-        if self.first_user_text.is_none() {
-            self.first_user_text = first_user_text(items).map(str::to_owned);
+        if self.title.is_none() {
+            self.title = first_user_text(&items).and_then(catalog_title);
         }
-        if self.title_seed.is_none()
-            && let Some(index) = first_user_item_index(items)
+        if capture.capture_title_seed(has_workspace_root) {
+            if let Some(value) = items
+                .iter()
+                .rev()
+                .find_map(|item| item.metadata.get("acp.additional_directories"))
+            {
+                self.latest_additional_directories = Some(value.clone());
+            }
+            if self.title_seed.is_none()
+                && let Some(index) = first_user_item_index(&items)
+            {
+                items.truncate(index + 1);
+                items.shrink_to_fit();
+                self.title_seed = Some(items);
+            }
+        } else if let Some(value) = items
+            .iter_mut()
+            .rev()
+            .find_map(|item| item.metadata.remove("acp.additional_directories"))
         {
-            self.title_seed = Some(items[..=index].to_vec());
+            self.latest_additional_directories = Some(value);
+        }
+    }
+
+    fn observe_slice(
+        &mut self,
+        items: &[Item],
+        capture: HistoricalCapture,
+        has_workspace_root: bool,
+    ) {
+        if capture == HistoricalCapture::None {
+            return;
+        }
+        if !self.is_subagent && items.iter().any(is_subagent_item) {
+            self.is_subagent = true;
+        }
+        if self.title.is_none() {
+            self.title = first_user_text(items).and_then(catalog_title);
         }
         if let Some(value) = items
             .iter()
@@ -2779,6 +2896,12 @@ impl HistoricalSummary {
             .find_map(|item| item.metadata.get("acp.additional_directories"))
         {
             self.latest_additional_directories = Some(value.clone());
+        }
+        if capture.capture_title_seed(has_workspace_root)
+            && self.title_seed.is_none()
+            && let Some(index) = first_user_item_index(items)
+        {
+            self.title_seed = Some(items[..=index].to_vec());
         }
     }
 }
@@ -2841,7 +2964,8 @@ fn read_records_direct_in(
         .map(|(index, line)| {
             line.map_err(|error| format!("could not read transcript line {}: {error}", index + 1))
         });
-    read_record_lines(path, session_id, lines, false).map(|(_, transcript)| transcript)
+    read_record_lines(path, session_id, lines, false, HistoricalCapture::None)
+        .map(|(_, transcript)| transcript)
 }
 
 #[cfg(test)]
@@ -2850,7 +2974,8 @@ fn read_records_bytes(
     session_id: &str,
     bytes: &[u8],
 ) -> Result<StoredTranscript, String> {
-    read_records_bytes_with_options(path, session_id, bytes, true).map(|(_, transcript)| transcript)
+    read_records_bytes_with_options(path, session_id, bytes, true, HistoricalCapture::Catalog)
+        .map(|(_, transcript)| transcript)
 }
 
 fn read_records_bytes_with_options(
@@ -2858,10 +2983,17 @@ fn read_records_bytes_with_options(
     session_id: &str,
     bytes: &[u8],
     capture_ancestry: bool,
+    historical_capture: HistoricalCapture,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| format!("invalid transcript {}: {error}", path.display()))?;
-    read_record_lines(path, session_id, text.lines().map(Ok), capture_ancestry)
+    read_record_lines(
+        path,
+        session_id,
+        text.lines().map(Ok),
+        capture_ancestry,
+        historical_capture,
+    )
 }
 
 fn read_record_lines<S: AsRef<str>>(
@@ -2869,6 +3001,7 @@ fn read_record_lines<S: AsRef<str>>(
     session_id: &str,
     lines: impl Iterator<Item = Result<S, String>>,
     capture_ancestry: bool,
+    historical_capture: HistoricalCapture,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
     let mut items = Vec::new();
     let mut children = BTreeMap::new();
@@ -3064,8 +3197,11 @@ fn read_record_lines<S: AsRef<str>>(
                 ) && !replacement.is_empty() =>
             {
                 if !items.is_empty() {
-                    historical.observe(&items);
-                    items.clear();
+                    historical.observe_owned(
+                        std::mem::take(&mut items),
+                        historical_capture,
+                        workspace_root.is_some(),
+                    );
                 }
                 if capture_ancestry {
                     items = replacement.clone();
@@ -3110,20 +3246,34 @@ fn read_record_lines<S: AsRef<str>>(
                     }
                 }
                 if !items.is_empty() {
-                    historical.observe(&items);
-                    items.clear();
+                    historical.observe_owned(
+                        std::mem::take(&mut items),
+                        historical_capture,
+                        workspace_root.is_some(),
+                    );
                 }
-                if let Some(seed) = &snapshot.title_seed {
-                    if seed.is_empty() {
-                        return Err("empty title seed in session snapshot".into());
-                    }
-                    historical.observe(seed);
+                if snapshot.title_seed.as_ref().is_some_and(Vec::is_empty) {
+                    return Err("empty title seed in session snapshot".into());
                 }
                 children = next;
                 if capture_ancestry {
+                    if let Some(seed) = &snapshot.title_seed {
+                        historical.observe_slice(
+                            seed,
+                            historical_capture,
+                            workspace_root.is_some(),
+                        );
+                    }
                     items = snapshot.replacement.clone();
                     ancestry.push((HistoryEntry::Snapshot(snapshot), current_selection()));
                 } else {
+                    if let Some(seed) = snapshot.title_seed {
+                        historical.observe_owned(
+                            seed,
+                            historical_capture,
+                            workspace_root.is_some(),
+                        );
+                    }
                     items = snapshot.replacement;
                 }
             }
@@ -3391,9 +3541,16 @@ fn display_name_data_in(
         ));
     }
 
-    let authority =
-        select_authority_with(filesystem, global_directory, &root, session_id, false, true)?
-            .ok_or_else(|| format!("session {session_id} was not found in {}", root.display()))?;
+    let authority = select_authority_with(
+        filesystem,
+        global_directory,
+        &root,
+        session_id,
+        false,
+        true,
+        HistoricalCapture::Catalog,
+    )?
+    .ok_or_else(|| format!("session {session_id} was not found in {}", root.display()))?;
     if catalog_is_subagent(&authority.historical, &authority.items) {
         return Err(format!(
             "session {session_id} was not found in {}",
@@ -3760,34 +3917,41 @@ fn catalog_for_workspace_with(
     for (id, fingerprint, has_display_name) in &misses {
         // Discovery is best-effort per transcript: a damaged file or one caught
         // mid-append must not hide every other session in the workspace.
-        let authority =
-            match select_authority_with(filesystem, global_directory, &root, id, false, true) {
-                Ok(Some(authority)) => authority,
-                Ok(None) => continue,
-                Err(error) => {
-                    // Cache only deterministic validation/parse failures against the
-                    // verified snapshot; never hide a healthy session on transient I/O errors.
-                    let is_io_error = error.starts_with("could not read ")
-                        || error.starts_with("could not open ")
-                        || error.starts_with("could not inspect ");
-                    if backfill
-                        && !is_io_error
-                        && let Some(fp) = fingerprint.clone()
-                        && catalog_fingerprint(filesystem, &root, global_directory, &directory, id)
-                            .as_ref()
-                            == Some(&fp)
-                    {
-                        index_updates.push((
-                            id.clone(),
-                            WorkspaceCatalogRecord {
-                                fingerprint: fp,
-                                outcome: WorkspaceCatalogOutcome::Unreadable,
-                            },
-                        ));
-                    }
-                    continue;
+        let authority = match select_authority_with(
+            filesystem,
+            global_directory,
+            &root,
+            id,
+            false,
+            true,
+            HistoricalCapture::Catalog,
+        ) {
+            Ok(Some(authority)) => authority,
+            Ok(None) => continue,
+            Err(error) => {
+                // Cache only deterministic validation/parse failures against the
+                // verified snapshot; never hide a healthy session on transient I/O errors.
+                let is_io_error = error.starts_with("could not read ")
+                    || error.starts_with("could not open ")
+                    || error.starts_with("could not inspect ");
+                if backfill
+                    && !is_io_error
+                    && let Some(fp) = fingerprint.clone()
+                    && catalog_fingerprint(filesystem, &root, global_directory, &directory, id)
+                        .as_ref()
+                        == Some(&fp)
+                {
+                    index_updates.push((
+                        id.clone(),
+                        WorkspaceCatalogRecord {
+                            fingerprint: fp,
+                            outcome: WorkspaceCatalogOutcome::Unreadable,
+                        },
+                    ));
                 }
-            };
+                continue;
+            }
+        };
         let is_subagent = catalog_is_subagent(&authority.historical, &authority.items);
         let (title, preview) = catalog_text(&authority.historical, &authority.items);
         let item_updated = authority
@@ -4079,21 +4243,24 @@ fn catalog_text(
     historical: &HistoricalSummary,
     current_items: &[Item],
 ) -> (Option<String>, Option<String>) {
+    let current_first = first_user_text(current_items);
     let title = historical
-        .first_user_text
-        .as_deref()
-        .or_else(|| first_user_text(current_items))
-        .and_then(|text| {
-            text.lines()
-                .map(normalize_catalog_text)
-                .find(|line| !line.is_empty())
-        })
-        .map(|line| truncate_catalog_text(&line, 80));
-    let preview = first_user_text(current_items)
-        .map(normalize_catalog_text)
-        .filter(|text| !text.is_empty())
-        .map(|text| truncate_catalog_text(&text, 160));
+        .title
+        .clone()
+        .or_else(|| current_first.and_then(catalog_title));
+    let preview = current_first.and_then(|text| normalize_catalog_text_bounded(text, 160));
     (title, preview)
+}
+
+fn catalog_title(text: &str) -> Option<String> {
+    text.lines()
+        .find(|line| has_catalog_text(line))
+        .and_then(|line| normalize_catalog_text_bounded(line, 80))
+}
+
+fn has_catalog_text(text: &str) -> bool {
+    text.chars()
+        .any(|ch| !ch.is_control() && !ch.is_whitespace() && !is_default_ignorable(ch))
 }
 
 fn first_user_item_index(items: &[Item]) -> Option<usize> {
@@ -4103,7 +4270,7 @@ fn first_user_item_index(items: &[Item]) -> Option<usize> {
             && item.parts.iter().any(|part| {
                 matches!(
                     part,
-                    Part::Text(text) if !normalize_catalog_text(&text.text).is_empty()
+                    Part::Text(text) if has_catalog_text(&text.text)
                 )
             })
     })
@@ -4118,11 +4285,59 @@ fn first_user_text(items: &[Item]) -> Option<&str> {
         .parts
         .iter()
         .find_map(|part| match part {
-            Part::Text(text) if !normalize_catalog_text(&text.text).is_empty() => {
-                Some(text.text.as_str())
-            }
+            Part::Text(text) if has_catalog_text(&text.text) => Some(text.text.as_str()),
             _ => None,
         })
+}
+
+fn normalize_catalog_text_bounded(text: &str, limit: usize) -> Option<String> {
+    let mut out = String::new();
+    let mut char_count = 0usize;
+    let mut pending_space = false;
+    let mut last_char_start = 0usize;
+    let mut truncated = false;
+
+    for ch in text.chars() {
+        if is_default_ignorable(ch) || (ch.is_control() && !ch.is_whitespace()) {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if char_count > 0 {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            if char_count == limit {
+                truncated = true;
+                break;
+            }
+            last_char_start = out.len();
+            out.push(' ');
+            char_count += 1;
+            pending_space = false;
+        }
+        if char_count == limit {
+            truncated = true;
+            break;
+        }
+        last_char_start = out.len();
+        out.push(ch);
+        char_count += 1;
+    }
+
+    if char_count == 0 {
+        return None;
+    }
+    if truncated {
+        if limit == 0 {
+            out.clear();
+        } else {
+            out.truncate(last_char_start);
+            out.push('…');
+        }
+    }
+    Some(out)
 }
 
 fn normalize_catalog_text(text: &str) -> String {
@@ -4158,18 +4373,6 @@ fn is_default_ignorable(character: char) -> bool {
             | 0x1d173..=0x1d17a
             | 0xe0000..=0xe0fff
     )
-}
-
-fn truncate_catalog_text(text: &str, limit: usize) -> String {
-    if text.chars().count() <= limit {
-        return text.to_string();
-    }
-    let mut value = text
-        .chars()
-        .take(limit.saturating_sub(1))
-        .collect::<String>();
-    value.push('…');
-    value
 }
 
 pub(crate) fn timestamp_rfc3339(milliseconds: u64) -> String {
@@ -4697,6 +4900,7 @@ fn select_authority(
         session_id,
         true,
         false,
+        HistoricalCapture::None,
     )
 }
 
@@ -4738,6 +4942,7 @@ fn read_authority_candidate(
         session_id,
         tolerate_incomplete_tail,
         true,
+        HistoricalCapture::None,
     )
 }
 
@@ -4747,9 +4952,16 @@ fn read_authority_candidate_with_options(
     session_id: &str,
     tolerate_incomplete_tail: bool,
     capture_ancestry: bool,
+    historical_capture: HistoricalCapture,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
     let bytes = transcript_snapshot(filesystem, path, tolerate_incomplete_tail)?;
-    read_records_bytes_with_options(path, session_id, &bytes, capture_ancestry)
+    read_records_bytes_with_options(
+        path,
+        session_id,
+        &bytes,
+        capture_ancestry,
+        historical_capture,
+    )
 }
 
 fn select_authority_with(
@@ -4759,6 +4971,7 @@ fn select_authority_with(
     session_id: &str,
     include_unbound_global: bool,
     tolerate_incomplete_tail: bool,
+    historical_capture: HistoricalCapture,
 ) -> Result<Option<Authority>, String> {
     let scoped = transcript_path(&workspace_storage_directory(directory, root), session_id);
     let global = transcript_path(directory, session_id);
@@ -4783,12 +4996,18 @@ fn select_authority_with(
     let mut unbound_global = None;
 
     for (path, is_global, is_legacy) in existing {
+        let candidate_capture = if is_legacy {
+            historical_capture
+        } else {
+            historical_capture.for_scoped()
+        };
         let (workspace, transcript) = read_authority_candidate_with_options(
             filesystem,
             path,
             session_id,
             tolerate_incomplete_tail,
             capture_ancestry,
+            candidate_capture,
         )?;
         if is_global
             && (workspace.as_deref().is_some_and(|stored| stored != root)
@@ -4832,11 +5051,13 @@ fn select_authority_with(
                 if target != scoped_target {
                     return Err(format!("invalid session redirect in {}", path.display()));
                 }
-                let (target_workspace, target_transcript) = read_authority_candidate(
+                let (target_workspace, target_transcript) = read_authority_candidate_with_options(
                     filesystem,
                     &target,
                     session_id,
                     tolerate_incomplete_tail,
+                    true,
+                    historical_capture.for_scoped(),
                 )?;
                 if let Some(stored) = target_workspace
                     && stored != root
@@ -5028,7 +5249,14 @@ fn recover_torn_migration_writes(
             // under the writer lease so the next append starts on a fresh line.
             if !bytes.is_empty()
                 && !bytes.ends_with(b"\n")
-                && read_records_bytes_with_options(&path, session_id, &bytes, false).is_ok()
+                && read_records_bytes_with_options(
+                    &path,
+                    session_id,
+                    &bytes,
+                    false,
+                    HistoricalCapture::None,
+                )
+                .is_ok()
             {
                 let file = OpenOptions::new()
                     .read(true)
@@ -11784,5 +12012,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn bounded_catalog_normalization_matches_full_normalization() {
+        let samples = [
+            "",
+            "   \t\n\u{200b}\u{0000}  ",
+            "abc   ",
+            "abc d",
+            "ab cd",
+            "a b c",
+            "a\u{0000}b\u{200b}c\u{000b}d",
+            "  héllo\t\tworld   café  ",
+        ];
+        for sample in samples {
+            let full = normalize_catalog_text(sample);
+            assert_eq!(has_catalog_text(sample), !full.is_empty(), "{sample:?}");
+            for limit in [1, 3, 4, 10, 80] {
+                let expected = if full.is_empty() {
+                    None
+                } else if full.chars().count() <= limit {
+                    Some(full.clone())
+                } else {
+                    let mut truncated: String = full.chars().take(limit - 1).collect();
+                    truncated.push('…');
+                    Some(truncated)
+                };
+                assert_eq!(
+                    normalize_catalog_text_bounded(sample, limit),
+                    expected,
+                    "sample={sample:?} limit={limit}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn historical_capture_modes_avoid_unneeded_title_seed_retention() {
+        let mut items = vec![
+            Item::text(ItemKind::User, "hello\nworld"),
+            Item::text(ItemKind::User, "second"),
+        ];
+        let mut none = HistoricalSummary::default();
+        none.observe_owned(items.clone(), HistoricalCapture::None, true);
+        assert!(none.title.is_none());
+        assert!(none.title_seed.is_none());
+
+        let mut catalog = HistoricalSummary::default();
+        catalog.observe_owned(items.clone(), HistoricalCapture::Catalog, true);
+        assert_eq!(catalog.title.as_deref(), Some("hello"));
+        assert!(catalog.title_seed.is_none());
+
+        let mut scoped_migration = HistoricalSummary::default();
+        scoped_migration.observe_owned(
+            items.clone(),
+            HistoricalCapture::Migration {
+                only_if_unbound: true,
+            },
+            true,
+        );
+        assert_eq!(scoped_migration.title.as_deref(), Some("hello"));
+        assert!(scoped_migration.title_seed.is_none());
+
+        let mut legacy_migration = HistoricalSummary::default();
+        legacy_migration.observe_owned(
+            std::mem::take(&mut items),
+            HistoricalCapture::Migration {
+                only_if_unbound: false,
+            },
+            true,
+        );
+        assert_eq!(legacy_migration.title.as_deref(), Some("hello"));
+        assert_eq!(legacy_migration.title_seed.as_ref().map(Vec::len), Some(1));
     }
 }
