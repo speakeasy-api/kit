@@ -166,13 +166,17 @@ fn validate_response(value: Value, body: &Value) -> Result<Value, ToolError> {
     Ok(value)
 }
 fn client() -> Result<reqwest::Client, ToolError> {
-    reqwest::Client::builder()
-        .retry(reqwest::retry::never())
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|_| failure("Evaluation is temporarily unavailable."))
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(TIMEOUT)
+            .build()
+            .map_err(|_| failure("Evaluation is temporarily unavailable."))
+    })
 }
 async fn submit(
     client: &reqwest::Client,

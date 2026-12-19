@@ -143,6 +143,16 @@ fn client_builder() -> reqwest::ClientBuilder {
         .timeout(TIMEOUT)
 }
 
+fn shared_client() -> Result<reqwest::Client, ToolError> {
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        client_builder()
+            .build()
+            .map_err(|_| failure("could not initialize image client"))
+    })
+}
+
 async fn submit(
     client: &reqwest::Client,
     url: &str,
@@ -241,9 +251,7 @@ impl Tool for ImageGenTool {
             let account = credentials
                 .account_id()
                 .ok_or_else(|| failure("subscription account is missing"))?;
-            let client = client_builder()
-                .build()
-                .map_err(|_| failure("could not initialize image client"))?;
+            let client = shared_client()?;
             let bytes = submit(
                 &client,
                 &format!("https://chatgpt.com/backend-api/codex/images/{endpoint}"),

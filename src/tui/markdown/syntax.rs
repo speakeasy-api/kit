@@ -17,10 +17,22 @@ fn syntaxes() -> &'static SyntaxSet {
     SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
 }
 
-#[derive(Clone)]
 pub(super) struct CodeSyntax {
     parser: Option<ParseState>,
     scopes: ScopeStack,
+    // Reused across lines to feed syntect's newline-aware grammar without
+    // allocating a `format!("{raw}\n")` String for every code line.
+    scratch: String,
+}
+
+impl Clone for CodeSyntax {
+    fn clone(&self) -> Self {
+        Self {
+            parser: self.parser.clone(),
+            scopes: self.scopes.clone(),
+            scratch: String::new(),
+        }
+    }
 }
 
 impl CodeSyntax {
@@ -28,6 +40,7 @@ impl CodeSyntax {
         Self {
             parser: None,
             scopes: ScopeStack::new(),
+            scratch: String::new(),
         }
     }
 
@@ -49,11 +62,19 @@ impl CodeSyntax {
         Self {
             parser: syntax.map(ParseState::new),
             scopes: ScopeStack::new(),
+            scratch: String::new(),
         }
     }
 
     pub(super) fn line(&mut self, raw: &str, budget: &mut usize) -> Vec<Span<'static>> {
-        let plain = || vec![Span::styled(raw.replace('\t', "    "), theme::code())];
+        let plain = || {
+            let expanded = if raw.contains('\t') {
+                raw.replace('\t', "    ")
+            } else {
+                raw.to_owned()
+            };
+            vec![Span::styled(expanded, theme::code())]
+        };
         if raw.len() > LINE_LIMIT || raw.len() + 1 > *budget {
             self.parser = None;
         }
@@ -63,8 +84,11 @@ impl CodeSyntax {
         *budget -= raw.len() + 1;
         // The newline-aware grammar must see line endings, including the current
         // unterminated streaming line. Its synthetic newline is never displayed.
-        let line = format!("{raw}\n");
-        let Ok(operations) = parser.parse_line(&line, syntaxes()) else {
+        self.scratch.clear();
+        self.scratch.reserve(raw.len() + 1);
+        self.scratch.push_str(raw);
+        self.scratch.push('\n');
+        let Ok(operations) = parser.parse_line(&self.scratch, syntaxes()) else {
             self.parser = None;
             return plain();
         };

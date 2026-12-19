@@ -488,34 +488,19 @@ impl OpenAiSubscriptionAdapter {
         reasoning_effort: Option<ReasoningEffort>,
         model_catalog: SubscriptionModelCatalogCache,
     ) -> Result<Self, String> {
-        static SUBSCRIPTION_HTTP_CLIENT: std::sync::Mutex<Option<reqwest::Client>> =
-            std::sync::Mutex::new(None);
-        let client = {
-            let guard = match SUBSCRIPTION_HTTP_CLIENT.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            guard.clone()
-        };
-        let client = match client {
-            Some(client) => client,
-            None => {
-                let built = reqwest::Client::builder()
-                    // The Responses transport accounts for wire bytes before parsing SSE.
-                    .no_gzip()
-                    .no_proxy()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
-                    .build()
-                    .map_err(|_| "could not build OpenAI subscription client".to_owned())?;
-                let mut guard = match SUBSCRIPTION_HTTP_CLIENT.lock() {
-                    Ok(guard) => guard,
-                    Err(poisoned) => poisoned.into_inner(),
-                };
-                guard.get_or_insert(built).clone()
-            }
-        };
+        static SUBSCRIPTION_HTTP_CLIENT: crate::http_client::SharedHttpClient =
+            crate::http_client::SharedHttpClient::new();
+        let client = SUBSCRIPTION_HTTP_CLIENT.get_or_try_init(|| {
+            reqwest::Client::builder()
+                // The Responses transport accounts for wire bytes before parsing SSE.
+                .no_gzip()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
+                .build()
+                .map_err(|_| "could not build OpenAI subscription client".to_owned())
+        })?;
         let catalog_client = ModelCatalogClient {
             client: client.clone(),
             endpoint: MODELS_ENDPOINT.to_owned(),
