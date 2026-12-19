@@ -66,6 +66,7 @@ impl App {
                 self.model_switch = None;
                 self.model_dialog = None;
                 self.effort_dialog = None;
+                self.fork_point_dialog = None;
                 self.cancel_clipboard_placeholders();
                 self.mark_pending_outcome_unknown();
                 self.selected_prompt = None;

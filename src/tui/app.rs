@@ -144,6 +144,12 @@ pub enum Update {
         id: String,
         parent: Option<String>,
     },
+    /// ACP session cursor announcement or capability patch.
+    SessionCursor {
+        cursor_id: String,
+        anchor: Option<ForkCursorAnchor>,
+        forkable: Option<bool>,
+    },
     /// Agent-advertised slash commands for one session.
     AvailableCommands {
         session_id: String,
@@ -276,6 +282,53 @@ pub enum SessionRename {
     Editing(String),
     ConfirmClear,
     Saving,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForkCursorAnchor {
+    BeforeUserMessage(String),
+    AfterAgentMessage(String),
+    AfterToolCall(String),
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCursor {
+    pub cursor_id: String,
+    pub anchor: ForkCursorAnchor,
+    pub forkable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkPointFilter {
+    Prompts,
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkPointDialog {
+    pub filter: ForkPointFilter,
+    pub query: String,
+    pub selected: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ForkPointCandidate {
+    pub cursor_id: String,
+    pub anchor: ForkCursorAnchor,
+    pub role: &'static str,
+    pub glyph: &'static str,
+    pub preview: String,
+    pub is_failed_tool: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingForkCheckout {
+    pub cursor_id: String,
+    pub anchor_preview: String,
+    pub initial_prompt: String,
+    pub parked_draft: String,
+    pub parked_attachments: Vec<Attachment>,
 }
 
 pub struct FilePickerDialog {
@@ -490,6 +543,7 @@ pub enum Action {
     },
     Fork {
         session_id: Option<String>,
+        cursor_id: Option<String>,
         prompt: Option<SubmittedPrompt>,
         /// Full `/fork ...` command text so rejections that keep the original
         /// session active restore the fork intent instead of a plain prompt.
@@ -900,6 +954,10 @@ pub struct App {
     pub session_choices: Vec<crate::session::CatalogEntry>,
     pub(crate) session_choice_rows: Vec<SessionLineageRow>,
     pub session_dialog: Option<SessionDialog>,
+    pub fork_point_dialog: Option<ForkPointDialog>,
+    pub pending_fork_checkout: Option<PendingForkCheckout>,
+    session_cursors: Vec<SessionCursor>,
+    session_cursor_indices: HashMap<String, usize>,
     pub file_picker: Option<FilePickerDialog>,
     session_catalog_pending: bool,
     pub auth_methods: Vec<AuthMethodTerminal>,
@@ -1214,6 +1272,10 @@ impl App {
             session_choices: Vec::new(),
             session_choice_rows: Vec::new(),
             session_dialog: None,
+            fork_point_dialog: None,
+            pending_fork_checkout: None,
+            session_cursors: Vec::new(),
+            session_cursor_indices: HashMap::new(),
             file_picker: None,
             session_catalog_pending: false,
             auth_methods: Vec::new(),
@@ -2447,6 +2509,13 @@ impl App {
             Update::AgentThought { id, text, append } => {
                 self.apply_message(id, text, Vec::new(), append, MessageRole::Thought);
             }
+            Update::SessionCursor {
+                cursor_id,
+                anchor,
+                forkable,
+            } => {
+                self.apply_cursor_update(cursor_id, anchor, forkable);
+            }
             Update::ToolParent { id, parent } => {
                 if let Some(index) = self.call_index(&id)
                     && let Block::Tool(call) = &mut self.blocks[index]
@@ -3256,6 +3325,10 @@ impl App {
         self.queue_handoff = false;
         self.session_catalog_pending = false;
         self.session_id = None;
+        self.fork_point_dialog = None;
+        self.pending_fork_checkout = None;
+        self.session_cursors.clear();
+        self.session_cursor_indices.clear();
         self.file_picker = None;
         self.available_commands.clear();
         self.command_completion_selected = 0;
@@ -3605,6 +3678,7 @@ impl App {
             || self.model_switch.is_some()
             || self.model_dialog.is_some()
             || self.effort_dialog.is_some()
+            || self.fork_point_dialog.is_some()
             || (self.session_dialog.is_some() && !self.session_rename_active())
             || (self.queue_focused && !self.session_rename_active())
         {
@@ -3632,7 +3706,7 @@ impl App {
             self.paste_child(text);
             return;
         }
-        if self.model_switch.is_some() {
+        if self.model_switch.is_some() || self.fork_point_dialog.is_some() {
             return;
         }
         // An explicit bracketed paste is not part of the unbracketed key-burst heuristic.
@@ -4062,6 +4136,7 @@ impl App {
                     self.session_dialog = None;
                     return Action::Fork {
                         session_id: Some(id),
+                        cursor_id: None,
                         prompt: None,
                         command_draft: None,
                     };
@@ -4077,12 +4152,368 @@ impl App {
                     if self.session_picker_fork_on_enter {
                         return Action::Fork {
                             session_id: Some(id),
+                            cursor_id: None,
                             prompt: None,
                             command_draft: None,
                         };
                     }
                     return Action::Resume(id);
                 }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn apply_cursor_update(
+        &mut self,
+        cursor_id: String,
+        anchor: Option<ForkCursorAnchor>,
+        forkable: Option<bool>,
+    ) {
+        if let Some(&index) = self.session_cursor_indices.get(&cursor_id) {
+            if let Some(entry) = self.session_cursors.get_mut(index)
+                && let Some(forkable) = forkable
+            {
+                entry.forkable = forkable;
+            }
+        } else if let Some(anchor) = anchor {
+            let index = self.session_cursors.len();
+            self.session_cursors.push(SessionCursor {
+                cursor_id: cursor_id.clone(),
+                anchor,
+                forkable: forkable.unwrap_or(false),
+            });
+            self.session_cursor_indices.insert(cursor_id.clone(), index);
+        }
+
+        if forkable == Some(false)
+            && self
+                .pending_fork_checkout
+                .as_ref()
+                .is_some_and(|pending| pending.cursor_id == cursor_id)
+            && let Some(pending) = self.pending_fork_checkout.take()
+        {
+            if self.editor.text() == pending.initial_prompt {
+                self.editor.clear();
+                self.editor.insert_str(&pending.parked_draft);
+                self.restore_attachments(pending.parked_attachments);
+            }
+            self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+            self.toast("selected branch point is no longer available");
+        }
+
+        if let Some(dialog) = self.fork_point_dialog.clone() {
+            let count = self.fork_point_candidates(&dialog).len();
+            if let Some(active) = self.fork_point_dialog.as_mut() {
+                active.selected = active.selected.min(count.saturating_sub(1));
+            }
+        }
+    }
+
+    fn collapse_preview(text: &str) -> String {
+        let mut out = String::new();
+        for word in text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+            if out.chars().count() >= 160 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn resolve_fork_point_candidate(&self, cursor: &SessionCursor) -> Option<ForkPointCandidate> {
+        if !cursor.forkable {
+            return None;
+        }
+        match &cursor.anchor {
+            ForkCursorAnchor::BeforeUserMessage(id) => {
+                let &index = self.message_blocks.get(id)?;
+                let Block::User(user) = self.blocks.get(index)? else {
+                    return None;
+                };
+                let preview = Self::collapse_preview(&user.text);
+                let preview = if preview.is_empty() {
+                    if user.images.is_empty() {
+                        "(empty prompt)".into()
+                    } else {
+                        format!(
+                            "[{} {}]",
+                            user.images.len(),
+                            if user.images.len() == 1 {
+                                "attachment"
+                            } else {
+                                "attachments"
+                            }
+                        )
+                    }
+                } else {
+                    preview
+                };
+                Some(ForkPointCandidate {
+                    cursor_id: cursor.cursor_id.clone(),
+                    anchor: cursor.anchor.clone(),
+                    role: "prompt",
+                    glyph: "›",
+                    preview,
+                    is_failed_tool: false,
+                })
+            }
+            ForkCursorAnchor::AfterAgentMessage(id) => {
+                let &index = self.message_blocks.get(id)?;
+                let raw = match self.blocks.get(index)? {
+                    Block::Agent(text) => Self::collapse_preview(text),
+                    Block::AgentParts(parts) => {
+                        let mut combined = String::new();
+                        for part in parts {
+                            if let AgentPart::Text(text) = part {
+                                if !combined.is_empty() {
+                                    combined.push(' ');
+                                }
+                                combined.push_str(text);
+                            }
+                        }
+                        let preview = Self::collapse_preview(&combined);
+                        if preview.is_empty()
+                            && parts.iter().any(|part| matches!(part, AgentPart::Image(_)))
+                        {
+                            "[image]".into()
+                        } else {
+                            preview
+                        }
+                    }
+                    _ => return None,
+                };
+                let preview = if raw.is_empty() {
+                    "(assistant reply)".into()
+                } else {
+                    raw
+                };
+                Some(ForkPointCandidate {
+                    cursor_id: cursor.cursor_id.clone(),
+                    anchor: cursor.anchor.clone(),
+                    role: "reply",
+                    glyph: "·",
+                    preview,
+                    is_failed_tool: false,
+                })
+            }
+            ForkCursorAnchor::AfterToolCall(id) => {
+                let &index = self.tool_indices.get(id)?;
+                let Block::Tool(call) = self.blocks.get(index)? else {
+                    return None;
+                };
+                let failed = call.status == ToolCallStatus::Failed;
+                Some(ForkPointCandidate {
+                    cursor_id: cursor.cursor_id.clone(),
+                    anchor: cursor.anchor.clone(),
+                    role: "tool",
+                    glyph: if failed { "✗" } else { "✓" },
+                    preview: Self::collapse_preview(call.display_title()),
+                    is_failed_tool: failed,
+                })
+            }
+            ForkCursorAnchor::Other => None,
+        }
+    }
+
+    pub(super) fn fork_point_candidates(
+        &self,
+        dialog: &ForkPointDialog,
+    ) -> Vec<ForkPointCandidate> {
+        let query = dialog.query.trim().to_ascii_lowercase();
+        self.session_cursors
+            .iter()
+            .filter_map(|cursor| {
+                if dialog.filter == ForkPointFilter::Prompts
+                    && !matches!(cursor.anchor, ForkCursorAnchor::BeforeUserMessage(_))
+                {
+                    return None;
+                }
+                let candidate = self.resolve_fork_point_candidate(cursor)?;
+                if !query.is_empty()
+                    && !candidate.preview.to_ascii_lowercase().contains(&query)
+                    && !candidate.role.contains(&query)
+                {
+                    return None;
+                }
+                Some(candidate)
+            })
+            .collect()
+    }
+
+    fn open_fork_point_dialog(&mut self, query: Option<&str>) {
+        let initial_query = query.map(str::trim).unwrap_or("").to_string();
+        let prompts_dialog = ForkPointDialog {
+            filter: ForkPointFilter::Prompts,
+            query: String::new(),
+            selected: 0,
+        };
+        let all_dialog = ForkPointDialog {
+            filter: ForkPointFilter::All,
+            query: String::new(),
+            selected: 0,
+        };
+        let has_prompts = !self.fork_point_candidates(&prompts_dialog).is_empty();
+        let has_any = has_prompts || !self.fork_point_candidates(&all_dialog).is_empty();
+        if !has_any {
+            self.toast("no earlier branch points are available in this session");
+            return;
+        }
+        let filter = if has_prompts {
+            ForkPointFilter::Prompts
+        } else {
+            ForkPointFilter::All
+        };
+        let mut dialog = ForkPointDialog {
+            filter,
+            query: initial_query,
+            selected: 0,
+        };
+        let count = self.fork_point_candidates(&dialog).len();
+        dialog.selected = count.saturating_sub(1);
+        self.file_picker = None;
+        self.fork_point_dialog = Some(dialog);
+    }
+
+    fn enter_provisional_fork_checkout(
+        &mut self,
+        cursor_id: String,
+        anchor_preview: String,
+        prompt_text: String,
+    ) {
+        let (parked_draft, parked_attachments) =
+            if let Some(existing) = self.pending_fork_checkout.take() {
+                (existing.parked_draft, existing.parked_attachments)
+            } else {
+                (
+                    self.editor.text().to_string(),
+                    std::mem::take(&mut self.attachments),
+                )
+            };
+        self.editor.clear();
+        self.editor.insert_str(&prompt_text);
+        self.last_key = None;
+        self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+        self.sync_command_completion();
+        self.pending_fork_checkout = Some(PendingForkCheckout {
+            cursor_id,
+            anchor_preview,
+            initial_prompt: prompt_text,
+            parked_draft,
+            parked_attachments,
+        });
+    }
+
+    fn cancel_provisional_fork_checkout(&mut self) {
+        let Some(pending) = self.pending_fork_checkout.take() else {
+            return;
+        };
+        self.editor.clear();
+        self.editor.insert_str(&pending.parked_draft);
+        self.restore_attachments(pending.parked_attachments);
+        self.last_key = None;
+        self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+        self.sync_command_completion();
+        self.toast("branch cancelled");
+    }
+
+    fn handle_fork_point_key(&mut self, key: KeyEvent) -> Action {
+        let Some(mut dialog) = self.fork_point_dialog.clone() else {
+            return Action::None;
+        };
+        let candidates = self.fork_point_candidates(&dialog);
+        match key.code {
+            KeyCode::Esc => {
+                self.fork_point_dialog = None;
+                return Action::None;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                dialog.filter = match dialog.filter {
+                    ForkPointFilter::Prompts => ForkPointFilter::All,
+                    ForkPointFilter::All => ForkPointFilter::Prompts,
+                };
+                let count = self.fork_point_candidates(&dialog).len();
+                dialog.selected = count.saturating_sub(1);
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Up => {
+                dialog.selected = dialog.selected.saturating_sub(1);
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Down => {
+                dialog.selected = (dialog.selected + 1).min(candidates.len().saturating_sub(1));
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Backspace => {
+                if let Some((index, _)) = dialog.query.grapheme_indices(true).next_back() {
+                    dialog.query.truncate(index);
+                }
+                let count = self.fork_point_candidates(&dialog).len();
+                dialog.selected = count.saturating_sub(1);
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let Some(selected) = candidates.get(dialog.selected).cloned() else {
+                    return Action::None;
+                };
+                if self.working() || self.has_unsettled_prompts() {
+                    self.toast("wait for the current turn to settle before branching");
+                    return Action::None;
+                }
+                self.fork_point_dialog = None;
+                match selected.anchor {
+                    ForkCursorAnchor::BeforeUserMessage(ref id) => {
+                        let prompt_text = self
+                            .message_blocks
+                            .get(id)
+                            .and_then(|&idx| self.blocks.get(idx))
+                            .and_then(|block| match block {
+                                Block::User(user) => Some(user.text.clone()),
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        self.enter_provisional_fork_checkout(
+                            selected.cursor_id,
+                            selected.preview,
+                            prompt_text,
+                        );
+                        return Action::None;
+                    }
+                    ForkCursorAnchor::AfterAgentMessage(_) | ForkCursorAnchor::AfterToolCall(_) => {
+                        if let Some(pending) = self.pending_fork_checkout.take() {
+                            self.editor.clear();
+                            self.editor.insert_str(&pending.parked_draft);
+                            self.restore_attachments(pending.parked_attachments);
+                        }
+                        return Action::Fork {
+                            session_id: None,
+                            cursor_id: Some(selected.cursor_id),
+                            prompt: None,
+                            command_draft: None,
+                        };
+                    }
+                    ForkCursorAnchor::Other => return Action::None,
+                }
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) && !character.is_control()
+                    && dialog.query.chars().count() < 100 =>
+            {
+                dialog.query.push(character);
+                let count = self.fork_point_candidates(&dialog).len();
+                dialog.selected = count.saturating_sub(1);
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
             }
             _ => {}
         }
@@ -4496,6 +4927,9 @@ impl App {
             self.last_key = Some(arrived);
             return self.handle_session_key(key, pasted);
         }
+        if self.fork_point_dialog.is_some() {
+            return self.handle_fork_point_key(key);
+        }
         if self.model_dialog.is_some() {
             return self.handle_model_key(key);
         }
@@ -4712,6 +5146,10 @@ impl App {
                 if self.working() {
                     return self.request_cancel();
                 }
+                if self.pending_fork_checkout.is_some() {
+                    self.cancel_provisional_fork_checkout();
+                    return Action::None;
+                }
                 self.toast = None;
             }
             KeyCode::Enter if key.modifiers.is_empty() && !pasted => {
@@ -4742,6 +5180,10 @@ impl App {
                     return Action::Voice(control);
                 }
                 let delivery = if self.working() {
+                    if self.pending_fork_checkout.is_some() {
+                        self.toast("wait for the current turn to settle before branching");
+                        return Action::None;
+                    }
                     if self.phase != Phase::Working {
                         self.toast("the agent is waiting for required input");
                         return Action::None;
@@ -4799,9 +5241,24 @@ impl App {
                             let submitted = prompt.map(|text| self.submitted_prompt(text));
                             Action::Fork {
                                 session_id: None,
+                                cursor_id: None,
                                 prompt: submitted,
                                 command_draft: Some(input),
                             }
+                        }
+                    }
+                    Parsed::Branch { query } => {
+                        if !self.can_fork {
+                            self.editor.insert_str(&input);
+                            self.toast("this agent does not support session forking");
+                            Action::None
+                        } else if self.working() || self.has_unsettled_prompts() {
+                            self.editor.insert_str(&input);
+                            self.toast("wait for the current turn to settle before branching");
+                            Action::None
+                        } else {
+                            self.open_fork_point_dialog(query);
+                            Action::None
                         }
                     }
                     Parsed::Resume {
@@ -4924,11 +5381,29 @@ impl App {
                             pursue_draft: Some(input),
                         }
                     }
-                    Parsed::Prompt(prompt) => Action::Submit {
-                        prompt: self.submitted_prompt(prompt),
-                        pursue_draft: None,
-                        delivery,
-                    },
+                    Parsed::Prompt(prompt) => {
+                        if let Some(pending) = self.pending_fork_checkout.as_ref() {
+                            if self.working() || self.has_unsettled_prompts() {
+                                self.editor.insert_str(&input);
+                                self.toast("wait for the current turn to settle before branching");
+                                Action::None
+                            } else {
+                                let cursor_id = pending.cursor_id.clone();
+                                Action::Fork {
+                                    session_id: None,
+                                    cursor_id: Some(cursor_id),
+                                    prompt: Some(self.submitted_prompt(prompt)),
+                                    command_draft: None,
+                                }
+                            }
+                        } else {
+                            Action::Submit {
+                                prompt: self.submitted_prompt(prompt),
+                                pursue_draft: None,
+                                delivery,
+                            }
+                        }
+                    }
                 };
             }
             KeyCode::Enter => self.editor.insert_char('\n'),
@@ -9593,6 +10068,7 @@ mod tests {
             app.handle_key(press(KeyCode::Char('f'))),
             Action::Fork {
                 session_id: Some(id),
+                cursor_id: None,
                 prompt: None,
                 command_draft: None,
             } if id == "older"
@@ -9609,6 +10085,7 @@ mod tests {
             app.handle_key(press(KeyCode::Enter)),
             Action::Fork {
                 session_id: Some(id),
+                cursor_id: None,
                 prompt: None,
                 command_draft: None,
             } if id == "newer"
@@ -9676,12 +10153,277 @@ mod tests {
             app.handle_key(press(KeyCode::Enter)),
             Action::Fork {
                 session_id: None,
+                cursor_id: None,
                 prompt: Some(prompt),
                 command_draft: Some(draft),
             } if prompt.text == "describe [Image #1]"
                 && prompt.attachments.len() == 1
                 && draft == "/fork describe [Image #1]"
         ));
+    }
+
+    #[test]
+    fn cursor_updates_apply_patch_semantics_without_dirtying_transcript_cache() {
+        let mut app = app();
+        app.apply(Update::UserMessage {
+            id: "u1".into(),
+            text: "first question".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::AgentMessage {
+            id: "a1".into(),
+            text: "first answer".into(),
+            append: false,
+        });
+        app.apply(Update::ToolStarted {
+            id: "t1".into(),
+            title: "run tests".into(),
+            kind: ToolKind::Execute,
+            script: None,
+            backgrounded: false,
+        });
+        app.apply(Update::ToolPatched {
+            id: "t1".into(),
+            title: None,
+            kind: None,
+            status: Some(ToolCallStatus::Completed),
+            script: None,
+            output: None,
+            images: None,
+            append_output: false,
+            intent: None,
+            backgrounded: false,
+        });
+        app.transcript_dirty.clear();
+
+        // Anchorless unknown cursor is ignored.
+        app.apply(Update::SessionCursor {
+            cursor_id: "orphan".into(),
+            anchor: None,
+            forkable: Some(true),
+        });
+        assert!(app.session_cursors.is_empty());
+
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-a1".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterAgentMessage("a1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-t1".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterToolCall("t1".into())),
+            forkable: Some(true),
+        });
+        assert!(
+            app.transcript_dirty.is_empty(),
+            "cursor updates must never invalidate transcript render cache"
+        );
+
+        // Undefined capabilities (None) preserves existing forkability.
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: None,
+            forkable: None,
+        });
+        assert!(app.session_cursors[0].forkable);
+
+        // Explicit revocation clears forkability.
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-a1".into(),
+            anchor: None,
+            forkable: Some(false),
+        });
+        assert!(!app.session_cursors[1].forkable);
+
+        let all_dialog = super::ForkPointDialog {
+            filter: super::ForkPointFilter::All,
+            query: String::new(),
+            selected: 0,
+        };
+        let ids: Vec<String> = app
+            .fork_point_candidates(&all_dialog)
+            .into_iter()
+            .map(|c| c.cursor_id)
+            .collect();
+        assert_eq!(ids, vec!["cur-u1", "cur-t1"]);
+
+        app.begin_session(super::SessionPresentation::Conversation);
+        assert!(app.session_cursors.is_empty());
+        assert!(app.fork_point_dialog.is_none());
+        assert!(app.pending_fork_checkout.is_none());
+    }
+
+    #[test]
+    fn branch_command_opens_picker_filters_and_handles_provisional_checkout() {
+        let mut app = app();
+        app.paste("/branch");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("does not support session forking"))
+        );
+
+        app.can_fork = true;
+        app.editor.clear();
+        app.paste("/branch");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("no earlier branch points"))
+        );
+        assert!(app.fork_point_dialog.is_none());
+
+        app.apply(Update::UserMessage {
+            id: "u1".into(),
+            text: "implement parser".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::AgentMessage {
+            id: "a1".into(),
+            text: "parser implemented".into(),
+            append: false,
+        });
+        app.apply(Update::UserMessage {
+            id: "u2".into(),
+            text: "add benchmarks".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-a1".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterAgentMessage("a1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u2".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u2".into())),
+            forkable: Some(true),
+        });
+
+        // Open /branch: defaults to Prompts filter with newest prompt selected.
+        app.paste("/branch");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        let dialog = app.fork_point_dialog.as_ref().expect("fork point dialog");
+        assert_eq!(dialog.filter, super::ForkPointFilter::Prompts);
+        assert_eq!(dialog.selected, 1);
+
+        // Typing filters to matching prompt; Backspace restores; Tab switches to All.
+        app.handle_key(press(KeyCode::Char('p')));
+        app.handle_key(press(KeyCode::Char('a')));
+        let dialog = app.fork_point_dialog.as_ref().unwrap();
+        assert_eq!(app.fork_point_candidates(dialog).len(), 1);
+        assert_eq!(app.fork_point_candidates(dialog)[0].cursor_id, "cur-u1");
+
+        // Selecting BeforeUserMessage enters provisional checkout without creating a session.
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(app.fork_point_dialog.is_none());
+        assert_eq!(
+            app.pending_fork_checkout
+                .as_ref()
+                .map(|p| p.cursor_id.as_str()),
+            Some("cur-u1")
+        );
+        assert_eq!(app.editor.text(), "implement parser");
+
+        // Esc cancels provisional checkout with zero fork action and restores parked draft.
+        assert!(matches!(app.handle_key(press(KeyCode::Esc)), Action::None));
+        assert!(app.pending_fork_checkout.is_none());
+        assert_eq!(app.editor.text(), "");
+
+        // Re-enter provisional checkout with a parked attachment, edit text, and press Enter.
+        app.attachments.push(super::Attachment {
+            placeholder: "[Image #1]".into(),
+            path: PathBuf::from("/tmp/parked.png"),
+            kind: super::AttachmentKind::Image,
+            mime_type: "image/png",
+            size: 16,
+            temporary: None,
+        });
+        app.enter_provisional_fork_checkout(
+            "cur-u2".into(),
+            "add benchmarks".into(),
+            "add benchmarks".into(),
+        );
+        assert!(
+            app.attachments.is_empty(),
+            "parked attachments must not leak into edited earlier prompt"
+        );
+        app.editor.insert_str(" for parser");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: None,
+                cursor_id: Some(cid),
+                prompt: Some(prompt),
+                command_draft: None,
+            } if cid == "cur-u2" && prompt.text == "add benchmarks for parser"
+        ));
+        // Pending checkout stays active until reset_for_fork succeeds (so RPC errors can retry/cancel).
+        assert!(app.pending_fork_checkout.is_some());
+        // Cancelling after a failed fork restores the parked attachment cleanly.
+        assert!(matches!(app.handle_key(press(KeyCode::Esc)), Action::None));
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].placeholder, "[Image #1]");
+
+        // Selecting AfterAgentMessage forks immediately at that cursor.
+        app.editor.clear();
+        app.paste("/branch");
+        app.handle_key(press(KeyCode::Enter));
+        app.handle_key(press(KeyCode::Tab)); // All points: cur-u1, cur-a1, cur-u2
+        app.handle_key(press(KeyCode::Up)); // select cur-a1
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: None,
+                cursor_id: Some(cid),
+                prompt: None,
+                command_draft: None,
+            } if cid == "cur-a1"
+        ));
+
+        // Revoking the provisionally checked-out cursor clears provisional state cleanly.
+        app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "implement parser".into(),
+            "implement parser".into(),
+        );
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: None,
+            forkable: Some(false),
+        });
+        assert!(app.pending_fork_checkout.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("no longer available"))
+        );
     }
 
     #[test]

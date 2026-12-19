@@ -642,8 +642,12 @@ fn fork_request_with_replay(
     session_id: wire::SessionId,
     root: PathBuf,
     replay: bool,
+    cursor_id: Option<wire::CursorId>,
 ) -> wire::ForkSessionRequest {
-    let request = wire::ForkSessionRequest::new(session_id, root);
+    let mut request = wire::ForkSessionRequest::new(session_id, root);
+    if let Some(cursor_id) = cursor_id {
+        request = request.cursor_id(cursor_id);
+    }
     if replay {
         let mut meta = serde_json::Map::new();
         meta.insert("kit/fork/replay".into(), serde_json::Value::Bool(true));
@@ -1335,6 +1339,7 @@ async fn request_initial_session(
                     wire::SessionId::new(source_id.clone()),
                     root.to_path_buf(),
                     capabilities.replay,
+                    None,
                 ))
                 .block_task()
                 .await?;
@@ -3003,6 +3008,7 @@ async fn run_client(
                                 }
                                 Action::Fork {
                                     session_id: requested_target,
+                                    cursor_id,
                                     prompt: first_prompt,
                                     command_draft,
                                 } => {
@@ -3062,6 +3068,7 @@ async fn run_client(
                                         wire::SessionId::new(target_id.clone()),
                                         root.clone(),
                                         can_fork_replay,
+                                        cursor_id.map(wire::CursorId::new),
                                     );
                                     let forked = match connection
                                         .send_request(fork_request)
@@ -4292,6 +4299,7 @@ fn paste_blocked(app: &App) -> bool {
     app.model_switch.is_some()
         || app.model_dialog.is_some()
         || app.effort_dialog.is_some()
+        || app.fork_point_dialog.is_some()
         || (app.session_dialog.is_some() && !app.session_rename_active())
         || (app.queue_focused && !app.session_rename_active())
 }
@@ -5074,6 +5082,36 @@ fn translate(notification: UpdateSessionNotification) -> (String, Vec<Update>) {
             cost: usage.cost,
         }],
         SessionUpdate::StateUpdate(state) => vec![Update::State(state)],
+        SessionUpdate::CursorUpdate(cursor) => {
+            let anchor = cursor.anchor.map(|anchor| match anchor {
+                wire::CursorAnchor::UserMessage(anchor)
+                    if anchor.position == wire::CursorAnchorPosition::Before =>
+                {
+                    app::ForkCursorAnchor::BeforeUserMessage(anchor.message_id.to_string())
+                }
+                wire::CursorAnchor::AgentMessage(anchor)
+                    if anchor.position == wire::CursorAnchorPosition::After =>
+                {
+                    app::ForkCursorAnchor::AfterAgentMessage(anchor.message_id.to_string())
+                }
+                wire::CursorAnchor::ToolCall(anchor)
+                    if anchor.position == wire::CursorAnchorPosition::After =>
+                {
+                    app::ForkCursorAnchor::AfterToolCall(anchor.tool_call_id.to_string())
+                }
+                _ => app::ForkCursorAnchor::Other,
+            });
+            let forkable = match cursor.capabilities {
+                MaybeUndefined::Value(capabilities) => Some(capabilities.fork.is_some()),
+                MaybeUndefined::Null => Some(false),
+                MaybeUndefined::Undefined => None,
+            };
+            vec![Update::SessionCursor {
+                cursor_id: cursor.cursor_id.to_string(),
+                anchor,
+                forkable,
+            }]
+        }
         _ => Vec::new(),
     };
     (session_id, updates)
@@ -10428,5 +10466,78 @@ mod scheduler_event_tests {
         ));
         assert!(frames.urgent());
         assert!(frames.ready(now));
+    }
+
+    #[test]
+    fn translate_cursor_update_preserves_acp_patch_semantics() {
+        let session = wire::SessionId::new("s-1");
+        let announced = wire::UpdateSessionNotification::new(
+            session.clone(),
+            SessionUpdate::CursorUpdate(
+                wire::CursorUpdate::new(wire::CursorId::new("cur-1"))
+                    .anchor(wire::CursorAnchor::UserMessage(
+                        wire::CursorMessageAnchor::new(
+                            wire::MessageId::new("u-1"),
+                            wire::CursorAnchorPosition::Before,
+                        ),
+                    ))
+                    .capabilities(
+                        wire::CursorCapabilities::new().fork(wire::CursorForkCapabilities::new()),
+                    ),
+            ),
+        );
+        let (sid, updates) = translate(announced);
+        assert_eq!(sid, "s-1");
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SessionCursor {
+                cursor_id,
+                anchor: Some(app::ForkCursorAnchor::BeforeUserMessage(id)),
+                forkable: Some(true),
+            }] if cursor_id == "cur-1" && id == "u-1"
+        ));
+
+        let revoked = wire::UpdateSessionNotification::new(
+            session.clone(),
+            SessionUpdate::CursorUpdate(
+                wire::CursorUpdate::new(wire::CursorId::new("cur-1"))
+                    .capabilities(wire::CursorCapabilities::new()),
+            ),
+        );
+        let (_, updates) = translate(revoked);
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SessionCursor {
+                cursor_id,
+                anchor: None,
+                forkable: Some(false),
+            }] if cursor_id == "cur-1"
+        ));
+
+        let undefined_caps = wire::UpdateSessionNotification::new(
+            session,
+            SessionUpdate::CursorUpdate(wire::CursorUpdate::new(wire::CursorId::new("cur-1"))),
+        );
+        let (_, updates) = translate(undefined_caps);
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SessionCursor {
+                cursor_id,
+                anchor: None,
+                forkable: None,
+            }] if cursor_id == "cur-1"
+        ));
+
+        let req = fork_request_with_replay(
+            wire::SessionId::new("s-1"),
+            PathBuf::from("/tmp/workspace"),
+            true,
+            Some(wire::CursorId::new("cur-1")),
+        );
+        assert_eq!(req.cursor_id, Some(wire::CursorId::new("cur-1")));
+        assert_eq!(
+            req.meta.as_ref().and_then(|m| m.get("kit/fork/replay")),
+            Some(&Value::Bool(true))
+        );
     }
 }
