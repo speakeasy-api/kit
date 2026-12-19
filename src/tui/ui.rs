@@ -656,7 +656,11 @@ fn draw_fork_point_dialog(frame: &mut Frame<'_>, app: &App, dialog: &ForkPointDi
             .iter()
             .enumerate()
             .map(|(offset, candidate)| {
-                let is_selected = viewport.start + offset == dialog.selected;
+                let is_selected = dialog
+                    .selected_cursor_id
+                    .as_deref()
+                    .is_some_and(|id| id == candidate.cursor_id)
+                    && viewport.start + offset == dialog.selected;
                 let cursor = if is_selected { "› " } else { "  " };
                 let role_padded = format!("{:<6}", candidate.role);
                 let lead = format!("{cursor}{} {role_padded} ", candidate.glyph);
@@ -3169,26 +3173,39 @@ fn draw_dock(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool) {
     let width = area.width as usize;
     let mut entries: Vec<(Line<'static>, bool)> = Vec::new();
     if let Some(pending) = &app.pending_fork_checkout {
-        let hint = if width >= 54 {
-            "enter fork & send · esc cancel "
+        if pending.revoked {
+            let hint = "esc restore draft ";
+            let right = vec![Span::styled(hint, theme::faint())];
+            let left = vec![
+                Span::styled(" ↳ ", Style::default().fg(theme::warn_color())),
+                Span::styled(
+                    "branch point unavailable",
+                    Style::default().fg(theme::warn_color()),
+                ),
+            ];
+            entries.push((spread(left, right, width), true));
         } else {
-            "↵ send · esc cancel "
-        };
-        let right = vec![Span::styled(hint, theme::faint())];
-        let right_width = Line::from(right.clone()).width();
-        let prefix = " ↳ branch before ";
-        let room = width
-            .saturating_sub(UnicodeWidthStr::width(prefix) + right_width + 4)
-            .max(6);
-        let left = vec![
-            Span::styled(" ↳ ", theme::accent()),
-            Span::styled("branch before ", theme::dim()),
-            Span::styled(
-                format!("\"{}\"", truncate_to_width(&pending.anchor_preview, room)),
-                theme::bold(theme::text_color()),
-            ),
-        ];
-        entries.push((spread(left, right, width), true));
+            let hint = if width >= 54 {
+                "enter fork & send · esc cancel "
+            } else {
+                "↵ send · esc cancel "
+            };
+            let right = vec![Span::styled(hint, theme::faint())];
+            let right_width = Line::from(right.clone()).width();
+            let prefix = " ↳ branch before ";
+            let room = width
+                .saturating_sub(UnicodeWidthStr::width(prefix) + right_width + 4)
+                .max(6);
+            let left = vec![
+                Span::styled(" ↳ ", theme::accent()),
+                Span::styled("branch before ", theme::dim()),
+                Span::styled(
+                    format!("\"{}\"", truncate_to_width(&pending.anchor_preview, room)),
+                    theme::bold(theme::text_color()),
+                ),
+            ];
+            entries.push((spread(left, right, width), true));
+        }
     }
     for call in app.background_calls() {
         let focused = app.focus_call().is_some_and(|focus| focus.id == call.id);
@@ -3413,8 +3430,17 @@ fn draw_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptViewport {
         Line::from(Span::styled(" steer ", theme::accent()))
     } else if app.phase == Phase::Working && app.can_queue {
         Line::from(Span::styled(" queue ", theme::accent()))
-    } else if app.phase == Phase::Idle && app.pending_fork_checkout.is_some() {
-        Line::from(Span::styled(" branch prompt ", theme::accent()))
+    } else if app.phase == Phase::Idle
+        && let Some(pending) = &app.pending_fork_checkout
+    {
+        if pending.revoked {
+            Line::from(Span::styled(
+                " branch unavailable ",
+                Style::default().fg(theme::warn_color()),
+            ))
+        } else {
+            Line::from(Span::styled(" branch prompt ", theme::accent()))
+        }
     } else if app.phase == Phase::Idle {
         Line::from(Span::styled(" message ", theme::faint()))
     } else {
@@ -5690,6 +5716,8 @@ mod tests {
             filter: super::super::app::ForkPointFilter::All,
             query: String::new(),
             selected: 1,
+            selected_cursor_id: Some("cur-a1".into()),
+            parked_draft: None,
         });
         let dialog_frame = render(&mut app, 90, 24);
         assert!(
@@ -5712,8 +5740,10 @@ mod tests {
             cursor_id: "cur-u1".into(),
             anchor_preview: "design the parser".into(),
             initial_prompt: "design the parser".into(),
+            initial_attachments: Vec::new(),
             parked_draft: String::new(),
             parked_attachments: Vec::new(),
+            revoked: false,
         });
         app.paste("design the parser v2");
         let banner_frame = render(&mut app, 90, 24);

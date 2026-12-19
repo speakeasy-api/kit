@@ -158,6 +158,14 @@ impl Editor {
     }
 
     /// Takes the prompt, records it in the history, and clears the buffer.
+    /// Returns the unsent draft stashed while browsing history, if any.
+    pub fn stashed_draft(&self) -> Option<&str> {
+        self.browsing
+            .is_some()
+            .then_some(self.stashed.as_str())
+            .filter(|draft| !draft.is_empty())
+    }
+
     pub fn submit(&mut self) -> String {
         let text = std::mem::take(&mut self.text);
         self.cursor = 0;

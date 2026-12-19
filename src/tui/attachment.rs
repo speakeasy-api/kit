@@ -179,7 +179,7 @@ impl SessionAttachmentCache {
         self.files.insert(image.key, image.file);
     }
 
-    fn file(&self, key: [u8; 32]) -> Option<&Arc<TemporaryAttachment>> {
+    pub(super) fn file(&self, key: [u8; 32]) -> Option<&Arc<TemporaryAttachment>> {
         self.files.get(&key).or_else(|| self.opened.get(&key))
     }
 

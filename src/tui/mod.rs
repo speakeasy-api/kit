@@ -4505,6 +4505,7 @@ fn media_attachment(root: &Path, value: &str) -> Option<Attachment> {
         kind,
         size: metadata.len(),
         temporary: None,
+        inline_data: None,
     })
 }
 
@@ -4512,13 +4513,21 @@ fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> 
     let mut total = 0_u64;
     let mut media = Vec::with_capacity(prompt.attachments.len());
     for attachment in &prompt.attachments {
-        let bytes = std::fs::read(&attachment.path)
-            .map_err(|error| format!("could not read {}: {error}", attachment.path.display()))?;
+        let bytes = if let Some(encoded) = &attachment.inline_data {
+            STANDARD
+                .decode(encoded)
+                .map_err(|error| format!("could not decode {}: {error}", attachment.placeholder))?
+        } else {
+            std::fs::read(&attachment.path)
+                .map_err(|error| format!("could not read {}: {error}", attachment.path.display()))?
+        };
         if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-            return Err(format!(
-                "{} exceeds the 10 MiB limit",
-                attachment.path.display()
-            ));
+            let label = if attachment.inline_data.is_some() {
+                attachment.placeholder.clone()
+            } else {
+                attachment.path.display().to_string()
+            };
+            return Err(format!("{label} exceeds the 10 MiB limit"));
         }
         total = total
             .checked_add(bytes.len() as u64)
@@ -4531,7 +4540,8 @@ fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> 
 
     let mut model_text = prompt.text.clone();
     for attachment in &prompt.attachments {
-        if !attachment.placeholder.is_empty()
+        if attachment.inline_data.is_none()
+            && !attachment.placeholder.is_empty()
             && let Ok(uri) = url::Url::from_file_path(&attachment.path)
         {
             model_text = model_text.replace(
@@ -4548,9 +4558,13 @@ fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> 
         let data = STANDARD.encode(bytes);
         blocks.push(match attachment.kind {
             AttachmentKind::Image => {
-                let uri = url::Url::from_file_path(&attachment.path)
-                    .ok()
-                    .map(|uri| uri.to_string());
+                let uri = if attachment.inline_data.is_none() {
+                    url::Url::from_file_path(&attachment.path)
+                        .ok()
+                        .map(|uri| uri.to_string())
+                } else {
+                    None
+                };
                 ContentBlock::Image(wire::ImageContent::new(data, attachment.mime_type).uri(uri))
             }
             AttachmentKind::Audio => {
@@ -10539,5 +10553,21 @@ mod scheduler_event_tests {
             req.meta.as_ref().and_then(|m| m.get("kit/fork/replay")),
             Some(&Value::Bool(true))
         );
+
+        let inline_prompt = SubmittedPrompt {
+            text: "Describe [Image #1]".into(),
+            attachments: vec![app::Attachment {
+                path: PathBuf::new(),
+                placeholder: "[Image #1]".into(),
+                mime_type: "image/png",
+                kind: app::AttachmentKind::Image,
+                size: 8,
+                temporary: None,
+                inline_data: Some(STANDARD.encode(b"\x89PNG\r\n\x1a\n")),
+            }],
+        };
+        let blocks = prompt_blocks(&inline_prompt).expect("inline image blocks");
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(blocks[1], ContentBlock::Image(_)));
     }
 }
