@@ -1250,7 +1250,7 @@ impl Runtime {
     }
 
     async fn compactor(
-        &self,
+        self: &Arc<Self>,
         adapter: SelectableAdapter,
         persistence: Option<crate::session::SessionObserver>,
         owner_session: String,
@@ -1275,7 +1275,8 @@ impl Runtime {
             owner_session.clone(),
             self.hooks.clone(),
             self.compaction,
-        )?;
+        )?
+        .with_discovery(adapter.clone(), Arc::clone(self));
         if !prepare {
             return Ok(compactor);
         }
@@ -2720,24 +2721,6 @@ impl Runtime {
         depth: usize,
         cancellation: Option<CancellationHandle>,
     ) -> Result<String, LoopError> {
-        if crate::resilient_fs::shutdown_token().is_cancelled() {
-            return Err(LoopError::InvalidState(
-                "storage shutdown in progress".into(),
-            ));
-        }
-        let controller = CancellationController::new();
-        let cancelled = controller.handle().checkpoint();
-        let _shutdown_bridge = StorageCancellationBridge::new(controller.clone(), cancellation);
-        if self.plugin_runtime.is_some() {
-            self.mcp.refresh().await.map_err(LoopError::InvalidState)?;
-        }
-        let session = format!("run-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
-        let transcript = self
-            .initial_transcript(depth)
-            .await
-            .map_err(LoopError::InvalidState)?;
-        let skills = self.fresh_skills();
-        let recorded = crate::session::TransientTranscript::new(transcript.clone());
         let adapter = if depth > 0 || self.base_depth > 0 {
             self.adapter
                 .compaction_snapshot()
@@ -2746,8 +2729,51 @@ impl Runtime {
         } else {
             self.adapter.clone()
         };
+        self.run_transient(
+            prompt,
+            depth,
+            cancellation.map(|handle| handle.checkpoint()),
+            adapter,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn run_transient(
+        self: &Arc<Self>,
+        prompt: String,
+        depth: usize,
+        cancellation: Option<agentkit_core::TurnCancellation>,
+        adapter: SelectableAdapter,
+        instructions: Option<&str>,
+    ) -> Result<String, LoopError> {
+        if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(LoopError::Cancelled);
+        }
+        if crate::resilient_fs::shutdown_token().is_cancelled() {
+            return Err(LoopError::InvalidState(
+                "storage shutdown in progress".into(),
+            ));
+        }
+        let controller = CancellationController::new();
+        let cancelled = controller.handle().checkpoint();
+        let _shutdown_bridge =
+            StorageCancellationBridge::from_checkpoint(controller.clone(), cancellation);
+        if self.plugin_runtime.is_some() {
+            self.mcp.refresh().await.map_err(LoopError::InvalidState)?;
+        }
+        let session = format!("run-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
+        let mut transcript = self
+            .initial_transcript(depth)
+            .await
+            .map_err(LoopError::InvalidState)?;
+        if let Some(instructions) = instructions {
+            transcript.push(Item::text(ItemKind::System, instructions));
+        }
+        let skills = self.fresh_skills();
+        let recorded = crate::session::TransientTranscript::new(transcript.clone());
         let compactor = self
-            .compactor(self.adapter.clone(), None, session.clone(), None)
+            .compactor(adapter.clone(), None, session.clone(), None)
             .await
             .map_err(LoopError::InvalidState)?
             .mirroring(recorded.clone());
@@ -5051,9 +5077,8 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
     turn_events: Option<(&crate::ahp::Hooks, &str)>,
 ) -> Result<String, LoopError> {
     let mut output = String::new();
-    let mut following_up = false;
-    let mut separator = None;
-    let mut completed_len = None;
+    let mut truncated = false;
+    let mut handoff = None;
     loop {
         // Read running state BEFORE probing the loop: completion publishes its
         // loop update atomically with clearing running. The probe therefore
@@ -5062,28 +5087,28 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             Some(tasks) => !tasks.list_running().await.is_empty(),
             None => false,
         };
-        let step = match (driver.next().await, completed_len) {
-            (Err(error @ (LoopError::Provider(_) | LoopError::ProviderFailure(_))), Some(len))
-                if following_up =>
-            {
-                tracing::warn!(error = %crate::fatal::render_loop_error(&error), "follow-up failed; returning completed answer");
-                output.truncate(len);
-                return Ok(output);
-            }
-            (step, _) => step?,
-        };
-        match step {
+        match crate::compaction::pursuit::step(true, driver.next()).await? {
             LoopStep::Finished(result) => {
                 if result.finish_reason == FinishReason::Cancelled {
                     return Err(LoopError::Cancelled);
                 }
-                if result.finish_reason == FinishReason::Error
-                    && following_up
-                    && let Some(len) = completed_len
-                {
-                    tracing::warn!("follow-up failed; returning completed answer");
-                    output.truncate(len);
-                    return Ok(output);
+                if result.finish_reason == FinishReason::Error {
+                    return Err(LoopError::Provider("model turn failed".into()));
+                }
+                if let Some(decision) = crate::compaction::pursuit::decision(&result) {
+                    if let Some(assignment) = crate::compaction::pursuit::assignment(decision) {
+                        output.clear();
+                        driver.submit_input(vec![assignment])?;
+                        continue;
+                    }
+                    return Ok(decision
+                        .parts
+                        .iter()
+                        .filter_map(|part| match part {
+                            Part::Text(text) => Some(text.text.as_str()),
+                            _ => None,
+                        })
+                        .collect());
                 }
                 let text = result
                     .items
@@ -5095,30 +5120,21 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
                     })
                     .collect::<Vec<_>>()
                     .join("");
-                if let Some(join) = separator {
-                    if !text.is_empty() {
-                        output.push_str(join);
-                        output.push_str(&text);
-                    }
+                if truncated {
+                    output.push_str(&text);
                 } else if !text.is_empty() {
-                    // A detached result can be handled silently after the
-                    // foreground turn already supplied the caller's answer.
+                    // A detached result may be silent after an earlier answer.
                     output = text;
                 }
-                if result.finish_reason == FinishReason::Completed && !running {
-                    // A truncated follow-up may itself need a retry. Never
-                    // include its partial output in the fallback answer.
-                    completed_len = Some(output.len());
+                truncated = result.finish_reason == FinishReason::MaxTokens;
+                // Only a quiet probe can establish that the worker has seen
+                // every detached result, including one queued during this turn.
+                if tasks.is_some() && crate::modes::is_handoff(&result) {
+                    handoff = crate::modes::continuation(&result);
+                    continue;
                 }
+                handoff = None;
                 if !running && let Some(reminder) = crate::modes::continuation(&result) {
-                    following_up |= result.finish_reason == FinishReason::Completed;
-                    separator = Some(
-                        if result.finish_reason == FinishReason::Completed && !output.is_empty() {
-                            "\n\n"
-                        } else {
-                            ""
-                        },
-                    );
                     driver.submit_input(vec![reminder])?;
                     continue;
                 }
@@ -5128,6 +5144,10 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             }
             LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)) if tasks.is_some() => {
                 if !running {
+                    if let Some(marker) = handoff.take() {
+                        driver.submit_input(vec![marker])?;
+                        continue;
+                    }
                     return Ok(output);
                 }
                 if let Some((hooks, session)) = turn_events {
@@ -5159,8 +5179,14 @@ impl StorageCancellationBridge {
         controller: CancellationController,
         external: Option<CancellationHandle>,
     ) -> Self {
+        Self::from_checkpoint(controller, external.map(|handle| handle.checkpoint()))
+    }
+
+    fn from_checkpoint(
+        controller: CancellationController,
+        external: Option<agentkit_core::TurnCancellation>,
+    ) -> Self {
         let shutdown = crate::resilient_fs::shutdown_token().child_token();
-        let external = external.map(|handle| handle.checkpoint());
         Self(tokio::spawn(async move {
             {
                 // Both handlers are identical and this race runs only once:

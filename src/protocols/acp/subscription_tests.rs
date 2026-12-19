@@ -24,6 +24,7 @@ use std::{
 struct ResourceModel {
     step: usize,
     seen: Arc<AtomicUsize>,
+    resume: Arc<Notify>,
 }
 struct ResourceTurn(VecDeque<ModelTurnEvent>);
 #[async_trait]
@@ -33,6 +34,7 @@ impl ModelAdapter for ResourceModel {
         Ok(Self {
             step: 0,
             seen: self.seen.clone(),
+            resume: self.resume.clone(),
         })
     }
 }
@@ -52,6 +54,7 @@ impl ModelSession for ResourceModel {
                 json!({"operation":"subscribe","server":"messages","notifications":{"resourceSubscriptions":["test://messages"]}}),
             ),
             2 => {
+                self.resume.notified().await;
                 assert!(
                     request
                         .transcript
@@ -163,6 +166,7 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
         Ok(())
     });
     let seen = Arc::new(AtomicUsize::new(0));
+    let resume = Arc::new(Notify::new());
     let manager = AsyncTaskManager::new();
     let tasks = manager.handle();
     let tools = ToolRegistry::new().with(crate::tools::McpSubscriptionTool::new(mcp.clone()));
@@ -170,6 +174,7 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
         .model(ResourceModel {
             step: 0,
             seen: seen.clone(),
+            resume: resume.clone(),
         })
         .add_tool_source(tools)
         .task_manager(manager)
@@ -181,6 +186,7 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
         .await
         .unwrap();
     let (commands, received) = mpsc::channel(8);
+    let (persistence, changes) = mpsc::channel(1);
     let mcp_events = mcp.subscribe(session_id.to_string()).unwrap();
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let skills = runtime.current_skills().await.unwrap();
@@ -202,6 +208,7 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
             .unwrap(),
         catalog: Vec::new(),
         commands: received,
+        persistence: changes,
         activity,
         mcp_events,
     }));
@@ -238,6 +245,20 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
             .unwrap()
             .unwrap()
     );
+    // Even an autonomous turn must service the mode change without waiting
+    // for the model or cancelling the subscribed resource read.
+    let response = timeout(
+        Duration::from_secs(10),
+        request_persistence(persistence, true),
+    )
+    .await
+    .expect("toggle waited for autonomous completion")
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(response).unwrap()["configOptions"][3]["currentValue"],
+        "on"
+    );
+    resume.notify_one();
     assert!(
         !timeout(Duration::from_secs(10), states.recv())
             .await

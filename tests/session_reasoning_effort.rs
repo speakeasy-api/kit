@@ -16,7 +16,7 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
         let url = format!("http://{}/stream", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut bodies = Vec::new();
-            for index in 0..3 {
+            for index in 0..5 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 4096];
@@ -45,17 +45,19 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                         }
                     }
                 }
-                let (delta, finish) = if index == 1 {
-                    (
-                        serde_json::json!({"role":"assistant","tool_calls":[{"index":0,"id":"end","type":"function","function":{"name":"yield","arguments":r#"{"reason":"private reason"}"#}}]}),
-                        "tool_calls",
-                    )
-                } else {
-                    (
-                        serde_json::json!({"role":"assistant","content":"hello"}),
-                        "stop",
-                    )
+                let content = match index {
+                    0 => "hello; known limitation: clipping",
+                    1 => {
+                        r#"{"kind":"pursue","title":"Fix clipping","rationale":"The label is cut off","directive":"Inspect and correct label bounds"}"#
+                    }
+                    2 => "hello; labels fixed",
+                    3 => {
+                        r#"{"kind":"yield","reason":"All label bounds checked; no further work in scope."}"#
+                    }
+                    _ => "hello",
                 };
+                let delta = serde_json::json!({"role":"assistant","content":content});
+                let finish = "stop";
                 let chunk = serde_json::json!({"id":"test","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
                 let body = format!("data: {chunk}\n\ndata: [DONE]\n\n");
                 stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
@@ -102,7 +104,13 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                 String::from_utf8_lossy(&output.stderr)
             );
             let answer = String::from_utf8_lossy(&output.stdout);
-            assert!(answer.contains("hello") && !answer.contains("private reason"));
+            if session_id.is_none() {
+                assert!(!answer.contains("labels fixed"), "{answer}");
+                assert!(answer.contains("All label bounds checked"), "{answer}");
+                assert!(!answer.contains("known limitation"), "{answer}");
+            } else {
+                assert!(answer.contains("hello"), "{answer}");
+            }
             if session_id.is_none() {
                 let workspaces = std::fs::read_dir(home.path().join(".kit/sessions")).unwrap();
                 let transcripts: Vec<_> = workspaces
@@ -128,24 +136,26 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
             .unwrap();
         for (index, body) in bodies.into_iter().enumerate() {
             let messages = body["messages"].to_string();
-            assert!(messages.contains("Ultra mode:"));
-            assert_eq!(
-                messages.contains("You are operating in Persistent mode."),
-                index < 2
-            );
-            assert_eq!(
-                messages.contains("Continue pursuing the user's goal."),
-                index == 1
-            );
-            assert!(!messages.contains("private reason"));
-            assert_eq!(
-                body["tools"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|tool| tool["function"]["name"] == "yield"),
-                index < 2
-            );
+            let discovering = matches!(index, 1 | 3);
+            assert_eq!(messages.contains("Ultra mode:"), !discovering);
+            assert_eq!(messages.contains("concise handoff"), matches!(index, 0 | 2));
+            assert_eq!(messages.contains("latest_handoff"), discovering);
+            assert!(!body["tools"].to_string().contains("\"yield\""));
+            if discovering {
+                assert!(messages.contains("user_direction") && messages.contains("hello"));
+                assert_eq!(messages.contains("known limitation: clipping"), index == 1);
+                assert_eq!(messages.contains("labels fixed"), index == 3);
+                assert!(!messages.contains("Inspect and correct label bounds"));
+                let tools = body["tools"].to_string();
+                assert!(tools.contains("compose") && tools.contains("shell"));
+                assert!(!tools.contains("\"name\":\"inspect\""));
+                assert!(messages.contains("Make no changes."));
+            }
+            if index == 2 {
+                assert!(messages.contains("hello"));
+                assert!(!messages.contains("known limitation: clipping"));
+                assert!(messages.contains("Inspect and correct label bounds"));
+            }
             let expected = if initial_effort == "default" {
                 serde_json::Value::Null
             } else {

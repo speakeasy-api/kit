@@ -689,6 +689,7 @@ struct SessionHandle {
     voice_state: crate::runtime::voice_state::VoiceState,
     token: u64,
     commands: mpsc::Sender<Command>,
+    persistence: mpsc::Sender<super::PersistenceChange<wire::SetSessionConfigOptionResponse>>,
     integration: AcpSessionHandle,
     busy: Arc<AtomicBool>,
     background_jobs: BackgroundJobs,
@@ -1428,6 +1429,7 @@ impl Server {
             .structured_completion
             .then(|| Arc::new(Notify::new()));
         let (tx, rx) = mpsc::channel(8);
+        let (persistence, persistence_rx) = mpsc::channel(8);
         let busy = Arc::new(AtomicBool::new(false));
         let voice_state = crate::runtime::voice_state::VoiceState::default();
         let prompt_keys = Arc::new(identity::PromptKeys::restore(
@@ -1456,6 +1458,7 @@ impl Server {
             catalog,
             cursors,
             commands: rx,
+            persistence: persistence_rx,
             mcp_events,
         };
         let (activation, activated) = oneshot::channel();
@@ -1581,6 +1584,7 @@ impl Server {
                     voice_state,
                     token,
                     commands: tx,
+                    persistence,
                     integration: handle,
                     busy,
                     background_jobs,
@@ -1695,7 +1699,7 @@ impl Server {
         &self,
         request: wire::SetSessionConfigOptionRequest,
     ) -> Result<wire::SetSessionConfigOptionResponse, agent_client_protocol::Error> {
-        let (sender, cancellation) = {
+        let (sender, persistence, cancellation) = {
             // Publication holds this lock across registry registration and commit.
             // A poisoned map cannot establish that the session lifecycle is consistent.
             let sessions = self
@@ -1709,9 +1713,17 @@ impl Server {
             })?;
             (
                 session.commands.clone(),
+                session.persistence.clone(),
                 session.integration.cancellation_handle().checkpoint(),
             )
         };
+        if request.config_id.to_string() == super::PERSISTENT_CONFIG_ID {
+            let enabled =
+                super::mode_enabled(request.value.as_id().map(|id| id.to_string()).as_deref())?;
+            return super::request_persistence(persistence, enabled)
+                .await
+                .map_err(sdk_error);
+        }
         let (reply, response) = oneshot::channel();
         sender
             .send(Command::SetConfig {
@@ -1982,6 +1994,7 @@ struct SessionActor<S: ModelSession> {
     catalog: Vec<crate::provider::ModelGroup>,
     cursors: SessionCursorTracker,
     commands: mpsc::Receiver<Command>,
+    persistence: mpsc::Receiver<super::PersistenceChange<wire::SetSessionConfigOptionResponse>>,
     mcp_events: crate::tools::mcp::McpSubscription,
 }
 
@@ -2011,6 +2024,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
         mut catalog,
         mut cursors,
         mut commands,
+        mut persistence,
         mut mcp_events,
     } = actor;
     let mut binding = Some(binding);
@@ -2019,7 +2033,29 @@ async fn session_actor<S: ModelSession + Send + 'static>(
     let structured_completion = background_stop.is_some();
     let mut prefer_task = false;
     let mut mcp_blocked = false;
+    let publish_config = |response: &wire::SetSessionConfigOptionResponse| {
+        // Notifications describe committed state, independent of
+        // whether the original request is still awaiting a reply.
+        if let Err(error) = sink.update(wire::UpdateSessionNotification::new(
+            session_id.clone(),
+            wire::SessionUpdate::ConfigOptionUpdate(wire::ConfigOptionUpdate::new(
+                response.config_options.clone(),
+            )),
+        )) {
+            tracing::debug!(%error, "failed to queue ACP v2 config options update");
+        }
+    };
     loop {
+        let set_persistence = |enabled| {
+            let response = set_v2_config(&adapter, &catalog, || {
+                adapter.update_execution_modes(crate::ExecutionModeOverrides {
+                    persistent: Some(enabled),
+                    ..Default::default()
+                })
+            })?;
+            publish_config(&response);
+            Ok(response)
+        };
         // Administrative commands (notably close) take precedence over another
         // turn. Prompt admission itself is synchronous in the receive handler.
         // A selected batch can race Stop before its signal is queued. Once that
@@ -2040,7 +2076,11 @@ async fn session_actor<S: ModelSession + Send + 'static>(
             }
         };
         let event = {
-            let command = std::pin::pin!(commands.recv());
+            let command = std::pin::pin!(super::with_persistence_changes(
+                commands.recv(),
+                &mut persistence,
+                set_persistence,
+            ));
             let stop = std::pin::pin!(stop);
             let prompt = std::pin::pin!(pending.ready());
             let mcp = std::pin::pin!(mcp);
@@ -2077,7 +2117,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
         let Some(event) = event else {
             let cancellation = turn_checkpoint();
             busy.store(true, Ordering::Release);
-            let result = prepare_prompt(
+            let work = prepare_prompt(
                 TurnContext {
                     session_id: &session_id,
                     integration: &integration,
@@ -2097,8 +2137,10 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                 &mut driver,
                 &mut cursors,
                 cancellation,
-            )
-            .await;
+            );
+            let result =
+                super::with_persistence_changes(Box::pin(work), &mut persistence, set_persistence)
+                    .await;
             busy.store(false, Ordering::Release);
             if let Err(error) = result {
                 tracing::debug!(%session_id, %error, "ACP v2 prompt failed");
@@ -2191,17 +2233,8 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                     }
                     .instrument(span)
                     .await;
-                    // Notifications describe committed state, independent of
-                    // whether the original request is still awaiting a reply.
-                    if let Ok(response) = &result
-                        && let Err(error) = sink.update(wire::UpdateSessionNotification::new(
-                            session_id.clone(),
-                            wire::SessionUpdate::ConfigOptionUpdate(wire::ConfigOptionUpdate::new(
-                                response.config_options.clone(),
-                            )),
-                        ))
-                    {
-                        tracing::debug!(%error, "failed to queue ACP v2 config options update");
+                    if let Ok(response) = &result {
+                        publish_config(response);
                     }
                     if result.is_ok()
                         && model_change
@@ -2327,7 +2360,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                 if !event.claim() {
                     continue;
                 }
-                let result = async {
+                let work = async {
                     let cancellation = turn_checkpoint();
                     match commit_mcp_input(&mut driver, &event, cancellation.clone()) {
                         Ok(()) => {
@@ -2369,7 +2402,12 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                         }
                     }
                 }
-                .instrument(crate::telemetry::error_spans::operation("acp_autonomous"))
+                .instrument(crate::telemetry::error_spans::operation("acp_autonomous"));
+                let result = super::with_persistence_changes(
+                    Box::pin(work),
+                    &mut persistence,
+                    set_persistence,
+                )
                 .await;
                 if let Err(error) = result {
                     eprintln!("ACP v2 autonomous turn failed for {session_id}: {error}");
@@ -2378,29 +2416,33 @@ async fn session_actor<S: ModelSession + Send + 'static>(
             Either::Right(Either::Right(event)) => match event {
                 Some(TaskEvent::Completed(snapshot, _)) => {
                     if snapshot.kind == agentkit_task_manager::TaskKind::Background
-                        && let Err(error) = drive_autonomous(
-                            TurnContext {
-                                session_id: &session_id,
-                                integration: &integration,
-                                handle: &handle,
-                                sink: &sink,
-                                activity: &activity,
-                            },
-                            &busy,
-                            &mut driver,
-                            &mut cursors,
-                            Some(PromptPreparation {
-                                prompt_keys: &prompt_keys,
-                                runtime: &runtime,
-                                skill_catalog: &mut skill_catalog,
-                                voice_monitor: &mut voice_monitor,
-                                tasks: &tasks,
-                                background_jobs: &background_jobs,
-                                structured_completion,
-                            }),
-                            turn_checkpoint(),
+                        && let Err(error) = super::with_persistence_changes(
+                            drive_autonomous(
+                                TurnContext {
+                                    session_id: &session_id,
+                                    integration: &integration,
+                                    handle: &handle,
+                                    sink: &sink,
+                                    activity: &activity,
+                                },
+                                &busy,
+                                &mut driver,
+                                &mut cursors,
+                                Some(PromptPreparation {
+                                    prompt_keys: &prompt_keys,
+                                    runtime: &runtime,
+                                    skill_catalog: &mut skill_catalog,
+                                    voice_monitor: &mut voice_monitor,
+                                    tasks: &tasks,
+                                    background_jobs: &background_jobs,
+                                    structured_completion,
+                                }),
+                                turn_checkpoint(),
+                            )
+                            .instrument(crate::telemetry::error_spans::operation("acp_autonomous")),
+                            &mut persistence,
+                            set_persistence,
                         )
-                        .instrument(crate::telemetry::error_spans::operation("acp_autonomous"))
                         .await
                     {
                         eprintln!("ACP v2 autonomous turn failed for {session_id}: {error}");
@@ -2735,7 +2777,7 @@ async fn follow_up_failed<S: ModelSession + Send + 'static>(
         context.session_id,
         &diagnostic,
     ))?;
-    Ok(FinishReason::Completed)
+    Err(diagnostic)
 }
 
 async fn drive_prompt_inner<S>(
@@ -2753,7 +2795,16 @@ where
         if cancellation.is_cancelled() {
             return Ok(FinishReason::Cancelled);
         }
-        let step = driver.next_with_cancellation(cancellation.clone()).await;
+        let step = super::prompt_step(
+            driver,
+            cancellation,
+            options.allow_follow_up,
+            options
+                .delivery
+                .as_deref()
+                .map(|p| (p.tasks, p.background_jobs)),
+        )
+        .await;
         if cancellation.is_cancelled() {
             return Ok(FinishReason::Cancelled);
         }
@@ -2834,10 +2885,30 @@ where
         if std::mem::take(&mut background_continuation_owed) {
             continue;
         }
+        if let Ok(LoopStep::Finished(result)) = &step
+            && let Some(decision) = crate::compaction::pursuit::decision(result)
+        {
+            context
+                .integration
+                .flush_session_updates(context.session_id)
+                .await?;
+            if cancellation.is_cancelled() {
+                return Ok(FinishReason::Cancelled);
+            }
+            for content in decision.parts.iter().filter_map(replay_content) {
+                context.sink.update(wire::UpdateSessionNotification::new(
+                    context.session_id.clone(),
+                    wire::SessionUpdate::AgentMessageChunk(wire::ContentChunk::new(
+                        content,
+                        crate::session::new_id(),
+                    )),
+                ))?;
+            }
+        }
         if options.allow_follow_up
             && !cancellation.is_cancelled()
             && let Ok(LoopStep::Finished(result)) = &step
-            && let Some(reminder) = crate::modes::continuation(result)
+            && let Some(reminder) = crate::compaction::pursuit::next_input(result)
         {
             following_up |= terminal == FinishReason::Completed;
             if let Err(error) = driver.commit_input(vec![reminder], cancellation.clone()) {
@@ -6318,6 +6389,7 @@ mod tests {
                     .await;
                 let (driver, _) = test_driver(TestOutcome::Content, "structured-stop").await;
                 let (commands, rx) = mpsc::channel(1);
+                let (persistence, persistence_rx) = mpsc::channel(2);
                 let busy = Arc::new(AtomicBool::new(false));
                 let prompt_keys = Arc::new(identity::PromptKeys::default());
                 let background_stop = Arc::new(Notify::new());
@@ -6334,6 +6406,7 @@ mod tests {
                         voice_state,
                         token: 1,
                         commands,
+                        persistence,
                         integration: handle.clone(),
                         busy: busy.clone(),
                         background_jobs: jobs.clone(),
@@ -6368,6 +6441,7 @@ mod tests {
                         catalog: Vec::new(),
                         cursors: SessionCursorTracker::default(),
                         commands: rx,
+                        persistence: persistence_rx,
                         mcp_events: mcp.subscribe(id.to_string()).unwrap(),
                     },
                     handle.cancellation_handle().checkpoint(),
@@ -6403,6 +6477,16 @@ mod tests {
                 .await
                 .expect("queued prompt did not enter preparation");
                 assert_eq!(tasks.list_running().await.len(), 1);
+                // A config change must not wait for the blocked prompt, or
+                // cancel the job which is holding up prompt admission.
+                for value in ["on", "off"] {
+                    let response = timeout(Duration::from_secs(3), state.set_config(
+                        wire::SetSessionConfigOptionRequest::new(id.clone(), "persistent", value),
+                    )).await.expect("persistence toggle waited for prompt completion").unwrap();
+                    assert_eq!(serde_json::to_value(response).unwrap()["configOptions"][3]["currentValue"], value);
+                    assert!(busy.load(Ordering::Acquire));
+                    assert_eq!(tasks.list_running().await.len(), 1);
+                }
 
                 state.cancel(wire::CancelSessionNotification::new(id)).unwrap();
 
@@ -6986,7 +7070,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persistent_failure_preserves_only_a_completed_answer() {
+    async fn persistent_failure_reports_an_error_after_a_completed_answer() {
         for truncated in [false, true] {
             let integration = AcpIntegration::default();
             let recording = RecordingSink::default();
@@ -7023,7 +7107,7 @@ mod tests {
             if truncated {
                 assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
             } else {
-                assert_eq!(result.unwrap(), FinishReason::Completed);
+                assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
                 let updates = recording.updates.lock().unwrap();
                 assert!(updates.iter().any(|update| {
                     serde_json::to_string(&update.update)
@@ -7602,6 +7686,7 @@ mod tests {
                 voice_state: Default::default(),
                 token: 1,
                 commands,
+                persistence: mpsc::channel(1).0,
                 integration,
                 busy: busy.clone(),
                 background_jobs: jobs.clone(),
@@ -7682,6 +7767,7 @@ mod tests {
                 voice_state: state,
                 token: 1,
                 commands,
+                persistence: mpsc::channel(1).0,
                 integration,
                 busy: busy.clone(),
                 background_jobs: BackgroundJobs::default(),
@@ -7743,6 +7829,7 @@ mod tests {
             ))
             .unwrap();
         let (commands, mut received) = mpsc::channel(1);
+        let (persistence, changes) = mpsc::channel(1);
         server.sessions.lock().unwrap().insert(
             session_id.clone(),
             SessionHandle {
@@ -7754,6 +7841,7 @@ mod tests {
                 voice_state: Default::default(),
                 token: 1,
                 commands,
+                persistence,
                 integration,
                 busy: Arc::new(AtomicBool::new(false)),
                 background_jobs: BackgroundJobs::default(),
@@ -7769,6 +7857,22 @@ mod tests {
             .is_err()
         );
 
+        let rejected = timeout(
+            Duration::from_secs(1),
+            server.set_config(wire::SetSessionConfigOptionRequest::new(
+                session_id.clone(),
+                "persistent",
+                "off",
+            )),
+        )
+        .await
+        .expect("poison must reject live persistence changes")
+        .unwrap_err();
+        assert_eq!(
+            rejected.code,
+            agent_client_protocol::ErrorCode::INTERNAL_ERROR
+        );
+        assert!(changes.is_empty());
         for id in [session_id, wire::SessionId::new("missing-session")] {
             let error = timeout(
                 Duration::from_secs(1),
@@ -7910,6 +8014,7 @@ mod tests {
                     voice_state: Default::default(),
                     token,
                     commands,
+                    persistence: mpsc::channel(1).0,
                     integration,
                     busy: Arc::new(AtomicBool::new(false)),
                     background_jobs: BackgroundJobs::default(),
@@ -8186,6 +8291,7 @@ mod tests {
                         voice_state: Default::default(),
                         token,
                         commands,
+                        persistence: mpsc::channel(1).0,
                         background_jobs,
                         background_stop: None,
                         tasks,
@@ -8362,6 +8468,7 @@ mod tests {
                         voice_state: Default::default(),
                         token,
                         commands,
+                        persistence: mpsc::channel(1).0,
                         integration,
                         busy: Arc::new(AtomicBool::new(false)),
                         background_jobs: BackgroundJobs::default(),

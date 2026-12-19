@@ -5636,7 +5636,11 @@ impl App {
                     }
                     return Action::Voice(control);
                 }
-                let delivery = if self.working() {
+                let live_toggle = matches!(
+                    parse(self.editor.text(), !self.auth_methods.is_empty()),
+                    Parsed::ExecutionMode("persistent", _)
+                );
+                let delivery = if self.working() && !live_toggle {
                     if self.phase != Phase::Working {
                         self.toast("the agent is waiting for required input");
                         return Action::None;
@@ -11636,6 +11640,32 @@ mod tests {
             ));
             assert_eq!(app.editor.text(), "/pursue this goal");
         }
+    }
+
+    #[test]
+    fn persistent_toggle_during_work_is_a_config_change_not_a_steer_or_cancel() {
+        for (input, current) in [("/persistent off", true), ("/persistent", false)] {
+            let mut app = app();
+            app.phase = Phase::Working;
+            app.execution_modes.insert("persistent", current);
+            app.editor.insert_str(input);
+            assert!(matches!(
+                app.handle_key(press(KeyCode::Enter)),
+                Action::SelectExecutionMode { id: "persistent", enabled } if enabled != current
+            ));
+            assert!(app.editor.is_empty());
+            assert!(app.phase == Phase::Working);
+            assert_eq!(app.execution_modes["persistent"], current);
+        }
+        let mut app = app();
+        app.phase = Phase::Working;
+        app.execution_modes.insert("ultra", true);
+        app.editor.insert_str("/ultra off");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "/ultra off");
     }
 
     #[test]

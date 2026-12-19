@@ -118,7 +118,7 @@ const LOCAL_COMMANDS: &[Spec] = &[
     },
     Spec {
         token: "/persistent",
-        description: "Toggle Persistent mode [on|off]; /persistent off ends pursuit",
+        description: "Toggle Persistent mode [on|off]; off finishes current work",
         kind: Kind::ExecutionMode,
     },
     Spec {

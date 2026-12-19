@@ -533,7 +533,7 @@ impl OpenAiSubscriptionAdapter {
         &self,
         config: OpenAIResponsesConfig,
         session: SessionConfig,
-    ) -> Result<(OpenAIResponsesSession, Option<Box<PendingModeHint>>), LoopError> {
+    ) -> Result<(ResponsesSession, Option<Box<PendingModeHint>>), LoopError> {
         let modes = self.execution_modes;
         let pending = (self.reasoning_effort.is_none()
             && config.reasoning_effort.is_none()
@@ -546,9 +546,8 @@ impl OpenAiSubscriptionAdapter {
                     retry_observer: None,
                 })
             });
-        let inner = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone())
-            .start_session(session)
-            .await?;
+        let adapter = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone());
+        let inner = ResponsesSession::start(adapter, session).await?;
         Ok((inner, pending))
     }
 
@@ -1264,9 +1263,45 @@ impl ImageNormalizationCache {
     }
 }
 
+// Retain the configured adapter so a malformed stream can be replaced on a
+// fresh connection with the same session identity and authentication binding.
+#[derive(Clone)]
+struct ResponsesFactory {
+    adapter: OpenAIResponsesAdapter,
+    config: SessionConfig,
+    observer: Option<Arc<dyn agentkit_loop::RetryObserver>>,
+}
+
+struct ResponsesSession {
+    live: OpenAIResponsesSession,
+    factory: ResponsesFactory,
+}
+
+impl ResponsesSession {
+    async fn start(
+        adapter: OpenAIResponsesAdapter,
+        config: SessionConfig,
+    ) -> Result<Self, LoopError> {
+        let live = adapter.start_session(config.clone()).await?;
+        Ok(Self {
+            live,
+            factory: ResponsesFactory {
+                adapter,
+                config,
+                observer: None,
+            },
+        })
+    }
+
+    fn set_retry_observer(&mut self, observer: Option<Arc<dyn agentkit_loop::RetryObserver>>) {
+        self.live.set_retry_observer(observer.clone());
+        self.factory.observer = observer;
+    }
+}
+
 pub struct OpenAiSubscriptionSession {
     pending_hint: Option<Box<PendingModeHint>>,
-    inner: OpenAIResponsesSession,
+    inner: ResponsesSession,
     context_window: Arc<ContextWindowDiscovery>,
     authentication_binding: String,
     image_cache: ImageNormalizationCache,
@@ -1295,15 +1330,14 @@ impl ModelSession for OpenAiSubscriptionSession {
                     .config
                     .clone()
                     .with_reasoning_effort(effort.wire_id());
-                let mut inner = OpenAIResponsesAdapter::with_client(config, pending.client.clone())
-                    .start_session(pending.session.clone())
-                    .await?;
+                let adapter = OpenAIResponsesAdapter::with_client(config, pending.client.clone());
+                let mut inner = ResponsesSession::start(adapter, pending.session.clone()).await?;
                 inner.set_retry_observer(pending.retry_observer.clone());
                 self.inner = inner;
             }
             self.pending_hint = None;
         }
-        let model = self.inner.model_name().unwrap_or("unknown");
+        let model = self.inner.live.model_name().unwrap_or("unknown");
         request = super::adapter::project_tool_output_images(
             request,
             supports_tool_output_images(model),
@@ -1333,15 +1367,18 @@ impl ModelSession for OpenAiSubscriptionSession {
             request
         };
         self.inner
-            .begin_turn(request, cancellation)
+            .live
+            .begin_turn(request.clone(), cancellation)
             .await
             .map(|inner| OpenAiSubscriptionTurn {
+                replay: Some((self.inner.factory.clone(), request)),
+                emitted: false,
                 inner,
                 context_window: Arc::clone(&self.context_window),
             })
     }
     fn model_name(&self) -> Option<&str> {
-        self.inner.model_name()
+        self.inner.live.model_name()
     }
     fn provider_name(&self) -> Option<&str> {
         Some("openai-subscription")
@@ -1697,6 +1734,8 @@ fn encode_image_to_budget(
 
 pub struct OpenAiSubscriptionTurn {
     inner: UpstreamOpenAIResponsesTurn,
+    replay: Option<(ResponsesFactory, TurnRequest)>,
+    emitted: bool,
     context_window: Arc<ContextWindowDiscovery>,
 }
 
@@ -1710,7 +1749,59 @@ impl ModelTurn for OpenAiSubscriptionTurn {
         &mut self,
         cancellation: Option<agentkit_core::TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        let mut event = self.inner.next_event(cancellation).await?;
+        // Upstream retries transport errors itself, but stops on protocol
+        // errors. Permit one fresh request, never a replay of the tool loop.
+        let mut event = match self.inner.next_event(cancellation.clone()).await {
+            Err(LoopError::ProviderFailure(failure))
+                if failure.reason == agentkit_loop::ProviderFailureReason::Protocol
+                    && failure.accounting.attempts > 0 =>
+            {
+                let Some((factory, request)) = self.replay.take() else {
+                    return Err(LoopError::ProviderFailure(failure));
+                };
+                let delay = subscription_resilience().retry_delay(0, None);
+                if let Some(observer) = &factory.observer {
+                    observer.on_retry_event(agentkit_loop::ProviderRetryEvent::Scheduled(
+                        agentkit_loop::RetryProgress {
+                            route: failure.route,
+                            reason: failure.reason,
+                            upstream: failure.upstream,
+                            accounting: failure.accounting,
+                            next_delay: delay,
+                        },
+                    ));
+                }
+                if let Some(cancel) = &cancellation {
+                    if tokio::time::timeout(delay, cancel.cancelled())
+                        .await
+                        .is_ok()
+                    {
+                        return Err(LoopError::Cancelled);
+                    }
+                } else {
+                    tokio::time::sleep(delay).await;
+                }
+                let mut fresh = factory.adapter.start_session(factory.config).await?;
+                fresh.set_retry_observer(factory.observer);
+                self.inner = fresh.begin_turn(request, cancellation.clone()).await?;
+                if self.emitted {
+                    return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
+                }
+                self.inner.next_event(cancellation).await?
+            }
+            result => result?,
+        };
+        if event.is_some() {
+            self.emitted = true;
+            if self.replay.as_ref().is_some_and(|(factory, _)| {
+                !factory
+                    .config
+                    .consumer_capabilities
+                    .response_attempt_supersession
+            }) {
+                self.replay = None;
+            }
+        }
         if let Some(context_window) = self
             .context_window
             .value
@@ -2814,11 +2905,12 @@ mod tests {
     async fn selected_image_normalization_failure_does_not_invite_program_retry() {
         let config =
             OpenAIResponsesConfig::chatgpt_private("gpt-5.4", Authentication::bearer("test-key"));
-        let inner = OpenAIResponsesAdapter::new(config)
-            .unwrap()
-            .start_session(SessionConfig::new("image-session"))
-            .await
-            .unwrap();
+        let inner = ResponsesSession::start(
+            OpenAIResponsesAdapter::new(config).unwrap(),
+            SessionConfig::new("image-session"),
+        )
+        .await
+        .unwrap();
         let mut session = OpenAiSubscriptionSession {
             inner,
             pending_hint: None,
