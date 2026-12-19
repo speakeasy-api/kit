@@ -143,9 +143,12 @@ struct CachedWorkspaceBinding {
     workspace: Option<PathBuf>,
 }
 
+const CACHED_CATALOG_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CachedCatalog {
+    version: u32,
     fingerprint: CatalogFingerprint,
     workspace: PathBuf,
     entry: CatalogEntry,
@@ -895,6 +898,7 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         for metadata in [
             metadata_path(parent, session_id),
             catalog_metadata_path(parent, session_id),
+            parent.join(format!("{session_id}.catalog.metadata.json")),
             path.with_extension("workspace.metadata.json"),
         ] {
             match guarded.remove_file(&metadata) {
@@ -3813,7 +3817,10 @@ fn cached_catalog(
     let cache: CachedCatalog =
         serde_json::from_slice(&filesystem.read(catalog_metadata_path(directory, id)).ok()?)
             .ok()?;
-    if &cache.fingerprint != fingerprint || cache.workspace != root {
+    if cache.version != CACHED_CATALOG_VERSION
+        || &cache.fingerprint != fingerprint
+        || cache.workspace != root
+    {
         return None;
     }
     let entry = cache.entry;
@@ -3836,6 +3843,7 @@ fn backfill_catalog(
         return false;
     }
     let cache = CachedCatalog {
+        version: CACHED_CATALOG_VERSION,
         fingerprint,
         workspace: root.to_path_buf(),
         entry: entry.clone(),
@@ -3852,7 +3860,7 @@ fn backfill_catalog(
 // Independent processes and deferred resilient-Fs writes can publish in either
 // order; a stale cache is harmless because readers validate its fingerprint.
 fn catalog_metadata_path(directory: &Path, id: &str) -> PathBuf {
-    directory.join(format!("{id}.catalog.metadata.json"))
+    directory.join(format!("{id}.catalog.v2.metadata.json"))
 }
 
 fn valid_catalog_directory(path: &Path) -> bool {
@@ -5593,6 +5601,45 @@ mod tests {
         }
         assert!(scoped.join("workspace-catalog.v2.json").exists());
         assert_eq!(std::fs::read(&legacy_v1_index).unwrap(), b"{\"version\":1}");
+
+        // A v8 per-session sidecar lacking lineage fields is never promoted into the v2 catalog.
+        let v2_sidecar = catalog_metadata_path(&scoped, &child_id);
+        let mut legacy_sidecar: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&v2_sidecar).unwrap()).unwrap();
+        legacy_sidecar.as_object_mut().unwrap().remove("version");
+        legacy_sidecar["entry"]
+            .as_object_mut()
+            .unwrap()
+            .remove("forked_from");
+        legacy_sidecar["entry"]
+            .as_object_mut()
+            .unwrap()
+            .remove("forked_from_incarnation");
+        legacy_sidecar["entry"]
+            .as_object_mut()
+            .unwrap()
+            .remove("session_incarnation");
+        let legacy_sidecar_bytes = serde_json::to_vec(&legacy_sidecar).unwrap();
+        let legacy_v1_sidecar = scoped.join(format!("{child_id}.catalog.metadata.json"));
+        std::fs::write(&legacy_v1_sidecar, &legacy_sidecar_bytes).unwrap();
+        // Also overwrite the v2 sidecar with a versionless payload and remove the workspace index
+        // so both filename separation and version validation are exercised.
+        std::fs::write(&v2_sidecar, &legacy_sidecar_bytes).unwrap();
+        let _ = std::fs::remove_file(workspace_catalog_index_path(&scoped));
+        let rebuilt = catalog_for_workspace(&workspace, directory.path()).unwrap();
+        let rebuilt_child = rebuilt.iter().find(|e| e.id == child_id).unwrap();
+        assert_eq!(
+            rebuilt_child.forked_from.as_deref(),
+            Some(parent_id.as_str())
+        );
+        assert_eq!(
+            rebuilt_child.forked_from_incarnation.as_deref(),
+            Some(parent_incarnation.as_str())
+        );
+        assert_eq!(
+            std::fs::read(&legacy_v1_sidecar).unwrap(),
+            legacy_sidecar_bytes
+        );
 
         // Cache entry validator rejects malformed or self-referential lineage before publishing.
         let base_entry = CatalogEntry {

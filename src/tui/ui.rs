@@ -605,6 +605,8 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
         app.session_choice_rows.get(selected).and_then(|row| {
             if let Some(parent) = row.orphan_parent.as_deref() {
                 Some(format!("  ↳ forked from {parent} (not in list)"))
+            } else if let Some(parent) = row.unverified_parent.as_deref() {
+                Some(format!("  ↳ forked from {parent} (unverified)"))
             } else if let Some(parent) = row.capped_parent.as_deref() {
                 Some(format!("  ↳ forked from {parent} (depth {})", row.depth))
             } else if row.depth > 0 {
@@ -659,8 +661,12 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
             let is_selected = row_index == selected;
             let row = app.session_choice_rows.get(row_index);
             let prefix = row.map_or("", |r| r.prefix.as_str());
-            let parent_badge =
-                row.and_then(|r| r.orphan_parent.as_deref().or(r.capped_parent.as_deref()));
+            let parent_badge = row.and_then(|r| {
+                r.orphan_parent
+                    .as_deref()
+                    .or(r.unverified_parent.as_deref())
+                    .or(r.capped_parent.as_deref())
+            });
             let label = entry
                 .title
                 .as_deref()
@@ -5635,9 +5641,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 2_000,
-                session_incarnation: None,
+                session_incarnation: Some("inc-fork-child".into()),
                 forked_from: Some("root-parent".into()),
-                forked_from_incarnation: None,
+                forked_from_incarnation: Some("inc-root-parent".into()),
             },
             crate::session::CatalogEntry {
                 additional_directories: Vec::new(),
@@ -5646,7 +5652,7 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 1_000,
-                session_incarnation: None,
+                session_incarnation: Some("inc-root-parent".into()),
                 forked_from: None,
                 forked_from_incarnation: None,
             },
@@ -5657,9 +5663,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 500,
-                session_incarnation: None,
+                session_incarnation: Some("inc-orphan".into()),
                 forked_from: Some("gone-parent".into()),
-                forked_from_incarnation: None,
+                forked_from_incarnation: Some("inc-gone".into()),
             },
         ])));
         let tree = render(&mut app, 88, 10);
@@ -5726,9 +5732,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 1_735_689_600_000 + i as u64,
-                session_incarnation: None,
+                session_incarnation: Some(format!("inc-{id}")),
                 forked_from: parent.map(str::to_owned),
-                forked_from_incarnation: None,
+                forked_from_incarnation: parent.map(|p| format!("inc-{p}")),
             })
             .collect())));
         app.session_dialog.as_mut().unwrap().selected = 5;
@@ -5749,9 +5755,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 2_000,
-                session_incarnation: None,
+                session_incarnation: Some("inc-a".into()),
                 forked_from: Some("b".into()),
-                forked_from_incarnation: None,
+                forked_from_incarnation: Some("inc-b".into()),
             },
             crate::session::CatalogEntry {
                 additional_directories: Vec::new(),
@@ -5760,9 +5766,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 1_000,
-                session_incarnation: None,
+                session_incarnation: Some("inc-b".into()),
                 forked_from: Some("a".into()),
-                forked_from_incarnation: None,
+                forked_from_incarnation: Some("inc-a".into()),
             },
         ])));
         let cyclic_render = render(&mut app, 88, 10);

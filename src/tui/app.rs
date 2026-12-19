@@ -5509,6 +5509,10 @@ pub(crate) struct SessionLineageRow {
     /// (or replaced by a different session incarnation). Never set for edges
     /// rejected to break a cycle.
     pub(crate) orphan_parent: Option<String>,
+    /// Parent session ID when a session with that ID exists in the catalog but
+    /// lacks a matching durable incarnation (e.g. legacy v8 parent without an
+    /// incarnation), so the link cannot be confirmed against ID reuse.
+    pub(crate) unverified_parent: Option<String>,
     /// Immediate parent session ID when indentation reached the depth cap, so
     /// capped descendants stay distinguishable from siblings in the same column.
     pub(crate) capped_parent: Option<String>,
@@ -5535,6 +5539,7 @@ pub(crate) fn arrange_session_lineage(
         .collect();
     let mut candidate_parent: Vec<Option<usize>> = vec![None; count];
     let mut missing_parent: Vec<bool> = vec![false; count];
+    let mut unverified_parent: Vec<bool> = vec![false; count];
     for (index, entry) in entries.iter().enumerate() {
         let Some(parent_id) = entry.forked_from.as_deref() else {
             continue;
@@ -5546,14 +5551,23 @@ pub(crate) fn arrange_session_lineage(
         if parent_idx == index {
             continue;
         }
-        // Only attach when the candidate parent matches the recorded parent
-        // incarnation (so a replacement session reusing an explicit ID never
-        // adopts forks of the deleted original).
-        if entries[parent_idx].session_incarnation != entry.forked_from_incarnation {
-            missing_parent[index] = true;
-            continue;
+        // Only attach when both parent and fork carry matching durable
+        // incarnations; two missing incarnations cannot prove the session was
+        // not deleted and recreated with the same ID by an older binary.
+        match (
+            entries[parent_idx].session_incarnation.as_deref(),
+            entry.forked_from_incarnation.as_deref(),
+        ) {
+            (Some(parent_inc), Some(expected_inc)) if parent_inc == expected_inc => {
+                candidate_parent[index] = Some(parent_idx);
+            }
+            (None, None) => {
+                unverified_parent[index] = true;
+            }
+            _ => {
+                missing_parent[index] = true;
+            }
         }
-        candidate_parent[index] = Some(parent_idx);
     }
 
     // Break cycles in the functional candidate graph iteratively in O(N).
@@ -5670,6 +5684,7 @@ pub(crate) fn arrange_session_lineage(
                     SessionLineageRow {
                         prefix,
                         orphan_parent: None,
+                        unverified_parent: None,
                         capped_parent,
                         depth,
                     }
@@ -5677,6 +5692,9 @@ pub(crate) fn arrange_session_lineage(
                     SessionLineageRow {
                         prefix: String::new(),
                         orphan_parent: missing_parent[node]
+                            .then(|| entries[node].forked_from.clone())
+                            .flatten(),
+                        unverified_parent: unverified_parent[node]
                             .then(|| entries[node].forked_from.clone())
                             .flatten(),
                         capped_parent: None,
@@ -9712,9 +9730,9 @@ mod tests {
                 is_subagent: false,
                 additional_directories: Vec::new(),
                 updated_at,
-                session_incarnation: None,
+                session_incarnation: Some(format!("inc-{id}")),
                 forked_from: forked_from.map(str::to_owned),
-                forked_from_incarnation: None,
+                forked_from_incarnation: forked_from.map(|parent| format!("inc-{parent}")),
             };
         let (ordered, rows) = super::arrange_session_lineage(vec![
             entry("fork-new", 500, Some("root-old")),
@@ -9747,6 +9765,11 @@ mod tests {
         assert_eq!(cyclic.len(), 2);
         assert_eq!(cyclic_rows.len(), 2);
         assert!(cyclic_rows.iter().all(|row| row.orphan_parent.is_none()));
+        assert!(
+            cyclic_rows
+                .iter()
+                .all(|row| row.unverified_parent.is_none())
+        );
 
         // A replacement session reusing an explicit ID does not adopt old forks.
         let mut replacement = entry("project", 500, None);
@@ -9759,6 +9782,44 @@ mod tests {
         assert_eq!(replaced[1].id, "fork-1");
         assert_eq!(replaced_rows[1].prefix, "");
         assert_eq!(replaced_rows[1].orphan_parent.as_deref(), Some("project"));
+
+        // Two missing incarnations (e.g. v8 replacement reusing a legacy parent ID)
+        // stay unverified at depth 0 instead of drawing a confirmed parent-child edge.
+        let legacy_replacement = crate::session::CatalogEntry {
+            id: "project".into(),
+            title: Some("Replacement".into()),
+            preview: None,
+            is_subagent: false,
+            additional_directories: Vec::new(),
+            updated_at: 500,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
+        };
+        let legacy_fork = crate::session::CatalogEntry {
+            id: "branch".into(),
+            title: Some("Branch".into()),
+            preview: None,
+            is_subagent: false,
+            additional_directories: Vec::new(),
+            updated_at: 400,
+            session_incarnation: Some("inc-branch".into()),
+            forked_from: Some("project".into()),
+            forked_from_incarnation: None,
+        };
+        let (legacy_ordered, legacy_rows) =
+            super::arrange_session_lineage(vec![legacy_replacement, legacy_fork]);
+        let branch_pos = legacy_ordered
+            .iter()
+            .position(|entry| entry.id == "branch")
+            .unwrap();
+        assert_eq!(legacy_rows[branch_pos].depth, 0);
+        assert_eq!(legacy_rows[branch_pos].prefix, "");
+        assert_eq!(legacy_rows[branch_pos].orphan_parent, None);
+        assert_eq!(
+            legacy_rows[branch_pos].unverified_parent.as_deref(),
+            Some("project")
+        );
 
         // Capped descendants remain distinguishable from siblings at the cap boundary.
         let deep = vec![
