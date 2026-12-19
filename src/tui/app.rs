@@ -3287,7 +3287,8 @@ impl App {
     }
 
     /// Resets the view for an authoritative forked session replay while
-    /// preserving recoverable drafts (including any parked branch draft) in `pending_prompts`.
+    /// preserving recoverable drafts (including any parked branch draft) and
+    /// active composer attachments referenced by the surviving draft.
     pub fn reset_for_fork(&mut self, session_id: String) {
         let mut drafts: VecDeque<PendingPrompt> = self
             .pending_prompts
@@ -3316,12 +3317,23 @@ impl App {
                 status: PendingPromptStatus::Draft,
             });
         }
+        let editor_text = self.editor.text().to_owned();
+        let composer_attachments: Vec<Attachment> = self
+            .attachments
+            .drain(..)
+            .filter(|attachment| editor_text.contains(&attachment.placeholder))
+            .collect();
         self.begin_session(SessionPresentation::Conversation);
         self.finish_session_setup(session_id);
         self.session_dialog = None;
         for draft in &drafts {
             self.reserve_attachment_numbers(&draft.prompt.attachments);
             self.retain_attachment_files(&draft.prompt.attachments);
+        }
+        if !composer_attachments.is_empty() {
+            self.reserve_attachment_numbers(&composer_attachments);
+            self.retain_attachment_files(&composer_attachments);
+            self.restore_attachments(composer_attachments);
         }
         self.next_attachment = self.next_attachment.max(self.submitted_attachment);
         self.pending_prompts = drafts;
@@ -3336,6 +3348,7 @@ impl App {
             .iter()
             .filter(|pending| pending.status.is_draft())
             .flat_map(|pending| pending.prompt.attachments.iter())
+            .chain(self.attachments.iter())
             .filter_map(attachment_number)
             .max();
         if let Some(number) = max_draft {
@@ -11024,6 +11037,53 @@ mod tests {
         assert_eq!(commit_app.editor.text(), "parked draft [Image #1]");
         assert_eq!(commit_app.attachments.len(), 1);
         assert_eq!(commit_app.attachments[0].placeholder, "[Image #1]");
+
+        // 9. Branching directly from a reply after recalling /branch over a draft
+        //    with a temporary clipboard image keeps both the draft and image alive.
+        let mut direct_app = super::super::app::tests::app();
+        direct_app.can_fork = true;
+        direct_app.start_session("source".into());
+        direct_app.apply(Update::AgentMessage {
+            id: "a-direct".into(),
+            text: "reply to branch after".into(),
+            append: false,
+        });
+        direct_app.apply(Update::SessionCursor {
+            cursor_id: "cur-direct".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterAgentMessage(
+                "a-direct".into(),
+            )),
+            forkable: Some(true),
+        });
+        direct_app.editor.remember("/branch".into());
+        let (mut temp_file, temp_path) = super::super::attachment::create_private_png().unwrap();
+        std::io::Write::write_all(&mut temp_file, b"\x89PNG\r\n\x1a\n").unwrap();
+        drop(temp_file);
+        let temp_owned = super::super::attachment::own_temp_path(temp_path);
+        let saved_path = temp_owned.path().to_path_buf();
+        direct_app.attach_attachment(super::Attachment::clipboard_image(temp_owned, 8));
+        direct_app.paste(" inspect this");
+        let draft_before = direct_app.editor.text().to_owned();
+        step(&mut direct_app, press(KeyCode::Up));
+        assert_eq!(direct_app.editor.text(), "/branch");
+        step(&mut direct_app, press(KeyCode::Enter)); // opens picker (All: cur-direct)
+        assert!(matches!(
+            step(&mut direct_app, press(KeyCode::Enter)),
+            Action::Fork {
+                cursor_id: Some(cid),
+                prompt: None,
+                ..
+            } if cid == "cur-direct"
+        ));
+        direct_app.reset_for_fork("fork-direct".into());
+        direct_app.sync_fork_attachment_watermarks();
+        assert_eq!(direct_app.editor.text(), draft_before);
+        assert_eq!(direct_app.attachments.len(), 1);
+        assert_eq!(direct_app.attachments[0].placeholder, "[Image #1]");
+        assert!(
+            saved_path.exists(),
+            "temporary clipboard image must survive direct fork reset"
+        );
     }
 
     #[test]
