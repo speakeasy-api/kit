@@ -5226,24 +5226,56 @@ fn agent_part_of(content: ContentBlock) -> Option<AgentPart> {
     message_of(content).map(AgentPart::Text)
 }
 
+fn plain_image_labels(text: &str) -> Vec<(usize, String)> {
+    let mut labels = Vec::new();
+    for (line_index, line) in text.split('\n').enumerate() {
+        let mut search_from = 0;
+        while let Some(rel) = line[search_from..].find("[Image #") {
+            let start = search_from + rel;
+            let digits_start = start + "[Image #".len();
+            if let Some(offset) = line[digits_start..].find(']') {
+                let bracket_end = digits_start + offset;
+                let digits = &line[digits_start..bracket_end];
+                let followed_by_link = line.as_bytes().get(bracket_end + 1) == Some(&b'(');
+                if !followed_by_link
+                    && !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    labels.push((line_index, format!("[Image #{digits}]")));
+                }
+            }
+            search_from = digits_start;
+        }
+    }
+    labels
+}
+
 fn user_message_of(blocks: Vec<ContentBlock>) -> (String, Vec<UserImage>) {
     let mut text = String::new();
     let mut images = Vec::new();
     let mut image_ordinal = 0;
     let mut separate_after_image = false;
     let mut available_image_links = Vec::new();
+    let mut available_plain_labels = Vec::new();
 
     for block in blocks {
         match block {
             ContentBlock::Image(image) => {
                 image_ordinal += 1;
                 let uri = image.uri.filter(|uri| safe_media_uri(uri));
-                let existing_line = uri.as_deref().and_then(|uri| {
-                    let index = available_image_links
+                let existing_line = if let Some(uri) = uri.as_deref() {
+                    available_image_links
                         .iter()
-                        .position(|(_, candidate)| candidate == uri)?;
-                    Some(available_image_links.remove(index).0)
-                });
+                        .position(|(_, candidate)| candidate == uri)
+                        .map(|index| available_image_links.remove(index).0)
+                } else {
+                    let expected = format!("[Image #{image_ordinal}]");
+                    available_plain_labels
+                        .iter()
+                        .position(|(_, label)| *label == expected)
+                        .or_else(|| (!available_plain_labels.is_empty()).then_some(0))
+                        .map(|index| available_plain_labels.remove(index).0)
+                };
                 let line =
                     existing_line.unwrap_or_else(|| {
                         if !text.is_empty() && !text.ends_with('\n') {
@@ -5280,6 +5312,11 @@ fn user_message_of(blocks: Vec<ContentBlock>) -> (String, Vec<UserImage>) {
                     markdown::image_label_links(&content)
                         .into_iter()
                         .map(|(line, uri)| (first_line + line, uri)),
+                );
+                available_plain_labels.extend(
+                    plain_image_labels(&content)
+                        .into_iter()
+                        .map(|(line, label)| (first_line + line, label)),
                 );
                 text.push_str(&content);
                 if !content.is_empty() {
@@ -10569,5 +10606,10 @@ mod scheduler_event_tests {
         let blocks = prompt_blocks(&inline_prompt).expect("inline image blocks");
         assert_eq!(blocks.len(), 2);
         assert!(matches!(blocks[1], ContentBlock::Image(_)));
+        // Round-trip through user_message_of preserves the single placeholder without duplication.
+        let (replayed_text, replayed_images) = user_message_of(blocks);
+        assert_eq!(replayed_text, inline_prompt.text);
+        assert_eq!(replayed_images.len(), 1);
+        assert_eq!(replayed_images[0].line, 0);
     }
 }

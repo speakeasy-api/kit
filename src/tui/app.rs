@@ -4439,58 +4439,113 @@ impl App {
         }
     }
 
+    fn line_byte_range(text: &str, target_line: usize) -> Option<(usize, usize)> {
+        let mut line_index = 0;
+        let mut start = 0;
+        for (idx, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                if line_index == target_line {
+                    return Some((start, idx));
+                }
+                line_index += 1;
+                start = idx + 1;
+            }
+        }
+        (line_index == target_line).then_some((start, text.len()))
+    }
+
     fn claim_image_placeholder(
         text: &mut String,
+        target_line: usize,
+        cached_uri: Option<&str>,
         source_uri: Option<&str>,
         claimed: &mut std::collections::HashSet<String>,
         next_number: &mut usize,
     ) -> String {
-        // 1. Prefer unwrapping a markdown link `[Image #N](<uri>)` for this image.
-        let mut search_from = 0;
-        while let Some(rel) = text[search_from..].find("[Image #") {
-            let start = search_from + rel;
-            let digits_start = start + "[Image #".len();
-            let digits_end = text[digits_start..]
-                .find(']')
-                .map(|offset| digits_start + offset);
-            if let Some(bracket_end) = digits_end {
-                let digits = &text[digits_start..bracket_end];
-                if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
-                    let placeholder = format!("[Image #{digits}]");
-                    if !claimed.contains(&placeholder) {
+        let find_link_with_uri = |haystack: &str, range: Range<usize>, uri: &str| {
+            let mut search_from = range.start;
+            while search_from < range.end
+                && let Some(rel) = haystack[search_from..range.end].find("[Image #")
+            {
+                let start = search_from + rel;
+                let digits_start = start + "[Image #".len();
+                if let Some(offset) = haystack[digits_start..range.end].find(']') {
+                    let bracket_end = digits_start + offset;
+                    let digits = &haystack[digits_start..bracket_end];
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        let placeholder = format!("[Image #{digits}]");
                         let after_bracket = bracket_end + 1;
-                        if text.as_bytes().get(after_bracket) == Some(&b'(')
-                            && let Some(close_rel) = text[after_bracket + 1..].find(')')
+                        if !claimed.contains(&placeholder)
+                            && haystack.as_bytes().get(after_bracket) == Some(&b'(')
+                            && let Some(close_rel) =
+                                haystack[after_bracket + 1..range.end].find(')')
                         {
-                            let uri_slice = &text[after_bracket + 1..after_bracket + 1 + close_rel];
-                            if source_uri.is_none() || source_uri == Some(uri_slice) {
+                            let uri_slice =
+                                &haystack[after_bracket + 1..after_bracket + 1 + close_rel];
+                            if uri_slice == uri {
                                 let link_end = after_bracket + 1 + close_rel + 1;
-                                text.replace_range(start..link_end, &placeholder);
-                                claimed.insert(placeholder.clone());
-                                return placeholder;
+                                return Some((start..link_end, placeholder));
                             }
-                        } else if source_uri.is_none() {
+                        }
+                    }
+                }
+                search_from = digits_start;
+            }
+            None
+        };
+
+        for uri in [cached_uri, source_uri].into_iter().flatten() {
+            // Prefer the image's exact transcript line, then fall back to exact URI match.
+            let found = Self::line_byte_range(text, target_line)
+                .and_then(|(s, e)| find_link_with_uri(text, s..e, uri))
+                .or_else(|| find_link_with_uri(text, 0..text.len(), uri));
+            if let Some((range, placeholder)) = found {
+                text.replace_range(range, &placeholder);
+                claimed.insert(placeholder.clone());
+                return placeholder;
+            }
+        }
+        // Match a plain `[Image #N]` (never a Markdown link) on the image's associated
+        // transcript line (covers both URI-less images and source URIs stripped by apply_message).
+        if let Some((line_start, line_end)) = Self::line_byte_range(text, target_line) {
+            let mut search_from = line_start;
+            while search_from < line_end
+                && let Some(rel) = text[search_from..line_end].find("[Image #")
+            {
+                let start = search_from + rel;
+                let digits_start = start + "[Image #".len();
+                if let Some(offset) = text[digits_start..line_end].find(']') {
+                    let bracket_end = digits_start + offset;
+                    let digits = &text[digits_start..bracket_end];
+                    let followed_by_link = text.as_bytes().get(bracket_end + 1) == Some(&b'(');
+                    if !followed_by_link
+                        && !digits.is_empty()
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        let placeholder = format!("[Image #{digits}]");
+                        if !claimed.contains(&placeholder) {
                             claimed.insert(placeholder.clone());
                             return placeholder;
                         }
                     }
                 }
+                search_from = digits_start;
             }
-            search_from = digits_start;
         }
-        // 2. Fallback: unwrap any remaining unclaimed `[Image #N](...)` or plain `[Image #N]`.
-        if source_uri.is_some() {
-            return Self::claim_image_placeholder(text, None, claimed, next_number);
+
+        // Could not resolve an existing associated label; allocate a fresh unused placeholder.
+        loop {
+            *next_number = next_number.saturating_add(1);
+            let placeholder = format!("[Image #{next_number}]");
+            if !claimed.contains(&placeholder) && !text.contains(&placeholder) {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&placeholder);
+                claimed.insert(placeholder.clone());
+                return placeholder;
+            }
         }
-        // 3. No placeholder present in text; allocate and append a new one.
-        *next_number = next_number.saturating_add(1);
-        let placeholder = format!("[Image #{next_number}]");
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&placeholder);
-        claimed.insert(placeholder.clone());
-        placeholder
     }
 
     fn restore_historical_user_prompt(
@@ -4503,8 +4558,11 @@ impl App {
         let mut restored = Vec::new();
         let mut unrestored_images = 0usize;
         for image in &user.images {
+            let cached_uri = self.attachment_cache.image_uri(image.key);
             let placeholder = Self::claim_image_placeholder(
                 &mut text,
+                image.line,
+                cached_uri.as_deref(),
                 image.source_uri.as_deref(),
                 &mut claimed,
                 &mut next_number,
@@ -10780,6 +10838,23 @@ mod tests {
                 command_draft: None,
             } if cid == "cur-img" && prompt.attachments.len() == 1
         ));
+
+        // 4b. URI-less image on line 1 must not strip an unrelated Markdown link on line 0.
+        let link = "See [Image #9](https://example.com/reference)";
+        let uri_less = super::UserImage::new("iVBORw0KGgo=".into(), "image/png".into(), 1)
+            .expect("valid uri-less image");
+        let user_with_ref_link = super::UserMessage {
+            text: format!("{link}\n[Image #1]"),
+            images: vec![uri_less],
+        };
+        let (restored_text, restored_attachments, _) =
+            img_app.restore_historical_user_prompt(&user_with_ref_link);
+        assert!(
+            restored_text.starts_with(link),
+            "unrelated markdown link must remain intact: {restored_text}"
+        );
+        assert_eq!(restored_attachments.len(), 1);
+        assert_eq!(restored_attachments[0].placeholder, "[Image #1]");
 
         // 5. Recalling /branch over an unsent draft preserves that draft across checkout cancel.
         let mut recall_app = super::super::app::tests::app();
