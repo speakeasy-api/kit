@@ -484,7 +484,8 @@ impl PreparedPrivateReplace {
                 )?;
                 Fs::entry(&mut state, path, Some(object))?;
             }
-            let action = Fs::put_action(&mut state, &self.path, self.image, self.permissions);
+            let action =
+                Fs::put_action(&mut state, &self.path, self.image, self.permissions, false);
             fs.submit(&mut state, action)?;
             // Quiescence excludes old live handles; acquisitions creating one
             // invalidate the ticket. Therefore replacement cannot rebind a handle.
@@ -668,6 +669,7 @@ enum Action {
         parent_identity: Option<FileIdentity>,
         image: Image,
         permissions: Permissions,
+        create_new: bool,
         stage: u8,
     },
     Mkdir {
@@ -1295,10 +1297,17 @@ impl Fs {
         // Share logical identity only while the named inode still matches.
         // Explicit and external replacements must remain distinct.
         for object in s.objects.iter().filter_map(|w| w.upgrade()) {
-            let held = lock(&object)?;
+            let mut held = lock(&object)?;
             if held.path.as_deref() == Some(path)
                 && same_disk_identity(held.meta.disk_identity, opened.meta.disk_identity)
             {
+                if !held.dirty && matches!(held.image.source, Source::Native(_)) {
+                    let identity = held.meta.identity;
+                    held.image.base_len = opened.image.base_len;
+                    held.image.len = opened.image.len;
+                    held.meta = opened.meta;
+                    held.meta.identity = identity;
+                }
                 drop(held);
                 return Ok(object);
             }
@@ -1518,7 +1527,13 @@ impl Fs {
         }
         Ok(None)
     }
-    fn put_action(s: &mut State, path: &Path, image: Image, permissions: Permissions) -> Action {
+    fn put_action(
+        s: &mut State,
+        path: &Path,
+        image: Image,
+        permissions: Permissions,
+        create_new: bool,
+    ) -> Action {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         s.next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         static START: OnceLock<u128> = OnceLock::new();
@@ -1541,6 +1556,7 @@ impl Fs {
             parent_identity: None,
             image,
             permissions,
+            create_new,
             stage: 0,
         }
     }
@@ -1818,6 +1834,7 @@ impl Fs {
                 parent_identity,
                 image,
                 permissions,
+                create_new,
                 stage,
             } => {
                 let directory = path.parent().ok_or_else(|| {
@@ -1888,7 +1905,11 @@ impl Fs {
                         *stage = 2;
                     }
                     if *stage == 2 {
-                        b.rename(temp, path)?;
+                        if *create_new {
+                            b.rename_no_replace(temp, path)?;
+                        } else {
+                            b.rename(temp, path)?;
+                        }
                         *stage = 3;
                     }
                 }
@@ -2049,6 +2070,25 @@ impl Fs {
             Err(e) => Err(e),
         }
     }
+    fn read_native_to_end(f: &mut dyn BackendFile) -> io::Result<Vec<u8>> {
+        let hint = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
+        let mut data = Zeroizing::new(Vec::new());
+        data.try_reserve(hint).map_err(|_| allocation_oom())?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut chunk = Zeroizing::new([0u8; 8192]);
+        loop {
+            match f.read(&mut *chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.try_reserve(n).map_err(|_| allocation_oom())?;
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(std::mem::take(&mut *data))
+    }
     pub fn read<P: AsRef<Path>>(&self, path: P) -> io::Result<Vec<u8>> {
         let norm = self.norm(path.as_ref())?;
         let fast = {
@@ -2064,16 +2104,18 @@ impl Fs {
                     ..Default::default()
                 },
             )?;
-            let len = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
-            let mut data = Zeroizing::new(Vec::new());
-            data.try_reserve_exact(len).map_err(|_| allocation_oom())?;
-            data.resize(len, 0);
-            f.read_exact(&mut data)?;
-            return Ok(std::mem::take(&mut *data));
+            return Self::read_native_to_end(&mut *f);
         }
         let file = self.open(path)?;
         let _state = self.state()?;
-        let image = lock(&file.object)?.image.clone();
+        let (image, dirty) = {
+            let object = lock(&file.object)?;
+            (object.image.clone(), object.dirty)
+        };
+        if !dirty && let Source::Native(native) = &image.source {
+            let mut native = lock(native)?;
+            return Self::read_native_to_end(&mut **native);
+        }
         let len = usize::try_from(image.len).map_err(|_| allocation_oom())?;
         let mut data = Zeroizing::new(Vec::new());
         data.try_reserve_exact(len).map_err(|_| allocation_oom())?;
@@ -2157,7 +2199,13 @@ impl Fs {
             permissions: perms.clone(),
             modified: SystemTime::now(),
         };
-        let a = Self::put_action(&mut s, &path, Image::memory(data.clone()), perms);
+        let a = Self::put_action(
+            &mut s,
+            &path,
+            Image::memory(data.clone()),
+            perms,
+            create_new,
+        );
         self.submit(&mut s, a)?;
         if new_object {
             // Acceptance replaces the logical name even when publication is queued.
@@ -2177,6 +2225,7 @@ impl Fs {
         };
         Self::entry(&mut s, path.clone(), Some(object))?;
         self.rebase(&mut s)?;
+        Self::prune(&mut s);
         Ok(())
     }
     fn prune(s: &mut State) {
@@ -2861,7 +2910,7 @@ impl OpenOptions {
                 modified: SystemTime::now(),
             };
             let obj = fs.live_object(&s, &p)?;
-            let a = Fs::put_action(&mut s, &p, Image::memory(data.clone()), perms);
+            let a = Fs::put_action(&mut s, &p, Image::memory(data.clone()), perms, o.create_new);
             fs.submit(&mut s, a)?;
             let object = if let Some(obj) = obj {
                 *lock(&obj)? = Object::memory(data.clone(), meta);
@@ -3005,7 +3054,7 @@ impl File {
         if let Some(path) = &path {
             s.entries.try_reserve(1).map_err(|_| allocation_oom())?;
             s.objects.try_reserve(1).map_err(|_| allocation_oom())?;
-            let action = Fs::put_action(&mut s, path, image.clone(), perms);
+            let action = Fs::put_action(&mut s, path, image.clone(), perms, false);
             self.fs.submit(&mut s, action)
         } else {
             self.fs.reserve(&mut s, image.payload_bytes(), 0)?;
@@ -3112,8 +3161,11 @@ impl File {
                                     return Ok(());
                                 }
                                 Err(e) => {
-                                    let _ = writable.set_len(start);
-                                    if !self.fs.bufferable(&e) {
+                                    let rolled_back = writable
+                                        .set_len(start)
+                                        .and_then(|()| writable.metadata())
+                                        .is_ok_and(|meta| meta.len() == start);
+                                    if !rolled_back || !self.fs.bufferable(&e) {
                                         return Err(e);
                                     }
                                 }

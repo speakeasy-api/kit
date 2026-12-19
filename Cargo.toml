@@ -143,6 +143,3 @@ todo = "deny"
 unimplemented = "deny"
 disallowed_methods = "deny"
 disallowed_macros = "deny"
-
-[profile.release]
-strip = "symbols"

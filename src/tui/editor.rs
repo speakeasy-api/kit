@@ -428,7 +428,8 @@ fn segments(line: &str, width: usize) -> Vec<(usize, usize)> {
     let mut used = 0;
     let mut last_break = None;
     for (index, character) in line.char_indices() {
-        let advance = unicode_width::UnicodeWidthChar::width(character).unwrap_or(0);
+        let mut utf8 = [0u8; 4];
+        let advance = character.encode_utf8(&mut utf8).width();
         if used + advance > width {
             let cut = last_break.filter(|cut| *cut > start).unwrap_or(index);
             if cut > start {
@@ -658,5 +659,16 @@ mod tests {
         let mut editor = editor("hello");
         assert!(!editor.replace_command_token("/model"));
         assert_eq!(editor.text(), "hello");
+    }
+
+    #[test]
+    fn segments_match_string_width_for_tabs() {
+        use unicode_width::UnicodeWidthStr;
+        let line = "a\tb";
+        let rows = super::segments(line, 2);
+        assert!(
+            rows.iter()
+                .all(|&(start, end)| line[start..end].width() <= 2)
+        );
     }
 }

@@ -219,6 +219,13 @@ impl Backend for Injected {
         self.faults.pause_at(Point::AfterRename);
         Ok(())
     }
+    fn rename_no_replace(&self, a: &Path, b: &Path) -> io::Result<()> {
+        self.faults.check(Point::Rename)?;
+        self.disk.rename_no_replace(a, b)?;
+        self.faults.panic_at(Point::AfterRename);
+        self.faults.pause_at(Point::AfterRename);
+        Ok(())
+    }
     fn set_permissions(&self, p: &Path, mode: Permissions) -> io::Result<()> {
         self.faults.check(Point::Chmod)?;
         self.disk.set_permissions(p, mode)
@@ -2780,4 +2787,231 @@ fn append_durable_writes_in_place_when_healthy_and_buffers_on_outage() {
         native::read(&path).unwrap(),
         b"header\nline1\nline2\nline3\n"
     );
+}
+
+#[test]
+#[cfg(unix)]
+fn slow_path_read_sees_external_same_inode_resize_with_live_handle() {
+    let t = Fixture::new();
+    let watched = t.path("watched.jsonl");
+    let unrelated = t.path("unrelated.txt");
+    t.fs.create_new_private(&watched, b"line1\n").unwrap();
+    // Hold an open clean native handle so `s.objects` tracks the inode.
+    let _held = t.fs.open(&watched).unwrap();
+
+    // Queue an unrelated pending write so `Fs::read` must use its slow path.
+    t.faults.arm(Point::Write, libc::ENOSPC);
+    t.fs.write(&unrelated, b"pending").unwrap();
+    assert_eq!(t.fs.status().pending_operations, 1);
+
+    // Externally grow and then shrink the same inode in place.
+    native::write(&watched, b"line1\n{\n").unwrap();
+    assert_eq!(t.fs.read(&watched).unwrap(), b"line1\n{\n");
+    native::write(&watched, b"ok\n").unwrap();
+    assert_eq!(t.fs.read(&watched).unwrap(), b"ok\n");
+
+    t.faults.clear();
+    t.fs.require_disk(&unrelated).unwrap();
+}
+
+#[test]
+#[cfg(unix)]
+fn create_new_enforces_exclusive_publication_atomically() {
+    struct RacingBackend {
+        disk: DiskBackend,
+        target: PathBuf,
+        installed: std::sync::atomic::AtomicBool,
+    }
+    impl Backend for RacingBackend {
+        fn open(&self, path: &Path, options: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open(path, options)
+        }
+        fn metadata(&self, path: &Path, follow: bool) -> io::Result<native::Metadata> {
+            self.disk.metadata(path, follow)
+        }
+        fn identity(&self, path: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+            self.disk.identity(path, follow)
+        }
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<DiskEntry>> {
+            self.disk.read_dir(path)
+        }
+        fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.read_link(path)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.canonicalize(path)
+        }
+        fn create_dir(&self, path: &Path, private: bool) -> io::Result<()> {
+            self.disk.create_dir(path, private)
+        }
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            self.disk.remove_file(path)
+        }
+        fn remove_dir(&self, path: &Path) -> io::Result<()> {
+            self.disk.remove_dir(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            if to == self.target && !self.installed.swap(true, Ordering::SeqCst) {
+                native::write(to, b"other writer").unwrap();
+            }
+            self.disk.rename_no_replace(from, to)
+        }
+        fn set_permissions(&self, path: &Path, p: Permissions) -> io::Result<()> {
+            self.disk.set_permissions(path, p)
+        }
+        fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            self.disk.sync_directory(path)
+        }
+        fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+            self.disk.acquire_lease(request)
+        }
+        fn open_beneath(&self, root: &Path, relative: &Path) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open_beneath(root, relative)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let target = root.path().canonicalize().unwrap().join("artifact");
+    let fs = Fs::new(Arc::new(RacingBackend {
+        disk: DiskBackend,
+        target: target.clone(),
+        installed: std::sync::atomic::AtomicBool::new(false),
+    }));
+    let err = fs.create_new(&target, b"ours").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(native::read(&target).unwrap(), b"other writer");
+    assert_eq!(fs.status().pending_operations, 0);
+}
+
+#[test]
+#[cfg(unix)]
+fn append_durable_does_not_retry_when_rollback_fails() {
+    struct PartialNoRollbackFile {
+        inner: Box<dyn BackendFile>,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Read for PartialNoRollbackFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Write for PartialNoRollbackFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.fail.load(Ordering::SeqCst) {
+                let _ = self.inner.write_all(&buf[..1.min(buf.len())]);
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for PartialNoRollbackFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl BackendFile for PartialNoRollbackFile {
+        fn metadata(&self) -> io::Result<native::Metadata> {
+            self.inner.metadata()
+        }
+        fn identity(&self) -> io::Result<Option<FileIdentity>> {
+            self.inner.identity()
+        }
+        fn set_len(&self, len: u64) -> io::Result<()> {
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            self.inner.set_len(len)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn sync_all(&self) -> io::Result<()> {
+            self.inner.sync_all()
+        }
+        fn set_permissions(&self, p: Permissions) -> io::Result<()> {
+            self.inner.set_permissions(p)
+        }
+    }
+    struct PartialNoRollbackBackend {
+        disk: DiskBackend,
+        fail: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Backend for PartialNoRollbackBackend {
+        fn open(&self, path: &Path, options: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+            let inner = self.disk.open(path, options)?;
+            if options.append {
+                Ok(Box::new(PartialNoRollbackFile {
+                    inner,
+                    fail: Arc::clone(&self.fail),
+                }))
+            } else {
+                Ok(inner)
+            }
+        }
+        fn metadata(&self, path: &Path, follow: bool) -> io::Result<native::Metadata> {
+            self.disk.metadata(path, follow)
+        }
+        fn identity(&self, path: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+            self.disk.identity(path, follow)
+        }
+        fn read_dir(&self, path: &Path) -> io::Result<Vec<DiskEntry>> {
+            self.disk.read_dir(path)
+        }
+        fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.read_link(path)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.canonicalize(path)
+        }
+        fn create_dir(&self, path: &Path, private: bool) -> io::Result<()> {
+            self.disk.create_dir(path, private)
+        }
+        fn remove_file(&self, path: &Path) -> io::Result<()> {
+            self.disk.remove_file(path)
+        }
+        fn remove_dir(&self, path: &Path) -> io::Result<()> {
+            self.disk.remove_dir(path)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename_no_replace(from, to)
+        }
+        fn set_permissions(&self, path: &Path, p: Permissions) -> io::Result<()> {
+            self.disk.set_permissions(path, p)
+        }
+        fn sync_directory(&self, path: &Path) -> io::Result<()> {
+            self.disk.sync_directory(path)
+        }
+        fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+            self.disk.acquire_lease(request)
+        }
+        fn open_beneath(&self, root: &Path, relative: &Path) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open_beneath(root, relative)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("transcript.jsonl");
+    let fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fs = Fs::new(Arc::new(PartialNoRollbackBackend {
+        disk: DiskBackend,
+        fail: Arc::clone(&fail),
+    }));
+    fs.create_new_private(&path, b"first\n").unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open_in(&fs, &path)
+        .unwrap();
+    fail.store(true, Ordering::SeqCst);
+    assert!(file.append_durable(b"second\n").is_err());
+    assert_eq!(fs.status().pending_operations, 0);
 }

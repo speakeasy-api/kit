@@ -107,6 +107,15 @@ pub trait Backend: Send + Sync {
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()>;
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        if self.metadata(to, false).is_ok() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination already exists",
+            ));
+        }
+        self.rename(from, to)
+    }
     fn set_permissions(&self, path: &Path, p: Permissions) -> io::Result<()>;
     fn sync_directory(&self, path: &Path) -> io::Result<()>;
     fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>>;
@@ -233,6 +242,9 @@ impl Backend for DiskBackend {
     }
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         native::rename(from, to)
+    }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        native::rename_no_replace(from, to)
     }
     fn set_permissions(&self, path: &Path, p: Permissions) -> io::Result<()> {
         native::set_permissions(path, p)
@@ -560,6 +572,72 @@ mod native {
             Err(io::Error::last_os_error())
         }
     }
+    pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+        let a = parent(from)?;
+        let b = parent(to)?;
+        #[cfg(target_os = "macos")]
+        {
+            // SAFETY: both parent descriptors and names remain live.
+            if unsafe {
+                libc::renameatx_np(
+                    a.dir.as_raw_fd(),
+                    a.name.as_ptr(),
+                    b.dir.as_raw_fd(),
+                    b.name.as_ptr(),
+                    libc::RENAME_EXCL,
+                )
+            } == 0
+            {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::ENOTSUP) {
+                return Err(err);
+            }
+        }
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: both parent descriptors and names remain live.
+            if unsafe {
+                libc::syscall(
+                    libc::SYS_renameat2,
+                    a.dir.as_raw_fd(),
+                    a.name.as_ptr(),
+                    b.dir.as_raw_fd(),
+                    b.name.as_ptr(),
+                    libc::RENAME_NOREPLACE,
+                )
+            } == 0
+            {
+                return Ok(());
+            }
+            let err = io::Error::last_os_error();
+            if !matches!(
+                err.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) {
+                return Err(err);
+            }
+        }
+        // Fallback: POSIX atomic linkat (fails with EEXIST if destination exists)
+        // followed by removing the temporary source name.
+        // SAFETY: both parent descriptors and names remain live.
+        if unsafe {
+            libc::linkat(
+                a.dir.as_raw_fd(),
+                a.name.as_ptr(),
+                b.dir.as_raw_fd(),
+                b.name.as_ptr(),
+                0,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: source parent descriptor and name remain live.
+        let _ = unsafe { libc::unlinkat(a.dir.as_raw_fd(), a.name.as_ptr(), 0) };
+        Ok(())
+    }
     pub(super) fn set_permissions(path: &Path, permissions: Permissions) -> io::Result<()> {
         let p = parent(path)?;
         let file = open_at(
@@ -806,6 +884,13 @@ mod native {
         let a = parent(from)?;
         let b = parent(to)?;
         fs::rename(&a.path, &b.path)
+    }
+    pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+        let a = parent(from)?;
+        let b = parent(to)?;
+        fs::hard_link(&a.path, &b.path)?;
+        let _ = fs::remove_file(&a.path);
+        Ok(())
     }
     pub(super) fn set_permissions(path: &Path, permissions: Permissions) -> io::Result<()> {
         let p = parent(path)?;

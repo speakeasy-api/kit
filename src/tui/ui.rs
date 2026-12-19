@@ -1829,6 +1829,7 @@ fn refresh_transcript_cache_pass(
                 stable_prefix: String::new(),
                 prefix_rows: 0,
                 prefix_lines: 0,
+                prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
             }
         };
         if missing || cached.rows.len() != old_count {
@@ -1886,12 +1887,20 @@ fn incremental_agent_rows(
             stable_prefix: String::new(),
             prefix_rows: 0,
             prefix_lines: 0,
+            prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
         });
     let offset = cached.stable_prefix.len();
     let suffix = &text[offset..];
     let (stable_bytes, stable_lines) = markdown::stable_prefix_split(suffix, reserve_images);
     cached.rows.truncate(cached.prefix_rows);
-    let (mut rows, mut images) = agent_block_rows(suffix, block, width, reserve_images);
+    let (mut rows, mut images, next_budget) = agent_block_rows_with_budget(
+        suffix,
+        block,
+        width,
+        reserve_images,
+        cached.prefix_syntax_budget,
+        stable_lines,
+    );
     let new_prefix_rows = rows
         .iter()
         .take_while(|row| row.1.2.is_some_and(|line| line < stable_lines))
@@ -1913,6 +1922,7 @@ fn incremental_agent_rows(
     cached.stable_prefix.push_str(&suffix[..stable_bytes]);
     cached.prefix_rows += new_prefix_rows;
     cached.prefix_lines += stable_lines;
+    cached.prefix_syntax_budget = next_budget;
     cached.revision = revision;
     cached
 }
@@ -1968,18 +1978,48 @@ fn agent_block_rows(
     width: usize,
     reserve_images: bool,
 ) -> (Vec<CachedTranscriptRow>, Vec<CachedTranscriptImage>) {
+    let (rows, placements, _) = agent_block_rows_with_budget(
+        text,
+        block_index,
+        width,
+        reserve_images,
+        markdown::SYNTAX_DOCUMENT_BUDGET,
+        0,
+    );
+    (rows, placements)
+}
+
+fn agent_block_rows_with_budget(
+    text: &str,
+    block_index: usize,
+    width: usize,
+    reserve_images: bool,
+    syntax_budget: usize,
+    prefix_lines: usize,
+) -> (Vec<CachedTranscriptRow>, Vec<CachedTranscriptImage>, usize) {
     let mut rows = Vec::new();
     let mut placements = Vec::new();
     if !reserve_images || !text.contains("![") {
-        append_agent_rows(&mut rows, text, 0, block_index, width);
-        return (rows, placements);
+        let remaining = append_agent_rows_with_budget(
+            &mut rows,
+            text,
+            0,
+            block_index,
+            width,
+            syntax_budget,
+            prefix_lines,
+        );
+        return (rows, placements, remaining);
     }
     let mut references = markdown::image_references(text).into_iter().peekable();
-    for (line_index, (line, code, source)) in
-        markdown::render_copyable_with_sources(text, Some(width), true)
-            .into_iter()
-            .enumerate()
-    {
+    let (rendered, remaining) = markdown::render_copyable_with_sources_with_budget(
+        text,
+        Some(width),
+        true,
+        syntax_budget,
+        prefix_lines,
+    );
+    for (line_index, (line, code, source)) in rendered.into_iter().enumerate() {
         let code = code.map(|range| CodeHit {
             block: block_index,
             range,
@@ -2012,7 +2052,7 @@ fn agent_block_rows(
             });
         }
     }
-    (rows, placements)
+    (rows, placements, remaining)
 }
 
 fn spans_width(spans: &[Span<'_>]) -> usize {
@@ -2026,7 +2066,33 @@ fn append_agent_rows(
     block: usize,
     width: usize,
 ) {
-    let lines = markdown::render_copyable_at_width(text, Some(width))
+    append_agent_rows_with_budget(
+        rows,
+        text,
+        offset,
+        block,
+        width,
+        markdown::SYNTAX_DOCUMENT_BUDGET,
+        0,
+    );
+}
+
+fn append_agent_rows_with_budget(
+    rows: &mut Vec<CachedTranscriptRow>,
+    text: &str,
+    offset: usize,
+    block: usize,
+    width: usize,
+    syntax_budget: usize,
+    prefix_lines: usize,
+) -> usize {
+    let (rendered, remaining) = markdown::render_copyable_at_width_with_budget(
+        text,
+        Some(width),
+        syntax_budget,
+        prefix_lines,
+    );
+    let lines = rendered
         .into_iter()
         .enumerate()
         .map(|(line_index, (line, code))| {
@@ -2038,6 +2104,7 @@ fn append_agent_rows(
         })
         .collect::<Vec<TaggedTranscriptLine>>();
     rows.extend(wrap_linked_tagged(&lines, width));
+    remaining
 }
 
 fn agent_parts_rows(
@@ -4125,6 +4192,7 @@ mod tests {
                 "![multiline\nalt](plot.png) after\nmore",
                 "[multiline\nlink](https://example.com) after",
                 "**bold** and `inline`\nnext",
+                "Example: `syntax\n![plot](plot.png)`\nafter",
             ] {
                 let mut app = App::new(
                     PathBuf::from("/tmp/kit"),
@@ -4176,6 +4244,33 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streamed_closed_fences_carry_syntax_budget_across_frozen_prefix() {
+        let mut app = App::new(
+            PathBuf::from("/tmp/kit"),
+            "test".into(),
+            "test".into(),
+            "0:0".into(),
+        );
+        let mut images = ImageRuntime::disabled();
+        // Two closed Rust fences whose combined body exceeds the 128 KiB syntax budget.
+        let body_line = "let value: usize = 42; // padding comment for syntax budget\n";
+        let big_body = body_line.repeat(2400);
+        let first_fence = format!("```rust\n{big_body}```\n");
+        let second_fence = "```rust\nfn after_budget() -> usize { 1 }\n```\n";
+        for chunk in [first_fence.as_str(), second_fence] {
+            app.apply(Update::AgentMessage {
+                id: "budget".into(),
+                text: chunk.into(),
+                append: true,
+            });
+            refresh_transcript_cache_with_images(&mut app, &mut images, 80);
+        }
+        let cached = app.transcript_cache[0].as_ref().unwrap();
+        let (expected, _) = super::transcript_block_rows(&app, 0, 80, false);
+        assert_transcript_rows_equal(&cached.rows, &expected);
     }
 
     #[test]

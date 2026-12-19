@@ -145,19 +145,29 @@ impl WorkspaceFileSearch {
             scan_error: &'a Mutex<Option<String>>,
             root: &'a std::path::Path,
         }
+        const BATCH_SIZE: usize = 256;
         struct BatchVisitor<'a> {
             files: &'a Mutex<Vec<String>>,
             scan_error: &'a Mutex<Option<String>>,
             root: &'a std::path::Path,
             local: Vec<String>,
         }
+        impl BatchVisitor<'_> {
+            fn flush(&mut self) -> bool {
+                if self.local.is_empty() {
+                    return true;
+                }
+                if let Ok(mut files) = self.files.lock() {
+                    files.append(&mut self.local);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
         impl Drop for BatchVisitor<'_> {
             fn drop(&mut self) {
-                if !self.local.is_empty()
-                    && let Ok(mut files) = self.files.lock()
-                {
-                    files.append(&mut self.local);
-                }
+                let _ = self.flush();
             }
         }
         impl<'s> ignore::ParallelVisitorBuilder<'s> for BatchBuilder<'s> {
@@ -166,7 +176,7 @@ impl WorkspaceFileSearch {
                     files: self.files,
                     scan_error: self.scan_error,
                     root: self.root,
-                    local: Vec::new(),
+                    local: Vec::with_capacity(BATCH_SIZE),
                 })
             }
         }
@@ -206,6 +216,9 @@ impl WorkspaceFileSearch {
                     .collect::<Vec<_>>()
                     .join("/");
                 self.local.push(relative_path);
+                if self.local.len() >= BATCH_SIZE && !self.flush() {
+                    return WalkState::Quit;
+                }
                 WalkState::Continue
             }
         }

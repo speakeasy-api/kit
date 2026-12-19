@@ -19,14 +19,38 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+pub(super) const SYNTAX_DOCUMENT_BUDGET: usize = syntax::DOCUMENT_BUDGET;
+pub(super) type CopyableLine = (LinkedLine, Option<Range<usize>>);
+pub(super) type SourcedLine = (LinkedLine, Option<Range<usize>>, Range<usize>);
+
+#[cfg(test)]
 pub(super) fn render_copyable_at_width(
     source: &str,
     max_width: Option<usize>,
-) -> Vec<(LinkedLine, Option<Range<usize>>)> {
-    render_copyable_with_sources(source, max_width, false)
-        .into_iter()
-        .map(|(line, code, _)| (line, code))
-        .collect()
+) -> Vec<CopyableLine> {
+    render_copyable_at_width_with_budget(source, max_width, syntax::DOCUMENT_BUDGET, 0).0
+}
+
+pub(super) fn render_copyable_at_width_with_budget(
+    source: &str,
+    max_width: Option<usize>,
+    syntax_budget: usize,
+    prefix_lines: usize,
+) -> (Vec<CopyableLine>, usize) {
+    let (lines, remaining) = render_copyable_with_sources_with_budget(
+        source,
+        max_width,
+        false,
+        syntax_budget,
+        prefix_lines,
+    );
+    (
+        lines
+            .into_iter()
+            .map(|(line, code, _)| (line, code))
+            .collect(),
+        remaining,
+    )
 }
 
 /// Render the complete document while retaining source ranges for viewport placement.
@@ -66,7 +90,10 @@ pub(super) fn stable_prefix_split(suffix: &str, reserve_images: bool) -> (usize,
             pending_lines = 1;
             continue;
         }
-        if line.contains('|') || (reserve_images && line.contains("![")) {
+        if line.contains('|')
+            || (reserve_images
+                && (line.contains("![") || (raw.contains('`') && line_has_unclosed_backtick(raw))))
+        {
             break;
         }
         stable_bytes += line.len();
@@ -75,11 +102,48 @@ pub(super) fn stable_prefix_split(suffix: &str, reserve_images: bool) -> (usize,
     (stable_bytes, stable_lines)
 }
 
-pub(super) fn render_copyable_with_sources(
+fn line_has_unclosed_backtick(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match bytes[offset] {
+            b'\\' if bytes.get(offset + 1).is_some_and(u8::is_ascii_punctuation) => {
+                offset += 2;
+            }
+            b'`' => {
+                let length = bytes[offset..].iter().take_while(|&&b| b == b'`').count();
+                let mut end = offset + length;
+                let mut closing = None;
+                while end < bytes.len() {
+                    if bytes[end] != b'`' {
+                        end += 1;
+                        continue;
+                    }
+                    let run = bytes[end..].iter().take_while(|&&b| b == b'`').count();
+                    end += run;
+                    if run == length {
+                        closing = Some(end);
+                        break;
+                    }
+                }
+                match closing {
+                    Some(end) => offset = end,
+                    None => return true,
+                }
+            }
+            _ => offset += 1,
+        }
+    }
+    false
+}
+
+pub(super) fn render_copyable_with_sources_with_budget(
     source: &str,
     max_width: Option<usize>,
     split_images: bool,
-) -> Vec<(LinkedLine, Option<Range<usize>>, Range<usize>)> {
+    mut syntax_budget: usize,
+    prefix_lines: usize,
+) -> (Vec<SourcedLine>, usize) {
     let mut next_offset = 0;
     let raw_lines: Vec<(usize, &str)> = source
         .split('\n')
@@ -92,7 +156,7 @@ pub(super) fn render_copyable_with_sources(
     let mut lines = Vec::new();
     let mut fence: Option<(String, char, usize, Range<usize>)> = None;
     let mut code_syntax = syntax::CodeSyntax::plain();
-    let mut syntax_budget = syntax::DOCUMENT_BUDGET;
+    let mut budget_after_prefix = syntax_budget;
     let mut table_end = 0;
     for (index, (offset, raw)) in raw_lines.iter().copied().enumerate() {
         if index < table_end {
@@ -122,6 +186,9 @@ pub(super) fn render_copyable_with_sources(
                     Some(content.clone()),
                     source_range,
                 ));
+                if index < prefix_lines {
+                    budget_after_prefix = syntax_budget;
+                }
             }
             continue;
         }
@@ -215,7 +282,7 @@ pub(super) fn render_copyable_with_sources(
             source.len()..source.len(),
         ));
     }
-    lines
+    (lines, budget_after_prefix)
 }
 
 #[derive(Clone, Copy)]

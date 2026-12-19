@@ -52,18 +52,17 @@ pub(super) async fn discover(url: &str, key: &str) -> Result<Vec<Model>, String>
 }
 
 fn client() -> Result<&'static reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, ()>> = std::sync::OnceLock::new();
-    CLIENT
-        .get_or_init(|| {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(Duration::from_secs(3))
-                .timeout(Duration::from_secs(5))
-                .build()
-                .map_err(|_| ())
-        })
-        .as_ref()
-        .map_err(|()| "Could not build Gemini discovery client".into())
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| "Could not build Gemini discovery client".to_owned())?;
+    Ok(CLIENT.get_or_init(|| built))
 }
 
 /// Retrieve metadata for a single Gemini model (accepts `gemini-...` or `models/gemini-...`).

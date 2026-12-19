@@ -810,6 +810,7 @@ pub(super) struct CachedTranscriptBlock {
     pub stable_prefix: String,
     pub prefix_rows: usize,
     pub prefix_lines: usize,
+    pub prefix_syntax_budget: usize,
 }
 
 /// What the client is doing right now.
@@ -2289,16 +2290,29 @@ impl App {
         }
         self.blocks.iter().find_map(|block| match block {
             Block::User(message) => {
-                // Header display truncates well below 256 bytes; avoid scanning
-                // and collecting tens of kilobytes of pasted prompt text per frame.
+                use unicode_segmentation::UnicodeSegmentation;
+                use unicode_width::UnicodeWidthStr;
+                // Header truncates to 48 columns (`truncate_to_width(&title, 48)`).
+                // Stop 1 column past 48 so ellipsis detection stays exact without
+                // scanning or copying multi-KB prompts or splitting combining marks.
+                const TITLE_PREVIEW_COLUMNS: usize = 49;
                 let mut text = String::new();
-                for word in message.text.split_whitespace() {
+                let mut columns = 0usize;
+                'words: for word in message.text.split_whitespace() {
                     if !text.is_empty() {
+                        if columns >= TITLE_PREVIEW_COLUMNS {
+                            break;
+                        }
                         text.push(' ');
+                        columns += 1;
                     }
-                    text.push_str(word);
-                    if text.len() >= 256 {
-                        break;
+                    for grapheme in word.graphemes(true) {
+                        let width = grapheme.width();
+                        if columns >= TITLE_PREVIEW_COLUMNS {
+                            break 'words;
+                        }
+                        text.push_str(grapheme);
+                        columns += width;
                     }
                 }
                 (!text.is_empty()).then_some(text)
@@ -13297,6 +13311,20 @@ mod tests {
             });
             assert!(!app.tool_owners.contains_key(&2));
             assert!(call(&app, "child 0").expanded);
+        }
+
+        #[test]
+        fn session_title_bounds_by_display_width_preserving_combining_marks() {
+            let mut app = app();
+            let prompt = format!("a{} next", "\u{0301}".repeat(130));
+            app.blocks.push(Block::User(UserMessage {
+                text: prompt,
+                images: Vec::new(),
+            }));
+            assert!(
+                app.session_title()
+                    .is_some_and(|title| title.ends_with(" next"))
+            );
         }
     }
 }

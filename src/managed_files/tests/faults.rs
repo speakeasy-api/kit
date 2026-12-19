@@ -137,6 +137,9 @@ impl Backend for FaultBackend {
     fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
         DiskBackend.rename(from, to)
     }
+    fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+        DiskBackend.rename_no_replace(from, to)
+    }
     fn set_permissions(&self, path: &Path, p: disk::Permissions) -> io::Result<()> {
         DiskBackend.set_permissions(path, p)
     }

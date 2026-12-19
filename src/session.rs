@@ -2497,37 +2497,21 @@ impl Writer {
             created.filesystem = filesystem.clone();
             created.cleanup = Some(strict);
         }
-        let mut bytes = Vec::with_capacity(
-            source
-                .metadata()
-                .map(|m| m.len() as usize)
-                .unwrap_or_default(),
-        );
-        io::Read::read_to_end(&mut source, &mut bytes).map_err(|error| {
-            format!(
-                "could not read open session transcript for {}: {error}",
-                self.path.display()
-            )
-        })?;
+        let mut file = OpenOptions::new()
+            .read(true)
+            .append(true)
+            .create_new(true)
+            .open_in(&filesystem, &self.path)
+            .map_err(|error| format!("could not reconstruct {}: {error}", self.path.display()))?;
         // The caller retires persistence on any error, including failed cleanup,
         // rather than mistaking a partial reconstruction for complete history.
-        if let Err(error) = filesystem.create_new(&self.path, &bytes) {
+        if let Err(error) = io::copy(&mut source, &mut file).and_then(|_| file.sync_all()) {
             let _ = self.lock.filesystem()?.remove_file(&self.path);
             return Err(format!(
                 "could not reconstruct {}: {error}",
                 self.path.display()
             ));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .append(true)
-            .open_in(&filesystem, &self.path)
-            .map_err(|error| {
-                format!(
-                    "could not reopen reconstructed {}: {error}",
-                    self.path.display()
-                )
-            })?;
         self.file = Some(file);
         Ok(())
     }
@@ -3744,7 +3728,7 @@ fn catalog_for_workspace_with(
         // Discovery is best-effort per transcript: a damaged file or one caught
         // mid-append must not hide every other session in the workspace.
         let authority =
-            match select_authority_with(filesystem, global_directory, &root, id, false, false) {
+            match select_authority_with(filesystem, global_directory, &root, id, false, true) {
                 Ok(Some(authority)) => authority,
                 Ok(None) => continue,
                 Err(error) => {
@@ -5012,6 +4996,25 @@ fn recover_torn_migration_writes(
             continue;
         }
         let Some(complete) = torn_migration_tail_start(&bytes) else {
+            // An interrupted in-place write can leave a complete, valid final
+            // JSON record without its terminating newline. Restore the separator
+            // under the writer lease so the next append starts on a fresh line.
+            if !bytes.is_empty()
+                && !bytes.ends_with(b"\n")
+                && read_records_bytes_with_options(&path, session_id, &bytes, false).is_ok()
+            {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open_in(&filesystem, &path)
+                    .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+                file.append_durable(b"\n").map_err(|error| {
+                    format!(
+                        "could not repair missing record separator in {}: {error}",
+                        path.display()
+                    )
+                })?;
+            }
             continue;
         };
         if complete == 0 && path == scoped {
@@ -11421,6 +11424,95 @@ mod tests {
         bytes.push(b'\n');
         std::fs::write(&path, bytes).unwrap();
         assert!(super::fork_snapshot(root.path(), &id).is_err());
+    }
+
+    #[test]
+    fn resume_repairs_missing_record_separator_before_appending() {
+        let storage = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let root = roots.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let initial = open_in(
+            &root,
+            storage.path(),
+            "missing-lf",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "first")],
+        )
+        .unwrap();
+        let path = initial.observer.0.lock().unwrap().path.clone();
+        drop(initial);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let resumed = open_in(&root, storage.path(), "missing-lf", true, false, vec![]).unwrap();
+        write(&resumed.observer, &Item::text(ItemKind::User, "second"));
+        resumed.observer.checkpoint().unwrap();
+        drop(resumed);
+
+        let loaded = load_in(&root, storage.path(), "missing-lf").unwrap();
+        assert_eq!(loaded.len(), 2);
+    }
+
+    #[test]
+    fn lost_lock_recovery_preserves_existing_transcript() {
+        if isolated_process("lost_lock_recovery_preserves_existing_transcript") {
+            return;
+        }
+        let storage = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let root = roots.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let opened = open_in(
+            &root,
+            storage.path(),
+            "lost-lock",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "original")],
+        )
+        .unwrap();
+        let path = opened.observer.0.lock().unwrap().path.clone();
+        let lock = path.with_extension("lock");
+        let before = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        write(&opened.observer, &Item::text(ItemKind::User, "after"));
+        drop(opened);
+        assert!(std::fs::read(&path).unwrap().starts_with(&before));
+    }
+
+    #[test]
+    fn catalog_preserves_valid_session_during_incomplete_tail_append() {
+        let storage = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let root = roots.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let valid = open_in(
+            &root,
+            storage.path(),
+            "mid-append",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "Committed title")],
+        )
+        .unwrap();
+        let path = valid.observer.0.lock().unwrap().path.clone();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"schema_version\":3");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let entries = catalog_for_workspace(&root, storage.path()).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mid-append"]
+        );
+        drop(valid);
     }
 
     #[test]

@@ -888,7 +888,7 @@ impl Actor {
                 Either::Right(Some(line)) => match line {
                     Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
                         Ok(message) => {
-                            let bytes = line.len();
+                            let bytes = json_byte_len(&message);
                             if let Some(reply) = self.output_sized(message, bytes)
                                 && writes
                                     .try_send(ChildWrite {
