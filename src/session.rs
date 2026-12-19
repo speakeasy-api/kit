@@ -1481,9 +1481,14 @@ fn open_with_initial_timestamps_in(
                 authority.workspace_root,
             ));
         } else {
-            let title_seed = authority.historical_items.iter().find_map(|items| {
-                first_user_item_index(items).map(|index| items[..=index].to_vec())
-            });
+            let title_seed = authority
+                .historical_items
+                .iter()
+                .map(Vec::as_slice)
+                .chain(std::iter::once(authority.items.as_slice()))
+                .find_map(|items| {
+                    first_user_item_index(items).map(|index| items[..=index].to_vec())
+                });
             establish_scoped_authority(
                 &filesystem,
                 &path,
@@ -2388,11 +2393,7 @@ impl Writer {
         };
         // A failed append can include a partial record. Abandon the whole loss
         // domain before allowing any later generation to reach persistence.
-        if file
-            .write_all(&encoded)
-            .and_then(|_| file.sync_data())
-            .is_err()
-        {
+        if file.append_durable(&encoded).is_err() {
             let _ = fs::best_effort_global().abandon_best_effort();
             self.file = None;
             return Ok(());
@@ -2809,28 +2810,35 @@ fn read_records_direct_in(
         .map(|(index, line)| {
             line.map_err(|error| format!("could not read transcript line {}: {error}", index + 1))
         });
-    read_record_lines(path, session_id, lines)
+    read_record_lines(path, session_id, lines, true).map(|(_, transcript)| transcript)
 }
 
+#[cfg(test)]
 fn read_records_bytes(
     path: &Path,
     session_id: &str,
     bytes: &[u8],
 ) -> Result<StoredTranscript, String> {
-    let text = std::str::from_utf8(bytes)
-        .map_err(|error| format!("invalid transcript {}: {error}", path.display()))?;
-    read_record_lines(
-        path,
-        session_id,
-        text.lines().map(|line| Ok(line.to_string())),
-    )
+    read_records_bytes_with_options(path, session_id, bytes, true).map(|(_, transcript)| transcript)
 }
 
-fn read_record_lines(
+fn read_records_bytes_with_options(
     path: &Path,
     session_id: &str,
-    lines: impl Iterator<Item = Result<String, String>>,
-) -> Result<StoredTranscript, String> {
+    bytes: &[u8],
+    capture_ancestry: bool,
+) -> Result<(Option<PathBuf>, StoredTranscript), String> {
+    let text = std::str::from_utf8(bytes)
+        .map_err(|error| format!("invalid transcript {}: {error}", path.display()))?;
+    read_record_lines(path, session_id, text.lines().map(Ok), capture_ancestry)
+}
+
+fn read_record_lines<S: AsRef<str>>(
+    path: &Path,
+    session_id: &str,
+    lines: impl Iterator<Item = Result<S, String>>,
+    capture_ancestry: bool,
+) -> Result<(Option<PathBuf>, StoredTranscript), String> {
     let mut items = Vec::new();
     let mut children = BTreeMap::new();
     let mut ancestry = Vec::new();
@@ -2846,7 +2854,7 @@ fn read_record_lines(
     let mut redirect = None;
     for (index, line) in lines.enumerate() {
         let line = line?;
-        let record: Record = serde_json::from_str(&line)
+        let record: Record = serde_json::from_str(line.as_ref())
             .map_err(|error| format!("invalid transcript line {}: {error}", index + 1))?;
         if !matches!(
             record.schema_version,
@@ -3007,8 +3015,12 @@ fn read_record_lines(
             record.snapshot,
         ) {
             (Some(item), None, None, None, None) if record.schema_version <= SCHEMA_VERSION => {
-                items.push(item.clone());
-                ancestry.push((HistoryEntry::Item(item), current_selection()));
+                if capture_ancestry {
+                    items.push(item.clone());
+                    ancestry.push((HistoryEntry::Item(item), current_selection()));
+                } else {
+                    items.push(item);
+                }
             }
             (None, Some(replacement), None, None, None)
                 if matches!(
@@ -3021,10 +3033,14 @@ fn read_record_lines(
                 ) && !replacement.is_empty() =>
             {
                 if !items.is_empty() {
-                    states.push(items.clone());
+                    states.push(std::mem::take(&mut items));
                 }
-                items = replacement.clone();
-                ancestry.push((HistoryEntry::Replacement(replacement), current_selection()));
+                if capture_ancestry {
+                    items = replacement.clone();
+                    ancestry.push((HistoryEntry::Replacement(replacement), current_selection()));
+                } else {
+                    items = replacement;
+                }
             }
             (None, None, Some(target), None, None)
                 if record.schema_version == REDIRECT_SCHEMA_VERSION
@@ -3037,8 +3053,12 @@ fn read_record_lines(
                     && record.workspace_root.is_some() =>
             {
                 child.validate()?;
-                children.insert(child.id.clone(), child.clone());
-                ancestry.push((HistoryEntry::Child(Box::new(child)), current_selection()));
+                if capture_ancestry {
+                    children.insert(child.id.clone(), child.clone());
+                    ancestry.push((HistoryEntry::Child(Box::new(child)), current_selection()));
+                } else {
+                    children.insert(child.id.clone(), child);
+                }
             }
             (None, None, None, None, Some(snapshot))
                 if matches!(
@@ -3058,7 +3078,7 @@ fn read_record_lines(
                     }
                 }
                 if !items.is_empty() {
-                    states.push(items.clone());
+                    states.push(std::mem::take(&mut items));
                 }
                 if let Some(seed) = &snapshot.title_seed {
                     if seed.is_empty() {
@@ -3066,12 +3086,18 @@ fn read_record_lines(
                     }
                     states.push(seed.clone());
                 }
-                items = snapshot.replacement.clone();
                 children = next;
-                ancestry.push((HistoryEntry::Snapshot(snapshot), current_selection()));
+                if capture_ancestry {
+                    items = snapshot.replacement.clone();
+                    ancestry.push((HistoryEntry::Snapshot(snapshot), current_selection()));
+                } else {
+                    items = snapshot.replacement;
+                }
             }
             (None, None, None, None, None) if selects => {
-                ancestry.push((HistoryEntry::Settings, current_selection()));
+                if capture_ancestry {
+                    ancestry.push((HistoryEntry::Settings, current_selection()));
+                }
             }
             _ => {
                 return Err(format!(
@@ -3083,26 +3109,28 @@ fn read_record_lines(
         expected += 1;
     }
     if let Some(target) = redirect {
-        return Ok(StoredTranscript::Redirect(target));
+        return Ok((workspace_root, StoredTranscript::Redirect(target)));
     }
     if items.is_empty() {
         return Err(format!("session transcript {} is empty", path.display()));
     }
-    states.push(items.clone());
-    Ok(StoredTranscript::History(Box::new(TranscriptHistory {
-        reasoning_effort,
-        execution_modes,
-        model,
-        session_incarnation,
-        forked_from,
-        forked_from_incarnation,
-        workspace_root,
-        children: children.into_values().collect(),
-        ancestry,
-        items,
-        generation: expected - 1,
-        states,
-    })))
+    Ok((
+        workspace_root.clone(),
+        StoredTranscript::History(Box::new(TranscriptHistory {
+            reasoning_effort,
+            execution_modes,
+            model,
+            session_incarnation,
+            forked_from,
+            forked_from_incarnation,
+            workspace_root,
+            children: children.into_values().collect(),
+            ancestry,
+            items,
+            generation: expected - 1,
+            states,
+        })),
+    ))
 }
 
 fn canonical_workspace(root: &Path) -> PathBuf {
@@ -3155,11 +3183,17 @@ fn transcript_workspace_bytes(
     session_id: &str,
     bytes: &[u8],
 ) -> Result<Option<PathBuf>, String> {
+    #[derive(Deserialize)]
+    struct WorkspaceRecord {
+        session_id: String,
+        #[serde(default)]
+        workspace_root: Option<PathBuf>,
+    }
     let text = std::str::from_utf8(bytes)
         .map_err(|error| format!("invalid transcript {}: {error}", path.display()))?;
     let mut workspace = None;
     for (index, line) in text.lines().enumerate() {
-        let record: Record = serde_json::from_str(line)
+        let record: WorkspaceRecord = serde_json::from_str(line)
             .map_err(|error| format!("invalid transcript line {}: {error}", index + 1))?;
         if record.session_id != session_id {
             return Err(format!(
@@ -3694,7 +3728,7 @@ fn catalog_for_workspace_with(
         // Discovery is best-effort per transcript: a damaged file or one caught
         // mid-append must not hide every other session in the workspace.
         let authority =
-            match select_authority_with(filesystem, global_directory, &root, id, false, false) {
+            match select_authority_with(filesystem, global_directory, &root, id, false, true) {
                 Ok(Some(authority)) => authority,
                 Ok(None) => continue,
                 Err(error) => {
@@ -4671,10 +4705,24 @@ fn read_authority_candidate(
     session_id: &str,
     tolerate_incomplete_tail: bool,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
+    read_authority_candidate_with_options(
+        filesystem,
+        path,
+        session_id,
+        tolerate_incomplete_tail,
+        true,
+    )
+}
+
+fn read_authority_candidate_with_options(
+    filesystem: &Fs,
+    path: &Path,
+    session_id: &str,
+    tolerate_incomplete_tail: bool,
+    capture_ancestry: bool,
+) -> Result<(Option<PathBuf>, StoredTranscript), String> {
     let bytes = transcript_snapshot(filesystem, path, tolerate_incomplete_tail)?;
-    let workspace = transcript_workspace_bytes(path, session_id, &bytes)?;
-    let transcript = read_records_bytes(path, session_id, &bytes)?;
-    Ok((workspace, transcript))
+    read_records_bytes_with_options(path, session_id, &bytes, capture_ancestry)
 }
 
 fn select_authority_with(
@@ -4688,23 +4736,33 @@ fn select_authority_with(
     let scoped = transcript_path(&workspace_storage_directory(directory, root), session_id);
     let global = transcript_path(directory, session_id);
     let local = legacy_transcript(root, session_id);
-    let mut histories = Vec::new();
-    let mut legacy_histories = Vec::new();
-    let mut unbound_global = None;
-
+    let mut existing = Vec::with_capacity(3);
     for (path, is_global, is_legacy) in [
         (&scoped, false, false),
         (&global, true, true),
         (&local, false, true),
     ] {
-        if !filesystem
+        if filesystem
             .try_exists(path)
             .map_err(|error| format!("could not inspect {}: {error}", path.display()))?
         {
-            continue;
+            existing.push((path, is_global, is_legacy));
         }
-        let (workspace, transcript) =
-            read_authority_candidate(filesystem, path, session_id, tolerate_incomplete_tail)?;
+    }
+    // Ancestry is only compared when multiple transcript files exist for a session.
+    let capture_ancestry = existing.len() > 1;
+    let mut histories = Vec::new();
+    let mut legacy_histories = Vec::new();
+    let mut unbound_global = None;
+
+    for (path, is_global, is_legacy) in existing {
+        let (workspace, transcript) = read_authority_candidate_with_options(
+            filesystem,
+            path,
+            session_id,
+            tolerate_incomplete_tail,
+            capture_ancestry,
+        )?;
         if is_global
             && (workspace.as_deref().is_some_and(|stored| stored != root)
                 || workspace.is_none() && !include_unbound_global)
@@ -4901,13 +4959,33 @@ fn recover_torn_migration_writes(
             continue;
         }
         let filesystem = migration_filesystem(&path, scoped_lock, source_locks)?;
-        let exists = fs::best_effort_global()
-            .try_exists(&path)
-            .map_err(|error| format!("could not inspect {}: {error}", path.display()))?;
-        if !exists {
+        let best_effort = fs::best_effort_global();
+        let meta = match best_effort.metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("could not inspect {}: {error}", path.display())),
+        };
+        if meta.is_empty() {
+            if path == scoped {
+                filesystem
+                    .remove_file(&path)
+                    .map_err(|error| format!("could not remove {}: {error}", path.display()))?;
+                sync_parent_directory(&filesystem, &path)?;
+            }
             continue;
         }
-        let bytes = fs::best_effort_global()
+        // Fast path: complete JSONL files always end with '\n'; check the final
+        // byte without loading the entire transcript into memory.
+        if let Ok(mut file) = best_effort.open(&path) {
+            let mut last = [0u8; 1];
+            if file.seek(io::SeekFrom::End(-1)).is_ok()
+                && io::Read::read_exact(&mut file, &mut last).is_ok()
+                && last[0] == b'\n'
+            {
+                continue;
+            }
+        }
+        let bytes = best_effort
             .read(&path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?;
         if bytes.is_empty() && path == scoped {
@@ -4918,6 +4996,25 @@ fn recover_torn_migration_writes(
             continue;
         }
         let Some(complete) = torn_migration_tail_start(&bytes) else {
+            // An interrupted in-place write can leave a complete, valid final
+            // JSON record without its terminating newline. Restore the separator
+            // under the writer lease so the next append starts on a fresh line.
+            if !bytes.is_empty()
+                && !bytes.ends_with(b"\n")
+                && read_records_bytes_with_options(&path, session_id, &bytes, false).is_ok()
+            {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .append(true)
+                    .open_in(&filesystem, &path)
+                    .map_err(|error| format!("could not open {}: {error}", path.display()))?;
+                file.append_durable(b"\n").map_err(|error| {
+                    format!(
+                        "could not repair missing record separator in {}: {error}",
+                        path.display()
+                    )
+                })?;
+            }
             continue;
         };
         if complete == 0 && path == scoped {
@@ -10353,7 +10450,68 @@ mod tests {
                     _ => {}
                 }
             }
-            fs::DiskBackend.open(path, options)
+            let file = fs::DiskBackend.open(path, options)?;
+            if options.write || options.append {
+                struct SyncFaultFile {
+                    inner: Box<dyn fs::BackendFile>,
+                    write_failure: Arc<AtomicU64>,
+                }
+                impl io::Read for SyncFaultFile {
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                        self.inner.read(buf)
+                    }
+                }
+                impl io::Write for SyncFaultFile {
+                    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                        self.inner.write(buf)
+                    }
+                    fn flush(&mut self) -> io::Result<()> {
+                        self.inner.flush()
+                    }
+                }
+                impl io::Seek for SyncFaultFile {
+                    fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+                        self.inner.seek(pos)
+                    }
+                }
+                impl fs::BackendFile for SyncFaultFile {
+                    fn metadata(&self) -> io::Result<std::fs::Metadata> {
+                        self.inner.metadata()
+                    }
+                    fn identity(&self) -> io::Result<Option<fs::FileIdentity>> {
+                        self.inner.identity()
+                    }
+                    fn set_len(&self, len: u64) -> io::Result<()> {
+                        self.inner.set_len(len)
+                    }
+                    fn set_permissions(&self, permissions: std::fs::Permissions) -> io::Result<()> {
+                        self.inner.set_permissions(permissions)
+                    }
+                    fn sync_data(&self) -> io::Result<()> {
+                        if self.write_failure.load(Ordering::SeqCst) == 3 {
+                            #[cfg(unix)]
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                            #[cfg(not(unix))]
+                            return Err(io::Error::other("injected sync failure"));
+                        }
+                        self.inner.sync_data()
+                    }
+                    fn sync_all(&self) -> io::Result<()> {
+                        if self.write_failure.load(Ordering::SeqCst) == 3 {
+                            #[cfg(unix)]
+                            return Err(io::Error::from_raw_os_error(libc::EIO));
+                            #[cfg(not(unix))]
+                            return Err(io::Error::other("injected sync failure"));
+                        }
+                        self.inner.sync_all()
+                    }
+                }
+                return Ok(Box::new(SyncFaultFile {
+                    inner: file,
+                    write_failure: Arc::clone(&self.write_failure),
+                }));
+            }
+            Ok(file)
         }
         fn metadata(&self, path: &Path, follow: bool) -> io::Result<std::fs::Metadata> {
             fs::DiskBackend.metadata(path, follow)
@@ -11266,6 +11424,95 @@ mod tests {
         bytes.push(b'\n');
         std::fs::write(&path, bytes).unwrap();
         assert!(super::fork_snapshot(root.path(), &id).is_err());
+    }
+
+    #[test]
+    fn resume_repairs_missing_record_separator_before_appending() {
+        let storage = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let root = roots.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let initial = open_in(
+            &root,
+            storage.path(),
+            "missing-lf",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "first")],
+        )
+        .unwrap();
+        let path = initial.observer.0.lock().unwrap().path.clone();
+        drop(initial);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes.pop(), Some(b'\n'));
+        std::fs::write(&path, &bytes).unwrap();
+
+        let resumed = open_in(&root, storage.path(), "missing-lf", true, false, vec![]).unwrap();
+        write(&resumed.observer, &Item::text(ItemKind::User, "second"));
+        resumed.observer.checkpoint().unwrap();
+        drop(resumed);
+
+        let loaded = load_in(&root, storage.path(), "missing-lf").unwrap();
+        assert_eq!(loaded.len(), 2);
+    }
+
+    #[test]
+    fn lost_lock_recovery_preserves_existing_transcript() {
+        if isolated_process("lost_lock_recovery_preserves_existing_transcript") {
+            return;
+        }
+        let storage = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let root = roots.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let opened = open_in(
+            &root,
+            storage.path(),
+            "lost-lock",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "original")],
+        )
+        .unwrap();
+        let path = opened.observer.0.lock().unwrap().path.clone();
+        let lock = path.with_extension("lock");
+        let before = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        write(&opened.observer, &Item::text(ItemKind::User, "after"));
+        drop(opened);
+        assert!(std::fs::read(&path).unwrap().starts_with(&before));
+    }
+
+    #[test]
+    fn catalog_preserves_valid_session_during_incomplete_tail_append() {
+        let storage = tempfile::tempdir().unwrap();
+        let roots = tempfile::tempdir().unwrap();
+        let root = roots.path().join("project");
+        fs::create_dir(&root).unwrap();
+        let valid = open_in(
+            &root,
+            storage.path(),
+            "mid-append",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "Committed title")],
+        )
+        .unwrap();
+        let path = valid.observer.0.lock().unwrap().path.clone();
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes.extend_from_slice(b"{\"schema_version\":3");
+        std::fs::write(&path, &bytes).unwrap();
+
+        let entries = catalog_for_workspace(&root, storage.path()).unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .map(|entry| entry.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mid-append"]
+        );
+        drop(valid);
     }
 
     #[test]

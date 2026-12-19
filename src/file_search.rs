@@ -140,18 +140,55 @@ impl WorkspaceFileSearch {
 
         let files = Mutex::new(Vec::new());
         let scan_error = Mutex::new(None);
-        builder.build_parallel().run(|| {
-            let files = &files;
-            let scan_error = &scan_error;
-            let root = &root;
-            Box::new(move |result| {
+        struct BatchBuilder<'a> {
+            files: &'a Mutex<Vec<String>>,
+            scan_error: &'a Mutex<Option<String>>,
+            root: &'a std::path::Path,
+        }
+        const BATCH_SIZE: usize = 256;
+        struct BatchVisitor<'a> {
+            files: &'a Mutex<Vec<String>>,
+            scan_error: &'a Mutex<Option<String>>,
+            root: &'a std::path::Path,
+            local: Vec<String>,
+        }
+        impl BatchVisitor<'_> {
+            fn flush(&mut self) -> bool {
+                if self.local.is_empty() {
+                    return true;
+                }
+                if let Ok(mut files) = self.files.lock() {
+                    files.append(&mut self.local);
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+        impl Drop for BatchVisitor<'_> {
+            fn drop(&mut self) {
+                let _ = self.flush();
+            }
+        }
+        impl<'s> ignore::ParallelVisitorBuilder<'s> for BatchBuilder<'s> {
+            fn build(&mut self) -> Box<dyn ignore::ParallelVisitor + 's> {
+                Box::new(BatchVisitor {
+                    files: self.files,
+                    scan_error: self.scan_error,
+                    root: self.root,
+                    local: Vec::with_capacity(BATCH_SIZE),
+                })
+            }
+        }
+        impl ignore::ParallelVisitor for BatchVisitor<'_> {
+            fn visit(&mut self, result: Result<ignore::DirEntry, ignore::Error>) -> WalkState {
                 let entry = match result {
                     Ok(entry) => entry,
                     Err(error) => {
                         // A poisoned error slot is reported by into_inner below;
                         // never accept the partial index after a rejected write.
                         let error = error.to_string();
-                        if let Ok(mut slot) = scan_error.lock() {
+                        if let Ok(mut slot) = self.scan_error.lock() {
                             slot.get_or_insert(error);
                         }
                         return WalkState::Quit;
@@ -159,7 +196,7 @@ impl WorkspaceFileSearch {
                 };
                 if let Some(error) = entry.error() {
                     let error = error.to_string();
-                    if let Ok(mut slot) = scan_error.lock() {
+                    if let Ok(mut slot) = self.scan_error.lock() {
                         slot.get_or_insert(error);
                     }
                     return WalkState::Quit;
@@ -167,22 +204,30 @@ impl WorkspaceFileSearch {
                 if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                     return WalkState::Continue;
                 }
-                let Ok(relative) = entry.path().strip_prefix(root) else {
+                let Ok(relative) = entry.path().strip_prefix(self.root) else {
                     return WalkState::Continue;
                 };
+                #[cfg(unix)]
+                let relative_path = relative.to_string_lossy().into_owned();
+                #[cfg(not(unix))]
                 let relative_path = relative
                     .iter()
                     .map(|part| part.to_string_lossy())
                     .collect::<Vec<_>>()
                     .join("/");
-                match files.lock() {
-                    Ok(mut files) => files.push(relative_path),
-                    // The joined scan consumes this lock below and reports poison.
-                    Err(_) => return WalkState::Quit,
+                self.local.push(relative_path);
+                if self.local.len() >= BATCH_SIZE && !self.flush() {
+                    return WalkState::Quit;
                 }
                 WalkState::Continue
-            })
-        });
+            }
+        }
+        let mut visitor_builder = BatchBuilder {
+            files: &files,
+            scan_error: &scan_error,
+            root: &root,
+        };
+        builder.build_parallel().visit(&mut visitor_builder);
         Self::from_scan(files, scan_error)
     }
 

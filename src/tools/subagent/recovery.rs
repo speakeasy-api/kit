@@ -201,12 +201,8 @@ impl Subagents {
                     locked.child = Some(child.clone());
                     locked.permit = Some(permit);
                     locked.status = SubagentStatus::Idle;
-                    let generation = locked.generation;
                     drop(locked);
-                    manager.transcripts.start(&id, generation);
-                    if let Ok(transcript) = manager.transcripts.get(&id, generation) {
-                        transcript.replay(&id, generation, &replay);
-                    }
+                    let _ = replay;
                     manager.monitor_child_exit(id, &state, &child);
                     Ok(())
                 }

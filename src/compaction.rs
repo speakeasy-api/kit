@@ -2315,13 +2315,16 @@ impl AutomaticCompactor {
         let started = Instant::now();
         let before = cursor.len();
         let preparation_wait_started = Instant::now();
+        let mut sanitized_auto = None;
         let prepared = if let Some(preparation) = &self.preparation {
             if matches!(reason, CompactionReason::Manual) {
                 preparation.cancel(false);
                 None
             } else {
                 let sanitized = strip_abandoned_switch_markers(cursor.as_slice(), false);
-                preparation.take(&sanitized, ctx.cancellation.clone()).await
+                let taken = preparation.take(&sanitized, ctx.cancellation.clone()).await;
+                sanitized_auto = Some(sanitized);
+                taken
             }
         } else {
             None
@@ -2349,10 +2352,12 @@ impl AutomaticCompactor {
         } else if let Some(prepared) = prepared {
             Ok(prepared)
         } else {
-            let sanitized = strip_abandoned_switch_markers(
-                cursor.as_slice(),
-                matches!(reason, CompactionReason::Manual),
-            );
+            let sanitized = sanitized_auto.unwrap_or_else(|| {
+                strip_abandoned_switch_markers(
+                    cursor.as_slice(),
+                    matches!(reason, CompactionReason::Manual),
+                )
+            });
             self.inner
                 .compact(&sanitized, reason.clone(), ctx.cancellation.clone())
                 .await

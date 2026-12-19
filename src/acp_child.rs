@@ -19,8 +19,7 @@ mod messages;
 #[cfg(test)]
 mod negotiation_tests;
 mod protocol;
-mod stream;
-pub(crate) mod transcript;
+pub(crate) mod stream;
 use agentkit_acp::{
     CloseSessionRequest, ConfigOptionUpdate, ContentBlock, DeleteSessionRequest,
     ForkSessionRequest, PermissionOption, PermissionOptionKind, PromptResponse,
@@ -41,7 +40,7 @@ use tokio::{
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 use crate::tools::mcp::CredentialStorage;
-use transcript::Transcript;
+use stream::Stream;
 
 pub(crate) mod prompt;
 use prompt::ChildPrompt;
@@ -599,7 +598,7 @@ struct Prompt {
     /// The subagent id that owns this turn, so usage events name the roster row.
     owner: String,
     generation: u64,
-    transcript: Option<Transcript>,
+    stream: Option<Arc<Stream>>,
     content: Vec<ContentBlock>,
     cancellation: TurnCancellation,
     reply: oneshot::Sender<Result<ChildOutput, ChildError>>,
@@ -692,76 +691,13 @@ struct Ready {
     replay: ChildOutput,
 }
 
-/// Normalize the message-ID fields shared by v1 chunks and v2 inspection.
-/// Never infer user-message identity from content: an identical message can be
-/// a later accepted steer, and a prompt echo can be fragmented arbitrarily.
-fn inspection_event(owner: &str, generation: u64, mut update: Value) -> Option<Value> {
-    if owner.is_empty() || !update.is_object() {
-        return None;
-    }
-    let kind = update["sessionUpdate"].as_str()?.to_owned();
-    if matches!(
-        kind.as_str(),
-        "user_message_chunk" | "agent_message_chunk" | "agent_thought_chunk"
-    ) && update.get("messageId").is_none()
-    {
-        update["messageId"] = Value::String(format!("kit-inspect-{generation}-{kind}"));
-    }
-    Some(update)
-}
-
-/// One route owns this bounded segment cursor. Only the notification callback
-/// writes it; initialization occurs before publication, and cleanup drops the Arc.
-/// No callbacks, I/O, or awaits occur under its lock. Poison invalidates only
-/// inspection, never execution, rather than recovering uncertain ordering. Native v2 IDs are never rewritten.
-#[derive(Default)]
-struct InspectionSegments {
-    kind: Option<&'static str>,
-    sequence: u64,
-}
-impl InspectionSegments {
-    fn normalize(
-        &mut self,
-        generation: u64,
-        update: &mut Value,
-    ) -> agent_client_protocol::Result<()> {
-        if update["sessionUpdate"] == "tool_call" {
-            // v2 unifies announcement and subsequent patches in ToolCallUpdate.
-            update["sessionUpdate"] = Value::String("tool_call_update".into());
-        }
-        let kind = match update["sessionUpdate"].as_str() {
-            Some("agent_message_chunk") => Some("agent_message_chunk"),
-            Some("agent_thought_chunk") => Some("agent_thought_chunk"),
-            Some("user_message_chunk") => Some("user_message_chunk"),
-            _ => None,
-        };
-        if update.get("messageId").is_some() || kind.is_none() {
-            self.kind = None;
-            return Ok(());
-        }
-        if self.kind != kind {
-            self.sequence = self
-                .sequence
-                .checked_add(1)
-                .ok_or_else(agent_client_protocol::Error::internal_error)?;
-            self.kind = kind;
-        }
-        update["messageId"] = Value::String(format!(
-            "kit-inspect-{generation}-segment-{}",
-            self.sequence
-        ));
-        Ok(())
-    }
-}
-
 /// Where one in-flight prompt's session updates land. The notification callback
 /// records echoes, output, and foreground transitions in wire order; the prompt
 /// task records the receipt and takes the result. The capture lock is never held
 /// while notifying the waiter or acquiring the session routes lock.
 #[derive(Clone)]
 struct Route {
-    transcript: Option<Transcript>,
-    inspection_segments: Arc<Mutex<InspectionSegments>>,
+    stream: Option<Arc<Stream>>,
     owner: String,
     generation: u64,
     capture: Arc<Mutex<capture::Capture>>,
@@ -793,24 +729,6 @@ impl Route {
             .map_err(agent_client_protocol::Error::into_internal_error)?
             .record_output(record);
         Ok(())
-    }
-
-    fn record_inspection(&self, mut update: Value) {
-        let Some(transcript) = &self.transcript else {
-            return;
-        };
-        let normalized = self
-            .inspection_segments
-            .lock()
-            .ok()
-            .is_some_and(|mut segments| segments.normalize(self.generation, &mut update).is_ok());
-        if !normalized {
-            transcript.fail();
-            return;
-        }
-        if let Some(update) = inspection_event(&self.owner, self.generation, update) {
-            transcript.record(&update);
-        }
     }
 }
 
@@ -1502,7 +1420,7 @@ impl ChildSession {
         generation: u64,
         prompt: ChildPrompt,
         cancellation: TurnCancellation,
-        transcript: Option<Transcript>,
+        stream: Option<Arc<Stream>>,
     ) -> Result<ChildOutput, ChildError> {
         let content = prompt.into_blocks(&self.capabilities.prompt_capabilities)?;
         // A one-shot admission race: an available gate may win concurrent
@@ -1525,7 +1443,7 @@ impl ChildSession {
             session_id: self.session_id.clone(),
             owner,
             generation,
-            transcript,
+            stream,
             content,
             cancellation: cancellation.clone(),
             reply,
@@ -1698,7 +1616,6 @@ async fn run(
                 let Some(route) = route else {
                     return Ok(());
                 };
-                route.record_inspection(params["update"].clone());
                 if let Some(state) = state {
                     route.record_state(state, repeated_idle)?;
                     return Ok(());
@@ -1740,12 +1657,16 @@ async fn run(
                 }
                 // Reuse normalized configuration identifiers for captured output.
                 let Some(notification) = notification else { return Ok(()); };
-                if !route.owner.is_empty() && let Some(transcript) = &route.transcript {
-                    if let Some(activity) = roster_activity(&notification.update) {
-                        transcript.stream_meta(&route.owner, route.generation, crate::events::SUBAGENT_ACTIVITY_META, &activity);
+                if !route.owner.is_empty() && let Some(stream) = &route.stream {
+                    if let Some(activity) = roster_activity(&notification.update)
+                        && let Ok(value) = serde_json::to_value(&activity)
+                    {
+                        stream.meta(&route.owner, route.generation, crate::events::SUBAGENT_ACTIVITY_META, value);
                     }
-                    if let Some(usage) = subagent_usage(&params["update"]) {
-                        transcript.stream_meta(&route.owner, route.generation, crate::events::SUBAGENT_USAGE_META, &usage);
+                    if let Some(usage) = subagent_usage(&params["update"])
+                        && let Ok(value) = serde_json::to_value(&usage)
+                    {
+                        stream.meta(&route.owner, route.generation, crate::events::SUBAGENT_USAGE_META, value);
                     }
                 }
                 if !tool_update {
@@ -1818,7 +1739,7 @@ async fn run(
                 let id = SessionId::new(id.clone());
                 let (boundary_changed, _) = watch::channel(());
                 routes.lock().map_err(|_| agent_client_protocol::Error::internal_error())?
-                    .insert(id.clone(), Route { transcript: None, inspection_segments: Arc::new(Mutex::new(InspectionSegments::default())), owner: String::new(), generation: 0, capture: Arc::clone(&replay_capture), boundary_changed });
+                    .insert(id.clone(), Route { stream: None, owner: String::new(), generation: 0, capture: Arc::clone(&replay_capture), boundary_changed });
                 stream_routes.begin_resume(id.to_string());
                 let result = protocol::resume(&connection, version, id.clone(), root.clone(), additional_directories.clone()).await;
                 routes.lock().map_err(|_| agent_client_protocol::Error::internal_error())?.remove(&id);
@@ -1928,7 +1849,7 @@ async fn run(
                             // The SDK enqueue is synchronous and does not invoke route callbacks.
                             // Route removal/replacement cannot interleave admission and enqueue.
                             // Only receipt waiting is spawned, with no route guard alive.
-                            let submitted = route.and_then(|route| route.transcript.clone().map(|transcript| (transcript, route.owner.clone(), route.generation, steer.content.clone())));
+                            let submitted = route.and_then(|route| route.stream.clone().map(|stream| (stream, route.owner.clone(), route.generation, steer.content.clone())));
                             (protocol::steer(&connection, steer.session_id, steer.content), submitted)
                         };
                         let auth_methods = auth_methods.clone();
@@ -1945,8 +1866,8 @@ async fn run(
                                 },
                                 Err(error) => Err(ChildError::Failed(child_request_error(error, &auth_methods))),
                             };
-                            if result.is_ok() && let Some((transcript, owner, generation, content)) = submitted {
-                                transcript.record_submitted_prompt(&owner, generation, &content);
+                            if result.is_ok() && let Some((stream, owner, generation, content)) = submitted {
+                                stream.record_submitted_prompt(&owner, generation, &content);
                             }
                             let _ = steer.reply.send(result);
                         });
@@ -2164,15 +2085,15 @@ async fn run(
                             let session_id = prompt.session_id.clone();
                             let capture = Arc::new(Mutex::new(capture::Capture::new(supports_steer)));
                             let (boundary_changed, boundary_updates) = watch::channel(());
-                            if let Some(transcript) = &prompt.transcript {
-                                stream_routes.register(&session_id.to_string(), &prompt.owner, prompt.generation, transcript.clone());
+                            if let Some(stream) = &prompt.stream {
+                                stream_routes.register(&session_id.to_string(), &prompt.owner, prompt.generation, Arc::clone(stream));
                             }
                             if let Ok(mut routes) = routes.lock() {
-                                routes.insert(session_id.clone(), Route { transcript: prompt.transcript.clone(), inspection_segments: Arc::new(Mutex::new(InspectionSegments::default())), owner: prompt.owner.clone(), generation: prompt.generation, capture: Arc::clone(&capture), boundary_changed });
+                                routes.insert(session_id.clone(), Route { stream: prompt.stream.clone(), owner: prompt.owner.clone(), generation: prompt.generation, capture: Arc::clone(&capture), boundary_changed });
                             }
-                            if !prompt.owner.is_empty() && let Some(transcript) = &prompt.transcript {
-                                transcript.stream_capabilities(&prompt.owner, prompt.generation, supports_steer);
-                                transcript.record_submitted_prompt(&prompt.owner, prompt.generation, &prompt.content);
+                            if !prompt.owner.is_empty() && let Some(stream) = &prompt.stream {
+                                stream.capabilities(&prompt.owner, prompt.generation, supports_steer);
+                                stream.record_submitted_prompt(&prompt.owner, prompt.generation, &prompt.content);
                             }
                             let request = async {
                                 let request_error = |error| ChildError::Failed(child_request_error(error, &auth_methods));
@@ -2692,7 +2613,7 @@ mod tests {
                 session_id: child.session_id.clone(),
                 owner: "s-test".into(),
                 generation: 0,
-                transcript: None,
+                stream: None,
                 content: vec![ContentBlock::Text(agentkit_acp::TextContent::new("queued"))],
                 cancellation: controller.handle().checkpoint(),
                 reply,
@@ -4186,70 +4107,6 @@ for line in sys.stdin:
         }
     }
 
-    #[test]
-    fn inspection_v1_segments_preserve_text_tool_text_order() {
-        let text = |text: &str| {
-            SessionUpdate::AgentMessageChunk(agentkit_acp::ContentChunk::new(ContentBlock::Text(
-                agentkit_acp::TextContent::new(text),
-            )))
-        };
-        let tool: SessionUpdate = serde_json::from_value(serde_json::json!({
-            "sessionUpdate":"tool_call", "toolCallId":"tool-1", "title":"Read file", "status":"in_progress"
-        })).unwrap();
-        let sequence = [text("A"), text(" continuation"), tool, text("B")];
-        let mut segments = InspectionSegments::default();
-        let mut updates = Vec::new();
-        for update in sequence {
-            let mut update = serde_json::to_value(update).unwrap();
-            segments.normalize(9, &mut update).unwrap();
-            let event = inspection_event("child", 9, update).unwrap();
-            let update = event;
-            assert!(
-                serde_json::from_value::<agent_client_protocol::v2::schema::SessionUpdate>(
-                    update.clone()
-                )
-                .is_ok()
-            );
-            updates.push(update);
-        }
-        assert_eq!(updates[0]["messageId"], updates[1]["messageId"]);
-        assert_ne!(updates[0]["messageId"], updates[3]["messageId"]);
-        assert_eq!(updates[2]["sessionUpdate"], "tool_call_update");
-        assert_eq!(updates[3]["content"]["text"], "B");
-        let mut native = serde_json::json!({"sessionUpdate":"agent_message_chunk", "messageId":"native-v2", "content":{"type":"text","text":"native"}});
-        let original = native.clone();
-        segments.normalize(9, &mut native).unwrap();
-        assert_eq!(native, original);
-    }
-
-    #[test]
-    fn inspection_normalizes_chunks_and_preserves_large_updates() {
-        for kind in [
-            "user_message_chunk",
-            "agent_message_chunk",
-            "agent_thought_chunk",
-        ] {
-            let update =
-                serde_json::json!({"sessionUpdate":kind, "content":{"type":"text","text":"hello"}});
-            let event = inspection_event("child", 3, update.clone()).unwrap();
-            let normalized = event;
-            assert!(
-                serde_json::from_value::<agent_client_protocol::v2::schema::SessionUpdate>(
-                    normalized
-                )
-                .is_ok()
-            );
-        }
-        let event = inspection_event(
-            "child",
-            3,
-            serde_json::json!({"sessionUpdate":"tool_call", "rawOutput":"x".repeat(65536)}),
-        )
-        .unwrap();
-        let update = event;
-        assert_eq!(update["rawOutput"].as_str().unwrap().len(), 65536);
-    }
-
     #[tokio::test]
     async fn ordinary_prompt_returns_its_own_turn_after_a_rollover_steer() {
         for receipt_order in ["before-echo", "after-echo", "after-idle"] {
@@ -5030,9 +4887,9 @@ for line in sys.stdin:
             .await
             .unwrap()
             .unwrap();
-            // The owning runtime only attaches its transcript at prompt time.
-            let transcripts = transcript::Transcripts::default();
-            transcripts.stream.announce(
+            // The owning runtime only attaches its stream at prompt time.
+            let stream = Arc::new(stream::Stream::default());
+            stream.announce(
                 "child",
                 "worker",
                 "task",
@@ -5040,8 +4897,7 @@ for line in sys.stdin:
                 1,
                 &crate::events::SubagentRuntime::default(),
             );
-            transcripts.start("child", 1);
-            let mut rx = transcripts.stream.subscribe("parent".into(), false);
+            let mut rx = stream.subscribe("parent".into(), false);
             tokio::time::timeout(
                 Duration::from_secs(5),
                 child.prompt_generation(
@@ -5049,7 +4905,7 @@ for line in sys.stdin:
                     1,
                     "continue".into(),
                     TurnCancellation::default(),
-                    Some(transcripts.get("child", 1).unwrap()),
+                    Some(Arc::clone(&stream)),
                 ),
             )
             .await

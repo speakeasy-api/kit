@@ -36,13 +36,18 @@ pub(super) async fn discover(url: &str, key: &str) -> Result<Vec<Model>, String>
         .await
         .map_err(|_| "Anthropic model discovery timed out".to_owned())?
 }
-fn client() -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
+fn client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client);
+    }
+    let built = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(3))
         .timeout(Duration::from_secs(5))
         .build()
-        .map_err(|_| "Could not build Anthropic discovery client".into())
+        .map_err(|_| "Could not build Anthropic discovery client".to_owned())?;
+    Ok(CLIENT.get_or_init(|| built))
 }
 
 /// Retrieve accepts aliases as well as canonical IDs. Keep the requested completion
@@ -55,7 +60,7 @@ pub(super) async fn retrieve(url: &str, key: &str, model: &str) -> Result<Model,
             .pop_if_empty()
             .push(model);
         let mut bytes_left = MAX_BYTES;
-        let bytes = read_model_response(&client()?, url, key, &mut bytes_left).await?;
+        let bytes = read_model_response(client()?, url, key, &mut bytes_left).await?;
         serde_json::from_slice(&bytes).map_err(|_| "Invalid Anthropic model metadata".into())
     })
     .await
@@ -120,7 +125,7 @@ async fn fetch(url: &str, key: &str) -> Result<Vec<Model>, String> {
         if let Some(cursor) = &cursor {
             page_url.query_pairs_mut().append_pair("after_id", cursor);
         }
-        let bytes = read_model_response(&client, page_url, key, &mut bytes_left).await?;
+        let bytes = read_model_response(client, page_url, key, &mut bytes_left).await?;
         let page: Page =
             serde_json::from_slice(&bytes).map_err(|_| "Invalid Anthropic model catalog")?;
         model_count += page.data.len();

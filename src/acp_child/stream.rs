@@ -8,7 +8,7 @@ use agent_client_protocol::v1::schema::{self as acp, SessionUpdate};
 use serde_json::Value;
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
 };
 use tokio::sync::broadcast;
 
@@ -136,7 +136,7 @@ impl Stream {
                 } else {
                     owner.clone()
                 },
-                update.clone(),
+                update,
             ));
         }
         if replay_history {
@@ -193,12 +193,6 @@ impl Stream {
         }) {
             return;
         }
-        if !state.positions.contains_key(id) && state.nodes.len() == NODES {
-            state.reclaim();
-            if state.nodes.len() == NODES {
-                return;
-            }
-        }
         let supported = state
             .steering
             .get(id)
@@ -213,9 +207,18 @@ impl Stream {
         if let Ok(runtime) = serde_json::to_value(runtime) {
             update["_meta"][crate::events::SUBAGENT_RUNTIME_META] = runtime;
         }
+        let Some(update_bytes) = frame_bytes(&update) else {
+            return;
+        };
+        if !state.positions.contains_key(id) && state.nodes.len() == NODES {
+            state.reclaim();
+            if state.nodes.len() == NODES {
+                return;
+            }
+        }
         state.steering.insert(id.to_owned(), steering);
         state.retired.retain(|removal| removal["sessionId"] != id);
-        Self::publish(&mut state, "", update);
+        Self::publish(&mut state, "", update, update_bytes);
     }
 
     pub(crate) fn capabilities(&self, id: &str, generation: u64, supported: bool) {
@@ -236,7 +239,10 @@ impl Stream {
             Err(_) => return,
         };
         update["_meta"] = steering.meta();
-        Self::publish(&mut state, "", update);
+        let Some(update_bytes) = frame_bytes(&update) else {
+            return;
+        };
+        Self::publish(&mut state, "", update, update_bytes);
     }
 
     /// Report one roster metadata key on a direct child's association. A later
@@ -260,12 +266,15 @@ impl Stream {
             return;
         };
         update["_meta"] = Value::Object(serde_json::Map::from_iter([(key.to_owned(), value)]));
+        let Some(update_bytes) = frame_bytes(&update) else {
+            return;
+        };
         let cost = state.retained_meta(id).and_then(|meta| {
             meta.get(crate::events::SUBAGENT_USAGE_META)?
                 .get("cost")
                 .cloned()
         });
-        Self::publish(&mut state, "", update);
+        Self::publish(&mut state, "", update, update_bytes);
         let Some(meta) = state.retained_meta(id) else {
             return;
         };
@@ -290,32 +299,58 @@ impl Stream {
         }
     }
 
-    pub(crate) fn directed(&self, owner: &str, update: Value) {
-        self.forward(owner, update.clone());
-        let parent = {
-            let Ok(state) = self.state.lock() else { return };
-            let Some(&position) = state.positions.get(owner) else {
-                return;
-            };
-            state.nodes[position].0.clone()
-        };
-        self.forward(&parent, update);
+    /// Delegation is a session-directed message, never a synthetic human turn.
+    pub(crate) fn record_submitted_prompt(
+        &self,
+        owner: &str,
+        generation: u64,
+        content: &[super::ContentBlock],
+    ) {
+        let mut message = acp::SessionMessage::new(format!(
+            "kit-delegation-{generation}-{}",
+            crate::session::new_id()
+        ))
+        .recipient_session_id(acp::SessionId::from(owner.to_owned()))
+        .content(content.to_vec());
+        if let Some(parent) = self.parent(owner) {
+            message = message.sender_session_id(acp::SessionId::from(parent));
+        }
+        if let Ok(update) = serde_json::to_value(SessionUpdate::SessionMessage(message)) {
+            self.directed(owner, update);
+        }
     }
 
-    pub(crate) fn forward(&self, owner: &str, update: Value) {
+    pub(crate) fn directed(&self, owner: &str, update: Value) {
+        let Some(update_bytes) = frame_bytes(&update) else {
+            return;
+        };
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        Self::publish(&mut state, owner, update);
+        let parent = state
+            .positions
+            .get(owner)
+            .map(|&position| state.nodes[position].0.clone());
+        if let Some(parent) = parent {
+            Self::publish(&mut state, owner, update.clone(), update_bytes);
+            Self::publish(&mut state, &parent, update, update_bytes);
+        } else {
+            Self::publish(&mut state, owner, update, update_bytes);
+        }
     }
 
-    fn publish(state: &mut State, owner: &str, update: Value) {
-        // Bound frame admission without allocating a serialized duplicate.
-        let mut limit = Limit(FRAME_BYTES);
-        if serde_json::to_writer(&mut limit, &update).is_err() {
+    pub(crate) fn forward(&self, owner: &str, update: Value) {
+        let Some(update_bytes) = frame_bytes(&update) else {
             return;
-        }
-        let size = FRAME_BYTES - limit.0 + owner.len();
+        };
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        Self::publish(&mut state, owner, update, update_bytes);
+    }
+
+    fn publish(state: &mut State, owner: &str, update: Value, update_bytes: usize) {
+        let size = update_bytes + owner.len();
         if !owner.is_empty() && !state.positions.contains_key(owner) {
             return;
         }
@@ -381,25 +416,36 @@ impl Stream {
                     patch["_meta"] = steering.meta();
                 }
                 state.nodes[position].1 = snapshot;
-                Self::publish(state, &association_owner, patch);
+                if let Some(patch_bytes) = frame_bytes(&patch) {
+                    Self::publish(state, &association_owner, patch, patch_bytes);
+                }
             }
         }
         // State snapshots are replayed from `nodes`; replaying an older
         // state_update after that snapshot would resurrect completed work.
-        if !matches!(
+        let keep_in_history = !matches!(
             update["sessionUpdate"].as_str(),
             Some("subagent_update" | "state_update")
-        ) {
+        );
+        let has_subscribers = state.parent.is_some() && !state.subscribers.is_empty();
+        if keep_in_history {
             while state.history.len() >= HISTORY || state.history_bytes + size > HISTORY_BYTES {
                 let Some((_, removed)) = state.history.pop_front() else {
                     break;
                 };
                 state.history_bytes -= removed;
             }
+            if !has_subscribers {
+                state.history.push_back(((owner.to_owned(), update), size));
+                state.history_bytes += size;
+                return;
+            }
             state
                 .history
                 .push_back(((owner.to_owned(), update.clone()), size));
             state.history_bytes += size;
+        } else if !has_subscribers {
+            return;
         }
         let Some(parent) = &state.parent else { return };
         let event = (
@@ -410,9 +456,15 @@ impl Stream {
             },
             update,
         );
-        state
-            .subscribers
-            .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+        if state.subscribers.len() == 1 {
+            if state.subscribers[0].send(event).is_err() {
+                state.subscribers.clear();
+            }
+        } else {
+            state
+                .subscribers
+                .retain(|subscriber| subscriber.send(event.clone()).is_ok());
+        }
     }
 }
 /// `_meta` patches keys, not the whole object. Null values remove individual
@@ -481,6 +533,13 @@ impl Steering {
             ])),
         )]))
     }
+}
+
+fn frame_bytes(update: &Value) -> Option<usize> {
+    // Bound frame admission without allocating a serialized duplicate.
+    let mut limit = Limit(FRAME_BYTES);
+    serde_json::to_writer(&mut limit, update).ok()?;
+    Some(FRAME_BYTES - limit.0)
 }
 
 struct Limit(usize);
@@ -588,7 +647,7 @@ impl Resume {
 struct Route {
     owner: String,
     generation: u64,
-    transcript: super::transcript::Transcript,
+    stream: Arc<Stream>,
     segment: Option<String>,
     sequence: u64,
     announced_message: Option<String>,
@@ -607,13 +666,7 @@ impl Routes {
         }
     }
 
-    pub(crate) fn register(
-        &self,
-        remote: &str,
-        owner: &str,
-        generation: u64,
-        transcript: super::transcript::Transcript,
-    ) {
+    pub(crate) fn register(&self, remote: &str, owner: &str, generation: u64, stream: Arc<Stream>) {
         let Ok(mut state) = self.0.lock() else {
             return;
         };
@@ -624,7 +677,7 @@ impl Routes {
                 Route {
                     owner: owner.to_owned(),
                     generation,
-                    transcript,
+                    stream,
                     segment: None,
                     sequence: 0,
                     announced_message: None,
@@ -672,7 +725,7 @@ impl Routes {
                     Route {
                         owner: format!("{}:{}:{}", route.owner.len(), route.owner, child),
                         generation: route.generation,
-                        transcript: route.transcript.clone(),
+                        stream: Arc::clone(&route.stream),
                         segment: None,
                         sequence: 0,
                         announced_message: None,
@@ -727,7 +780,7 @@ impl Routes {
                     .sender_message_id(acp::MessageId::from(id.clone()))
                     .recipient_message_id(acp::MessageId::from(id.clone()));
                 let own = acp::SessionId::from(route.owner.clone());
-                let parent = route.transcript.stream_parent(&route.owner);
+                let parent = route.stream.parent(&route.owner);
                 if incoming {
                     message = message.recipient_session_id(own);
                     if let Some(parent) = parent {
@@ -758,7 +811,7 @@ impl Routes {
                     && let Ok(message) =
                         serde_json::to_value(SessionUpdate::SessionMessage(message))
                 {
-                    route.transcript.directed(&route.owner, message);
+                    route.stream.directed(&route.owner, message);
                 }
                 if chunk
                     && let Ok(content) =
@@ -767,14 +820,14 @@ impl Routes {
                         acp::SessionMessageChunk::new(id, content),
                     ))
                 {
-                    route.transcript.directed(&route.owner, chunk);
+                    route.stream.directed(&route.owner, chunk);
                 }
             }
             _ => {
                 if let Some(current) = routes.get_mut(remote) {
                     current.segment = None;
                 }
-                route.transcript.forward(&route.owner, update);
+                route.stream.forward(&route.owner, update);
             }
         }
     }
@@ -1098,11 +1151,11 @@ mod tests {
 
     #[test]
     fn nested_routes_and_directed_message_ids_are_stable_and_distinct() {
-        let transcripts = super::super::transcript::Transcripts::default();
-        let mut rx = transcripts.stream.subscribe("parent".into(), true);
+        let stream = Arc::new(Stream::default());
+        let mut rx = stream.subscribe("parent".into(), true);
         let routes = Routes::default();
         for child in ["a", "b"] {
-            transcripts.stream.announce(
+            stream.announce(
                 child,
                 child,
                 "task",
@@ -1110,8 +1163,7 @@ mod tests {
                 1,
                 &crate::events::SubagentRuntime::default(),
             );
-            transcripts.start(child, 1);
-            routes.register(child, child, 1, transcripts.get(child, 1).unwrap());
+            routes.register(child, child, 1, Arc::clone(&stream));
         }
         rx.try_recv().unwrap();
         rx.try_recv().unwrap();
@@ -1324,9 +1376,9 @@ mod tests {
 
     #[test]
     fn nested_kit_steering_grants_do_not_authorize_the_direct_child_rpc() {
-        let transcripts = super::super::transcript::Transcripts::default();
-        let mut rx = transcripts.stream.subscribe("parent".into(), true);
-        transcripts.stream.announce(
+        let stream = Arc::new(Stream::default());
+        let mut rx = stream.subscribe("parent".into(), true);
+        stream.announce(
             "child",
             "worker",
             "task",
@@ -1334,9 +1386,8 @@ mod tests {
             1,
             &crate::events::SubagentRuntime::default(),
         );
-        transcripts.start("child", 1);
         let routes = Routes::default();
-        routes.register("remote", "child", 1, transcripts.get("child", 1).unwrap());
+        routes.register("remote", "child", 1, Arc::clone(&stream));
         rx.try_recv().unwrap();
         routes.forward("remote", json!({"sessionUpdate":"subagent_update", "sessionId":"nested", "_meta":{"kit/subagent/steer":{"generation":1,"canSteer":true}}}));
         assert_eq!(
@@ -1451,8 +1502,8 @@ mod tests {
 
     #[test]
     fn resume_tail_eviction_preserves_associations_and_metadata() {
-        let transcripts = super::super::transcript::Transcripts::default();
-        transcripts.stream.announce(
+        let stream = Arc::new(Stream::default());
+        stream.announce(
             "child",
             "worker",
             "task",
@@ -1460,8 +1511,7 @@ mod tests {
             1,
             &crate::events::SubagentRuntime::default(),
         );
-        transcripts.start("child", 1);
-        let mut rx = transcripts.stream.subscribe("parent".into(), false);
+        let mut rx = stream.subscribe("parent".into(), false);
         rx.try_recv().unwrap();
         let routes = Routes::default();
         routes.begin_resume("remote".into());
@@ -1475,7 +1525,7 @@ mod tests {
             "remote",
             json!({"sessionUpdate":"state_update","state":"idle","stopReason":"end_turn"}),
         );
-        routes.register("remote", "child", 1, transcripts.get("child", 1).unwrap());
+        routes.register("remote", "child", 1, Arc::clone(&stream));
         let association = rx.try_recv().unwrap();
         assert_eq!(association.1["_meta"], json!({"two":2,"three":3}));
         let nested = association.1["sessionId"].as_str().unwrap();
@@ -1486,7 +1536,7 @@ mod tests {
         }
         routes.forward("nested", json!({"sessionUpdate":"plan","entries":[]}));
         assert_eq!(rx.try_recv().unwrap().0, nested);
-        transcripts.stream.capabilities("child", 1, true);
+        stream.capabilities("child", 1, true);
         assert_eq!(
             rx.try_recv().unwrap().1["_meta"]["kit/subagent/steer"]["canSteer"],
             true
@@ -1496,8 +1546,8 @@ mod tests {
     #[test]
     fn resume_descendant_state_survives_tail_eviction_and_respects_newer_associations() {
         for newer_association in [false, true] {
-            let transcripts = super::super::transcript::Transcripts::default();
-            transcripts.stream.announce(
+            let stream = Arc::new(Stream::default());
+            stream.announce(
                 "child",
                 "worker",
                 "task",
@@ -1505,8 +1555,7 @@ mod tests {
                 1,
                 &crate::events::SubagentRuntime::default(),
             );
-            transcripts.start("child", 1);
-            let mut rx = transcripts.stream.subscribe("parent".into(), false);
+            let mut rx = stream.subscribe("parent".into(), false);
             rx.try_recv().unwrap();
             let routes = Routes::default();
             routes.begin_resume("remote".into());
@@ -1522,7 +1571,7 @@ mod tests {
             for sequence in 0..content_count {
                 routes.forward("nested", json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":sequence.to_string()}}));
             }
-            routes.register("remote", "child", 1, transcripts.get("child", 1).unwrap());
+            routes.register("remote", "child", 1, Arc::clone(&stream));
             let association = rx.try_recv().unwrap();
             assert_eq!(
                 association.1["state"]["state"],
@@ -1535,7 +1584,7 @@ mod tests {
             }
             assert!(rx.try_recv().is_err());
             // The retained stream snapshot must agree, not just the live event.
-            let mut replay = transcripts.stream.subscribe("parent".into(), false);
+            let mut replay = stream.subscribe("parent".into(), false);
             replay.try_recv().unwrap();
             assert_eq!(
                 replay.try_recv().unwrap().1["state"],
@@ -1547,8 +1596,8 @@ mod tests {
     #[test]
     fn directed_message_views_preserve_omission_null_and_replacement_content() {
         for kind in ["agent_message", "user_message"] {
-            let transcripts = super::super::transcript::Transcripts::default();
-            transcripts.stream.announce(
+            let stream = Arc::new(Stream::default());
+            stream.announce(
                 "child",
                 "worker",
                 "task",
@@ -1556,11 +1605,10 @@ mod tests {
                 1,
                 &crate::events::SubagentRuntime::default(),
             );
-            transcripts.start("child", 1);
-            let mut rx = transcripts.stream.subscribe("parent".into(), false);
+            let mut rx = stream.subscribe("parent".into(), false);
             rx.try_recv().unwrap();
             let routes = Routes::default();
-            routes.register("remote", "child", 1, transcripts.get("child", 1).unwrap());
+            routes.register("remote", "child", 1, Arc::clone(&stream));
             let mut views: HashMap<String, super::super::messages::Messages> = HashMap::new();
             let updates = [
                 (

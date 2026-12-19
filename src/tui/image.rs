@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     io::{Cursor, Read},
     path::{Path, PathBuf},
     sync::mpsc,
@@ -169,11 +169,26 @@ impl ImageRuntime {
         // Remember failures so redraw does not repeatedly contact an endpoint.
         // Successful entries use the bounded decoded-image LRU cache.
         if !loader.seen.contains(&key)
-            && loader.seen.len() < 4096
             && loader.pending.len() < 3
             && loader.requests.try_send((key, source())).is_ok()
         {
+            if loader.seen.len() >= 4096 {
+                // Evict only the oldest non-cached, non-pending key so already-failed
+                // previews stay suppressed on redraw instead of retrying en masse.
+                for _ in 0..loader.seen_order.len() {
+                    let Some(oldest) = loader.seen_order.pop_front() else {
+                        break;
+                    };
+                    if self.cache.contains_key(&oldest) || loader.pending.contains(&oldest) {
+                        loader.seen_order.push_back(oldest);
+                    } else {
+                        loader.seen.remove(&oldest);
+                        break;
+                    }
+                }
+            }
             loader.seen.insert(key);
+            loader.seen_order.push_back(key);
             loader.pending.insert(key);
         }
         None
@@ -276,6 +291,7 @@ struct Loader {
     requests: mpsc::SyncSender<([u8; 32], LoadSource)>,
     results: mpsc::Receiver<Loaded>,
     seen: HashSet<[u8; 32]>,
+    seen_order: VecDeque<[u8; 32]>,
     pending: HashSet<[u8; 32]>,
 }
 
@@ -317,6 +333,7 @@ impl Loader {
             requests,
             results,
             seen: HashSet::new(),
+            seen_order: VecDeque::new(),
             pending: HashSet::new(),
         })
     }
@@ -571,6 +588,7 @@ mod tests {
             requests,
             results,
             seen: HashSet::from([key]),
+            seen_order: VecDeque::from([key]),
             pending: HashSet::from([key]),
         });
         assert!(runtime.pending());
@@ -644,5 +662,45 @@ mod tests {
 
         assert!(runtime.cache.is_empty());
         assert_eq!(runtime.decoded_backing_bytes, 0);
+    }
+
+    #[test]
+    fn seen_limit_evicts_incrementally_without_retrying_existing_failures() {
+        let (requests, receiver) = mpsc::sync_channel::<([u8; 32], LoadSource)>(4);
+        let (_tx, results) = mpsc::sync_channel(4);
+        let mut seen = HashSet::with_capacity(4096);
+        let mut seen_order = VecDeque::with_capacity(4096);
+        for i in 0u32..4096 {
+            let mut key = [0u8; 32];
+            key[..4].copy_from_slice(&i.to_le_bytes());
+            seen.insert(key);
+            seen_order.push_back(key);
+        }
+        let mut runtime = ImageRuntime::with_picker(Picker::halfblocks());
+        runtime.loader = Some(Loader {
+            requests,
+            results,
+            seen,
+            seen_order,
+            pending: HashSet::new(),
+        });
+        let existing_failed = [0u8; 32];
+        assert!(
+            runtime
+                .prepare_background(existing_failed, || LoadSource::Bytes(image("invalid")), 40)
+                .is_none()
+        );
+        assert!(receiver.try_recv().is_err());
+
+        // Admitting a brand-new key evicts only the oldest single entry (0), not all 4096.
+        let fresh = [0xff; 32];
+        let _ = runtime.prepare_background(fresh, || LoadSource::Bytes(image("invalid")), 40);
+        assert!(receiver.try_recv().is_ok());
+        let loader = runtime.loader.as_ref().unwrap();
+        assert_eq!(loader.seen.len(), 4096);
+        assert!(!loader.seen.contains(&existing_failed));
+        let mut second = [0u8; 32];
+        second[..4].copy_from_slice(&1u32.to_le_bytes());
+        assert!(loader.seen.contains(&second));
     }
 }

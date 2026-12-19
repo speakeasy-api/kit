@@ -1,5 +1,5 @@
 mod recovery;
-use crate::acp_child::transcript;
+use crate::acp_child::stream;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -220,7 +220,7 @@ pub struct Subagents {
     tree_slots: TreeSlots,
     sessions: Arc<Mutex<HashMap<String, SessionEntry>>>,
     capacity: Arc<Semaphore>,
-    transcripts: Arc<transcript::Transcripts>,
+    stream: Arc<stream::Stream>,
     observer: Option<session::SessionObserver>,
     /// Signalled on every lifecycle event so deliveries can wait for a turn to end.
     changed: Arc<Notify>,
@@ -289,8 +289,8 @@ struct Transition {
 }
 
 impl Transition {
-    fn announce(&self, transcripts: &transcript::Transcripts) {
-        transcripts.stream.announce(
+    fn announce(&self, stream: &stream::Stream) {
+        stream.announce(
             &self.id,
             &self.name,
             &self.task,
@@ -298,12 +298,6 @@ impl Transition {
             self.generation,
             &self.runtime,
         );
-        transcripts.start(&self.id, self.generation);
-        if matches!(self.status, SubagentStatus::Removed)
-            && let Ok(transcript) = transcripts.get(&self.id, self.generation)
-        {
-            transcript.finish();
-        }
     }
 }
 
@@ -465,7 +459,7 @@ impl Subagents {
             sessions: Arc::default(),
             capacity: Arc::new(Semaphore::new(MAX_LIVE_SUBAGENTS)),
             observer: None,
-            transcripts: Arc::default(),
+            stream: Arc::default(),
             changed: Arc::default(),
             transient_parent: None,
         }
@@ -513,26 +507,12 @@ impl Subagents {
         parent_id: String,
         replay_history: bool,
     ) -> tokio::sync::broadcast::Receiver<(String, Value)> {
-        self.transcripts.stream.subscribe(parent_id, replay_history)
-    }
-
-    #[cfg(test)]
-    pub(crate) async fn read_transcript(
-        &self,
-        id: &str,
-        generation: u64,
-        cursor: u64,
-    ) -> Result<transcript::Page, String> {
-        let transcript = self.transcripts.get(id, generation)?;
-        let page = transcript.read(cursor).await?;
-        // Reject a generation switch that happened while disk IO was in flight.
-        self.transcripts.get(id, generation)?;
-        Ok(page)
+        self.stream.subscribe(parent_id, replay_history)
     }
 
     fn emit_event(&self, transition: Transition) {
         self.changed.notify_waiters();
-        transition.announce(&self.transcripts);
+        transition.announce(&self.stream);
     }
 
     fn harness_references(&self) -> Vec<String> {
@@ -719,7 +699,7 @@ impl Subagents {
                 1,
                 structured_prompt(prompt, contract),
                 cancellation,
-                self.transcripts.get(&id, 1).ok(),
+                Some(Arc::clone(&self.stream)),
             )
             .await
         {
@@ -953,7 +933,7 @@ impl Subagents {
                 generation,
                 structured_prompt(prompt, contract),
                 cancellation,
-                self.transcripts.get(&prior.id, generation).ok(),
+                Some(Arc::clone(&self.stream)),
             )
             .await
         {
@@ -1293,24 +1273,7 @@ impl Subagents {
                 .cleanup_installed_child(&id, &state, &child, ChildError::Cancelled)
                 .await);
         }
-        if let Ok(transcript) = self.transcripts.get(&id, generation) {
-            if let Some(replay) = &replay {
-                transcript.replay(&id, generation, replay);
-            } else {
-                transcript.record(&Value::Object(Map::from_iter([
-                    (
-                        "sessionUpdate".into(),
-                        Value::String("kit_transcript_partial".into()),
-                    ),
-                    (
-                        "reason".into(),
-                        Value::String(
-                            "Inherited transcript before this fork is unavailable".into(),
-                        ),
-                    ),
-                ])));
-            }
-        }
+        let _ = replay;
         let output = match child
             .prompt_generation(
                 id.clone(),
@@ -1324,7 +1287,7 @@ impl Subagents {
                     contract.as_deref(),
                 ),
                 cancellation,
-                self.transcripts.get(&id, generation).ok(),
+                Some(Arc::clone(&self.stream)),
             )
             .await
         {
@@ -1942,7 +1905,7 @@ impl Subagents {
         let sessions = Arc::downgrade(&self.sessions);
         let state = Arc::downgrade(state);
         let changed = Arc::clone(&self.changed);
-        let transcripts = Arc::downgrade(&self.transcripts);
+        let stream = Arc::downgrade(&self.stream);
         let mut closed = child.closed_signal();
         tokio::spawn(async move {
             if !*closed.borrow() {
@@ -1966,8 +1929,8 @@ impl Subagents {
             let transition = locked.transition(id.clone());
             drop(locked);
             changed.notify_waiters();
-            if let Some(transcripts) = transcripts.upgrade() {
-                transition.announce(&transcripts);
+            if let Some(stream) = stream.upgrade() {
+                transition.announce(&stream);
             }
             if let Some(sessions) = sessions.upgrade()
                 && let Ok(mut sessions) = sessions.lock()
@@ -3034,20 +2997,10 @@ mod steer_tests {
             assert_eq!(continued.generation, before.0 + 1);
             assert_eq!(continued.output, json!("next turn"));
             assert_eq!(state.lock().await.status, SubagentStatus::Idle);
-            assert!(manager.read_transcript(id, before.0, 0).await.is_err());
-            let mut cursor = 0;
+            let mut stream_rx = manager.subscribe_updates("parent".into(), true);
             let mut history = Vec::new();
-            loop {
-                let page = manager
-                    .read_transcript(id, continued.generation, cursor)
-                    .await
-                    .unwrap();
-                cursor = page.next_cursor;
-                history.extend(page.updates);
-                if page.caught_up {
-                    break;
-                }
-                tokio::task::yield_now().await;
+            while let Ok((_, update)) = stream_rx.try_recv() {
+                history.push(update);
             }
             let directed_texts: Vec<_> = history
                 .iter()
@@ -3061,19 +3014,8 @@ mod steer_tests {
                 .collect();
             assert!(directed_texts.contains(&"original turn"));
             assert!(directed_texts.contains(&"next turn"));
-            assert!(
-                history
-                    .iter()
-                    .any(|update| update["messageId"] == "steered-1"
-                        && update["content"][0]["text"] == "original turn")
-            );
-            crate::protocols::acp::test_support::assert_transcript_route(
-                root.path(),
-                manager.clone(),
-                id.clone(),
-                continued.generation,
-            )
-            .await;
+            crate::protocols::acp::test_support::assert_stream_route(manager.clone(), id.clone())
+                .await;
             manager
                 .close(id, &TurnCancellation::default())
                 .await

@@ -93,7 +93,11 @@ impl Editor {
 
     /// Display rows the prompt needs at `width` columns.
     pub fn display_rows(&self, width: usize) -> usize {
-        self.wrapped(width).0.len()
+        let ranges = self.rows(width);
+        let index = self.cursor_row(&ranges);
+        let (start, _) = ranges[index];
+        let extra = usize::from(self.text[start..self.cursor].width() >= width.max(1));
+        ranges.len() + extra
     }
 
     /// Moves to the display row above, keeping the column. Returns false on the
@@ -177,8 +181,21 @@ impl Editor {
 
     /// Keeps text available for manual recall without submitting or changing the draft.
     pub fn remember(&mut self, text: String) {
+        const MAX_HISTORY_ENTRIES: usize = 1_000;
+        const MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
         if self.history.last() != Some(&text) {
             self.history.push(text);
+            let mut total_bytes: usize = self.history.iter().map(String::len).sum();
+            let mut drop_count = 0;
+            while self.history.len() - drop_count > MAX_HISTORY_ENTRIES
+                || (self.history.len() - drop_count > 1 && total_bytes > MAX_HISTORY_BYTES)
+            {
+                total_bytes = total_bytes.saturating_sub(self.history[drop_count].len());
+                drop_count += 1;
+            }
+            if drop_count > 0 {
+                self.history.drain(..drop_count);
+            }
         }
     }
 
@@ -411,7 +428,8 @@ fn segments(line: &str, width: usize) -> Vec<(usize, usize)> {
     let mut used = 0;
     let mut last_break = None;
     for (index, character) in line.char_indices() {
-        let advance = character.to_string().width();
+        let mut utf8 = [0u8; 4];
+        let advance = character.encode_utf8(&mut utf8).width();
         if used + advance > width {
             let cut = last_break.filter(|cut| *cut > start).unwrap_or(index);
             if cut > start {
@@ -641,5 +659,16 @@ mod tests {
         let mut editor = editor("hello");
         assert!(!editor.replace_command_token("/model"));
         assert_eq!(editor.text(), "hello");
+    }
+
+    #[test]
+    fn segments_match_string_width_for_tabs() {
+        use unicode_width::UnicodeWidthStr;
+        let line = "a\tb";
+        let rows = super::segments(line, 2);
+        assert!(
+            rows.iter()
+                .all(|&(start, end)| line[start..end].width() <= 2)
+        );
     }
 }

@@ -19,23 +19,131 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthStr;
 
+pub(super) const SYNTAX_DOCUMENT_BUDGET: usize = syntax::DOCUMENT_BUDGET;
+pub(super) type CopyableLine = (LinkedLine, Option<Range<usize>>);
+pub(super) type SourcedLine = (LinkedLine, Option<Range<usize>>, Range<usize>);
+
+#[cfg(test)]
 pub(super) fn render_copyable_at_width(
     source: &str,
     max_width: Option<usize>,
-) -> Vec<(LinkedLine, Option<Range<usize>>)> {
-    render_copyable_with_sources(source, max_width, false)
-        .into_iter()
-        .map(|(line, code, _)| (line, code))
-        .collect()
+) -> Vec<CopyableLine> {
+    render_copyable_at_width_with_budget(source, max_width, syntax::DOCUMENT_BUDGET, 0).0
+}
+
+pub(super) fn render_copyable_at_width_with_budget(
+    source: &str,
+    max_width: Option<usize>,
+    syntax_budget: usize,
+    prefix_lines: usize,
+) -> (Vec<CopyableLine>, usize) {
+    let (lines, remaining) = render_copyable_with_sources_with_budget(
+        source,
+        max_width,
+        false,
+        syntax_budget,
+        prefix_lines,
+    );
+    (
+        lines
+            .into_iter()
+            .map(|(line, code, _)| (line, code))
+            .collect(),
+        remaining,
+    )
 }
 
 /// Render the complete document while retaining source ranges for viewport placement.
 /// A table is one layout unit: its source range belongs to its final rendered line.
-pub(super) fn render_copyable_with_sources(
+/// Computes the byte and line lengths of the stable completed prefix of
+/// `suffix` that cannot change when additional text is streamed. Completed
+/// prose lines (including inline code and links) and fully closed fenced code
+/// blocks are stable; unclosed fences, potential tables, inline images (when
+/// reserved), and incomplete trailing lines remain in the re-rendered suffix.
+pub(super) fn stable_prefix_split(suffix: &str, reserve_images: bool) -> (usize, usize) {
+    let mut stable_bytes = 0;
+    let mut stable_lines = 0;
+    let mut open_fence: Option<(char, usize)> = None;
+    let mut pending_bytes = 0;
+    let mut pending_lines = 0;
+    for line in suffix.split_inclusive('\n') {
+        if !line.ends_with('\n') {
+            break;
+        }
+        let raw = line.strip_suffix('\n').unwrap_or(line);
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if let Some((marker, length)) = open_fence {
+            pending_bytes += line.len();
+            pending_lines += 1;
+            if fence_line(raw).is_some_and(|candidate| closing_fence(candidate, marker, length)) {
+                stable_bytes += pending_bytes;
+                stable_lines += pending_lines;
+                pending_bytes = 0;
+                pending_lines = 0;
+                open_fence = None;
+            }
+            continue;
+        }
+        if let Some((marker, length, _)) = fence_line(raw).and_then(opening_fence) {
+            open_fence = Some((marker, length));
+            pending_bytes = line.len();
+            pending_lines = 1;
+            continue;
+        }
+        if line.contains('|')
+            || (reserve_images
+                && (line.contains("![") || (raw.contains('`') && line_has_unclosed_backtick(raw))))
+        {
+            break;
+        }
+        stable_bytes += line.len();
+        stable_lines += 1;
+    }
+    (stable_bytes, stable_lines)
+}
+
+fn line_has_unclosed_backtick(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    let mut offset = 0;
+    while offset < bytes.len() {
+        match bytes[offset] {
+            b'\\' if bytes.get(offset + 1).is_some_and(u8::is_ascii_punctuation) => {
+                offset += 2;
+            }
+            b'`' => {
+                let length = bytes[offset..].iter().take_while(|&&b| b == b'`').count();
+                let mut end = offset + length;
+                let mut closing = None;
+                while end < bytes.len() {
+                    if bytes[end] != b'`' {
+                        end += 1;
+                        continue;
+                    }
+                    let run = bytes[end..].iter().take_while(|&&b| b == b'`').count();
+                    end += run;
+                    if run == length {
+                        closing = Some(end);
+                        break;
+                    }
+                }
+                match closing {
+                    Some(end) => offset = end,
+                    None => return true,
+                }
+            }
+            _ => offset += 1,
+        }
+    }
+    false
+}
+
+pub(super) fn render_copyable_with_sources_with_budget(
     source: &str,
     max_width: Option<usize>,
     split_images: bool,
-) -> Vec<(LinkedLine, Option<Range<usize>>, Range<usize>)> {
+    mut syntax_budget: usize,
+    prefix_lines: usize,
+) -> (Vec<SourcedLine>, usize) {
     let mut next_offset = 0;
     let raw_lines: Vec<(usize, &str)> = source
         .split('\n')
@@ -48,7 +156,7 @@ pub(super) fn render_copyable_with_sources(
     let mut lines = Vec::new();
     let mut fence: Option<(String, char, usize, Range<usize>)> = None;
     let mut code_syntax = syntax::CodeSyntax::plain();
-    let mut syntax_budget = syntax::DOCUMENT_BUDGET;
+    let mut budget_after_prefix = syntax_budget;
     let mut table_end = 0;
     for (index, (offset, raw)) in raw_lines.iter().copied().enumerate() {
         if index < table_end {
@@ -78,6 +186,9 @@ pub(super) fn render_copyable_with_sources(
                     Some(content.clone()),
                     source_range,
                 ));
+                if index < prefix_lines {
+                    budget_after_prefix = syntax_budget;
+                }
             }
             continue;
         }
@@ -129,7 +240,7 @@ pub(super) fn render_copyable_with_sources(
             continue;
         }
         let mut line = block_line(raw, trimmed);
-        if split_images {
+        if split_images && line.spans.iter().any(|span| span.image_end) {
             // Parse the whole line first, so emphasis spanning a preview retains
             // its style. Only prose is split: tables and fences remain intact.
             let mut references = image_references(raw).into_iter();
@@ -171,7 +282,7 @@ pub(super) fn render_copyable_with_sources(
             source.len()..source.len(),
         ));
     }
-    lines
+    (lines, budget_after_prefix)
 }
 
 #[derive(Clone, Copy)]
@@ -280,7 +391,7 @@ fn table_cells(line: &str) -> Option<Vec<String>> {
         return None;
     }
     let line = line.trim();
-    if line.is_empty() {
+    if line.is_empty() || !line.contains('|') {
         return None;
     }
 
@@ -540,6 +651,9 @@ impl DelimiterMatches {
             image_parentheses: std::collections::HashMap::new(),
             link_destinations: std::collections::HashMap::new(),
         };
+        if !source.contains('[') && !source.contains('(') {
+            return matches;
+        }
         let mut raw_brackets = Vec::new();
         let mut image_parentheses = Vec::new();
         let mut brackets = Vec::new();
@@ -970,6 +1084,20 @@ fn inline_with_link_destinations_and_ranges(
     mut destinations: Option<&mut Vec<(Range<usize>, String)>>,
     labels: &[(Range<usize>, String)],
 ) -> Vec<LinkedSpan> {
+    if source.is_empty() {
+        return Vec::new();
+    }
+    if labels.is_empty()
+        && !source.contains(['`', '*', '_', '[', '!', '\n'])
+        && !source.contains("http://")
+        && !source.contains("https://")
+    {
+        return vec![LinkedSpan {
+            span: Span::styled(source.to_owned(), base),
+            url: None,
+            image_end: false,
+        }];
+    }
     let mut spans = Vec::new();
     let mut plain = String::new();
     let mut rest = source;
@@ -992,17 +1120,21 @@ fn inline_with_link_destinations_and_ranges(
         .peekable();
     // A failed underscore closer search must not rescan the remaining line for
     // every opener. These are precisely the old parser's eligible closers.
-    let underscore_closers: Vec<_> = source
-        .match_indices('_')
-        .filter_map(|(index, _)| {
-            (!source[..index].ends_with(char::is_whitespace)
-                && source[index + 1..]
-                    .chars()
-                    .next()
-                    .is_none_or(|character| !character.is_alphanumeric()))
-            .then_some(index)
-        })
-        .collect();
+    let underscore_closers: Vec<_> = if source.contains('_') {
+        source
+            .match_indices('_')
+            .filter_map(|(index, _)| {
+                (!source[..index].ends_with(char::is_whitespace)
+                    && source[index + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|character| !character.is_alphanumeric()))
+                .then_some(index)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     while !rest.is_empty() {
         let relative = source.len() - rest.len();
         while markers.peek().is_some_and(|(index, _)| *index < relative) {

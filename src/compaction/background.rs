@@ -46,7 +46,7 @@ struct State {
 }
 
 struct Task {
-    snapshot: Vec<Item>,
+    snapshot: Arc<[Item]>,
     revision: u64,
     cancellation: Option<TurnCancellation>,
     deadline: tokio::time::Instant,
@@ -170,12 +170,12 @@ impl Preparation {
         if frozen_revision != revision {
             return;
         }
-        let snapshot: Vec<Item> = live
+        let snapshot: Arc<[Item]> = live
             .iter()
             .filter(|item| !crate::protocols::acp::model_switch::is_compact_marker(item))
             .cloned()
             .collect();
-        let input = snapshot.clone();
+        let input = Arc::clone(&snapshot);
         let arm_cancellation = cancellation.clone();
         let succeeded = Arc::new(AtomicBool::new(false));
         let completion = succeeded.clone();

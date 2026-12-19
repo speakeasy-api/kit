@@ -484,7 +484,14 @@ impl PreparedPrivateReplace {
                 )?;
                 Fs::entry(&mut state, path, Some(object))?;
             }
-            let action = Fs::put_action(&mut state, &self.path, self.image, self.permissions);
+            let action = Fs::put_action(
+                &mut state,
+                &self.path,
+                self.image,
+                self.permissions,
+                false,
+                None,
+            );
             fs.submit(&mut state, action)?;
             // Quiescence excludes old live handles; acquisitions creating one
             // invalidate the ticket. Therefore replacement cannot rebind a handle.
@@ -562,6 +569,10 @@ struct State {
     redirects: Vec<(PathBuf, PathBuf)>,
     objects: Vec<std::sync::Weak<Mutex<Object>>>,
     pending: VecDeque<Pending>,
+    // Paths whose previously accepted buffered `create_new` lost a destination
+    // conflict during recovery, so `require_disk(path)` reports the loss rather
+    // than mistaking the winner's file for our accepted write.
+    lost_creates: VecDeque<PathBuf>,
     next: u64,
     exhausted: bool,
     dropped: bool,
@@ -609,6 +620,9 @@ pub struct RecoveryReport {
     pub blocked: Option<io::Error>,
     // Native ownership failures are never storage-fallback permission.
     lease_blocked: bool,
+    // Terminal exclusive-create conflict discarded during recovery so unrelated
+    // queued operations are not permanently wedged behind a lost create race.
+    discarded_conflict: Option<(PathBuf, io::Error)>,
 }
 pub struct Lease {
     inner: Arc<LeaseCaller>,
@@ -668,6 +682,8 @@ enum Action {
         parent_identity: Option<FileIdentity>,
         image: Image,
         permissions: Permissions,
+        create_new: bool,
+        object: Option<std::sync::Weak<Mutex<Object>>>,
         stage: u8,
     },
     Mkdir {
@@ -800,6 +816,7 @@ impl Fs {
                     redirects: Vec::new(),
                     objects: Vec::new(),
                     pending: VecDeque::new(),
+                    lost_creates: VecDeque::new(),
                     next: 0,
                     exhausted: false,
                     dropped: false,
@@ -1295,10 +1312,17 @@ impl Fs {
         // Share logical identity only while the named inode still matches.
         // Explicit and external replacements must remain distinct.
         for object in s.objects.iter().filter_map(|w| w.upgrade()) {
-            let held = lock(&object)?;
+            let mut held = lock(&object)?;
             if held.path.as_deref() == Some(path)
                 && same_disk_identity(held.meta.disk_identity, opened.meta.disk_identity)
             {
+                if !held.dirty && matches!(held.image.source, Source::Native(_)) {
+                    let identity = held.meta.identity;
+                    held.image.base_len = opened.image.base_len;
+                    held.image.len = opened.image.len;
+                    held.meta = opened.meta;
+                    held.meta.identity = identity;
+                }
                 drop(held);
                 return Ok(object);
             }
@@ -1462,6 +1486,14 @@ impl Fs {
         Ok(())
     }
     fn preflight(&self, s: &State, path: &Path) -> io::Result<()> {
+        self.preflight_open(s, path, false).map(|_| ())
+    }
+    fn preflight_open(
+        &self,
+        s: &State,
+        path: &Path,
+        append: bool,
+    ) -> io::Result<Option<Box<dyn BackendFile>>> {
         self.authority(path)?;
         self.secure_path(s, path, false)?;
         self.parent(s, path)?;
@@ -1491,22 +1523,33 @@ impl Fs {
                 path,
                 &DiskOpenOptions {
                     write: true,
+                    append,
                     ..Default::default()
                 },
             ) {
-                Ok(_) => {}
-                Err(e) if self.bufferable(&e) => {}
+                Ok(file) => return Ok(Some(file)),
+                Err(e) if self.bufferable(&e) => return Ok(None),
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
                         && s.entries
                             .iter()
-                            .any(|e| e.path == path && e.object.is_some()) => {}
+                            .any(|e| e.path == path && e.object.is_some()) =>
+                {
+                    return Ok(None);
+                }
                 Err(e) => return Err(e),
             }
         }
-        Ok(())
+        Ok(None)
     }
-    fn put_action(s: &mut State, path: &Path, image: Image, permissions: Permissions) -> Action {
+    fn put_action(
+        s: &mut State,
+        path: &Path,
+        image: Image,
+        permissions: Permissions,
+        create_new: bool,
+        object: Option<std::sync::Weak<Mutex<Object>>>,
+    ) -> Action {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         s.next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         static START: OnceLock<u128> = OnceLock::new();
@@ -1529,6 +1572,8 @@ impl Fs {
             parent_identity: None,
             image,
             permissions,
+            create_new,
+            object,
             stage: 0,
         }
     }
@@ -1677,8 +1722,25 @@ impl Fs {
         action: Action,
         lease: Option<PendingLease>,
     ) -> io::Result<()> {
+        let before_len = s.pending.len();
+        let target_path = match &action {
+            Action::Put { path, .. }
+            | Action::Mkdir { path, .. }
+            | Action::Unlink { path, .. }
+            | Action::Chmod { path, .. }
+            | Action::Sync { path } => Some(path.clone()),
+            Action::Rename { to, .. } => Some(to.clone()),
+        };
         s.pending.push_back(Pending { action, lease });
         let r = self.recover_locked(s);
+        if let Some((lost_path, e)) = r.discarded_conflict {
+            // A synchronous conflict was never accepted into the caller's view,
+            // so don't taint future durability checks with a lost-write marker.
+            if target_path.as_deref() == Some(lost_path.as_path()) {
+                s.lost_creates.retain(|p| p != &lost_path);
+            }
+            return Err(e);
+        }
         match r.blocked {
             Some(e) if (self.service.best_effort && r.lease_blocked) || !self.bufferable(&e) => {
                 // An unpublished temporary image can be abandoned safely. An
@@ -1693,12 +1755,27 @@ impl Fs {
                                 | Action::Unlink { stage: 1, .. }
                         )
                     });
-                if !published && let Some(p) = s.pending.pop_back() {
+                if !published
+                    && s.pending.len() > before_len
+                    && let Some(p) = s.pending.pop_back()
+                {
                     self.abandon(&p.action);
                 }
-                if published { Ok(()) } else { Err(e) }
+                if published {
+                    if let Some(path) = target_path {
+                        s.lost_creates.retain(|p| p != &path);
+                    }
+                    Ok(())
+                } else {
+                    Err(e)
+                }
             }
-            _ => Ok(()),
+            _ => {
+                if let Some(path) = target_path {
+                    s.lost_creates.retain(|p| p != &path);
+                }
+                Ok(())
+            }
         }
     }
     pub fn recover(&self) -> RecoveryReport {
@@ -1710,6 +1787,7 @@ impl Fs {
                     remaining_operations: usize::MAX,
                     blocked: Some(e),
                     lease_blocked: false,
+                    discarded_conflict: None,
                 };
             }
         };
@@ -1732,6 +1810,7 @@ impl Fs {
                 remaining_operations: 0,
                 blocked: None,
                 lease_blocked: false,
+                discarded_conflict: None,
             };
         }
         // Fence before any attempted work, including failed replay/rebase and
@@ -1743,6 +1822,7 @@ impl Fs {
                 remaining_operations: usize::MAX,
                 blocked: Some(io::Error::other(DroppedScope)),
                 lease_blocked: false,
+                discarded_conflict: None,
             };
         }
         let mut report = self.recover_locked(&mut s);
@@ -1752,10 +1832,96 @@ impl Fs {
         Self::prune(&mut s);
         report
     }
+    fn record_lost_create(s: &mut State, path: &Path) {
+        if !s.lost_creates.iter().any(|p| p == path) {
+            if s.lost_creates.len() >= 1024 {
+                s.lost_creates.pop_front();
+            }
+            s.lost_creates.push_back(path.to_path_buf());
+        }
+    }
+    fn detach_lost_object(s: &mut State, lost_object: Option<&std::sync::Weak<Mutex<Object>>>) {
+        let Some(lost_object) = lost_object.and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        if let Ok(mut object) = lock(&lost_object) {
+            object.path = None;
+        }
+        s.entries.retain(|entry| {
+            !entry
+                .object
+                .as_ref()
+                .is_some_and(|o| Arc::ptr_eq(o, &lost_object))
+        });
+    }
+    fn discard_create_conflict(
+        &self,
+        s: &mut State,
+        lost_path: &Path,
+        lost_object: Option<std::sync::Weak<Mutex<Object>>>,
+    ) {
+        let mut tracked = vec![lost_path.to_path_buf()];
+        Self::detach_lost_object(s, lost_object.as_ref());
+        Self::record_lost_create(s, lost_path);
+
+        let mut remaining = VecDeque::with_capacity(s.pending.len());
+        while let Some(pending) = s.pending.pop_front() {
+            match &pending.action {
+                Action::Rename { from, to, .. } => {
+                    if tracked.iter().any(|p| p == from || p == to) {
+                        let moved_from_lost = tracked.iter().any(|p| p == from);
+                        let destination = to.clone();
+                        self.abandon(&pending.action);
+                        if moved_from_lost && !tracked.iter().any(|p| p == &destination) {
+                            Self::record_lost_create(s, &destination);
+                            tracked.push(destination);
+                        }
+                    } else {
+                        // Keep ancestor directory renames so later writes under `to`
+                        // stay valid, and move the tracked lost file path from
+                        // `from/...` to `to/...` so a later independent reuse of
+                        // the old `from/...` path is not discarded.
+                        for p in &mut tracked {
+                            if let Ok(rel) = p.strip_prefix(from) {
+                                let moved = to.join(rel);
+                                Self::record_lost_create(s, &moved);
+                                *p = moved;
+                            }
+                        }
+                        remaining.push_back(pending);
+                    }
+                }
+                Action::Put { path, object, .. } => {
+                    if tracked.iter().any(|p| path == p || path.starts_with(p)) {
+                        Self::detach_lost_object(s, object.as_ref());
+                        self.abandon(&pending.action);
+                    } else {
+                        // An independent later mutation reusing a vacated source path
+                        // supersedes any earlier lost-create marker at that path.
+                        s.lost_creates.retain(|lost| lost != path);
+                        remaining.push_back(pending);
+                    }
+                }
+                Action::Mkdir { path, .. }
+                | Action::Unlink { path, .. }
+                | Action::Chmod { path, .. }
+                | Action::Sync { path } => {
+                    if tracked.iter().any(|p| path == p || path.starts_with(p)) {
+                        self.abandon(&pending.action);
+                    } else {
+                        s.lost_creates.retain(|lost| lost != path);
+                        remaining.push_back(pending);
+                    }
+                }
+            }
+        }
+        s.pending = remaining;
+    }
     fn recover_locked(&self, s: &mut State) -> RecoveryReport {
         let mut completed = 0;
         let mut blocked = None;
         let mut lease_blocked = false;
+        let mut discarded_conflict = None;
         for _ in 0..64 {
             let Some(p) = s.pending.front_mut() else {
                 break;
@@ -1784,6 +1950,29 @@ impl Fs {
                     completed += 1;
                 }
                 Err(e) => {
+                    if !lease_blocked
+                        && e.kind() == io::ErrorKind::AlreadyExists
+                        && let Some(Pending {
+                            action:
+                                Action::Put {
+                                    path,
+                                    create_new: true,
+                                    object,
+                                    stage: 2,
+                                    ..
+                                },
+                            ..
+                        }) = s.pending.front()
+                    {
+                        let lost_path = path.clone();
+                        let lost_object = object.clone();
+                        if let Some(lost) = s.pending.pop_front() {
+                            self.abandon(&lost.action);
+                        }
+                        self.discard_create_conflict(s, &lost_path, lost_object);
+                        discarded_conflict.get_or_insert((lost_path, e));
+                        continue;
+                    }
                     blocked = Some(e);
                     break;
                 }
@@ -1794,6 +1983,7 @@ impl Fs {
             remaining_operations: s.pending.len(),
             blocked,
             lease_blocked,
+            discarded_conflict,
         }
     }
     fn replay(&self, a: &mut Action) -> io::Result<()> {
@@ -1806,6 +1996,8 @@ impl Fs {
                 parent_identity,
                 image,
                 permissions,
+                create_new,
+                object: _,
                 stage,
             } => {
                 let directory = path.parent().ok_or_else(|| {
@@ -1876,7 +2068,11 @@ impl Fs {
                         *stage = 2;
                     }
                     if *stage == 2 {
-                        b.rename(temp, path)?;
+                        if *create_new {
+                            b.rename_no_replace(temp, path)?;
+                        } else {
+                            b.rename(temp, path)?;
+                        }
                         *stage = 3;
                     }
                 }
@@ -1950,6 +2146,12 @@ impl Fs {
                     "bounded recovery has pending work",
                 )
             }));
+        }
+        if s.lost_creates.iter().any(|lost| lost == &path) {
+            return Err(error(
+                io::ErrorKind::AlreadyExists,
+                "buffered exclusive create lost destination conflict",
+            ));
         }
         Ok(())
     }
@@ -2037,6 +2239,25 @@ impl Fs {
             Err(e) => Err(e),
         }
     }
+    fn read_native_to_end(f: &mut dyn BackendFile) -> io::Result<Vec<u8>> {
+        let hint = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
+        let mut data = Zeroizing::new(Vec::new());
+        data.try_reserve(hint).map_err(|_| allocation_oom())?;
+        f.seek(SeekFrom::Start(0))?;
+        let mut chunk = Zeroizing::new([0u8; 8192]);
+        loop {
+            match f.read(&mut *chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    data.try_reserve(n).map_err(|_| allocation_oom())?;
+                    data.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(std::mem::take(&mut *data))
+    }
     pub fn read<P: AsRef<Path>>(&self, path: P) -> io::Result<Vec<u8>> {
         let norm = self.norm(path.as_ref())?;
         let fast = {
@@ -2052,16 +2273,18 @@ impl Fs {
                     ..Default::default()
                 },
             )?;
-            let len = usize::try_from(f.metadata()?.len()).map_err(|_| allocation_oom())?;
-            let mut data = Zeroizing::new(Vec::new());
-            data.try_reserve_exact(len).map_err(|_| allocation_oom())?;
-            data.resize(len, 0);
-            f.read_exact(&mut data)?;
-            return Ok(std::mem::take(&mut *data));
+            return Self::read_native_to_end(&mut *f);
         }
         let file = self.open(path)?;
         let _state = self.state()?;
-        let image = lock(&file.object)?.image.clone();
+        let (image, dirty) = {
+            let object = lock(&file.object)?;
+            (object.image.clone(), object.dirty)
+        };
+        if !dirty && let Source::Native(native) = &image.source {
+            let mut native = lock(native)?;
+            return Self::read_native_to_end(&mut **native);
+        }
         let len = usize::try_from(image.len).map_err(|_| allocation_oom())?;
         let mut data = Zeroizing::new(Vec::new());
         data.try_reserve_exact(len).map_err(|_| allocation_oom())?;
@@ -2074,13 +2297,19 @@ impl Fs {
             .map_err(|e| error(io::ErrorKind::InvalidData, &e.to_string()))
     }
     pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, contents: C) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents.as_ref(), false, false)
+        self.replace_impl(path.as_ref(), contents.as_ref(), false, false, false)
     }
     pub fn replace<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true)
+        self.replace_impl(path.as_ref(), contents, false, true, false)
     }
     pub fn replace_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true)
+        self.replace_impl(path.as_ref(), contents, true, true, false)
+    }
+    pub fn create_new<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
+        self.replace_impl(path.as_ref(), contents, false, true, true)
+    }
+    pub fn create_new_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
+        self.replace_impl(path.as_ref(), contents, true, true, true)
     }
     fn replace_impl(
         &self,
@@ -2088,10 +2317,18 @@ impl Fs {
         contents: &[u8],
         private: bool,
         new_object: bool,
+        create_new: bool,
     ) -> io::Result<()> {
         let path = self.norm(path)?;
         let mut s = self.state()?;
         self.recover_before(&mut s)?;
+        if create_new {
+            match self.lookup(&s, &path) {
+                Ok(_) => return Err(error(io::ErrorKind::AlreadyExists, "path exists")),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         self.preflight(&s, &path)?;
         s.entries.try_reserve(1).map_err(|_| allocation_oom())?;
         s.objects.try_reserve(1).map_err(|_| allocation_oom())?;
@@ -2131,7 +2368,14 @@ impl Fs {
             permissions: perms.clone(),
             modified: SystemTime::now(),
         };
-        let a = Self::put_action(&mut s, &path, Image::memory(data.clone()), perms);
+        let a = Self::put_action(
+            &mut s,
+            &path,
+            Image::memory(data.clone()),
+            perms,
+            create_new,
+            None,
+        );
         self.submit(&mut s, a)?;
         if new_object {
             // Acceptance replaces the logical name even when publication is queued.
@@ -2149,8 +2393,22 @@ impl Fs {
         } else {
             Arc::new(Mutex::new(Object::memory(data.clone(), meta)))
         };
+        if let Some(Pending {
+            action:
+                Action::Put {
+                    path: pending_path,
+                    object: slot,
+                    ..
+                },
+            ..
+        }) = s.pending.back_mut()
+            && pending_path == &path
+        {
+            *slot = Some(Arc::downgrade(&object));
+        }
         Self::entry(&mut s, path.clone(), Some(object))?;
         self.rebase(&mut s)?;
+        Self::prune(&mut s);
         Ok(())
     }
     fn prune(s: &mut State) {
@@ -2400,6 +2658,28 @@ impl Fs {
     }
     fn mkdir_all(&self, path: &Path, private: bool) -> io::Result<()> {
         let p = self.norm(path)?;
+        match self.metadata(&p) {
+            Ok(m) if m.is_dir() => {
+                #[cfg(unix)]
+                if private {
+                    use std::os::unix::fs::PermissionsExt;
+                    if (m.permissions().mode() & 0o777) != 0o700 {
+                        self.set_permissions(&p, permissions(true, true))?;
+                    } else if self.lease.is_some() {
+                        self.authority(&p)?;
+                    }
+                }
+                return Ok(());
+            }
+            Ok(_) => {
+                return Err(error(
+                    io::ErrorKind::NotADirectory,
+                    "ancestor is not a directory",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let mut cur = PathBuf::new();
         for c in p.components() {
             cur.push(c.as_os_str());
@@ -2813,7 +3093,14 @@ impl OpenOptions {
                 modified: SystemTime::now(),
             };
             let obj = fs.live_object(&s, &p)?;
-            let a = Fs::put_action(&mut s, &p, Image::memory(data.clone()), perms);
+            let a = Fs::put_action(
+                &mut s,
+                &p,
+                Image::memory(data.clone()),
+                perms,
+                o.create_new,
+                None,
+            );
             fs.submit(&mut s, a)?;
             let object = if let Some(obj) = obj {
                 *lock(&obj)? = Object::memory(data.clone(), meta);
@@ -2821,6 +3108,19 @@ impl OpenOptions {
             } else {
                 Arc::new(Mutex::new(Object::memory(data.clone(), meta)))
             };
+            if let Some(Pending {
+                action:
+                    Action::Put {
+                        path: pending_path,
+                        object: slot,
+                        ..
+                    },
+                ..
+            }) = s.pending.back_mut()
+                && pending_path == &p
+            {
+                *slot = Some(Arc::downgrade(&object));
+            }
             Fs::entry(&mut s, p.clone(), Some(object))?;
         }
         fs.rebase(&mut s)?;
@@ -2957,7 +3257,14 @@ impl File {
         if let Some(path) = &path {
             s.entries.try_reserve(1).map_err(|_| allocation_oom())?;
             s.objects.try_reserve(1).map_err(|_| allocation_oom())?;
-            let action = Fs::put_action(&mut s, path, image.clone(), perms);
+            let action = Fs::put_action(
+                &mut s,
+                path,
+                image.clone(),
+                perms,
+                false,
+                Some(Arc::downgrade(&self.object)),
+            );
             self.fs.submit(&mut s, action)
         } else {
             self.fs.reserve(&mut s, image.payload_bytes(), 0)?;
@@ -2982,6 +3289,104 @@ impl File {
         }
         self.fs.rebase(&mut s)?;
         Ok(data.len())
+    }
+    /// Append bytes durably to an append-only log (such as JSONL transcripts
+    /// that tolerate incomplete trailing records on abrupt crash). On a healthy
+    /// disk this writes only the appended bytes via O_APPEND + sync_data in O(k)
+    /// instead of copying the entire file; on bufferable storage failure it
+    /// rolls back any partial bytes and falls back to the resilient queue.
+    pub fn append_durable(&self, data: &[u8]) -> io::Result<()> {
+        if !self.write || !self.append {
+            return Err(error(
+                io::ErrorKind::PermissionDenied,
+                "handle is not appendable",
+            ));
+        }
+        if data.is_empty() {
+            return self.sync_data();
+        }
+        {
+            let mut s = self.fs.state()?;
+            self.fs.recover_before(&mut s)?;
+            if s.pending.is_empty() {
+                let mut cursor = lock(&self.cursor)?;
+                let mut object = lock(&self.object)?;
+                if !object.dirty
+                    && let Source::Native(native) = &object.image.source
+                    && let Some(path) = object.path.clone()
+                {
+                    let (meta, disk_identity) = {
+                        let native = lock(native)?;
+                        (native.metadata()?, native.identity()?)
+                    };
+                    if disk_identity.is_none() {
+                        return Err(error(
+                            io::ErrorKind::PermissionDenied,
+                            "native file identity unavailable",
+                        ));
+                    }
+                    let same_named = match self.fs.service.backend.identity(&path, false) {
+                        Ok(named) if same_disk_identity(disk_identity, named) => true,
+                        Ok(None) => {
+                            return Err(error(
+                                io::ErrorKind::PermissionDenied,
+                                "native identity unavailable",
+                            ));
+                        }
+                        Ok(_) => {
+                            object.path = None;
+                            false
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                            object.path = None;
+                            false
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    if same_named {
+                        let start = meta.len();
+                        let end = start
+                            .checked_add(data.len() as u64)
+                            .ok_or_else(allocation_oom)?;
+                        object.image.base_len = start;
+                        object.image.len = start;
+                        let identity = object.meta.identity;
+                        object.meta = Metadata::disk(meta, disk_identity);
+                        object.meta.identity = identity;
+                        drop(object);
+                        let writable = self.fs.preflight_open(&s, &path, true)?;
+                        if let Some(mut writable) = writable
+                            && same_disk_identity(disk_identity, writable.identity()?)
+                            && writable.metadata()?.len() == start
+                        {
+                            match writable.write_all(data).and_then(|()| writable.sync_data()) {
+                                Ok(()) => {
+                                    let mut object = lock(&self.object)?;
+                                    object.image.base_len = end;
+                                    object.image.len = end;
+                                    object.meta.len = end;
+                                    object.meta.modified = SystemTime::now();
+                                    object.meta.disk = None;
+                                    *cursor = end;
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    let rolled_back = writable
+                                        .set_len(start)
+                                        .and_then(|()| writable.metadata())
+                                        .is_ok_and(|meta| meta.len() == start);
+                                    if !rolled_back || !self.fs.bufferable(&e) {
+                                        return Err(e);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        self.mutate(None, data, None)?;
+        self.sync_data()
     }
     pub fn set_len(&self, size: u64) -> io::Result<()> {
         self.mutate(None, &[], Some(size)).map(|_| ())
@@ -3114,6 +3519,12 @@ pub fn replace<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
 }
 pub fn replace_private<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
     global().replace_private(path, contents)
+}
+pub fn create_new<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
+    global().create_new(path, contents)
+}
+pub fn create_new_private<P: AsRef<Path>>(path: P, contents: &[u8]) -> io::Result<()> {
+    global().create_new_private(path, contents)
 }
 pub fn set_permissions<P: AsRef<Path>>(path: P, p: Permissions) -> io::Result<()> {
     global().set_permissions(path, p)

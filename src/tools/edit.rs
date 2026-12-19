@@ -281,7 +281,11 @@ impl Tool for EditTool {
             EditInput::Edit { hunks, .. } => {
                 let original = fs::read_to_string(&path).map_err(io_error)?;
                 let crlf = original.contains("\r\n");
-                let mut content = normalize_newlines(&original);
+                let mut content = if crlf {
+                    normalize_newlines(&original)
+                } else {
+                    original.clone()
+                };
                 let mut first_line = None;
                 for hunk in hunks {
                     let (updated, line) = apply_hunk(content, hunk)?;
@@ -346,6 +350,7 @@ fn apply_hunk(mut content: String, hunk: Hunk) -> Result<(String, u32), ToolErro
     let matches = content
         .match_indices(&anchor)
         .map(|(index, _)| index)
+        .take(2)
         .collect::<Vec<_>>();
     let [start] = matches.as_slice() else {
         return Err(ToolError::ExecutionFailed(if matches.is_empty() {
@@ -398,10 +403,17 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ToolError> {
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
     ));
     fs::write(&temp, bytes).map_err(io_error)?;
-    if let Ok(metadata) = fs::metadata(path) {
-        fs::set_permissions(&temp, metadata.permissions()).map_err(io_error)?;
+    if let Ok(metadata) = fs::metadata(path)
+        && let Err(error) = fs::set_permissions(&temp, metadata.permissions())
+    {
+        let _ = fs::remove_file(&temp);
+        return Err(io_error(error));
     }
-    fs::rename(&temp, path).map_err(io_error)
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(io_error(error));
+    }
+    Ok(())
 }
 
 fn io_error(error: std::io::Error) -> ToolError {

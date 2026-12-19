@@ -695,23 +695,39 @@ struct CommittedOwner {
     recovery_id: Option<String>,
     recovery_attempt: Option<u64>,
 }
+struct ByteCount(usize);
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len(value: &Value) -> usize {
+    let mut counter = ByteCount(0);
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
 struct Attachment {
     id: String,
     touched: Instant,
     next: u64,
-    events: VecDeque<(u64, Value)>,
+    events: VecDeque<(u64, Value, usize)>,
     bytes: usize,
     live: bool,
 }
 impl Attachment {
-    fn push(&mut self, message: Value) -> bool {
-        let bytes = message.to_string().len();
+    fn push_sized(&mut self, message: Value, bytes: usize) -> bool {
         if self.events.len() >= MAX_QUEUE || self.bytes + bytes > MAX_REPLAY {
             return false;
         }
         self.bytes += bytes;
         self.next += 1;
-        self.events.push_back((self.next, message));
+        self.events.push_back((self.next, message, bytes));
         true
     }
 }
@@ -741,7 +757,7 @@ struct Actor {
     // Native child sessions start idle; only lifecycle notifications change this.
     // Independent of bounded transcript retention, never inferred from text.
     state: Value,
-    journal: VecDeque<Value>,
+    journal: VecDeque<(Value, usize)>,
     journal_bytes: usize,
     replay_complete: bool,
 }
@@ -872,7 +888,8 @@ impl Actor {
                 Either::Right(Some(line)) => match line {
                     Ok(Some(line)) => match serde_json::from_str::<Value>(&line) {
                         Ok(message) => {
-                            if let Some(reply) = self.output(message)
+                            let bytes = json_byte_len(&message);
+                            if let Some(reply) = self.output_sized(message, bytes)
                                 && writes
                                     .try_send(ChildWrite {
                                         withdrawals: Vec::new(),
@@ -963,8 +980,12 @@ impl Actor {
         }
     }
     fn emit(&mut self, message: Value) {
+        let bytes = json_byte_len(&message);
+        self.emit_sized(message, bytes);
+    }
+    fn emit_sized(&mut self, message: Value, bytes: usize) {
         if let Some(attachment) = &mut self.attachment
-            && !attachment.push(message)
+            && !attachment.push_sized(message, bytes)
         {
             let retired = self.attachment.take().map(|attachment| attachment.id);
             if let Some(id) = retired {
@@ -972,17 +993,27 @@ impl Actor {
             }
         }
     }
+    #[cfg(test)]
     fn remember(&mut self, message: Value) {
-        self.journal_bytes += message.to_string().len();
-        self.journal.push_back(message);
+        let bytes = json_byte_len(&message);
+        self.remember_sized(message, bytes);
+    }
+    fn remember_sized(&mut self, message: Value, bytes: usize) {
+        self.journal_bytes += bytes;
+        self.journal.push_back((message, bytes));
         while self.journal_bytes > MAX_REPLAY || self.journal.len() > MAX_QUEUE - 3 {
-            if let Some(old) = self.journal.pop_front() {
-                self.journal_bytes -= old.to_string().len();
+            if let Some((_, old_bytes)) = self.journal.pop_front() {
+                self.journal_bytes -= old_bytes;
             }
             self.replay_complete = false;
         }
     }
-    fn output(&mut self, mut message: Value) -> Option<Value> {
+    #[cfg(test)]
+    fn output(&mut self, message: Value) -> Option<Value> {
+        let bytes = json_byte_len(&message);
+        self.output_sized(message, bytes)
+    }
+    fn output_sized(&mut self, mut message: Value, bytes: usize) -> Option<Value> {
         if message.get("method").is_some() {
             if let Some(id) = message.get("id") {
                 return Some(object([
@@ -1008,9 +1039,11 @@ impl Actor {
             {
                 result["configOptions"] = options.clone();
             }
-            self.remember(message.clone());
             if self.attachment.as_ref().is_some_and(|a| a.live) {
-                self.emit(message);
+                self.remember_sized(message.clone(), bytes);
+                self.emit_sized(message, bytes);
+            } else {
+                self.remember_sized(message, bytes);
             }
         } else if let Some(id) = message["id"].as_u64()
             && let Some(pending) = self.pending.remove(&id)
@@ -1061,15 +1094,12 @@ impl Actor {
                             let fits = self.attachment.as_ref().is_some_and(|a| {
                                 a.events.len() + messages.len() <= MAX_QUEUE
                                     && a.bytes
-                                        + messages
-                                            .iter()
-                                            .map(|m| m.to_string().len())
-                                            .sum::<usize>()
+                                        + messages.iter().map(|(_, bytes)| *bytes).sum::<usize>()
                                         <= MAX_REPLAY
                             });
                             if fits {
-                                for update in messages {
-                                    self.emit(update);
+                                for (update, bytes) in messages {
+                                    self.emit_sized(update, bytes);
                                 }
                                 if let Some(attachment) = &mut self.attachment {
                                     attachment.live = true;
@@ -1119,11 +1149,11 @@ impl Actor {
         id: Value,
         replay: bool,
         attachment: &str,
-    ) -> Result<Vec<Value>, Failure> {
+    ) -> Result<Vec<(Value, usize)>, Failure> {
         if replay && !self.replay_complete {
             return Err(Failure::replay("full live replay is unavailable"));
         }
-        let mut messages: Vec<Value> = if replay {
+        let mut messages: Vec<(Value, usize)> = if replay {
             self.journal.iter().cloned().collect()
         } else {
             Vec::new()
@@ -1139,14 +1169,16 @@ impl Actor {
             ]),
             self.state.clone(),
         ] {
-            messages.push(object([
+            let msg = object([
                 ("jsonrpc", "2.0".into()),
                 ("method", "session/update".into()),
                 (
                     "params",
                     object([("sessionId", self.id.clone().into()), ("update", update)]),
                 ),
-            ]));
+            ]);
+            let bytes = json_byte_len(&msg);
+            messages.push((msg, bytes));
         }
         result["sessionId"] = self.id.clone().into();
         result["_meta"]["kit/gateway"] = object([
@@ -1155,16 +1187,12 @@ impl Actor {
             ("stateSnapshot", true.into()),
             ("configSnapshot", true.into()),
         ]);
-        messages.push(object([
-            ("jsonrpc", "2.0".into()),
-            ("id", id),
-            ("result", result),
-        ]));
-        if messages
-            .iter()
-            .any(|message| message.to_string().len() > MAX_HTTP_FRAME)
+        let response = object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)]);
+        let bytes = json_byte_len(&response);
+        messages.push((response, bytes));
+        if messages.iter().any(|(_, bytes)| *bytes > MAX_HTTP_FRAME)
             || messages.len() > MAX_QUEUE
-            || messages.iter().map(|m| m.to_string().len()).sum::<usize>() > MAX_REPLAY
+            || messages.iter().map(|(_, bytes)| *bytes).sum::<usize>() > MAX_REPLAY
         {
             return Err(Failure::replay(
                 "session snapshot exceeds the gateway limit",
@@ -1330,24 +1358,25 @@ impl Actor {
                 bytes: 0,
                 live: false,
             };
-            let started =
-                if let (Some(startup), Some(result)) = (startup, self.session_result.clone()) {
-                    let request_id = startup
-                        .get("id")
-                        .cloned()
-                        .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
-                    for message in self.startup_messages(result, request_id, replay, &id)? {
-                        if !attachment.push(message) {
-                            return Err(Failure::replay(
-                                "session snapshot exceeds the gateway limit",
-                            ));
-                        }
+            let started = if let (Some(startup), Some(result)) =
+                (startup, self.session_result.clone())
+            {
+                let request_id = startup
+                    .get("id")
+                    .cloned()
+                    .ok_or_else(|| Failure::bad("session startup requires a request id"))?;
+                for (message, bytes) in self.startup_messages(result, request_id, replay, &id)? {
+                    if !attachment.push_sized(message, bytes) {
+                        return Err(Failure::replay(
+                            "session snapshot exceeds the gateway limit",
+                        ));
                     }
-                    attachment.live = true;
-                    true
-                } else {
-                    false
-                };
+                }
+                attachment.live = true;
+                true
+            } else {
+                false
+            };
             // No fallible work after the ownership commit. The previous controller
             // survives every replay/snapshot preparation failure.
             if let Some(previous) = self.attachment.take() {
@@ -1398,17 +1427,17 @@ impl Actor {
                 while attachment
                     .events
                     .front()
-                    .is_some_and(|(sequence, _)| *sequence <= cursor)
+                    .is_some_and(|(sequence, _, _)| *sequence <= cursor)
                 {
-                    if let Some((_, message)) = attachment.events.pop_front() {
-                        attachment.bytes -= message.to_string().len();
+                    if let Some((_, _, bytes)) = attachment.events.pop_front() {
+                        attachment.bytes -= bytes;
                     }
                 }
                 let events: Vec<_> = attachment
                     .events
                     .iter()
                     .take(128)
-                    .map(|(sequence, message)| {
+                    .map(|(sequence, message, _)| {
                         object([("cursor", (*sequence).into()), ("message", message.clone())])
                     })
                     .collect();
@@ -1556,8 +1585,7 @@ impl Actor {
                         let messages = self.startup_messages(result, id, replay, &attachment)?;
                         let fits = self.attachment.as_ref().is_some_and(|a| {
                             a.events.len() + messages.len() <= MAX_QUEUE
-                                && a.bytes
-                                    + messages.iter().map(|m| m.to_string().len()).sum::<usize>()
+                                && a.bytes + messages.iter().map(|(_, bytes)| *bytes).sum::<usize>()
                                     <= MAX_REPLAY
                         });
                         if !fits {
@@ -1565,8 +1593,8 @@ impl Actor {
                                 "session snapshot exceeds the gateway limit",
                             ));
                         }
-                        for update in messages {
-                            self.emit(update);
+                        for (update, bytes) in messages {
+                            self.emit_sized(update, bytes);
                         }
                         if let Some(attachment) = &mut self.attachment {
                             attachment.live = true;

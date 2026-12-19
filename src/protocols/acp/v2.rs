@@ -3184,6 +3184,24 @@ fn current_fork_boundaries(transcript: &[Item]) -> Vec<crate::transcript::ForkBo
     crate::transcript::fork_boundaries(transcript, identity::KEY, super::is_replayable_user_part)
 }
 
+fn boundary_key(
+    kind: &crate::transcript::ForkBoundaryKind,
+) -> (crate::session::ForkCursorKind, &str) {
+    match kind {
+        crate::transcript::ForkBoundaryKind::BeforeUserMessage(id) => (
+            crate::session::ForkCursorKind::BeforeUserMessage,
+            id.as_str(),
+        ),
+        crate::transcript::ForkBoundaryKind::AfterAgentMessage(id) => (
+            crate::session::ForkCursorKind::AfterAgentMessage,
+            id.as_str(),
+        ),
+        crate::transcript::ForkBoundaryKind::AfterToolCall(id) => {
+            (crate::session::ForkCursorKind::AfterToolCall, id.as_str())
+        }
+    }
+}
+
 fn boundary_descriptor(
     kind: &crate::transcript::ForkBoundaryKind,
 ) -> (crate::session::ForkCursorKind, String, wire::CursorAnchor) {
@@ -3252,6 +3270,7 @@ fn resolve_issued_fork_prefix(
 struct SessionCursorTracker {
     root: Option<PathBuf>,
     store: crate::session::DurableForkCursorStore,
+    entry_index: HashMap<(crate::session::ForkCursorKind, String, String), usize>,
     dirty: bool,
     announced: std::collections::HashSet<wire::CursorId>,
     active_order: Vec<wire::CursorId>,
@@ -3264,6 +3283,7 @@ impl Default for SessionCursorTracker {
         Self {
             root: None,
             store: crate::session::DurableForkCursorStore::empty(String::new(), None),
+            entry_index: HashMap::new(),
             dirty: false,
             announced: std::collections::HashSet::new(),
             active_order: Vec::new(),
@@ -3290,9 +3310,20 @@ impl SessionCursorTracker {
             ),
             None => crate::session::DurableForkCursorStore::empty(session_str, session_incarnation),
         };
+        let mut entry_index = HashMap::with_capacity(store.entries.len());
+        for (idx, entry) in store.entries.iter().enumerate() {
+            entry_index
+                .entry((
+                    entry.kind,
+                    entry.entity_id.clone(),
+                    entry.occurrence_digest.clone(),
+                ))
+                .or_insert(idx);
+        }
         let mut tracker = Self {
             root,
             store,
+            entry_index,
             dirty: false,
             announced: std::collections::HashSet::new(),
             active_order: Vec::new(),
@@ -3301,11 +3332,11 @@ impl SessionCursorTracker {
         };
 
         let current = current_fork_boundaries(canonical_transcript);
-        let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, String, &str)> =
+        let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, &str, &str)> =
             current
                 .iter()
                 .map(|boundary| {
-                    let (kind, entity_id, _) = boundary_descriptor(&boundary.kind);
+                    let (kind, entity_id) = boundary_key(&boundary.kind);
                     (kind, entity_id, boundary.occurrence_digest.as_str())
                 })
                 .collect();
@@ -3315,7 +3346,7 @@ impl SessionCursorTracker {
             if entry.forkable
                 && !current_occ.contains(&(
                     entry.kind,
-                    entry.entity_id.clone(),
+                    entry.entity_id.as_str(),
                     entry.occurrence_digest.as_str(),
                 ))
             {
@@ -3450,23 +3481,23 @@ impl SessionCursorTracker {
         entity_id: String,
         occurrence_digest: String,
     ) -> Option<wire::CursorId> {
-        if let Some(existing) = self.store.entries.iter().find(|entry| {
-            entry.kind == kind
-                && entry.entity_id == entity_id
-                && entry.occurrence_digest == occurrence_digest
-        }) {
+        let key = (kind, entity_id, occurrence_digest);
+        if let Some(&idx) = self.entry_index.get(&key) {
+            let existing = &self.store.entries[idx];
             return existing
                 .forkable
                 .then(|| wire::CursorId::new(existing.cursor_id.clone()));
         }
         let cursor_id = format!("cur-{}", crate::session::new_id());
+        let idx = self.store.entries.len();
         self.store.entries.push(crate::session::IssuedForkCursor {
             cursor_id: cursor_id.clone(),
-            kind,
-            entity_id,
-            occurrence_digest,
+            kind: key.0,
+            entity_id: key.1.clone(),
+            occurrence_digest: key.2.clone(),
             forkable: true,
         });
+        self.entry_index.insert(key, idx);
         self.dirty = true;
         Some(wire::CursorId::new(cursor_id))
     }
@@ -3486,11 +3517,11 @@ impl SessionCursorTracker {
         mut emit: impl FnMut(wire::UpdateSessionNotification),
     ) {
         let current = current_fork_boundaries(transcript);
-        let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, String, &str)> =
+        let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, &str, &str)> =
             current
                 .iter()
                 .map(|boundary| {
-                    let (kind, entity_id, _) = boundary_descriptor(&boundary.kind);
+                    let (kind, entity_id) = boundary_key(&boundary.kind);
                     (kind, entity_id, boundary.occurrence_digest.as_str())
                 })
                 .collect();
@@ -3501,7 +3532,7 @@ impl SessionCursorTracker {
             if entry.forkable
                 && !current_occ.contains(&(
                     entry.kind,
-                    entry.entity_id.clone(),
+                    entry.entity_id.as_str(),
                     entry.occurrence_digest.as_str(),
                 ))
             {

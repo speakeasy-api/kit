@@ -434,14 +434,14 @@ impl Connection {
     }
 
     async fn flush(&mut self, channel: &BoundedChannel) -> agent_client_protocol::Result<()> {
-        self.flush_with_response(channel, None).await
+        self.flush_with_response(channel, None).await.map(|_| ())
     }
 
     async fn flush_with_response(
         &mut self,
         channel: &BoundedChannel,
         response: Option<Value>,
-    ) -> agent_client_protocol::Result<()> {
+    ) -> agent_client_protocol::Result<bool> {
         let deadline = tokio::time::Instant::now() + OUTPUT_DRAIN_TIMEOUT;
         let drain = async {
             if let Some(response) = response {
@@ -462,11 +462,15 @@ impl Connection {
         &mut self,
         channel: &BoundedChannel,
         deadline: tokio::time::Instant,
-    ) -> agent_client_protocol::Result<()> {
+    ) -> agent_client_protocol::Result<bool> {
+        let mut delivered = false;
         let mut failed = Vec::new();
         for (id, control) in &mut self.controls {
             match control.poll().await {
                 Ok(messages) => {
+                    if !messages.is_empty() {
+                        delivered = true;
+                    }
                     for message in messages {
                         send(channel, message, deadline).await?;
                     }
@@ -545,7 +549,7 @@ impl Connection {
                 }
             }
         }
-        Ok(())
+        Ok(delivered)
     }
 
     async fn run(mut self, mut channel: BoundedChannel) -> agent_client_protocol::Result<()> {
@@ -598,12 +602,16 @@ impl Connection {
                         ]))
                     }
                 };
-                self.flush_with_response(&channel, response).await?;
+                let delivered = self.flush_with_response(&channel, response).await?;
                 drop(charged_frame);
+                // If the poll delivered updates and advanced a cursor, acknowledge
+                // them immediately so the actor reclaims queue budget before the next tick.
+                if delivered {
+                    self.flush(&channel).await?;
+                }
+            } else {
+                self.flush(&channel).await?;
             }
-            // Drain after every inbound frame as well as idle ticks; a busy
-            // client cannot starve updates or let its own controller lease lapse.
-            self.flush(&channel).await?;
         }
     }
 }
@@ -854,7 +862,10 @@ mod tests {
         let started = tokio::time::Instant::now();
         let output = async {
             let result = if response.is_some() {
-                connection.flush_with_response(&channel, response).await
+                connection
+                    .flush_with_response(&channel, response)
+                    .await
+                    .map(|_| ())
             } else {
                 connection.flush(&channel).await
             };

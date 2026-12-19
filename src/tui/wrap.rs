@@ -9,6 +9,7 @@ use ratatui::{
     style::Style,
     text::{Line, Span},
 };
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug)]
@@ -180,10 +181,17 @@ fn wrap_linked_line(line: &LinkedLine, width: usize) -> Vec<(Vec<LinkedSpan>, St
             });
             continue;
         }
-        for character in chunk.chars() {
-            let character = character.to_string();
-            let character_width = character.width();
-            if used + character_width > width {
+        let mut run = String::new();
+        for grapheme in chunk.graphemes(true) {
+            let grapheme_width = grapheme.width();
+            if used + grapheme_width > width && (!run.is_empty() || !spans.is_empty()) {
+                if !run.is_empty() {
+                    spans.push(LinkedSpan {
+                        span: Span::styled(std::mem::take(&mut run), style),
+                        url: url.clone(),
+                        image_end: false,
+                    });
+                }
                 let before = std::mem::take(&mut separator);
                 let trailing = trim_linked_and_push(&mut lines, &mut spans, before);
                 separator.push_str(&trailing);
@@ -196,10 +204,13 @@ fn wrap_linked_line(line: &LinkedLine, width: usize) -> Vec<(Vec<LinkedSpan>, St
                     });
                 }
             }
-            used += character_width;
+            used += grapheme_width;
+            run.push_str(grapheme);
+        }
+        if !run.is_empty() {
             spans.push(LinkedSpan {
-                span: Span::styled(character, style),
-                url: url.clone(),
+                span: Span::styled(run, style),
+                url,
                 image_end: false,
             });
         }
@@ -449,5 +460,31 @@ mod tests {
     fn leaves_short_lines_alone() {
         let lines = wrap(&[Line::from("short")], 40);
         assert_eq!(lines.len(), 1);
+    }
+
+    #[test]
+    fn hard_wrapping_measures_grapheme_clusters_matching_emitted_spans() {
+        let line = LinkedLine::new(vec![super::LinkedSpan {
+            span: Span::raw("aaaaaa❤️"),
+            url: Some("https://example.com".into()),
+            image_end: false,
+        }]);
+        let rows = wrap_linked_tagged(&[(line, ())], 7);
+        let texts: Vec<String> = rows
+            .iter()
+            .map(|(line, (), _, _)| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect();
+        assert_eq!(texts, ["aaaaaa", "❤️"]);
+        for (line, (), links, _) in &rows {
+            assert!(line.width() <= 7);
+            for link in links {
+                assert!(link.end <= 7);
+            }
+        }
     }
 }

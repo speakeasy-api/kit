@@ -4141,19 +4141,17 @@ async fn drain_client_messages(
 pub(crate) mod test_support {
     use super::*;
 
-    /// Exercises the replacement notification envelope over a real ACP connection
-    /// with the child's actual runtime-owned transcript supplied by its regression test.
-    pub(crate) async fn assert_transcript_route(
-        _root: &std::path::Path,
-        manager: crate::tools::Subagents,
-        child: String,
-        generation: u64,
-    ) {
-        let page = manager
-            .read_transcript(&child, generation, 0)
-            .await
-            .unwrap();
-        assert!(!page.updates.is_empty());
+    /// Exercises the notification envelope over a real ACP connection using
+    /// the child's live runtime-owned stream replay.
+    pub(crate) async fn assert_stream_route(manager: crate::tools::Subagents, child: String) {
+        let mut rx = manager.subscribe_updates("parent".into(), true);
+        let mut updates = Vec::new();
+        while let Ok((owner, update)) = rx.try_recv() {
+            if owner == child {
+                updates.push(update);
+            }
+        }
+        assert!(!updates.is_empty());
         let (agent_transport, client_transport) = agent_client_protocol::Channel::duplex();
         let (received, mut notifications) = mpsc::unbounded_channel();
         let client = agent_client_protocol::Client.v1().on_receive_notification(
@@ -4171,7 +4169,7 @@ pub(crate) mod test_support {
                     "parent",
                     SessionUpdate::SubagentUpdate(agent_client_protocol::v1::schema::SubagentUpdate::new(child.clone())),
                 ))?;
-                for update in page.updates {
+                for update in updates {
                     if let Some(update) = subagents::v1_update(update) {
                         connection.send_notification(SessionNotification::new(child.clone(), update))?;
                     }
