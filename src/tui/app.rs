@@ -5093,6 +5093,10 @@ impl App {
                 };
             }
             KeyCode::Enter if pending.status.is_draft() => {
+                if self.pending_fork_checkout.is_some() {
+                    self.toast("cancel or send the branch prompt before recalling a draft");
+                    return Action::None;
+                }
                 if !self.editor.is_empty() {
                     self.toast("clear or send the current draft before recalling another");
                     return Action::None;
@@ -11118,6 +11122,45 @@ mod tests {
             step(&mut rejected_app, press(KeyCode::Down));
             assert_eq!(rejected_app.editor.text(), "unsent draft");
         }
+
+        // 11. F2 draft recall is blocked during provisional checkout so cancelling
+        //     the branch cannot erase a recoverable queued draft.
+        let mut f2_app = super::super::app::tests::app();
+        f2_app.can_fork = true;
+        f2_app.pending_prompts.push_back(super::PendingPrompt {
+            id: super::super::wire::RequestId::Number(9),
+            prompt: super::SubmittedPrompt {
+                text: "recoverable draft".into(),
+                attachments: Vec::new(),
+            },
+            delivery: None,
+            status: super::PendingPromptStatus::Draft,
+        });
+        f2_app.paste("parked draft");
+        f2_app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "earlier".into(),
+            "earlier".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        step(
+            &mut f2_app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        step(&mut f2_app, press(KeyCode::F(2)));
+        step(&mut f2_app, press(KeyCode::Enter));
+        step(&mut f2_app, press(KeyCode::Esc)); // exit queue focus
+        step(&mut f2_app, press(KeyCode::Esc)); // cancel checkout
+        assert_eq!(f2_app.editor.text(), "parked draft");
+        assert!(
+            f2_app
+                .pending_prompts
+                .iter()
+                .any(|p| p.prompt.text == "recoverable draft"),
+            "recoverable draft must remain intact in pending_prompts"
+        );
     }
 
     #[test]
