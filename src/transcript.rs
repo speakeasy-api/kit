@@ -16,9 +16,13 @@
 use std::collections::{HashMap, HashSet};
 
 use agentkit_core::{
-    Item, ItemKind, MetadataMap, Part, Timestamp, ToolCallId, ToolOutput, ToolResultPart,
+    FinishReason, Item, ItemKind, MetadataMap, Part, Timestamp, ToolCallId, ToolCallPart,
+    ToolOutput, ToolResultPart,
 };
 use serde_json::Value;
+
+const INTERRUPTED_METADATA_KEY: &str = "agentkit.interrupted";
+const REPAIRED_TOOL_RESULT_METADATA_KEY: &str = "kit.tool_result.repaired";
 
 const OPENAI_RESPONSES_CONTINUATION: &str = "openai.responses.continuation.v1";
 const OPENAI_SUBSCRIPTION_CONTINUATION: &str = "openai.subscription.v1";
@@ -122,33 +126,126 @@ pub(crate) struct ForkBoundary {
     /// Number of items in `transcript` kept when forking at this boundary
     /// (`transcript[..prefix_len]`). Always at least 1 and at most `transcript.len()`.
     pub(crate) prefix_len: usize,
+    /// Stable BLAKE3 digest binding this boundary to its fixed occurrence in
+    /// the transcript so a revoked cursor cannot match a later reused ID.
+    pub(crate) occurrence_digest: String,
+}
+
+fn is_detach_placeholder(result: &ToolResultPart) -> bool {
+    if result.is_error || !result.metadata.is_empty() {
+        return false;
+    }
+    matches!(
+        &result.output,
+        ToolOutput::Text(text)
+            if text.starts_with("Tool ")
+                && text.ends_with(" is now running in the background. The result will be delivered when it completes.")
+    )
+}
+
+fn is_repaired_tool_result(result: &ToolResultPart) -> bool {
+    result
+        .metadata
+        .get(REPAIRED_TOOL_RESULT_METADATA_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn is_interrupted_assistant(item: &Item) -> bool {
+    item.metadata
+        .get(INTERRUPTED_METADATA_KEY)
+        .and_then(Value::as_bool)
+        == Some(true)
+        || matches!(
+            item.finish_reason,
+            Some(FinishReason::Cancelled | FinishReason::Error)
+        )
+}
+
+fn hash_value(hasher: &mut blake3::Hasher, value: &impl serde::Serialize) {
+    if let Ok(bytes) = serde_json::to_vec(value) {
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+    }
+}
+
+fn user_occurrence_digest(id: &str, item: &Item) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kit-fork-occ-v1:bu:");
+    hasher.update(id.as_bytes());
+    hash_value(&mut hasher, &item.id);
+    hash_value(&mut hasher, &item.created_at);
+    hash_value(&mut hasher, &item.parts);
+    hasher.finalize().to_hex().to_string()
+}
+
+fn agent_occurrence_digest(id: &str, items: &[&Item]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kit-fork-occ-v1:aa:");
+    hasher.update(id.as_bytes());
+    for item in items {
+        hash_value(&mut hasher, &item.id);
+        hash_value(&mut hasher, &item.created_at);
+        hash_value(&mut hasher, &item.parts);
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+fn tool_occurrence_digest(
+    call_id: &str,
+    call_item: &Item,
+    call: &ToolCallPart,
+    result_item: &Item,
+) -> String {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kit-fork-occ-v1:at:");
+    hasher.update(call_id.as_bytes());
+    hash_value(&mut hasher, &call_item.id);
+    hash_value(&mut hasher, &call_item.created_at);
+    hash_value(&mut hasher, &call_item.parts);
+    hash_value(&mut hasher, &call.name);
+    hash_value(&mut hasher, &call.input);
+    hash_value(&mut hasher, &result_item.id);
+    hash_value(&mut hasher, &result_item.created_at);
+    hash_value(&mut hasher, &result_item.parts);
+    hasher.finalize().to_hex().to_string()
 }
 
 /// Computes every safe, unambiguous fork boundary in `transcript` in timeline order.
 ///
 /// Boundaries are anchored only to durable persisted identities (`message_id_key`
-/// on user/assistant text parts, or `ToolCallPart.id` on completed tool batches)
-/// and never cut through an incomplete tool-call batch, a multi-item streamed
-/// assistant message, a compaction summary, or a duplicate/ambiguous identity.
+/// on user/assistant text parts, or `ToolCallPart.id` on completed tool batches).
+/// Consecutive assistant items are evaluated as one provider response, before-user
+/// cuts exclude contiguous attached prompt `Context` items, recovery-absorbed user
+/// directives and interrupted responses are excluded, and detached/repaired tool
+/// placeholders never establish completed tool boundaries.
 pub(crate) fn fork_boundaries(
     transcript: &[Item],
     message_id_key: &str,
     is_replayable_part: impl Fn(&Part) -> bool,
 ) -> Vec<ForkBoundary> {
+    let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
+    let active: Vec<usize> = transcript
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, item)| {
+            (!crate::protocols::acp::model_switch::is_compact_marker(item)).then_some(idx)
+        })
+        .collect();
+
+    // Pass 1: count entity identities across the transcript to reject ambiguous
+    // anchors without letting a later duplicate tool ID taint an earlier prefix.
     let mut user_id_counts: HashMap<&str, usize> = HashMap::new();
-    let mut agent_id_last_index: HashMap<&str, usize> = HashMap::new();
+    let mut prompt_group_counts: HashMap<&str, usize> = HashMap::new();
     let mut agent_id_runs: HashMap<&str, usize> = HashMap::new();
-    let mut active_agent_id: Option<&str> = None;
     let mut tool_call_id_counts: HashMap<&str, usize> = HashMap::new();
     let mut tool_result_id_counts: HashMap<&str, usize> = HashMap::new();
 
-    for (idx, item) in transcript.iter().enumerate() {
-        if crate::protocols::acp::model_switch::is_compact_marker(item) {
-            continue;
-        }
+    let mut pos = 0;
+    while pos < active.len() {
+        let item = &transcript[active[pos]];
         match item.kind {
             ItemKind::User if !crate::compaction::is_compaction_summary(item) => {
-                active_agent_id = None;
                 if let Some(id) = item
                     .metadata
                     .get(message_id_key)
@@ -157,38 +254,48 @@ pub(crate) fn fork_boundaries(
                 {
                     *user_id_counts.entry(id).or_default() += 1;
                 }
+                pos += 1;
+            }
+            ItemKind::Context => {
+                if let Some(group) = item
+                    .metadata
+                    .get(prompt_group_key)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    *prompt_group_counts.entry(group).or_default() += 1;
+                }
+                pos += 1;
             }
             ItemKind::Assistant => {
-                let mut saw_text_id = false;
-                for part in &item.parts {
-                    match part {
-                        Part::Text(text) => {
-                            if let Some(id) = text
-                                .metadata
-                                .get(message_id_key)
-                                .and_then(Value::as_str)
-                                .filter(|id| !id.is_empty())
-                            {
-                                saw_text_id = true;
-                                if active_agent_id != Some(id) {
-                                    *agent_id_runs.entry(id).or_default() += 1;
-                                    active_agent_id = Some(id);
+                let mut seen_agent_ids: HashSet<&str> = HashSet::new();
+                while pos < active.len() && transcript[active[pos]].kind == ItemKind::Assistant {
+                    let run_item = &transcript[active[pos]];
+                    for part in &run_item.parts {
+                        match part {
+                            Part::Text(text) if is_replayable_part(part) => {
+                                if let Some(id) = text
+                                    .metadata
+                                    .get(message_id_key)
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.is_empty())
+                                {
+                                    seen_agent_ids.insert(id);
                                 }
-                                agent_id_last_index.insert(id, idx);
                             }
+                            Part::ToolCall(call) if !call.id.0.is_empty() => {
+                                *tool_call_id_counts.entry(call.id.0.as_str()).or_default() += 1;
+                            }
+                            _ => {}
                         }
-                        Part::ToolCall(call) if !call.id.0.is_empty() => {
-                            *tool_call_id_counts.entry(call.id.0.as_str()).or_default() += 1;
-                        }
-                        _ => {}
                     }
+                    pos += 1;
                 }
-                if !saw_text_id {
-                    active_agent_id = None;
+                for id in seen_agent_ids {
+                    *agent_id_runs.entry(id).or_default() += 1;
                 }
             }
             ItemKind::Tool => {
-                active_agent_id = None;
                 for part in &item.parts {
                     if let Part::ToolResult(result) = part
                         && !result.call_id.0.is_empty()
@@ -198,118 +305,208 @@ pub(crate) fn fork_boundaries(
                             .or_default() += 1;
                     }
                 }
+                pos += 1;
             }
             _ => {
-                active_agent_id = None;
+                pos += 1;
             }
         }
     }
 
+    // Pass 2: walk timeline by complete provider responses and tool batches.
     let mut boundaries = Vec::new();
     let mut open_calls: HashSet<&str> = HashSet::new();
-    let mut tainted = false;
-    let mut has_non_marker_prefix = false;
+    let mut pending_detached_calls: HashSet<&str> = HashSet::new();
+    let mut absorbed_user_ids: HashSet<&str> = HashSet::new();
+    let mut batch_calls: HashMap<&str, (usize, &ToolCallPart)> = HashMap::new();
+    let mut batch_last_displayed_call: Option<&str> = None;
+    let mut batch_had_synthetic_result = false;
+    let mut prefix_tainted = false;
 
-    for (idx, item) in transcript.iter().enumerate() {
-        if crate::protocols::acp::model_switch::is_compact_marker(item) {
+    let mut pos = 0;
+    while pos < active.len() {
+        let idx = active[pos];
+        let item = &transcript[idx];
+
+        if crate::compaction::is_compaction_summary(item) {
+            if let Some(ids) = item
+                .metadata
+                .get(crate::compaction::COMPACTION_ABSORBED_USERS_METADATA_KEY)
+                .and_then(Value::as_array)
+            {
+                for id in ids.iter().filter_map(Value::as_str) {
+                    if !id.is_empty() {
+                        absorbed_user_ids.insert(id);
+                    }
+                }
+            }
+            pos += 1;
             continue;
         }
+
         match item.kind {
             ItemKind::User => {
                 if !open_calls.is_empty() {
-                    tainted = true;
+                    prefix_tainted = true;
                 }
-                if !crate::compaction::is_compaction_summary(item)
-                    && !tainted
+                if !prefix_tainted
                     && open_calls.is_empty()
-                    && has_non_marker_prefix
+                    && pending_detached_calls.is_empty()
                     && item.parts.iter().any(&is_replayable_part)
                     && let Some(id) = item
                         .metadata
                         .get(message_id_key)
                         .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty() && user_id_counts.get(*id) == Some(&1))
+                        .filter(|id| {
+                            !id.is_empty()
+                                && user_id_counts.get(*id) == Some(&1)
+                                && !absorbed_user_ids.contains(*id)
+                        })
                 {
-                    boundaries.push(ForkBoundary {
-                        kind: ForkBoundaryKind::BeforeUserMessage(id.to_owned()),
-                        prefix_len: idx,
-                    });
+                    let mut group_start = pos;
+                    while group_start > 0 {
+                        let prev = &transcript[active[group_start - 1]];
+                        if prev.kind == ItemKind::Context
+                            && prev.metadata.get(prompt_group_key).and_then(Value::as_str)
+                                == Some(id)
+                        {
+                            group_start -= 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let contiguous_context = pos - group_start;
+                    let total_context = prompt_group_counts.get(id).copied().unwrap_or(0);
+                    if contiguous_context == total_context && group_start > 0 {
+                        boundaries.push(ForkBoundary {
+                            kind: ForkBoundaryKind::BeforeUserMessage(id.to_owned()),
+                            prefix_len: active[group_start],
+                            occurrence_digest: user_occurrence_digest(id, item),
+                        });
+                    }
                 }
+                pos += 1;
             }
             ItemKind::Assistant => {
-                let mut calls = Vec::new();
-                let mut last_text_id = None;
-                for part in &item.parts {
-                    match part {
-                        Part::ToolCall(call) => calls.push(call.id.0.as_str()),
-                        Part::Text(text) if is_replayable_part(part) => {
-                            if let Some(id) = text
-                                .metadata
-                                .get(message_id_key)
-                                .and_then(Value::as_str)
-                                .filter(|id| !id.is_empty())
-                            {
-                                last_text_id = Some(id);
-                            }
-                        }
-                        _ => {}
+                let mut calls: Vec<(usize, &ToolCallPart)> = Vec::new();
+                let mut last_text_id: Option<&str> = None;
+                let mut run_interrupted = false;
+                let mut run_items: Vec<&Item> = Vec::new();
+                while pos < active.len() && transcript[active[pos]].kind == ItemKind::Assistant {
+                    let run_idx = active[pos];
+                    let run_item = &transcript[run_idx];
+                    run_items.push(run_item);
+                    if is_interrupted_assistant(run_item) {
+                        run_interrupted = true;
                     }
+                    for part in &run_item.parts {
+                        match part {
+                            Part::ToolCall(call) => calls.push((run_idx, call)),
+                            Part::Text(text) if is_replayable_part(part) => {
+                                if let Some(id) = text
+                                    .metadata
+                                    .get(message_id_key)
+                                    .and_then(Value::as_str)
+                                    .filter(|id| !id.is_empty())
+                                {
+                                    last_text_id = Some(id);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    pos += 1;
                 }
+                let run_end_idx = active[pos - 1];
                 if !calls.is_empty() {
                     if !open_calls.is_empty() {
-                        tainted = true;
+                        prefix_tainted = true;
                     }
-                    for call_id in calls {
-                        if call_id.is_empty()
-                            || tool_call_id_counts.get(call_id) != Some(&1)
-                            || !open_calls.insert(call_id)
-                        {
-                            tainted = true;
+                    batch_calls.clear();
+                    batch_last_displayed_call = None;
+                    batch_had_synthetic_result = false;
+                    for (call_item_idx, call) in calls {
+                        let call_id = call.id.0.as_str();
+                        if call_id.is_empty() || !open_calls.insert(call_id) {
+                            prefix_tainted = true;
+                        } else {
+                            batch_calls.insert(call_id, (call_item_idx, call));
+                            batch_last_displayed_call = Some(call_id);
                         }
                     }
-                } else if !tainted
+                } else if !prefix_tainted
                     && open_calls.is_empty()
+                    && pending_detached_calls.is_empty()
+                    && !run_interrupted
                     && let Some(id) = last_text_id
                     && agent_id_runs.get(id) == Some(&1)
-                    && agent_id_last_index.get(id) == Some(&idx)
                 {
                     boundaries.push(ForkBoundary {
                         kind: ForkBoundaryKind::AfterAgentMessage(id.to_owned()),
-                        prefix_len: idx + 1,
+                        prefix_len: run_end_idx + 1,
+                        occurrence_digest: agent_occurrence_digest(id, &run_items),
                     });
                 }
             }
             ItemKind::Tool => {
                 let mut answered_any = false;
-                let mut last_answered = None;
                 for part in &item.parts {
                     if let Part::ToolResult(result) = part {
                         let call_id = result.call_id.0.as_str();
                         if open_calls.remove(call_id) {
                             answered_any = true;
-                            last_answered = Some(call_id);
+                            if is_repaired_tool_result(result) {
+                                batch_had_synthetic_result = true;
+                            } else if is_detach_placeholder(result) {
+                                batch_had_synthetic_result = true;
+                                pending_detached_calls.insert(call_id);
+                            }
                         } else {
-                            tainted = true;
+                            prefix_tainted = true;
                         }
                     }
                 }
                 if answered_any
                     && open_calls.is_empty()
-                    && !tainted
-                    && let Some(call_id) = last_answered
-                    && tool_call_id_counts.get(call_id) == Some(&1)
-                    && tool_result_id_counts.get(call_id) == Some(&1)
+                    && pending_detached_calls.is_empty()
+                    && !batch_had_synthetic_result
+                    && !prefix_tainted
+                    && let Some(anchor_id) = batch_last_displayed_call
+                    && tool_call_id_counts.get(anchor_id) == Some(&1)
+                    && tool_result_id_counts.get(anchor_id) == Some(&1)
+                    && let Some(&(call_item_idx, call)) = batch_calls.get(anchor_id)
                 {
                     boundaries.push(ForkBoundary {
-                        kind: ForkBoundaryKind::AfterToolCall(call_id.to_owned()),
+                        kind: ForkBoundaryKind::AfterToolCall(anchor_id.to_owned()),
                         prefix_len: idx + 1,
+                        occurrence_digest: tool_occurrence_digest(
+                            anchor_id,
+                            &transcript[call_item_idx],
+                            call,
+                            item,
+                        ),
                     });
                 }
+                pos += 1;
             }
-            ItemKind::System | ItemKind::Developer | ItemKind::Context | ItemKind::Notification => {
+            ItemKind::Notification => {
+                if matches!(item.parts.first(), Some(Part::Text(text)) if text.text.starts_with("Background tool results: "))
+                {
+                    for part in &item.parts {
+                        if let Part::Structured(structured) = part
+                            && let Some(call_id) =
+                                structured.value.get("call_id").and_then(Value::as_str)
+                        {
+                            pending_detached_calls.remove(call_id);
+                        }
+                    }
+                }
+                pos += 1;
+            }
+            ItemKind::System | ItemKind::Developer | ItemKind::Context => {
+                pos += 1;
             }
         }
-        has_non_marker_prefix = true;
     }
 
     boundaries
@@ -511,6 +708,8 @@ mod tests {
     #[test]
     fn fork_boundaries_identifies_safe_points_and_rejects_partial_or_ambiguous_cuts() {
         const KEY: &str = "dev.kit.acp.message_id";
+        let replayable =
+            |part: &Part| matches!(part, Part::Text(_) | Part::Media(_) | Part::File(_));
         let user = |text: &str, id: &str| {
             let mut item = Item::text(ItemKind::User, text);
             item.metadata.insert(KEY.into(), json!(id));
@@ -523,68 +722,197 @@ mod tests {
             }
             item
         };
-        let mut assistant_with_calls = agent("running tools", "a-calls");
-        assistant_with_calls
-            .parts
-            .push(Part::ToolCall(ToolCallPart::new(
-                "c1",
-                "compose",
-                json!({}),
-            )));
-        assistant_with_calls
-            .parts
-            .push(Part::ToolCall(ToolCallPart::new(
-                "c2",
-                "compose",
-                json!({}),
-            )));
+        let cuts_of = |items: &[Item]| -> Vec<(ForkBoundaryKind, usize)> {
+            fork_boundaries(items, KEY, replayable)
+                .into_iter()
+                .map(|b| (b.kind, b.prefix_len))
+                .collect()
+        };
 
-        let transcript = vec![
+        // Multi-item OpenAI Responses style: text preamble + separate call items + results.
+        let multi_item = vec![
             Item::text(ItemKind::System, "system"),
-            user("first", "u1"),
-            assistant_with_calls,
-            result("c1"),
-            result("c2"),
-            agent("part 1 ", "a-multi"),
-            agent("part 2", "a-multi"),
-            user("second", "u2"),
-            agent("done", "a-final"),
+            agent("Checking", "msg"),
+            call("A"),
+            call("B"),
+            result("A"),
+            result("B"),
+            agent("Done", "final"),
         ];
+        let multi_cuts = cuts_of(&multi_item);
+        assert!(!multi_cuts.contains(&(ForkBoundaryKind::AfterAgentMessage("msg".into()), 2)));
+        assert!(multi_cuts.contains(&(ForkBoundaryKind::AfterToolCall("B".into()), 6)));
+        assert!(multi_cuts.contains(&(ForkBoundaryKind::AfterAgentMessage("final".into()), 7)));
 
-        let boundaries = fork_boundaries(&transcript, KEY, |part| {
-            matches!(part, Part::Text(_) | Part::Media(_))
-        });
+        // Text split by a reasoning item inside one provider response stays one reply,
+        // while interrupted assistant responses are excluded.
+        let reasoning_item = Item::new(
+            ItemKind::Assistant,
+            vec![Part::Reasoning(agentkit_core::ReasoningPart::summary(
+                "thinking",
+            ))],
+        );
+        let mut interrupted = agent("partial", "interrupted-msg");
+        interrupted
+            .metadata
+            .insert(INTERRUPTED_METADATA_KEY.into(), Value::Bool(true));
+        let split_reply = vec![
+            Item::text(ItemKind::System, "system"),
+            agent("part 1", "reply"),
+            reasoning_item,
+            agent("part 2", "reply"),
+            user("next", "u2"),
+            interrupted,
+        ];
         assert_eq!(
-            boundaries,
+            cuts_of(&split_reply),
             vec![
-                ForkBoundary {
-                    kind: ForkBoundaryKind::BeforeUserMessage("u1".into()),
-                    prefix_len: 1,
-                },
-                ForkBoundary {
-                    kind: ForkBoundaryKind::AfterToolCall("c2".into()),
-                    prefix_len: 5,
-                },
-                ForkBoundary {
-                    kind: ForkBoundaryKind::AfterAgentMessage("a-multi".into()),
-                    prefix_len: 7,
-                },
-                ForkBoundary {
-                    kind: ForkBoundaryKind::BeforeUserMessage("u2".into()),
-                    prefix_len: 7,
-                },
-                ForkBoundary {
-                    kind: ForkBoundaryKind::AfterAgentMessage("a-final".into()),
-                    prefix_len: 9,
-                },
+                (ForkBoundaryKind::AfterAgentMessage("reply".into()), 4),
+                (ForkBoundaryKind::BeforeUserMessage("u2".into()), 4),
+            ]
+        );
+
+        // Prompt group with attached Context items cuts before the first Context item,
+        // and a split group suppresses the before-user cursor.
+        let mut attached_ctx = Item::text(ItemKind::Context, "file contents");
+        attached_ctx.metadata.insert(
+            crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY.into(),
+            json!("u-attached"),
+        );
+        let attached_prompt = vec![
+            Item::text(ItemKind::System, "system"),
+            attached_ctx.clone(),
+            user("Review this", "u-attached"),
+        ];
+        assert_eq!(
+            cuts_of(&attached_prompt),
+            vec![(ForkBoundaryKind::BeforeUserMessage("u-attached".into()), 1)]
+        );
+        let split_prompt = vec![
+            Item::text(ItemKind::System, "system"),
+            attached_ctx,
+            agent("other", "a-between"),
+            user("Review this", "u-attached"),
+        ];
+        assert!(
+            !cuts_of(&split_prompt)
+                .iter()
+                .any(|(kind, _)| *kind == ForkBoundaryKind::BeforeUserMessage("u-attached".into()))
+        );
+
+        // Recovery compaction summary absorbing a user directive suppresses its before-user cursor
+        // even when a continuation copy of the directive survives after the summary.
+        let mut summary = Item::text(
+            ItemKind::User,
+            "<compaction-summary>...</compaction-summary>",
+        );
+        summary.metadata.insert(
+            crate::compaction::COMPACTION_SUMMARY_METADATA_KEY.into(),
+            Value::Bool(true),
+        );
+        summary.metadata.insert(
+            crate::compaction::COMPACTION_ABSORBED_USERS_METADATA_KEY.into(),
+            json!(["u-absorbed"]),
+        );
+        let retained_copy = user("Original request", "u-absorbed");
+        let recovery_items = vec![
+            Item::text(ItemKind::System, "system"),
+            summary,
+            retained_copy,
+            agent("Continuing", "a-cont"),
+        ];
+        assert!(!cuts_of(&recovery_items).iter().any(|(kind, _)| {
+            *kind == ForkBoundaryKind::BeforeUserMessage("u-absorbed".into())
+        }));
+        assert!(
+            cuts_of(&recovery_items)
+                .contains(&(ForkBoundaryKind::AfterAgentMessage("a-cont".into()), 4))
+        );
+
+        // Detached tool placeholders and repaired results never establish completed tool
+        // boundaries, and cuts while detached work is still pending are rejected.
+        let detach_placeholder = Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(ToolResultPart::success(
+                "job",
+                ToolOutput::text(
+                    "Tool compose is now running in the background. The result will be delivered when it completes.",
+                ),
+            ))],
+        );
+        let terminal_notification = Item::new(
+            ItemKind::Notification,
+            vec![
+                Part::text("Background tool results: 1 total, 0 failed, 0 with metadata."),
+                Part::structured(json!({
+                    "call_id": "job",
+                    "output": { "Text": "done" },
+                    "is_error": false,
+                    "metadata": {}
+                })),
+            ],
+        );
+        let detached_items = vec![
+            Item::text(ItemKind::System, "system"),
+            call("job"),
+            detach_placeholder,
+            agent("Still waiting", "waiting"),
+            terminal_notification,
+            agent("All done", "done"),
+        ];
+        let detached_cuts = cuts_of(&detached_items);
+        assert!(!detached_cuts.iter().any(|(_, len)| (3..5).contains(len)));
+        assert!(detached_cuts.contains(&(ForkBoundaryKind::AfterAgentMessage("done".into()), 6)));
+
+        let mut repaired_transcript = vec![Item::text(ItemKind::System, "system"), call("lost")];
+        repair_unanswered_tool_calls(&mut repaired_transcript);
+        assert!(
+            !cuts_of(&repaired_transcript)
+                .iter()
+                .any(|(kind, _)| matches!(kind, ForkBoundaryKind::AfterToolCall(_)))
+        );
+
+        // Out-of-order tool results anchor to the last displayed call while cutting after the final result.
+        let out_of_order = vec![
+            Item::text(ItemKind::System, "system"),
+            Item::new(
+                ItemKind::Assistant,
+                vec![
+                    Part::ToolCall(ToolCallPart::new("A", "compose", json!({}))),
+                    Part::ToolCall(ToolCallPart::new("B", "compose", json!({}))),
+                ],
+            ),
+            result("B"),
+            result("A"),
+        ];
+        assert_eq!(
+            cuts_of(&out_of_order),
+            vec![(ForkBoundaryKind::AfterToolCall("B".into()), 4)]
+        );
+
+        // A later reused tool ID does not invalidate unrelated earlier cuts.
+        let reused_tool = vec![
+            Item::text(ItemKind::System, "system"),
+            call("A"),
+            result("A"),
+            agent("Done", "reply"),
+            user("Again", "u2"),
+            call("A"),
+            result("A"),
+        ];
+        assert_eq!(
+            cuts_of(&reused_tool),
+            vec![
+                (ForkBoundaryKind::AfterAgentMessage("reply".into()), 4),
+                (ForkBoundaryKind::BeforeUserMessage("u2".into()), 4),
             ]
         );
 
         // Leading user without preceding system item cannot produce an empty prefix.
         let no_system = vec![user("only", "u0")];
-        assert!(fork_boundaries(&no_system, KEY, |_| true).is_empty());
+        assert!(cuts_of(&no_system).is_empty());
 
-        // Duplicate message IDs are excluded as ambiguous.
+        // Duplicate user IDs are excluded as ambiguous.
         let dup_user = vec![
             Item::text(ItemKind::System, "system"),
             user("first", "dup"),
@@ -592,11 +920,8 @@ mod tests {
             user("second", "dup"),
         ];
         assert_eq!(
-            fork_boundaries(&dup_user, KEY, |_| true),
-            vec![ForkBoundary {
-                kind: ForkBoundaryKind::AfterAgentMessage("a1".into()),
-                prefix_len: 3,
-            }]
+            cuts_of(&dup_user),
+            vec![(ForkBoundaryKind::AfterAgentMessage("a1".into()), 3)]
         );
 
         // Orphan tool results taint subsequent boundaries.
@@ -607,11 +932,8 @@ mod tests {
             user("second", "u2"),
         ];
         assert_eq!(
-            fork_boundaries(&orphan_tool, KEY, |_| true),
-            vec![ForkBoundary {
-                kind: ForkBoundaryKind::BeforeUserMessage("u1".into()),
-                prefix_len: 1,
-            }]
+            cuts_of(&orphan_tool),
+            vec![(ForkBoundaryKind::BeforeUserMessage("u1".into()), 1)]
         );
     }
 }
