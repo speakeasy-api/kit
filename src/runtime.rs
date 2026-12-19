@@ -1437,17 +1437,30 @@ impl Runtime {
             return Ok(runtime);
         };
         let snapshot = plugins.snapshot();
-        let dynamic_skill_tool: Arc<dyn Tool> = Arc::new(DynamicSkillTool::new(
+        let initial_tool =
+            if runtime.skill_package_roots.is_empty() && runtime.skill_directories.is_empty() {
+                runtime.skills.tool_registry().get(&ToolName::new("skill"))
+            } else {
+                None
+            };
+        let dynamic_skill_tool: Arc<dyn Tool> = Arc::new(DynamicSkillTool::new_with_base(
             runtime.root.clone(),
             plugins.clone(),
+            initial_tool,
         )?);
         let mut runtime = Arc::try_unwrap(runtime)
             .map_err(|_| "could not configure plugins after runtime was shared".to_string())?;
-        runtime.skills = build_skill_tools(
-            &runtime.root,
-            &snapshot.package_roots,
-            &snapshot.skill_directories,
-        );
+        if !snapshot.package_roots.is_empty()
+            || !snapshot.skill_directories.is_empty()
+            || !runtime.skill_package_roots.is_empty()
+            || !runtime.skill_directories.is_empty()
+        {
+            runtime.skills = build_skill_tools(
+                &runtime.root,
+                &snapshot.package_roots,
+                &snapshot.skill_directories,
+            );
+        }
         runtime.skill_package_roots = snapshot.package_roots.clone();
         runtime.skill_directories = snapshot.skill_directories.clone();
         runtime.plugin_runtime = Some(plugins);
@@ -1976,10 +1989,18 @@ impl Runtime {
             .register(Observed::new(AuthTool::new(mcp.clone())))
             .register(Observed::new(McpSubscriptionTool::new(mcp.clone())))
             .register(Observed::new(McpTool::new(mcp.clone())));
-        let local = self
-            .dynamic_skill_tool
-            .clone()
-            .or_else(|| skills.tool_registry().get(&ToolName::new("skill")));
+        let local = self.dynamic_skill_tool.clone().or_else(|| {
+            skills
+                .tool_registry()
+                .get(&ToolName::new("skill"))
+                .map(|tool| {
+                    Arc::new(CachedLocalSkillTool::new(
+                        tool,
+                        self.root.clone(),
+                        self.skill_directories.clone(),
+                    )) as Arc<dyn Tool>
+                })
+        });
         children.register(observe_shared(Arc::new(
             mcp_skills::InventorySkillTool::new(local, mcp),
         )));
@@ -2933,15 +2954,266 @@ pub(crate) struct CurrentSkills {
     _plugin_runtime: Option<crate::plugins::PluginRuntime>,
 }
 
+const SKILL_STAT_CACHE_TTL: Duration = Duration::from_secs(60);
+#[cfg(unix)]
+const SKILL_RACY_CLEAN_WINDOW: Duration = Duration::from_secs(2);
+
+struct CachedSkillSpec {
+    signature: blake3::Hash,
+    cached_at: std::time::Instant,
+    spec: Option<ToolSpec>,
+    names: BTreeSet<String>,
+}
+
+/// Stat-signature cache for local skill `ToolSpec` discovery so steady-state
+/// turns do not re-read every `SKILL.md`, re-parse YAML frontmatter, and walk
+/// skill resource trees when nothing on disk changed.
+#[derive(Default)]
+struct SkillSpecCache {
+    // Leaf lock guarding purely derived filesystem snapshots; never held across
+    // filesystem I/O, `Tool::current_spec`, plugin reads, or `.await`.
+    entry: std::sync::Mutex<Option<CachedSkillSpec>>,
+}
+
+impl SkillSpecCache {
+    fn get_or_refresh(
+        &self,
+        roots: &[PathBuf],
+        compute: impl FnOnce() -> Option<ToolSpec>,
+    ) -> (Option<ToolSpec>, BTreeSet<String>) {
+        let signature = skill_roots_stat_signature(roots);
+        if let Some(sig) = signature {
+            let guard = match self.entry.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.as_ref()
+                && cached.signature == sig
+                && cached.cached_at.elapsed() < SKILL_STAT_CACHE_TTL
+            {
+                return (cached.spec.clone(), cached.names.clone());
+            }
+        }
+        let spec = compute();
+        let names = DynamicSkillTool::base_names(spec.as_ref());
+        let mut guard = match self.entry.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(sig) = signature {
+            *guard = Some(CachedSkillSpec {
+                signature: sig,
+                cached_at: std::time::Instant::now(),
+                spec: spec.clone(),
+                names: names.clone(),
+            });
+        } else {
+            *guard = None;
+        }
+        (spec, names)
+    }
+}
+
+#[cfg(unix)]
+fn hash_skill_stat_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
+    hasher.update(&(bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+/// Computes a deterministic stat signature over `roots` (directories, symlinks,
+/// and `SKILL.md` files). Returns `None` on non-Unix platforms, I/O anomalies,
+/// or when any `SKILL.md` was modified within `SKILL_RACY_CLEAN_WINDOW`.
+fn skill_roots_stat_signature(roots: &[PathBuf]) -> Option<blake3::Hash> {
+    #[cfg(not(unix))]
+    {
+        let _ = roots;
+        None
+    }
+    #[cfg(unix)]
+    {
+        let stable_before = std::time::SystemTime::now().checked_sub(SKILL_RACY_CLEAN_WINDOW)?;
+        skill_roots_stat_signature_before(roots, stable_before)
+    }
+}
+
+#[cfg(unix)]
+fn skill_roots_stat_signature_before(
+    roots: &[PathBuf],
+    stable_before: std::time::SystemTime,
+) -> Option<blake3::Hash> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let cutoff_since_epoch = stable_before.duration_since(std::time::UNIX_EPOCH).ok()?;
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"kit-skill-roots-stat-v1");
+
+    for root in roots {
+        hash_skill_stat_bytes(&mut hasher, root.as_os_str().as_encoded_bytes());
+        let disk_ok = crate::resilient_fs::global().require_disk(root).is_ok();
+        hasher.update(&[u8::from(disk_ok)]);
+        if !disk_ok {
+            continue;
+        }
+        let root_meta = match std::fs::metadata(root) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                hasher.update(&[0]);
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if !root_meta.is_dir() {
+            return None;
+        }
+        hasher.update(&[1]);
+        hasher.update(&root_meta.dev().to_le_bytes());
+        hasher.update(&root_meta.ino().to_le_bytes());
+        if let Ok(sym) = std::fs::symlink_metadata(root)
+            && sym.file_type().is_symlink()
+        {
+            let target = std::fs::read_link(root).ok()?;
+            hash_skill_stat_bytes(&mut hasher, target.as_os_str().as_encoded_bytes());
+        }
+
+        let mut pending = vec![root.clone()];
+        while let Some(dir) = pending.pop() {
+            let mut entries: Vec<_> = std::fs::read_dir(&dir)
+                .ok()?
+                .collect::<Result<Vec<_>, _>>()
+                .ok()?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                let ft = entry.file_type().ok()?;
+                let path = entry.path();
+                let rel = path.strip_prefix(root).ok()?;
+                if ft.is_dir() {
+                    let name = entry.file_name();
+                    if name == ".git" || name == "node_modules" {
+                        continue;
+                    }
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
+                    hasher.update(&[1]);
+                    hash_skill_stat_bytes(&mut hasher, rel.as_os_str().as_encoded_bytes());
+                    hasher.update(&meta.dev().to_le_bytes());
+                    hasher.update(&meta.ino().to_le_bytes());
+                    pending.push(path);
+                } else if ft.is_file() && entry.file_name() == "SKILL.md" {
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
+                    let modified = meta.modified().ok()?;
+                    if modified >= stable_before {
+                        return None;
+                    }
+                    let ctime_secs = meta.ctime();
+                    let ctime_nanos = meta.ctime_nsec();
+                    if ctime_secs < 0
+                        || ctime_nanos < 0
+                        || (ctime_secs as u64, ctime_nanos as u32)
+                            >= (
+                                cutoff_since_epoch.as_secs(),
+                                cutoff_since_epoch.subsec_nanos(),
+                            )
+                    {
+                        return None;
+                    }
+                    let modified_since_epoch =
+                        modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+                    hasher.update(&[2]);
+                    hash_skill_stat_bytes(&mut hasher, rel.as_os_str().as_encoded_bytes());
+                    hasher.update(&meta.len().to_le_bytes());
+                    hasher.update(&modified_since_epoch.as_secs().to_le_bytes());
+                    hasher.update(&modified_since_epoch.subsec_nanos().to_le_bytes());
+                    hasher.update(&meta.dev().to_le_bytes());
+                    hasher.update(&meta.ino().to_le_bytes());
+                    hasher.update(&ctime_secs.to_le_bytes());
+                    hasher.update(&ctime_nanos.to_le_bytes());
+                    hasher.update(&meta.mode().to_le_bytes());
+                } else if ft.is_symlink() {
+                    let meta = std::fs::symlink_metadata(&path).ok()?;
+                    let target = std::fs::read_link(&path).ok()?;
+                    hasher.update(&[3]);
+                    hash_skill_stat_bytes(&mut hasher, rel.as_os_str().as_encoded_bytes());
+                    hash_skill_stat_bytes(&mut hasher, target.as_os_str().as_encoded_bytes());
+                    hasher.update(&meta.dev().to_le_bytes());
+                    hasher.update(&meta.ino().to_le_bytes());
+                    hasher.update(&meta.ctime().to_le_bytes());
+                    hasher.update(&meta.ctime_nsec().to_le_bytes());
+                }
+            }
+        }
+    }
+    Some(hasher.finalize())
+}
+
+struct CachedLocalSkillTool {
+    inner: Arc<dyn Tool>,
+    root: PathBuf,
+    extra_roots: Vec<PathBuf>,
+    cache: SkillSpecCache,
+}
+
+impl CachedLocalSkillTool {
+    fn new(inner: Arc<dyn Tool>, root: PathBuf, extra_roots: Vec<PathBuf>) -> Self {
+        Self {
+            inner,
+            root,
+            extra_roots,
+            cache: SkillSpecCache::default(),
+        }
+    }
+
+    fn roots(&self) -> Vec<PathBuf> {
+        let mut roots = default_skill_roots(&self.root);
+        roots.extend(self.extra_roots.iter().cloned());
+        roots
+    }
+}
+
+#[async_trait]
+impl Tool for CachedLocalSkillTool {
+    fn spec(&self) -> &ToolSpec {
+        self.inner.spec()
+    }
+
+    fn current_spec(&self) -> Option<ToolSpec> {
+        let roots = self.roots();
+        self.cache
+            .get_or_refresh(&roots, || self.inner.current_spec())
+            .0
+    }
+
+    fn proposed_requests(
+        &self,
+        request: &ToolRequest,
+    ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
+        self.inner.proposed_requests(request)
+    }
+
+    async fn invoke(
+        &self,
+        request: ToolRequest,
+        context: &mut ToolContext<'_>,
+    ) -> Result<ToolResult, ToolError> {
+        self.inner.invoke(request, context).await
+    }
+}
+
 struct DynamicSkillTool {
     root: PathBuf,
     plugins: crate::plugins::PluginRuntime,
     spec: ToolSpec,
+    base_cache: SkillSpecCache,
 }
 
 impl DynamicSkillTool {
-    fn new(root: PathBuf, plugins: crate::plugins::PluginRuntime) -> Result<Self, String> {
-        let tool = default_skill_tool(&root)?;
+    fn new_with_base(
+        root: PathBuf,
+        plugins: crate::plugins::PluginRuntime,
+        existing_base: Option<Arc<dyn Tool>>,
+    ) -> Result<Self, String> {
+        let tool = match existing_base {
+            Some(tool) => tool,
+            None => default_skill_tool(&root)?,
+        };
         let mut spec = tool.spec().clone();
         if let Some(name) = spec.input_schema["properties"]["name"].as_object_mut() {
             name.remove("enum");
@@ -2950,11 +3222,25 @@ impl DynamicSkillTool {
             root,
             plugins,
             spec,
+            base_cache: SkillSpecCache::default(),
         })
     }
 
     fn base(&self) -> Result<Arc<dyn Tool>, String> {
         default_skill_tool(&self.root)
+    }
+
+    fn cached_base_spec_with(&self, base: &Arc<dyn Tool>) -> (Option<ToolSpec>, BTreeSet<String>) {
+        let roots = default_skill_roots(&self.root);
+        self.base_cache
+            .get_or_refresh(&roots, || base.current_spec())
+    }
+
+    fn cached_base_spec(&self) -> (Option<ToolSpec>, BTreeSet<String>) {
+        let roots = default_skill_roots(&self.root);
+        self.base_cache.get_or_refresh(&roots, || {
+            self.base().ok().and_then(|tool| tool.current_spec())
+        })
     }
 
     fn requested_name(request: &ToolRequest) -> Result<&str, ToolError> {
@@ -2974,8 +3260,7 @@ impl DynamicSkillTool {
     }
 
     fn merged_spec(&self) -> ToolSpec {
-        let base_spec = self.base().ok().and_then(|tool| tool.current_spec());
-        let mut names = Self::base_names(base_spec.as_ref());
+        let (base_spec, mut names) = self.cached_base_spec();
         let snapshot = self.plugins.snapshot();
         let plugin_skills = snapshot
             .skills
@@ -3024,7 +3309,8 @@ impl Tool for DynamicSkillTool {
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
         let base = self.base().map_err(ToolError::Unavailable)?;
-        if Self::base_names(base.current_spec().as_ref()).contains(Self::requested_name(request)?) {
+        let requested = Self::requested_name(request)?;
+        if self.cached_base_spec_with(&base).1.contains(requested) {
             base.proposed_requests(request)
         } else {
             Ok(Vec::new())
@@ -3039,7 +3325,7 @@ impl Tool for DynamicSkillTool {
         let _generation = self.plugins.generation_lease().await;
         let name = Self::requested_name(&request)?.to_owned();
         let base = self.base().map_err(ToolError::Unavailable)?;
-        if Self::base_names(base.current_spec().as_ref()).contains(&name) {
+        if self.cached_base_spec_with(&base).1.contains(&name) {
             return base.invoke(request, context).await;
         }
         let snapshot = self.plugins.snapshot();
@@ -4389,5 +4675,53 @@ mod user_question_tests {
             })
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_stat_signature_handles_racy_clean_edits_and_invalidates_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let skills_root = dir.path().join(".agents").join("skills");
+        let roots = vec![skills_root.clone()];
+
+        // Missing root produces a stable signature and caches cleanly.
+        let cache = SkillSpecCache::default();
+        let mut calls = 0usize;
+        let (first, _) = cache.get_or_refresh(&roots, || {
+            calls += 1;
+            None
+        });
+        let (second, _) = cache.get_or_refresh(&roots, || {
+            calls += 1;
+            None
+        });
+        assert!(first.is_none() && second.is_none());
+        assert_eq!(calls, 1);
+
+        // Creating a fresh SKILL.md is within the racy-clean window and bypasses caching.
+        let alpha_dir = skills_root.join("alpha");
+        std::fs::create_dir_all(&alpha_dir).unwrap();
+        let skill_file = alpha_dir.join("SKILL.md");
+        std::fs::write(
+            &skill_file,
+            "---\nname: alpha\ndescription: alpha skill\n---\nbody\n",
+        )
+        .unwrap();
+        assert!(skill_roots_stat_signature(&roots).is_none());
+
+        // Relative to a future stable_before cutoff, the tree produces a deterministic
+        // signature that changes whenever SKILL.md or directory layout changes.
+        let future_cutoff = std::time::SystemTime::now() + Duration::from_secs(60);
+        let sig1 = skill_roots_stat_signature_before(&roots, future_cutoff).unwrap();
+        let sig2 = skill_roots_stat_signature_before(&roots, future_cutoff).unwrap();
+        assert_eq!(sig1, sig2);
+
+        std::fs::write(
+            &skill_file,
+            "---\nname: alpha\ndescription: updated alpha skill\n---\nbody\n",
+        )
+        .unwrap();
+        let sig3 = skill_roots_stat_signature_before(&roots, future_cutoff).unwrap();
+        assert_ne!(sig1, sig3);
     }
 }

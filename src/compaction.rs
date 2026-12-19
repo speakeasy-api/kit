@@ -481,20 +481,120 @@ fn truncate_head_tail_bytes(
 }
 
 fn escape_xml_delimiters(value: String) -> String {
-    value.replace('<', "\\u003c").replace('>', "\\u003e")
+    if !value.as_bytes().iter().any(|&b| b == b'<' || b == b'>') {
+        return value;
+    }
+    let mut out = String::with_capacity(value.len() + 10);
+    let mut start = 0usize;
+    for (index, &byte) in value.as_bytes().iter().enumerate() {
+        let escaped = match byte {
+            b'<' => "\\u003c",
+            b'>' => "\\u003e",
+            _ => continue,
+        };
+        if start < index {
+            out.push_str(&value[start..index]);
+        }
+        out.push_str(escaped);
+        start = index + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
+    }
+    out
+}
+
+fn encoded_json_summary_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\x08' | '\x0c' | '\n' | '\r' | '\t' => 2,
+        '<' | '>' => 6,
+        c if (c as u32) < 0x20 => 6,
+        c => c.len_utf8(),
+    }
+}
+
+fn encoded_json_summary_len_bounded(value: &str, max_bytes: usize) -> Option<usize> {
+    let mut len = 0usize;
+    for &byte in value.as_bytes() {
+        len += match byte {
+            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
+            b'<' | b'>' | 0x00..=0x1f => 6,
+            _ => 1,
+        };
+        if len > max_bytes {
+            return None;
+        }
+    }
+    Some(len)
+}
+
+fn push_json_summary_escaped(out: &mut String, value: &str) {
+    use std::fmt::Write as _;
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escaped = match byte {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            b'<' => Some("\\u003c"),
+            b'>' => Some("\\u003e"),
+            0x00..=0x1f => None,
+            _ => continue,
+        };
+        if start < index {
+            out.push_str(&value[start..index]);
+        }
+        if let Some(escaped) = escaped {
+            out.push_str(escaped);
+        } else {
+            let _ = write!(out, "\\u{:04x}", byte);
+        }
+        start = index + 1;
+    }
+    if start < value.len() {
+        out.push_str(&value[start..]);
+    }
 }
 
 fn quote_for_summary(value: &str) -> String {
-    escape_xml_delimiters(serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into()))
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    push_json_summary_escaped(&mut out, value);
+    out.push('"');
+    out
 }
 
-fn encode_json_str_body(value: &str) -> String {
-    let quoted = quote_for_summary(value);
-    quoted
-        .strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .unwrap_or(&quoted)
-        .to_owned()
+fn encoded_prefix_end(value: &str, budget: usize) -> (usize, usize) {
+    let mut end = 0usize;
+    let mut used = 0usize;
+    for (index, ch) in value.char_indices() {
+        let len = encoded_json_summary_char_len(ch);
+        if used + len > budget {
+            break;
+        }
+        used += len;
+        end = index + ch.len_utf8();
+    }
+    (end, used)
+}
+
+fn encoded_suffix_start(value: &str, budget: usize) -> (usize, usize) {
+    let mut start = value.len();
+    let mut used = 0usize;
+    for (index, ch) in value.char_indices().rev() {
+        let len = encoded_json_summary_char_len(ch);
+        if used + len > budget {
+            break;
+        }
+        used += len;
+        start = index;
+    }
+    (start, used)
 }
 
 fn quote_bounded_for_summary_checked(
@@ -504,99 +604,51 @@ fn quote_bounded_for_summary_checked(
     head_numerator: usize,
     head_denominator: usize,
 ) -> (String, bool) {
-    if value.len().saturating_add(2) <= max_encoded_bytes {
-        let full = quote_for_summary(value);
-        if full.len() <= max_encoded_bytes {
-            return (full, !value.is_empty());
-        }
+    if max_encoded_bytes < 2 {
+        return (String::from("\"\""), false);
     }
-    if head_numerator > 0 && head_numerator < head_denominator {
-        let encoded_marker = encode_json_str_body(marker);
-        if max_encoded_bytes > encoded_marker.len().saturating_add(2) {
-            let content_budget = max_encoded_bytes - encoded_marker.len() - 2;
-            let head_budget = content_budget.saturating_mul(head_numerator) / head_denominator;
-            let tail_budget = content_budget - head_budget;
-
-            let mut lo = 0usize;
-            let mut hi = value.len().min(head_budget);
-            let mut best_head_end = 0usize;
-            let mut best_head_encoded = String::new();
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let mut end = mid;
-                while !value.is_char_boundary(end) {
-                    end -= 1;
-                }
-                let encoded = encode_json_str_body(&value[..end]);
-                if encoded.len() <= head_budget {
-                    best_head_end = end;
-                    best_head_encoded = encoded;
-                    lo = mid + 1;
-                } else if mid == 0 {
-                    break;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-
-            let effective_tail_budget =
-                tail_budget.saturating_add(head_budget.saturating_sub(best_head_encoded.len()));
-            let mut lo = 0usize;
-            let mut hi = value
-                .len()
-                .saturating_sub(best_head_end)
-                .min(effective_tail_budget);
-            let mut best_tail_start = value.len();
-            let mut best_tail_encoded = String::new();
-            while lo <= hi {
-                let mid = lo + (hi - lo) / 2;
-                let mut start = value.len() - mid;
-                while !value.is_char_boundary(start) {
-                    start += 1;
-                }
-                let encoded = encode_json_str_body(&value[start..]);
-                if encoded.len() <= effective_tail_budget {
-                    best_tail_start = start;
-                    best_tail_encoded = encoded;
-                    lo = mid + 1;
-                } else if mid == 0 {
-                    break;
-                } else {
-                    hi = mid - 1;
-                }
-            }
-
-            if best_head_end >= best_tail_start {
-                let full = quote_for_summary(value);
-                if full.len() <= max_encoded_bytes {
-                    return (full, !value.is_empty());
-                }
-            }
-            let has_source = best_head_end > 0 || best_tail_start < value.len();
-            return (
-                format!("\"{best_head_encoded}{encoded_marker}{best_tail_encoded}\""),
-                has_source,
-            );
-        }
+    let body_limit = max_encoded_bytes - 2;
+    if let Some(body_len) = encoded_json_summary_len_bounded(value, body_limit) {
+        let mut out = String::with_capacity(body_len + 2);
+        out.push('"');
+        push_json_summary_escaped(&mut out, value);
+        out.push('"');
+        return (out, !value.is_empty());
     }
-    let mut lo = 0usize;
-    let mut hi = value.len().min(max_encoded_bytes);
-    let mut best = (String::from("\"\""), false);
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let (excerpt, has_source) =
-            truncate_head_tail_bytes_checked(value, mid, marker, head_numerator, head_denominator);
-        let quoted = quote_for_summary(&excerpt);
-        if quoted.len() <= max_encoded_bytes {
-            best = (quoted, has_source);
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    best
+    let Some(marker_len) = encoded_json_summary_len_bounded(marker, body_limit) else {
+        let (marker_end, marker_used) = encoded_prefix_end(marker, body_limit);
+        let mut out = String::with_capacity(marker_used + 2);
+        out.push('"');
+        push_json_summary_escaped(&mut out, &marker[..marker_end]);
+        out.push('"');
+        return (out, false);
+    };
+    let content_budget = body_limit - marker_len;
+    let head_budget = if head_numerator == 0 {
+        0
+    } else if head_numerator >= head_denominator {
+        content_budget
+    } else {
+        content_budget.saturating_mul(head_numerator) / head_denominator
+    };
+    let tail_budget = content_budget - head_budget;
+    let (head_end, head_used) = encoded_prefix_end(value, head_budget);
+    let effective_tail_budget = if head_numerator >= head_denominator {
+        0
+    } else {
+        tail_budget.saturating_add(head_budget.saturating_sub(head_used))
+    };
+    let (tail_rel_start, tail_used) =
+        encoded_suffix_start(&value[head_end..], effective_tail_budget);
+    let tail_start = head_end + tail_rel_start;
+    let has_source = head_end > 0 || tail_start < value.len();
+    let mut out = String::with_capacity(2 + head_used + marker_len + tail_used);
+    out.push('"');
+    push_json_summary_escaped(&mut out, &value[..head_end]);
+    push_json_summary_escaped(&mut out, marker);
+    push_json_summary_escaped(&mut out, &value[tail_start..]);
+    out.push('"');
+    (out, has_source)
 }
 
 fn render_prepared_part_for_summary_checked(
@@ -954,26 +1006,20 @@ fn render_bounded_fallback(
     } else {
         format!("{head_sample}{marker}{tail_sample}")
     };
-    let mut lo = 0usize;
-    let mut hi = sample.len().min(max_bytes);
-    let mut fallback_best: Option<String> = None;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let fallback_content =
-            truncate_head_tail_bytes(&sample, mid, marker, head_numerator, head_denominator);
-        let candidate = format!("[{kind:?}] {}", quote_for_summary(&fallback_content));
-        if candidate.len() <= max_bytes {
-            fallback_best = Some(candidate);
-            lo = mid + 1;
-        } else if mid == 0 {
-            break;
-        } else {
-            hi = mid - 1;
-        }
+    let prefix = format!("[{kind:?}] ");
+    if let Some(body_budget) = max_bytes.checked_sub(prefix.len())
+        && body_budget >= 2
+    {
+        let (quoted, _) = quote_bounded_for_summary_checked(
+            &sample,
+            body_budget,
+            marker,
+            head_numerator,
+            head_denominator,
+        );
+        return format!("{prefix}{quoted}");
     }
-    fallback_best.unwrap_or_else(|| {
-        truncate_bytes(marker.trim(), max_bytes).unwrap_or_else(|| marker.trim().to_string())
-    })
+    truncate_bytes(marker.trim(), max_bytes).unwrap_or_else(|| marker.trim().to_string())
 }
 
 fn render_item_within_budget(
@@ -1384,31 +1430,13 @@ fn next_user_prompt_section(request: &SummaryRequest) -> String {
         .map(str::trim)
         .filter(|next| !next.is_empty())
         .map(|next| {
-            let encoded = {
-                let full_quoted = quote_for_summary(next);
-                if full_quoted.len() <= NEXT_USER_PROMPT_MAX_BYTES {
-                    full_quoted
-                } else {
-                    let mut lo = 0usize;
-                    let mut hi = next.len().min(NEXT_USER_PROMPT_MAX_BYTES);
-                    let mut best = String::from("\"\"");
-                    while lo <= hi {
-                        let mid = lo + (hi - lo) / 2;
-                        let candidate =
-                            truncate_bytes(next, mid).unwrap_or_else(|| next.to_owned());
-                        let quoted = quote_for_summary(&candidate);
-                        if quoted.len() <= NEXT_USER_PROMPT_MAX_BYTES {
-                            best = quoted;
-                            lo = mid + 1;
-                        } else if mid == 0 {
-                            break;
-                        } else {
-                            hi = mid - 1;
-                        }
-                    }
-                    best
-                }
-            };
+            let (encoded, _) = quote_bounded_for_summary_checked(
+                next,
+                NEXT_USER_PROMPT_MAX_BYTES,
+                "\n[truncated]",
+                1,
+                1,
+            );
             format!(
                 "\n\nThe user's next prompt immediately following this compaction is:\n\n<next-user-prompt>\n{encoded}\n</next-user-prompt>\n\nPrioritize preserving details, files, decisions, and context relevant to this next prompt, and drop completed or unrelated context that is no longer needed for it."
             )
@@ -5221,5 +5249,38 @@ mod tests {
             ),
         ];
         assert!(configured_reason(&transcript, &CompactionConfig::default()).is_none());
+    }
+
+    #[test]
+    fn single_pass_summary_quoting_matches_serde_json_and_respects_budgets() {
+        for byte in 0u8..=0x7f {
+            let bytes = [byte];
+            let sample = std::str::from_utf8(&bytes).unwrap();
+            let expected = serde_json::to_string(sample)
+                .unwrap()
+                .replace('<', "\\u003c")
+                .replace('>', "\\u003e");
+            assert_eq!(quote_for_summary(sample), expected, "byte {byte:#x}");
+        }
+        let rich = "head <tag>\n\"quoted\"\\café 🚀\x00\x08\x0c\t\r tail <end>";
+        let expected_rich = serde_json::to_string(rich)
+            .unwrap()
+            .replace('<', "\\u003c")
+            .replace('>', "\\u003e");
+        assert_eq!(quote_for_summary(rich), expected_rich);
+
+        for (num, den) in [(0, 1), (1, 1), (1, 2), (2, 3)] {
+            for limit in [0, 1, 2, 5, 16, 32, 64, 128] {
+                let (quoted, _) = quote_bounded_for_summary_checked(rich, limit, "[cut]", num, den);
+                if limit >= 2 {
+                    assert!(quoted.len() <= limit, "limit={limit} len={}", quoted.len());
+                } else {
+                    assert_eq!(quoted, "\"\"");
+                }
+                assert!(!quoted.contains('<') && !quoted.contains('>'));
+                let decoded: String = serde_json::from_str(&quoted).unwrap();
+                let _ = decoded;
+            }
+        }
     }
 }

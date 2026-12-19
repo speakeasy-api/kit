@@ -93,6 +93,18 @@ enum Response {
     TooLarge,
 }
 
+fn shared_static_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .redirect(same_origin_redirects())
+        .build()
+        .map_err(|_| "could not build the MCP Events HTTP client".to_owned())?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
 impl Client {
     pub(super) fn new(
         config: &StreamableHttpTransportConfig,
@@ -113,10 +125,7 @@ impl Client {
             }
         } else {
             Transport::Static {
-                client: reqwest::Client::builder()
-                    .redirect(same_origin_redirects())
-                    .build()
-                    .map_err(|_| "could not build the MCP Events HTTP client")?,
+                client: shared_static_client()?,
                 token: config.bearer_token.clone(),
             }
         };

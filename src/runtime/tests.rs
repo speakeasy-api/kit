@@ -1699,7 +1699,8 @@ async fn initially_empty_live_plugin_skill_tool_becomes_actionable_and_tracks_ch
     .await
     .unwrap();
     let compose = runtime.compose(0);
-    let tool = DynamicSkillTool::new(root.path().to_path_buf(), plugins.clone()).unwrap();
+    let tool =
+        DynamicSkillTool::new_with_base(root.path().to_path_buf(), plugins.clone(), None).unwrap();
     assert_eq!(
         tool.spec().input_schema["properties"]["name"]["type"],
         "string"
@@ -1858,7 +1859,8 @@ async fn dynamic_skill_catalog_reads_survive_a_held_generation_writer() {
     )
     .await
     .unwrap();
-    let tool = DynamicSkillTool::new(root.path().to_path_buf(), plugins.clone()).unwrap();
+    let tool =
+        DynamicSkillTool::new_with_base(root.path().to_path_buf(), plugins.clone(), None).unwrap();
     let request = ToolRequest::new(
         ToolCallId::new("call"),
         ToolName::new("skill"),

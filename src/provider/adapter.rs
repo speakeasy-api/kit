@@ -1528,12 +1528,7 @@ impl KitAdapter {
             federation: true,
             name: provider,
         };
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .retry(reqwest::retry::never())
-            .build()
-            .map_err(|_| "could not build inference client".to_string())?;
+        let client = shared_speakeasy_federation_client()?;
         Ok(Self::Speakeasy(Box::new(SpeakeasyKitAdapter {
             provider,
             client: agentkit_http::Http::new(super::inference::Transport(client)),
@@ -1602,13 +1597,7 @@ impl KitAdapter {
                 let inner = OpenRouterAdapter::new(config)
                     .map_err(|error| error.to_string())?
                     .with_resilience(crate::request_budget::RequestBudget::current().resilience());
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .timeout(Duration::from_secs(15))
-                    .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
-                    .build()
-                    .map_err(|_| "could not build OpenRouter model catalog client".to_owned())?;
+                let client = shared_openrouter_catalog_client()?;
                 Ok(Self::OpenRouter(OpenRouterKitAdapter {
                     inner,
                     client,
@@ -1659,11 +1648,7 @@ impl KitAdapter {
                     federation: false,
                     name: ProviderKind::Speakeasy,
                 };
-                let client = reqwest::Client::builder()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .connect_timeout(Duration::from_secs(10))
-                    .build()
-                    .map_err(|_| "could not build Speakeasy completions client".to_string())?;
+                let client = shared_speakeasy_completions_client()?;
                 Ok(Self::Speakeasy(Box::new(SpeakeasyKitAdapter {
                     provider,
                     client: agentkit_http::Http::new(client),
@@ -1843,13 +1828,12 @@ impl KitAdapter {
                 }))
             }
             Self::Anthropic(adapter) => {
-                let resolved = super::anthropic_catalog::retrieve(
+                let resolved = resolve_anthropic_model_metadata(
                     &adapter.models_url,
                     &adapter.key,
                     &adapter.config.model,
                 )
-                .await
-                .ok();
+                .await;
                 let metadata = resolved.as_ref();
                 let context_window =
                     metadata.and_then(super::anthropic_catalog::Model::context_window);
@@ -1866,15 +1850,21 @@ impl KitAdapter {
                     .map(|session| KitSession::Anthropic(session, context_window))
             }
             Self::Gemini(adapter) => {
-                let resolved = super::gemini_catalog::retrieve(
+                let (resolved, from_detail) = resolve_gemini_model_metadata(
                     &adapter.models_url,
                     &adapter.key,
                     &adapter.config.model,
                 )
-                .await
-                .ok();
+                .await;
                 if let Some(model) = resolved.as_ref() {
-                    record_gemini_thinking_detail(&adapter.non_thinking, model);
+                    if from_detail {
+                        record_gemini_thinking_detail(&adapter.non_thinking, model);
+                    } else {
+                        record_gemini_thinking_list(
+                            &adapter.non_thinking,
+                            std::slice::from_ref(model),
+                        );
+                    }
                     if !model.supports_generate_content() {
                         return Err(LoopError::InvalidState(format!(
                             "Gemini model {:?} does not support generateContent",
@@ -1897,11 +1887,7 @@ impl KitAdapter {
                 })
                 .map_err(LoopError::InvalidState)?;
                 // Gemini counts transport bytes as well as decoded events.
-                let client = reqwest::Client::builder()
-                    .no_gzip()
-                    .redirect(reqwest::redirect::Policy::none())
-                    .build()
-                    .map_err(|error| LoopError::InvalidState(error.to_string()))?;
+                let client = shared_gemini_transport_client().map_err(LoopError::InvalidState)?;
                 let inner =
                     GeminiAdapter::with_client(provider_config, agentkit_http::Http::new(client))
                         .with_resilience(
@@ -2470,11 +2456,197 @@ fn models_url(completions_url: &str) -> Option<String> {
         .map(|prefix| format!("{prefix}/models"))
 }
 
+fn shared_speakeasy_federation_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .retry(reqwest::retry::never())
+        .build()
+        .map_err(|_| "could not build inference client".to_string())?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+fn shared_openrouter_catalog_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(15))
+        .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| "could not build OpenRouter model catalog client".to_owned())?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+fn shared_speakeasy_completions_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .map_err(|_| "could not build Speakeasy completions client".to_string())?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+fn shared_gemini_transport_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .no_gzip()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|error| error.to_string())?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+fn shared_openrouter_discovery_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|_| "could not build model catalog client".to_string())?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
+#[derive(serde::Deserialize)]
+struct OpenRouterModelEntry {
+    #[serde(default)]
+    id: Option<Value>,
+    #[serde(default)]
+    context_length: Option<Value>,
+}
+
+impl OpenRouterModelEntry {
+    fn id_str(&self) -> Option<&str> {
+        self.id.as_ref().and_then(Value::as_str)
+    }
+
+    fn context_window(&self) -> Option<u64> {
+        self.context_length
+            .as_ref()
+            .and_then(Value::as_u64)
+            .filter(|window| *window > 0)
+    }
+}
+
+enum OpenRouterDataField {
+    Entries(Vec<OpenRouterModelEntry>),
+    TooMany,
+}
+
+impl<'de> serde::Deserialize<'de> for OpenRouterDataField {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct DataVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for DataVisitor {
+            type Value = OpenRouterDataField;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an array of OpenRouter models")
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut entries = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_MODELS));
+                while let Some(entry) = seq.next_element::<OpenRouterModelEntry>()? {
+                    if entries.len() == MAX_MODELS {
+                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                        return Ok(OpenRouterDataField::TooMany);
+                    }
+                    entries.push(entry);
+                }
+                Ok(OpenRouterDataField::Entries(entries))
+            }
+        }
+
+        deserializer.deserialize_seq(DataVisitor)
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct OpenRouterCatalogPayload {
+    #[serde(default)]
+    data: Option<OpenRouterDataField>,
+}
+
+fn parse_discovered_models_entries(entries: Vec<OpenRouterModelEntry>) -> DiscoveredModels {
+    let mut models = Vec::with_capacity(entries.len());
+    let mut context_windows = std::collections::HashMap::new();
+    for entry in entries {
+        let Some(id) = entry.id_str() else {
+            continue;
+        };
+        if !valid_model_id(id) {
+            continue;
+        }
+        let id = id.to_owned();
+        if let Some(window) = entry.context_window() {
+            context_windows.insert(id.clone(), window);
+        }
+        models.push(id);
+    }
+    DiscoveredModels {
+        models,
+        context_windows,
+        ..Default::default()
+    }
+}
+
+fn parse_discovered_models_bytes(bytes: &[u8]) -> Result<DiscoveredModels, String> {
+    let payload: OpenRouterCatalogPayload =
+        serde_json::from_slice(bytes).map_err(|_| "model catalog is not valid JSON".to_string())?;
+    match payload.data {
+        Some(OpenRouterDataField::Entries(entries)) => Ok(parse_discovered_models_entries(entries)),
+        Some(OpenRouterDataField::TooMany) => Err("model catalog has too many entries".into()),
+        None => Err("model catalog omitted data".into()),
+    }
+}
+
 async fn fetch_context_window(
     client: &reqwest::Client,
     url: &str,
     model: &str,
 ) -> Result<u64, String> {
+    let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
+    if let Some((cached, freshness)) =
+        super::catalog_cache::load::<DiscoveredModels>(url, &cache_key)
+    {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let url_owned = url.to_owned();
+            let key_owned = cache_key.clone();
+            tokio::spawn(async move {
+                if let Ok(models) = fetch_model_ids_live(&url_owned).await {
+                    super::catalog_cache::store(&url_owned, &key_owned, &models);
+                }
+            });
+        }
+        if let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0) {
+            return Ok(window);
+        }
+    }
     let response = client
         .get(url)
         .send()
@@ -2495,23 +2667,84 @@ async fn fetch_context_window(
         }
         body.extend_from_slice(&chunk);
     }
-    let value: Value = serde_json::from_slice(&body)
+    let payload: OpenRouterCatalogPayload = serde_json::from_slice(&body)
         .map_err(|_| "OpenRouter model catalog is not valid JSON".to_owned())?;
-    parse_context_window(&value, model)
-        .ok_or_else(|| format!("OpenRouter model catalog omitted context length for {model:?}"))
+    let Some(OpenRouterDataField::Entries(entries)) = payload.data else {
+        return Err(format!(
+            "OpenRouter model catalog omitted context length for {model:?}"
+        ));
+    };
+    let window = entries.iter().find_map(|entry| {
+        (entry.id_str() == Some(model))
+            .then(|| entry.context_window())
+            .flatten()
+    });
+    let discovered = parse_discovered_models_entries(entries);
+    super::catalog_cache::store(url, &cache_key, &discovered);
+    window.ok_or_else(|| format!("OpenRouter model catalog omitted context length for {model:?}"))
 }
 
-fn parse_context_window(value: &Value, model: &str) -> Option<u64> {
-    let models = value.get("data")?.as_array()?;
-    if models.len() > MAX_MODELS {
-        return None;
+async fn resolve_anthropic_model_metadata(
+    url: &str,
+    api_key: &str,
+    model: &str,
+) -> Option<super::anthropic_catalog::Model> {
+    let key = super::catalog_cache::cache_key(&[b"anthropic", url.as_bytes(), api_key.as_bytes()]);
+    if let Some((models, freshness)) =
+        super::catalog_cache::load::<Vec<super::anthropic_catalog::Model>>(url, &key)
+    {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let url_owned = url.to_owned();
+            let key_owned = key;
+            let api_key_owned = api_key.to_owned();
+            tokio::spawn(async move {
+                if let Ok(fresh) =
+                    super::anthropic_catalog::discover(&url_owned, &api_key_owned).await
+                {
+                    super::catalog_cache::store(&url_owned, &key_owned, &fresh);
+                }
+            });
+        }
+        if let Some(found) = models.into_iter().find(|entry| entry.id == model) {
+            return Some(found);
+        }
     }
-    models.iter().find_map(|entry| {
-        (entry.get("id")?.as_str()? == model)
-            .then(|| entry.get("context_length")?.as_u64())
-            .flatten()
-            .filter(|window| *window > 0)
-    })
+    super::anthropic_catalog::retrieve(url, api_key, model)
+        .await
+        .ok()
+}
+
+async fn resolve_gemini_model_metadata(
+    url: &str,
+    api_key: &str,
+    model: &str,
+) -> (Option<super::gemini_catalog::Model>, bool) {
+    let normalized = model.strip_prefix("models/").unwrap_or(model);
+    let key = super::catalog_cache::cache_key(&[b"gemini", url.as_bytes(), api_key.as_bytes()]);
+    if let Some((models, freshness)) =
+        super::catalog_cache::load::<Vec<super::gemini_catalog::Model>>(url, &key)
+    {
+        if freshness == super::catalog_cache::CacheFreshness::Stale {
+            let url_owned = url.to_owned();
+            let key_owned = key;
+            let api_key_owned = api_key.to_owned();
+            tokio::spawn(async move {
+                if let Ok(fresh) = super::gemini_catalog::discover(&url_owned, &api_key_owned).await
+                {
+                    super::catalog_cache::store(&url_owned, &key_owned, &fresh);
+                }
+            });
+        }
+        if let Some(found) = models.into_iter().find(|entry| entry.id() == normalized) {
+            return (Some(found), false);
+        }
+    }
+    (
+        super::gemini_catalog::retrieve(url, api_key, model)
+            .await
+            .ok(),
+        true,
+    )
 }
 
 const OPENROUTER_MODELS_URL: &str = "https://openrouter.ai/api/v1/models";
@@ -2578,12 +2811,18 @@ pub async fn model_catalog(current: &ModelSelection) -> Vec<ModelGroup> {
 // Stored OAuth credentials count even when no API-key environment variable exists.
 /// `native_openai` is false when a subscription proxy replaces the native
 /// login, which then need not be read from the credential store.
-fn available_catalog_providers(
+struct AvailableCatalogCredentials {
+    providers: Vec<ProviderKind>,
+    anthropic_key: Option<zeroize::Zeroizing<String>>,
+    gemini_key: Option<zeroize::Zeroizing<String>>,
+}
+
+fn available_catalog_credentials(
     storage: &crate::credentials::CredentialStorage,
     openrouter_api_key: Option<&OpenRouterApiKey>,
     native_openai: bool,
     env: impl Fn(&str) -> Result<String, std::env::VarError>,
-) -> Vec<ProviderKind> {
+) -> AvailableCatalogCredentials {
     let mut providers = Vec::new();
     if native_openai && super::openai_auth::has_credentials(storage).unwrap_or(false) {
         providers.push(ProviderKind::OpenAiSubscription);
@@ -2596,21 +2835,34 @@ fn available_catalog_providers(
     if speakeasy_auth::load(storage).ok().flatten().is_some() {
         providers.push(ProviderKind::Speakeasy);
     }
-    if super::anthropic_auth::credentials(storage)
+    let anthropic_key = super::anthropic_auth::credentials(storage)
         .ok()
         .flatten()
-        .is_some()
-    {
+        .map(|credentials| zeroize::Zeroizing::new(credentials.api_key().to_owned()));
+    if anthropic_key.is_some() {
         providers.push(ProviderKind::Anthropic);
     }
-    if super::gemini_auth::credentials(storage)
+    let gemini_key = super::gemini_auth::credentials(storage)
         .ok()
         .flatten()
-        .is_some()
-    {
+        .map(|credentials| zeroize::Zeroizing::new(credentials.api_key().to_owned()));
+    if gemini_key.is_some() {
         providers.push(ProviderKind::Gemini);
     }
-    providers
+    AvailableCatalogCredentials {
+        providers,
+        anthropic_key,
+        gemini_key,
+    }
+}
+
+fn available_catalog_providers(
+    storage: &crate::credentials::CredentialStorage,
+    openrouter_api_key: Option<&OpenRouterApiKey>,
+    native_openai: bool,
+    env: impl Fn(&str) -> Result<String, std::env::VarError>,
+) -> Vec<ProviderKind> {
+    available_catalog_credentials(storage, openrouter_api_key, native_openai, env).providers
 }
 
 async fn model_catalog_with_openai(
@@ -2621,15 +2873,25 @@ async fn model_catalog_with_openai(
     inference: &super::inference::Instances,
     gemini_non_thinking: Option<&Arc<Mutex<GeminiThinkingCache>>>,
 ) -> Vec<ModelGroup> {
-    let mut available: Vec<_> = available_catalog_providers(
+    let resolved = available_catalog_credentials(
         storage,
         openrouter_api_key,
         inference.get(ProviderKind::OpenAiSubscription).is_none(),
         |name| std::env::var(name),
-    )
-    .into_iter()
-    .filter(|provider| inference.get(*provider).is_none())
-    .collect();
+    );
+    let mut available: Vec<_> = resolved
+        .providers
+        .into_iter()
+        .filter(|provider| inference.get(*provider).is_none())
+        .collect();
+    let anthropic_key = available
+        .contains(&ProviderKind::Anthropic)
+        .then_some(resolved.anthropic_key)
+        .flatten();
+    let gemini_key = available
+        .contains(&ProviderKind::Gemini)
+        .then_some(resolved.gemini_key)
+        .flatten();
     // A subscription proxy lists its models like chatgpt.com does.
     if inference.get(ProviderKind::OpenAiSubscription).is_some() {
         available.insert(0, ProviderKind::OpenAiSubscription);
@@ -2683,7 +2945,20 @@ async fn model_catalog_with_openai(
     let ((discovered_openai, (openrouter, speakeasy)), (anthropic, gemini)) =
         futures_util::future::join(
             futures_util::future::join(openai_catalog, other_catalogs),
-            futures_util::future::join(discover_anthropic(storage), discover_gemini(storage)),
+            futures_util::future::join(
+                async {
+                    match anthropic_key.as_deref() {
+                        Some(key) => discover_anthropic_with_key(key).await,
+                        None => Vec::new(),
+                    }
+                },
+                async {
+                    match gemini_key.as_deref() {
+                        Some(key) => discover_gemini_with_key(key).await,
+                        None => Vec::new(),
+                    }
+                },
+            ),
         )
         .await;
     if let Some(vetoed) = gemini_non_thinking {
@@ -2854,17 +3129,17 @@ async fn discover_anthropic(
     let Ok(Some(credentials)) = super::anthropic_auth::credentials(storage) else {
         return Vec::new();
     };
+    discover_anthropic_with_key(credentials.api_key()).await
+}
+
+async fn discover_anthropic_with_key(api_key: &str) -> Vec<super::anthropic_catalog::Model> {
     let url = super::anthropic_catalog::MODELS_URL;
-    let key = super::catalog_cache::cache_key(&[
-        b"anthropic",
-        url.as_bytes(),
-        credentials.api_key().as_bytes(),
-    ]);
+    let key = super::catalog_cache::cache_key(&[b"anthropic", url.as_bytes(), api_key.as_bytes()]);
     if let Some((cached, freshness)) =
         super::catalog_cache::load::<Vec<super::anthropic_catalog::Model>>(url, &key)
     {
         if freshness == super::catalog_cache::CacheFreshness::Stale {
-            let api_key = credentials.api_key().to_owned();
+            let api_key = api_key.to_owned();
             tokio::spawn(async move {
                 if let Ok(models) = super::anthropic_catalog::discover(url, &api_key).await {
                     super::catalog_cache::store(url, &key, &models);
@@ -2873,7 +3148,7 @@ async fn discover_anthropic(
         }
         return cached;
     }
-    match super::anthropic_catalog::discover(url, credentials.api_key()).await {
+    match super::anthropic_catalog::discover(url, api_key).await {
         Ok(models) => {
             super::catalog_cache::store(url, &key, &models);
             models
@@ -3084,17 +3359,17 @@ async fn discover_gemini(
     let Ok(Some(credentials)) = super::gemini_auth::credentials(storage) else {
         return Vec::new();
     };
+    discover_gemini_with_key(credentials.api_key()).await
+}
+
+async fn discover_gemini_with_key(api_key: &str) -> Vec<super::gemini_catalog::Model> {
     let url = super::gemini_catalog::MODELS_URL;
-    let key = super::catalog_cache::cache_key(&[
-        b"gemini",
-        url.as_bytes(),
-        credentials.api_key().as_bytes(),
-    ]);
+    let key = super::catalog_cache::cache_key(&[b"gemini", url.as_bytes(), api_key.as_bytes()]);
     if let Some((cached, freshness)) =
         super::catalog_cache::load::<Vec<super::gemini_catalog::Model>>(url, &key)
     {
         if freshness == super::catalog_cache::CacheFreshness::Stale {
-            let api_key = credentials.api_key().to_owned();
+            let api_key = api_key.to_owned();
             tokio::spawn(async move {
                 if let Ok(models) = super::gemini_catalog::discover(url, &api_key).await {
                     super::catalog_cache::store(url, &key, &models);
@@ -3103,7 +3378,7 @@ async fn discover_gemini(
         }
         return cached;
     }
-    match super::gemini_catalog::discover(url, credentials.api_key()).await {
+    match super::gemini_catalog::discover(url, api_key).await {
         Ok(models) => {
             super::catalog_cache::store(url, &key, &models);
             models
@@ -3168,13 +3443,7 @@ async fn fetch_model_ids_with_provenance(url: &str) -> Result<(DiscoveredModels,
 }
 
 async fn fetch_model_ids_live(url: &str) -> Result<DiscoveredModels, String> {
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| "could not build model catalog client".to_string())?;
+    let client = shared_openrouter_discovery_client()?;
     let response = client
         .get(url)
         .send()
@@ -3197,38 +3466,7 @@ async fn read_model_catalog(response: reqwest::Response) -> Result<DiscoveredMod
         }
         body.extend_from_slice(&chunk);
     }
-    let value: Value =
-        serde_json::from_slice(&body).map_err(|_| "model catalog is not valid JSON".to_string())?;
-    parse_discovered_models(&value)
-}
-
-fn parse_discovered_models(value: &Value) -> Result<DiscoveredModels, String> {
-    let entries = value
-        .get("data")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "model catalog omitted data".to_string())?;
-    if entries.len() > MAX_MODELS {
-        return Err("model catalog has too many entries".into());
-    }
-    let models: Vec<String> = entries
-        .iter()
-        .filter_map(|entry| entry.get("id").and_then(Value::as_str))
-        .filter(|id| valid_model_id(id))
-        .map(str::to_string)
-        .collect();
-    let context_windows = entries
-        .iter()
-        .filter_map(|entry| {
-            let id = entry.get("id")?.as_str()?;
-            let window = entry.get("context_length")?.as_u64()?;
-            (valid_model_id(id) && window > 0).then(|| (id.to_string(), window))
-        })
-        .collect();
-    Ok(DiscoveredModels {
-        models,
-        context_windows,
-        ..Default::default()
-    })
+    parse_discovered_models_bytes(&body)
 }
 
 #[cfg(test)]
@@ -3596,9 +3834,29 @@ mod tests {
         assert_eq!(reopened.reasoning_effort, Some(None));
     }
 
+    fn parse_discovered_models(
+        value: &serde_json::Value,
+    ) -> Result<super::DiscoveredModels, String> {
+        let bytes = serde_json::to_vec(value).unwrap();
+        super::parse_discovered_models_bytes(&bytes)
+    }
+
+    fn parse_context_window(value: &serde_json::Value, model: &str) -> Option<u64> {
+        let bytes = serde_json::to_vec(value).unwrap();
+        let payload: super::OpenRouterCatalogPayload = serde_json::from_slice(&bytes).ok()?;
+        let Some(super::OpenRouterDataField::Entries(entries)) = payload.data else {
+            return None;
+        };
+        entries.iter().find_map(|entry| {
+            (entry.id_str() == Some(model))
+                .then(|| entry.context_window())
+                .flatten()
+        })
+    }
+
     #[test]
     fn model_switch_catalog_retains_only_reported_positive_windows() {
-        let catalog = super::parse_discovered_models(&serde_json::json!({"data": [
+        let catalog = parse_discovered_models(&serde_json::json!({"data": [
             {"id": "known", "context_length": 200000},
             {"id": "unknown"}, {"id": "zero", "context_length": 0},
             {"id": "bad model", "context_length": 100}
@@ -3640,8 +3898,7 @@ mod tests {
         SelectableSession, SessionSelection, SpeakeasyKitAdapter, SpeakeasyProvider,
         apply_model_system_prompt, apply_openrouter_reasoning_effort, catalog_models_url,
         expose_background_call_ids, gram_chat_id, models_url, needs_openai_system_prompt_addendum,
-        openai_models, openrouter_config_from_env, parse_context_window, rewrite_openrouter_media,
-        stamp_context_window,
+        openai_models, openrouter_config_from_env, rewrite_openrouter_media, stamp_context_window,
     };
 
     #[test]
@@ -4798,7 +5055,7 @@ mod tests {
         let entries: Vec<_> = (0..2_501)
             .map(|i| json!({"id": format!("provider/model-{i}"), "context_length": 128_000}))
             .collect();
-        let catalog = super::parse_discovered_models(&json!({"data": entries})).unwrap();
+        let catalog = parse_discovered_models(&json!({"data": entries})).unwrap();
         assert_eq!(catalog.models.len(), 2_501);
         assert_eq!(catalog.models.last().unwrap(), "provider/model-2500");
         assert_eq!(catalog.context_windows["provider/model-2500"], 128_000);

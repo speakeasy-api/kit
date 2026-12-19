@@ -234,16 +234,25 @@ pub struct Session {
     cached: Mutex<Option<Cached>>,
 }
 
+fn shared_workload_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(TIMEOUT)
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+        .map_err(|_| "could not create workload HTTP client".to_owned())?;
+    Ok(CLIENT.get_or_init(|| built).clone())
+}
+
 impl Session {
     pub fn new(config: Config) -> Result<Self, String> {
         config.validate()?;
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .timeout(TIMEOUT)
-            .connect_timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| "could not create workload HTTP client")?;
+        let client = shared_workload_http_client()?;
         Ok(Self {
             config,
             client,

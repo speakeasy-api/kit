@@ -272,14 +272,19 @@ impl reqwest::dns::Resolve for PolicyDnsResolver {
 }
 
 pub(super) fn default_oauth_http_client() -> Result<reqwest::Client, AuthError> {
-    reqwest::Client::builder()
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let built = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(OAUTH_CONNECT_TIMEOUT)
         .timeout(OAUTH_REQUEST_TIMEOUT)
         .dns_resolver(Arc::new(PolicyDnsResolver))
         .build()
-        .map_err(|error| AuthError::Http(format!("failed to build OAuth HTTP client: {error}")))
+        .map_err(|error| AuthError::Http(format!("failed to build OAuth HTTP client: {error}")))?;
+    Ok(CLIENT.get_or_init(|| built).clone())
 }
 
 pub(super) fn build_manager(
