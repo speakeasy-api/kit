@@ -610,6 +610,9 @@ pub struct RecoveryReport {
     pub blocked: Option<io::Error>,
     // Native ownership failures are never storage-fallback permission.
     lease_blocked: bool,
+    // Terminal exclusive-create conflict discarded during recovery so unrelated
+    // queued operations are not permanently wedged behind a lost create race.
+    discarded_conflict: Option<io::Error>,
 }
 pub struct Lease {
     inner: Arc<LeaseCaller>,
@@ -1705,8 +1708,12 @@ impl Fs {
         action: Action,
         lease: Option<PendingLease>,
     ) -> io::Result<()> {
+        let before_len = s.pending.len();
         s.pending.push_back(Pending { action, lease });
         let r = self.recover_locked(s);
+        if let Some(e) = r.discarded_conflict {
+            return Err(e);
+        }
         match r.blocked {
             Some(e) if (self.service.best_effort && r.lease_blocked) || !self.bufferable(&e) => {
                 // An unpublished temporary image can be abandoned safely. An
@@ -1721,7 +1728,10 @@ impl Fs {
                                 | Action::Unlink { stage: 1, .. }
                         )
                     });
-                if !published && let Some(p) = s.pending.pop_back() {
+                if !published
+                    && s.pending.len() > before_len
+                    && let Some(p) = s.pending.pop_back()
+                {
                     self.abandon(&p.action);
                 }
                 if published { Ok(()) } else { Err(e) }
@@ -1738,6 +1748,7 @@ impl Fs {
                     remaining_operations: usize::MAX,
                     blocked: Some(e),
                     lease_blocked: false,
+                    discarded_conflict: None,
                 };
             }
         };
@@ -1760,6 +1771,7 @@ impl Fs {
                 remaining_operations: 0,
                 blocked: None,
                 lease_blocked: false,
+                discarded_conflict: None,
             };
         }
         // Fence before any attempted work, including failed replay/rebase and
@@ -1771,6 +1783,7 @@ impl Fs {
                 remaining_operations: usize::MAX,
                 blocked: Some(io::Error::other(DroppedScope)),
                 lease_blocked: false,
+                discarded_conflict: None,
             };
         }
         let mut report = self.recover_locked(&mut s);
@@ -1780,10 +1793,30 @@ impl Fs {
         Self::prune(&mut s);
         report
     }
+    fn discard_create_conflict(&self, s: &mut State, lost_path: &Path) {
+        for object in s.objects.iter().filter_map(|w| w.upgrade()) {
+            if let Ok(mut object) = lock(&object)
+                && object.path.as_deref() == Some(lost_path)
+            {
+                object.path = None;
+            }
+        }
+        s.entries.retain(|entry| entry.path != lost_path);
+        let mut remaining = VecDeque::with_capacity(s.pending.len());
+        while let Some(pending) = s.pending.pop_front() {
+            if pending.action.touches(lost_path) {
+                self.abandon(&pending.action);
+            } else {
+                remaining.push_back(pending);
+            }
+        }
+        s.pending = remaining;
+    }
     fn recover_locked(&self, s: &mut State) -> RecoveryReport {
         let mut completed = 0;
         let mut blocked = None;
         let mut lease_blocked = false;
+        let mut discarded_conflict = None;
         for _ in 0..64 {
             let Some(p) = s.pending.front_mut() else {
                 break;
@@ -1812,6 +1845,27 @@ impl Fs {
                     completed += 1;
                 }
                 Err(e) => {
+                    if !lease_blocked
+                        && e.kind() == io::ErrorKind::AlreadyExists
+                        && let Some(Pending {
+                            action:
+                                Action::Put {
+                                    path,
+                                    create_new: true,
+                                    stage: 2,
+                                    ..
+                                },
+                            ..
+                        }) = s.pending.front()
+                    {
+                        let lost_path = path.clone();
+                        if let Some(lost) = s.pending.pop_front() {
+                            self.abandon(&lost.action);
+                        }
+                        self.discard_create_conflict(s, &lost_path);
+                        discarded_conflict.get_or_insert(e);
+                        continue;
+                    }
                     blocked = Some(e);
                     break;
                 }
@@ -1822,6 +1876,7 @@ impl Fs {
             remaining_operations: s.pending.len(),
             blocked,
             lease_blocked,
+            discarded_conflict,
         }
     }
     fn replay(&self, a: &mut Action) -> io::Result<()> {

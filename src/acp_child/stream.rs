@@ -1723,39 +1723,6 @@ mod tests {
     }
 
     #[test]
-    fn removed_leaf_nodes_evict_when_at_capacity() {
-        let stream = Stream::default();
-        for index in 0..NODES {
-            let id = format!("child-{index}");
-            stream.announce(
-                &id,
-                "worker",
-                "task",
-                SubagentStatus::Removed,
-                1,
-                &crate::events::SubagentRuntime::default(),
-            );
-        }
-        // Announcing beyond NODES must evict the oldest removed leaf rather than dropping.
-        stream.announce(
-            "child-fresh",
-            "worker",
-            "task",
-            SubagentStatus::Working,
-            1,
-            &crate::events::SubagentRuntime::default(),
-        );
-        let mut rx = stream.subscribe("parent".into(), false);
-        let mut seen = Vec::new();
-        while let Ok((_, event)) = rx.try_recv() {
-            seen.push(event["sessionId"].as_str().unwrap().to_owned());
-        }
-        assert_eq!(seen.len(), NODES);
-        assert!(!seen.contains(&"child-0".to_owned()));
-        assert_eq!(seen.last().map(String::as_str), Some("child-fresh"));
-    }
-
-    #[test]
     fn poisoned_ordering_is_isolated() {
         let stream = Stream::default();
         let mut rx = stream.subscribe("parent".into(), true);

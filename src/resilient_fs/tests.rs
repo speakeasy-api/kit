@@ -3015,3 +3015,29 @@ fn append_durable_does_not_retry_when_rollback_fails() {
     assert!(file.append_durable(b"second\n").is_err());
     assert_eq!(fs.status().pending_operations, 0);
 }
+
+#[test]
+#[cfg(unix)]
+fn buffered_create_new_conflict_recovers_without_wedging_queue() {
+    let t = Fixture::new();
+    let target = t.path("artifact");
+    let unrelated = t.path("unrelated");
+
+    t.faults.arm(Point::Rename, libc::ENOSPC);
+    t.fs.create_new(&target, b"ours").unwrap();
+    assert_eq!(t.fs.status().pending_operations, 1);
+
+    // Storage recovers after another writer already installed `target`.
+    t.faults.clear();
+    native::write(&target, b"other writer").unwrap();
+
+    let report = t.fs.recover();
+    assert_eq!(report.remaining_operations, 0);
+    assert!(report.blocked.is_none());
+    assert_eq!(t.fs.status().pending_operations, 0);
+
+    // Winner survives intact and unrelated writes proceed normally.
+    t.fs.write(&unrelated, b"saved").unwrap();
+    assert_eq!(native::read(&target).unwrap(), b"other writer");
+    assert_eq!(native::read(&unrelated).unwrap(), b"saved");
+}
