@@ -31,6 +31,7 @@ use crate::events::{GenerationOutcome, HarnessVendor, RuntimeEvent, SubagentStat
 use crate::file_search::FileMatch;
 
 const MAX_TOOL_OUTPUT_LINES: usize = 5_000;
+pub(super) const MAX_TOOL_OUTPUT_ROWS: usize = 400;
 pub(super) const MAX_TOOL_IMAGES: usize = 32;
 const MAX_IMAGE_BASE64_BYTES: usize = 14 * 1024 * 1024;
 const MAX_IMAGE_SOURCE_BYTES: usize = 10 * 1024 * 1024;
@@ -617,8 +618,11 @@ pub struct ToolCall {
     pub timing_closed: bool,
     /// Runlet source shown inline while this compose call is running.
     pub script: String,
-    /// Raw tool output, kept whole but folded away until asked for.
+    /// Preview lines retained for inline display (capped at `MAX_TOOL_OUTPUT_ROWS`).
     pub output: Vec<String>,
+    /// Total observed tool output lines (capped at `MAX_TOOL_OUTPUT_LINES`) so folded
+    /// counts and overflow summaries stay exact without retaining undisplayable lines.
+    output_line_count: usize,
     /// Typed tool-result images sharing the user-image retention and decode budgets.
     pub images: Vec<UserImage>,
     /// User-facing summary supplied by an ACP title patch.
@@ -653,6 +657,10 @@ impl ToolCall {
             self.status,
             ToolCallStatus::Pending | ToolCallStatus::InProgress
         )
+    }
+
+    pub fn output_line_count(&self) -> usize {
+        self.output_line_count.max(self.output.len())
     }
 
     pub fn elapsed(&self) -> Option<u64> {
@@ -811,6 +819,24 @@ pub(super) struct CachedTranscriptBlock {
     pub prefix_rows: usize,
     pub prefix_lines: usize,
     pub prefix_syntax_budget: usize,
+    pub prefix_open_fence: Option<super::markdown::OpenFenceState>,
+    pub open_fence_start_row: Option<usize>,
+    /// Live end byte offset for an unclosed fence's frozen rows, resolved on
+    /// viewport materialization in O(1) per append and finalized once on close.
+    pub open_fence_end: Option<usize>,
+}
+
+impl CachedTranscriptBlock {
+    pub(super) fn resolved_code_hit(&self, row_index: usize) -> Option<CodeHit> {
+        let mut hit = self.rows.get(row_index)?.1.1.clone()?;
+        if let (Some(start), Some(end)) = (self.open_fence_start_row, self.open_fence_end)
+            && row_index >= start
+            && row_index < self.prefix_rows
+        {
+            hit.range.end = end;
+        }
+        Some(hit)
+    }
 }
 
 /// What the client is doing right now.
@@ -2582,6 +2608,7 @@ impl App {
                     timing_closed: false,
                     script: super::source::bounded_source(script.unwrap_or_default()),
                     output: Vec::new(),
+                    output_line_count: 0,
                     images: Vec::new(),
                     intent: None,
                     expanded,
@@ -2687,11 +2714,22 @@ impl App {
                 }
                 if let Some(output) = output {
                     if append_output {
-                        call.output.extend(output);
+                        call.output_line_count = call
+                            .output_line_count
+                            .saturating_add(output.len())
+                            .min(MAX_TOOL_OUTPUT_LINES);
+                        let room = MAX_TOOL_OUTPUT_ROWS.saturating_sub(call.output.len());
+                        if room > 0 {
+                            call.output.extend(output.into_iter().take(room));
+                        }
                     } else {
+                        call.output_line_count = output.len().min(MAX_TOOL_OUTPUT_LINES);
                         call.output = output;
+                        call.output.truncate(MAX_TOOL_OUTPUT_ROWS);
+                        if call.output.capacity() > MAX_TOOL_OUTPUT_ROWS {
+                            call.output.shrink_to_fit();
+                        }
                     }
-                    call.output.truncate(MAX_TOOL_OUTPUT_LINES);
                 }
                 call.backgrounded |= backgrounded;
                 if let Some(status) = status {
@@ -13325,6 +13363,61 @@ mod tests {
                 app.session_title()
                     .is_some_and(|title| title.ends_with(" next"))
             );
+        }
+
+        #[test]
+        fn tool_output_caps_retained_rows_while_preserving_observed_line_count() {
+            let mut app = app();
+            start(&mut app, "big", false, false);
+            app.apply(Update::ToolPatched {
+                id: "big".into(),
+                title: None,
+                kind: None,
+                status: None,
+                script: None,
+                output: Some((0..1_000).map(|i| format!("line-{i}")).collect()),
+                images: None,
+                append_output: false,
+                intent: None,
+                backgrounded: false,
+            });
+            assert_eq!(call(&app, "big").output.len(), MAX_TOOL_OUTPUT_ROWS);
+            assert_eq!(call(&app, "big").output[0], "line-0");
+            assert_eq!(
+                call(&app, "big").output[MAX_TOOL_OUTPUT_ROWS - 1],
+                format!("line-{}", MAX_TOOL_OUTPUT_ROWS - 1)
+            );
+            assert_eq!(call(&app, "big").output_line_count(), 1_000);
+
+            app.apply(Update::ToolPatched {
+                id: "big".into(),
+                title: None,
+                kind: None,
+                status: None,
+                script: None,
+                output: Some((0..4_500).map(|i| format!("more-{i}")).collect()),
+                images: None,
+                append_output: true,
+                intent: None,
+                backgrounded: false,
+            });
+            assert_eq!(call(&app, "big").output.len(), MAX_TOOL_OUTPUT_ROWS);
+            assert_eq!(call(&app, "big").output_line_count(), MAX_TOOL_OUTPUT_LINES);
+
+            app.apply(Update::ToolPatched {
+                id: "big".into(),
+                title: None,
+                kind: None,
+                status: None,
+                script: None,
+                output: Some(vec!["short".into()]),
+                images: None,
+                append_output: false,
+                intent: None,
+                backgrounded: false,
+            });
+            assert_eq!(call(&app, "big").output, ["short"]);
+            assert_eq!(call(&app, "big").output_line_count(), 1);
         }
     }
 }

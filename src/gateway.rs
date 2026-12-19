@@ -327,6 +327,9 @@ struct Entry {
     // Closed when the actor task releases its completion sender. Normal return
     // follows child cleanup; unwind relies on Child's kill-on-drop instead.
     stopped: watch::Receiver<()>,
+    // Bumped whenever the actor queues output, replaces/retires an attachment,
+    // or closes, waking attached HTTP adapters without busy polling.
+    activity: watch::Receiver<u64>,
 }
 #[derive(Debug)]
 struct ChildWrite {
@@ -760,6 +763,7 @@ struct Actor {
     journal: VecDeque<(Value, usize)>,
     journal_bytes: usize,
     replay_complete: bool,
+    activity: watch::Sender<u64>,
 }
 fn spawn(root: &Path, id: &str, restore: bool, force: bool) -> io::Result<Entry> {
     let mut command = tokio::process::Command::new(std::env::current_exe()?);
@@ -779,6 +783,7 @@ fn spawn(root: &Path, id: &str, restore: bool, force: bool) -> io::Result<Entry>
         }
     }
     let child = command.spawn()?;
+    let (activity_tx, activity) = watch::channel(0u64);
     let actor = Actor {
         id: id.to_owned(),
         root: root.to_owned(),
@@ -797,6 +802,7 @@ fn spawn(root: &Path, id: &str, restore: bool, force: bool) -> io::Result<Entry>
         journal: VecDeque::new(),
         journal_bytes: 0,
         replay_complete: true,
+        activity: activity_tx,
     };
     let (sender, receiver) = mpsc::channel(32);
     let (completion, stopped) = watch::channel(());
@@ -808,6 +814,7 @@ fn spawn(root: &Path, id: &str, restore: bool, force: bool) -> io::Result<Entry>
         root: root.to_owned(),
         sender,
         stopped,
+        activity,
     })
 }
 impl Actor {
@@ -916,6 +923,11 @@ impl Actor {
         // stdout concurrently with waiting: final notifications must not fill a
         // pipe and prevent the child from exiting. Hard kill is a bounded fallback.
         writer.shutdown().await;
+        if !self.closed {
+            // Unexpected child exit makes subsequent polls return `unavailable`
+            // immediately during cleanup; wake idle HTTP connections now.
+            self.notify_activity();
+        }
         let mut stopping = false;
         let cleaned = {
             let cleanup = tokio::time::timeout(Duration::from_secs(10), async {
@@ -962,6 +974,10 @@ impl Actor {
             let _ = child.wait().await;
         }
         if self.closed && !stopping && self.attachment.is_some() {
+            // Terminal close output becomes deliverable only after child cleanup
+            // completes; wake any HTTP connection that polled an empty batch during
+            // teardown.
+            self.notify_activity();
             // Child cleanup precedes delivery of the close response. Keep only
             // bounded response history for one lease, even if the client vanished.
             let drain = async {
@@ -979,18 +995,22 @@ impl Actor {
             let _ = tokio::time::timeout(LEASE, drain).await;
         }
     }
+    fn notify_activity(&self) {
+        self.activity.send_modify(|seq| *seq = seq.wrapping_add(1));
+    }
     fn emit(&mut self, message: Value) {
         let bytes = json_byte_len(&message);
         self.emit_sized(message, bytes);
     }
     fn emit_sized(&mut self, message: Value, bytes: usize) {
-        if let Some(attachment) = &mut self.attachment
-            && !attachment.push_sized(message, bytes)
-        {
-            let retired = self.attachment.take().map(|attachment| attachment.id);
-            if let Some(id) = retired {
-                self.mark_withdrawals(&id);
+        if let Some(attachment) = &mut self.attachment {
+            if !attachment.push_sized(message, bytes) {
+                let retired = self.attachment.take().map(|attachment| attachment.id);
+                if let Some(id) = retired {
+                    self.mark_withdrawals(&id);
+                }
             }
+            self.notify_activity();
         }
     }
     #[cfg(test)]
@@ -1050,6 +1070,7 @@ impl Actor {
         {
             if pending.method == "session/close" {
                 self.closed = true;
+                self.notify_activity();
             }
             if pending.method == "initialize"
                 && let Some(capabilities) =
@@ -1379,16 +1400,22 @@ impl Actor {
             };
             // No fallible work after the ownership commit. The previous controller
             // survives every replay/snapshot preparation failure.
-            if let Some(previous) = self.attachment.take() {
+            let replaced = self.attachment.take();
+            if let Some(previous) = replaced {
                 self.mark_withdrawals(&previous.id);
                 self.flush_withdrawals(writes);
+                self.notify_activity();
             }
             self.committed_owner = Some(CommittedOwner {
                 id: id.clone(),
                 recovery_id,
                 recovery_attempt,
             });
+            let has_startup = !attachment.events.is_empty();
             self.attachment = Some(attachment);
+            if has_startup {
+                self.notify_activity();
+            }
             return Ok(object([
                 ("started", started.into()),
                 ("attachment", id.into()),
@@ -1433,6 +1460,7 @@ impl Actor {
                         attachment.bytes -= bytes;
                     }
                 }
+                let closed = self.closed && attachment.events.len() <= 128;
                 let events: Vec<_> = attachment
                     .events
                     .iter()
@@ -1442,10 +1470,7 @@ impl Actor {
                     })
                     .collect();
                 Ok(object([
-                    (
-                        "closed",
-                        (self.closed && attachment.events.len() <= 128).into(),
-                    ),
+                    ("closed", closed.into()),
                     ("events", events.into()),
                 ]))
             }
