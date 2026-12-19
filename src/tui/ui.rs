@@ -22,7 +22,8 @@ use super::{
     app::{
         AgentPart, AgentTreeRow, App, Block, CachedTranscriptBlock, CachedTranscriptImage,
         CachedTranscriptRow, CodeHit, ComposeView, EffortDialog, FilePickerDialog,
-        FilePickerStatus, ModelDialog, Phase, SessionRename, SessionSetup, ToolCall, UserMessage,
+        FilePickerStatus, ForkPointDialog, ForkPointFilter, ModelDialog, Phase, SessionRename,
+        SessionSetup, ToolCall, UserMessage,
     },
     command,
     image::{ImageRuntime, RESERVED_ROWS},
@@ -42,6 +43,7 @@ pub(super) fn native_links_obscured(app: &App) -> bool {
     app.model_switch.is_some()
         || app.file_picker.is_some()
         || app.session_dialog.is_some()
+        || app.fork_point_dialog.is_some()
         || app.model_dialog.is_some()
         || app.effort_dialog.is_some()
         || !app.command_completions().is_empty()
@@ -180,6 +182,8 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime) {
         );
     } else if app.session_dialog.is_some() {
         draw_session_dialog(frame, app);
+    } else if let Some(dialog) = &app.fork_point_dialog {
+        draw_fork_point_dialog(frame, app, dialog);
     } else if let Some(dialog) = &app.model_dialog {
         draw_model_dialog(frame, app, dialog);
     } else if let Some(dialog) = &app.effort_dialog {
@@ -583,6 +587,139 @@ fn visible_query_tail(query: &str, width: usize) -> &str {
         tail = &tail[index..];
     }
     tail
+}
+
+fn draw_fork_point_dialog(frame: &mut Frame<'_>, app: &App, dialog: &ForkPointDialog) {
+    let outer = frame.area();
+    let width = if outer.width > 20 {
+        outer.width.saturating_sub(4).min(88)
+    } else {
+        outer.width
+    };
+    let candidates = app.fork_point_candidates(dialog);
+    let list_len = candidates.len().max(1);
+    let height = outer
+        .height
+        .min((list_len as u16).saturating_add(4).min(23));
+    let area = Rect::new(
+        outer.x + outer.width.saturating_sub(width) / 2,
+        outer.y + outer.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let panel = Panel::bordered().title(" branch from earlier point ");
+    let inner = panel.inner(area);
+    let filter_rows = u16::from(inner.height > 1);
+    let footer_rows = u16::from(inner.height > filter_rows.saturating_add(1));
+    let [filter_bar, list, footer] = Layout::vertical([
+        Constraint::Length(filter_rows),
+        Constraint::Min(0),
+        Constraint::Length(footer_rows),
+    ])
+    .areas(inner);
+
+    let mode_label = match dialog.filter {
+        ForkPointFilter::Prompts => "prompts",
+        ForkPointFilter::All => "all points",
+    };
+    let filter_line = if dialog.query.is_empty() {
+        Line::from(vec![
+            Span::styled("  view: ", theme::dim()),
+            Span::styled(mode_label, theme::accent()),
+            Span::styled("  ·  type to filter", theme::faint()),
+        ])
+    } else {
+        Line::from(vec![
+            Span::styled("  view: ", theme::dim()),
+            Span::styled(mode_label, theme::accent()),
+            Span::styled("  ·  filter: ", theme::dim()),
+            Span::styled(
+                truncate_to_width(
+                    &dialog.query,
+                    (filter_bar.width as usize).saturating_sub(26).max(4),
+                ),
+                theme::text(),
+            ),
+        ])
+    };
+
+    let visible = list.height as usize;
+    let max_width = list.width as usize;
+    let viewport = model_dialog_viewport(candidates.len(), dialog.selected, visible);
+    let lines = if candidates.is_empty() {
+        vec![Line::from(Span::styled(
+            "  no matching branch points",
+            theme::dim(),
+        ))]
+    } else {
+        candidates[viewport.clone()]
+            .iter()
+            .enumerate()
+            .map(|(offset, candidate)| {
+                let is_selected = dialog
+                    .selected_cursor_id
+                    .as_deref()
+                    .is_some_and(|id| id == candidate.cursor_id)
+                    && viewport.start + offset == dialog.selected;
+                let cursor = if is_selected { "› " } else { "  " };
+                let role_padded = format!("{:<6}", candidate.role);
+                let lead = format!("{cursor}{} {role_padded} ", candidate.glyph);
+                let lead_width = UnicodeWidthStr::width(lead.as_str());
+                let preview = truncate_to_width(
+                    &candidate.preview,
+                    max_width.saturating_sub(lead_width).max(4),
+                );
+                let glyph_style = if is_selected {
+                    theme::accent()
+                } else if candidate.is_failed_tool {
+                    Style::default().fg(theme::error_color())
+                } else if candidate.role == "prompt" {
+                    theme::accent()
+                } else {
+                    theme::dim()
+                };
+                let text_style = if is_selected {
+                    theme::accent()
+                } else {
+                    theme::text()
+                };
+                Line::from(vec![
+                    Span::styled(cursor, text_style),
+                    Span::styled(format!("{} ", candidate.glyph), glyph_style),
+                    Span::styled(format!("{role_padded} "), theme::dim()),
+                    Span::styled(preview, text_style),
+                ])
+            })
+            .collect()
+    };
+
+    let footer_candidates: &[&str] = &[
+        "↑/↓ select · enter branch · tab prompts/all · type filter · esc close",
+        "↑/↓ · ↵ branch · tab filter · esc close",
+        "↵ branch · tab · esc",
+    ];
+    let footer_width = footer.width as usize;
+    let footer_text = footer_candidates
+        .iter()
+        .copied()
+        .find(|text| UnicodeWidthStr::width(*text) + 2 <= footer_width)
+        .unwrap_or(footer_candidates[footer_candidates.len() - 1]);
+
+    frame.render_widget(Clear, area);
+    frame.render_widget(panel, area);
+    if filter_rows > 0 {
+        frame.render_widget(Paragraph::new(filter_line), filter_bar);
+    }
+    frame.render_widget(Paragraph::new(lines), list);
+    if footer_rows > 0 {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                truncate_to_width(&format!("  {footer_text}"), footer_width),
+                theme::faint(),
+            ))),
+            footer,
+        );
+    }
 }
 
 fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
@@ -3012,7 +3149,8 @@ fn dock_agents_row(app: &App, narrow: bool) -> bool {
 const MAX_DOCK_ROWS: usize = 4;
 
 fn dock_entry_count(app: &App, narrow: bool) -> usize {
-    app.background_calls().len()
+    usize::from(app.pending_fork_checkout.is_some())
+        + app.background_calls().len()
         + usize::from(dock_agents_row(app, narrow))
         + app.pending_prompts.len()
 }
@@ -3034,6 +3172,41 @@ fn draw_dock(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool) {
     }
     let width = area.width as usize;
     let mut entries: Vec<(Line<'static>, bool)> = Vec::new();
+    if let Some(pending) = &app.pending_fork_checkout {
+        if pending.revoked {
+            let hint = "esc restore draft ";
+            let right = vec![Span::styled(hint, theme::faint())];
+            let left = vec![
+                Span::styled(" ↳ ", Style::default().fg(theme::warn_color())),
+                Span::styled(
+                    "branch point unavailable",
+                    Style::default().fg(theme::warn_color()),
+                ),
+            ];
+            entries.push((spread(left, right, width), true));
+        } else {
+            let hint = if width >= 54 {
+                "enter fork & send · esc cancel "
+            } else {
+                "↵ send · esc cancel "
+            };
+            let right = vec![Span::styled(hint, theme::faint())];
+            let right_width = Line::from(right.clone()).width();
+            let prefix = " ↳ branch before ";
+            let room = width
+                .saturating_sub(UnicodeWidthStr::width(prefix) + right_width + 4)
+                .max(6);
+            let left = vec![
+                Span::styled(" ↳ ", theme::accent()),
+                Span::styled("branch before ", theme::dim()),
+                Span::styled(
+                    format!("\"{}\"", truncate_to_width(&pending.anchor_preview, room)),
+                    theme::bold(theme::text_color()),
+                ),
+            ];
+            entries.push((spread(left, right, width), true));
+        }
+    }
     for call in app.background_calls() {
         let focused = app.focus_call().is_some_and(|focus| focus.id == call.id);
         let mut right = vec![Span::styled(timing_label(call.elapsed()), theme::dim())];
@@ -3257,6 +3430,17 @@ fn draw_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptViewport {
         Line::from(Span::styled(" steer ", theme::accent()))
     } else if app.phase == Phase::Working && app.can_queue {
         Line::from(Span::styled(" queue ", theme::accent()))
+    } else if app.phase == Phase::Idle
+        && let Some(pending) = &app.pending_fork_checkout
+    {
+        if pending.revoked {
+            Line::from(Span::styled(
+                " branch unavailable ",
+                Style::default().fg(theme::warn_color()),
+            ))
+        } else {
+            Line::from(Span::styled(" branch prompt ", theme::accent()))
+        }
     } else if app.phase == Phase::Idle {
         Line::from(Span::styled(" message ", theme::faint()))
     } else {
@@ -5492,6 +5676,81 @@ mod tests {
         let compact = render(&mut app, 80, 24);
         assert!(compact.contains("/model"), "{compact}");
         assert!(compact.contains("Choose a model"), "{compact}");
+    }
+
+    #[test]
+    fn fork_point_dialog_and_provisional_banner_render_cleanly() {
+        let mut app = App::new(
+            PathBuf::from("/tmp"),
+            "openai".into(),
+            "gpt".into(),
+            "127.0.0.1:7331".into(),
+        );
+        app.can_fork = true;
+        app.apply(Update::UserMessage {
+            id: "u1".into(),
+            text: "design the parser".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::AgentMessage {
+            id: "a1".into(),
+            text: "here is the parser design".into(),
+            append: false,
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: Some(super::super::app::ForkCursorAnchor::BeforeUserMessage(
+                "u1".into(),
+            )),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-a1".into(),
+            anchor: Some(super::super::app::ForkCursorAnchor::AfterAgentMessage(
+                "a1".into(),
+            )),
+            forkable: Some(true),
+        });
+        app.fork_point_dialog = Some(super::super::app::ForkPointDialog {
+            filter: super::super::app::ForkPointFilter::All,
+            query: String::new(),
+            selected: 1,
+            selected_cursor_id: Some("cur-a1".into()),
+            parked_draft: None,
+        });
+        let dialog_frame = render(&mut app, 90, 24);
+        assert!(
+            dialog_frame.contains("branch from earlier point"),
+            "{dialog_frame}"
+        );
+        assert!(dialog_frame.contains("design the parser"), "{dialog_frame}");
+        assert!(
+            dialog_frame.contains("here is the parser design"),
+            "{dialog_frame}"
+        );
+        assert!(native_links_obscured(&app));
+
+        // Narrow terminal renders without panicking.
+        let _ = render(&mut app, 36, 12);
+
+        // Provisional checkout banner and composer title render cleanly.
+        app.fork_point_dialog = None;
+        app.pending_fork_checkout = Some(super::super::app::PendingForkCheckout {
+            cursor_id: "cur-u1".into(),
+            anchor_preview: "design the parser".into(),
+            initial_prompt: "design the parser".into(),
+            initial_attachments: Vec::new(),
+            parked_draft: String::new(),
+            parked_attachments: Vec::new(),
+            revoked: false,
+        });
+        app.paste("design the parser v2");
+        let banner_frame = render(&mut app, 90, 24);
+        assert!(banner_frame.contains("branch before"), "{banner_frame}");
+        assert!(banner_frame.contains("design the parser"), "{banner_frame}");
+        assert!(banner_frame.contains("branch prompt"), "{banner_frame}");
+        let _ = render(&mut app, 40, 12);
     }
 
     #[test]

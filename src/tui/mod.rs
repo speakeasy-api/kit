@@ -642,8 +642,12 @@ fn fork_request_with_replay(
     session_id: wire::SessionId,
     root: PathBuf,
     replay: bool,
+    cursor_id: Option<wire::CursorId>,
 ) -> wire::ForkSessionRequest {
-    let request = wire::ForkSessionRequest::new(session_id, root);
+    let mut request = wire::ForkSessionRequest::new(session_id, root);
+    if let Some(cursor_id) = cursor_id {
+        request = request.cursor_id(cursor_id);
+    }
     if replay {
         let mut meta = serde_json::Map::new();
         meta.insert("kit/fork/replay".into(), serde_json::Value::Bool(true));
@@ -1335,6 +1339,7 @@ async fn request_initial_session(
                     wire::SessionId::new(source_id.clone()),
                     root.to_path_buf(),
                     capabilities.replay,
+                    None,
                 ))
                 .block_task()
                 .await?;
@@ -3003,6 +3008,7 @@ async fn run_client(
                                 }
                                 Action::Fork {
                                     session_id: requested_target,
+                                    cursor_id,
                                     prompt: first_prompt,
                                     command_draft,
                                 } => {
@@ -3062,6 +3068,7 @@ async fn run_client(
                                         wire::SessionId::new(target_id.clone()),
                                         root.clone(),
                                         can_fork_replay,
+                                        cursor_id.map(wire::CursorId::new),
                                     );
                                     let forked = match connection
                                         .send_request(fork_request)
@@ -4292,6 +4299,7 @@ fn paste_blocked(app: &App) -> bool {
     app.model_switch.is_some()
         || app.model_dialog.is_some()
         || app.effort_dialog.is_some()
+        || app.fork_point_dialog.is_some()
         || (app.session_dialog.is_some() && !app.session_rename_active())
         || (app.queue_focused && !app.session_rename_active())
 }
@@ -4497,6 +4505,7 @@ fn media_attachment(root: &Path, value: &str) -> Option<Attachment> {
         kind,
         size: metadata.len(),
         temporary: None,
+        inline_data: None,
     })
 }
 
@@ -4504,13 +4513,21 @@ fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> 
     let mut total = 0_u64;
     let mut media = Vec::with_capacity(prompt.attachments.len());
     for attachment in &prompt.attachments {
-        let bytes = std::fs::read(&attachment.path)
-            .map_err(|error| format!("could not read {}: {error}", attachment.path.display()))?;
+        let bytes = if let Some(encoded) = &attachment.inline_data {
+            STANDARD
+                .decode(encoded)
+                .map_err(|error| format!("could not decode {}: {error}", attachment.placeholder))?
+        } else {
+            std::fs::read(&attachment.path)
+                .map_err(|error| format!("could not read {}: {error}", attachment.path.display()))?
+        };
         if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-            return Err(format!(
-                "{} exceeds the 10 MiB limit",
-                attachment.path.display()
-            ));
+            let label = if attachment.inline_data.is_some() {
+                attachment.placeholder.clone()
+            } else {
+                attachment.path.display().to_string()
+            };
+            return Err(format!("{label} exceeds the 10 MiB limit"));
         }
         total = total
             .checked_add(bytes.len() as u64)
@@ -4523,7 +4540,8 @@ fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> 
 
     let mut model_text = prompt.text.clone();
     for attachment in &prompt.attachments {
-        if !attachment.placeholder.is_empty()
+        if attachment.inline_data.is_none()
+            && !attachment.placeholder.is_empty()
             && let Ok(uri) = url::Url::from_file_path(&attachment.path)
         {
             model_text = model_text.replace(
@@ -4540,9 +4558,13 @@ fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> 
         let data = STANDARD.encode(bytes);
         blocks.push(match attachment.kind {
             AttachmentKind::Image => {
-                let uri = url::Url::from_file_path(&attachment.path)
-                    .ok()
-                    .map(|uri| uri.to_string());
+                let uri = if attachment.inline_data.is_none() {
+                    url::Url::from_file_path(&attachment.path)
+                        .ok()
+                        .map(|uri| uri.to_string())
+                } else {
+                    None
+                };
                 ContentBlock::Image(wire::ImageContent::new(data, attachment.mime_type).uri(uri))
             }
             AttachmentKind::Audio => {
@@ -5074,6 +5096,36 @@ fn translate(notification: UpdateSessionNotification) -> (String, Vec<Update>) {
             cost: usage.cost,
         }],
         SessionUpdate::StateUpdate(state) => vec![Update::State(state)],
+        SessionUpdate::CursorUpdate(cursor) => {
+            let anchor = cursor.anchor.map(|anchor| match anchor {
+                wire::CursorAnchor::UserMessage(anchor)
+                    if anchor.position == wire::CursorAnchorPosition::Before =>
+                {
+                    app::ForkCursorAnchor::BeforeUserMessage(anchor.message_id.to_string())
+                }
+                wire::CursorAnchor::AgentMessage(anchor)
+                    if anchor.position == wire::CursorAnchorPosition::After =>
+                {
+                    app::ForkCursorAnchor::AfterAgentMessage(anchor.message_id.to_string())
+                }
+                wire::CursorAnchor::ToolCall(anchor)
+                    if anchor.position == wire::CursorAnchorPosition::After =>
+                {
+                    app::ForkCursorAnchor::AfterToolCall(anchor.tool_call_id.to_string())
+                }
+                _ => app::ForkCursorAnchor::Other,
+            });
+            let forkable = match cursor.capabilities {
+                MaybeUndefined::Value(capabilities) => Some(capabilities.fork.is_some()),
+                MaybeUndefined::Null => Some(false),
+                MaybeUndefined::Undefined => None,
+            };
+            vec![Update::SessionCursor {
+                cursor_id: cursor.cursor_id.to_string(),
+                anchor,
+                forkable,
+            }]
+        }
         _ => Vec::new(),
     };
     (session_id, updates)
@@ -5174,24 +5226,56 @@ fn agent_part_of(content: ContentBlock) -> Option<AgentPart> {
     message_of(content).map(AgentPart::Text)
 }
 
+fn plain_image_labels(text: &str) -> Vec<(usize, String)> {
+    let mut labels = Vec::new();
+    for (line_index, line) in text.split('\n').enumerate() {
+        let mut search_from = 0;
+        while let Some(rel) = line[search_from..].find("[Image #") {
+            let start = search_from + rel;
+            let digits_start = start + "[Image #".len();
+            if let Some(offset) = line[digits_start..].find(']') {
+                let bracket_end = digits_start + offset;
+                let digits = &line[digits_start..bracket_end];
+                let followed_by_link = line.as_bytes().get(bracket_end + 1) == Some(&b'(');
+                if !followed_by_link
+                    && !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                {
+                    labels.push((line_index, format!("[Image #{digits}]")));
+                }
+            }
+            search_from = digits_start;
+        }
+    }
+    labels
+}
+
 fn user_message_of(blocks: Vec<ContentBlock>) -> (String, Vec<UserImage>) {
     let mut text = String::new();
     let mut images = Vec::new();
     let mut image_ordinal = 0;
     let mut separate_after_image = false;
     let mut available_image_links = Vec::new();
+    let mut available_plain_labels = Vec::new();
 
     for block in blocks {
         match block {
             ContentBlock::Image(image) => {
                 image_ordinal += 1;
                 let uri = image.uri.filter(|uri| safe_media_uri(uri));
-                let existing_line = uri.as_deref().and_then(|uri| {
-                    let index = available_image_links
+                let existing_line = if let Some(uri) = uri.as_deref() {
+                    available_image_links
                         .iter()
-                        .position(|(_, candidate)| candidate == uri)?;
-                    Some(available_image_links.remove(index).0)
-                });
+                        .position(|(_, candidate)| candidate == uri)
+                        .map(|index| available_image_links.remove(index).0)
+                } else {
+                    let expected = format!("[Image #{image_ordinal}]");
+                    available_plain_labels
+                        .iter()
+                        .position(|(_, label)| *label == expected)
+                        .or_else(|| (!available_plain_labels.is_empty()).then_some(0))
+                        .map(|index| available_plain_labels.remove(index).0)
+                };
                 let line =
                     existing_line.unwrap_or_else(|| {
                         if !text.is_empty() && !text.ends_with('\n') {
@@ -5228,6 +5312,11 @@ fn user_message_of(blocks: Vec<ContentBlock>) -> (String, Vec<UserImage>) {
                     markdown::image_label_links(&content)
                         .into_iter()
                         .map(|(line, uri)| (first_line + line, uri)),
+                );
+                available_plain_labels.extend(
+                    plain_image_labels(&content)
+                        .into_iter()
+                        .map(|(line, label)| (first_line + line, label)),
                 );
                 text.push_str(&content);
                 if !content.is_empty() {
@@ -10428,5 +10517,99 @@ mod scheduler_event_tests {
         ));
         assert!(frames.urgent());
         assert!(frames.ready(now));
+    }
+
+    #[test]
+    fn translate_cursor_update_preserves_acp_patch_semantics() {
+        let session = wire::SessionId::new("s-1");
+        let announced = wire::UpdateSessionNotification::new(
+            session.clone(),
+            SessionUpdate::CursorUpdate(
+                wire::CursorUpdate::new(wire::CursorId::new("cur-1"))
+                    .anchor(wire::CursorAnchor::UserMessage(
+                        wire::CursorMessageAnchor::new(
+                            wire::MessageId::new("u-1"),
+                            wire::CursorAnchorPosition::Before,
+                        ),
+                    ))
+                    .capabilities(
+                        wire::CursorCapabilities::new().fork(wire::CursorForkCapabilities::new()),
+                    ),
+            ),
+        );
+        let (sid, updates) = translate(announced);
+        assert_eq!(sid, "s-1");
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SessionCursor {
+                cursor_id,
+                anchor: Some(app::ForkCursorAnchor::BeforeUserMessage(id)),
+                forkable: Some(true),
+            }] if cursor_id == "cur-1" && id == "u-1"
+        ));
+
+        let revoked = wire::UpdateSessionNotification::new(
+            session.clone(),
+            SessionUpdate::CursorUpdate(
+                wire::CursorUpdate::new(wire::CursorId::new("cur-1"))
+                    .capabilities(wire::CursorCapabilities::new()),
+            ),
+        );
+        let (_, updates) = translate(revoked);
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SessionCursor {
+                cursor_id,
+                anchor: None,
+                forkable: Some(false),
+            }] if cursor_id == "cur-1"
+        ));
+
+        let undefined_caps = wire::UpdateSessionNotification::new(
+            session,
+            SessionUpdate::CursorUpdate(wire::CursorUpdate::new(wire::CursorId::new("cur-1"))),
+        );
+        let (_, updates) = translate(undefined_caps);
+        assert!(matches!(
+            updates.as_slice(),
+            [Update::SessionCursor {
+                cursor_id,
+                anchor: None,
+                forkable: None,
+            }] if cursor_id == "cur-1"
+        ));
+
+        let req = fork_request_with_replay(
+            wire::SessionId::new("s-1"),
+            PathBuf::from("/tmp/workspace"),
+            true,
+            Some(wire::CursorId::new("cur-1")),
+        );
+        assert_eq!(req.cursor_id, Some(wire::CursorId::new("cur-1")));
+        assert_eq!(
+            req.meta.as_ref().and_then(|m| m.get("kit/fork/replay")),
+            Some(&Value::Bool(true))
+        );
+
+        let inline_prompt = SubmittedPrompt {
+            text: "Describe [Image #1]".into(),
+            attachments: vec![app::Attachment {
+                path: PathBuf::new(),
+                placeholder: "[Image #1]".into(),
+                mime_type: "image/png",
+                kind: app::AttachmentKind::Image,
+                size: 8,
+                temporary: None,
+                inline_data: Some(STANDARD.encode(b"\x89PNG\r\n\x1a\n")),
+            }],
+        };
+        let blocks = prompt_blocks(&inline_prompt).expect("inline image blocks");
+        assert_eq!(blocks.len(), 2);
+        assert!(matches!(blocks[1], ContentBlock::Image(_)));
+        // Round-trip through user_message_of preserves the single placeholder without duplication.
+        let (replayed_text, replayed_images) = user_message_of(blocks);
+        assert_eq!(replayed_text, inline_prompt.text);
+        assert_eq!(replayed_images.len(), 1);
+        assert_eq!(replayed_images[0].line, 0);
     }
 }

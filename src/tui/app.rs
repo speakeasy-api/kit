@@ -144,6 +144,12 @@ pub enum Update {
         id: String,
         parent: Option<String>,
     },
+    /// ACP session cursor announcement or capability patch.
+    SessionCursor {
+        cursor_id: String,
+        anchor: Option<ForkCursorAnchor>,
+        forkable: Option<bool>,
+    },
     /// Agent-advertised slash commands for one session.
     AvailableCommands {
         session_id: String,
@@ -278,6 +284,58 @@ pub enum SessionRename {
     Saving,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ForkCursorAnchor {
+    BeforeUserMessage(String),
+    AfterAgentMessage(String),
+    AfterToolCall(String),
+    Other,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionCursor {
+    pub cursor_id: String,
+    pub anchor: ForkCursorAnchor,
+    pub forkable: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForkPointFilter {
+    Prompts,
+    All,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForkPointDialog {
+    pub filter: ForkPointFilter,
+    pub query: String,
+    pub selected: usize,
+    pub selected_cursor_id: Option<String>,
+    pub parked_draft: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ForkPointCandidate {
+    pub cursor_id: String,
+    pub anchor: ForkCursorAnchor,
+    pub role: &'static str,
+    pub glyph: &'static str,
+    pub preview: String,
+    pub search_text: String,
+    pub is_failed_tool: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct PendingForkCheckout {
+    pub cursor_id: String,
+    pub anchor_preview: String,
+    pub initial_prompt: String,
+    pub initial_attachments: Vec<Attachment>,
+    pub parked_draft: String,
+    pub parked_attachments: Vec<Attachment>,
+    pub revoked: bool,
+}
+
 pub struct FilePickerDialog {
     pub query_range: Range<usize>,
     pub revision: u64,
@@ -307,6 +365,7 @@ pub struct Attachment {
     pub kind: AttachmentKind,
     pub size: u64,
     pub(super) temporary: Option<Arc<TemporaryAttachment>>,
+    pub(super) inline_data: Option<String>,
 }
 
 impl PartialEq for Attachment {
@@ -316,6 +375,7 @@ impl PartialEq for Attachment {
             && self.mime_type == other.mime_type
             && self.kind == other.kind
             && self.size == other.size
+            && self.inline_data == other.inline_data
     }
 }
 
@@ -330,6 +390,7 @@ impl Attachment {
             mime_type: "image/png",
             kind: AttachmentKind::Image,
             size,
+            inline_data: None,
         }
     }
 }
@@ -490,6 +551,7 @@ pub enum Action {
     },
     Fork {
         session_id: Option<String>,
+        cursor_id: Option<String>,
         prompt: Option<SubmittedPrompt>,
         /// Full `/fork ...` command text so rejections that keep the original
         /// session active restore the fork intent instead of a plain prompt.
@@ -900,6 +962,10 @@ pub struct App {
     pub session_choices: Vec<crate::session::CatalogEntry>,
     pub(crate) session_choice_rows: Vec<SessionLineageRow>,
     pub session_dialog: Option<SessionDialog>,
+    pub fork_point_dialog: Option<ForkPointDialog>,
+    pub pending_fork_checkout: Option<PendingForkCheckout>,
+    session_cursors: Vec<SessionCursor>,
+    session_cursor_indices: HashMap<String, usize>,
     pub file_picker: Option<FilePickerDialog>,
     session_catalog_pending: bool,
     pub auth_methods: Vec<AuthMethodTerminal>,
@@ -1214,6 +1280,10 @@ impl App {
             session_choices: Vec::new(),
             session_choice_rows: Vec::new(),
             session_dialog: None,
+            fork_point_dialog: None,
+            pending_fork_checkout: None,
+            session_cursors: Vec::new(),
+            session_cursor_indices: HashMap::new(),
             file_picker: None,
             session_catalog_pending: false,
             auth_methods: Vec::new(),
@@ -1321,7 +1391,7 @@ impl App {
     }
 
     fn command_completion_prefix(&self) -> Option<&str> {
-        if self.queue_focused {
+        if self.queue_focused || self.pending_fork_checkout.is_some() {
             return None;
         }
         command::completion_prefix(self.editor.text(), self.editor.cursor())
@@ -2447,6 +2517,13 @@ impl App {
             Update::AgentThought { id, text, append } => {
                 self.apply_message(id, text, Vec::new(), append, MessageRole::Thought);
             }
+            Update::SessionCursor {
+                cursor_id,
+                anchor,
+                forkable,
+            } => {
+                self.apply_cursor_update(cursor_id, anchor, forkable);
+            }
             Update::ToolParent { id, parent } => {
                 if let Some(index) = self.call_index(&id)
                     && let Block::Tool(call) = &mut self.blocks[index]
@@ -3210,12 +3287,41 @@ impl App {
     }
 
     /// Resets the view for an authoritative forked session replay while
-    /// preserving recoverable rejected-submission drafts in `pending_prompts`.
+    /// preserving recoverable drafts (including any parked branch draft) and
+    /// active composer attachments referenced by the surviving draft.
     pub fn reset_for_fork(&mut self, session_id: String) {
-        let drafts: VecDeque<PendingPrompt> = self
+        let mut drafts: VecDeque<PendingPrompt> = self
             .pending_prompts
             .drain(..)
             .filter(|pending| pending.status.is_draft())
+            .collect();
+        if let Some(checkout) = self.pending_fork_checkout.take()
+            && (!checkout.parked_draft.trim().is_empty() || !checkout.parked_attachments.is_empty())
+        {
+            let mut suffix = 1usize;
+            let id = loop {
+                let candidate =
+                    super::wire::RequestId::from(format!("parked-branch-draft-{suffix}"));
+                if drafts.iter().all(|draft| draft.id != candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            drafts.push_back(PendingPrompt {
+                id,
+                prompt: SubmittedPrompt {
+                    text: checkout.parked_draft,
+                    attachments: checkout.parked_attachments,
+                },
+                delivery: None,
+                status: PendingPromptStatus::Draft,
+            });
+        }
+        let editor_text = self.editor.text().to_owned();
+        let composer_attachments: Vec<Attachment> = self
+            .attachments
+            .drain(..)
+            .filter(|attachment| editor_text.contains(&attachment.placeholder))
             .collect();
         self.begin_session(SessionPresentation::Conversation);
         self.finish_session_setup(session_id);
@@ -3223,6 +3329,11 @@ impl App {
         for draft in &drafts {
             self.reserve_attachment_numbers(&draft.prompt.attachments);
             self.retain_attachment_files(&draft.prompt.attachments);
+        }
+        if !composer_attachments.is_empty() {
+            self.reserve_attachment_numbers(&composer_attachments);
+            self.retain_attachment_files(&composer_attachments);
+            self.restore_attachments(composer_attachments);
         }
         self.next_attachment = self.next_attachment.max(self.submitted_attachment);
         self.pending_prompts = drafts;
@@ -3237,6 +3348,7 @@ impl App {
             .iter()
             .filter(|pending| pending.status.is_draft())
             .flat_map(|pending| pending.prompt.attachments.iter())
+            .chain(self.attachments.iter())
             .filter_map(attachment_number)
             .max();
         if let Some(number) = max_draft {
@@ -3256,6 +3368,10 @@ impl App {
         self.queue_handoff = false;
         self.session_catalog_pending = false;
         self.session_id = None;
+        self.fork_point_dialog = None;
+        self.pending_fork_checkout = None;
+        self.session_cursors.clear();
+        self.session_cursor_indices.clear();
         self.file_picker = None;
         self.available_commands.clear();
         self.command_completion_selected = 0;
@@ -3414,6 +3530,7 @@ impl App {
             kind,
             size,
             temporary: None,
+            inline_data: None,
         });
     }
 
@@ -3605,6 +3722,7 @@ impl App {
             || self.model_switch.is_some()
             || self.model_dialog.is_some()
             || self.effort_dialog.is_some()
+            || self.fork_point_dialog.is_some()
             || (self.session_dialog.is_some() && !self.session_rename_active())
             || (self.queue_focused && !self.session_rename_active())
         {
@@ -3632,7 +3750,7 @@ impl App {
             self.paste_child(text);
             return;
         }
-        if self.model_switch.is_some() {
+        if self.model_switch.is_some() || self.fork_point_dialog.is_some() {
             return;
         }
         // An explicit bracketed paste is not part of the unbracketed key-burst heuristic.
@@ -4062,6 +4180,7 @@ impl App {
                     self.session_dialog = None;
                     return Action::Fork {
                         session_id: Some(id),
+                        cursor_id: None,
                         prompt: None,
                         command_draft: None,
                     };
@@ -4077,12 +4196,646 @@ impl App {
                     if self.session_picker_fork_on_enter {
                         return Action::Fork {
                             session_id: Some(id),
+                            cursor_id: None,
                             prompt: None,
                             command_draft: None,
                         };
                     }
                     return Action::Resume(id);
                 }
+            }
+            _ => {}
+        }
+        Action::None
+    }
+
+    fn apply_cursor_update(
+        &mut self,
+        cursor_id: String,
+        anchor: Option<ForkCursorAnchor>,
+        forkable: Option<bool>,
+    ) {
+        if let Some(&index) = self.session_cursor_indices.get(&cursor_id) {
+            if let Some(entry) = self.session_cursors.get_mut(index)
+                && let Some(forkable) = forkable
+            {
+                entry.forkable = forkable;
+            }
+        } else if let Some(anchor) = anchor {
+            let index = self.session_cursors.len();
+            self.session_cursors.push(SessionCursor {
+                cursor_id: cursor_id.clone(),
+                anchor,
+                forkable: forkable.unwrap_or(false),
+            });
+            self.session_cursor_indices.insert(cursor_id.clone(), index);
+        }
+
+        if forkable == Some(false)
+            && self
+                .pending_fork_checkout
+                .as_ref()
+                .is_some_and(|pending| pending.cursor_id == cursor_id && !pending.revoked)
+        {
+            let unmodified = self.pending_fork_checkout.as_ref().is_some_and(|pending| {
+                self.editor.text() == pending.initial_prompt
+                    && self.attachments == pending.initial_attachments
+            });
+            if unmodified {
+                if let Some(pending) = self.pending_fork_checkout.take() {
+                    self.editor.clear();
+                    self.editor.insert_str(&pending.parked_draft);
+                    self.restore_attachments(pending.parked_attachments);
+                }
+                self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+                self.sync_command_completion();
+                self.toast("selected branch point is no longer available");
+            } else if let Some(pending) = self.pending_fork_checkout.as_mut() {
+                pending.revoked = true;
+                self.toast(
+                    "selected branch point is no longer available; press Esc to restore your draft",
+                );
+            }
+        }
+
+        if let Some(dialog) = self.fork_point_dialog.clone() {
+            let candidates = self.fork_point_candidates(&dialog);
+            if let Some(active) = self.fork_point_dialog.as_mut() {
+                if let Some(target_id) = active.selected_cursor_id.as_deref() {
+                    if let Some(new_index) = candidates
+                        .iter()
+                        .position(|candidate| candidate.cursor_id == target_id)
+                    {
+                        active.selected = new_index;
+                    } else {
+                        // Selected cursor itself disappeared; require an explicit new choice.
+                        active.selected_cursor_id = None;
+                        active.selected = active.selected.min(candidates.len().saturating_sub(1));
+                    }
+                } else {
+                    active.selected = active.selected.min(candidates.len().saturating_sub(1));
+                }
+            }
+        }
+    }
+
+    fn collapse_preview(text: &str) -> String {
+        let mut out = String::new();
+        for word in text.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+            if out.chars().count() >= 160 {
+                break;
+            }
+        }
+        out
+    }
+
+    fn resolve_fork_point_candidate(&self, cursor: &SessionCursor) -> Option<ForkPointCandidate> {
+        if !cursor.forkable {
+            return None;
+        }
+        match &cursor.anchor {
+            ForkCursorAnchor::BeforeUserMessage(id) => {
+                let &index = self.message_blocks.get(id)?;
+                let Block::User(user) = self.blocks.get(index)? else {
+                    return None;
+                };
+                let preview = Self::collapse_preview(&user.text);
+                let (preview, search_text) = if preview.is_empty() {
+                    let fallback = if user.images.is_empty() {
+                        "(empty prompt)".into()
+                    } else {
+                        format!(
+                            "[{} {}]",
+                            user.images.len(),
+                            if user.images.len() == 1 {
+                                "attachment"
+                            } else {
+                                "attachments"
+                            }
+                        )
+                    };
+                    (fallback.clone(), fallback)
+                } else {
+                    (preview, user.text.clone())
+                };
+                Some(ForkPointCandidate {
+                    cursor_id: cursor.cursor_id.clone(),
+                    anchor: cursor.anchor.clone(),
+                    role: "prompt",
+                    glyph: "›",
+                    preview,
+                    search_text,
+                    is_failed_tool: false,
+                })
+            }
+            ForkCursorAnchor::AfterAgentMessage(id) => {
+                let &index = self.message_blocks.get(id)?;
+                let (raw_preview, full_text) = match self.blocks.get(index)? {
+                    Block::Agent(text) => (Self::collapse_preview(text), text.clone()),
+                    Block::AgentParts(parts) => {
+                        let mut combined = String::new();
+                        for part in parts {
+                            if let AgentPart::Text(text) = part {
+                                if !combined.is_empty() {
+                                    combined.push(' ');
+                                }
+                                combined.push_str(text);
+                            }
+                        }
+                        let preview = Self::collapse_preview(&combined);
+                        if preview.is_empty()
+                            && parts.iter().any(|part| matches!(part, AgentPart::Image(_)))
+                        {
+                            ("[image]".into(), "[image]".into())
+                        } else {
+                            (preview, combined)
+                        }
+                    }
+                    _ => return None,
+                };
+                let (preview, search_text) = if raw_preview.is_empty() {
+                    ("(assistant reply)".into(), "(assistant reply)".into())
+                } else {
+                    (raw_preview, full_text)
+                };
+                Some(ForkPointCandidate {
+                    cursor_id: cursor.cursor_id.clone(),
+                    anchor: cursor.anchor.clone(),
+                    role: "reply",
+                    glyph: "·",
+                    preview,
+                    search_text,
+                    is_failed_tool: false,
+                })
+            }
+            ForkCursorAnchor::AfterToolCall(id) => {
+                let &index = self.tool_indices.get(id)?;
+                let Block::Tool(call) = self.blocks.get(index)? else {
+                    return None;
+                };
+                let failed = call.status == ToolCallStatus::Failed;
+                let title = call.display_title().to_string();
+                Some(ForkPointCandidate {
+                    cursor_id: cursor.cursor_id.clone(),
+                    anchor: cursor.anchor.clone(),
+                    role: "tool",
+                    glyph: if failed { "✗" } else { "✓" },
+                    preview: Self::collapse_preview(&title),
+                    search_text: title,
+                    is_failed_tool: failed,
+                })
+            }
+            ForkCursorAnchor::Other => None,
+        }
+    }
+
+    pub(super) fn fork_point_candidates(
+        &self,
+        dialog: &ForkPointDialog,
+    ) -> Vec<ForkPointCandidate> {
+        let query = dialog.query.trim().to_ascii_lowercase();
+        self.session_cursors
+            .iter()
+            .filter_map(|cursor| {
+                if dialog.filter == ForkPointFilter::Prompts
+                    && !matches!(cursor.anchor, ForkCursorAnchor::BeforeUserMessage(_))
+                {
+                    return None;
+                }
+                let candidate = self.resolve_fork_point_candidate(cursor)?;
+                if !query.is_empty()
+                    && !candidate.search_text.to_ascii_lowercase().contains(&query)
+                    && !candidate.role.contains(&query)
+                {
+                    return None;
+                }
+                Some(candidate)
+            })
+            .collect()
+    }
+
+    fn open_fork_point_dialog(&mut self, query: Option<&str>, parked_draft: Option<String>) {
+        let initial_query = query.map(str::trim).unwrap_or("").to_string();
+        let prompts_dialog = ForkPointDialog {
+            filter: ForkPointFilter::Prompts,
+            query: String::new(),
+            selected: 0,
+            selected_cursor_id: None,
+            parked_draft: None,
+        };
+        let all_dialog = ForkPointDialog {
+            filter: ForkPointFilter::All,
+            query: String::new(),
+            selected: 0,
+            selected_cursor_id: None,
+            parked_draft: None,
+        };
+        let has_prompts = !self.fork_point_candidates(&prompts_dialog).is_empty();
+        let has_any = has_prompts || !self.fork_point_candidates(&all_dialog).is_empty();
+        if !has_any {
+            if let Some(draft) = parked_draft
+                && self.editor.is_empty()
+            {
+                self.editor.insert_str(&draft);
+            }
+            self.toast("no earlier branch points are available in this session");
+            return;
+        }
+        let filter = if has_prompts {
+            ForkPointFilter::Prompts
+        } else {
+            ForkPointFilter::All
+        };
+        let mut dialog = ForkPointDialog {
+            filter,
+            query: initial_query,
+            selected: 0,
+            selected_cursor_id: None,
+            parked_draft,
+        };
+        let candidates = self.fork_point_candidates(&dialog);
+        dialog.selected = candidates.len().saturating_sub(1);
+        dialog.selected_cursor_id = candidates.get(dialog.selected).map(|c| c.cursor_id.clone());
+        self.file_picker = None;
+        self.fork_point_dialog = Some(dialog);
+    }
+
+    fn supported_image_mime(mime: &str) -> Option<&'static str> {
+        match mime {
+            "image/png" => Some("image/png"),
+            "image/jpeg" => Some("image/jpeg"),
+            "image/gif" => Some("image/gif"),
+            "image/webp" => Some("image/webp"),
+            _ => None,
+        }
+    }
+
+    fn line_byte_range(text: &str, target_line: usize) -> Option<(usize, usize)> {
+        let mut line_index = 0;
+        let mut start = 0;
+        for (idx, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                if line_index == target_line {
+                    return Some((start, idx));
+                }
+                line_index += 1;
+                start = idx + 1;
+            }
+        }
+        (line_index == target_line).then_some((start, text.len()))
+    }
+
+    fn claim_image_placeholder(
+        text: &mut String,
+        target_line: usize,
+        cached_uri: Option<&str>,
+        source_uri: Option<&str>,
+        claimed: &mut std::collections::HashSet<String>,
+        next_number: &mut usize,
+    ) -> String {
+        let find_link_with_uri = |haystack: &str, range: Range<usize>, uri: &str| {
+            let mut search_from = range.start;
+            while search_from < range.end
+                && let Some(rel) = haystack[search_from..range.end].find("[Image #")
+            {
+                let start = search_from + rel;
+                let digits_start = start + "[Image #".len();
+                if let Some(offset) = haystack[digits_start..range.end].find(']') {
+                    let bracket_end = digits_start + offset;
+                    let digits = &haystack[digits_start..bracket_end];
+                    if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                        let placeholder = format!("[Image #{digits}]");
+                        let after_bracket = bracket_end + 1;
+                        if !claimed.contains(&placeholder)
+                            && haystack.as_bytes().get(after_bracket) == Some(&b'(')
+                            && let Some(close_rel) =
+                                haystack[after_bracket + 1..range.end].find(')')
+                        {
+                            let uri_slice =
+                                &haystack[after_bracket + 1..after_bracket + 1 + close_rel];
+                            if uri_slice == uri {
+                                let link_end = after_bracket + 1 + close_rel + 1;
+                                return Some((start..link_end, placeholder));
+                            }
+                        }
+                    }
+                }
+                search_from = digits_start;
+            }
+            None
+        };
+
+        for uri in [cached_uri, source_uri].into_iter().flatten() {
+            // Prefer the image's exact transcript line, then fall back to exact URI match.
+            let found = Self::line_byte_range(text, target_line)
+                .and_then(|(s, e)| find_link_with_uri(text, s..e, uri))
+                .or_else(|| find_link_with_uri(text, 0..text.len(), uri));
+            if let Some((range, placeholder)) = found {
+                text.replace_range(range, &placeholder);
+                claimed.insert(placeholder.clone());
+                return placeholder;
+            }
+        }
+        // Match a plain `[Image #N]` (never a Markdown link) on the image's associated
+        // transcript line (covers both URI-less images and source URIs stripped by apply_message).
+        if let Some((line_start, line_end)) = Self::line_byte_range(text, target_line) {
+            let mut search_from = line_start;
+            while search_from < line_end
+                && let Some(rel) = text[search_from..line_end].find("[Image #")
+            {
+                let start = search_from + rel;
+                let digits_start = start + "[Image #".len();
+                if let Some(offset) = text[digits_start..line_end].find(']') {
+                    let bracket_end = digits_start + offset;
+                    let digits = &text[digits_start..bracket_end];
+                    let followed_by_link = text.as_bytes().get(bracket_end + 1) == Some(&b'(');
+                    if !followed_by_link
+                        && !digits.is_empty()
+                        && digits.bytes().all(|b| b.is_ascii_digit())
+                    {
+                        let placeholder = format!("[Image #{digits}]");
+                        if !claimed.contains(&placeholder) {
+                            claimed.insert(placeholder.clone());
+                            return placeholder;
+                        }
+                    }
+                }
+                search_from = digits_start;
+            }
+        }
+
+        // Could not resolve an existing associated label; allocate a fresh unused placeholder.
+        loop {
+            *next_number = next_number.saturating_add(1);
+            let placeholder = format!("[Image #{next_number}]");
+            if !claimed.contains(&placeholder) && !text.contains(&placeholder) {
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&placeholder);
+                claimed.insert(placeholder.clone());
+                return placeholder;
+            }
+        }
+    }
+
+    fn restore_historical_user_prompt(
+        &self,
+        user: &UserMessage,
+    ) -> (String, Vec<Attachment>, Option<&'static str>) {
+        let mut text = user.text.clone();
+        let mut claimed = std::collections::HashSet::new();
+        let mut next_number = self.next_attachment.max(self.submitted_attachment);
+        let mut restored = Vec::new();
+        let mut unrestored_images = 0usize;
+        for image in &user.images {
+            let cached_uri = self.attachment_cache.image_uri(image.key);
+            let placeholder = Self::claim_image_placeholder(
+                &mut text,
+                image.line,
+                cached_uri.as_deref(),
+                image.source_uri.as_deref(),
+                &mut claimed,
+                &mut next_number,
+            );
+            let Some(mime_type) = Self::supported_image_mime(&image.mime_type) else {
+                unrestored_images += 1;
+                continue;
+            };
+            if restored.len() >= 8 {
+                unrestored_images += 1;
+                continue;
+            }
+            if let Some(file) = self.attachment_cache.file(image.key) {
+                let size = file.path().metadata().map(|m| m.len()).unwrap_or(0);
+                restored.push(Attachment {
+                    path: file.path().to_path_buf(),
+                    placeholder,
+                    mime_type,
+                    kind: AttachmentKind::Image,
+                    size,
+                    temporary: Some(Arc::clone(file)),
+                    inline_data: None,
+                });
+            } else if !image.data.is_empty() {
+                restored.push(Attachment {
+                    path: PathBuf::new(),
+                    placeholder,
+                    mime_type,
+                    kind: AttachmentKind::Image,
+                    size: (image.data.len() as u64 * 3) / 4,
+                    temporary: None,
+                    inline_data: Some(image.data.clone()),
+                });
+            } else {
+                unrestored_images += 1;
+            }
+        }
+        let has_audio_placeholder = text.contains("[Audio #");
+        let warning = if unrestored_images > 0 && has_audio_placeholder {
+            Some("some historical images and audio could not be restored; reattach before sending")
+        } else if unrestored_images > 0 {
+            Some("some historical images could not be restored; reattach before sending")
+        } else if has_audio_placeholder {
+            Some("historical audio attachments must be reattached before sending")
+        } else {
+            None
+        };
+        (text, restored, warning)
+    }
+
+    fn enter_provisional_fork_checkout(
+        &mut self,
+        cursor_id: String,
+        anchor_preview: String,
+        prompt_text: String,
+        restored_attachments: Vec<Attachment>,
+        parked_override: Option<String>,
+        warning: Option<&'static str>,
+    ) {
+        let (parked_draft, parked_attachments) =
+            if let Some(existing) = self.pending_fork_checkout.take() {
+                (existing.parked_draft, existing.parked_attachments)
+            } else {
+                let draft = match parked_override {
+                    Some(stashed) if self.editor.text().is_empty() => stashed,
+                    _ => self.editor.text().to_string(),
+                };
+                (draft, std::mem::take(&mut self.attachments))
+            };
+        self.editor.clear();
+        self.editor.insert_str(&prompt_text);
+        self.restore_attachments(restored_attachments.clone());
+        self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+        self.pending_fork_checkout = Some(PendingForkCheckout {
+            cursor_id,
+            anchor_preview,
+            initial_prompt: prompt_text,
+            initial_attachments: restored_attachments,
+            parked_draft,
+            parked_attachments,
+            revoked: false,
+        });
+        self.sync_command_completion();
+        if let Some(warning) = warning {
+            self.toast(warning);
+        }
+    }
+
+    fn cancel_provisional_fork_checkout(&mut self) {
+        let Some(pending) = self.pending_fork_checkout.take() else {
+            return;
+        };
+        self.editor.clear();
+        self.editor.insert_str(&pending.parked_draft);
+        self.restore_attachments(pending.parked_attachments);
+        self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+        self.sync_command_completion();
+        self.toast("branch cancelled");
+    }
+
+    fn handle_fork_point_key(&mut self, key: KeyEvent, pasted: bool) -> Action {
+        let Some(mut dialog) = self.fork_point_dialog.clone() else {
+            return Action::None;
+        };
+        let candidates = self.fork_point_candidates(&dialog);
+        match key.code {
+            KeyCode::Esc => {
+                self.fork_point_dialog = None;
+                if let Some(draft) = dialog.parked_draft
+                    && self.editor.is_empty()
+                {
+                    self.editor.insert_str(&draft);
+                }
+                return Action::None;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                dialog.filter = match dialog.filter {
+                    ForkPointFilter::Prompts => ForkPointFilter::All,
+                    ForkPointFilter::All => ForkPointFilter::Prompts,
+                };
+                let next = self.fork_point_candidates(&dialog);
+                dialog.selected = next.len().saturating_sub(1);
+                dialog.selected_cursor_id = next.get(dialog.selected).map(|c| c.cursor_id.clone());
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Up => {
+                dialog.selected = if dialog.selected_cursor_id.is_some() {
+                    dialog.selected.saturating_sub(1)
+                } else {
+                    dialog.selected.min(candidates.len().saturating_sub(1))
+                };
+                dialog.selected_cursor_id =
+                    candidates.get(dialog.selected).map(|c| c.cursor_id.clone());
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Down => {
+                dialog.selected = if dialog.selected_cursor_id.is_some() {
+                    (dialog.selected + 1).min(candidates.len().saturating_sub(1))
+                } else {
+                    dialog.selected.min(candidates.len().saturating_sub(1))
+                };
+                dialog.selected_cursor_id =
+                    candidates.get(dialog.selected).map(|c| c.cursor_id.clone());
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Backspace => {
+                if let Some((index, _)) = dialog.query.grapheme_indices(true).next_back() {
+                    dialog.query.truncate(index);
+                }
+                let next = self.fork_point_candidates(&dialog);
+                dialog.selected = next.len().saturating_sub(1);
+                dialog.selected_cursor_id = next.get(dialog.selected).map(|c| c.cursor_id.clone());
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
+            }
+            KeyCode::Enter if pasted => {
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let Some(selected_id) = dialog.selected_cursor_id.as_deref() else {
+                    self.toast(
+                        "selected branch point is no longer available; choose another point",
+                    );
+                    return Action::None;
+                };
+                let Some(selected) = candidates
+                    .iter()
+                    .find(|candidate| candidate.cursor_id == selected_id)
+                    .cloned()
+                else {
+                    self.toast(
+                        "selected branch point is no longer available; choose another point",
+                    );
+                    return Action::None;
+                };
+                if self.working() || self.has_unsettled_prompts() {
+                    self.toast("wait for the current turn to settle before branching");
+                    return Action::None;
+                }
+                self.fork_point_dialog = None;
+                match selected.anchor {
+                    ForkCursorAnchor::BeforeUserMessage(ref id) => {
+                        let (prompt_text, restored_attachments, warning) = self
+                            .message_blocks
+                            .get(id)
+                            .and_then(|&idx| self.blocks.get(idx))
+                            .and_then(|block| match block {
+                                Block::User(user) => {
+                                    Some(self.restore_historical_user_prompt(user))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| (String::new(), Vec::new(), None));
+                        self.enter_provisional_fork_checkout(
+                            selected.cursor_id,
+                            selected.preview,
+                            prompt_text,
+                            restored_attachments,
+                            dialog.parked_draft,
+                            warning,
+                        );
+                        return Action::None;
+                    }
+                    ForkCursorAnchor::AfterAgentMessage(_) | ForkCursorAnchor::AfterToolCall(_) => {
+                        if let Some(pending) = self.pending_fork_checkout.take() {
+                            self.editor.clear();
+                            self.editor.insert_str(&pending.parked_draft);
+                            self.restore_attachments(pending.parked_attachments);
+                        } else if let Some(draft) = dialog.parked_draft
+                            && self.editor.is_empty()
+                        {
+                            self.editor.insert_str(&draft);
+                        }
+                        return Action::Fork {
+                            session_id: None,
+                            cursor_id: Some(selected.cursor_id),
+                            prompt: None,
+                            command_draft: None,
+                        };
+                    }
+                    ForkCursorAnchor::Other => return Action::None,
+                }
+            }
+            KeyCode::Char(character)
+                if !key.modifiers.intersects(
+                    KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                ) && !character.is_control()
+                    && dialog.query.chars().count() < 100 =>
+            {
+                dialog.query.push(character);
+                let next = self.fork_point_candidates(&dialog);
+                dialog.selected = next.len().saturating_sub(1);
+                dialog.selected_cursor_id = next.get(dialog.selected).map(|c| c.cursor_id.clone());
+                self.fork_point_dialog = Some(dialog);
+                return Action::None;
             }
             _ => {}
         }
@@ -4340,6 +5093,10 @@ impl App {
                 };
             }
             KeyCode::Enter if pending.status.is_draft() => {
+                if self.pending_fork_checkout.is_some() {
+                    self.toast("cancel or send the branch prompt before recalling a draft");
+                    return Action::None;
+                }
                 if !self.editor.is_empty() {
                     self.toast("clear or send the current draft before recalling another");
                     return Action::None;
@@ -4495,6 +5252,10 @@ impl App {
         if self.session_dialog.is_some() {
             self.last_key = Some(arrived);
             return self.handle_session_key(key, pasted);
+        }
+        if self.fork_point_dialog.is_some() {
+            self.last_key = Some(arrived);
+            return self.handle_fork_point_key(key, pasted);
         }
         if self.model_dialog.is_some() {
             return self.handle_model_key(key);
@@ -4709,6 +5470,10 @@ impl App {
                 return Action::Copy(text);
             }
             KeyCode::Esc => {
+                if self.pending_fork_checkout.is_some() {
+                    self.cancel_provisional_fork_checkout();
+                    return Action::None;
+                }
                 if self.working() {
                     return self.request_cancel();
                 }
@@ -4721,6 +5486,27 @@ impl App {
                 }
                 if self.editor.is_empty() {
                     return Action::None;
+                }
+                if let Some(pending) = self.pending_fork_checkout.as_ref() {
+                    if pending.revoked {
+                        self.toast(
+                            "selected branch point is no longer available; press Esc to restore your draft",
+                        );
+                        return Action::None;
+                    }
+                    if self.working() || self.has_unsettled_prompts() {
+                        self.toast("wait for the current turn to settle before branching");
+                        return Action::None;
+                    }
+                    let cursor_id = pending.cursor_id.clone();
+                    let input = self.editor.submit();
+                    self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+                    return Action::Fork {
+                        session_id: None,
+                        cursor_id: Some(cursor_id),
+                        prompt: Some(self.submitted_prompt(&input)),
+                        command_draft: None,
+                    };
                 }
                 if let Parsed::Usage { provider } =
                     parse(self.editor.text(), !self.auth_methods.is_empty())
@@ -4771,6 +5557,24 @@ impl App {
                 } else {
                     None
                 };
+                if let Parsed::Branch { query } =
+                    parse(self.editor.text(), !self.auth_methods.is_empty())
+                {
+                    if !self.can_fork {
+                        self.toast("this agent does not support session forking");
+                        return Action::None;
+                    }
+                    if self.working() || self.has_unsettled_prompts() {
+                        self.toast("wait for the current turn to settle before branching");
+                        return Action::None;
+                    }
+                    let query = query.map(str::to_owned);
+                    let stashed_draft = self.editor.stashed_draft().map(str::to_owned);
+                    self.editor.submit();
+                    self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+                    self.open_fork_point_dialog(query.as_deref(), stashed_draft);
+                    return Action::None;
+                }
                 let input = self.editor.submit();
                 // Pending clipboard reads belong to the submitted draft, not
                 // the empty composer that replaces it (including commands).
@@ -4799,11 +5603,13 @@ impl App {
                             let submitted = prompt.map(|text| self.submitted_prompt(text));
                             Action::Fork {
                                 session_id: None,
+                                cursor_id: None,
                                 prompt: submitted,
                                 command_draft: Some(input),
                             }
                         }
                     }
+                    Parsed::Branch { .. } => Action::None,
                     Parsed::Resume {
                         session_id: Some(session_id),
                     } => Action::Resume(session_id.to_string()),
@@ -9593,6 +10399,7 @@ mod tests {
             app.handle_key(press(KeyCode::Char('f'))),
             Action::Fork {
                 session_id: Some(id),
+                cursor_id: None,
                 prompt: None,
                 command_draft: None,
             } if id == "older"
@@ -9609,6 +10416,7 @@ mod tests {
             app.handle_key(press(KeyCode::Enter)),
             Action::Fork {
                 session_id: Some(id),
+                cursor_id: None,
                 prompt: None,
                 command_draft: None,
             } if id == "newer"
@@ -9670,18 +10478,689 @@ mod tests {
             mime_type: "image/png",
             size: 12,
             temporary: None,
+            inline_data: None,
         });
         app.paste("/fork describe [Image #1]");
         assert!(matches!(
             app.handle_key(press(KeyCode::Enter)),
             Action::Fork {
                 session_id: None,
+                cursor_id: None,
                 prompt: Some(prompt),
                 command_draft: Some(draft),
             } if prompt.text == "describe [Image #1]"
                 && prompt.attachments.len() == 1
                 && draft == "/fork describe [Image #1]"
         ));
+    }
+
+    #[test]
+    fn cursor_updates_apply_patch_semantics_without_dirtying_transcript_cache() {
+        let mut app = app();
+        app.apply(Update::UserMessage {
+            id: "u1".into(),
+            text: "first question".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::AgentMessage {
+            id: "a1".into(),
+            text: "first answer".into(),
+            append: false,
+        });
+        app.apply(Update::ToolStarted {
+            id: "t1".into(),
+            title: "run tests".into(),
+            kind: ToolKind::Execute,
+            script: None,
+            backgrounded: false,
+        });
+        app.apply(Update::ToolPatched {
+            id: "t1".into(),
+            title: None,
+            kind: None,
+            status: Some(ToolCallStatus::Completed),
+            script: None,
+            output: None,
+            images: None,
+            append_output: false,
+            intent: None,
+            backgrounded: false,
+        });
+        app.transcript_dirty.clear();
+
+        // Anchorless unknown cursor is ignored.
+        app.apply(Update::SessionCursor {
+            cursor_id: "orphan".into(),
+            anchor: None,
+            forkable: Some(true),
+        });
+        assert!(app.session_cursors.is_empty());
+
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-a1".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterAgentMessage("a1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-t1".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterToolCall("t1".into())),
+            forkable: Some(true),
+        });
+        assert!(
+            app.transcript_dirty.is_empty(),
+            "cursor updates must never invalidate transcript render cache"
+        );
+
+        // Undefined capabilities (None) preserves existing forkability.
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: None,
+            forkable: None,
+        });
+        assert!(app.session_cursors[0].forkable);
+
+        // Explicit revocation clears forkability.
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-a1".into(),
+            anchor: None,
+            forkable: Some(false),
+        });
+        assert!(!app.session_cursors[1].forkable);
+
+        let all_dialog = super::ForkPointDialog {
+            filter: super::ForkPointFilter::All,
+            query: String::new(),
+            selected: 0,
+            selected_cursor_id: None,
+            parked_draft: None,
+        };
+        let ids: Vec<String> = app
+            .fork_point_candidates(&all_dialog)
+            .into_iter()
+            .map(|c| c.cursor_id)
+            .collect();
+        assert_eq!(ids, vec!["cur-u1", "cur-t1"]);
+
+        app.begin_session(super::SessionPresentation::Conversation);
+        assert!(app.session_cursors.is_empty());
+        assert!(app.fork_point_dialog.is_none());
+        assert!(app.pending_fork_checkout.is_none());
+    }
+
+    #[test]
+    fn branch_command_opens_picker_filters_and_handles_provisional_checkout() {
+        let mut app = app();
+        app.paste("/branch");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("does not support session forking"))
+        );
+
+        app.can_fork = true;
+        app.editor.clear();
+        app.paste("/branch");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("no earlier branch points"))
+        );
+        assert!(app.fork_point_dialog.is_none());
+
+        app.apply(Update::UserMessage {
+            id: "u1".into(),
+            text: "implement parser".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::AgentMessage {
+            id: "a1".into(),
+            text: "parser implemented".into(),
+            append: false,
+        });
+        app.apply(Update::UserMessage {
+            id: "u2".into(),
+            text: "add benchmarks".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-a1".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterAgentMessage("a1".into())),
+            forkable: Some(true),
+        });
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u2".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u2".into())),
+            forkable: Some(true),
+        });
+
+        let mut now = Instant::now();
+        let mut step_key = |app: &mut App, key: KeyEvent| {
+            now += Duration::from_secs(1);
+            app.handle_key_at(key, now)
+        };
+
+        // Open /branch: defaults to Prompts filter with newest prompt selected.
+        app.paste("/branch");
+        assert!(matches!(
+            step_key(&mut app, press(KeyCode::Enter)),
+            Action::None
+        ));
+        let dialog = app.fork_point_dialog.as_ref().expect("fork point dialog");
+        assert_eq!(dialog.filter, super::ForkPointFilter::Prompts);
+        assert_eq!(dialog.selected, 1);
+
+        // Typing filters to matching prompt; Backspace restores; Tab switches to All.
+        step_key(&mut app, press(KeyCode::Char('p')));
+        step_key(&mut app, press(KeyCode::Char('a')));
+        let dialog = app.fork_point_dialog.as_ref().unwrap();
+        assert_eq!(app.fork_point_candidates(dialog).len(), 1);
+        assert_eq!(app.fork_point_candidates(dialog)[0].cursor_id, "cur-u1");
+
+        // Selecting BeforeUserMessage enters provisional checkout without creating a session.
+        assert!(matches!(
+            step_key(&mut app, press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(app.fork_point_dialog.is_none());
+        assert_eq!(
+            app.pending_fork_checkout
+                .as_ref()
+                .map(|p| p.cursor_id.as_str()),
+            Some("cur-u1")
+        );
+        assert_eq!(app.editor.text(), "implement parser");
+
+        // Esc cancels provisional checkout with zero fork action and restores parked draft.
+        assert!(matches!(
+            step_key(&mut app, press(KeyCode::Esc)),
+            Action::None
+        ));
+        assert!(app.pending_fork_checkout.is_none());
+        assert_eq!(app.editor.text(), "");
+
+        // Re-enter provisional checkout with a parked attachment, edit text, and press Enter.
+        app.attachments.push(super::Attachment {
+            placeholder: "[Image #1]".into(),
+            path: PathBuf::from("/tmp/parked.png"),
+            kind: super::AttachmentKind::Image,
+            mime_type: "image/png",
+            size: 16,
+            temporary: None,
+            inline_data: None,
+        });
+        app.enter_provisional_fork_checkout(
+            "cur-u2".into(),
+            "add benchmarks".into(),
+            "add benchmarks".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(
+            app.attachments.is_empty(),
+            "parked attachments must not leak into edited earlier prompt"
+        );
+        app.editor.insert_str(" for parser");
+        assert!(matches!(
+            step_key(&mut app, press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: None,
+                cursor_id: Some(cid),
+                prompt: Some(prompt),
+                command_draft: None,
+            } if cid == "cur-u2" && prompt.text == "add benchmarks for parser"
+        ));
+        // Pending checkout stays active until reset_for_fork succeeds (so RPC errors can retry/cancel).
+        assert!(app.pending_fork_checkout.is_some());
+        // Cancelling after a failed fork restores the parked attachment cleanly.
+        assert!(matches!(
+            step_key(&mut app, press(KeyCode::Esc)),
+            Action::None
+        ));
+        assert_eq!(app.attachments.len(), 1);
+        assert_eq!(app.attachments[0].placeholder, "[Image #1]");
+
+        // Selecting AfterAgentMessage forks immediately at that cursor.
+        app.editor.clear();
+        app.paste("/branch");
+        step_key(&mut app, press(KeyCode::Enter));
+        step_key(&mut app, press(KeyCode::Tab)); // All points: cur-u1, cur-a1, cur-u2
+        step_key(&mut app, press(KeyCode::Up)); // select cur-a1
+        assert!(matches!(
+            step_key(&mut app, press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: None,
+                cursor_id: Some(cid),
+                prompt: None,
+                command_draft: None,
+            } if cid == "cur-a1"
+        ));
+
+        // Revoking an unmodified checkout auto-cancels and restores parked draft.
+        app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "implement parser".into(),
+            "implement parser".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: None,
+            forkable: Some(false),
+        });
+        assert!(app.pending_fork_checkout.is_none());
+        assert!(
+            app.toast
+                .as_ref()
+                .is_some_and(|(t, _)| t.contains("no longer available"))
+        );
+    }
+
+    #[test]
+    fn checkout_handles_slash_prompts_images_stashed_draft_revocation_paste_and_full_search() {
+        let mut now = Instant::now();
+        let mut step = |app: &mut App, key: KeyEvent| {
+            now += Duration::from_secs(1);
+            app.handle_key_at(key, now)
+        };
+
+        // 1. Checked-out prompt starting with a local slash command submits literally to the fork.
+        let mut app = app();
+        app.can_fork = true;
+        app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "/clear keep this literal".into(),
+            "/clear keep this literal".into(),
+            Vec::new(),
+            Some("parked".into()),
+            None,
+        );
+        assert!(app.command_completions().is_empty());
+        assert!(matches!(
+            step(&mut app, press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: None,
+                cursor_id: Some(cid),
+                prompt: Some(prompt),
+                command_draft: None,
+            } if cid == "cur-u1" && prompt.text == "/clear keep this literal"
+        ));
+
+        // 2. Esc cancels checkout before cancelling an unrelated active turn.
+        app.phase = Phase::Working;
+        assert!(matches!(step(&mut app, press(KeyCode::Esc)), Action::None));
+        assert!(app.pending_fork_checkout.is_none());
+        assert_eq!(app.editor.text(), "parked");
+        app.phase = Phase::Idle;
+
+        // 3. Revoking an edited checkout keeps branch mode, blocks Enter, and lets Esc restore.
+        app.editor.clear();
+        app.paste("original draft");
+        app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "first".into(),
+            "first".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        app.editor.insert_str(" revised");
+        app.apply(Update::SessionCursor {
+            cursor_id: "cur-u1".into(),
+            anchor: None,
+            forkable: Some(false),
+        });
+        assert!(
+            app.pending_fork_checkout
+                .as_ref()
+                .is_some_and(|p| p.revoked)
+        );
+        assert!(matches!(
+            step(&mut app, press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(matches!(step(&mut app, press(KeyCode::Esc)), Action::None));
+        assert!(app.pending_fork_checkout.is_none());
+        assert_eq!(app.editor.text(), "original draft");
+
+        // 4. Historical images are restored as attachments on checkout, and markdown links unwrapped.
+        let mut img_app = super::super::app::tests::app();
+        img_app.can_fork = true;
+        let image = super::UserImage::with_source(
+            "iVBORw0KGgo=".into(),
+            "image/png".into(),
+            0,
+            Some("file:///tmp/shot.png".into()),
+        )
+        .expect("valid user image");
+        img_app.apply(Update::UserMessage {
+            id: "u-img".into(),
+            text: "Describe [Image #1](file:///tmp/shot.png)".into(),
+            images: vec![image],
+            append: false,
+        });
+        img_app.apply(Update::SessionCursor {
+            cursor_id: "cur-img".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u-img".into())),
+            forkable: Some(true),
+        });
+        img_app.paste("/branch");
+        step(&mut img_app, press(KeyCode::Enter));
+        step(&mut img_app, press(KeyCode::Enter));
+        assert_eq!(img_app.editor.text(), "Describe [Image #1]");
+        assert_eq!(img_app.attachments.len(), 1);
+        assert!(matches!(
+            step(&mut img_app, press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: None,
+                cursor_id: Some(cid),
+                prompt: Some(prompt),
+                command_draft: None,
+            } if cid == "cur-img" && prompt.attachments.len() == 1
+        ));
+
+        // 4b. URI-less image on line 1 must not strip an unrelated Markdown link on line 0.
+        let link = "See [Image #9](https://example.com/reference)";
+        let uri_less = super::UserImage::new("iVBORw0KGgo=".into(), "image/png".into(), 1)
+            .expect("valid uri-less image");
+        let user_with_ref_link = super::UserMessage {
+            text: format!("{link}\n[Image #1]"),
+            images: vec![uri_less],
+        };
+        let (restored_text, restored_attachments, _) =
+            img_app.restore_historical_user_prompt(&user_with_ref_link);
+        assert!(
+            restored_text.starts_with(link),
+            "unrelated markdown link must remain intact: {restored_text}"
+        );
+        assert_eq!(restored_attachments.len(), 1);
+        assert_eq!(restored_attachments[0].placeholder, "[Image #1]");
+
+        // 5. Recalling /branch over an unsent draft preserves that draft across checkout cancel.
+        let mut recall_app = super::super::app::tests::app();
+        recall_app.can_fork = true;
+        let long_text = format!("{}\n\nparser target", "setup ".repeat(40));
+        recall_app.apply(Update::UserMessage {
+            id: "u-long".into(),
+            text: long_text,
+            images: Vec::new(),
+            append: false,
+        });
+        recall_app.apply(Update::SessionCursor {
+            cursor_id: "cur-long".into(),
+            anchor: Some(super::ForkCursorAnchor::BeforeUserMessage("u-long".into())),
+            forkable: Some(true),
+        });
+        // Full-text search matches beyond the 160-character preview cutoff.
+        recall_app.open_fork_point_dialog(Some("parser target"), None);
+        assert_eq!(
+            recall_app
+                .fork_point_candidates(recall_app.fork_point_dialog.as_ref().unwrap())
+                .len(),
+            1
+        );
+        recall_app.fork_point_dialog = None;
+
+        recall_app.editor.remember("/branch".into());
+        recall_app.paste("unfinished draft");
+        step(&mut recall_app, press(KeyCode::Up));
+        assert_eq!(recall_app.editor.text(), "/branch");
+        step(&mut recall_app, press(KeyCode::Enter));
+        step(&mut recall_app, press(KeyCode::Enter));
+        assert!(recall_app.pending_fork_checkout.is_some());
+        step(&mut recall_app, press(KeyCode::Esc));
+        assert_eq!(recall_app.editor.text(), "unfinished draft");
+
+        // 6. Picker ignores pasted Enter and preserves paste timing across checkout transition.
+        let mut paste_app = super::super::app::tests::app();
+        paste_app.can_fork = true;
+        paste_app.apply(Update::AgentMessage {
+            id: "a-p".into(),
+            text: "parser reply".into(),
+            append: false,
+        });
+        paste_app.apply(Update::SessionCursor {
+            cursor_id: "cur-p".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterAgentMessage("a-p".into())),
+            forkable: Some(true),
+        });
+        paste_app.open_fork_point_dialog(None, None);
+        let t = Instant::now();
+        paste_app.handle_key_at(press(KeyCode::Char('p')), t);
+        let burst = paste_app.handle_key_at(press(KeyCode::Enter), t + Duration::from_millis(1));
+        assert!(matches!(burst, Action::None));
+        assert!(paste_app.fork_point_dialog.is_some());
+
+        // 7. Selection stays locked to cursor ID when an earlier cursor is revoked,
+        //    and refuses to silently fork a neighbor if the selected cursor itself disappears.
+        let mut stable_app = super::super::app::tests::app();
+        stable_app.can_fork = true;
+        for id in ["a", "b", "c"] {
+            stable_app.apply(Update::AgentMessage {
+                id: id.into(),
+                text: format!("reply {id}"),
+                append: false,
+            });
+            stable_app.apply(Update::SessionCursor {
+                cursor_id: format!("cur-{id}"),
+                anchor: Some(super::ForkCursorAnchor::AfterAgentMessage(id.into())),
+                forkable: Some(true),
+            });
+        }
+        stable_app.open_fork_point_dialog(None, None);
+        step(&mut stable_app, press(KeyCode::Up)); // select cur-b
+        stable_app.apply(Update::SessionCursor {
+            cursor_id: "cur-a".into(),
+            anchor: None,
+            forkable: Some(false),
+        });
+        assert!(matches!(
+            step(&mut stable_app, press(KeyCode::Enter)),
+            Action::Fork {
+                cursor_id: Some(cid),
+                ..
+            } if cid == "cur-b"
+        ));
+
+        // Now revoke the selected cursor itself: Enter must not fork cur-c.
+        stable_app.open_fork_point_dialog(None, None);
+        step(&mut stable_app, press(KeyCode::Up)); // select cur-b
+        stable_app.apply(Update::SessionCursor {
+            cursor_id: "cur-b".into(),
+            anchor: None,
+            forkable: Some(false),
+        });
+        assert!(matches!(
+            step(&mut stable_app, press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(stable_app.fork_point_dialog.is_some());
+
+        // 8. A successful provisional fork preserves the parked draft and its
+        //    attachments as a recoverable draft across reset_for_fork.
+        let mut commit_app = super::super::app::tests::app();
+        commit_app.can_fork = true;
+        commit_app.start_session("source".into());
+        commit_app.paste("parked draft [Image #1]");
+        commit_app.attachments.push(super::Attachment {
+            placeholder: "[Image #1]".into(),
+            path: PathBuf::from("/tmp/parked-commit.png"),
+            kind: super::AttachmentKind::Image,
+            mime_type: "image/png",
+            size: 24,
+            temporary: None,
+            inline_data: None,
+        });
+        commit_app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "earlier".into(),
+            "earlier revised".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(matches!(
+            step(&mut commit_app, press(KeyCode::Enter)),
+            Action::Fork {
+                cursor_id: Some(cid),
+                prompt: Some(prompt),
+                ..
+            } if cid == "cur-u1" && prompt.text == "earlier revised"
+        ));
+        commit_app.reset_for_fork("fork-1".into());
+        assert!(commit_app.pending_fork_checkout.is_none());
+        assert_eq!(commit_app.pending_prompts.len(), 1);
+        assert!(commit_app.pending_prompts[0].status.is_draft());
+        assert_eq!(
+            commit_app.pending_prompts[0].prompt.text,
+            "parked draft [Image #1]"
+        );
+        assert_eq!(commit_app.pending_prompts[0].prompt.attachments.len(), 1);
+        // Recalling the preserved draft via F2 + Enter restores text and attachment.
+        step(&mut commit_app, press(KeyCode::F(2)));
+        step(&mut commit_app, press(KeyCode::Enter));
+        assert_eq!(commit_app.editor.text(), "parked draft [Image #1]");
+        assert_eq!(commit_app.attachments.len(), 1);
+        assert_eq!(commit_app.attachments[0].placeholder, "[Image #1]");
+
+        // 9. Branching directly from a reply after recalling /branch over a draft
+        //    with a temporary clipboard image keeps both the draft and image alive.
+        let mut direct_app = super::super::app::tests::app();
+        direct_app.can_fork = true;
+        direct_app.start_session("source".into());
+        direct_app.apply(Update::AgentMessage {
+            id: "a-direct".into(),
+            text: "reply to branch after".into(),
+            append: false,
+        });
+        direct_app.apply(Update::SessionCursor {
+            cursor_id: "cur-direct".into(),
+            anchor: Some(super::ForkCursorAnchor::AfterAgentMessage(
+                "a-direct".into(),
+            )),
+            forkable: Some(true),
+        });
+        direct_app.editor.remember("/branch".into());
+        let (mut temp_file, temp_path) = super::super::attachment::create_private_png().unwrap();
+        std::io::Write::write_all(&mut temp_file, b"\x89PNG\r\n\x1a\n").unwrap();
+        drop(temp_file);
+        let temp_owned = super::super::attachment::own_temp_path(temp_path);
+        let saved_path = temp_owned.path().to_path_buf();
+        direct_app.attach_attachment(super::Attachment::clipboard_image(temp_owned, 8));
+        direct_app.paste(" inspect this");
+        let draft_before = direct_app.editor.text().to_owned();
+        step(&mut direct_app, press(KeyCode::Up));
+        assert_eq!(direct_app.editor.text(), "/branch");
+        step(&mut direct_app, press(KeyCode::Enter)); // opens picker (All: cur-direct)
+        assert!(matches!(
+            step(&mut direct_app, press(KeyCode::Enter)),
+            Action::Fork {
+                cursor_id: Some(cid),
+                prompt: None,
+                ..
+            } if cid == "cur-direct"
+        ));
+        direct_app.reset_for_fork("fork-direct".into());
+        direct_app.sync_fork_attachment_watermarks();
+        assert_eq!(direct_app.editor.text(), draft_before);
+        assert_eq!(direct_app.attachments.len(), 1);
+        assert_eq!(direct_app.attachments[0].placeholder, "[Image #1]");
+        assert!(
+            saved_path.exists(),
+            "temporary clipboard image must survive direct fork reset"
+        );
+
+        // 10. Rejecting a recalled /branch (!can_fork or unsettled prompts)
+        //     leaves the history stash intact so Down recovers the unsent draft.
+        for unsettled in [false, true] {
+            let mut rejected_app = super::super::app::tests::app();
+            rejected_app.can_fork = unsettled;
+            if unsettled {
+                rejected_app
+                    .pending_prompts
+                    .push_back(super::PendingPrompt {
+                        id: super::super::wire::RequestId::Number(1),
+                        prompt: super::SubmittedPrompt {
+                            text: "in flight".into(),
+                            attachments: Vec::new(),
+                        },
+                        delivery: None,
+                        status: super::PendingPromptStatus::Waiting,
+                    });
+            }
+            rejected_app.editor.remember("/branch".into());
+            rejected_app.paste("unsent draft");
+            step(&mut rejected_app, press(KeyCode::Up));
+            assert_eq!(rejected_app.editor.text(), "/branch");
+            assert!(matches!(
+                step(&mut rejected_app, press(KeyCode::Enter)),
+                Action::None
+            ));
+            step(&mut rejected_app, press(KeyCode::Down));
+            assert_eq!(rejected_app.editor.text(), "unsent draft");
+        }
+
+        // 11. F2 draft recall is blocked during provisional checkout so cancelling
+        //     the branch cannot erase a recoverable queued draft.
+        let mut f2_app = super::super::app::tests::app();
+        f2_app.can_fork = true;
+        f2_app.pending_prompts.push_back(super::PendingPrompt {
+            id: super::super::wire::RequestId::Number(9),
+            prompt: super::SubmittedPrompt {
+                text: "recoverable draft".into(),
+                attachments: Vec::new(),
+            },
+            delivery: None,
+            status: super::PendingPromptStatus::Draft,
+        });
+        f2_app.paste("parked draft");
+        f2_app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "earlier".into(),
+            "earlier".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        step(
+            &mut f2_app,
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        step(&mut f2_app, press(KeyCode::F(2)));
+        step(&mut f2_app, press(KeyCode::Enter));
+        step(&mut f2_app, press(KeyCode::Esc)); // exit queue focus
+        step(&mut f2_app, press(KeyCode::Esc)); // cancel checkout
+        assert_eq!(f2_app.editor.text(), "parked draft");
+        assert!(
+            f2_app
+                .pending_prompts
+                .iter()
+                .any(|p| p.prompt.text == "recoverable draft"),
+            "recoverable draft must remain intact in pending_prompts"
+        );
     }
 
     #[test]

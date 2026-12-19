@@ -66,6 +66,12 @@ impl App {
                 self.model_switch = None;
                 self.model_dialog = None;
                 self.effort_dialog = None;
+                if let Some(dialog) = self.fork_point_dialog.take()
+                    && let Some(draft) = dialog.parked_draft
+                    && self.editor.is_empty()
+                {
+                    self.editor.insert_str(&draft);
+                }
                 self.cancel_clipboard_placeholders();
                 self.mark_pending_outcome_unknown();
                 self.selected_prompt = None;
@@ -150,6 +156,7 @@ impl App {
                     clipboard_route_epoch,
                     auth_methods,
                     voice_enabled,
+                    can_fork,
                     can_steer,
                     can_queue,
                     show_thoughts,
@@ -160,8 +167,19 @@ impl App {
                     storage_exhausted,
                     next_model_switch,
                     pending_prompts,
+                    pending_fork_checkout,
                     next_file_search_revision
                 );
+                if let Some(pending) = candidate.pending_fork_checkout.as_mut() {
+                    let still_forkable = candidate
+                        .session_cursor_indices
+                        .get(&pending.cursor_id)
+                        .and_then(|&idx| candidate.session_cursors.get(idx))
+                        .is_some_and(|cursor| cursor.forkable);
+                    if !still_forkable {
+                        pending.revoked = true;
+                    }
+                }
                 candidate.next_attachment = candidate.next_attachment.max(self.next_attachment);
                 candidate.follow = self.follow;
                 candidate.scroll = if self.follow { usize::MAX } else { 0 };
@@ -288,6 +306,96 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn recovery_preserves_provisional_checkout_and_picker_stashed_draft() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let press = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // 1. Provisional checkout survives gateway commit, blocks Enter if cursor
+        //    was not replayed, and lets Esc restore the parked original draft.
+        let mut app = app();
+        app.can_fork = true;
+        app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "earlier prompt".into(),
+            "revised branch prompt".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        assert_eq!(app.editor.text(), "revised branch prompt");
+        app.apply(Update::GatewayRecovery(event(Kind::Begin, Vec::new())));
+        snapshot(&mut app, false);
+        app.apply(Update::GatewayRecovery(event(Kind::Commit, Vec::new())));
+        assert!(
+            app.pending_fork_checkout
+                .as_ref()
+                .is_some_and(|p| p.revoked)
+        );
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert!(matches!(app.handle_key(press(KeyCode::Esc)), Action::None));
+        assert!(app.pending_fork_checkout.is_none());
+        assert_eq!(app.editor.text(), "unsent draft");
+
+        // 2. If gateway recovery replays the cursor as still forkable, checkout
+        //    remains active and submittable after commit.
+        let mut live_app = super::tests::app();
+        live_app.can_fork = true;
+        live_app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "earlier prompt".into(),
+            "revised branch prompt".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        live_app.apply(Update::GatewayRecovery(event(Kind::Begin, Vec::new())));
+        replay(
+            &mut live_app,
+            Update::UserMessage {
+                id: "u1".into(),
+                text: "earlier prompt".into(),
+                images: Vec::new(),
+                append: false,
+            },
+        );
+        replay(
+            &mut live_app,
+            Update::SessionCursor {
+                cursor_id: "cur-u1".into(),
+                anchor: Some(ForkCursorAnchor::BeforeUserMessage("u1".into())),
+                forkable: Some(true),
+            },
+        );
+        snapshot(&mut live_app, false);
+        live_app.apply(Update::GatewayRecovery(event(Kind::Commit, Vec::new())));
+        assert!(
+            live_app
+                .pending_fork_checkout
+                .as_ref()
+                .is_some_and(|p| !p.revoked)
+        );
+
+        // 3. Disconnect while the fork-point picker is open restores any
+        //    history-stashed draft before clearing the dialog.
+        let mut picker_app = super::tests::app();
+        picker_app.can_fork = true;
+        picker_app.editor.clear();
+        picker_app.fork_point_dialog = Some(ForkPointDialog {
+            filter: ForkPointFilter::Prompts,
+            query: String::new(),
+            selected: 0,
+            selected_cursor_id: None,
+            parked_draft: Some("stashed unfinished draft".into()),
+        });
+        picker_app.apply(Update::GatewayRecovery(event(Kind::Begin, Vec::new())));
+        assert!(picker_app.fork_point_dialog.is_none());
+        assert_eq!(picker_app.editor.text(), "stashed unfinished draft");
     }
 
     #[test]

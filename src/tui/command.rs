@@ -11,6 +11,7 @@ enum Kind {
     New,
     Clear,
     Fork,
+    Branch,
     Resume,
     Sessions,
     Close,
@@ -76,6 +77,11 @@ const LOCAL_COMMANDS: &[Spec] = &[
         kind: Kind::Fork,
     },
     Spec {
+        token: "/branch",
+        description: "Branch from an earlier point in this conversation",
+        kind: Kind::Branch,
+    },
+    Spec {
         token: "/resume",
         description: "Resume a session by ID",
         kind: Kind::Resume,
@@ -138,6 +144,7 @@ pub enum Parsed<'a> {
     New { prompt: Option<&'a str> },
     Clear { prompt: Option<&'a str> },
     Fork { prompt: Option<&'a str> },
+    Branch { query: Option<&'a str> },
     Resume { session_id: Option<&'a str> },
     Sessions,
     Close,
@@ -185,6 +192,7 @@ pub fn parse(input: &str, login_available: bool) -> Parsed<'_> {
         Kind::New => Parsed::New { prompt },
         Kind::Clear => Parsed::Clear { prompt },
         Kind::Fork => Parsed::Fork { prompt },
+        Kind::Branch => Parsed::Branch { query: prompt },
         Kind::Resume => Parsed::Resume { session_id: prompt },
         Kind::Sessions => Parsed::Sessions,
         Kind::Close => Parsed::Close,
@@ -297,6 +305,20 @@ mod tests {
 
     fn completions(input: &str, cursor: usize, advertised: &[Command]) -> Vec<Command> {
         complete_commands(input, cursor, advertised, false, true)
+    }
+
+    #[test]
+    fn branch_command_parses_and_completes() {
+        assert_eq!(parse("/branch"), Parsed::Branch { query: None });
+        assert_eq!(
+            parse("/branch   retry tests"),
+            Parsed::Branch {
+                query: Some("retry tests")
+            }
+        );
+        let matches = completions("/br", 3, &[]);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].name, "/branch");
     }
 
     #[test]
@@ -486,6 +508,7 @@ mod tests {
                 "/new",
                 "/clear",
                 "/fork",
+                "/branch",
                 "/resume",
                 "/sessions",
                 "/close",
