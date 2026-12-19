@@ -141,7 +141,7 @@ def main():
             binary = home / "bin/kit"
             installer_env = dict(os.environ, KIT_INSTALL_DIR=str(binary.parent))
             if install_token:
-                installer_env["GITHUB_TOKEN"] = install_token
+                installer_env["KIT_INSTALL_TOKEN"] = install_token
             subprocess.run(
                 ["sh", ACTION / "install.sh"],
                 check=True,
