@@ -3004,20 +3004,29 @@ async fn run_client(
                                 Action::Fork {
                                     session_id: requested_target,
                                     prompt: first_prompt,
+                                    command_draft,
                                 } => {
-                                    let restore_draft = |app: &mut App, prompt: Option<SubmittedPrompt>| {
+                                    let restore_before_switch = |app: &mut App, prompt: Option<SubmittedPrompt>, command: Option<&str>| {
+                                        if let Some(prompt) = prompt {
+                                            app.paste(command.unwrap_or(&prompt.text));
+                                            app.restore_attachments(prompt.attachments);
+                                        } else if let Some(command) = command {
+                                            app.paste(command);
+                                        }
+                                    };
+                                    let restore_after_switch = |app: &mut App, prompt: Option<SubmittedPrompt>| {
                                         if let Some(prompt) = prompt {
                                             app.paste(&prompt.text);
                                             app.restore_attachments(prompt.attachments);
                                         }
                                     };
                                     if app.working() || app.has_unsettled_prompts() {
-                                        restore_draft(&mut app, first_prompt);
+                                        restore_before_switch(&mut app, first_prompt, command_draft.as_deref());
                                         app.note("wait for the current turn to settle before forking");
                                         continue;
                                     }
                                     if voice.handoff.is_some() {
-                                        restore_draft(&mut app, first_prompt);
+                                        restore_before_switch(&mut app, first_prompt, command_draft.as_deref());
                                         app.note("a voice task is pending; cancel it or wait before forking");
                                         continue;
                                     }
@@ -3025,7 +3034,7 @@ async fn run_client(
                                         Some(prompt) => match prompt_blocks(&prompt) {
                                             Ok(blocks) => Some((prompt, blocks)),
                                             Err(error) => {
-                                                restore_draft(&mut app, Some(prompt));
+                                                restore_before_switch(&mut app, Some(prompt), command_draft.as_deref());
                                                 app.note(error);
                                                 continue;
                                             }
@@ -3035,7 +3044,7 @@ async fn run_client(
                                     let current_persisted_id = match durable_session_id(&session_id) {
                                         Ok(id) => id,
                                         Err(error) => {
-                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
+                                            restore_before_switch(&mut app, prepared_prompt.map(|(p, _)| p), command_draft.as_deref());
                                             app.note(format!("could not fork session: {error}"));
                                             continue;
                                         }
@@ -3043,7 +3052,7 @@ async fn run_client(
                                     let target_id = requested_target
                                         .unwrap_or_else(|| current_persisted_id.clone());
                                     if let Err(error) = crate::session::validate_id(&target_id) {
-                                        restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
+                                        restore_before_switch(&mut app, prepared_prompt.map(|(p, _)| p), command_draft.as_deref());
                                         app.note(format!("invalid session id: {error}"));
                                         continue;
                                     }
@@ -3062,7 +3071,7 @@ async fn run_client(
                                         Ok(response) => response,
                                         Err(error) => {
                                             drop(staging_guard);
-                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
+                                            restore_before_switch(&mut app, prepared_prompt.map(|(p, _)| p), command_draft.as_deref());
                                             app.note(format!(
                                                 "could not fork session {target_id}: {}",
                                                 error_detail(&error)
@@ -3078,7 +3087,7 @@ async fn run_client(
                                                 .send_request(CloseSessionRequest::new(forked.session_id))
                                                 .block_task()
                                                 .await;
-                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
+                                            restore_before_switch(&mut app, prepared_prompt.map(|(p, _)| p), command_draft.as_deref());
                                             app.note(format!("could not fork session: {error}"));
                                             continue;
                                         }
@@ -3121,7 +3130,7 @@ async fn run_client(
                                                     wire::PromptRequest::new(session_id.clone(), blocks),
                                                 );
                                             } else {
-                                                restore_draft(&mut app, Some(prompt));
+                                                restore_after_switch(&mut app, Some(prompt));
                                                 app.note("Could not submit the first prompt; it remains in the composer.");
                                             }
                                         }
@@ -3132,7 +3141,7 @@ async fn run_client(
                                             .block_task()
                                             .await
                                         {
-                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
+                                            restore_before_switch(&mut app, prepared_prompt.map(|(p, _)| p), command_draft.as_deref());
                                             app.note(format!(
                                                 "forked session {target_id} → {new_persisted_id}, but could not prepare replay ({}); resume with: /resume {new_persisted_id}",
                                                 error.message
@@ -3146,7 +3155,7 @@ async fn run_client(
                                             .block_task()
                                             .await
                                         {
-                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
+                                            restore_before_switch(&mut app, prepared_prompt.map(|(p, _)| p), command_draft.as_deref());
                                             app.note(format!(
                                                 "forked session {target_id} → {new_persisted_id}, but could not close the current session ({}); resume with: /resume {new_persisted_id}",
                                                 error.message
@@ -3172,13 +3181,13 @@ async fn run_client(
                                                             wire::PromptRequest::new(session_id.clone(), blocks),
                                                         );
                                                     } else {
-                                                        restore_draft(&mut app, Some(prompt));
+                                                        restore_after_switch(&mut app, Some(prompt));
                                                         app.note("Could not submit the first prompt; it remains in the composer.");
                                                     }
                                                 }
                                             }
                                             Err(error) => {
-                                                restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
+                                                restore_before_switch(&mut app, prepared_prompt.map(|(p, _)| p), command_draft.as_deref());
                                                 session_id = previous_session_id;
                                                 transition_route(
                                                     &transition_session,

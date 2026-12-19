@@ -491,6 +491,9 @@ pub enum Action {
     Fork {
         session_id: Option<String>,
         prompt: Option<SubmittedPrompt>,
+        /// Full `/fork ...` command text so rejections that keep the original
+        /// session active restore the fork intent instead of a plain prompt.
+        command_draft: Option<String>,
     },
     ListSessions,
     RenameSession {
@@ -4056,6 +4059,7 @@ impl App {
                     return Action::Fork {
                         session_id: Some(id),
                         prompt: None,
+                        command_draft: None,
                     };
                 }
             }
@@ -4070,6 +4074,7 @@ impl App {
                         return Action::Fork {
                             session_id: Some(id),
                             prompt: None,
+                            command_draft: None,
                         };
                     }
                     return Action::Resume(id);
@@ -4787,9 +4792,11 @@ impl App {
                             self.toast("wait for the current turn to settle before forking");
                             Action::None
                         } else {
+                            let submitted = prompt.map(|text| self.submitted_prompt(text));
                             Action::Fork {
                                 session_id: None,
-                                prompt: prompt.map(|text| self.submitted_prompt(text)),
+                                prompt: submitted,
+                                command_draft: Some(input),
                             }
                         }
                     }
@@ -9345,6 +9352,7 @@ mod tests {
             Action::Fork {
                 session_id: Some(id),
                 prompt: None,
+                command_draft: None,
             } if id == "older"
         ));
         assert!(app.session_dialog.is_none());
@@ -9360,6 +9368,7 @@ mod tests {
             Action::Fork {
                 session_id: Some(id),
                 prompt: None,
+                command_draft: None,
             } if id == "newer"
         ));
     }
@@ -9426,7 +9435,10 @@ mod tests {
             Action::Fork {
                 session_id: None,
                 prompt: Some(prompt),
-            } if prompt.text == "describe [Image #1]" && prompt.attachments.len() == 1
+                command_draft: Some(draft),
+            } if prompt.text == "describe [Image #1]"
+                && prompt.attachments.len() == 1
+                && draft == "/fork describe [Image #1]"
         ));
     }
 
