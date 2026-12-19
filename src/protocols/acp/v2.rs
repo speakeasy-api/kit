@@ -50,19 +50,6 @@ use super::{
     SessionRegistry, skill_catalog, terminal_auth_method_specs,
 };
 
-// The SDK drops cursorId unless its experimental cursor feature is enabled.
-// Keep it on the wire so unsupported fork points never become whole forks.
-#[derive(
-    Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
-)]
-#[request(method = "session/fork", response = wire::ForkSessionResponse)]
-struct ForkRequest {
-    #[serde(rename = "cursorId", default, skip_serializing_if = "Option::is_none")]
-    cursor: Option<Value>,
-    #[serde(flatten)]
-    request: wire::ForkSessionRequest,
-}
-
 /// Adds or updates client-owned servers without removing omitted registrations.
 #[derive(
     Debug, Clone, serde::Serialize, serde::Deserialize, agent_client_protocol::JsonRpcRequest,
@@ -824,6 +811,7 @@ struct SessionSetup {
     mcp_servers: Vec<wire::McpServer>,
     replay_history: bool,
     replay_cursor: Option<ReplayCursor>,
+    fork_cursor: Option<wire::CursorId>,
 }
 
 struct Server {
@@ -1067,6 +1055,7 @@ impl Server {
                     mcp_servers: request.mcp_servers,
                     replay_history: false,
                     replay_cursor: None,
+                    fork_cursor: None,
                 },
                 connection,
                 claim,
@@ -1124,6 +1113,7 @@ impl Server {
                     mcp_servers: request.mcp_servers,
                     replay_history: replay,
                     replay_cursor,
+                    fork_cursor: None,
                 },
                 connection,
                 claim,
@@ -1235,6 +1225,7 @@ impl Server {
                 SessionSetup {
                     replay_history,
                     replay_cursor: None,
+                    fork_cursor: request.cursor_id,
                     cwd: request.cwd.0,
                     additional_directories: request
                         .additional_directories
@@ -1272,11 +1263,24 @@ impl Server {
             mcp_servers,
             replay_history,
             replay_cursor,
+            fork_cursor,
         } = setup;
         let runtime = self.runtime.for_workspace(&cwd).await?;
         // Resolve the workspace once for both the source and destination.
         let forked = match forked {
-            Some(source) => Some(source.resolve(&runtime).await?),
+            Some(source) => {
+                let mut state = source.resolve(&runtime).await?;
+                if let Some(cursor_id) = fork_cursor.as_ref() {
+                    state
+                        .transcript
+                        .retain(|item| !model_switch::is_compact_marker(item));
+                    let source_session = wire::SessionId::new(state.source_session_id.clone());
+                    let prefix_len =
+                        resolve_fork_prefix(&source_session, &state.transcript, cursor_id)?;
+                    state.transcript.truncate(prefix_len);
+                }
+                Some(state)
+            }
             None => None,
         };
         let cwd = runtime.root().to_path_buf();
@@ -1326,6 +1330,7 @@ impl Server {
             cancellation: handle.cancellation_handle(),
             response_attempt_replacement: true,
         };
+        let is_fork = forked.is_some();
         let driver = runtime
             .start_acp_driver_with_mcp(context, &mut claim, forked, mcp.clone())
             .await?;
@@ -1351,10 +1356,20 @@ impl Server {
         let canonical_transcript = driver.canonical_transcript;
         // Validate before spawning or publishing the attachment. BindingGuard and
         // the uncommitted claim release ownership on rejection.
-        let replay_updates = if replay_history {
+        let mut replay_updates = if replay_history {
             partial_transcript_replay(&session_id, &canonical_transcript, replay_cursor.as_ref())?
         } else {
             Vec::new()
+        };
+        let cursors = if replay_history {
+            let cursor_updates =
+                cursor_replay_updates(&session_id, &canonical_transcript, &replay_updates);
+            replay_updates.extend(cursor_updates);
+            SessionCursorTracker::from_transcript(&session_id, &canonical_transcript)
+        } else if !is_fork {
+            SessionCursorTracker::from_transcript(&session_id, &canonical_transcript)
+        } else {
+            SessionCursorTracker::default()
         };
         let skill_catalog = skill_catalog::SkillCatalogMonitor::new(&driver.skills)
             .map(|monitor| monitor.with_mcp(driver.mcp.clone()))
@@ -1392,6 +1407,7 @@ impl Server {
             skill_catalog,
             adapter: driver.adapter,
             catalog,
+            cursors,
             commands: rx,
             mcp_events,
         };
@@ -1912,6 +1928,7 @@ struct SessionActor<S: ModelSession> {
     skill_catalog: skill_catalog::SkillCatalogMonitor,
     adapter: SelectableAdapter,
     catalog: Vec<crate::provider::ModelGroup>,
+    cursors: SessionCursorTracker,
     commands: mpsc::Receiver<Command>,
     mcp_events: crate::tools::mcp::McpSubscription,
 }
@@ -1940,6 +1957,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
         mut skill_catalog,
         adapter,
         mut catalog,
+        mut cursors,
         mut commands,
         mut mcp_events,
     } = actor;
@@ -2025,6 +2043,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                     structured_completion,
                 },
                 &mut driver,
+                &mut cursors,
                 cancellation,
             )
             .await;
@@ -2090,13 +2109,16 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                 }
                                 busy.store(true, Ordering::Release);
                                 let compacted = compact_for_switch(
-                                    &session_id,
-                                    &integration,
-                                    &handle,
+                                    TurnContext {
+                                        session_id: &session_id,
+                                        integration: &integration,
+                                        handle: &handle,
+                                        sink: &sink,
+                                        activity: &activity,
+                                    },
                                     &mut driver,
-                                    &sink,
+                                    &mut cursors,
                                     cancellation.clone(),
-                                    &activity,
                                 )
                                 .await;
                                 busy.store(false, Ordering::Release);
@@ -2262,6 +2284,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                 },
                                 &busy,
                                 &mut driver,
+                                &mut cursors,
                                 Some(PromptPreparation {
                                     prompt_keys: &prompt_keys,
                                     runtime: &runtime,
@@ -2308,6 +2331,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                             },
                             &busy,
                             &mut driver,
+                            &mut cursors,
                             Some(PromptPreparation {
                                 prompt_keys: &prompt_keys,
                                 runtime: &runtime,
@@ -2384,6 +2408,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
     context: TurnContext<'_, impl AcpSessionUpdateSink>,
     mut preparation: PromptPreparation<'_>,
     driver: &mut LoopDriver<S>,
+    cursors: &mut SessionCursorTracker,
     cancellation: TurnCancellation,
 ) -> Result<(), AcpRuntimeError> {
     let TurnContext {
@@ -2461,6 +2486,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
                     finish_active_turn(
                         context,
                         driver,
+                        cursors,
                         TurnOptions {
                             allow_follow_up: structured.is_none(),
                             cancellation,
@@ -2780,13 +2806,10 @@ where
 /// Uses the normal manual compactor and lifecycle, while the actor retains the
 /// original selection. Returning success is the only path to publishing a switch.
 async fn compact_for_switch<S: ModelSession + Send + 'static>(
-    session_id: &wire::SessionId,
-    integration: &AcpIntegration,
-    handle: &AcpSessionHandle,
+    context: TurnContext<'_, impl AcpSessionUpdateSink>,
     driver: &mut LoopDriver<S>,
-    sink: &ResponseReplacementSink<impl AcpSessionUpdateSink>,
+    cursors: &mut SessionCursorTracker,
     cancellation: TurnCancellation,
-    activity: &SessionActivity,
 ) -> Result<(), agent_client_protocol::Error> {
     // Require a new persisted summary as well as consumption of this marker.
     // Runtime telemetry cannot acknowledge a pending model switch.
@@ -2795,16 +2818,11 @@ async fn compact_for_switch<S: ModelSession + Send + 'static>(
     let marker_id = marker.id.clone();
     driver
         .commit_input(vec![marker], cancellation.clone())
-        .map_err(|error| sdk_error(map_loop_error(session_id, &error)))?;
+        .map_err(|error| sdk_error(map_loop_error(context.session_id, &error)))?;
     let reason = run_active_turn(
-        TurnContext {
-            session_id,
-            integration,
-            handle,
-            sink,
-            activity,
-        },
+        context,
         driver,
+        cursors,
         TurnOptions {
             allow_follow_up: false,
             cancellation: cancellation.clone(),
@@ -2832,6 +2850,7 @@ async fn compact_for_switch<S: ModelSession + Send + 'static>(
 async fn run_active_turn<S: ModelSession + Send + 'static>(
     context: TurnContext<'_, impl AcpSessionUpdateSink>,
     driver: &mut LoopDriver<S>,
+    cursors: &mut SessionCursorTracker,
     options: TurnOptions<'_, '_>,
     origin: ExecutionOrigin,
 ) -> Result<FinishReason, AcpRuntimeError> {
@@ -2839,7 +2858,7 @@ async fn run_active_turn<S: ModelSession + Send + 'static>(
         .activity
         .execute(
             origin,
-            finish_active_turn(context, driver, options, Ok(())),
+            finish_active_turn(context, driver, cursors, options, Ok(())),
             |reason| Some(reason.clone()),
         )
         .await
@@ -2848,6 +2867,7 @@ async fn run_active_turn<S: ModelSession + Send + 'static>(
 async fn finish_active_turn<S: ModelSession + Send + 'static>(
     context: TurnContext<'_, impl AcpSessionUpdateSink>,
     driver: &mut LoopDriver<S>,
+    cursors: &mut SessionCursorTracker,
     options: TurnOptions<'_, '_>,
     published: Result<(), AcpRuntimeError>,
 ) -> Result<FinishReason, AcpRuntimeError> {
@@ -2876,6 +2896,9 @@ async fn finish_active_turn<S: ModelSession + Send + 'static>(
         |error| sink.update(error_diagnostic_notification(session_id, error)),
     )
     .await;
+    cursors.sync(session_id, &driver.snapshot().transcript, |update| {
+        let _ = sink.update(update);
+    });
     integration.finish_prompt(session_id);
     result
 }
@@ -2884,6 +2907,7 @@ async fn drive_autonomous<S: ModelSession + Send + 'static>(
     context: TurnContext<'_, impl AcpSessionUpdateSink>,
     busy: &AtomicBool,
     driver: &mut LoopDriver<S>,
+    cursors: &mut SessionCursorTracker,
     mut preparation: Option<PromptPreparation<'_>>,
     cancellation: TurnCancellation,
 ) -> Result<(), AcpRuntimeError> {
@@ -2892,6 +2916,7 @@ async fn drive_autonomous<S: ModelSession + Send + 'static>(
     let result = run_active_turn(
         context,
         driver,
+        cursors,
         TurnOptions {
             allow_follow_up: false,
             cancellation,
@@ -3115,6 +3140,195 @@ fn parse_replay_cursor(
 
 fn invalid_replay_cursor() -> AcpRuntimeError {
     AcpRuntimeError::Unsupported("invalid or no longer retained ACP replay cursor".into())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ForkCursor {
+    cursor_id: wire::CursorId,
+    anchor: wire::CursorAnchor,
+    prefix_len: usize,
+}
+
+fn forkable_cursors(session_id: &wire::SessionId, transcript: &[Item]) -> Vec<ForkCursor> {
+    let session = session_id.to_string();
+    crate::transcript::fork_boundaries(transcript, identity::KEY, |part| {
+        replay_content(part).is_some()
+    })
+    .into_iter()
+    .map(|boundary| {
+        let (kind_code, entity_id, anchor) = match boundary.kind {
+            crate::transcript::ForkBoundaryKind::BeforeUserMessage(id) => (
+                "bu",
+                id.clone(),
+                wire::CursorAnchor::UserMessage(wire::CursorMessageAnchor::new(
+                    wire::MessageId::new(id),
+                    wire::CursorAnchorPosition::Before,
+                )),
+            ),
+            crate::transcript::ForkBoundaryKind::AfterAgentMessage(id) => (
+                "aa",
+                id.clone(),
+                wire::CursorAnchor::AgentMessage(wire::CursorMessageAnchor::new(
+                    wire::MessageId::new(id),
+                    wire::CursorAnchorPosition::After,
+                )),
+            ),
+            crate::transcript::ForkBoundaryKind::AfterToolCall(id) => (
+                "at",
+                id.clone(),
+                wire::CursorAnchor::ToolCall(wire::CursorToolCallAnchor::new(
+                    wire::ToolCallId::new(id),
+                    wire::CursorAnchorPosition::After,
+                )),
+            ),
+        };
+        ForkCursor {
+            cursor_id: wire::CursorId::new(format!(
+                "kit-cursor-v1:{session}:{kind_code}:{entity_id}"
+            )),
+            anchor,
+            prefix_len: boundary.prefix_len,
+        }
+    })
+    .collect()
+}
+
+fn resolve_fork_prefix(
+    session_id: &wire::SessionId,
+    transcript: &[Item],
+    cursor_id: &wire::CursorId,
+) -> Result<usize, AcpRuntimeError> {
+    forkable_cursors(session_id, transcript)
+        .into_iter()
+        .find(|cursor| cursor.cursor_id == *cursor_id)
+        .map(|cursor| cursor.prefix_len)
+        .ok_or_else(|| AcpRuntimeError::Unsupported("invalid or unavailable fork cursor".into()))
+}
+
+fn fork_cursor_capabilities() -> wire::CursorCapabilities {
+    wire::CursorCapabilities::new().fork(wire::CursorForkCapabilities::new())
+}
+
+fn cursor_replay_updates(
+    session_id: &wire::SessionId,
+    transcript: &[Item],
+    replayed: &[wire::UpdateSessionNotification],
+) -> Vec<wire::UpdateSessionNotification> {
+    let mut user_ids = std::collections::HashSet::new();
+    let mut agent_ids = std::collections::HashSet::new();
+    let mut tool_ids = std::collections::HashSet::new();
+    for notification in replayed {
+        match &notification.update {
+            wire::SessionUpdate::UserMessage(message) => {
+                user_ids.insert(message.message_id.to_string());
+            }
+            wire::SessionUpdate::AgentMessage(message) => {
+                agent_ids.insert(message.message_id.to_string());
+            }
+            wire::SessionUpdate::ToolCallUpdate(call) => {
+                tool_ids.insert(call.tool_call_id.to_string());
+            }
+            _ => {}
+        }
+    }
+    forkable_cursors(session_id, transcript)
+        .into_iter()
+        .filter(|cursor| match &cursor.anchor {
+            wire::CursorAnchor::UserMessage(anchor) => {
+                user_ids.contains(&anchor.message_id.to_string())
+            }
+            wire::CursorAnchor::AgentMessage(anchor) => {
+                agent_ids.contains(&anchor.message_id.to_string())
+            }
+            wire::CursorAnchor::ToolCall(anchor) => {
+                tool_ids.contains(&anchor.tool_call_id.to_string())
+            }
+            _ => false,
+        })
+        .map(|cursor| {
+            wire::UpdateSessionNotification::new(
+                session_id.clone(),
+                wire::SessionUpdate::CursorUpdate(
+                    wire::CursorUpdate::new(cursor.cursor_id)
+                        .anchor(cursor.anchor)
+                        .capabilities(fork_cursor_capabilities()),
+                ),
+            )
+        })
+        .collect()
+}
+
+/// Tracks announced ACP session cursors for one live attachment so newly
+/// committed boundaries are announced once with anchors and compacted-away
+/// cursors have their fork capability revoked.
+#[derive(Default)]
+struct SessionCursorTracker {
+    announced: std::collections::HashSet<wire::CursorId>,
+    active_order: Vec<wire::CursorId>,
+    active_set: std::collections::HashSet<wire::CursorId>,
+}
+
+impl SessionCursorTracker {
+    fn from_transcript(session_id: &wire::SessionId, transcript: &[Item]) -> Self {
+        let mut tracker = Self::default();
+        for cursor in forkable_cursors(session_id, transcript) {
+            tracker.announced.insert(cursor.cursor_id.clone());
+            tracker.active_set.insert(cursor.cursor_id.clone());
+            tracker.active_order.push(cursor.cursor_id);
+        }
+        tracker
+    }
+
+    fn sync(
+        &mut self,
+        session_id: &wire::SessionId,
+        transcript: &[Item],
+        mut emit: impl FnMut(wire::UpdateSessionNotification),
+    ) {
+        let current = forkable_cursors(session_id, transcript);
+        let current_ids: std::collections::HashSet<wire::CursorId> = current
+            .iter()
+            .map(|cursor| cursor.cursor_id.clone())
+            .collect();
+
+        // Revoke cursors no longer retained (e.g. after compaction).
+        let mut revoked = Vec::new();
+        self.active_order.retain(|id| {
+            if current_ids.contains(id) {
+                true
+            } else {
+                self.active_set.remove(id);
+                revoked.push(id.clone());
+                false
+            }
+        });
+        for cursor_id in revoked {
+            emit(wire::UpdateSessionNotification::new(
+                session_id.clone(),
+                wire::SessionUpdate::CursorUpdate(
+                    wire::CursorUpdate::new(cursor_id)
+                        .capabilities(wire::CursorCapabilities::new()),
+                ),
+            ));
+        }
+
+        // Announce newly forkable boundaries in timeline order.
+        for cursor in current {
+            if !self.active_set.insert(cursor.cursor_id.clone()) {
+                continue;
+            }
+            self.active_order.push(cursor.cursor_id.clone());
+            let mut update = wire::CursorUpdate::new(cursor.cursor_id.clone())
+                .capabilities(fork_cursor_capabilities());
+            if self.announced.insert(cursor.cursor_id) {
+                update = update.anchor(cursor.anchor);
+            }
+            emit(wire::UpdateSessionNotification::new(
+                session_id.clone(),
+                wire::SessionUpdate::CursorUpdate(update),
+            ));
+        }
+    }
 }
 
 fn partial_transcript_replay(
@@ -3540,14 +3754,7 @@ pub(crate) fn component(
         .on_receive_request(
             {
                 let state = Arc::clone(&state);
-                async move |request: ForkRequest, responder, cx| {
-                    if request.cursor.is_some() {
-                        return responder.respond_with_result(Err(
-                            agent_client_protocol::Error::invalid_params()
-                                .data("unsupported fork cursor"),
-                        ));
-                    }
-                    let request = request.request;
+                async move |request: wire::ForkSessionRequest, responder, cx| {
                     let state = Arc::clone(&state);
                     let connection = cx.clone();
                     cx.spawn(async move {
@@ -3559,6 +3766,10 @@ pub(crate) fn component(
                                 )?;
                                 Ok(())
                             }
+                            Err(AcpRuntimeError::Unsupported(detail)) => responder
+                                .respond_with_result(Err(
+                                    agent_client_protocol::Error::invalid_params().data(detail),
+                                )),
                             Err(error) => responder.respond_with_result(Err(sdk_error(error))),
                         }
                     })?;
@@ -5401,6 +5612,7 @@ mod tests {
                 activity: &activity,
             },
             &mut driver,
+            &mut SessionCursorTracker::default(),
             TurnOptions {
                 allow_follow_up: false,
                 cancellation: handle.cancellation_handle().checkpoint(),
@@ -5498,6 +5710,7 @@ mod tests {
                             activity: &activity,
                         },
                         &mut driver,
+                        &mut SessionCursorTracker::default(),
                         TurnOptions {
                             allow_follow_up: false,
                             cancellation,
@@ -5665,6 +5878,7 @@ mod tests {
                         adapter: SelectableAdapter::new(ProviderKind::OpenAiSubscription, "gpt-5.4")
                             .unwrap(),
                         catalog: Vec::new(),
+                        cursors: SessionCursorTracker::default(),
                         commands: rx,
                         mcp_events: mcp.subscribe(id.to_string()).unwrap(),
                     },
@@ -5875,6 +6089,7 @@ mod tests {
             .unwrap();
 
         let cancellation = handle.cancellation_handle().checkpoint();
+        let mut cursors = SessionCursorTracker::default();
         let prompt = run_active_turn(
             TurnContext {
                 session_id: &session_id,
@@ -5884,6 +6099,7 @@ mod tests {
                 activity: &activity,
             },
             &mut driver,
+            &mut cursors,
             TurnOptions {
                 allow_follow_up: false,
                 cancellation,
@@ -6359,6 +6575,7 @@ mod tests {
             },
             &AtomicBool::new(false),
             &mut driver,
+            &mut SessionCursorTracker::default(),
             Some(PromptPreparation {
                 prompt_keys: &identity::PromptKeys::default(),
                 runtime: &runtime,
@@ -6425,6 +6642,7 @@ mod tests {
             },
             &busy,
             &mut driver,
+            &mut SessionCursorTracker::default(),
             None,
             handle.cancellation_handle().checkpoint(),
         )
@@ -6486,6 +6704,7 @@ mod tests {
             },
             &busy,
             &mut driver,
+            &mut SessionCursorTracker::default(),
             None,
             handle.cancellation_handle().checkpoint(),
         )
@@ -6507,6 +6726,7 @@ mod tests {
                 },
                 &busy,
                 &mut driver,
+                &mut SessionCursorTracker::default(),
                 None,
                 handle.cancellation_handle().checkpoint(),
             )
@@ -6577,6 +6797,7 @@ mod tests {
             },
             &busy,
             &mut driver,
+            &mut SessionCursorTracker::default(),
             None,
             handle.cancellation_handle().checkpoint(),
         )
@@ -6655,6 +6876,7 @@ mod tests {
             },
             &busy,
             &mut driver,
+            &mut SessionCursorTracker::default(),
             None,
             handle.cancellation_handle().checkpoint(),
         )
@@ -6716,6 +6938,7 @@ mod tests {
             },
             &AtomicBool::new(false),
             &mut driver,
+            &mut SessionCursorTracker::default(),
             None,
             handle.cancellation_handle().checkpoint(),
         )
@@ -6789,6 +7012,7 @@ mod tests {
             },
             &busy,
             &mut driver,
+            &mut SessionCursorTracker::default(),
             None,
             handle.cancellation_handle().checkpoint(),
         )
@@ -8196,10 +8420,10 @@ mod tests {
                     .await?;
                 assert!(initialized.capabilities.session.unwrap().fork.is_some());
                 let invalid = cx
-                    .send_request(ForkRequest {
-                        cursor: Some(json!("unknown")),
-                        request: wire::ForkSessionRequest::new(source.clone(), workspace.clone()),
-                    })
+                    .send_request(
+                        wire::ForkSessionRequest::new(source.clone(), workspace.clone())
+                            .cursor_id(wire::CursorId::new("unknown")),
+                    )
                     .block_task()
                     .await
                     .unwrap_err();
@@ -8315,6 +8539,351 @@ mod tests {
         result
             .expect("fork client timed out")
             .expect("fork client failed");
+    }
+
+    #[tokio::test]
+    async fn v2_session_fork_supports_cursors_for_live_and_saved_sessions_and_revokes_on_compaction()
+     {
+        let root = tempfile::tempdir().unwrap();
+        let workspace = std::fs::canonicalize(root.path()).unwrap();
+        let source_id = crate::session::new_id();
+
+        let make_user = |text: &str, id: &str| {
+            let mut item = Item::text(ItemKind::User, text);
+            item.metadata.insert(identity::KEY.into(), json!(id));
+            item
+        };
+        let make_agent = |text: &str, id: &str| {
+            let mut item = Item::text(ItemKind::Assistant, text);
+            if let Part::Text(part) = &mut item.parts[0] {
+                part.metadata.insert(identity::KEY.into(), json!(id));
+            }
+            item
+        };
+        let mut tool_turn = make_agent("checking files", "agent-with-tools");
+        tool_turn
+            .parts
+            .push(Part::ToolCall(agentkit_core::ToolCallPart::new(
+                "call-1",
+                "compose",
+                json!({}),
+            )));
+        tool_turn
+            .parts
+            .push(Part::ToolCall(agentkit_core::ToolCallPart::new(
+                "call-2",
+                "compose",
+                json!({}),
+            )));
+        let tool_r1 = Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                "call-1",
+                ToolOutput::text("first result"),
+            ))],
+        );
+        let tool_r2 = Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                "call-2",
+                ToolOutput::text("second result"),
+            ))],
+        );
+
+        let full_transcript = vec![
+            Item::text(ItemKind::System, "system prompt"),
+            make_user("turn one", "user-1"),
+            tool_turn,
+            tool_r1,
+            tool_r2,
+            make_agent("answer one", "agent-1"),
+            make_user("turn two", "user-2"),
+            make_agent("answer two", "agent-2"),
+        ];
+
+        // Verify SessionCursorTracker announces new boundaries once with anchors,
+        // emits nothing when unchanged, and revokes compacted cursors without anchors.
+        let source_session = wire::SessionId::new(source_id.clone());
+        let mut live_tracker = SessionCursorTracker::default();
+        let mut live_emitted = Vec::new();
+        live_tracker.sync(&source_session, &full_transcript, |update| {
+            live_emitted.push(update);
+        });
+        assert_eq!(live_emitted.len(), 5);
+        for update in &live_emitted {
+            let wire::SessionUpdate::CursorUpdate(cursor) = &update.update else {
+                panic!("expected CursorUpdate");
+            };
+            assert!(
+                cursor.anchor.is_some(),
+                "initial cursor announcement must include anchor"
+            );
+            assert!(
+                cursor
+                    .capabilities
+                    .value()
+                    .is_some_and(|c| c.fork.is_some())
+            );
+        }
+        let mut redundant = Vec::new();
+        live_tracker.sync(&source_session, &full_transcript, |update| {
+            redundant.push(update);
+        });
+        assert!(
+            redundant.is_empty(),
+            "unchanged transcript must emit no duplicate cursors"
+        );
+
+        let mut tracker = SessionCursorTracker::from_transcript(&source_session, &full_transcript);
+        let mut updates = Vec::new();
+        let compacted_transcript = vec![
+            Item::text(ItemKind::System, "system prompt"),
+            make_user("turn two", "user-2"),
+            make_agent("answer two", "agent-2"),
+        ];
+        tracker.sync(&source_session, &compacted_transcript, |update| {
+            updates.push(update);
+        });
+        let revoked_ids: Vec<String> = updates
+            .iter()
+            .filter_map(|n| match &n.update {
+                wire::SessionUpdate::CursorUpdate(cursor)
+                    if cursor
+                        .capabilities
+                        .value()
+                        .is_some_and(|caps| caps.fork.is_none()) =>
+                {
+                    assert!(
+                        cursor.anchor.is_none(),
+                        "revocation updates must omit anchor"
+                    );
+                    Some(cursor.cursor_id.to_string())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            revoked_ids,
+            vec![
+                format!("kit-cursor-v1:{source_id}:bu:user-1"),
+                format!("kit-cursor-v1:{source_id}:at:call-2"),
+                format!("kit-cursor-v1:{source_id}:aa:agent-1"),
+            ]
+        );
+        // Compacted-away cursors are rejected by resolve_fork_prefix.
+        assert!(
+            resolve_fork_prefix(
+                &source_session,
+                &compacted_transcript,
+                &wire::CursorId::new(format!("kit-cursor-v1:{source_id}:bu:user-1")),
+            )
+            .is_err()
+        );
+        // Retained tail cursors remain valid.
+        assert_eq!(
+            resolve_fork_prefix(
+                &source_session,
+                &compacted_transcript,
+                &wire::CursorId::new(format!("kit-cursor-v1:{source_id}:bu:user-2")),
+            )
+            .unwrap(),
+            1
+        );
+
+        // End-to-end ACP v2 cursor replay + live & persisted mid-session forks.
+        drop(
+            crate::session::open(
+                &workspace,
+                &source_id,
+                false,
+                false,
+                full_transcript.clone(),
+            )
+            .unwrap(),
+        );
+        let credentials = crate::credentials::CredentialStorage::Memory;
+        crate::provider::store_openrouter_test_credentials(&credentials);
+        let runtime = Runtime::new_with_provider_and_credentials(
+            &workspace,
+            "test-model",
+            crate::ProviderKind::OpenRouter,
+            credentials,
+        )
+        .unwrap();
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let router = v2_router(runtime, SessionRegistry::new());
+        let server = tokio::spawn(async move { router.connect_to(agent_transport).await });
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = agent_client_protocol::Client
+            .v2()
+            .on_receive_notification(
+                async move |notification: wire::UpdateSessionNotification, _cx| {
+                    updates_tx.send(notification).unwrap();
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_notification!(),
+            )
+            .connect_with(client_transport, async move |cx| {
+                cx.send_request(wire::InitializeRequest::new(
+                    wire::ProtocolVersion::V2,
+                    wire::Implementation::new("cursor-fork-test", "0"),
+                ))
+                .block_task()
+                .await?;
+
+                // Resume with replay_from=start emits CursorUpdates with capabilities.fork
+                // for every safe boundary.
+                cx.send_request(
+                    wire::ResumeSessionRequest::new(source_id.clone(), workspace.clone())
+                        .replay_from(wire::ReplayFrom::Start(wire::ReplayFromStart::new())),
+                )
+                .block_task()
+                .await?;
+                let mut replayed_cursors = Vec::new();
+                while let Ok(note) = updates_rx.try_recv() {
+                    if let wire::SessionUpdate::CursorUpdate(cursor) = note.update {
+                        assert!(
+                            cursor
+                                .capabilities
+                                .value()
+                                .is_some_and(|caps| caps.fork.is_some())
+                        );
+                        replayed_cursors.push(cursor);
+                    }
+                }
+                assert_eq!(replayed_cursors.len(), 5);
+                let before_user_2 = replayed_cursors
+                    .iter()
+                    .find(|c| {
+                        matches!(
+                            &c.anchor,
+                            Some(wire::CursorAnchor::UserMessage(a))
+                                if a.message_id.to_string() == "user-2"
+                                    && a.position == wire::CursorAnchorPosition::Before
+                        )
+                    })
+                    .unwrap()
+                    .cursor_id
+                    .clone();
+                let after_tool_batch = replayed_cursors
+                    .iter()
+                    .find(|c| {
+                        matches!(
+                            &c.anchor,
+                            Some(wire::CursorAnchor::ToolCall(a))
+                                if a.tool_call_id.to_string() == "call-2"
+                                    && a.position == wire::CursorAnchorPosition::After
+                        )
+                    })
+                    .unwrap()
+                    .cursor_id
+                    .clone();
+
+                // Partial tool batch cursor and assistant-with-tool-call cursor are rejected with -32602.
+                for bad_cursor in [
+                    format!("kit-cursor-v1:{source_id}:at:call-1"),
+                    format!("kit-cursor-v1:{source_id}:aa:agent-with-tools"),
+                    "kit-cursor-v1:other-session:bu:user-2".into(),
+                ] {
+                    let err = cx
+                        .send_request(
+                            wire::ForkSessionRequest::new(source_id.clone(), workspace.clone())
+                                .cursor_id(wire::CursorId::new(bad_cursor)),
+                        )
+                        .block_task()
+                        .await
+                        .unwrap_err();
+                    assert_eq!(err.code, wire::Error::invalid_params().code);
+                }
+                assert_eq!(crate::session::catalog(&workspace).unwrap().len(), 1);
+
+                // Live mid-session fork before user-2 with kit/fork/replay replays only the prefix
+                // and mints fresh cursors scoped to the new forked session ID.
+                let mut replay_meta = Map::new();
+                replay_meta.insert("kit/fork/replay".into(), Value::Bool(true));
+                let live_fork = cx
+                    .send_request(
+                        wire::ForkSessionRequest::new(source_id.clone(), workspace.clone())
+                            .cursor_id(before_user_2.clone())
+                            .meta(replay_meta),
+                    )
+                    .block_task()
+                    .await?;
+                let live_fork_id = live_fork.session_id.to_string();
+                let mut fork_replay_cursors = Vec::new();
+                let mut saw_user_2 = false;
+                while let Ok(note) = updates_rx.try_recv() {
+                    if note.session_id != live_fork.session_id {
+                        continue;
+                    }
+                    match note.update {
+                        wire::SessionUpdate::UserMessage(msg)
+                            if msg.message_id.to_string() == "user-2" =>
+                        {
+                            saw_user_2 = true;
+                        }
+                        wire::SessionUpdate::CursorUpdate(cursor) => {
+                            assert!(
+                                cursor
+                                    .cursor_id
+                                    .to_string()
+                                    .starts_with(&format!("kit-cursor-v1:{live_fork_id}:"))
+                            );
+                            fork_replay_cursors.push(cursor);
+                        }
+                        _ => {}
+                    }
+                }
+                assert!(!saw_user_2, "prefix before user-2 must exclude user-2");
+                assert_eq!(fork_replay_cursors.len(), 3);
+
+                // A cursor belonging to source_id is rejected when passed against live_fork_id.
+                let cross_session = cx
+                    .send_request(
+                        wire::ForkSessionRequest::new(live_fork_id.clone(), workspace.clone())
+                            .cursor_id(after_tool_batch.clone()),
+                    )
+                    .block_task()
+                    .await
+                    .unwrap_err();
+                assert_eq!(cross_session.code, wire::Error::invalid_params().code);
+
+                // Close both live sessions, then fork the persisted source at after_tool_batch.
+                for id in [
+                    wire::SessionId::new(source_id.clone()),
+                    live_fork.session_id,
+                ] {
+                    cx.send_request(wire::CloseSessionRequest::new(id))
+                        .block_task()
+                        .await?;
+                }
+                let live_fork_saved = crate::session::load(&workspace, &live_fork_id).unwrap();
+                assert_eq!(live_fork_saved.len(), 6);
+
+                let saved_fork = cx
+                    .send_request(
+                        wire::ForkSessionRequest::new(source_id.clone(), workspace.clone())
+                            .cursor_id(after_tool_batch),
+                    )
+                    .block_task()
+                    .await?;
+                let saved_fork_id = saved_fork.session_id.to_string();
+                cx.send_request(wire::CloseSessionRequest::new(saved_fork.session_id))
+                    .block_task()
+                    .await?;
+                let saved_fork_items = crate::session::load(&workspace, &saved_fork_id).unwrap();
+                assert_eq!(saved_fork_items.len(), 5);
+                assert!(!crate::transcript::has_unanswered_tool_calls(
+                    &saved_fork_items
+                ));
+                Ok(())
+            });
+        let result = timeout(Duration::from_secs(30), client).await;
+        server.abort();
+        let _ = server.await;
+        result
+            .expect("v2 cursor fork client timed out")
+            .expect("v2 cursor fork client failed");
     }
 
     #[tokio::test]
@@ -9489,13 +10058,16 @@ for line in sys.stdin:
 
             let cancellation = handle.cancellation_handle().checkpoint();
             let compacted = compact_for_switch(
-                &session_id,
-                &integration,
-                &handle,
+                TurnContext {
+                    session_id: &session_id,
+                    integration: &integration,
+                    handle: &handle,
+                    sink: &sink,
+                    activity: &activity,
+                },
                 &mut driver,
-                &sink,
+                &mut SessionCursorTracker::default(),
                 cancellation,
-                &activity,
             )
             .await;
             assert_eq!(selection.selection().unwrap().model, "gpt-5.4");

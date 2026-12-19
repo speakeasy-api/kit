@@ -13,7 +13,7 @@
 //! what the model already said, and removing it would rewrite history the
 //! model can see. A result recording the absent outcome is the truthful pair.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use agentkit_core::{
     Item, ItemKind, MetadataMap, Part, Timestamp, ToolCallId, ToolOutput, ToolResultPart,
@@ -98,6 +98,221 @@ pub(crate) fn rebind_forked_transcript(transcript: &mut [Item], session_id: &str
             !(assistant && is_media && !rebound)
         });
     }
+}
+
+/// Kind of safe fork boundary inside a canonical transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum ForkBoundaryKind {
+    /// Immediately before a committed user message with durable message identity
+    /// (`prefix_len` excludes the user item).
+    BeforeUserMessage(String),
+    /// Immediately after a committed assistant message with durable message
+    /// identity and no open tool calls (`prefix_len` includes the assistant item).
+    AfterAgentMessage(String),
+    /// Immediately after the tool-result item that completes a tool-call batch
+    /// (`prefix_len` includes the completed tool-result item), anchored to the
+    /// final answered tool call ID of that batch.
+    AfterToolCall(String),
+}
+
+/// One validated, unambiguous fork point in a canonical transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ForkBoundary {
+    pub(crate) kind: ForkBoundaryKind,
+    /// Number of items in `transcript` kept when forking at this boundary
+    /// (`transcript[..prefix_len]`). Always at least 1 and at most `transcript.len()`.
+    pub(crate) prefix_len: usize,
+}
+
+/// Computes every safe, unambiguous fork boundary in `transcript` in timeline order.
+///
+/// Boundaries are anchored only to durable persisted identities (`message_id_key`
+/// on user/assistant text parts, or `ToolCallPart.id` on completed tool batches)
+/// and never cut through an incomplete tool-call batch, a multi-item streamed
+/// assistant message, a compaction summary, or a duplicate/ambiguous identity.
+pub(crate) fn fork_boundaries(
+    transcript: &[Item],
+    message_id_key: &str,
+    is_replayable_part: impl Fn(&Part) -> bool,
+) -> Vec<ForkBoundary> {
+    let mut user_id_counts: HashMap<&str, usize> = HashMap::new();
+    let mut agent_id_last_index: HashMap<&str, usize> = HashMap::new();
+    let mut agent_id_runs: HashMap<&str, usize> = HashMap::new();
+    let mut active_agent_id: Option<&str> = None;
+    let mut tool_call_id_counts: HashMap<&str, usize> = HashMap::new();
+    let mut tool_result_id_counts: HashMap<&str, usize> = HashMap::new();
+
+    for (idx, item) in transcript.iter().enumerate() {
+        if crate::protocols::acp::model_switch::is_compact_marker(item) {
+            continue;
+        }
+        match item.kind {
+            ItemKind::User if !crate::compaction::is_compaction_summary(item) => {
+                active_agent_id = None;
+                if let Some(id) = item
+                    .metadata
+                    .get(message_id_key)
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                {
+                    *user_id_counts.entry(id).or_default() += 1;
+                }
+            }
+            ItemKind::Assistant => {
+                let mut saw_text_id = false;
+                for part in &item.parts {
+                    match part {
+                        Part::Text(text) => {
+                            if let Some(id) = text
+                                .metadata
+                                .get(message_id_key)
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                            {
+                                saw_text_id = true;
+                                if active_agent_id != Some(id) {
+                                    *agent_id_runs.entry(id).or_default() += 1;
+                                    active_agent_id = Some(id);
+                                }
+                                agent_id_last_index.insert(id, idx);
+                            }
+                        }
+                        Part::ToolCall(call) if !call.id.0.is_empty() => {
+                            *tool_call_id_counts.entry(call.id.0.as_str()).or_default() += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                if !saw_text_id {
+                    active_agent_id = None;
+                }
+            }
+            ItemKind::Tool => {
+                active_agent_id = None;
+                for part in &item.parts {
+                    if let Part::ToolResult(result) = part
+                        && !result.call_id.0.is_empty()
+                    {
+                        *tool_result_id_counts
+                            .entry(result.call_id.0.as_str())
+                            .or_default() += 1;
+                    }
+                }
+            }
+            _ => {
+                active_agent_id = None;
+            }
+        }
+    }
+
+    let mut boundaries = Vec::new();
+    let mut open_calls: HashSet<&str> = HashSet::new();
+    let mut tainted = false;
+    let mut has_non_marker_prefix = false;
+
+    for (idx, item) in transcript.iter().enumerate() {
+        if crate::protocols::acp::model_switch::is_compact_marker(item) {
+            continue;
+        }
+        match item.kind {
+            ItemKind::User => {
+                if !open_calls.is_empty() {
+                    tainted = true;
+                }
+                if !crate::compaction::is_compaction_summary(item)
+                    && !tainted
+                    && open_calls.is_empty()
+                    && has_non_marker_prefix
+                    && item.parts.iter().any(&is_replayable_part)
+                    && let Some(id) = item
+                        .metadata
+                        .get(message_id_key)
+                        .and_then(Value::as_str)
+                        .filter(|id| !id.is_empty() && user_id_counts.get(*id) == Some(&1))
+                {
+                    boundaries.push(ForkBoundary {
+                        kind: ForkBoundaryKind::BeforeUserMessage(id.to_owned()),
+                        prefix_len: idx,
+                    });
+                }
+            }
+            ItemKind::Assistant => {
+                let mut calls = Vec::new();
+                let mut last_text_id = None;
+                for part in &item.parts {
+                    match part {
+                        Part::ToolCall(call) => calls.push(call.id.0.as_str()),
+                        Part::Text(text) if is_replayable_part(part) => {
+                            if let Some(id) = text
+                                .metadata
+                                .get(message_id_key)
+                                .and_then(Value::as_str)
+                                .filter(|id| !id.is_empty())
+                            {
+                                last_text_id = Some(id);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !calls.is_empty() {
+                    if !open_calls.is_empty() {
+                        tainted = true;
+                    }
+                    for call_id in calls {
+                        if call_id.is_empty()
+                            || tool_call_id_counts.get(call_id) != Some(&1)
+                            || !open_calls.insert(call_id)
+                        {
+                            tainted = true;
+                        }
+                    }
+                } else if !tainted
+                    && open_calls.is_empty()
+                    && let Some(id) = last_text_id
+                    && agent_id_runs.get(id) == Some(&1)
+                    && agent_id_last_index.get(id) == Some(&idx)
+                {
+                    boundaries.push(ForkBoundary {
+                        kind: ForkBoundaryKind::AfterAgentMessage(id.to_owned()),
+                        prefix_len: idx + 1,
+                    });
+                }
+            }
+            ItemKind::Tool => {
+                let mut answered_any = false;
+                let mut last_answered = None;
+                for part in &item.parts {
+                    if let Part::ToolResult(result) = part {
+                        let call_id = result.call_id.0.as_str();
+                        if open_calls.remove(call_id) {
+                            answered_any = true;
+                            last_answered = Some(call_id);
+                        } else {
+                            tainted = true;
+                        }
+                    }
+                }
+                if answered_any
+                    && open_calls.is_empty()
+                    && !tainted
+                    && let Some(call_id) = last_answered
+                    && tool_call_id_counts.get(call_id) == Some(&1)
+                    && tool_result_id_counts.get(call_id) == Some(&1)
+                {
+                    boundaries.push(ForkBoundary {
+                        kind: ForkBoundaryKind::AfterToolCall(call_id.to_owned()),
+                        prefix_len: idx + 1,
+                    });
+                }
+            }
+            ItemKind::System | ItemKind::Developer | ItemKind::Context | ItemKind::Notification => {
+            }
+        }
+        has_non_marker_prefix = true;
+    }
+
+    boundaries
 }
 
 /// Reports whether any tool call in `transcript` is still unanswered.
@@ -291,5 +506,112 @@ mod tests {
 
         assert_eq!(synthesized.len(), 1, "only the unanswered call is repaired");
         assert!(!has_unanswered_tool_calls(&transcript));
+    }
+
+    #[test]
+    fn fork_boundaries_identifies_safe_points_and_rejects_partial_or_ambiguous_cuts() {
+        const KEY: &str = "dev.kit.acp.message_id";
+        let user = |text: &str, id: &str| {
+            let mut item = Item::text(ItemKind::User, text);
+            item.metadata.insert(KEY.into(), json!(id));
+            item
+        };
+        let agent = |text: &str, id: &str| {
+            let mut item = Item::text(ItemKind::Assistant, text);
+            if let Part::Text(part) = &mut item.parts[0] {
+                part.metadata.insert(KEY.into(), json!(id));
+            }
+            item
+        };
+        let mut assistant_with_calls = agent("running tools", "a-calls");
+        assistant_with_calls
+            .parts
+            .push(Part::ToolCall(ToolCallPart::new(
+                "c1",
+                "compose",
+                json!({}),
+            )));
+        assistant_with_calls
+            .parts
+            .push(Part::ToolCall(ToolCallPart::new(
+                "c2",
+                "compose",
+                json!({}),
+            )));
+
+        let transcript = vec![
+            Item::text(ItemKind::System, "system"),
+            user("first", "u1"),
+            assistant_with_calls,
+            result("c1"),
+            result("c2"),
+            agent("part 1 ", "a-multi"),
+            agent("part 2", "a-multi"),
+            user("second", "u2"),
+            agent("done", "a-final"),
+        ];
+
+        let boundaries = fork_boundaries(&transcript, KEY, |part| {
+            matches!(part, Part::Text(_) | Part::Media(_))
+        });
+        assert_eq!(
+            boundaries,
+            vec![
+                ForkBoundary {
+                    kind: ForkBoundaryKind::BeforeUserMessage("u1".into()),
+                    prefix_len: 1,
+                },
+                ForkBoundary {
+                    kind: ForkBoundaryKind::AfterToolCall("c2".into()),
+                    prefix_len: 5,
+                },
+                ForkBoundary {
+                    kind: ForkBoundaryKind::AfterAgentMessage("a-multi".into()),
+                    prefix_len: 7,
+                },
+                ForkBoundary {
+                    kind: ForkBoundaryKind::BeforeUserMessage("u2".into()),
+                    prefix_len: 7,
+                },
+                ForkBoundary {
+                    kind: ForkBoundaryKind::AfterAgentMessage("a-final".into()),
+                    prefix_len: 9,
+                },
+            ]
+        );
+
+        // Leading user without preceding system item cannot produce an empty prefix.
+        let no_system = vec![user("only", "u0")];
+        assert!(fork_boundaries(&no_system, KEY, |_| true).is_empty());
+
+        // Duplicate message IDs are excluded as ambiguous.
+        let dup_user = vec![
+            Item::text(ItemKind::System, "system"),
+            user("first", "dup"),
+            agent("ok", "a1"),
+            user("second", "dup"),
+        ];
+        assert_eq!(
+            fork_boundaries(&dup_user, KEY, |_| true),
+            vec![ForkBoundary {
+                kind: ForkBoundaryKind::AfterAgentMessage("a1".into()),
+                prefix_len: 3,
+            }]
+        );
+
+        // Orphan tool results taint subsequent boundaries.
+        let orphan_tool = vec![
+            Item::text(ItemKind::System, "system"),
+            user("first", "u1"),
+            result("orphan"),
+            user("second", "u2"),
+        ];
+        assert_eq!(
+            fork_boundaries(&orphan_tool, KEY, |_| true),
+            vec![ForkBoundary {
+                kind: ForkBoundaryKind::BeforeUserMessage("u1".into()),
+                prefix_len: 1,
+            }]
+        );
     }
 }
