@@ -1518,10 +1518,10 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     );
     let mut user_rules = Vec::new();
     let mut visible_images: Vec<(usize, usize, Option<String>, i16)> = Vec::new();
-    let mut materialize = |row: &crate::tui::app::CachedTranscriptRow| {
+    let mut materialize = |row: &crate::tui::app::CachedTranscriptRow, code: Option<CodeHit>| {
         visible.push(row.0.clone());
         app.row_calls.push(row.1.0.clone());
-        app.row_code.push(row.1.1.clone());
+        app.row_code.push(code);
         app.row_links.push(row.2.clone());
     };
     if offset < transcript_rows && !app.blocks.is_empty() {
@@ -1541,7 +1541,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             }
             let separator_rows = usize::from(span_start > 0);
             if separator_rows > 0 && offset <= span_start && span_start < end {
-                materialize(&separator);
+                materialize(&separator, None);
             }
             let content_start = span_start + separator_rows;
             if let Some(block) = &app.transcript_cache[block_index] {
@@ -1551,7 +1551,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                     if absolute >= end {
                         break;
                     }
-                    materialize(row);
+                    materialize(row, block.resolved_code_hit(row_index));
                     if matches!(app.blocks[block_index], Block::User(_))
                         && row_index + 1 == block.rows.len()
                     {
@@ -1578,7 +1578,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     if !working_rows.is_empty() && transcript_rows < end {
         let separator_row = transcript_rows;
         if offset <= separator_row && separator_row < end {
-            materialize(&separator);
+            materialize(&separator, None);
         }
         let content_start = separator_row + 1;
         let first_row = offset.saturating_sub(content_start);
@@ -1586,7 +1586,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             if content_start + row_index >= end {
                 break;
             }
-            materialize(row);
+            materialize(row, row.1.1.clone());
         }
     }
     let row_widths: Vec<usize> = visible.iter().map(ratatui::text::Line::width).collect();
@@ -1832,6 +1832,7 @@ fn refresh_transcript_cache_pass(
                 prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
                 prefix_open_fence: None,
                 open_fence_start_row: None,
+                open_fence_end: None,
             }
         };
         if missing || cached.rows.len() != old_count {
@@ -1892,6 +1893,7 @@ fn incremental_agent_rows(
             prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
             prefix_open_fence: None,
             open_fence_start_row: None,
+            open_fence_end: None,
         });
     let offset = cached.stable_prefix.len();
     let suffix = &text[offset..];
@@ -1909,15 +1911,6 @@ fn incremental_agent_rows(
         initial_fence,
         stable_lines,
     );
-    if let (Some(start_row), Some(content_end)) =
-        (cached.open_fence_start_row, rendered.continued_fence_end)
-    {
-        for row in &mut cached.rows[start_row..cached.prefix_rows] {
-            if let Some(hit) = &mut row.1.1 {
-                hit.range.end = content_end;
-            }
-        }
-    }
     let mut rows = rendered.rows;
     let mut images = rendered.images;
     let new_prefix_rows = rows
@@ -1933,6 +1926,27 @@ fn incremental_agent_rows(
             Some(cached.prefix_rows + offset_row)
         } else {
             cached.open_fence_start_row
+        }
+    } else {
+        None
+    };
+    let fence_closed =
+        rendered.fence_after_prefix.is_none() || rendered.opened_fence_line.is_some();
+    if fence_closed
+        && let (Some(start_row), Some(content_end)) =
+            (cached.open_fence_start_row, rendered.continued_fence_end)
+    {
+        for row in &mut cached.rows[start_row..cached.prefix_rows] {
+            if let Some(hit) = &mut row.1.1 {
+                hit.range.end = content_end;
+            }
+        }
+    }
+    let next_open_fence_end = if rendered.fence_after_prefix.is_some() {
+        if rendered.opened_fence_line.is_some() {
+            None
+        } else {
+            rendered.continued_fence_end
         }
     } else {
         None
@@ -1953,6 +1967,7 @@ fn incremental_agent_rows(
     cached.prefix_syntax_budget = rendered.budget_after_prefix;
     cached.prefix_open_fence = rendered.fence_after_prefix;
     cached.open_fence_start_row = next_open_fence_start_row;
+    cached.open_fence_end = next_open_fence_end;
     cached.revision = revision;
     cached
 }
@@ -3999,6 +4014,34 @@ mod tests {
             .collect()
     }
 
+    fn assert_cached_block_rows_equal(
+        cached: &super::CachedTranscriptBlock,
+        expected: &[super::CachedTranscriptRow],
+    ) {
+        assert_eq!(cached.rows.len(), expected.len());
+        if cached.prefix_open_fence.is_none() {
+            assert_eq!(cached.open_fence_end, None);
+        }
+        for (index, (actual, expected)) in cached.rows.iter().zip(expected).enumerate() {
+            assert_eq!(actual.0, expected.0);
+            assert_eq!(actual.1.0, expected.1.0);
+            let resolved = cached.resolved_code_hit(index);
+            assert_eq!(
+                resolved.as_ref().map(|hit| (hit.block, &hit.range)),
+                expected.1.1.as_ref().map(|hit| (hit.block, &hit.range))
+            );
+            if cached.prefix_open_fence.is_none() {
+                assert_eq!(
+                    actual.1.1.as_ref().map(|hit| (hit.block, &hit.range)),
+                    expected.1.1.as_ref().map(|hit| (hit.block, &hit.range))
+                );
+            }
+            assert_eq!(actual.1.2, expected.1.2);
+            assert_eq!(actual.2, expected.2);
+            assert_eq!(actual.3, expected.3);
+        }
+    }
+
     fn assert_transcript_rows_equal(
         actual: &[super::CachedTranscriptRow],
         expected: &[super::CachedTranscriptRow],
@@ -4270,7 +4313,7 @@ mod tests {
                     let (expected, placements) =
                         super::transcript_block_rows(&app, 0, 19, reserve_images);
                     let cached = app.transcript_cache[0].as_ref().unwrap();
-                    assert_transcript_rows_equal(&cached.rows, &expected);
+                    assert_cached_block_rows_equal(cached, &expected);
                     assert_eq!(
                         cached
                             .images
@@ -4291,8 +4334,8 @@ mod tests {
                         append: false,
                     });
                     refresh_transcript_cache_with_images(&mut app, &mut images, width);
-                    assert_transcript_rows_equal(
-                        &app.transcript_cache[0].as_ref().unwrap().rows,
+                    assert_cached_block_rows_equal(
+                        app.transcript_cache[0].as_ref().unwrap(),
                         &super::transcript_block_rows(&app, 0, width, reserve_images).0,
                     );
                 }

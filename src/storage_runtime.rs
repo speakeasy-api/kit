@@ -160,6 +160,25 @@ pub fn finish_best_effort_recovery(filesystem: &crate::resilient_fs::Fs) {
     report_best_effort(status, &mut None);
 }
 
+/// Bounded fallback interval while completely idle so transitions that cannot
+/// signal the worker (such as mutex poisoning or direct non-Tokio cancellation
+/// of `shutdown_token()`) are still observed.
+const IDLE_RECOVERY_FALLBACK: Duration = Duration::from_secs(10);
+
+fn next_recovery_wait(
+    strict_pending: bool,
+    best_pending: bool,
+    pending_rebase: bool,
+    exhausted: bool,
+    delay_secs: u64,
+) -> Duration {
+    if strict_pending || best_pending || pending_rebase || exhausted {
+        Duration::from_secs(delay_secs)
+    } else {
+        IDLE_RECOVERY_FALLBACK
+    }
+}
+
 /// Start one recovery worker for the process, independent of session handles.
 /// A turn completing or a session closing does not stop this worker or discard
 /// the filesystem's pending changes.
@@ -167,6 +186,16 @@ pub fn start_recovery_worker() {
     // Register before starting any worker or initializing its filesystem. An
     // existing application-provided handler takes precedence.
     let _ = crate::resilient_fs::set_allocation_failure_handler(noallocation_failure_exit);
+    // Bridge direct `shutdown_token().cancel()` calls when a Tokio runtime is active.
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        static SHUTDOWN_BRIDGE: OnceLock<()> = OnceLock::new();
+        SHUTDOWN_BRIDGE.get_or_init(|| {
+            handle.spawn(async {
+                shutdown_token().cancelled().await;
+                notify_recovery_worker();
+            });
+        });
+    }
     WORKER.get_or_init(|| {
         let worker = std::thread::Builder::new()
             .name("kit-storage-recovery".into())
@@ -216,6 +245,9 @@ pub fn start_recovery_worker() {
                             delay = (delay * 2).min(30);
                         }
                     } else {
+                        if fs.has_pending_rebase() {
+                            let _ = fs.recover();
+                        }
                         if warned {
                             let _ = std::io::stderr().write_all(
                                 b"kit: internal storage recovered; pending changes are persisted.\n",
@@ -231,9 +263,15 @@ pub fn start_recovery_worker() {
                         finish_best_effort_recovery(best_effort);
                         return;
                     }
-                    let timeout = (strict_pending || best_pending || status.exhausted)
-                        .then(|| Duration::from_secs(delay));
-                    wait_for_wakeup(seen, timeout);
+                    let pending_rebase = fs.has_pending_rebase() || best_effort.has_pending_rebase();
+                    let timeout = next_recovery_wait(
+                        strict_pending,
+                        best_pending,
+                        pending_rebase,
+                        status.exhausted,
+                        delay,
+                    );
+                    wait_for_wakeup(seen, Some(timeout));
                 }
             });
         if worker.is_err() {
@@ -423,5 +461,42 @@ mod tests {
         entered_rx.recv().unwrap();
         super::notify_recovery_worker();
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn drained_dropped_best_effort_scope_does_not_self_wake_recovery_worker() {
+        use crate::resilient_fs::{BestEffortStatus, DiskBackend, Fs};
+        let directory = tempfile::tempdir().unwrap();
+        let strict = Fs::new(std::sync::Arc::new(DiskBackend));
+        let optional = strict.best_effort(1024, 16);
+        optional
+            .write(directory.path().join("transcript"), b"prefix")
+            .unwrap();
+        optional.abandon_best_effort().unwrap();
+        assert_eq!(
+            optional.best_effort_status(),
+            Some(BestEffortStatus::Dropped)
+        );
+        // Once drained, repeated recovery passes over the dropped tombstone must
+        // not advance the wakeup generation into a tight self-wakeup loop.
+        let seen = super::wakeup_generation();
+        assert_eq!(
+            super::recover_best_effort(&optional),
+            Some(BestEffortStatus::Dropped)
+        );
+        assert_eq!(super::wakeup_generation(), seen);
+    }
+
+    #[test]
+    fn recovery_wait_uses_backoff_for_pending_rebase_and_bounded_fallback_when_idle() {
+        use std::time::Duration;
+        assert_eq!(
+            super::next_recovery_wait(false, false, true, false, 1),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            super::next_recovery_wait(false, false, false, false, 1),
+            super::IDLE_RECOVERY_FALLBACK
+        );
     }
 }

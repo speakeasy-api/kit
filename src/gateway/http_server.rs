@@ -397,10 +397,18 @@ impl Connection {
             // Setup is serialized before the session request; the actor, not
             // this wait, owns the child request. Cancellation only drops a lease.
             tokio::time::timeout(Duration::from_secs(10), async {
+                let mut existing_ack: Vec<String> = Vec::new();
                 loop {
-                    self.flush(channel)
+                    let delivered = self
+                        .flush_selected(channel, None, None)
                         .await
                         .map_err(|error| Failure::unavailable(error.to_string()))?;
+                    if !delivered.is_empty() {
+                        existing_ack = self
+                            .flush_selected(channel, None, Some(&delivered))
+                            .await
+                            .map_err(|error| Failure::unavailable(error.to_string()))?;
+                    }
                     for output in control.poll().await? {
                         if output["id"] == initialize_id {
                             if output.get("error").is_some() {
@@ -409,9 +417,16 @@ impl Connection {
                             return Ok(());
                         }
                     }
+                    if !existing_ack.is_empty() {
+                        tokio::task::yield_now().await;
+                        existing_ack.clear();
+                        continue;
+                    }
+                    let new_child = std::pin::pin!(control.entry.activity.changed());
+                    let existing = std::pin::pin!(wait_any_control_activity(&mut self.controls));
                     let _ = tokio::time::timeout(
                         Duration::from_millis(100),
-                        control.entry.activity.changed(),
+                        select(new_child, existing),
                     )
                     .await;
                 }
@@ -440,21 +455,32 @@ impl Connection {
         Ok(None)
     }
 
+    #[cfg(test)]
     async fn flush(&mut self, channel: &BoundedChannel) -> agent_client_protocol::Result<()> {
         self.flush_with_response(channel, None).await.map(|_| ())
     }
 
+    #[cfg(test)]
     async fn flush_with_response(
         &mut self,
         channel: &BoundedChannel,
         response: Option<Value>,
-    ) -> agent_client_protocol::Result<bool> {
+    ) -> agent_client_protocol::Result<Vec<String>> {
+        self.flush_selected(channel, response, None).await
+    }
+
+    async fn flush_selected(
+        &mut self,
+        channel: &BoundedChannel,
+        response: Option<Value>,
+        targets: Option<&[String]>,
+    ) -> agent_client_protocol::Result<Vec<String>> {
         let deadline = tokio::time::Instant::now() + OUTPUT_DRAIN_TIMEOUT;
         let drain = async {
             if let Some(response) = response {
                 send(channel, response, deadline).await?;
             }
-            self.flush_before(channel, deadline).await
+            self.flush_before(channel, deadline, targets).await
         };
         let timeout = std::pin::pin!(tokio::time::sleep_until(deadline));
         let drain = std::pin::pin!(drain);
@@ -469,15 +495,21 @@ impl Connection {
         &mut self,
         channel: &BoundedChannel,
         deadline: tokio::time::Instant,
-    ) -> agent_client_protocol::Result<bool> {
-        let mut delivered = false;
+        targets: Option<&[String]>,
+    ) -> agent_client_protocol::Result<Vec<String>> {
+        let mut delivered = Vec::new();
         let mut failed = Vec::new();
-        for (id, control) in &mut self.controls {
+        let ids: Vec<String> = match targets {
+            Some(ids) => ids.to_vec(),
+            None => self.controls.keys().cloned().collect(),
+        };
+        for id in ids {
+            let Some(control) = self.controls.get_mut(&id) else {
+                continue;
+            };
             match control.poll().await {
                 Ok(messages) => {
-                    if !messages.is_empty() {
-                        delivered = true;
-                    }
+                    let sent_any = !messages.is_empty();
                     for message in messages {
                         send(channel, message, deadline).await?;
                     }
@@ -503,9 +535,11 @@ impl Connection {
                             )
                             .await?;
                         }
+                    } else if sent_any {
+                        delivered.push(id);
                     }
                 }
-                Err(error) => failed.push((id.clone(), error)),
+                Err(error) => failed.push((id, error)),
             }
         }
         self.controls.retain(|_, control| !control.closed);
@@ -560,99 +594,146 @@ impl Connection {
     }
 
     async fn run(mut self, mut channel: BoundedChannel) -> agent_client_protocol::Result<()> {
+        enum Wakeup {
+            PendingAck,
+            Activity(Vec<String>),
+            LeaseTick,
+        }
         // Keep active controller leases renewed well inside the 15s LEASE window
         // while relying on actor activity notifications for immediate output delivery.
         let mut lease_tick = tokio::time::interval(super::LEASE / 3);
         lease_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut pending_ack = false;
+        let mut pending_ack: Vec<String> = Vec::new();
         loop {
-            let frame = {
+            let next = {
                 let received = std::pin::pin!(channel.rx.next());
                 let has_controls = !self.controls.is_empty();
+                let has_pending_ack = !pending_ack.is_empty() && has_controls;
                 let activity = std::pin::pin!(async {
-                    if pending_ack && has_controls {
+                    if has_pending_ack {
                         tokio::task::yield_now().await;
+                        Wakeup::PendingAck
                     } else {
-                        wait_any_control_activity(&mut self.controls).await;
+                        Wakeup::Activity(wait_any_control_activity(&mut self.controls).await)
                     }
                 });
                 let ticked = std::pin::pin!(async {
                     if has_controls {
                         lease_tick.tick().await;
+                        Wakeup::LeaseTick
                     } else {
-                        std::future::pending::<()>().await;
+                        std::future::pending::<Wakeup>().await
                     }
                 });
                 let wakeup = std::pin::pin!(select(activity, ticked));
                 match select(received, wakeup).await {
-                    Either::Left((frame, _)) => Some(frame),
-                    Either::Right(_) => None,
+                    Either::Left((frame, _)) => Either::Left(frame),
+                    Either::Right((Either::Left((wake, _)), _)) => Either::Right(wake),
+                    Either::Right((Either::Right((wake, _)), _)) => Either::Right(wake),
                 }
             };
-            if let Some(frame) = frame {
-                let Some(charged_frame) = frame else {
-                    return Ok(());
-                };
-                let charged_frame = Arc::new(charged_frame);
-                // Retain admission through the actor await and child writer handoff.
-                let message = match charged_frame.decode() {
-                    TransportFrame::Single(message) => message,
-                    TransportFrame::Malformed { error, .. } => return Err(error),
-                    _ => return Err(channel.tx.fail("unsupported ACP frame")),
-                };
-                let message = serde_json::to_value(message).map_err(sdk_error)?;
-                let id = message.get("id").cloned();
-                let response = match self.request(message, &channel, &charged_frame).await {
-                    Ok(Some(result)) => id.map(|id| {
-                        object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)])
-                    }),
-                    Ok(None) => None,
-                    Err(error) => {
-                        // A notification has no reply ID. If actor admission
-                        // rejects it, fail the transport instead of hiding
-                        // accepted-but-unperformed work from the sender.
-                        let Some(id) = id else {
-                            return Err(channel.tx.fail(&error.1));
-                        };
-                        Some(object([
-                            ("jsonrpc", "2.0".into()),
-                            ("id", id),
-                            (
-                                "error",
-                                object([
-                                    ("code", (-32000).into()),
-                                    ("data", error.data()),
-                                    ("message", error.1.into()),
-                                ]),
-                            ),
-                        ]))
+            match next {
+                Either::Left(frame) => {
+                    let Some(charged_frame) = frame else {
+                        return Ok(());
+                    };
+                    let charged_frame = Arc::new(charged_frame);
+                    // Retain admission through the actor await and child writer handoff.
+                    let message = match charged_frame.decode() {
+                        TransportFrame::Single(message) => message,
+                        TransportFrame::Malformed { error, .. } => return Err(error),
+                        _ => return Err(channel.tx.fail("unsupported ACP frame")),
+                    };
+                    let message = serde_json::to_value(message).map_err(sdk_error)?;
+                    let id = message.get("id").cloned();
+                    let response = match self.request(message, &channel, &charged_frame).await {
+                        Ok(Some(result)) => id.map(|id| {
+                            object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)])
+                        }),
+                        Ok(None) => None,
+                        Err(error) => {
+                            // A notification has no reply ID. If actor admission
+                            // rejects it, fail the transport instead of hiding
+                            // accepted-but-unperformed work from the sender.
+                            let Some(id) = id else {
+                                return Err(channel.tx.fail(&error.1));
+                            };
+                            Some(object([
+                                ("jsonrpc", "2.0".into()),
+                                ("id", id),
+                                (
+                                    "error",
+                                    object([
+                                        ("code", (-32000).into()),
+                                        ("data", error.data()),
+                                        ("message", error.1.into()),
+                                    ]),
+                                ),
+                            ]))
+                        }
+                    };
+                    let delivered = self.flush_selected(&channel, response, None).await?;
+                    drop(charged_frame);
+                    // Acknowledge delivered cursors immediately before any subsequent
+                    // inbound request can block; carry over only multi-batch backlogs.
+                    pending_ack = if delivered.is_empty() {
+                        Vec::new()
+                    } else {
+                        self.flush_selected(&channel, None, Some(&delivered))
+                            .await?
+                    };
+                }
+                Either::Right(Wakeup::PendingAck) => {
+                    let targets = std::mem::take(&mut pending_ack);
+                    pending_ack = self.flush_selected(&channel, None, Some(&targets)).await?;
+                }
+                Either::Right(Wakeup::Activity(ids)) => {
+                    let delivered = self.flush_selected(&channel, None, Some(&ids)).await?;
+                    if !delivered.is_empty() {
+                        pending_ack = self
+                            .flush_selected(&channel, None, Some(&delivered))
+                            .await?;
                     }
-                };
-                pending_ack = self.flush_with_response(&channel, response).await?;
-                drop(charged_frame);
-            } else {
-                pending_ack = self.flush_with_response(&channel, None).await?;
+                }
+                Either::Right(Wakeup::LeaseTick) => {
+                    let delivered = self.flush_selected(&channel, None, None).await?;
+                    if !delivered.is_empty() {
+                        pending_ack = self
+                            .flush_selected(&channel, None, Some(&delivered))
+                            .await?;
+                    }
+                }
             }
         }
     }
 }
 
-async fn wait_any_control_activity(controls: &mut HashMap<String, Control>) {
+async fn wait_any_control_activity(controls: &mut HashMap<String, Control>) -> Vec<String> {
     if controls.is_empty() {
         std::future::pending::<()>().await;
-        return;
+        return Vec::new();
     }
     if controls.len() == 1
-        && let Some(control) = controls.values_mut().next()
+        && let Some((id, control)) = controls.iter_mut().next()
     {
         let _ = control.entry.activity.changed().await;
-        return;
+        return vec![id.clone()];
     }
-    let waiters: Vec<_> = controls
-        .values_mut()
-        .map(|control| Box::pin(control.entry.activity.changed()))
-        .collect();
-    let _ = futures_util::future::select_all(waiters).await;
+    let mut ids = Vec::with_capacity(controls.len());
+    let mut waiters = Vec::with_capacity(controls.len());
+    for (id, control) in controls.iter_mut() {
+        ids.push(id.clone());
+        waiters.push(Box::pin(control.entry.activity.changed()));
+    }
+    let (_, index, remaining) = futures_util::future::select_all(waiters).await;
+    drop(remaining);
+    let mut ready = vec![ids.swap_remove(index)];
+    for (id, control) in controls.iter() {
+        if id != &ready[0] && !matches!(control.entry.activity.has_changed(), Ok(false)) {
+            ready.push(id.clone());
+        }
+    }
+    ready
 }
 
 fn sdk_error(error: impl std::fmt::Display) -> agent_client_protocol::Error {
@@ -1427,6 +1508,79 @@ mod tests {
         assert!(matches!(ack.request, Request::Poll { cursor: 1, .. }));
         assert_eq!(tokio::time::Instant::now(), started);
         ack.reply.send(Ok(json!({"events": []}))).unwrap();
+
+        drop(peer);
+        let _ = run.await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_wakeup_polls_only_ready_controller_not_idle_sibling() {
+        let directory = tempfile::tempdir().unwrap();
+        let token = directory.path().join("token");
+        std::fs::write(&token, "test-token").unwrap();
+        let gateway = Arc::new(Gateway {
+            stopping: AtomicBool::new(false),
+            token: BearerToken::load(&token).unwrap(),
+            roots: Vec::new(),
+            sessions: Mutex::new(HashMap::new()),
+        });
+        let mut connection = Connection::new(gateway);
+        let [(mut active_rx, active_tx), (mut idle_rx, _idle_tx)] = ["active", "idle"].map(|id| {
+            let (sender, receiver) = mpsc::channel::<Envelope>(4);
+            let (_stopped, stopped) = watch::channel(());
+            let (activity_tx, activity) = watch::channel(0u64);
+            connection.controls.insert(
+                id.into(),
+                Control {
+                    session: id.into(),
+                    attachment: format!("{id}-att"),
+                    entry: Entry {
+                        root: PathBuf::new(),
+                        sender,
+                        stopped,
+                        activity,
+                    },
+                    cursor: 0,
+                    closed: false,
+                    pending: HashMap::new(),
+                },
+            );
+            (receiver, activity_tx)
+        });
+        let (channel, mut peer) = BoundedChannel::duplex(limits()).unwrap();
+        let run = tokio::spawn(connection.run(channel));
+
+        // Initial t=0 lease tick polls both controllers.
+        for rx in [&mut active_rx, &mut idle_rx] {
+            let poll = rx.recv().await.unwrap();
+            assert!(matches!(poll.request, Request::Poll { cursor: 0, .. }));
+            poll.reply.send(Ok(json!({"events": []}))).unwrap();
+        }
+
+        // Only `active` emits activity; `idle` must not be polled before lease tick.
+        active_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        let woke = active_rx.recv().await.unwrap();
+        assert!(matches!(woke.request, Request::Poll { cursor: 0, .. }));
+        woke.reply
+            .send(Ok(json!({
+                "events": [{
+                    "cursor": 1,
+                    "message": {"jsonrpc": "2.0", "method": "session/update", "params": {"n": 42}}
+                }]
+            })))
+            .unwrap();
+        let delivered = peer.rx.next().await.unwrap();
+        let frame = serde_json::from_slice::<Value>(delivered.as_bytes()).unwrap();
+        assert_eq!(frame["params"]["n"], 42);
+
+        let ack = active_rx.recv().await.unwrap();
+        assert!(matches!(ack.request, Request::Poll { cursor: 1, .. }));
+        ack.reply.send(Ok(json!({"events": []}))).unwrap();
+        tokio::task::yield_now().await;
+        assert!(
+            idle_rx.try_recv().is_err(),
+            "idle sibling session must not be polled on another session's activity"
+        );
 
         drop(peer);
         let _ = run.await;

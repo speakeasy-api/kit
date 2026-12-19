@@ -821,6 +821,22 @@ pub(super) struct CachedTranscriptBlock {
     pub prefix_syntax_budget: usize,
     pub prefix_open_fence: Option<super::markdown::OpenFenceState>,
     pub open_fence_start_row: Option<usize>,
+    /// Live end byte offset for an unclosed fence's frozen rows, resolved on
+    /// viewport materialization in O(1) per append and finalized once on close.
+    pub open_fence_end: Option<usize>,
+}
+
+impl CachedTranscriptBlock {
+    pub(super) fn resolved_code_hit(&self, row_index: usize) -> Option<CodeHit> {
+        let mut hit = self.rows.get(row_index)?.1.1.clone()?;
+        if let (Some(start), Some(end)) = (self.open_fence_start_row, self.open_fence_end)
+            && row_index >= start
+            && row_index < self.prefix_rows
+        {
+            hit.range.end = end;
+        }
+        Some(hit)
+    }
 }
 
 /// What the client is doing right now.

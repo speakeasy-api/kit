@@ -267,80 +267,74 @@ impl Tool for EditTool {
             | EditInput::Edit { path, .. }
             | EditInput::Delete { path } => rooted(&self.root, path)?,
         };
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || execute_edit(&root, &path, input, request))
-            .await
-            .map_err(|error| ToolError::Internal(format!("edit worker failed: {error}")))?
+        let status = match input {
+            EditInput::Add { content, .. } => {
+                if path.exists() {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "{} already exists",
+                        path.display()
+                    )));
+                }
+                write_atomic(&path, content.as_bytes())?;
+                crate::protocols::acp::tool_projection::diff(&request, &path, None, Some(&content));
+                "added"
+            }
+            EditInput::Edit { hunks, .. } => {
+                let original = fs::read_to_string(&path).map_err(io_error)?;
+                let crlf = original.contains("\r\n");
+                let mut content = if crlf {
+                    normalize_newlines(&original).into_owned()
+                } else {
+                    original.clone()
+                };
+                let mut first_line = None;
+                for hunk in hunks {
+                    let (updated, line) = apply_hunk(content, hunk)?;
+                    content = updated;
+                    first_line.get_or_insert(line);
+                }
+                if crlf {
+                    content = content.replace('\n', "\r\n");
+                }
+                write_atomic(&path, content.as_bytes())?;
+                if let Some(line) = first_line {
+                    crate::protocols::acp::tool_projection::location(&request, &path, line);
+                }
+                crate::protocols::acp::tool_projection::diff(
+                    &request,
+                    &path,
+                    Some(&original),
+                    Some(&content),
+                );
+                "edited"
+            }
+            EditInput::Delete { .. } => {
+                let original =
+                    crate::protocols::acp::tool_projection::deletion_text(&request, &path);
+                fs::remove_file(&path).map_err(io_error)?;
+                if let Some(original) = original {
+                    crate::protocols::acp::tool_projection::diff(
+                        &request,
+                        &path,
+                        Some(&original),
+                        None,
+                    );
+                }
+                "deleted"
+            }
+        };
+        Ok(ToolResult::new(ToolResultPart::success(
+            request.call_id,
+            ToolOutput::structured(Value::Object(Map::from_iter([
+                (
+                    "path".into(),
+                    serde_json::to_value(path.strip_prefix(&self.root).unwrap_or(&path))
+                        .map_err(|error| ToolError::Internal(error.to_string()))?,
+                ),
+                ("status".into(), Value::from(status)),
+            ]))),
+        )))
     }
-}
-
-fn execute_edit(
-    root: &Path,
-    path: &Path,
-    input: EditInput,
-    request: ToolRequest,
-) -> Result<ToolResult, ToolError> {
-    let status = match input {
-        EditInput::Add { content, .. } => {
-            if path.exists() {
-                return Err(ToolError::ExecutionFailed(format!(
-                    "{} already exists",
-                    path.display()
-                )));
-            }
-            write_atomic(path, content.as_bytes())?;
-            crate::protocols::acp::tool_projection::diff(&request, path, None, Some(&content));
-            "added"
-        }
-        EditInput::Edit { hunks, .. } => {
-            let original = fs::read_to_string(path).map_err(io_error)?;
-            let crlf = original.contains("\r\n");
-            let mut content = if crlf {
-                normalize_newlines(&original).into_owned()
-            } else {
-                original.clone()
-            };
-            let mut first_line = None;
-            for hunk in hunks {
-                let (updated, line) = apply_hunk(content, hunk)?;
-                content = updated;
-                first_line.get_or_insert(line);
-            }
-            if crlf {
-                content = content.replace('\n', "\r\n");
-            }
-            write_atomic(path, content.as_bytes())?;
-            if let Some(line) = first_line {
-                crate::protocols::acp::tool_projection::location(&request, path, line);
-            }
-            crate::protocols::acp::tool_projection::diff(
-                &request,
-                path,
-                Some(&original),
-                Some(&content),
-            );
-            "edited"
-        }
-        EditInput::Delete { .. } => {
-            let original = crate::protocols::acp::tool_projection::deletion_text(&request, path);
-            fs::remove_file(path).map_err(io_error)?;
-            if let Some(original) = original {
-                crate::protocols::acp::tool_projection::diff(&request, path, Some(&original), None);
-            }
-            "deleted"
-        }
-    };
-    Ok(ToolResult::new(ToolResultPart::success(
-        request.call_id,
-        ToolOutput::structured(Value::Object(Map::from_iter([
-            (
-                "path".into(),
-                serde_json::to_value(path.strip_prefix(root).unwrap_or(path))
-                    .map_err(|error| ToolError::Internal(error.to_string()))?,
-            ),
-            ("status".into(), Value::from(status)),
-        ]))),
-    )))
 }
 
 fn apply_hunk(mut content: String, hunk: Hunk) -> Result<(String, u32), ToolError> {

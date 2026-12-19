@@ -89,19 +89,17 @@ impl CodeSyntax {
 }
 
 fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
-    let expanded;
-    let slice = if text.contains('\t') {
-        expanded = text.replace('\t', "    ");
-        expanded.as_str()
+    let expanded = if text.contains('\t') {
+        std::borrow::Cow::Owned(text.replace('\t', "    "))
     } else {
-        text
+        std::borrow::Cow::Borrowed(text)
     };
     if let Some(last) = spans.last_mut()
         && last.style == style
     {
-        last.content.to_mut().push_str(slice);
+        last.content.to_mut().push_str(&expanded);
     } else {
-        spans.push(Span::styled(slice.to_owned(), style));
+        spans.push(Span::styled(expanded.into_owned(), style));
     }
 }
 

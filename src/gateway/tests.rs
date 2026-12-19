@@ -2321,3 +2321,41 @@ while not os.path.exists(sys.argv[2]): time.sleep(.01)
         }
     }
 }
+
+#[test]
+fn polling_backlog_does_not_retrigger_activity_watch() {
+    let (writes, _child_writes) = mpsc::channel(4);
+    let mut actor = isolated_actor();
+    let mut activity = actor.activity.subscribe();
+    let attached = actor
+        .command(
+            Request::Attach {
+                session: actor.id.clone(),
+                replace: false,
+                replay: false,
+                startup: None,
+            },
+            &writes,
+        )
+        .unwrap();
+    let attachment = attached["attachment"].as_str().unwrap().to_owned();
+    for i in 0..130 {
+        actor.emit(json!({"jsonrpc": "2.0", "method": "session/update", "params": {"i": i}}));
+    }
+    let _ = activity.borrow_and_update();
+    let polled = actor
+        .command(
+            Request::Poll {
+                session: actor.id.clone(),
+                attachment,
+                cursor: 0,
+            },
+            &writes,
+        )
+        .unwrap();
+    assert_eq!(polled["events"].as_array().unwrap().len(), 128);
+    assert!(
+        !activity.has_changed().unwrap(),
+        "poll itself must not bump activity so teardown suppression cannot busy-loop"
+    );
+}

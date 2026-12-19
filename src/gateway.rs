@@ -923,6 +923,11 @@ impl Actor {
         // stdout concurrently with waiting: final notifications must not fill a
         // pipe and prevent the child from exiting. Hard kill is a bounded fallback.
         writer.shutdown().await;
+        if !self.closed {
+            // Unexpected child exit makes subsequent polls return `unavailable`
+            // immediately during cleanup; wake idle HTTP connections now.
+            self.notify_activity();
+        }
         let mut stopping = false;
         let cleaned = {
             let cleanup = tokio::time::timeout(Duration::from_secs(10), async {
@@ -969,6 +974,10 @@ impl Actor {
             let _ = child.wait().await;
         }
         if self.closed && !stopping && self.attachment.is_some() {
+            // Terminal close output becomes deliverable only after child cleanup
+            // completes; wake any HTTP connection that polled an empty batch during
+            // teardown.
+            self.notify_activity();
             // Child cleanup precedes delivery of the close response. Keep only
             // bounded response history for one lease, even if the client vanished.
             let drain = async {
@@ -1451,8 +1460,7 @@ impl Actor {
                         attachment.bytes -= bytes;
                     }
                 }
-                let has_more = attachment.events.len() > 128;
-                let closed = self.closed && !has_more;
+                let closed = self.closed && attachment.events.len() <= 128;
                 let events: Vec<_> = attachment
                     .events
                     .iter()
@@ -1461,9 +1469,6 @@ impl Actor {
                         object([("cursor", (*sequence).into()), ("message", message.clone())])
                     })
                     .collect();
-                if has_more {
-                    self.notify_activity();
-                }
                 Ok(object([
                     ("closed", closed.into()),
                     ("events", events.into()),
