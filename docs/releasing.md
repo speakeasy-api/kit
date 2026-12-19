@@ -51,9 +51,11 @@ and authenticates to Speakeasy with the job's GitHub OIDC token:
 | `release-notes` | `kit-release-notes` | None chosen; the job uses inference only. |
 | `announce-release` | `kit-release` | The shared Slack bot credential. |
 
-Each job writes a small `github-oidc-token` script and a Kit configuration that
-names it as the workload `tokenCommand` for inference and, in the announcement,
-for the Slack MCP server. Kit runs the script for every exchange (inference, MCP,
+Both jobs run the composite action from the workflow commit with `kit-path`
+set to the newly built Linux CLI. This also works when resuming a release whose
+candidate predates the action. The action configures `github-oidc-token.sh` as
+the workload `tokenCommand` for inference and, in the announcement, for the
+Slack MCP server. Kit runs the script for every exchange (inference, MCP,
 renewals and built-in subagents), so each exchange presents an unused GitHub
 token. Speakeasy accepts each GitHub token only once, and GitHub tokens expire
 after about five minutes, so a token saved once at job start would not work.
@@ -147,9 +149,9 @@ lookup can succeed even when posting would fail with `not_in_channel`.
 The announcement does not use channel lookup, message search, or channel-history
 tools. The final permalink must refer to the configured channel ID.
 
-On failure, the job logs the CLI exit code and up to 8 KiB of Kit's final response
-(without the session ID) to explain which step failed. It does not upload the MCP
-config, token files, or Kit session as an artifact.
+If Kit exits successfully but returns an invalid permalink, the job logs up to
+8 KiB of its answer. A CLI failure stops the action before it exposes an answer.
+The job does not upload the MCP config, token files, or Kit session as an artifact.
 
 An announcement failure marks the workflow failed but does not roll back the
 already published release. Before rerunning the announcement job, check Slack:
