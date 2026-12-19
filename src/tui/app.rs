@@ -5553,7 +5553,24 @@ impl App {
                 } else {
                     None
                 };
-                let stashed_draft = self.editor.stashed_draft().map(str::to_owned);
+                if let Parsed::Branch { query } =
+                    parse(self.editor.text(), !self.auth_methods.is_empty())
+                {
+                    if !self.can_fork {
+                        self.toast("this agent does not support session forking");
+                        return Action::None;
+                    }
+                    if self.working() || self.has_unsettled_prompts() {
+                        self.toast("wait for the current turn to settle before branching");
+                        return Action::None;
+                    }
+                    let query = query.map(str::to_owned);
+                    let stashed_draft = self.editor.stashed_draft().map(str::to_owned);
+                    self.editor.submit();
+                    self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
+                    self.open_fork_point_dialog(query.as_deref(), stashed_draft);
+                    return Action::None;
+                }
                 let input = self.editor.submit();
                 // Pending clipboard reads belong to the submitted draft, not
                 // the empty composer that replaces it (including commands).
@@ -5588,20 +5605,7 @@ impl App {
                             }
                         }
                     }
-                    Parsed::Branch { query } => {
-                        if !self.can_fork {
-                            self.editor.insert_str(&input);
-                            self.toast("this agent does not support session forking");
-                            Action::None
-                        } else if self.working() || self.has_unsettled_prompts() {
-                            self.editor.insert_str(&input);
-                            self.toast("wait for the current turn to settle before branching");
-                            Action::None
-                        } else {
-                            self.open_fork_point_dialog(query, stashed_draft);
-                            Action::None
-                        }
-                    }
+                    Parsed::Branch { .. } => Action::None,
                     Parsed::Resume {
                         session_id: Some(session_id),
                     } => Action::Resume(session_id.to_string()),
@@ -11084,6 +11088,36 @@ mod tests {
             saved_path.exists(),
             "temporary clipboard image must survive direct fork reset"
         );
+
+        // 10. Rejecting a recalled /branch (!can_fork or unsettled prompts)
+        //     leaves the history stash intact so Down recovers the unsent draft.
+        for unsettled in [false, true] {
+            let mut rejected_app = super::super::app::tests::app();
+            rejected_app.can_fork = unsettled;
+            if unsettled {
+                rejected_app
+                    .pending_prompts
+                    .push_back(super::PendingPrompt {
+                        id: super::super::wire::RequestId::Number(1),
+                        prompt: super::SubmittedPrompt {
+                            text: "in flight".into(),
+                            attachments: Vec::new(),
+                        },
+                        delivery: None,
+                        status: super::PendingPromptStatus::Waiting,
+                    });
+            }
+            rejected_app.editor.remember("/branch".into());
+            rejected_app.paste("unsent draft");
+            step(&mut rejected_app, press(KeyCode::Up));
+            assert_eq!(rejected_app.editor.text(), "/branch");
+            assert!(matches!(
+                step(&mut rejected_app, press(KeyCode::Enter)),
+                Action::None
+            ));
+            step(&mut rejected_app, press(KeyCode::Down));
+            assert_eq!(rejected_app.editor.text(), "unsent draft");
+        }
     }
 
     #[test]
