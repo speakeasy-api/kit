@@ -3287,13 +3287,35 @@ impl App {
     }
 
     /// Resets the view for an authoritative forked session replay while
-    /// preserving recoverable rejected-submission drafts in `pending_prompts`.
+    /// preserving recoverable drafts (including any parked branch draft) in `pending_prompts`.
     pub fn reset_for_fork(&mut self, session_id: String) {
-        let drafts: VecDeque<PendingPrompt> = self
+        let mut drafts: VecDeque<PendingPrompt> = self
             .pending_prompts
             .drain(..)
             .filter(|pending| pending.status.is_draft())
             .collect();
+        if let Some(checkout) = self.pending_fork_checkout.take()
+            && (!checkout.parked_draft.trim().is_empty() || !checkout.parked_attachments.is_empty())
+        {
+            let mut suffix = 1usize;
+            let id = loop {
+                let candidate =
+                    super::wire::RequestId::from(format!("parked-branch-draft-{suffix}"));
+                if drafts.iter().all(|draft| draft.id != candidate) {
+                    break candidate;
+                }
+                suffix += 1;
+            };
+            drafts.push_back(PendingPrompt {
+                id,
+                prompt: SubmittedPrompt {
+                    text: checkout.parked_draft,
+                    attachments: checkout.parked_attachments,
+                },
+                delivery: None,
+                status: PendingPromptStatus::Draft,
+            });
+        }
         self.begin_session(SessionPresentation::Conversation);
         self.finish_session_setup(session_id);
         self.session_dialog = None;
@@ -10955,6 +10977,53 @@ mod tests {
             Action::None
         ));
         assert!(stable_app.fork_point_dialog.is_some());
+
+        // 8. A successful provisional fork preserves the parked draft and its
+        //    attachments as a recoverable draft across reset_for_fork.
+        let mut commit_app = super::super::app::tests::app();
+        commit_app.can_fork = true;
+        commit_app.start_session("source".into());
+        commit_app.paste("parked draft [Image #1]");
+        commit_app.attachments.push(super::Attachment {
+            placeholder: "[Image #1]".into(),
+            path: PathBuf::from("/tmp/parked-commit.png"),
+            kind: super::AttachmentKind::Image,
+            mime_type: "image/png",
+            size: 24,
+            temporary: None,
+            inline_data: None,
+        });
+        commit_app.enter_provisional_fork_checkout(
+            "cur-u1".into(),
+            "earlier".into(),
+            "earlier revised".into(),
+            Vec::new(),
+            None,
+            None,
+        );
+        assert!(matches!(
+            step(&mut commit_app, press(KeyCode::Enter)),
+            Action::Fork {
+                cursor_id: Some(cid),
+                prompt: Some(prompt),
+                ..
+            } if cid == "cur-u1" && prompt.text == "earlier revised"
+        ));
+        commit_app.reset_for_fork("fork-1".into());
+        assert!(commit_app.pending_fork_checkout.is_none());
+        assert_eq!(commit_app.pending_prompts.len(), 1);
+        assert!(commit_app.pending_prompts[0].status.is_draft());
+        assert_eq!(
+            commit_app.pending_prompts[0].prompt.text,
+            "parked draft [Image #1]"
+        );
+        assert_eq!(commit_app.pending_prompts[0].prompt.attachments.len(), 1);
+        // Recalling the preserved draft via F2 + Enter restores text and attachment.
+        step(&mut commit_app, press(KeyCode::F(2)));
+        step(&mut commit_app, press(KeyCode::Enter));
+        assert_eq!(commit_app.editor.text(), "parked draft [Image #1]");
+        assert_eq!(commit_app.attachments.len(), 1);
+        assert_eq!(commit_app.attachments[0].placeholder, "[Image #1]");
     }
 
     #[test]
