@@ -963,6 +963,92 @@ fn sample_prepared_part_raw(
     }
 }
 
+fn quote_source_balanced_for_summary(
+    value: &str,
+    max_encoded_bytes: usize,
+    marker: &str,
+    head_numerator: usize,
+    head_denominator: usize,
+) -> String {
+    if head_numerator == 0 || head_numerator >= head_denominator || max_encoded_bytes < 2 {
+        return quote_bounded_for_summary_checked(
+            value,
+            max_encoded_bytes,
+            marker,
+            head_numerator,
+            head_denominator,
+        )
+        .0;
+    }
+    let body_limit = max_encoded_bytes - 2;
+    if let Some(body_len) = encoded_json_summary_len_bounded(value, body_limit) {
+        let mut out = String::with_capacity(body_len + 2);
+        out.push('"');
+        push_json_summary_escaped(&mut out, value);
+        out.push('"');
+        return out;
+    }
+    let Some(marker_len) = encoded_json_summary_len_bounded(marker, body_limit) else {
+        let (marker_end, marker_used) = encoded_prefix_end(marker, body_limit);
+        let mut out = String::with_capacity(marker_used + 2);
+        out.push('"');
+        push_json_summary_escaped(&mut out, &marker[..marker_end]);
+        out.push('"');
+        return out;
+    };
+    let content_budget = body_limit - marker_len;
+    let tail_weight = head_denominator - head_numerator;
+    let mut front = value.char_indices().peekable();
+    let mut back = value.char_indices().rev().peekable();
+    let mut head_end = 0usize;
+    let mut tail_start = value.len();
+    let mut used = 0usize;
+
+    loop {
+        let tail_raw = value.len() - tail_start;
+        let prefer_head =
+            head_end.saturating_mul(tail_weight) <= tail_raw.saturating_mul(head_numerator);
+        if prefer_head {
+            let Some(&(index, ch)) = front.peek() else {
+                break;
+            };
+            let next_end = index + ch.len_utf8();
+            if next_end > tail_start {
+                break;
+            }
+            let len = encoded_json_summary_char_len(ch);
+            if used + len > content_budget {
+                break;
+            }
+            front.next();
+            head_end = next_end;
+            used += len;
+        } else {
+            let Some(&(index, ch)) = back.peek() else {
+                break;
+            };
+            if index < head_end {
+                break;
+            }
+            let len = encoded_json_summary_char_len(ch);
+            if used + len > content_budget {
+                break;
+            }
+            back.next();
+            tail_start = index;
+            used += len;
+        }
+    }
+
+    let mut out = String::with_capacity(2 + marker_len + used);
+    out.push('"');
+    push_json_summary_escaped(&mut out, &value[..head_end]);
+    push_json_summary_escaped(&mut out, marker);
+    push_json_summary_escaped(&mut out, &value[tail_start..]);
+    out.push('"');
+    out
+}
+
 fn render_bounded_fallback(
     kind: ItemKind,
     prepared_parts: &[PreparedSummaryPart],
@@ -1010,7 +1096,7 @@ fn render_bounded_fallback(
     if let Some(body_budget) = max_bytes.checked_sub(prefix.len())
         && body_budget >= 2
     {
-        let (quoted, _) = quote_bounded_for_summary_checked(
+        let quoted = quote_source_balanced_for_summary(
             &sample,
             body_budget,
             marker,
@@ -5282,5 +5368,23 @@ mod tests {
                 let _ = decoded;
             }
         }
+    }
+
+    #[test]
+    fn mixed_compaction_fallback_preserves_tag_heavy_tail_decision() {
+        let long_head = "h".repeat(500);
+        let tail = format!("{}final decision <x><x><x><x><x><x>", "t".repeat(200));
+        let item = Item::new(
+            ItemKind::Assistant,
+            vec![Part::text(long_head), Part::text(tail)],
+        );
+        let prepared: Vec<_> = item.parts.iter().filter_map(prepare_summary_part).collect();
+        let rendered =
+            render_bounded_fallback(ItemKind::Assistant, &prepared, 160, "\n[omitted]\n", 1, 2);
+        assert!(rendered.len() <= 160, "len={}", rendered.len());
+        assert!(
+            rendered.contains("final decision"),
+            "expected source-balanced fallback to keep final decision: {rendered}"
+        );
     }
 }

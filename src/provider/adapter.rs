@@ -1877,11 +1877,12 @@ impl KitAdapter {
                     metadata.and_then(super::gemini_catalog::Model::context_window);
                 let cached_non_thinking =
                     is_gemini_thinking_vetoed(&adapter.non_thinking, &adapter.config.model);
+                let detail_metadata = from_detail.then_some(metadata).flatten();
                 let provider_config = mode_config(modes, adapter.effort, |effort| {
                     gemini_config(
                         (*adapter.config).clone(),
                         effort,
-                        metadata,
+                        detail_metadata,
                         cached_non_thinking,
                     )
                 })
@@ -2457,84 +2458,123 @@ fn models_url(completions_url: &str) -> Option<String> {
 }
 
 fn shared_speakeasy_federation_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .retry(reqwest::retry::never())
-        .build()
-        .map_err(|_| "could not build inference client".to_string())?;
-    Ok(CLIENT.get_or_init(|| built).clone())
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .retry(reqwest::retry::never())
+            .build()
+            .map_err(|_| "could not build inference client".to_string())
+    })
 }
 
 fn shared_openrouter_catalog_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(15))
-        .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| "could not build OpenRouter model catalog client".to_owned())?;
-    Ok(CLIENT.get_or_init(|| built).clone())
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(15))
+            .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| "could not build OpenRouter model catalog client".to_owned())
+    })
 }
 
 fn shared_speakeasy_completions_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|_| "could not build Speakeasy completions client".to_string())?;
-    Ok(CLIENT.get_or_init(|| built).clone())
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|_| "could not build Speakeasy completions client".to_string())
+    })
 }
 
 fn shared_gemini_transport_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = reqwest::Client::builder()
-        .no_gzip()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| error.to_string())?;
-    Ok(CLIENT.get_or_init(|| built).clone())
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .no_gzip()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .map_err(|error| error.to_string())
+    })
 }
 
 fn shared_openrouter_discovery_client() -> Result<reqwest::Client, String> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(5))
-        .timeout(Duration::from_secs(10))
-        .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|_| "could not build model catalog client".to_string())?;
-    Ok(CLIENT.get_or_init(|| built).clone())
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .user_agent(concat!("kit/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|_| "could not build model catalog client".to_string())
+    })
 }
 
-#[derive(serde::Deserialize)]
+struct CoalescedRefreshGuard {
+    key: String,
+}
+
+impl Drop for CoalescedRefreshGuard {
+    fn drop(&mut self) {
+        let mut guard = match in_flight_catalog_refreshes().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&self.key);
+    }
+}
+
+fn in_flight_catalog_refreshes() -> &'static Mutex<std::collections::HashSet<String>> {
+    static IN_FLIGHT: std::sync::OnceLock<Mutex<std::collections::HashSet<String>>> =
+        std::sync::OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+fn spawn_coalesced_catalog_refresh<F>(key: String, task: F)
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    {
+        let mut guard = match in_flight_catalog_refreshes().lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.insert(key.clone()) {
+            return;
+        }
+    }
+    let refresh_guard = CoalescedRefreshGuard { key };
+    tokio::spawn(async move {
+        let _guard = refresh_guard;
+        task.await;
+    });
+}
+
 struct OpenRouterModelEntry {
-    #[serde(default)]
     id: Option<Value>,
-    #[serde(default)]
     context_length: Option<Value>,
 }
 
 impl OpenRouterModelEntry {
+    fn empty() -> Self {
+        Self {
+            id: None,
+            context_length: None,
+        }
+    }
+
     fn id_str(&self) -> Option<&str> {
         self.id.as_ref().and_then(Value::as_str)
     }
@@ -2547,9 +2587,79 @@ impl OpenRouterModelEntry {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for OpenRouterModelEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct EntryVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for EntryVisitor {
+            type Value = OpenRouterModelEntry;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an OpenRouter model entry")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut id = None;
+                let mut context_length = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "id" => id = Some(map.next_value::<Value>()?),
+                        "context_length" => context_length = Some(map.next_value::<Value>()?),
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                Ok(OpenRouterModelEntry { id, context_length })
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OpenRouterModelEntry::empty())
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OpenRouterModelEntry::empty())
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OpenRouterModelEntry::empty())
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OpenRouterModelEntry::empty())
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OpenRouterModelEntry::empty())
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OpenRouterModelEntry::empty())
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OpenRouterModelEntry::empty())
+            }
+        }
+
+        deserializer.deserialize_any(EntryVisitor)
+    }
+}
+
 enum OpenRouterDataField {
     Entries(Vec<OpenRouterModelEntry>),
     TooMany,
+    Invalid,
 }
 
 impl<'de> serde::Deserialize<'de> for OpenRouterDataField {
@@ -2580,16 +2690,115 @@ impl<'de> serde::Deserialize<'de> for OpenRouterDataField {
                 }
                 Ok(OpenRouterDataField::Entries(entries))
             }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OpenRouterDataField::Invalid)
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OpenRouterDataField::Invalid)
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OpenRouterDataField::Invalid)
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OpenRouterDataField::Invalid)
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OpenRouterDataField::Invalid)
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OpenRouterDataField::Invalid)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(OpenRouterDataField::Invalid)
+            }
         }
 
-        deserializer.deserialize_seq(DataVisitor)
+        deserializer.deserialize_any(DataVisitor)
     }
 }
 
-#[derive(serde::Deserialize)]
 struct OpenRouterCatalogPayload {
-    #[serde(default)]
     data: Option<OpenRouterDataField>,
+}
+
+impl<'de> serde::Deserialize<'de> for OpenRouterCatalogPayload {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct PayloadVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for PayloadVisitor {
+            type Value = OpenRouterCatalogPayload;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("an OpenRouter catalog object")
+            }
+
+            fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut data = None;
+                while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                    if key.as_ref() == "data" {
+                        data = Some(map.next_value::<OpenRouterDataField>()?);
+                    } else {
+                        let _: serde::de::IgnoredAny = map.next_value()?;
+                    }
+                }
+                Ok(OpenRouterCatalogPayload { data })
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(OpenRouterCatalogPayload { data: None })
+            }
+
+            fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(OpenRouterCatalogPayload { data: None })
+            }
+
+            fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(OpenRouterCatalogPayload { data: None })
+            }
+
+            fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(OpenRouterCatalogPayload { data: None })
+            }
+
+            fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(OpenRouterCatalogPayload { data: None })
+            }
+
+            fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(OpenRouterCatalogPayload { data: None })
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(OpenRouterCatalogPayload { data: None })
+            }
+        }
+
+        deserializer.deserialize_any(PayloadVisitor)
+    }
 }
 
 fn parse_discovered_models_entries(entries: Vec<OpenRouterModelEntry>) -> DiscoveredModels {
@@ -2604,7 +2813,7 @@ fn parse_discovered_models_entries(entries: Vec<OpenRouterModelEntry>) -> Discov
         }
         let id = id.to_owned();
         if let Some(window) = entry.context_window() {
-            context_windows.insert(id.clone(), window);
+            context_windows.entry(id.clone()).or_insert(window);
         }
         models.push(id);
     }
@@ -2621,7 +2830,7 @@ fn parse_discovered_models_bytes(bytes: &[u8]) -> Result<DiscoveredModels, Strin
     match payload.data {
         Some(OpenRouterDataField::Entries(entries)) => Ok(parse_discovered_models_entries(entries)),
         Some(OpenRouterDataField::TooMany) => Err("model catalog has too many entries".into()),
-        None => Err("model catalog omitted data".into()),
+        Some(OpenRouterDataField::Invalid) | None => Err("model catalog omitted data".into()),
     }
 }
 
@@ -2631,21 +2840,11 @@ async fn fetch_context_window(
     model: &str,
 ) -> Result<u64, String> {
     let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
-    if let Some((cached, freshness)) =
+    if let Some((cached, super::catalog_cache::CacheFreshness::Fresh)) =
         super::catalog_cache::load::<DiscoveredModels>(url, &cache_key)
+        && let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0)
     {
-        if freshness == super::catalog_cache::CacheFreshness::Stale {
-            let url_owned = url.to_owned();
-            let key_owned = cache_key.clone();
-            tokio::spawn(async move {
-                if let Ok(models) = fetch_model_ids_live(&url_owned).await {
-                    super::catalog_cache::store(&url_owned, &key_owned, &models);
-                }
-            });
-        }
-        if let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0) {
-            return Ok(window);
-        }
+        return Ok(window);
     }
     let response = client
         .get(url)
@@ -2690,24 +2889,11 @@ async fn resolve_anthropic_model_metadata(
     model: &str,
 ) -> Option<super::anthropic_catalog::Model> {
     let key = super::catalog_cache::cache_key(&[b"anthropic", url.as_bytes(), api_key.as_bytes()]);
-    if let Some((models, freshness)) =
+    if let Some((models, super::catalog_cache::CacheFreshness::Fresh)) =
         super::catalog_cache::load::<Vec<super::anthropic_catalog::Model>>(url, &key)
+        && let Some(found) = models.into_iter().find(|entry| entry.id == model)
     {
-        if freshness == super::catalog_cache::CacheFreshness::Stale {
-            let url_owned = url.to_owned();
-            let key_owned = key;
-            let api_key_owned = api_key.to_owned();
-            tokio::spawn(async move {
-                if let Ok(fresh) =
-                    super::anthropic_catalog::discover(&url_owned, &api_key_owned).await
-                {
-                    super::catalog_cache::store(&url_owned, &key_owned, &fresh);
-                }
-            });
-        }
-        if let Some(found) = models.into_iter().find(|entry| entry.id == model) {
-            return Some(found);
-        }
+        return Some(found);
     }
     super::anthropic_catalog::retrieve(url, api_key, model)
         .await
@@ -2721,23 +2907,11 @@ async fn resolve_gemini_model_metadata(
 ) -> (Option<super::gemini_catalog::Model>, bool) {
     let normalized = model.strip_prefix("models/").unwrap_or(model);
     let key = super::catalog_cache::cache_key(&[b"gemini", url.as_bytes(), api_key.as_bytes()]);
-    if let Some((models, freshness)) =
+    if let Some((models, super::catalog_cache::CacheFreshness::Fresh)) =
         super::catalog_cache::load::<Vec<super::gemini_catalog::Model>>(url, &key)
+        && let Some(found) = models.into_iter().find(|entry| entry.id() == normalized)
     {
-        if freshness == super::catalog_cache::CacheFreshness::Stale {
-            let url_owned = url.to_owned();
-            let key_owned = key;
-            let api_key_owned = api_key.to_owned();
-            tokio::spawn(async move {
-                if let Ok(fresh) = super::gemini_catalog::discover(&url_owned, &api_key_owned).await
-                {
-                    super::catalog_cache::store(&url_owned, &key_owned, &fresh);
-                }
-            });
-        }
-        if let Some(found) = models.into_iter().find(|entry| entry.id() == normalized) {
-            return (Some(found), false);
-        }
+        return (Some(found), false);
     }
     (
         super::gemini_catalog::retrieve(url, api_key, model)
@@ -3140,9 +3314,10 @@ async fn discover_anthropic_with_key(api_key: &str) -> Vec<super::anthropic_cata
     {
         if freshness == super::catalog_cache::CacheFreshness::Stale {
             let api_key = api_key.to_owned();
-            tokio::spawn(async move {
+            let key_owned = key.clone();
+            spawn_coalesced_catalog_refresh(key, async move {
                 if let Ok(models) = super::anthropic_catalog::discover(url, &api_key).await {
-                    super::catalog_cache::store(url, &key, &models);
+                    super::catalog_cache::store(url, &key_owned, &models);
                 }
             });
         }
@@ -3370,9 +3545,10 @@ async fn discover_gemini_with_key(api_key: &str) -> Vec<super::gemini_catalog::M
     {
         if freshness == super::catalog_cache::CacheFreshness::Stale {
             let api_key = api_key.to_owned();
-            tokio::spawn(async move {
+            let key_owned = key.clone();
+            spawn_coalesced_catalog_refresh(key, async move {
                 if let Ok(models) = super::gemini_catalog::discover(url, &api_key).await {
-                    super::catalog_cache::store(url, &key, &models);
+                    super::catalog_cache::store(url, &key_owned, &models);
                 }
             });
         }
@@ -3429,9 +3605,10 @@ async fn fetch_model_ids_with_provenance(url: &str) -> Result<(DiscoveredModels,
     if let Some((cached, freshness)) = super::catalog_cache::load::<DiscoveredModels>(url, &key) {
         if freshness == super::catalog_cache::CacheFreshness::Stale {
             let url_owned = url.to_owned();
-            tokio::spawn(async move {
+            let key_owned = key.clone();
+            spawn_coalesced_catalog_refresh(key, async move {
                 if let Ok(models) = fetch_model_ids_live(&url_owned).await {
-                    super::catalog_cache::store(&url_owned, &key, &models);
+                    super::catalog_cache::store(&url_owned, &key_owned, &models);
                 }
             });
         }
@@ -5368,6 +5545,103 @@ mod tests {
             Some(ReasoningEffort::High),
         );
         assert_eq!(model.compatible_reasoning_effort(Some(medium), None), None);
+    }
+
+    #[test]
+    fn openrouter_decoder_preserves_fault_tolerance_and_first_positive_window() {
+        // Non-object envelopes are rejected.
+        assert!(
+            super::parse_discovered_models_bytes(br#"[[{"id":"p/m","context_length":4096}]]"#)
+                .is_err()
+        );
+        assert!(super::parse_discovered_models_bytes(br#"{"data":"not-an-array"}"#).is_err());
+
+        // Malformed rows (null, tuple arrays, scalars) are skipped without dropping valid siblings.
+        let raw = br#"{"data":[null,["p/tuple",4096],123,{"id":"p/m","context_length":4096},{"id":"p/m","context_length":8192}]}"#;
+        let catalog = super::parse_discovered_models_bytes(raw).unwrap();
+        assert_eq!(catalog.models, ["p/m", "p/m"]);
+        assert_eq!(catalog.context_windows["p/m"], 4096);
+
+        // Malformed rows still count toward MAX_MODELS.
+        let mut oversized = String::from(r#"{"data":["#);
+        for index in 0..=super::MAX_MODELS {
+            if index > 0 {
+                oversized.push(',');
+            }
+            oversized.push_str("null");
+        }
+        oversized.push_str("]}");
+        assert!(super::parse_discovered_models_bytes(oversized.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn gemini_list_row_remains_advisory_after_live_detail_probe() {
+        let cache = Arc::new(Mutex::new(super::GeminiThinkingCache::default()));
+        let list_row = super::super::gemini_catalog::Model {
+            name: "models/gemini-2.5-pro".into(),
+            input_token_limit: Some(1_048_576),
+            supported_generation_methods: vec!["generateContent".into()],
+            thinking: Some(false),
+        };
+        let detail_row = super::super::gemini_catalog::Model {
+            thinking: Some(true),
+            ..list_row.clone()
+        };
+        super::record_gemini_thinking_detail(&cache, &detail_row);
+        super::record_gemini_thinking_list(&cache, std::slice::from_ref(&list_row));
+        let vetoed = super::is_gemini_thinking_vetoed(&cache, "gemini-2.5-pro");
+        assert!(!vetoed);
+        let cfg = super::GeminiConfig::new("test", "gemini-2.5-pro").unwrap();
+        assert!(super::gemini_config(cfg, Some(ReasoningEffort::High), None, vetoed).is_ok());
+
+        // Reverse conflict: detail veto beats list thinking=true.
+        let cache2 = Arc::new(Mutex::new(super::GeminiThinkingCache::default()));
+        super::record_gemini_thinking_detail(&cache2, &list_row);
+        super::record_gemini_thinking_list(&cache2, std::slice::from_ref(&detail_row));
+        let vetoed2 = super::is_gemini_thinking_vetoed(&cache2, "gemini-2.5-pro");
+        assert!(vetoed2);
+        let cfg2 = super::GeminiConfig::new("test", "gemini-2.5-pro").unwrap();
+        assert!(super::gemini_config(cfg2, Some(ReasoningEffort::High), None, vetoed2).is_err());
+    }
+
+    #[tokio::test]
+    async fn coalesced_catalog_refresh_deduplicates_concurrent_tasks() {
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        let started = Arc::new(tokio::sync::Notify::new());
+        let key = format!("test-coalesce-{}", std::process::id());
+
+        for _ in 0..3 {
+            let runs = Arc::clone(&runs);
+            let notify = Arc::clone(&notify);
+            let started = Arc::clone(&started);
+            super::spawn_coalesced_catalog_refresh(key.clone(), async move {
+                runs.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                started.notify_one();
+                notify.notified().await;
+            });
+        }
+        started.notified().await;
+        tokio::task::yield_now().await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 1);
+        notify.notify_waiters();
+        // Wait for drop guard to clear the key so a subsequent refresh can run.
+        for _ in 0..50 {
+            if !super::in_flight_catalog_refreshes()
+                .lock()
+                .unwrap()
+                .contains(&key)
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !super::in_flight_catalog_refreshes()
+                .lock()
+                .unwrap()
+                .contains(&key)
+        );
     }
 }
 

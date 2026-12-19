@@ -272,19 +272,18 @@ impl reqwest::dns::Resolve for PolicyDnsResolver {
 }
 
 pub(super) fn default_oauth_http_client() -> Result<reqwest::Client, AuthError> {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    if let Some(client) = CLIENT.get() {
-        return Ok(client.clone());
-    }
-    let built = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(OAUTH_CONNECT_TIMEOUT)
-        .timeout(OAUTH_REQUEST_TIMEOUT)
-        .dns_resolver(Arc::new(PolicyDnsResolver))
-        .build()
-        .map_err(|error| AuthError::Http(format!("failed to build OAuth HTTP client: {error}")))?;
-    Ok(CLIENT.get_or_init(|| built).clone())
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .connect_timeout(OAUTH_CONNECT_TIMEOUT)
+            .timeout(OAUTH_REQUEST_TIMEOUT)
+            .dns_resolver(Arc::new(PolicyDnsResolver))
+            .build()
+            .map_err(|error| AuthError::Http(format!("failed to build OAuth HTTP client: {error}")))
+    })
 }
 
 pub(super) fn build_manager(

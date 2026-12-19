@@ -1995,8 +1995,9 @@ impl Runtime {
                 .get(&ToolName::new("skill"))
                 .map(|tool| {
                     Arc::new(CachedLocalSkillTool::new(
-                        tool,
+                        tool.spec().clone(),
                         self.root.clone(),
+                        self.skill_package_roots.clone(),
                         self.skill_directories.clone(),
                     )) as Arc<dyn Tool>
                 })
@@ -2958,20 +2959,328 @@ const SKILL_STAT_CACHE_TTL: Duration = Duration::from_secs(60);
 #[cfg(unix)]
 const SKILL_RACY_CLEAN_WINDOW: Duration = Duration::from_secs(2);
 
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillDirStat {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: i64,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillFileStat {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_secs: u64,
+    mtime_nanos: u32,
+    ctime_secs: i64,
+    ctime_nanos: i64,
+    mode: u32,
+}
+
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillRootStat {
+    path: PathBuf,
+    disk_ok: bool,
+    resolved: Option<(PathBuf, SkillDirStat)>,
+}
+
+/// Snapshot of discovered skill roots, directories, and `SKILL.md` manifests.
+///
+/// Warm cache hits validate only the retained paths via `stat`/`canonicalize`
+/// without re-enumerating or sorting directory entries: any added, removed, or
+/// renamed manifest or subdirectory mutates its parent directory's mtime/ctime,
+/// in-place manifest edits mutate file metadata, and ancestor symlink retargets
+/// change the root's canonical path.
+#[cfg(unix)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SkillTreeSnapshot {
+    roots: Vec<SkillRootStat>,
+    dirs: Vec<SkillDirStat>,
+    manifests: Vec<SkillFileStat>,
+}
+
+#[cfg(unix)]
+fn check_not_racy_clean(
+    meta: &std::fs::Metadata,
+    stable_before: std::time::SystemTime,
+    cutoff_since_epoch: Duration,
+) -> Option<(u64, u32, i64, i64)> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let modified = meta.modified().ok()?;
+    if modified >= stable_before {
+        return None;
+    }
+    let ctime_secs = meta.ctime();
+    let ctime_nanos = meta.ctime_nsec();
+    if ctime_secs < 0
+        || ctime_nanos < 0
+        || (ctime_secs as u64, ctime_nanos as u32)
+            >= (
+                cutoff_since_epoch.as_secs(),
+                cutoff_since_epoch.subsec_nanos(),
+            )
+    {
+        return None;
+    }
+    let modified_since_epoch = modified.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((
+        modified_since_epoch.as_secs(),
+        modified_since_epoch.subsec_nanos(),
+        ctime_secs,
+        ctime_nanos,
+    ))
+}
+
+#[cfg(unix)]
+fn stat_skill_dir(
+    path: PathBuf,
+    meta: &std::fs::Metadata,
+    stable_before: std::time::SystemTime,
+    cutoff_since_epoch: Duration,
+) -> Option<SkillDirStat> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let (mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) =
+        check_not_racy_clean(meta, stable_before, cutoff_since_epoch)?;
+    Some(SkillDirStat {
+        path,
+        dev: meta.dev(),
+        ino: meta.ino(),
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+    })
+}
+
+#[cfg(unix)]
+fn stat_skill_file(
+    path: PathBuf,
+    meta: &std::fs::Metadata,
+    stable_before: std::time::SystemTime,
+    cutoff_since_epoch: Duration,
+) -> Option<SkillFileStat> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let (mtime_secs, mtime_nanos, ctime_secs, ctime_nanos) =
+        check_not_racy_clean(meta, stable_before, cutoff_since_epoch)?;
+    Some(SkillFileStat {
+        path,
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime_secs,
+        mtime_nanos,
+        ctime_secs,
+        ctime_nanos,
+        mode: meta.mode(),
+    })
+}
+
+#[cfg(unix)]
+impl SkillTreeSnapshot {
+    fn capture(
+        roots: &[PathBuf],
+        disk_ready: &[bool],
+        stable_before: std::time::SystemTime,
+    ) -> Option<Self> {
+        let cutoff_since_epoch = stable_before.duration_since(std::time::UNIX_EPOCH).ok()?;
+        let mut root_stats = Vec::with_capacity(roots.len());
+        let mut dirs = Vec::new();
+        let mut manifests = Vec::new();
+
+        for (root, &disk_ok) in roots.iter().zip(disk_ready.iter()) {
+            if !disk_ok {
+                root_stats.push(SkillRootStat {
+                    path: root.clone(),
+                    disk_ok: false,
+                    resolved: None,
+                });
+                continue;
+            }
+            let root_meta = match std::fs::metadata(root) {
+                Ok(meta) => meta,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    root_stats.push(SkillRootStat {
+                        path: root.clone(),
+                        disk_ok: true,
+                        resolved: None,
+                    });
+                    continue;
+                }
+                Err(_) => return None,
+            };
+            let canonical = crate::resilient_fs::canonicalize(root).ok()?;
+            let root_dir =
+                stat_skill_dir(root.clone(), &root_meta, stable_before, cutoff_since_epoch)?;
+            root_stats.push(SkillRootStat {
+                path: root.clone(),
+                disk_ok: true,
+                resolved: Some((canonical, root_dir)),
+            });
+
+            let mut pending = vec![root.clone()];
+            while let Some(dir) = pending.pop() {
+                for entry in std::fs::read_dir(&dir).ok()? {
+                    let entry = entry.ok()?;
+                    let ft = entry.file_type().ok()?;
+                    if ft.is_dir() {
+                        let name = entry.file_name();
+                        if name == ".git" || name == "node_modules" {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let meta = std::fs::symlink_metadata(&path).ok()?;
+                        dirs.push(stat_skill_dir(
+                            path.clone(),
+                            &meta,
+                            stable_before,
+                            cutoff_since_epoch,
+                        )?);
+                        pending.push(path);
+                    } else if ft.is_file() && entry.file_name() == "SKILL.md" {
+                        let path = entry.path();
+                        let meta = std::fs::symlink_metadata(&path).ok()?;
+                        manifests.push(stat_skill_file(
+                            path,
+                            &meta,
+                            stable_before,
+                            cutoff_since_epoch,
+                        )?);
+                    }
+                }
+            }
+        }
+
+        Some(Self {
+            roots: root_stats,
+            dirs,
+            manifests,
+        })
+    }
+
+    fn validate(
+        &self,
+        roots: &[PathBuf],
+        disk_ready: &[bool],
+        stable_before: std::time::SystemTime,
+    ) -> bool {
+        let Ok(cutoff_since_epoch) = stable_before.duration_since(std::time::UNIX_EPOCH) else {
+            return false;
+        };
+        if self.roots.len() != roots.len() || roots.len() != disk_ready.len() {
+            return false;
+        }
+        for ((recorded, root), &disk_ok) in
+            self.roots.iter().zip(roots.iter()).zip(disk_ready.iter())
+        {
+            if recorded.path != *root || recorded.disk_ok != disk_ok {
+                return false;
+            }
+            if !disk_ok {
+                continue;
+            }
+            match &recorded.resolved {
+                None => match std::fs::metadata(root) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => return false,
+                },
+                Some((canonical, expected_dir)) => {
+                    let Ok(current_canonical) = crate::resilient_fs::canonicalize(root) else {
+                        return false;
+                    };
+                    if current_canonical != *canonical {
+                        return false;
+                    }
+                    let Ok(meta) = std::fs::metadata(root) else {
+                        return false;
+                    };
+                    let Some(current_dir) =
+                        stat_skill_dir(root.clone(), &meta, stable_before, cutoff_since_epoch)
+                    else {
+                        return false;
+                    };
+                    if current_dir != *expected_dir {
+                        return false;
+                    }
+                }
+            }
+        }
+        for expected_dir in &self.dirs {
+            let Ok(meta) = std::fs::symlink_metadata(&expected_dir.path) else {
+                return false;
+            };
+            let Some(current_dir) = stat_skill_dir(
+                expected_dir.path.clone(),
+                &meta,
+                stable_before,
+                cutoff_since_epoch,
+            ) else {
+                return false;
+            };
+            if current_dir != *expected_dir {
+                return false;
+            }
+        }
+        for expected_file in &self.manifests {
+            let Ok(meta) = std::fs::symlink_metadata(&expected_file.path) else {
+                return false;
+            };
+            let Some(current_file) = stat_skill_file(
+                expected_file.path.clone(),
+                &meta,
+                stable_before,
+                cutoff_since_epoch,
+            ) else {
+                return false;
+            };
+            if current_file != *expected_file {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+#[cfg(unix)]
 struct CachedSkillSpec {
-    signature: blake3::Hash,
+    snapshot: Arc<SkillTreeSnapshot>,
     cached_at: std::time::Instant,
     spec: Option<ToolSpec>,
     names: BTreeSet<String>,
 }
 
-/// Stat-signature cache for local skill `ToolSpec` discovery so steady-state
-/// turns do not re-read every `SKILL.md`, re-parse YAML frontmatter, and walk
-/// skill resource trees when nothing on disk changed.
+fn disk_ready_for_roots(roots: &[PathBuf]) -> Vec<bool> {
+    roots
+        .iter()
+        .map(|path| crate::resilient_fs::global().require_disk(path).is_ok())
+        .collect()
+}
+
+/// Stat-validated cache for local skill `ToolSpec` discovery so steady-state
+/// turns do not re-enumerate directories, re-read every `SKILL.md`, re-parse
+/// YAML frontmatter, or walk skill resource trees when nothing on disk changed.
 #[derive(Default)]
 struct SkillSpecCache {
     // Leaf lock guarding purely derived filesystem snapshots; never held across
     // filesystem I/O, `Tool::current_spec`, plugin reads, or `.await`.
+    #[cfg(unix)]
     entry: std::sync::Mutex<Option<CachedSkillSpec>>,
 }
 
@@ -2979,205 +3288,137 @@ impl SkillSpecCache {
     fn get_or_refresh(
         &self,
         roots: &[PathBuf],
+        disk_ready: &[bool],
         compute: impl FnOnce() -> Option<ToolSpec>,
     ) -> (Option<ToolSpec>, BTreeSet<String>) {
-        let signature = skill_roots_stat_signature(roots);
-        if let Some(sig) = signature {
-            let guard = match self.entry.lock() {
+        #[cfg(not(unix))]
+        {
+            let _ = (roots, disk_ready);
+            let spec = compute();
+            let names = DynamicSkillTool::base_names(spec.as_ref());
+            (spec, names)
+        }
+        #[cfg(unix)]
+        {
+            let stable_before = std::time::SystemTime::now().checked_sub(SKILL_RACY_CLEAN_WINDOW);
+            if let Some(cutoff) = stable_before {
+                let candidate = {
+                    let guard = match self.entry.lock() {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    };
+                    guard.as_ref().and_then(|cached| {
+                        (cached.cached_at.elapsed() < SKILL_STAT_CACHE_TTL).then(|| {
+                            (
+                                Arc::clone(&cached.snapshot),
+                                cached.spec.clone(),
+                                cached.names.clone(),
+                            )
+                        })
+                    })
+                };
+                if let Some((snapshot, spec, names)) = candidate
+                    && snapshot.validate(roots, disk_ready, cutoff)
+                {
+                    return (spec, names);
+                }
+            }
+
+            let before = stable_before
+                .and_then(|cutoff| SkillTreeSnapshot::capture(roots, disk_ready, cutoff));
+            let spec = compute();
+            let names = DynamicSkillTool::base_names(spec.as_ref());
+
+            // Verify nothing changed on disk or finished storage recovery during
+            // discovery before publishing the snapshot.
+            let publish = before.filter(|snapshot| {
+                std::time::SystemTime::now()
+                    .checked_sub(SKILL_RACY_CLEAN_WINDOW)
+                    .is_some_and(|after_cutoff| {
+                        let after_disk = disk_ready_for_roots(roots);
+                        snapshot.validate(roots, &after_disk, after_cutoff)
+                    })
+            });
+
+            let mut guard = match self.entry.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if let Some(cached) = guard.as_ref()
-                && cached.signature == sig
-                && cached.cached_at.elapsed() < SKILL_STAT_CACHE_TTL
-            {
-                return (cached.spec.clone(), cached.names.clone());
-            }
-        }
-        let spec = compute();
-        let names = DynamicSkillTool::base_names(spec.as_ref());
-        let mut guard = match self.entry.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        if let Some(sig) = signature {
-            *guard = Some(CachedSkillSpec {
-                signature: sig,
+            *guard = publish.map(|snapshot| CachedSkillSpec {
+                snapshot: Arc::new(snapshot),
                 cached_at: std::time::Instant::now(),
                 spec: spec.clone(),
                 names: names.clone(),
             });
-        } else {
-            *guard = None;
-        }
-        (spec, names)
-    }
-}
-
-#[cfg(unix)]
-fn hash_skill_stat_bytes(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
-}
-
-/// Computes a deterministic stat signature over `roots` (directories, symlinks,
-/// and `SKILL.md` files). Returns `None` on non-Unix platforms, I/O anomalies,
-/// or when any `SKILL.md` was modified within `SKILL_RACY_CLEAN_WINDOW`.
-fn skill_roots_stat_signature(roots: &[PathBuf]) -> Option<blake3::Hash> {
-    #[cfg(not(unix))]
-    {
-        let _ = roots;
-        None
-    }
-    #[cfg(unix)]
-    {
-        let stable_before = std::time::SystemTime::now().checked_sub(SKILL_RACY_CLEAN_WINDOW)?;
-        skill_roots_stat_signature_before(roots, stable_before)
-    }
-}
-
-#[cfg(unix)]
-fn skill_roots_stat_signature_before(
-    roots: &[PathBuf],
-    stable_before: std::time::SystemTime,
-) -> Option<blake3::Hash> {
-    use std::os::unix::fs::MetadataExt as _;
-
-    let cutoff_since_epoch = stable_before.duration_since(std::time::UNIX_EPOCH).ok()?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"kit-skill-roots-stat-v1");
-
-    for root in roots {
-        hash_skill_stat_bytes(&mut hasher, root.as_os_str().as_encoded_bytes());
-        let disk_ok = crate::resilient_fs::global().require_disk(root).is_ok();
-        hasher.update(&[u8::from(disk_ok)]);
-        if !disk_ok {
-            continue;
-        }
-        let root_meta = match std::fs::metadata(root) {
-            Ok(meta) => meta,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                hasher.update(&[0]);
-                continue;
-            }
-            Err(_) => return None,
-        };
-        if !root_meta.is_dir() {
-            return None;
-        }
-        hasher.update(&[1]);
-        hasher.update(&root_meta.dev().to_le_bytes());
-        hasher.update(&root_meta.ino().to_le_bytes());
-        if let Ok(sym) = std::fs::symlink_metadata(root)
-            && sym.file_type().is_symlink()
-        {
-            let target = std::fs::read_link(root).ok()?;
-            hash_skill_stat_bytes(&mut hasher, target.as_os_str().as_encoded_bytes());
-        }
-
-        let mut pending = vec![root.clone()];
-        while let Some(dir) = pending.pop() {
-            let mut entries: Vec<_> = std::fs::read_dir(&dir)
-                .ok()?
-                .collect::<Result<Vec<_>, _>>()
-                .ok()?;
-            entries.sort_by_key(|entry| entry.file_name());
-            for entry in entries {
-                let ft = entry.file_type().ok()?;
-                let path = entry.path();
-                let rel = path.strip_prefix(root).ok()?;
-                if ft.is_dir() {
-                    let name = entry.file_name();
-                    if name == ".git" || name == "node_modules" {
-                        continue;
-                    }
-                    let meta = std::fs::symlink_metadata(&path).ok()?;
-                    hasher.update(&[1]);
-                    hash_skill_stat_bytes(&mut hasher, rel.as_os_str().as_encoded_bytes());
-                    hasher.update(&meta.dev().to_le_bytes());
-                    hasher.update(&meta.ino().to_le_bytes());
-                    pending.push(path);
-                } else if ft.is_file() && entry.file_name() == "SKILL.md" {
-                    let meta = std::fs::symlink_metadata(&path).ok()?;
-                    let modified = meta.modified().ok()?;
-                    if modified >= stable_before {
-                        return None;
-                    }
-                    let ctime_secs = meta.ctime();
-                    let ctime_nanos = meta.ctime_nsec();
-                    if ctime_secs < 0
-                        || ctime_nanos < 0
-                        || (ctime_secs as u64, ctime_nanos as u32)
-                            >= (
-                                cutoff_since_epoch.as_secs(),
-                                cutoff_since_epoch.subsec_nanos(),
-                            )
-                    {
-                        return None;
-                    }
-                    let modified_since_epoch =
-                        modified.duration_since(std::time::UNIX_EPOCH).ok()?;
-                    hasher.update(&[2]);
-                    hash_skill_stat_bytes(&mut hasher, rel.as_os_str().as_encoded_bytes());
-                    hasher.update(&meta.len().to_le_bytes());
-                    hasher.update(&modified_since_epoch.as_secs().to_le_bytes());
-                    hasher.update(&modified_since_epoch.subsec_nanos().to_le_bytes());
-                    hasher.update(&meta.dev().to_le_bytes());
-                    hasher.update(&meta.ino().to_le_bytes());
-                    hasher.update(&ctime_secs.to_le_bytes());
-                    hasher.update(&ctime_nanos.to_le_bytes());
-                    hasher.update(&meta.mode().to_le_bytes());
-                } else if ft.is_symlink() {
-                    let meta = std::fs::symlink_metadata(&path).ok()?;
-                    let target = std::fs::read_link(&path).ok()?;
-                    hasher.update(&[3]);
-                    hash_skill_stat_bytes(&mut hasher, rel.as_os_str().as_encoded_bytes());
-                    hash_skill_stat_bytes(&mut hasher, target.as_os_str().as_encoded_bytes());
-                    hasher.update(&meta.dev().to_le_bytes());
-                    hasher.update(&meta.ino().to_le_bytes());
-                    hasher.update(&meta.ctime().to_le_bytes());
-                    hasher.update(&meta.ctime_nsec().to_le_bytes());
-                }
-            }
+            (spec, names)
         }
     }
-    Some(hasher.finalize())
 }
 
 struct CachedLocalSkillTool {
-    inner: Arc<dyn Tool>,
+    static_spec: ToolSpec,
     root: PathBuf,
-    extra_roots: Vec<PathBuf>,
+    package_roots: Vec<PathBuf>,
+    skill_directories: Vec<PathBuf>,
     cache: SkillSpecCache,
 }
 
 impl CachedLocalSkillTool {
-    fn new(inner: Arc<dyn Tool>, root: PathBuf, extra_roots: Vec<PathBuf>) -> Self {
+    fn new(
+        static_spec: ToolSpec,
+        root: PathBuf,
+        package_roots: Vec<PathBuf>,
+        skill_directories: Vec<PathBuf>,
+    ) -> Self {
         Self {
-            inner,
+            static_spec,
             root,
-            extra_roots,
+            package_roots,
+            skill_directories,
             cache: SkillSpecCache::default(),
         }
     }
 
-    fn roots(&self) -> Vec<PathBuf> {
-        let mut roots = default_skill_roots(&self.root);
-        roots.extend(self.extra_roots.iter().cloned());
-        roots
+    fn roots_and_tool(&self) -> (Vec<PathBuf>, Vec<bool>, Option<Arc<dyn Tool>>) {
+        let default_roots = default_skill_roots(&self.root);
+        let mut roots = default_roots.clone();
+        roots.extend(self.skill_directories.iter().cloned());
+        let disk_ready = disk_ready_for_roots(&roots);
+        let tool = build_skill_registry_with_disk_ready(
+            &default_roots,
+            &self.package_roots,
+            &self.skill_directories,
+            &disk_ready,
+        )
+        .tool_registry()
+        .get(&ToolName::new("skill"));
+        (roots, disk_ready, tool)
     }
 }
 
 #[async_trait]
 impl Tool for CachedLocalSkillTool {
     fn spec(&self) -> &ToolSpec {
-        self.inner.spec()
+        &self.static_spec
     }
 
     fn current_spec(&self) -> Option<ToolSpec> {
-        let roots = self.roots();
+        let default_roots = default_skill_roots(&self.root);
+        let mut roots = default_roots.clone();
+        roots.extend(self.skill_directories.iter().cloned());
+        let disk_ready = disk_ready_for_roots(&roots);
         self.cache
-            .get_or_refresh(&roots, || self.inner.current_spec())
+            .get_or_refresh(&roots, &disk_ready, || {
+                build_skill_registry_with_disk_ready(
+                    &default_roots,
+                    &self.package_roots,
+                    &self.skill_directories,
+                    &disk_ready,
+                )
+                .tool_registry()
+                .get(&ToolName::new("skill"))
+                .and_then(|tool| tool.current_spec())
+            })
             .0
     }
 
@@ -3185,7 +3426,11 @@ impl Tool for CachedLocalSkillTool {
         &self,
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
-        self.inner.proposed_requests(request)
+        let (_, _, tool) = self.roots_and_tool();
+        let tool = tool.ok_or_else(|| {
+            ToolError::Unavailable("skill registry did not provide the skill tool".to_owned())
+        })?;
+        tool.proposed_requests(request)
     }
 
     async fn invoke(
@@ -3193,7 +3438,11 @@ impl Tool for CachedLocalSkillTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        self.inner.invoke(request, context).await
+        let (_, _, tool) = self.roots_and_tool();
+        let tool = tool.ok_or_else(|| {
+            ToolError::Unavailable("skill registry did not provide the skill tool".to_owned())
+        })?;
+        tool.invoke(request, context).await
     }
 }
 
@@ -3202,6 +3451,12 @@ struct DynamicSkillTool {
     plugins: crate::plugins::PluginRuntime,
     spec: ToolSpec,
     base_cache: SkillSpecCache,
+}
+
+struct BaseSkillSnapshot {
+    roots: Vec<PathBuf>,
+    disk_ready: Vec<bool>,
+    base: Result<Arc<dyn Tool>, String>,
 }
 
 impl DynamicSkillTool {
@@ -3226,20 +3481,28 @@ impl DynamicSkillTool {
         })
     }
 
-    fn base(&self) -> Result<Arc<dyn Tool>, String> {
-        default_skill_tool(&self.root)
-    }
-
-    fn cached_base_spec_with(&self, base: &Arc<dyn Tool>) -> (Option<ToolSpec>, BTreeSet<String>) {
+    fn base_with_snapshot(&self) -> BaseSkillSnapshot {
         let roots = default_skill_roots(&self.root);
-        self.base_cache
-            .get_or_refresh(&roots, || base.current_spec())
+        let disk_ready = disk_ready_for_roots(&roots);
+        let base = build_skill_registry_with_disk_ready(&roots, &[], &[], &disk_ready)
+            .tool_registry()
+            .get(&ToolName::new("skill"))
+            .ok_or_else(|| "default skill registry did not provide the skill tool".to_owned());
+        BaseSkillSnapshot {
+            roots,
+            disk_ready,
+            base,
+        }
     }
 
     fn cached_base_spec(&self) -> (Option<ToolSpec>, BTreeSet<String>) {
         let roots = default_skill_roots(&self.root);
-        self.base_cache.get_or_refresh(&roots, || {
-            self.base().ok().and_then(|tool| tool.current_spec())
+        let disk_ready = disk_ready_for_roots(&roots);
+        self.base_cache.get_or_refresh(&roots, &disk_ready, || {
+            build_skill_registry_with_disk_ready(&roots, &[], &[], &disk_ready)
+                .tool_registry()
+                .get(&ToolName::new("skill"))
+                .and_then(|tool| tool.current_spec())
         })
     }
 
@@ -3308,9 +3571,17 @@ impl Tool for DynamicSkillTool {
         &self,
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
-        let base = self.base().map_err(ToolError::Unavailable)?;
+        let BaseSkillSnapshot {
+            roots,
+            disk_ready,
+            base,
+        } = self.base_with_snapshot();
+        let base = base.map_err(ToolError::Unavailable)?;
         let requested = Self::requested_name(request)?;
-        if self.cached_base_spec_with(&base).1.contains(requested) {
+        let (_, names) = self
+            .base_cache
+            .get_or_refresh(&roots, &disk_ready, || base.current_spec());
+        if names.contains(requested) {
             base.proposed_requests(request)
         } else {
             Ok(Vec::new())
@@ -3324,8 +3595,16 @@ impl Tool for DynamicSkillTool {
     ) -> Result<ToolResult, ToolError> {
         let _generation = self.plugins.generation_lease().await;
         let name = Self::requested_name(&request)?.to_owned();
-        let base = self.base().map_err(ToolError::Unavailable)?;
-        if self.cached_base_spec_with(&base).1.contains(&name) {
+        let BaseSkillSnapshot {
+            roots,
+            disk_ready,
+            base,
+        } = self.base_with_snapshot();
+        let base = base.map_err(ToolError::Unavailable)?;
+        let (_, names) = self
+            .base_cache
+            .get_or_refresh(&roots, &disk_ready, || base.current_spec());
+        if names.contains(&name) {
             return base.invoke(request, context).await;
         }
         let snapshot = self.plugins.snapshot();
@@ -3373,6 +3652,23 @@ fn build_skill_registry(
     skill_directories: &[PathBuf],
 ) -> SkillRegistry {
     let default_roots = default_skill_roots(root);
+    let mut roots = default_roots.clone();
+    roots.extend(skill_directories.iter().cloned());
+    let disk_ready = disk_ready_for_roots(&roots);
+    build_skill_registry_with_disk_ready(
+        &default_roots,
+        package_roots,
+        skill_directories,
+        &disk_ready,
+    )
+}
+
+fn build_skill_registry_with_disk_ready(
+    default_roots: &[PathBuf],
+    package_roots: &[PathBuf],
+    skill_directories: &[PathBuf],
+    disk_ready: &[bool],
+) -> SkillRegistry {
     let canonical_defaults = default_roots
         .iter()
         .map(|path| crate::resilient_fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
@@ -3385,11 +3681,15 @@ fn build_skill_registry(
         .iter()
         .filter_map(|path| crate::resilient_fs::canonicalize(path).ok())
         .collect::<Vec<_>>();
-    let mut roots = default_roots;
-    roots.extend(skill_directories.iter().cloned());
     // This dependency is a native path reader. Do not hand it stale disk paths
     // for a pending generation; it can be discovered on a later refresh.
-    roots.retain(|path| crate::resilient_fs::global().require_disk(path).is_ok());
+    let roots = default_roots
+        .iter()
+        .chain(skill_directories.iter())
+        .zip(disk_ready.iter())
+        .filter(|&(_, &ready)| ready)
+        .map(|(path, _)| path.clone())
+        .collect();
     SkillRegistry::from_paths(roots).with_filter(move |skill: &agentkit_tool_skills::Skill| {
         let Ok(base) = crate::resilient_fs::canonicalize(&skill.base_dir) else {
             return false;
@@ -4678,27 +4978,28 @@ mod user_question_tests {
     }
 
     #[cfg(unix)]
-    #[test]
-    fn skill_stat_signature_handles_racy_clean_edits_and_invalidates_changes() {
+    #[tokio::test]
+    async fn skill_tree_snapshot_validates_edits_racy_cutoffs_and_ancestor_symlinks() {
         let dir = tempfile::tempdir().unwrap();
         let skills_root = dir.path().join(".agents").join("skills");
         let roots = vec![skills_root.clone()];
+        let disk_ready = vec![true];
 
-        // Missing root produces a stable signature and caches cleanly.
+        // Missing root caches cleanly and reuses the result without re-invoking compute.
         let cache = SkillSpecCache::default();
         let mut calls = 0usize;
-        let (first, _) = cache.get_or_refresh(&roots, || {
+        let (first, _) = cache.get_or_refresh(&roots, &disk_ready, || {
             calls += 1;
             None
         });
-        let (second, _) = cache.get_or_refresh(&roots, || {
+        let (second, _) = cache.get_or_refresh(&roots, &disk_ready, || {
             calls += 1;
             None
         });
         assert!(first.is_none() && second.is_none());
         assert_eq!(calls, 1);
 
-        // Creating a fresh SKILL.md is within the racy-clean window and bypasses caching.
+        // Deterministic racy-clean cutoff derived from the manifest's own mtime.
         let alpha_dir = skills_root.join("alpha");
         std::fs::create_dir_all(&alpha_dir).unwrap();
         let skill_file = alpha_dir.join("SKILL.md");
@@ -4707,21 +5008,84 @@ mod user_question_tests {
             "---\nname: alpha\ndescription: alpha skill\n---\nbody\n",
         )
         .unwrap();
-        assert!(skill_roots_stat_signature(&roots).is_none());
+        let modified = std::fs::metadata(&skill_file).unwrap().modified().unwrap();
+        assert!(SkillTreeSnapshot::capture(&roots, &disk_ready, modified).is_none());
 
-        // Relative to a future stable_before cutoff, the tree produces a deterministic
-        // signature that changes whenever SKILL.md or directory layout changes.
-        let future_cutoff = std::time::SystemTime::now() + Duration::from_secs(60);
-        let sig1 = skill_roots_stat_signature_before(&roots, future_cutoff).unwrap();
-        let sig2 = skill_roots_stat_signature_before(&roots, future_cutoff).unwrap();
-        assert_eq!(sig1, sig2);
+        // With a future cutoff, the snapshot validates on hits and invalidates on edits.
+        let future_cutoff = modified + Duration::from_secs(60);
+        let snap = SkillTreeSnapshot::capture(&roots, &disk_ready, future_cutoff).unwrap();
+        assert!(snap.validate(&roots, &disk_ready, future_cutoff));
 
         std::fs::write(
             &skill_file,
             "---\nname: alpha\ndescription: updated alpha skill\n---\nbody\n",
         )
         .unwrap();
-        let sig3 = skill_roots_stat_signature_before(&roots, future_cutoff).unwrap();
-        assert_ne!(sig1, sig3);
+        let future_cutoff2 =
+            std::fs::metadata(&skill_file).unwrap().modified().unwrap() + Duration::from_secs(60);
+        assert!(!snap.validate(&roots, &disk_ready, future_cutoff2));
+
+        // Ancestor symlink retarget (preserving target inodes) invalidates the snapshot
+        // and CachedLocalSkillTool still invokes the skill under the new canonical path.
+        let workspace = tempfile::tempdir().unwrap();
+        let target_a = tempfile::tempdir().unwrap();
+        let target_b_parent = tempfile::tempdir().unwrap();
+        let skill_a = target_a.path().join("skills/alpha");
+        std::fs::create_dir_all(&skill_a).unwrap();
+        std::fs::write(
+            skill_a.join("SKILL.md"),
+            "---\nname: alpha\ndescription: symlinked skill\n---\nalpha body\n",
+        )
+        .unwrap();
+        let agents_link = workspace.path().join(".agents");
+        std::os::unix::fs::symlink(target_a.path(), &agents_link).unwrap();
+        let link_roots = vec![agents_link.join("skills")];
+        let link_cutoff = std::fs::metadata(skill_a.join("SKILL.md"))
+            .unwrap()
+            .modified()
+            .unwrap()
+            + Duration::from_secs(60);
+        let link_snap = SkillTreeSnapshot::capture(&link_roots, &[true], link_cutoff).unwrap();
+
+        let base_tool = default_skill_tool(workspace.path()).unwrap();
+        let cached_tool = CachedLocalSkillTool::new(
+            base_tool.spec().clone(),
+            workspace.path().to_path_buf(),
+            Vec::new(),
+            Vec::new(),
+        );
+        assert!(
+            DynamicSkillTool::base_names(cached_tool.current_spec().as_ref()).contains("alpha")
+        );
+
+        let target_b = target_b_parent.path().join("moved-agents");
+        std::fs::rename(target_a.path(), &target_b).unwrap();
+        std::fs::remove_file(&agents_link).unwrap();
+        std::os::unix::fs::symlink(&target_b, &agents_link).unwrap();
+        assert!(!link_snap.validate(&link_roots, &[true], link_cutoff));
+
+        assert!(
+            DynamicSkillTool::base_names(cached_tool.current_spec().as_ref()).contains("alpha")
+        );
+        let request = ToolRequest::new(
+            agentkit_core::ToolCallId::new("call-alpha"),
+            ToolName::new("skill"),
+            serde_json::json!({"name": "alpha"}),
+            agentkit_core::SessionId::new("session-alpha"),
+            agentkit_core::TurnId::new("turn-alpha"),
+        );
+        let owned = agentkit_tools_core::OwnedToolContext {
+            session_id: agentkit_core::SessionId::new("session-alpha"),
+            turn_id: agentkit_core::TurnId::new("turn-alpha"),
+            metadata: MetadataMap::new(),
+            permissions: Arc::new(agentkit_tools_core::AllowAllPermissions),
+            resources: Arc::new(()),
+            cancellation: None,
+            execution_scope: None,
+            approved_request: None,
+        };
+        let mut ctx = owned.borrowed();
+        let result = cached_tool.invoke(request, &mut ctx).await.unwrap();
+        assert!(!result.result.is_error);
     }
 }

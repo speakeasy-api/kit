@@ -31,6 +31,7 @@ mod file_search;
 #[path = "resilient_fs/mod.rs"]
 mod filesystem;
 pub mod gateway;
+mod http_client;
 mod managed_files;
 mod modes;
 mod oauth;
