@@ -93,6 +93,17 @@ enum Response {
     TooLarge,
 }
 
+fn shared_static_client() -> Result<reqwest::Client, String> {
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .redirect(same_origin_redirects())
+            .build()
+            .map_err(|_| "could not build the MCP Events HTTP client".to_owned())
+    })
+}
+
 impl Client {
     pub(super) fn new(
         config: &StreamableHttpTransportConfig,
@@ -113,10 +124,7 @@ impl Client {
             }
         } else {
             Transport::Static {
-                client: reqwest::Client::builder()
-                    .redirect(same_origin_redirects())
-                    .build()
-                    .map_err(|_| "could not build the MCP Events HTTP client")?,
+                client: shared_static_client()?,
                 token: config.bearer_token.clone(),
             }
         };

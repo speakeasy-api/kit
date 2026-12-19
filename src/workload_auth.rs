@@ -234,16 +234,24 @@ pub struct Session {
     cached: Mutex<Option<Cached>>,
 }
 
-impl Session {
-    pub fn new(config: Config) -> Result<Self, String> {
-        config.validate()?;
-        let client = reqwest::Client::builder()
+fn shared_workload_http_client() -> Result<reqwest::Client, String> {
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .timeout(TIMEOUT)
             .connect_timeout(Duration::from_secs(5))
             .build()
-            .map_err(|_| "could not create workload HTTP client")?;
+            .map_err(|_| "could not create workload HTTP client".to_owned())
+    })
+}
+
+impl Session {
+    pub fn new(config: Config) -> Result<Self, String> {
+        config.validate()?;
+        let client = shared_workload_http_client()?;
         Ok(Self {
             config,
             client,
