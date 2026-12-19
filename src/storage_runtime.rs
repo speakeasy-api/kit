@@ -465,6 +465,27 @@ mod tests {
 
     #[test]
     fn drained_dropped_best_effort_scope_does_not_self_wake_recovery_worker() {
+        const CHILD: &str = "KIT_DRAINED_TOMBSTONE_WAKEUP_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // Isolate from parallel tests that legitimately advance the process-wide
+            // recovery wakeup counter.
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "storage_runtime::tests::drained_dropped_best_effort_scope_does_not_self_wake_recovery_worker",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "child test failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
         use crate::resilient_fs::{BestEffortStatus, DiskBackend, Fs};
         let directory = tempfile::tempdir().unwrap();
         let strict = Fs::new(std::sync::Arc::new(DiskBackend));

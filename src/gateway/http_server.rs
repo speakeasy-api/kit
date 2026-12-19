@@ -625,7 +625,10 @@ impl Connection {
                         std::future::pending::<Wakeup>().await
                     }
                 });
-                let wakeup = std::pin::pin!(select(activity, ticked));
+                // Poll due lease ticks ahead of activity so sustained output on one
+                // controller cannot starve lease renewal for idle siblings, while
+                // keeping inbound frames highest priority.
+                let wakeup = std::pin::pin!(select(ticked, activity));
                 match select(received, wakeup).await {
                     Either::Left((frame, _)) => Either::Left(frame),
                     Either::Right((Either::Left((wake, _)), _)) => Either::Right(wake),
@@ -1550,12 +1553,19 @@ mod tests {
         let (channel, mut peer) = BoundedChannel::duplex(limits()).unwrap();
         let run = tokio::spawn(connection.run(channel));
 
-        // Initial t=0 lease tick polls both controllers.
-        for rx in [&mut active_rx, &mut idle_rx] {
+        async fn answer_empty_poll(rx: &mut mpsc::Receiver<Envelope>, expected_cursor: u64) {
             let poll = rx.recv().await.unwrap();
-            assert!(matches!(poll.request, Request::Poll { cursor: 0, .. }));
+            assert!(
+                matches!(poll.request, Request::Poll { cursor, .. } if cursor == expected_cursor)
+            );
             poll.reply.send(Ok(json!({"events": []}))).unwrap();
         }
+
+        // Initial t=0 lease tick polls both controllers in unspecified HashMap order.
+        tokio::join!(
+            answer_empty_poll(&mut active_rx, 0),
+            answer_empty_poll(&mut idle_rx, 0)
+        );
 
         // Only `active` emits activity; `idle` must not be polled before lease tick.
         active_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
@@ -1580,6 +1590,24 @@ mod tests {
         assert!(
             idle_rx.try_recv().is_err(),
             "idle sibling session must not be polled on another session's activity"
+        );
+
+        // Advance 3s (still before the 5s lease tick), then trigger `active` and
+        // advance another 3s while holding its poll reply (within the 5s drain
+        // timeout, but past the 5s lease tick) with `active` marked ready again so
+        // both `ticked` and `activity` are immediately ready when `Connection::run`
+        // re-enters select. The due lease tick must win and renew `idle`.
+        tokio::time::advance(Duration::from_secs(3)).await;
+        active_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        let busy_poll = active_rx.recv().await.unwrap();
+        assert!(matches!(busy_poll.request, Request::Poll { cursor: 1, .. }));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        active_tx.send_modify(|seq| *seq = seq.wrapping_add(1));
+        busy_poll.reply.send(Ok(json!({"events": []}))).unwrap();
+
+        tokio::join!(
+            answer_empty_poll(&mut active_rx, 1),
+            answer_empty_poll(&mut idle_rx, 0)
         );
 
         drop(peer);
