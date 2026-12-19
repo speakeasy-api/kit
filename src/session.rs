@@ -32,7 +32,6 @@ const CHILD_SCHEMA_VERSION: u32 = 5;
 const REASONING_SCHEMA_VERSION: u32 = 6;
 const MODEL_SCHEMA_VERSION: u32 = 7;
 const EXECUTION_SCHEMA_VERSION: u32 = 8;
-const FORK_LINEAGE_SCHEMA_VERSION: u32 = 9;
 pub const SCHEMA_VERSION: u32 = 3;
 const REDIRECT_SCHEMA_VERSION: u32 = 4;
 const PREVIOUS_SCHEMA_VERSION: u32 = 2;
@@ -71,7 +70,11 @@ struct Record {
     )]
     execution_modes: Option<crate::ExecutionModes>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_incarnation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     forked_from: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    forked_from_incarnation: Option<String>,
 }
 
 // Missing means inherit configuration. A present value must specify both flags,
@@ -173,7 +176,7 @@ enum WorkspaceCatalogOutcome {
 }
 
 fn workspace_catalog_index_path(directory: &Path) -> PathBuf {
-    directory.join("workspace-catalog.v1.json")
+    directory.join("workspace-catalog.v2.json")
 }
 
 fn load_workspace_catalog_index(
@@ -332,6 +335,27 @@ fn valid_cached_catalog_entry(entry: &CatalogEntry, id: &str) -> bool {
     {
         return false;
     }
+    if entry
+        .session_incarnation
+        .as_deref()
+        .is_some_and(|incarnation| validate_id(incarnation).is_err())
+    {
+        return false;
+    }
+    if entry
+        .forked_from
+        .as_deref()
+        .is_some_and(|parent| validate_id(parent).is_err() || parent == id)
+    {
+        return false;
+    }
+    if let Some(parent_incarnation) = entry.forked_from_incarnation.as_deref()
+        && (entry.forked_from.is_none()
+            || validate_id(parent_incarnation).is_err()
+            || entry.session_incarnation.as_deref() == Some(parent_incarnation))
+    {
+        return false;
+    }
     true
 }
 
@@ -415,7 +439,9 @@ pub struct OpenSession {
     pub(crate) reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     pub(crate) execution_modes: Option<crate::ExecutionModes>,
     pub(crate) model: Option<String>,
+    pub session_incarnation: Option<String>,
     pub forked_from: Option<String>,
+    pub forked_from_incarnation: Option<String>,
 }
 
 /// Read-only metadata for one durable session in a workspace.
@@ -431,9 +457,16 @@ pub struct CatalogEntry {
     pub additional_directories: Vec<PathBuf>,
     /// Last activity as milliseconds since the Unix epoch.
     pub updated_at: u64,
+    /// Durable unique identity for this session incarnation (distinguishes
+    /// replacement sessions that reuse an explicit session ID).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_incarnation: Option<String>,
     /// Parent session ID recorded when this session was created by forking.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub forked_from: Option<String>,
+    /// Incarnation identity of the parent session at fork time, if recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forked_from_incarnation: Option<String>,
 }
 
 impl CatalogEntry {
@@ -509,7 +542,9 @@ struct Writer {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    session_incarnation: Option<String>,
     forked_from: Option<String>,
+    forked_from_incarnation: Option<String>,
 }
 
 struct SessionLock {
@@ -551,6 +586,7 @@ pub(crate) struct InitialSettings {
     pub(crate) reasoning_effort: Option<crate::ReasoningEffort>,
     pub(crate) model: String,
     pub(crate) forked_from: Option<String>,
+    pub(crate) forked_from_incarnation: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -558,6 +594,8 @@ struct InitialTranscriptOptions {
     stamp_items: bool,
     commit_creation: bool,
     initial_settings: Option<InitialSettings>,
+    forked_from: Option<String>,
+    forked_from_incarnation: Option<String>,
 }
 
 impl CreatedTranscript {
@@ -606,18 +644,20 @@ impl Drop for CreatedTranscript {
     fn drop(&mut self) {
         let Some(path) = &self.path else { return };
         if !self.keep {
-            let deletion = if self.filesystem.remove_file(path).is_ok() {
-                &self.filesystem
-            } else {
-                // Rejected cleanup may leave writes queued. Fence replay before
-                // strict lease-guarded deletion; poison prevents abandonment.
-                let Some(cleanup) = &self.cleanup else { return };
-                if self.filesystem.abandon_best_effort().is_err()
-                    || cleanup.remove_file(path).is_err()
-                {
-                    return;
+            let deletion = match self.filesystem.remove_file(path) {
+                Ok(()) => &self.filesystem,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => &self.filesystem,
+                Err(_) => {
+                    // Rejected cleanup may leave writes queued. Fence replay before
+                    // strict lease-guarded deletion; poison prevents abandonment.
+                    let Some(cleanup) = &self.cleanup else { return };
+                    if self.filesystem.abandon_best_effort().is_err()
+                        || cleanup.remove_file(path).is_err()
+                    {
+                        return;
+                    }
+                    cleanup
                 }
-                cleanup
             };
             // Leave the marker for recovery if unlink (including its parent
             // sync) is still queued. Acceptance alone cannot authorize forks.
@@ -927,6 +967,7 @@ pub(crate) struct ForkSnapshot {
     pub model: Option<String>,
     pub reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     pub execution_modes: Option<crate::ExecutionModes>,
+    pub session_incarnation: Option<String>,
 }
 
 /// Read history and settings from one workspace-bound revision. The source
@@ -970,6 +1011,7 @@ pub(crate) fn fork_snapshot(root: &Path, id: &str) -> Result<Option<ForkSnapshot
         model: source.model,
         reasoning_effort: source.reasoning_effort,
         execution_modes: source.execution_modes,
+        session_incarnation: source.session_incarnation,
     }))
 }
 
@@ -992,6 +1034,7 @@ pub(crate) fn clone_completed_in(
         .ok_or_else(|| format!("session {source:?} does not exist"))?;
     let reasoning_effort = authority.reasoning_effort;
     let model = authority.model;
+    let source_incarnation = authority.session_incarnation;
     let mut transcript = authority.items;
     crate::transcript::repair_unanswered_tool_calls(&mut transcript);
     crate::transcript::rebind_forked_transcript(&mut transcript, destination);
@@ -1006,6 +1049,8 @@ pub(crate) fn clone_completed_in(
             stamp_items: false,
             commit_creation: false,
             initial_settings: None,
+            forked_from: Some(source.to_string()),
+            forked_from_incarnation: source_incarnation,
         },
     )?;
     if let Some(effort) = reasoning_effort {
@@ -1084,6 +1129,7 @@ fn inherit_into(
             stamp_items: false,
             commit_creation: false,
             initial_settings: None,
+            ..Default::default()
         },
     )?;
     if let Some(effort) = reasoning_effort {
@@ -1180,6 +1226,7 @@ pub(crate) fn open_in(
             stamp_items: true,
             commit_creation: true,
             initial_settings: None,
+            ..Default::default()
         },
     )
 }
@@ -1211,6 +1258,7 @@ pub(crate) fn open_uncommitted_with_settings(
             stamp_items: true,
             commit_creation: false,
             initial_settings,
+            ..Default::default()
         },
     )
 }
@@ -1225,6 +1273,38 @@ fn open_with_initial_timestamps_in(
     initial_options: InitialTranscriptOptions,
 ) -> Result<OpenSession, String> {
     validate_id(session_id)?;
+    let requested_forked_from = initial_options.forked_from.clone().or_else(|| {
+        initial_options
+            .initial_settings
+            .as_ref()
+            .and_then(|settings| settings.forked_from.clone())
+    });
+    let requested_forked_from_incarnation =
+        initial_options.forked_from_incarnation.clone().or_else(|| {
+            initial_options
+                .initial_settings
+                .as_ref()
+                .and_then(|settings| settings.forked_from_incarnation.clone())
+        });
+    if let Some(parent) = requested_forked_from.as_deref() {
+        validate_id(parent)?;
+        if parent == session_id {
+            return Err("session cannot record itself as its fork parent".into());
+        }
+    }
+    if let Some(parent_incarnation) = requested_forked_from_incarnation.as_deref() {
+        validate_id(parent_incarnation)?;
+        if requested_forked_from.is_none() {
+            return Err("forked_from_incarnation requires forked_from".into());
+        }
+    }
+    let new_session_incarnation = (!resume).then(|| {
+        let mut inc = new_id();
+        if requested_forked_from_incarnation.as_deref() == Some(inc.as_str()) {
+            inc = new_id();
+        }
+        inc
+    });
     if !resume && initial.is_empty() {
         return Err("a new session requires an initial transcript".into());
     }
@@ -1268,7 +1348,25 @@ fn open_with_initial_timestamps_in(
         let reasoning_effort = authority.as_ref().and_then(|a| a.reasoning_effort);
         let execution_modes = authority.as_ref().and_then(|a| a.execution_modes);
         let model = authority.as_ref().and_then(|a| a.model.clone());
-        let forked_from = authority.as_ref().and_then(|a| a.forked_from.clone());
+        let session_incarnation = if resume {
+            authority
+                .as_ref()
+                .and_then(|a| a.session_incarnation.clone())
+        } else {
+            new_session_incarnation.clone()
+        };
+        let forked_from = if resume {
+            authority.as_ref().and_then(|a| a.forked_from.clone())
+        } else {
+            requested_forked_from.clone()
+        };
+        let forked_from_incarnation = if resume {
+            authority
+                .as_ref()
+                .and_then(|a| a.forked_from_incarnation.clone())
+        } else {
+            requested_forked_from_incarnation.clone()
+        };
         let children = authority
             .as_ref()
             .map(|a| a.children.clone())
@@ -1300,7 +1398,9 @@ fn open_with_initial_timestamps_in(
             reasoning_effort,
             execution_modes,
             model,
+            session_incarnation,
             forked_from,
+            forked_from_incarnation,
         };
         return finish_open(
             writer,
@@ -1348,7 +1448,13 @@ fn open_with_initial_timestamps_in(
     let reasoning_effort = authority.as_ref().and_then(|a| a.reasoning_effort);
     let execution_modes = authority.as_ref().and_then(|a| a.execution_modes);
     let model = authority.as_ref().and_then(|a| a.model.clone());
+    let session_incarnation = authority
+        .as_ref()
+        .and_then(|a| a.session_incarnation.clone());
     let forked_from = authority.as_ref().and_then(|a| a.forked_from.clone());
+    let forked_from_incarnation = authority
+        .as_ref()
+        .and_then(|a| a.forked_from_incarnation.clone());
     let children = authority
         .as_ref()
         .map(|a| a.children.clone())
@@ -1381,7 +1487,9 @@ fn open_with_initial_timestamps_in(
                     reasoning_effort,
                     model.as_deref(),
                     execution_modes,
+                    session_incarnation.as_deref(),
                     forked_from.as_deref(),
+                    forked_from_incarnation.as_deref(),
                 ),
             )?;
         }
@@ -1445,7 +1553,9 @@ fn open_with_initial_timestamps_in(
         reasoning_effort,
         execution_modes,
         model,
+        session_incarnation,
         forked_from,
+        forked_from_incarnation,
         remaining_initial,
     ) = if !resume {
         let now = initial_options.stamp_items.then(Timestamp::now);
@@ -1464,7 +1574,9 @@ fn open_with_initial_timestamps_in(
             execution_modes,
             reasoning_effort,
             &model,
-            &forked_from,
+            &new_session_incarnation,
+            &requested_forked_from,
+            &requested_forked_from_incarnation,
             &batch_items,
             initial_options.initial_settings.as_ref(),
         )?;
@@ -1491,26 +1603,23 @@ fn open_with_initial_timestamps_in(
                 }
             }
         };
-        let (gen_out, meta_out, modes_out, effort_out, model_out, forked_from_out) =
-            if file.is_some() {
-                (
-                    encoded_batch.generation,
-                    encoded_batch.metadata,
-                    encoded_batch.execution_modes,
-                    encoded_batch.reasoning_effort,
-                    encoded_batch.model,
-                    encoded_batch.forked_from,
-                )
-            } else {
-                (
-                    generation,
-                    metadata,
-                    execution_modes,
-                    reasoning_effort,
-                    model,
-                    forked_from,
-                )
-            };
+        let (gen_out, meta_out, modes_out, effort_out, model_out) = if file.is_some() {
+            (
+                encoded_batch.generation,
+                encoded_batch.metadata,
+                encoded_batch.execution_modes,
+                encoded_batch.reasoning_effort,
+                encoded_batch.model,
+            )
+        } else {
+            (
+                generation,
+                metadata,
+                execution_modes,
+                reasoning_effort,
+                model,
+            )
+        };
         (
             file,
             batch_items,
@@ -1519,7 +1628,9 @@ fn open_with_initial_timestamps_in(
             effort_out,
             modes_out,
             model_out,
-            forked_from_out,
+            encoded_batch.session_incarnation,
+            encoded_batch.forked_from,
+            encoded_batch.forked_from_incarnation,
             Vec::new(),
         )
     } else {
@@ -1542,7 +1653,9 @@ fn open_with_initial_timestamps_in(
             reasoning_effort,
             execution_modes,
             model,
+            session_incarnation,
             forked_from,
+            forked_from_incarnation,
             initial,
         )
     };
@@ -1561,7 +1674,9 @@ fn open_with_initial_timestamps_in(
         reasoning_effort,
         execution_modes,
         model,
+        session_incarnation,
         forked_from,
+        forked_from_incarnation,
     };
     let mut finish_options = initial_options;
     if !resume {
@@ -1621,7 +1736,9 @@ fn finish_open(
         reasoning_effort: writer.reasoning_effort,
         execution_modes: writer.execution_modes,
         model: writer.model.clone(),
+        session_incarnation: writer.session_incarnation.clone(),
         forked_from: writer.forked_from.clone(),
+        forked_from_incarnation: writer.forked_from_incarnation.clone(),
         children,
         transcript,
         observer: SessionObserver(Arc::new(Mutex::new(writer))),
@@ -1913,7 +2030,9 @@ impl Writer {
             reasoning_effort: None,
             model: None,
             execution_modes: Some(modes),
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)?;
         self.execution_modes = Some(modes);
@@ -1942,7 +2061,9 @@ impl Writer {
             reasoning_effort: Some(recorded_effort(effort)),
             execution_modes: None,
             model: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)?;
         self.reasoning_effort = Some(effort);
@@ -1971,7 +2092,9 @@ impl Writer {
             reasoning_effort: None,
             execution_modes: None,
             model: Some(model.into()),
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)?;
         self.model = Some(model.into());
@@ -2010,7 +2133,9 @@ impl Writer {
             reasoning_effort: effort_changed.then(|| recorded_effort(effort)),
             execution_modes: None,
             model: model_changed.then(|| model.into()),
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)?;
         if model_changed {
@@ -2048,7 +2173,9 @@ impl Writer {
             reasoning_effort: Some(recorded_effort(effort)),
             execution_modes: modes_changed.then_some(modes),
             model: model_changed.then(|| model.into()),
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)?;
         if modes_changed {
@@ -2084,7 +2211,9 @@ impl Writer {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)?;
         if self.file.is_none() {
@@ -2139,7 +2268,9 @@ impl Writer {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)
     }
@@ -2163,7 +2294,9 @@ impl Writer {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         self.write_record(record, generation)
     }
@@ -2185,7 +2318,9 @@ impl Writer {
             self.execution_modes,
             self.reasoning_effort,
             &self.model,
+            &self.session_incarnation,
             &self.forked_from,
+            &self.forked_from_incarnation,
             items,
             initial_settings,
         )?;
@@ -2206,7 +2341,9 @@ impl Writer {
         self.execution_modes = batch.execution_modes;
         self.reasoning_effort = batch.reasoning_effort;
         self.model = batch.model;
+        self.session_incarnation = batch.session_incarnation;
         self.forked_from = batch.forked_from;
+        self.forked_from_incarnation = batch.forked_from_incarnation;
         Ok(())
     }
 
@@ -2438,7 +2575,9 @@ struct EncodedInitialBatch {
     execution_modes: Option<crate::ExecutionModes>,
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     model: Option<String>,
+    session_incarnation: Option<String>,
     forked_from: Option<String>,
+    forked_from_incarnation: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2450,13 +2589,36 @@ fn encode_initial_batch(
     start_modes: Option<crate::ExecutionModes>,
     start_effort: Option<Option<crate::ReasoningEffort>>,
     start_model: &Option<String>,
+    start_session_incarnation: &Option<String>,
     start_forked_from: &Option<String>,
+    start_forked_from_incarnation: &Option<String>,
     items: &[Item],
     initial_settings: Option<&InitialSettings>,
 ) -> Result<EncodedInitialBatch, String> {
     let mut generation = start_generation;
     let mut metadata = start_metadata.clone();
     let mut encoded = Vec::new();
+    let session_incarnation = start_session_incarnation.clone();
+    let forked_from = start_forked_from.clone();
+    let forked_from_incarnation = start_forked_from_incarnation.clone();
+    if let Some(inc) = session_incarnation.as_deref() {
+        validate_id(inc)?;
+    }
+    if let Some(parent) = forked_from.as_deref() {
+        validate_id(parent)?;
+        if parent == session_id {
+            return Err("session cannot record itself as its fork parent".into());
+        }
+    }
+    if let Some(parent_inc) = forked_from_incarnation.as_deref() {
+        validate_id(parent_inc)?;
+        if forked_from.is_none() {
+            return Err("forked_from_incarnation requires forked_from".into());
+        }
+        if session_incarnation.as_deref() == Some(parent_inc) {
+            return Err("invalid self-referential fork incarnation record".into());
+        }
+    }
     for item in items {
         generation = generation
             .checked_add(1)
@@ -2469,6 +2631,7 @@ fn encode_initial_batch(
         {
             metadata.updated_at = metadata.updated_at.max(timestamp.0);
         }
+        let first_record = generation == 1;
         let record = Record {
             schema_version: SCHEMA_VERSION,
             session_id: session_id.into(),
@@ -2482,7 +2645,11 @@ fn encode_initial_batch(
             reasoning_effort: None,
             execution_modes: None,
             model: None,
-            forked_from: None,
+            session_incarnation: first_record.then(|| session_incarnation.clone()).flatten(),
+            forked_from: first_record.then(|| forked_from.clone()).flatten(),
+            forked_from_incarnation: first_record
+                .then(|| forked_from_incarnation.clone())
+                .flatten(),
         };
         serde_json::to_writer(&mut encoded, &record)
             .map_err(|error| format!("could not encode transcript record: {error}"))?;
@@ -2491,27 +2658,14 @@ fn encode_initial_batch(
     let mut execution_modes = start_modes;
     let mut reasoning_effort = start_effort;
     let mut model = start_model.clone();
-    let mut forked_from = start_forked_from.clone();
     if let Some(settings) = initial_settings {
-        if let Some(parent) = settings.forked_from.as_deref() {
-            validate_id(parent)?;
-            if parent == session_id {
-                return Err("session cannot record itself as its fork parent".into());
-            }
-        }
         let modes_changed = execution_modes != Some(settings.execution_modes);
         let model_changed = model.as_deref() != Some(settings.model.as_str());
-        let recorded_parent = settings.forked_from.clone();
-        let schema_version = if recorded_parent.is_some() {
-            FORK_LINEAGE_SCHEMA_VERSION
-        } else {
-            EXECUTION_SCHEMA_VERSION
-        };
         generation = generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
         let record = Record {
-            schema_version,
+            schema_version: EXECUTION_SCHEMA_VERSION,
             session_id: session_id.into(),
             generation,
             workspace_root: Some(workspace_root.to_path_buf()),
@@ -2523,7 +2677,9 @@ fn encode_initial_batch(
             reasoning_effort: Some(recorded_effort(settings.reasoning_effort)),
             execution_modes: modes_changed.then_some(settings.execution_modes),
             model: model_changed.then(|| settings.model.clone()),
-            forked_from: recorded_parent.clone(),
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
         };
         serde_json::to_writer(&mut encoded, &record)
             .map_err(|error| format!("could not encode transcript record: {error}"))?;
@@ -2535,9 +2691,6 @@ fn encode_initial_batch(
         if model_changed {
             model = Some(settings.model.clone());
         }
-        if recorded_parent.is_some() {
-            forked_from = recorded_parent;
-        }
     }
     Ok(EncodedInitialBatch {
         encoded,
@@ -2546,7 +2699,9 @@ fn encode_initial_batch(
         execution_modes,
         reasoning_effort,
         model,
+        session_incarnation,
         forked_from,
+        forked_from_incarnation,
     })
 }
 
@@ -2577,18 +2732,23 @@ enum HistoryEntry {
     Settings,
 }
 
-type HistorySelection = (
-    Option<Option<crate::ReasoningEffort>>,
-    Option<String>,
-    Option<crate::ExecutionModes>,
-    Option<String>,
-);
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HistorySelection {
+    reasoning_effort: Option<Option<crate::ReasoningEffort>>,
+    model: Option<String>,
+    execution_modes: Option<crate::ExecutionModes>,
+    session_incarnation: Option<String>,
+    forked_from: Option<String>,
+    forked_from_incarnation: Option<String>,
+}
 
 struct TranscriptHistory {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    session_incarnation: Option<String>,
     forked_from: Option<String>,
+    forked_from_incarnation: Option<String>,
     workspace_root: Option<PathBuf>,
     children: Vec<DurableChild>,
     ancestry: Vec<(HistoryEntry, HistorySelection)>,
@@ -2668,7 +2828,9 @@ fn read_record_lines(
     let mut reasoning_effort = None;
     let mut execution_modes = None;
     let mut model = None;
+    let mut session_incarnation: Option<String> = None;
     let mut forked_from: Option<String> = None;
+    let mut forked_from_incarnation: Option<String> = None;
     let mut workspace_root: Option<PathBuf> = None;
     let mut expected = 1_u64;
     let mut states = Vec::new();
@@ -2687,13 +2849,12 @@ fn read_record_lines(
                 | REASONING_SCHEMA_VERSION
                 | MODEL_SCHEMA_VERSION
                 | EXECUTION_SCHEMA_VERSION
-                | FORK_LINEAGE_SCHEMA_VERSION
         ) {
             return Err(format!(
                 "unsupported session schema version {} on line {} (Kit supports {})",
                 record.schema_version,
                 index + 1,
-                FORK_LINEAGE_SCHEMA_VERSION
+                EXECUTION_SCHEMA_VERSION
             ));
         }
         if record.session_id != session_id || record.generation != expected {
@@ -2737,37 +2898,64 @@ fn read_record_lines(
         if selected_model.as_deref().is_some_and(str::is_empty) {
             return Err("invalid session model record".into());
         }
-        let record_forked_from = record.forked_from;
-        if let Some(parent) = record_forked_from.as_deref() {
-            validate_id(parent)?;
-            if parent == session_id {
-                return Err("invalid self-referential fork lineage record".into());
-            }
-            if forked_from
-                .as_deref()
-                .is_some_and(|existing| existing != parent)
+        let has_lineage_fields = record.session_incarnation.is_some()
+            || record.forked_from.is_some()
+            || record.forked_from_incarnation.is_some();
+        if has_lineage_fields {
+            if record.workspace_root.is_none()
+                || record.redirect.is_some()
+                || record.child.is_some()
             {
-                return Err("conflicting fork lineage in session transcript".into());
+                return Err("invalid session lineage record".into());
+            }
+            if let Some(incarnation) = record.session_incarnation {
+                validate_id(&incarnation)?;
+                if session_incarnation
+                    .as_deref()
+                    .is_some_and(|existing| existing != incarnation)
+                {
+                    return Err("conflicting session incarnation in session transcript".into());
+                }
+                session_incarnation = Some(incarnation);
+            }
+            if let Some(parent) = record.forked_from {
+                validate_id(&parent)?;
+                if parent == session_id {
+                    return Err("invalid self-referential fork lineage record".into());
+                }
+                if forked_from
+                    .as_deref()
+                    .is_some_and(|existing| existing != parent)
+                {
+                    return Err("conflicting fork lineage in session transcript".into());
+                }
+                forked_from = Some(parent);
+            }
+            if let Some(parent_incarnation) = record.forked_from_incarnation {
+                validate_id(&parent_incarnation)?;
+                if forked_from.is_none() {
+                    return Err("forked_from_incarnation requires forked_from".into());
+                }
+                if forked_from_incarnation
+                    .as_deref()
+                    .is_some_and(|existing| existing != parent_incarnation)
+                {
+                    return Err("conflicting fork parent incarnation in session transcript".into());
+                }
+                forked_from_incarnation = Some(parent_incarnation);
+            }
+            if session_incarnation.is_some() && session_incarnation == forked_from_incarnation {
+                return Err("invalid self-referential fork incarnation record".into());
             }
         }
-        let selects = selection.is_some()
-            || selected_model.is_some()
-            || record.execution_modes.is_some()
-            || record_forked_from.is_some();
+        let selects =
+            selection.is_some() || selected_model.is_some() || record.execution_modes.is_some();
         if selects {
             let version_allowed = match record.schema_version {
-                FORK_LINEAGE_SCHEMA_VERSION => record_forked_from.is_some(),
-                EXECUTION_SCHEMA_VERSION => {
-                    record_forked_from.is_none()
-                        && (record.execution_modes.is_some() || selection.is_some())
-                }
-                MODEL_SCHEMA_VERSION => {
-                    record_forked_from.is_none() && record.execution_modes.is_none()
-                }
+                EXECUTION_SCHEMA_VERSION => record.execution_modes.is_some() || selection.is_some(),
+                MODEL_SCHEMA_VERSION => record.execution_modes.is_none(),
                 REASONING_SCHEMA_VERSION => {
-                    record_forked_from.is_none()
-                        && record.execution_modes.is_none()
-                        && selected_model.is_none()
+                    record.execution_modes.is_none() && selected_model.is_none()
                 }
                 _ => false,
             };
@@ -2788,25 +2976,19 @@ fn read_record_lines(
             if selected_model.is_some() {
                 model = selected_model;
             }
-            if record_forked_from.is_some() {
-                forked_from = record_forked_from;
-            }
         } else if matches!(
             record.schema_version,
-            REASONING_SCHEMA_VERSION
-                | MODEL_SCHEMA_VERSION
-                | EXECUTION_SCHEMA_VERSION
-                | FORK_LINEAGE_SCHEMA_VERSION
+            REASONING_SCHEMA_VERSION | MODEL_SCHEMA_VERSION | EXECUTION_SCHEMA_VERSION
         ) {
             return Err("session selection record missing selection".into());
         }
-        let current_selection = || {
-            (
-                reasoning_effort,
-                model.clone(),
-                execution_modes,
-                forked_from.clone(),
-            )
+        let current_selection = || HistorySelection {
+            reasoning_effort,
+            model: model.clone(),
+            execution_modes,
+            session_incarnation: session_incarnation.clone(),
+            forked_from: forked_from.clone(),
+            forked_from_incarnation: forked_from_incarnation.clone(),
         };
         match (
             record.item,
@@ -2827,7 +3009,6 @@ fn read_record_lines(
                         | REASONING_SCHEMA_VERSION
                         | MODEL_SCHEMA_VERSION
                         | EXECUTION_SCHEMA_VERSION
-                        | FORK_LINEAGE_SCHEMA_VERSION
                 ) && !replacement.is_empty() =>
             {
                 if !items.is_empty() {
@@ -2857,7 +3038,6 @@ fn read_record_lines(
                         | REASONING_SCHEMA_VERSION
                         | MODEL_SCHEMA_VERSION
                         | EXECUTION_SCHEMA_VERSION
-                        | FORK_LINEAGE_SCHEMA_VERSION
                 ) && record.workspace_root.is_some()
                     && !snapshot.replacement.is_empty() =>
             {
@@ -2904,7 +3084,9 @@ fn read_record_lines(
         reasoning_effort,
         execution_modes,
         model,
+        session_incarnation,
         forked_from,
+        forked_from_incarnation,
         workspace_root,
         children: children.into_values().collect(),
         ancestry,
@@ -3559,7 +3741,9 @@ fn catalog_for_workspace_with(
                 &authority.items,
             ),
             updated_at: item_updated.max(file_updated),
+            session_incarnation: authority.session_incarnation,
             forked_from: authority.forked_from,
+            forked_from_incarnation: authority.forked_from_incarnation,
         };
         // Isolated startup readers remain read-only.
         if backfill
@@ -4248,7 +4432,9 @@ struct Authority {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
     model: Option<String>,
+    session_incarnation: Option<String>,
     forked_from: Option<String>,
+    forked_from_incarnation: Option<String>,
     workspace_root: Option<PathBuf>,
     generation: u64,
     children: Vec<DurableChild>,
@@ -4276,7 +4462,7 @@ fn history_descends_from(history: &TranscriptHistory, ancestor: &TranscriptHisto
     let mut children: BTreeMap<&str, &DurableChild> = BTreeMap::new();
     // A match must hold at one committed record boundary. In particular, a
     // catalog title seed must never supply transcript ancestry for a snapshot.
-    for (entry, (reasoning_effort, model, execution_modes, forked_from)) in &history.ancestry {
+    for (entry, selection) in &history.ancestry {
         match entry {
             HistoryEntry::Settings => {}
             HistoryEntry::Item(item) => items.push(item),
@@ -4303,10 +4489,12 @@ fn history_descends_from(history: &TranscriptHistory, ancestor: &TranscriptHisto
         if (items.len() == ancestor.items.len()
             || legacy_prefix && items.len() >= ancestor.items.len())
             && items.iter().zip(&ancestor.items).all(|(a, b)| *a == b)
-            && *reasoning_effort == ancestor.reasoning_effort
-            && *model == ancestor.model
-            && *execution_modes == ancestor.execution_modes
-            && *forked_from == ancestor.forked_from
+            && selection.reasoning_effort == ancestor.reasoning_effort
+            && selection.model == ancestor.model
+            && selection.execution_modes == ancestor.execution_modes
+            && selection.session_incarnation == ancestor.session_incarnation
+            && selection.forked_from == ancestor.forked_from
+            && selection.forked_from_incarnation == ancestor.forked_from_incarnation
             && children.len() == ancestor.children.len()
             && children
                 .values()
@@ -4493,7 +4681,11 @@ fn select_authority_with(
                 if candidate.history.reasoning_effort == current.history.reasoning_effort
                     && candidate.history.model == current.history.model
                     && candidate.history.execution_modes == current.history.execution_modes
-                    && candidate.history.forked_from == current.history.forked_from =>
+                    && candidate.history.session_incarnation
+                        == current.history.session_incarnation
+                    && candidate.history.forked_from == current.history.forked_from
+                    && candidate.history.forked_from_incarnation
+                        == current.history.forked_from_incarnation =>
             {
                 if candidate.path == scoped {
                     *current = candidate;
@@ -4515,7 +4707,9 @@ fn select_authority_with(
         reasoning_effort: candidate.history.reasoning_effort,
         execution_modes: candidate.history.execution_modes,
         model: candidate.history.model,
+        session_incarnation: candidate.history.session_incarnation,
         forked_from: candidate.history.forked_from,
+        forked_from_incarnation: candidate.history.forked_from_incarnation,
         workspace_root: candidate.history.workspace_root,
         generation: candidate.history.generation,
         children: candidate.history.children,
@@ -4785,6 +4979,8 @@ type MigrationMetadata<'a> = (
     Option<&'a str>,
     Option<crate::ExecutionModes>,
     Option<&'a str>,
+    Option<&'a str>,
+    Option<&'a str>,
 );
 
 fn establish_scoped_authority(
@@ -4796,11 +4992,17 @@ fn establish_scoped_authority(
     children: &[DurableChild],
     metadata: MigrationMetadata<'_>,
 ) -> Result<(), String> {
-    let (title_seed, reasoning_effort, model, execution_modes, forked_from) = metadata;
+    let (
+        title_seed,
+        reasoning_effort,
+        model,
+        execution_modes,
+        session_incarnation,
+        forked_from,
+        forked_from_incarnation,
+    ) = metadata;
     let schema_version = |fallback| {
-        if forked_from.is_some() {
-            FORK_LINEAGE_SCHEMA_VERSION
-        } else if execution_modes.is_some() || reasoning_effort.is_some() {
+        if execution_modes.is_some() || reasoning_effort.is_some() {
             EXECUTION_SCHEMA_VERSION
         } else if model.is_some() {
             MODEL_SCHEMA_VERSION
@@ -4817,7 +5019,9 @@ fn establish_scoped_authority(
                 if history.reasoning_effort == reasoning_effort
                     && history.model.as_deref() == model
                     && history.execution_modes == execution_modes
+                    && history.session_incarnation.as_deref() == session_incarnation
                     && history.forked_from.as_deref() == forked_from
+                    && history.forked_from_incarnation.as_deref() == forked_from_incarnation
                     && history.items == items
                     && history.children == children
                     && transcript_workspace(path, session_id)?.as_deref() == Some(root) =>
@@ -4860,7 +5064,9 @@ fn establish_scoped_authority(
                 reasoning_effort: reasoning_effort.map(recorded_effort),
                 execution_modes,
                 model: model.map(str::to_owned),
+                session_incarnation: session_incarnation.map(str::to_owned),
                 forked_from: forked_from.map(str::to_owned),
+                forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
                 snapshot: Some(ChildSnapshot {
                     replacement: items.to_vec(),
                     children: children.to_vec(),
@@ -4887,7 +5093,9 @@ fn establish_scoped_authority(
                 reasoning_effort: reasoning_effort.map(recorded_effort),
                 execution_modes,
                 model: model.map(str::to_owned),
+                session_incarnation: session_incarnation.map(str::to_owned),
                 forked_from: forked_from.map(str::to_owned),
+                forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
                 snapshot: None,
             },
             create,
@@ -4912,7 +5120,9 @@ fn establish_scoped_authority(
             reasoning_effort: reasoning_effort.map(recorded_effort),
             execution_modes,
             model: model.map(str::to_owned),
+            session_incarnation: session_incarnation.map(str::to_owned),
             forked_from: forked_from.map(str::to_owned),
+            forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
             snapshot: None,
         },
         create,
@@ -4956,7 +5166,9 @@ fn redirect_legacy_transcript(
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         },
         false,
     )
@@ -5217,14 +5429,14 @@ mod tests {
     }
 
     #[test]
-    fn fork_lineage_round_trips_and_validates_schema_v9() {
+    fn fork_lineage_round_trips_and_validates_record_metadata() {
         let root = tempfile::tempdir().unwrap();
         let workspace = root.path().canonicalize().unwrap();
         let directory = tempfile::tempdir().unwrap();
         let parent_id = new_id();
         let child_id = new_id();
 
-        // Ordinary non-forked session stays on schema v8.
+        // Ordinary non-forked session stays on schema <= v8 and gets a durable incarnation.
         let plain = open_with_initial_timestamps_in(
             &workspace,
             directory.path(),
@@ -5240,11 +5452,15 @@ mod tests {
                     reasoning_effort: None,
                     model: "openai:gpt-5.4".into(),
                     forked_from: None,
+                    forked_from_incarnation: None,
                 }),
+                ..Default::default()
             },
         )
         .unwrap();
+        let parent_incarnation = plain.session_incarnation.clone().unwrap();
         assert_eq!(plain.forked_from, None);
+        assert_eq!(plain.forked_from_incarnation, None);
         drop(plain);
 
         let scoped = workspace_storage_directory(directory.path(), &workspace);
@@ -5261,7 +5477,8 @@ mod tests {
                     <= Some(u64::from(EXECUTION_SCHEMA_VERSION)))
         );
 
-        // Forked session persists parent lineage in schema v9.
+        // Forked session persists parent lineage & incarnation while staying on schema <= v8
+        // so older v8 readers can still list and reopen forks without losing generation 1.
         let child = open_with_initial_timestamps_in(
             &workspace,
             directory.path(),
@@ -5277,14 +5494,35 @@ mod tests {
                     reasoning_effort: None,
                     model: "openai:gpt-5.4".into(),
                     forked_from: Some(parent_id.clone()),
+                    forked_from_incarnation: Some(parent_incarnation.clone()),
                 }),
+                ..Default::default()
             },
         )
         .unwrap();
+        let child_incarnation = child.session_incarnation.clone().unwrap();
+        assert_ne!(child_incarnation, parent_incarnation);
         assert_eq!(child.forked_from.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(
+            child.forked_from_incarnation.as_deref(),
+            Some(parent_incarnation.as_str())
+        );
         drop(child);
 
-        // Resume preserves forked_from.
+        let child_lines: Vec<serde_json::Value> =
+            std::fs::read_to_string(super::transcript_path(&scoped, &child_id))
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+        assert!(
+            child_lines
+                .iter()
+                .all(|rec| rec["schema_version"].as_u64()
+                    <= Some(u64::from(EXECUTION_SCHEMA_VERSION)))
+        );
+
+        // Resume preserves incarnation and fork lineage.
         let resumed = open_with_initial_timestamps_in(
             &workspace,
             directory.path(),
@@ -5295,19 +5533,100 @@ mod tests {
             InitialTranscriptOptions::default(),
         )
         .unwrap();
+        assert_eq!(
+            resumed.session_incarnation.as_deref(),
+            Some(child_incarnation.as_str())
+        );
         assert_eq!(resumed.forked_from.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(
+            resumed.forked_from_incarnation.as_deref(),
+            Some(parent_incarnation.as_str())
+        );
         drop(resumed);
 
-        // Catalog and cached workspace index expose forked_from cleanly across cold & warm scans.
+        // clone_completed_in (fallback subagent fork) persists matching lineage without bumping schema.
+        let cloned_id = new_id();
+        clone_completed_in(&workspace, directory.path(), &parent_id, &cloned_id).unwrap();
+        let cloned = open_with_initial_timestamps_in(
+            &workspace,
+            directory.path(),
+            &cloned_id,
+            true,
+            false,
+            Vec::new(),
+            InitialTranscriptOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(cloned.forked_from.as_deref(), Some(parent_id.as_str()));
+        assert_eq!(
+            cloned.forked_from_incarnation.as_deref(),
+            Some(parent_incarnation.as_str())
+        );
+        assert_ne!(
+            cloned.session_incarnation.as_deref(),
+            Some(parent_incarnation.as_str())
+        );
+        drop(cloned);
+
+        // Catalog and cached workspace v2 index expose lineage & incarnation across cold & warm scans
+        // without touching a v1 index file.
+        let legacy_v1_index = scoped.join("workspace-catalog.v1.json");
+        std::fs::write(&legacy_v1_index, b"{\"version\":1}").unwrap();
         for _ in 0..2 {
             let entries = catalog_for_workspace(&workspace, directory.path()).unwrap();
             let parent_entry = entries.iter().find(|e| e.id == parent_id).unwrap();
             let child_entry = entries.iter().find(|e| e.id == child_id).unwrap();
+            assert_eq!(
+                parent_entry.session_incarnation.as_deref(),
+                Some(parent_incarnation.as_str())
+            );
             assert_eq!(parent_entry.forked_from, None);
+            assert_eq!(
+                child_entry.session_incarnation.as_deref(),
+                Some(child_incarnation.as_str())
+            );
             assert_eq!(child_entry.forked_from.as_deref(), Some(parent_id.as_str()));
+            assert_eq!(
+                child_entry.forked_from_incarnation.as_deref(),
+                Some(parent_incarnation.as_str())
+            );
         }
+        assert!(scoped.join("workspace-catalog.v2.json").exists());
+        assert_eq!(std::fs::read(&legacy_v1_index).unwrap(), b"{\"version\":1}");
 
-        // Self-referential fork lineage is rejected at write time.
+        // Cache entry validator rejects malformed or self-referential lineage before publishing.
+        let base_entry = CatalogEntry {
+            id: "branch".into(),
+            title: None,
+            preview: None,
+            is_subagent: false,
+            additional_directories: Vec::new(),
+            updated_at: 0,
+            session_incarnation: Some("inc-branch".into()),
+            forked_from: None,
+            forked_from_incarnation: None,
+        };
+        assert!(valid_cached_catalog_entry(&base_entry, "branch"));
+        for bad_parent in ["branch", "../invalid", ""] {
+            let mut entry = base_entry.clone();
+            entry.forked_from = Some(bad_parent.into());
+            assert!(
+                !valid_cached_catalog_entry(&entry, "branch"),
+                "{bad_parent}"
+            );
+        }
+        let mut orphan_inc = base_entry.clone();
+        orphan_inc.forked_from_incarnation = Some("inc-parent".into());
+        assert!(!valid_cached_catalog_entry(&orphan_inc, "branch"));
+        let mut self_inc = base_entry.clone();
+        self_inc.forked_from = Some("parent".into());
+        self_inc.forked_from_incarnation = Some("inc-branch".into());
+        assert!(!valid_cached_catalog_entry(&self_inc, "branch"));
+        let mut bad_self_inc = base_entry.clone();
+        bad_self_inc.session_incarnation = Some("../bad".into());
+        assert!(!valid_cached_catalog_entry(&bad_self_inc, "branch"));
+
+        // Self-referential fork lineage and orphan parent incarnation are rejected at write time.
         let self_id = new_id();
         assert!(
             open_with_initial_timestamps_in(
@@ -5325,37 +5644,75 @@ mod tests {
                         reasoning_effort: None,
                         model: "openai:gpt-5.4".into(),
                         forked_from: Some(self_id.clone()),
+                        forked_from_incarnation: None,
                     }),
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        let orphan_inc_id = new_id();
+        assert!(
+            open_with_initial_timestamps_in(
+                &workspace,
+                directory.path(),
+                &orphan_inc_id,
+                false,
+                false,
+                vec![Item::text(ItemKind::User, "orphan inc")],
+                InitialTranscriptOptions {
+                    stamp_items: true,
+                    commit_creation: true,
+                    initial_settings: Some(InitialSettings {
+                        execution_modes: crate::ExecutionModes::default(),
+                        reasoning_effort: None,
+                        model: "openai:gpt-5.4".into(),
+                        forked_from: None,
+                        forked_from_incarnation: Some("inc-parent".into()),
+                    }),
+                    ..Default::default()
                 },
             )
             .is_err()
         );
 
-        // Schema validation rejects v8 with forked_from, v9 without forked_from, self-parent, and conflicting parents.
+        // Reader validation rejects self-parent, self-incarnation, orphan parent incarnation, and conflicts.
         let raw_child =
             std::fs::read_to_string(super::transcript_path(&scoped, &child_id)).unwrap();
         let mut records: Vec<serde_json::Value> = raw_child
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        let settings_idx = records
+        let lineage_idx = records
             .iter()
             .position(|rec| rec.get("forked_from").is_some())
             .unwrap();
-        let mut wrong_ver = records.clone();
-        wrong_ver[settings_idx]["schema_version"] = serde_json::json!(EXECUTION_SCHEMA_VERSION);
         let encode = |recs: &[serde_json::Value]| {
             recs.iter()
                 .map(|r| serde_json::to_string(r).unwrap())
                 .collect::<Vec<_>>()
                 .join("\n")
         };
+
+        let mut self_ref = records.clone();
+        self_ref[lineage_idx]["forked_from"] = serde_json::json!(child_id);
         assert!(
-            read_records_bytes(Path::new("bad"), &child_id, encode(&wrong_ver).as_bytes()).is_err()
+            read_records_bytes(Path::new("bad"), &child_id, encode(&self_ref).as_bytes()).is_err()
         );
 
-        let mut missing_parent = records.clone();
-        missing_parent[settings_idx]
+        let mut self_inc_ref = records.clone();
+        self_inc_ref[lineage_idx]["forked_from_incarnation"] = serde_json::json!(child_incarnation);
+        assert!(
+            read_records_bytes(
+                Path::new("bad"),
+                &child_id,
+                encode(&self_inc_ref).as_bytes()
+            )
+            .is_err()
+        );
+
+        let mut missing_parent_with_inc = records.clone();
+        missing_parent_with_inc[lineage_idx]
             .as_object_mut()
             .unwrap()
             .remove("forked_from");
@@ -5363,18 +5720,12 @@ mod tests {
             read_records_bytes(
                 Path::new("bad"),
                 &child_id,
-                encode(&missing_parent).as_bytes()
+                encode(&missing_parent_with_inc).as_bytes()
             )
             .is_err()
         );
 
-        let mut self_ref = records.clone();
-        self_ref[settings_idx]["forked_from"] = serde_json::json!(child_id);
-        assert!(
-            read_records_bytes(Path::new("bad"), &child_id, encode(&self_ref).as_bytes()).is_err()
-        );
-
-        let mut conflict_line = records[settings_idx].clone();
+        let mut conflict_line = records[lineage_idx].clone();
         conflict_line["generation"] = serde_json::json!(records.len() as u64 + 1);
         conflict_line["forked_from"] = serde_json::json!("different-parent");
         records.push(conflict_line);
@@ -5729,7 +6080,7 @@ mod tests {
                 Path::new("/workspace"),
                 &items,
                 &[],
-                (None, None, model, None, None),
+                (None, None, model, None, None, None, None),
             )
             .unwrap();
             let StoredTranscript::History(history) = read_records_direct(&path, "abc").unwrap()
@@ -5766,6 +6117,8 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
+                None,
             ),
         )
         .unwrap();
@@ -5783,7 +6136,7 @@ mod tests {
             Path::new("/workspace"),
             &items,
             &[],
-            (None, Some(None), None, None, None),
+            (None, Some(None), None, None, None, None, None),
         )
         .unwrap();
         let StoredTranscript::History(reset) = read_records_direct(&path, "abc").unwrap() else {
@@ -5802,6 +6155,8 @@ mod tests {
             (
                 None,
                 Some(Some(crate::ReasoningEffort::High)),
+                None,
+                None,
                 None,
                 None,
                 None,
@@ -6143,7 +6498,9 @@ mod tests {
                     execution_modes: None,
                     model: None,
                     snapshot: None,
+                    session_incarnation: None,
                     forked_from: None,
+                    forked_from_incarnation: None,
                 })
                 .unwrap()
             })
@@ -6291,7 +6648,7 @@ mod tests {
             Path::new("/workspace"),
             &items,
             &authority.children,
-            (None, None, None, None, None),
+            (None, None, None, None, None, None, None),
         )
         .unwrap();
         let complete = fs::read_to_string(&path).unwrap();
@@ -6325,7 +6682,7 @@ mod tests {
                 Path::new("/workspace"),
                 &items,
                 &authority.children,
-                (None, None, None, None, None),
+                (None, None, None, None, None, None, None),
             )
             .unwrap();
             let restored = parsed_child_history(&fs::read(&path).unwrap());
@@ -6430,6 +6787,7 @@ mod tests {
                 stamp_items: true,
                 commit_creation: false,
                 initial_settings: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -6583,7 +6941,9 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                session_incarnation: None,
                 forked_from: None,
+                forked_from_incarnation: None,
             },
             false,
         )
@@ -7238,7 +7598,9 @@ mod tests {
                     execution_modes: None,
                     model: None,
                     snapshot: None,
+                    session_incarnation: None,
                     forked_from: None,
+                    forked_from_incarnation: None,
                 };
                 let mut contents = fs::read_to_string(&path).unwrap();
                 contents.push_str(&serde_json::to_string(&redirect).unwrap());
@@ -7303,7 +7665,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         fs::write(
             legacy.join("abc.jsonl"),
@@ -7439,7 +7803,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
 
         let error = write_migration_record_with(
@@ -7542,7 +7908,7 @@ mod tests {
             &workspace,
             &expected,
             &[],
-            (Some(&expected[..2]), None, None, None, None),
+            (Some(&expected[..2]), None, None, None, None, None, None),
         )
         .unwrap();
         drop(scoped_lock);
@@ -7612,7 +7978,9 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                session_incarnation: None,
                 forked_from: None,
+                forked_from_incarnation: None,
             },
             false,
         )
@@ -7648,7 +8016,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         let encoded = serde_json::to_vec(&record).unwrap();
         fs::write(&scoped, &encoded[..encoded.len() / 2]).unwrap();
@@ -7692,7 +8062,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         let encoded = serde_json::to_vec(&record).unwrap();
         OpenOptions::new()
@@ -7746,7 +8118,9 @@ mod tests {
                     execution_modes: None,
                     model: None,
                     snapshot: None,
+                    session_incarnation: None,
                     forked_from: None,
+                    forked_from_incarnation: None,
                 },
                 false,
             )
@@ -7867,7 +8241,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         fs::write(
             legacy.join("abc.jsonl"),
@@ -8726,7 +9102,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         let mut encoded = serde_json::to_vec(&record).unwrap();
         encoded.push(b'\n');
@@ -9165,7 +9543,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         let original_user = Record {
             schema_version: SCHEMA_VERSION,
@@ -9180,7 +9560,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         let current = vec![
             Item::text(ItemKind::System, "summary"),
@@ -9199,7 +9581,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         let legacy = super::transcript_path(storage.path(), id);
         fs::write(
@@ -9288,7 +9672,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         fs::write(
             super::transcript_path(storage.path(), "legacy"),
@@ -9347,7 +9733,9 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                session_incarnation: None,
                 forked_from: None,
+                forked_from_incarnation: None,
             },
             Record {
                 schema_version: SCHEMA_VERSION,
@@ -9362,7 +9750,9 @@ mod tests {
                 execution_modes: None,
                 model: None,
                 snapshot: None,
+                session_incarnation: None,
                 forked_from: None,
+                forked_from_incarnation: None,
             },
         ];
         let transcript = records
@@ -9416,7 +9806,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         fs::write(
             super::transcript_path(storage.path(), id),
@@ -9561,7 +9953,9 @@ mod tests {
             execution_modes: None,
             model: None,
             snapshot: None,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         };
         let unscoped = super::transcript_path(storage.path(), "legacy-id");
         fs::write(
@@ -10121,6 +10515,7 @@ mod tests {
                 stamp_items: true,
                 commit_creation: false,
                 initial_settings: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -10165,6 +10560,7 @@ mod tests {
                 stamp_items: true,
                 commit_creation: false,
                 initial_settings: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -10424,6 +10820,7 @@ mod tests {
                 stamp_items: true,
                 commit_creation: false,
                 initial_settings: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -10638,6 +11035,7 @@ mod tests {
                 stamp_items: true,
                 commit_creation: false,
                 initial_settings: None,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -10881,6 +11279,7 @@ mod tests {
                     stamp_items: true,
                     commit_creation: false,
                     initial_settings: None,
+                    ..Default::default()
                 },
             )
             .unwrap();

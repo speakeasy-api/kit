@@ -4665,7 +4665,9 @@ future_option = true
             preview: Some("Fix tests in the catalog".into()),
             is_subagent: false,
             updated_at: 0,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         }]);
         assert_eq!(
             output,

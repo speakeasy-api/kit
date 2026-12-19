@@ -848,6 +848,7 @@ mod reasoning_effort_persistence {
         let forked = AcpForkState {
             execution_modes: parent.adapter.execution_modes().unwrap(),
             source_session_id: parent_id.to_string(),
+            source_incarnation: parent.session_incarnation.clone(),
             transcript: parent.canonical_transcript.clone(),
             model: crate::runtime::ForkModel::Live(
                 parent.adapter.selection().unwrap(),

@@ -597,9 +597,32 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
         .as_ref()
         .and_then(|dialog| dialog.rename.as_ref());
     let prompt_rows = u16::from(rename.is_some());
+    let selected = app
+        .session_dialog
+        .as_ref()
+        .map_or(0, |dialog| dialog.selected);
+    let selected_lineage = if rename.is_none() {
+        app.session_choice_rows.get(selected).and_then(|row| {
+            if let Some(parent) = row.orphan_parent.as_deref() {
+                Some(format!("  ↳ forked from {parent} (not in list)"))
+            } else if let Some(parent) = row.capped_parent.as_deref() {
+                Some(format!("  ↳ forked from {parent} (depth {})", row.depth))
+            } else if row.depth > 0 {
+                app.session_choices
+                    .get(selected)
+                    .and_then(|entry| entry.forked_from.as_deref())
+                    .map(|parent| format!("  ↳ forked from {parent}"))
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let desired_detail_rows = u16::from(selected_lineage.is_some());
     let height = outer.height.min(
         (app.session_choices.len() as u16)
-            .saturating_add(3 + prompt_rows)
+            .saturating_add(3 + prompt_rows + desired_detail_rows)
             .min(23),
     );
     let area = Rect::new(
@@ -608,20 +631,22 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
         width,
         height,
     );
-    let selected = app
-        .session_dialog
-        .as_ref()
-        .map_or(0, |dialog| dialog.selected);
     let panel = Panel::bordered().title(" sessions ");
     let inner = panel.inner(area);
     let footer_rows = u16::from(inner.height > prompt_rows.saturating_add(1));
-    let [list, prompt, footer] = Layout::vertical([
+    let detail_rows = u16::from(
+        selected_lineage.is_some()
+            && inner.height > prompt_rows.saturating_add(footer_rows).saturating_add(1),
+    );
+    let [list, detail_area, prompt, footer] = Layout::vertical([
         Constraint::Min(0),
+        Constraint::Length(detail_rows),
         Constraint::Length(prompt_rows),
         Constraint::Length(footer_rows),
     ])
     .areas(inner);
     let visible = list.height as usize;
+    let max_width = list.width as usize;
     let start = selected
         .saturating_sub(visible / 2)
         .min(app.session_choices.len().saturating_sub(visible));
@@ -632,16 +657,10 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
         .map(|(offset, entry)| {
             let row_index = start + offset;
             let is_selected = row_index == selected;
-            let prefix = app
-                .session_choice_prefixes
-                .get(row_index)
-                .map(String::as_str)
-                .unwrap_or("");
-            let orphan_tag = if prefix.is_empty() {
-                entry.forked_from.as_deref()
-            } else {
-                None
-            };
+            let row = app.session_choice_rows.get(row_index);
+            let prefix = row.map_or("", |r| r.prefix.as_str());
+            let parent_badge =
+                row.and_then(|r| r.orphan_parent.as_deref().or(r.capped_parent.as_deref()));
             let label = entry
                 .title
                 .as_deref()
@@ -656,27 +675,49 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
                     |preview| format!("{label} — {preview}"),
                 );
             let updated = entry.updated_at_rfc3339();
-            let text = match orphan_tag {
-                Some(parent) => format!(
-                    "{}{}{} · {} (↳ {}) · {}",
-                    if is_selected { "› " } else { "  " },
-                    prefix,
-                    &updated[..10],
-                    entry.id,
-                    parent,
-                    detail
-                ),
-                None => format!(
-                    "{}{}{} · {} · {}",
-                    if is_selected { "› " } else { "  " },
-                    prefix,
-                    &updated[..10],
-                    entry.id,
-                    detail
-                ),
+            let cursor = if is_selected { "› " } else { "  " };
+            let text = if prefix.is_empty() && parent_badge.is_none() {
+                truncate_to_width(
+                    &format!("{cursor}{} · {} · {detail}", &updated[..10], entry.id),
+                    max_width,
+                )
+            } else {
+                // Keep session names visible at normal widths even with deep
+                // tree prefixes or 23-char session/parent IDs.
+                let lead = format!("{cursor}{prefix}{} · ", &updated[..10]);
+                let lead_w = UnicodeWidthStr::width(lead.as_str());
+                let min_title_w = UnicodeWidthStr::width(label).min(20);
+                let badge_min_w = if parent_badge.is_some() { 2 } else { 0 };
+                let id_w = UnicodeWidthStr::width(entry.id.as_str());
+                let shown_id = if lead_w + id_w + 3 + min_title_w + badge_min_w <= max_width {
+                    entry.id.clone()
+                } else {
+                    let avail_id = max_width
+                        .saturating_sub(lead_w + 3 + min_title_w + badge_min_w)
+                        .max(8);
+                    truncate_to_width(&entry.id, avail_id)
+                };
+                let base = format!("{lead}{shown_id} · ");
+                match parent_badge {
+                    Some(parent) => {
+                        let with_parent = format!("{base}{detail} (↳ {parent})");
+                        if UnicodeWidthStr::width(with_parent.as_str()) <= max_width {
+                            with_parent
+                        } else {
+                            let base_w = UnicodeWidthStr::width(base.as_str());
+                            let avail_detail = max_width.saturating_sub(base_w + 2);
+                            if avail_detail > 0 {
+                                format!("{base}{} ↳", truncate_to_width(&detail, avail_detail))
+                            } else {
+                                truncate_to_width(&format!("{base}{detail}"), max_width)
+                            }
+                        }
+                    }
+                    None => truncate_to_width(&format!("{base}{detail}"), max_width),
+                }
             };
             Line::from(Span::styled(
-                truncate_to_width(&text, list.width as usize),
+                text,
                 if is_selected {
                     theme::accent()
                 } else {
@@ -688,6 +729,17 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
     frame.render_widget(Clear, area);
     frame.render_widget(panel, area);
     frame.render_widget(Paragraph::new(lines), list);
+    if detail_rows > 0
+        && let Some(lineage_line) = selected_lineage
+    {
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                truncate_to_width(&lineage_line, detail_area.width as usize),
+                theme::dim(),
+            )),
+            detail_area,
+        );
+    }
 
     let footer_text = match rename {
         Some(SessionRename::Editing(_)) => "enter save · esc cancel",
@@ -5517,7 +5569,9 @@ mod tests {
             preview: Some("Preview remains available".into()),
             is_subagent: false,
             updated_at: 0,
+            session_incarnation: None,
             forked_from: None,
+            forked_from_incarnation: None,
         }];
         app.session_dialog = Some(SessionDialog {
             selected: 0,
@@ -5581,7 +5635,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 2_000,
+                session_incarnation: None,
                 forked_from: Some("root-parent".into()),
+                forked_from_incarnation: None,
             },
             crate::session::CatalogEntry {
                 additional_directories: Vec::new(),
@@ -5590,7 +5646,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 1_000,
+                session_incarnation: None,
                 forked_from: None,
+                forked_from_incarnation: None,
             },
             crate::session::CatalogEntry {
                 additional_directories: Vec::new(),
@@ -5599,7 +5657,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 500,
+                session_incarnation: None,
                 forked_from: Some("gone-parent".into()),
+                forked_from_incarnation: None,
             },
         ])));
         let tree = render(&mut app, 88, 10);
@@ -5607,6 +5667,107 @@ mod tests {
         assert!(tree.contains("└─ "), "{tree}");
         assert!(tree.contains("fork-child"), "{tree}");
         assert!(tree.contains("↳ gone-parent"), "{tree}");
+
+        // Orphan fork with ordinary 23-char session and parent IDs keeps its name
+        // visible at 70 columns and shows the full parent ID in selected-row details.
+        app.apply(crate::tui::app::Update::SessionCatalog(Ok(vec![
+            crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: "s-1735689600000-12345-2".into(),
+                title: Some("Research branch".into()),
+                preview: None,
+                is_subagent: false,
+                updated_at: 1_735_689_600_000,
+                session_incarnation: None,
+                forked_from: Some("s-1735689600000-12345-1".into()),
+                forked_from_incarnation: None,
+            },
+        ])));
+        let orphan_70 = render(&mut app, 70, 10);
+        assert!(orphan_70.contains("Research branch"), "{orphan_70}");
+        assert!(orphan_70.contains("s-1735689600000-12345-1"), "{orphan_70}");
+
+        // Deeply nested forks also keep their title visible at 70 columns.
+        let deep_ids = [
+            ("s-1735689600000-12345-0", None, "Root"),
+            (
+                "s-1735689600000-12345-1",
+                Some("s-1735689600000-12345-0"),
+                "Level 1",
+            ),
+            (
+                "s-1735689600000-12345-2",
+                Some("s-1735689600000-12345-1"),
+                "Level 2",
+            ),
+            (
+                "s-1735689600000-12345-3",
+                Some("s-1735689600000-12345-2"),
+                "Level 3",
+            ),
+            (
+                "s-1735689600000-12345-4",
+                Some("s-1735689600000-12345-3"),
+                "Level 4",
+            ),
+            (
+                "s-1735689600000-12345-5",
+                Some("s-1735689600000-12345-4"),
+                "Deep leaf title",
+            ),
+        ];
+        app.apply(crate::tui::app::Update::SessionCatalog(Ok(deep_ids
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, parent, title))| crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: id.into(),
+                title: Some(title.into()),
+                preview: None,
+                is_subagent: false,
+                updated_at: 1_735_689_600_000 + i as u64,
+                session_incarnation: None,
+                forked_from: parent.map(str::to_owned),
+                forked_from_incarnation: None,
+            })
+            .collect())));
+        app.session_dialog.as_mut().unwrap().selected = 5;
+        let deep_70 = render(&mut app, 70, 12);
+        assert!(deep_70.contains("Deep leaf title"), "{deep_70}");
+        assert!(deep_70.contains("…+1 "), "{deep_70}");
+        assert!(
+            deep_70.contains("forked from s-1735689600000-12345-4"),
+            "{deep_70}"
+        );
+
+        // Rejected cycle edges are never rendered as orphan links.
+        app.apply(crate::tui::app::Update::SessionCatalog(Ok(vec![
+            crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: "a".into(),
+                title: Some("Alpha".into()),
+                preview: None,
+                is_subagent: false,
+                updated_at: 2_000,
+                session_incarnation: None,
+                forked_from: Some("b".into()),
+                forked_from_incarnation: None,
+            },
+            crate::session::CatalogEntry {
+                additional_directories: Vec::new(),
+                id: "b".into(),
+                title: Some("Beta".into()),
+                preview: None,
+                is_subagent: false,
+                updated_at: 1_000,
+                session_incarnation: None,
+                forked_from: Some("a".into()),
+                forked_from_incarnation: None,
+            },
+        ])));
+        let cyclic_render = render(&mut app, 88, 10);
+        assert!(!cyclic_render.contains("(↳ a)"), "{cyclic_render}");
+        assert!(!cyclic_render.contains("forked from a"), "{cyclic_render}");
     }
 
     #[test]
