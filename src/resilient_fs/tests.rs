@@ -3036,8 +3036,27 @@ fn buffered_create_new_conflict_recovers_without_wedging_queue() {
     assert!(report.blocked.is_none());
     assert_eq!(t.fs.status().pending_operations, 0);
 
-    // Winner survives intact and unrelated writes proceed normally.
+    // Durability check for the lost create must still report the conflict
+    // even after recovery discarded it, while unrelated writes proceed normally.
+    assert_eq!(
+        t.fs.require_disk(&target).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
     t.fs.write(&unrelated, b"saved").unwrap();
+    t.fs.require_disk(&unrelated).unwrap();
     assert_eq!(native::read(&target).unwrap(), b"other writer");
     assert_eq!(native::read(&unrelated).unwrap(), b"saved");
+
+    // Calling require_disk directly (without a prior recover) also reports the conflict.
+    let target2 = t.path("artifact2");
+    t.faults.arm(Point::Rename, libc::ENOSPC);
+    t.fs.create_new(&target2, b"ours").unwrap();
+    t.faults.clear();
+    native::write(&target2, b"other writer 2").unwrap();
+    assert_eq!(
+        t.fs.require_disk(&target2).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    assert_eq!(native::read(&target2).unwrap(), b"other writer 2");
+    assert_eq!(t.fs.status().pending_operations, 0);
 }

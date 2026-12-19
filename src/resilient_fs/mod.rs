@@ -563,6 +563,10 @@ struct State {
     redirects: Vec<(PathBuf, PathBuf)>,
     objects: Vec<std::sync::Weak<Mutex<Object>>>,
     pending: VecDeque<Pending>,
+    // Paths whose previously accepted buffered `create_new` lost a destination
+    // conflict during recovery, so `require_disk(path)` reports the loss rather
+    // than mistaking the winner's file for our accepted write.
+    lost_creates: VecDeque<PathBuf>,
     next: u64,
     exhausted: bool,
     dropped: bool,
@@ -612,7 +616,7 @@ pub struct RecoveryReport {
     lease_blocked: bool,
     // Terminal exclusive-create conflict discarded during recovery so unrelated
     // queued operations are not permanently wedged behind a lost create race.
-    discarded_conflict: Option<io::Error>,
+    discarded_conflict: Option<(PathBuf, io::Error)>,
 }
 pub struct Lease {
     inner: Arc<LeaseCaller>,
@@ -805,6 +809,7 @@ impl Fs {
                     redirects: Vec::new(),
                     objects: Vec::new(),
                     pending: VecDeque::new(),
+                    lost_creates: VecDeque::new(),
                     next: 0,
                     exhausted: false,
                     dropped: false,
@@ -1709,9 +1714,22 @@ impl Fs {
         lease: Option<PendingLease>,
     ) -> io::Result<()> {
         let before_len = s.pending.len();
+        let target_path = match &action {
+            Action::Put { path, .. }
+            | Action::Mkdir { path, .. }
+            | Action::Unlink { path, .. }
+            | Action::Chmod { path, .. }
+            | Action::Sync { path } => Some(path.clone()),
+            Action::Rename { to, .. } => Some(to.clone()),
+        };
         s.pending.push_back(Pending { action, lease });
         let r = self.recover_locked(s);
-        if let Some(e) = r.discarded_conflict {
+        if let Some((lost_path, e)) = r.discarded_conflict {
+            // A synchronous conflict was never accepted into the caller's view,
+            // so don't taint future durability checks with a lost-write marker.
+            if target_path.as_deref() == Some(lost_path.as_path()) {
+                s.lost_creates.retain(|p| p != &lost_path);
+            }
             return Err(e);
         }
         match r.blocked {
@@ -1734,9 +1752,21 @@ impl Fs {
                 {
                     self.abandon(&p.action);
                 }
-                if published { Ok(()) } else { Err(e) }
+                if published {
+                    if let Some(path) = target_path {
+                        s.lost_creates.retain(|p| p != &path);
+                    }
+                    Ok(())
+                } else {
+                    Err(e)
+                }
             }
-            _ => Ok(()),
+            _ => {
+                if let Some(path) = target_path {
+                    s.lost_creates.retain(|p| p != &path);
+                }
+                Ok(())
+            }
         }
     }
     pub fn recover(&self) -> RecoveryReport {
@@ -1811,6 +1841,12 @@ impl Fs {
             }
         }
         s.pending = remaining;
+        if !s.lost_creates.iter().any(|p| p == lost_path) {
+            if s.lost_creates.len() >= 1024 {
+                s.lost_creates.pop_front();
+            }
+            s.lost_creates.push_back(lost_path.to_path_buf());
+        }
     }
     fn recover_locked(&self, s: &mut State) -> RecoveryReport {
         let mut completed = 0;
@@ -1863,7 +1899,7 @@ impl Fs {
                             self.abandon(&lost.action);
                         }
                         self.discard_create_conflict(s, &lost_path);
-                        discarded_conflict.get_or_insert(e);
+                        discarded_conflict.get_or_insert((lost_path, e));
                         continue;
                     }
                     blocked = Some(e);
@@ -2038,6 +2074,12 @@ impl Fs {
                     "bounded recovery has pending work",
                 )
             }));
+        }
+        if s.lost_creates.iter().any(|lost| lost == &path) {
+            return Err(error(
+                io::ErrorKind::AlreadyExists,
+                "buffered exclusive create lost destination conflict",
+            ));
         }
         Ok(())
     }
