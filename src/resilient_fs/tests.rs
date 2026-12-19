@@ -3060,3 +3060,33 @@ fn buffered_create_new_conflict_recovers_without_wedging_queue() {
     assert_eq!(native::read(&target2).unwrap(), b"other writer 2");
     assert_eq!(t.fs.status().pending_operations, 0);
 }
+
+#[test]
+#[cfg(unix)]
+fn buffered_create_new_conflict_keeps_ancestor_directory_rename_and_unrelated_writes() {
+    let t = Fixture::new();
+    let src = t.path("src");
+    let dst = t.path("dst");
+    let unrelated = t.path("unrelated");
+    t.fs.create_dir(&src).unwrap();
+
+    t.faults.arm(Point::Rename, libc::ENOSPC);
+    t.fs.create_new(src.join("lost"), b"ours").unwrap();
+    t.fs.rename(&src, &dst).unwrap();
+    t.fs.write(dst.join("new"), b"queued").unwrap();
+    t.fs.write(dst.join("lost"), b"should-not-overwrite")
+        .unwrap();
+    native::write(src.join("lost"), b"other writer").unwrap();
+    t.faults.clear();
+
+    t.fs.write(&unrelated, b"saved").unwrap();
+    assert_eq!(t.fs.status().pending_operations, 0);
+    assert_eq!(native::read(&unrelated).unwrap(), b"saved");
+    assert_eq!(native::read(dst.join("new")).unwrap(), b"queued");
+    assert_eq!(native::read(dst.join("lost")).unwrap(), b"other writer");
+    assert_eq!(
+        t.fs.require_disk(dst.join("lost")).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
+    t.fs.require_disk(dst.join("new")).unwrap();
+}

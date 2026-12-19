@@ -1823,7 +1823,15 @@ impl Fs {
         Self::prune(&mut s);
         report
     }
-    fn discard_create_conflict(&self, s: &mut State, lost_path: &Path) {
+    fn record_lost_create(s: &mut State, path: &Path) {
+        if !s.lost_creates.iter().any(|p| p == path) {
+            if s.lost_creates.len() >= 1024 {
+                s.lost_creates.pop_front();
+            }
+            s.lost_creates.push_back(path.to_path_buf());
+        }
+    }
+    fn detach_lost_path(s: &mut State, lost_path: &Path) {
         for object in s.objects.iter().filter_map(|w| w.upgrade()) {
             if let Ok(mut object) = lock(&object)
                 && object.path.as_deref() == Some(lost_path)
@@ -1832,21 +1840,56 @@ impl Fs {
             }
         }
         s.entries.retain(|entry| entry.path != lost_path);
+    }
+    fn discard_create_conflict(&self, s: &mut State, lost_path: &Path) {
+        let mut tracked = vec![lost_path.to_path_buf()];
+        Self::detach_lost_path(s, lost_path);
+        Self::record_lost_create(s, lost_path);
+
         let mut remaining = VecDeque::with_capacity(s.pending.len());
         while let Some(pending) = s.pending.pop_front() {
-            if pending.action.touches(lost_path) {
-                self.abandon(&pending.action);
-            } else {
-                remaining.push_back(pending);
+            match &pending.action {
+                Action::Rename { from, to, .. } => {
+                    if tracked.iter().any(|p| p == from || p == to) {
+                        let moved_from_lost = tracked.iter().any(|p| p == from);
+                        let destination = to.clone();
+                        self.abandon(&pending.action);
+                        if moved_from_lost && !tracked.iter().any(|p| p == &destination) {
+                            Self::detach_lost_path(s, &destination);
+                            Self::record_lost_create(s, &destination);
+                            tracked.push(destination);
+                        }
+                    } else {
+                        // Keep ancestor directory renames so later writes under `to`
+                        // stay valid, while tracking the remapped lost file path.
+                        let remapped: Vec<PathBuf> = tracked
+                            .iter()
+                            .filter_map(|p| p.strip_prefix(from).ok().map(|rel| to.join(rel)))
+                            .collect();
+                        for path in remapped {
+                            if !tracked.iter().any(|p| p == &path) {
+                                Self::detach_lost_path(s, &path);
+                                Self::record_lost_create(s, &path);
+                                tracked.push(path);
+                            }
+                        }
+                        remaining.push_back(pending);
+                    }
+                }
+                Action::Put { path, .. }
+                | Action::Mkdir { path, .. }
+                | Action::Unlink { path, .. }
+                | Action::Chmod { path, .. }
+                | Action::Sync { path } => {
+                    if tracked.iter().any(|p| path == p || path.starts_with(p)) {
+                        self.abandon(&pending.action);
+                    } else {
+                        remaining.push_back(pending);
+                    }
+                }
             }
         }
         s.pending = remaining;
-        if !s.lost_creates.iter().any(|p| p == lost_path) {
-            if s.lost_creates.len() >= 1024 {
-                s.lost_creates.pop_front();
-            }
-            s.lost_creates.push_back(lost_path.to_path_buf());
-        }
     }
     fn recover_locked(&self, s: &mut State) -> RecoveryReport {
         let mut completed = 0;
