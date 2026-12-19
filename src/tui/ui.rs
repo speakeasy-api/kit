@@ -1826,7 +1826,8 @@ fn refresh_transcript_cache_pass(
                 revision,
                 rows,
                 images: cached_images,
-                stable_prefix: String::new(),
+                stable_prefix_len: 0,
+                prefix_valid: true,
                 prefix_rows: 0,
                 prefix_lines: 0,
                 prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
@@ -1882,12 +1883,17 @@ fn incremental_agent_rows(
     previous: Option<CachedTranscriptBlock>,
 ) -> CachedTranscriptBlock {
     let mut cached = previous
-        .filter(|cached| text.starts_with(&cached.stable_prefix))
+        .filter(|cached| {
+            cached.prefix_valid
+                && cached.stable_prefix_len <= text.len()
+                && text.is_char_boundary(cached.stable_prefix_len)
+        })
         .unwrap_or_else(|| CachedTranscriptBlock {
             revision,
             rows: Vec::new(),
             images: Vec::new(),
-            stable_prefix: String::new(),
+            stable_prefix_len: 0,
+            prefix_valid: true,
             prefix_rows: 0,
             prefix_lines: 0,
             prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
@@ -1895,7 +1901,7 @@ fn incremental_agent_rows(
             open_fence_start_row: None,
             open_fence_end: None,
         });
-    let offset = cached.stable_prefix.len();
+    let offset = cached.stable_prefix_len;
     let suffix = &text[offset..];
     let (stable_bytes, stable_lines) =
         markdown::stable_prefix_split(suffix, reserve_images, cached.prefix_open_fence.as_ref());
@@ -1961,7 +1967,7 @@ fn incremental_agent_rows(
     }
     cached.rows.extend(rows);
     cached.images = images;
-    cached.stable_prefix.push_str(&suffix[..stable_bytes]);
+    cached.stable_prefix_len += stable_bytes;
     cached.prefix_rows += new_prefix_rows;
     cached.prefix_lines += stable_lines;
     cached.prefix_syntax_budget = rendered.budget_after_prefix;
@@ -8445,6 +8451,36 @@ mod tests {
                     "session"
                 )
                 .is_empty()
+            );
+        }
+
+        #[test]
+        fn replacement_reflow_clears_stale_transcript_selection() {
+            let mut app = app();
+            app.apply(Update::AgentMessage {
+                id: "m1".into(),
+                text: "short first\n".into(),
+                append: false,
+            });
+            app.apply(Update::AgentMessage {
+                id: "m2".into(),
+                text: "second message".into(),
+                append: false,
+            });
+            refresh_transcript_cache_with_images(&mut app, &mut ImageRuntime::disabled(), 40);
+            app.selection = Some(crate::tui::app::Selection {
+                anchor: (2, 0),
+                head: (2, 5),
+            });
+            app.apply(Update::AgentMessage {
+                id: "m1".into(),
+                text: "replaced line one\nreplaced line two\nreplaced line three\n".into(),
+                append: false,
+            });
+            refresh_transcript_cache_with_images(&mut app, &mut ImageRuntime::disabled(), 40);
+            assert!(
+                app.selection.is_none(),
+                "reflowing replacement above a selection must clear stale coordinates"
             );
         }
     }

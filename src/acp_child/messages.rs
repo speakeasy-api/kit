@@ -2,6 +2,7 @@
 use std::collections::HashMap;
 
 use agent_client_protocol::{schema::MaybeUndefined, v2::schema as v2};
+use serde::Deserialize as _;
 use serde_json::Value;
 
 /// Each ID has one stable first-seen position and its current text. Notification
@@ -22,7 +23,7 @@ pub(super) fn parse(
     {
         return Ok(None);
     }
-    Ok(Some(serde_json::from_value(update.clone())?))
+    Ok(Some(v2::SessionUpdate::deserialize(update)?))
 }
 
 impl Messages {

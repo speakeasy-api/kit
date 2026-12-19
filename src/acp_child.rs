@@ -933,11 +933,10 @@ impl ChildOutput {
             self.updates_truncated = true;
             return;
         };
-        let Ok(encoded) = serde_json::to_vec(&value) else {
+        let Some(bytes) = json_byte_len(&value) else {
             self.updates_truncated = true;
             return;
         };
-        let bytes = encoded.len();
         if bytes > MAX_CAPTURED_UPDATE_BYTES {
             self.updates_truncated = true;
             return;
@@ -946,12 +945,7 @@ impl ChildOutput {
             || self.update_bytes + bytes > MAX_CAPTURED_UPDATE_BYTES
         {
             self.updates_truncated = true;
-            let Some(removed_bytes) = self
-                .updates
-                .last()
-                .and_then(|value| serde_json::to_vec(value).ok())
-                .map(|bytes| bytes.len())
-            else {
+            let Some(removed_bytes) = self.updates.last().and_then(json_byte_len) else {
                 return;
             };
             self.updates.pop();
@@ -991,8 +985,8 @@ impl ChildOutput {
             if update["sessionUpdate"] == "agent_message_chunk"
                 && update["messageId"].as_str() == Some(id)
             {
-                if let Ok(encoded) = serde_json::to_vec(update) {
-                    removed_bytes += encoded.len();
+                if let Some(bytes) = json_byte_len(update) {
+                    removed_bytes += bytes;
                 }
                 false
             } else {
@@ -1075,17 +1069,37 @@ impl ChildOutput {
             self.updates_truncated = true;
             return;
         }
-        let Ok(encoded) = serde_json::to_vec(&value) else {
+        let Some(bytes) = json_byte_len(&value) else {
             self.updates_truncated = true;
             return;
         };
-        if self.update_bytes + encoded.len() > MAX_CAPTURED_UPDATE_BYTES {
+        if self.update_bytes + bytes > MAX_CAPTURED_UPDATE_BYTES {
             self.updates_truncated = true;
             return;
         }
-        self.update_bytes += encoded.len();
+        self.update_bytes += bytes;
         self.updates.push(value);
     }
+}
+
+struct JsonByteCount(usize);
+
+impl std::io::Write for JsonByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_byte_len(value: &Value) -> Option<usize> {
+    let mut counter = JsonByteCount(0);
+    serde_json::to_writer(&mut counter, value)
+        .ok()
+        .map(|()| counter.0)
 }
 
 fn deduplicate_tool_output(update: &mut Value) {
@@ -1594,15 +1608,22 @@ async fn run(
         .on_receive_notification(
             async move |message: UntypedMessage, _cx| {
                 if message.method != "session/update" { return Ok(()); }
-                let session_id: SessionId = serde_json::from_value(message.params["sessionId"].clone())?;
+                let session_id: SessionId = <SessionId as serde::Deserialize>::deserialize(&message.params["sessionId"])?;
                 let mut params = message.params;
                 protocol::normalize_config_options(&mut params["update"]);
-                let notification = serde_json::from_value::<SessionNotification>(params.clone()).ok();
-                if let Some(notification) = &notification
-                    && let SessionUpdate::ConfigOptionUpdate(update) = &notification.update {
-                    notification_snapshots.set(notification.session_id.clone(), update.config_options.clone())?;
+                let is_config_update =
+                    params["update"]["sessionUpdate"].as_str() == Some("config_option_update");
+                if is_config_update
+                    && let Ok(notification) =
+                        <SessionNotification as serde::Deserialize>::deserialize(&params)
+                    && let SessionUpdate::ConfigOptionUpdate(update) = notification.update
+                {
+                    notification_snapshots.set(notification.session_id, update.config_options)?;
                 }
                 notification_stream_routes.forward(&session_id.to_string(), params["update"].clone());
+                if is_config_update {
+                    return Ok(());
+                }
                 let state = protocol::foreground(&params)?;
                 let repeated_idle = if let Some(state) = &state {
                     notification_snapshots.repeated_idle(&session_id, state)?
@@ -1656,8 +1677,14 @@ async fn run(
                     route.record_output(|output| output.record_tool_value(value))?;
                 }
                 // Reuse normalized configuration identifiers for captured output.
-                let Some(notification) = notification else { return Ok(()); };
-                if !route.owner.is_empty() && let Some(stream) = &route.stream {
+                // Avoid deserializing SessionNotification on tool updates when no
+                // parent stream needs roster activity metadata.
+                let emit_stream_meta = !route.owner.is_empty() && route.stream.is_some();
+                if tool_update && !emit_stream_meta {
+                    return Ok(());
+                }
+                let Ok(notification) = <SessionNotification as serde::Deserialize>::deserialize(&params) else { return Ok(()); };
+                if emit_stream_meta && let Some(stream) = &route.stream {
                     if let Some(activity) = roster_activity(&notification.update)
                         && let Ok(value) = serde_json::to_value(&activity)
                     {

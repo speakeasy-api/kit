@@ -20,6 +20,12 @@ fn entries(value: &Value) -> &[Value] {
         _ => std::slice::from_ref(value),
     }
 }
+fn into_entries(value: Value) -> Vec<Value> {
+    match value {
+        Value::Array(values) => values,
+        other => vec![other],
+    }
+}
 fn reserved(id: &Value) -> bool {
     id.as_str().is_some_and(|id| id.starts_with(PREFIX))
 }
@@ -454,7 +460,7 @@ pub(super) async fn run(
                 }
                 Event::Frame(Some(charged)) => {
                     let value: Value = serde_json::from_slice(charged.as_bytes())?;
-                    for mut value in entries(&value).iter().cloned() {
+                    for mut value in into_entries(value) {
                         if value.get("method").is_none()
                             && reserved(&value["id"])
                             && value["id"] != expected
@@ -467,8 +473,8 @@ pub(super) async fn run(
                             if matches!(
                                 value["params"]["update"]["sessionUpdate"].as_str(),
                                 Some("state_update" | "config_option_update")
-                            ) && serde_json::from_value::<UpdateSessionNotification>(
-                                value["params"].clone(),
+                            ) && <UpdateSessionNotification as serde::Deserialize>::deserialize(
+                                &value["params"],
                             )
                             .is_err()
                             {
@@ -643,7 +649,8 @@ pub(super) async fn run(
                                 continue;
                             }
                             replay_events += 1;
-                            replay_bytes = replay_bytes.saturating_add(value.to_string().len());
+                            replay_bytes =
+                                replay_bytes.saturating_add(super::super::json_byte_len(&value));
                             if replay_events > 4096 || replay_bytes > 8 * 1024 * 1024 {
                                 terminal = Some("Replay unavailable within local bounds; restart with explicit --remote-no-replay".into());
                                 lost = true;

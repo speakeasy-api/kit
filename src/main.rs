@@ -2420,12 +2420,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // SAFETY: main is still single-threaded at process entry.
         unsafe { std::env::remove_var("OSC7577_TOKEN") };
     }
+    // Parse CLI arguments before constructing the multi-thread Tokio runtime and
+    // spawning background workers so `--version`, `--help`, and invalid flags
+    // exit without thread-pool startup overhead.
+    let cli = Cli::parse();
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
         .block_on(async {
             kit::resilient_fs::start_recovery_worker();
-            let cli = Cli::parse();
             #[cfg(feature = "tui")]
             if let Some(token) = token.and_then(|t| t.into_string().ok()) {
                 kit::tui::set_program_resume_token(token, cli.replayable);
