@@ -1152,9 +1152,23 @@ fn render_follow_up_prompt(item: &Item, command_part_index: usize) -> String {
     parts.join("\n")
 }
 
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn estimate_item_tokens(item: &Item) -> usize {
-    serde_json::to_vec(item)
-        .map(|value| value.len().div_ceil(4))
+    let mut counter = ByteCount(0);
+    serde_json::to_writer(&mut counter, item)
+        .map(|()| counter.0.div_ceil(4))
         .unwrap_or(usize::MAX)
 }
 

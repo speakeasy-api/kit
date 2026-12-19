@@ -709,7 +709,7 @@ impl std::io::Write for ByteCount {
     }
 }
 
-fn json_byte_len(value: &Value) -> usize {
+pub(crate) fn json_byte_len(value: &Value) -> usize {
     let mut counter = ByteCount(0);
     let _ = serde_json::to_writer(&mut counter, value);
     counter.0

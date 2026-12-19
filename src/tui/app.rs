@@ -815,7 +815,9 @@ pub(super) struct CachedTranscriptBlock {
     pub revision: u64,
     pub rows: Vec<CachedTranscriptRow>,
     pub images: Vec<CachedTranscriptImage>,
-    pub stable_prefix: String,
+    /// Byte length of the frozen prefix inside the block's text; replacements
+    /// invalidate the cache slot so append-only streaming needs no duplicate copy.
+    pub stable_prefix_len: usize,
     pub prefix_rows: usize,
     pub prefix_lines: usize,
     pub prefix_syntax_budget: usize,
@@ -2007,6 +2009,9 @@ impl App {
         };
         if let Some(index) = existing {
             self.blocks[index] = block;
+            if !append && let Some(slot) = self.transcript_cache.get_mut(index) {
+                *slot = None;
+            }
             self.mark_block_dirty(index);
         } else {
             self.push_block(block);
@@ -2164,6 +2169,9 @@ impl App {
                             self.latest_agent_source = text.clone();
                         }
                         *existing = text.clone();
+                        if let Some(slot) = self.transcript_cache.get_mut(index) {
+                            *slot = None;
+                        }
                     }
                     changed = true;
                 }

@@ -492,7 +492,7 @@ impl LiveSessionInfo {
         timestamp_rfc3339(self.updated_at)
     }
 
-    fn from_items(historical: &[Vec<Item>], current: &[Item]) -> Self {
+    fn from_items(historical: &HistoricalSummary, current: &[Item]) -> Self {
         Self {
             title: catalog_text(historical, current).0,
             updated_at: current
@@ -1352,7 +1352,7 @@ fn open_with_initial_timestamps_in(
         };
         let metadata = authority
             .as_ref()
-            .map(|a| LiveSessionInfo::from_items(&a.historical_items, &a.items))
+            .map(|a| LiveSessionInfo::from_items(&a.historical, &a.items))
             .unwrap_or_default();
         let reasoning_effort = authority.as_ref().and_then(|a| a.reasoning_effort);
         let execution_modes = authority.as_ref().and_then(|a| a.execution_modes);
@@ -1452,7 +1452,7 @@ fn open_with_initial_timestamps_in(
     };
     let metadata = authority
         .as_ref()
-        .map(|a| LiveSessionInfo::from_items(&a.historical_items, &a.items))
+        .map(|a| LiveSessionInfo::from_items(&a.historical, &a.items))
         .unwrap_or_default();
     let reasoning_effort = authority.as_ref().and_then(|a| a.reasoning_effort);
     let execution_modes = authority.as_ref().and_then(|a| a.execution_modes);
@@ -1481,14 +1481,10 @@ fn open_with_initial_timestamps_in(
                 authority.workspace_root,
             ));
         } else {
-            let title_seed = authority
-                .historical_items
-                .iter()
-                .map(Vec::as_slice)
-                .chain(std::iter::once(authority.items.as_slice()))
-                .find_map(|items| {
-                    first_user_item_index(items).map(|index| items[..=index].to_vec())
-                });
+            let title_seed = authority.historical.title_seed.clone().or_else(|| {
+                first_user_item_index(&authority.items)
+                    .map(|index| authority.items[..=index].to_vec())
+            });
             establish_scoped_authority(
                 &filesystem,
                 &path,
@@ -2366,13 +2362,14 @@ impl Writer {
         // with the committed generation; failure/disabled storage keeps the old
         // summary. Replacement retains historical title but resets item time.
         let metadata = if let Some(items) = &record.replacement {
-            let mut next = LiveSessionInfo::from_items(&[], items);
+            let mut next = LiveSessionInfo::from_items(&HistoricalSummary::default(), items);
             next.title = self.metadata.title.clone().or(next.title);
             next
         } else if let Some(item) = &record.item {
             let mut next = self.metadata.clone();
             if next.title.is_none() {
-                next.title = catalog_text(&[], std::slice::from_ref(item)).0;
+                next.title =
+                    catalog_text(&HistoricalSummary::default(), std::slice::from_ref(item)).0;
             }
             if let Some(timestamp) = item.created_at
                 && timestamp.0 <= MAX_RFC3339_MILLIS
@@ -2634,7 +2631,8 @@ fn encode_initial_batch(
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
         if metadata.title.is_none() {
-            metadata.title = catalog_text(&[], std::slice::from_ref(item)).0;
+            metadata.title =
+                catalog_text(&HistoricalSummary::default(), std::slice::from_ref(item)).0;
         }
         if let Some(timestamp) = item.created_at
             && timestamp.0 <= MAX_RFC3339_MILLIS
@@ -2752,6 +2750,39 @@ struct HistorySelection {
     forked_from_incarnation: Option<String>,
 }
 
+/// Streaming summary of pre-compaction transcript states so multi-compaction
+/// session reads do not retain every superseded `Vec<Item>` in memory.
+#[derive(Default)]
+struct HistoricalSummary {
+    is_subagent: bool,
+    first_user_text: Option<String>,
+    title_seed: Option<Vec<Item>>,
+    latest_additional_directories: Option<serde_json::Value>,
+}
+
+impl HistoricalSummary {
+    fn observe(&mut self, items: &[Item]) {
+        if !self.is_subagent && items.iter().any(is_subagent_item) {
+            self.is_subagent = true;
+        }
+        if self.first_user_text.is_none() {
+            self.first_user_text = first_user_text(items).map(str::to_owned);
+        }
+        if self.title_seed.is_none()
+            && let Some(index) = first_user_item_index(items)
+        {
+            self.title_seed = Some(items[..=index].to_vec());
+        }
+        if let Some(value) = items
+            .iter()
+            .rev()
+            .find_map(|item| item.metadata.get("acp.additional_directories"))
+        {
+            self.latest_additional_directories = Some(value.clone());
+        }
+    }
+}
+
 struct TranscriptHistory {
     reasoning_effort: Option<Option<crate::ReasoningEffort>>,
     execution_modes: Option<crate::ExecutionModes>,
@@ -2764,7 +2795,7 @@ struct TranscriptHistory {
     ancestry: Vec<(HistoryEntry, HistorySelection)>,
     items: Vec<Item>,
     generation: u64,
-    states: Vec<Vec<Item>>,
+    historical: HistoricalSummary,
 }
 
 enum StoredTranscript {
@@ -2810,7 +2841,7 @@ fn read_records_direct_in(
         .map(|(index, line)| {
             line.map_err(|error| format!("could not read transcript line {}: {error}", index + 1))
         });
-    read_record_lines(path, session_id, lines, true).map(|(_, transcript)| transcript)
+    read_record_lines(path, session_id, lines, false).map(|(_, transcript)| transcript)
 }
 
 #[cfg(test)]
@@ -2850,7 +2881,7 @@ fn read_record_lines<S: AsRef<str>>(
     let mut forked_from_incarnation: Option<String> = None;
     let mut workspace_root: Option<PathBuf> = None;
     let mut expected = 1_u64;
-    let mut states = Vec::new();
+    let mut historical = HistoricalSummary::default();
     let mut redirect = None;
     for (index, line) in lines.enumerate() {
         let line = line?;
@@ -3033,7 +3064,8 @@ fn read_record_lines<S: AsRef<str>>(
                 ) && !replacement.is_empty() =>
             {
                 if !items.is_empty() {
-                    states.push(std::mem::take(&mut items));
+                    historical.observe(&items);
+                    items.clear();
                 }
                 if capture_ancestry {
                     items = replacement.clone();
@@ -3078,13 +3110,14 @@ fn read_record_lines<S: AsRef<str>>(
                     }
                 }
                 if !items.is_empty() {
-                    states.push(std::mem::take(&mut items));
+                    historical.observe(&items);
+                    items.clear();
                 }
                 if let Some(seed) = &snapshot.title_seed {
                     if seed.is_empty() {
                         return Err("empty title seed in session snapshot".into());
                     }
-                    states.push(seed.clone());
+                    historical.observe(seed);
                 }
                 children = next;
                 if capture_ancestry {
@@ -3128,7 +3161,7 @@ fn read_record_lines<S: AsRef<str>>(
             ancestry,
             items,
             generation: expected - 1,
-            states,
+            historical,
         })),
     ))
 }
@@ -3361,14 +3394,14 @@ fn display_name_data_in(
     let authority =
         select_authority_with(filesystem, global_directory, &root, session_id, false, true)?
             .ok_or_else(|| format!("session {session_id} was not found in {}", root.display()))?;
-    if catalog_is_subagent(&authority.historical_items, &authority.items) {
+    if catalog_is_subagent(&authority.historical, &authority.items) {
         return Err(format!(
             "session {session_id} was not found in {}",
             root.display()
         ));
     }
 
-    let generated_title = catalog_text(&authority.historical_items, &authority.items).0;
+    let generated_title = catalog_text(&authority.historical, &authority.items).0;
     let display_name = display_name.map(validate_display_name).transpose()?;
     let effective_title = display_name.clone().or(generated_title);
     let metadata = SessionMetadata { display_name };
@@ -3755,8 +3788,8 @@ fn catalog_for_workspace_with(
                     continue;
                 }
             };
-        let is_subagent = catalog_is_subagent(&authority.historical_items, &authority.items);
-        let (title, preview) = catalog_text(&authority.historical_items, &authority.items);
+        let is_subagent = catalog_is_subagent(&authority.historical, &authority.items);
+        let (title, preview) = catalog_text(&authority.historical, &authority.items);
         let item_updated = authority
             .items
             .iter()
@@ -3780,7 +3813,7 @@ fn catalog_for_workspace_with(
             preview,
             is_subagent,
             additional_directories: catalog_additional_directories(
-                &authority.historical_items,
+                &authority.historical,
                 &authority.items,
             ),
             updated_at: item_updated.max(file_updated),
@@ -4014,48 +4047,42 @@ fn valid_catalog_directory(path: &Path) -> bool {
 }
 
 fn catalog_additional_directories(
-    historical_items: &[Vec<Item>],
+    historical: &HistoricalSummary,
     current_items: &[Item],
 ) -> Vec<PathBuf> {
     // Decode only the latest value so malformed or empty updates do not
     // resurrect older lists. Recorded directories need not still exist.
-    historical_items
+    current_items
         .iter()
-        .map(Vec::as_slice)
-        .chain(std::iter::once(current_items))
-        .flatten()
         .rev()
         .find_map(|item| item.metadata.get("acp.additional_directories"))
+        .or(historical.latest_additional_directories.as_ref())
         .and_then(|value| serde_json::from_value::<Vec<PathBuf>>(value.clone()).ok())
         .filter(|paths| paths.iter().all(|path| valid_catalog_directory(path)))
         .unwrap_or_default()
 }
 
-fn catalog_is_subagent(historical_items: &[Vec<Item>], current_items: &[Item]) -> bool {
-    historical_items
-        .iter()
-        .map(Vec::as_slice)
-        .chain(std::iter::once(current_items))
-        .flatten()
-        .any(|item| {
-            item.kind == ItemKind::System
-                && item
-                    .metadata
-                    .get(SESSION_ORIGIN_METADATA_KEY)
-                    .and_then(serde_json::Value::as_str)
-                    == Some(SUBAGENT_SESSION_ORIGIN)
-        })
+fn is_subagent_item(item: &Item) -> bool {
+    item.kind == ItemKind::System
+        && item
+            .metadata
+            .get(SESSION_ORIGIN_METADATA_KEY)
+            .and_then(serde_json::Value::as_str)
+            == Some(SUBAGENT_SESSION_ORIGIN)
+}
+
+fn catalog_is_subagent(historical: &HistoricalSummary, current_items: &[Item]) -> bool {
+    historical.is_subagent || current_items.iter().any(is_subagent_item)
 }
 
 fn catalog_text(
-    historical_items: &[Vec<Item>],
+    historical: &HistoricalSummary,
     current_items: &[Item],
 ) -> (Option<String>, Option<String>) {
-    let title = historical_items
-        .iter()
-        .map(Vec::as_slice)
-        .chain(std::iter::once(current_items))
-        .find_map(first_user_text)
+    let title = historical
+        .first_user_text
+        .as_deref()
+        .or_else(|| first_user_text(current_items))
         .and_then(|text| {
             text.lines()
                 .map(normalize_catalog_text)
@@ -4590,7 +4617,7 @@ struct Authority {
     generation: u64,
     children: Vec<DurableChild>,
     items: Vec<Item>,
-    historical_items: Vec<Vec<Item>>,
+    historical: HistoricalSummary,
     path: PathBuf,
     legacy_histories: Vec<PathBuf>,
 }
@@ -4889,7 +4916,7 @@ fn select_authority_with(
         generation: candidate.history.generation,
         children: candidate.history.children,
         items: candidate.history.items,
-        historical_items: candidate.history.states,
+        historical: candidate.history.historical,
         path: candidate.path,
         legacy_histories,
     }))
@@ -6336,7 +6363,9 @@ mod tests {
                 (None, None, model, None, None, None, None),
             )
             .unwrap();
-            let StoredTranscript::History(history) = read_records_direct(&path, "abc").unwrap()
+            let bytes = std::fs::read(&path).unwrap();
+            let StoredTranscript::History(history) =
+                read_records_bytes(&path, "abc", &bytes).unwrap()
             else {
                 panic!()
             };
@@ -6375,7 +6404,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let StoredTranscript::History(high) = read_records_direct(&path, "abc").unwrap() else {
+        let bytes = std::fs::read(&path).unwrap();
+        let StoredTranscript::History(high) = read_records_bytes(&path, "abc", &bytes).unwrap()
+        else {
             panic!()
         };
         assert_eq!(
@@ -6392,7 +6423,9 @@ mod tests {
             (None, Some(None), None, None, None, None, None),
         )
         .unwrap();
-        let StoredTranscript::History(reset) = read_records_direct(&path, "abc").unwrap() else {
+        let bytes = std::fs::read(&path).unwrap();
+        let StoredTranscript::History(reset) = read_records_bytes(&path, "abc", &bytes).unwrap()
+        else {
             panic!()
         };
         assert_eq!(reset.reasoning_effort, Some(None));
@@ -6416,7 +6449,9 @@ mod tests {
             ),
         )
         .unwrap();
-        let StoredTranscript::History(high_again) = read_records_direct(&path, "abc").unwrap()
+        let bytes = std::fs::read(&path).unwrap();
+        let StoredTranscript::History(high_again) =
+            read_records_bytes(&path, "abc", &bytes).unwrap()
         else {
             panic!()
         };
@@ -8593,7 +8628,7 @@ mod tests {
             Item::text(ItemKind::User, "Safe\u{1b}[31m title\u{7}"),
         ];
 
-        let (title, preview) = catalog_text(&[], &items);
+        let (title, preview) = catalog_text(&HistoricalSummary::default(), &items);
         assert_eq!(title.as_deref(), Some("Safe[31m title"));
         assert_eq!(preview.as_deref(), Some("Safe[31m title"));
         assert!(
@@ -9621,7 +9656,7 @@ mod tests {
              bom\u{feff} tag\u{e0021} variation\u{fe0f}",
         )];
 
-        let (title, preview) = catalog_text(&[], &items);
+        let (title, preview) = catalog_text(&HistoricalSummary::default(), &items);
         assert_eq!(
             title.as_deref(),
             Some("safetxt zerowidth bom tag variation")
