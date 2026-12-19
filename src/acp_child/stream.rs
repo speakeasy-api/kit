@@ -18,6 +18,7 @@ const NODES: usize = 1024;
 const HISTORY: usize = 512;
 const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 const SUBSCRIBERS: usize = 16;
+const RETIRED: usize = QUEUE - NODES - HISTORY;
 type Event = (String, Value);
 
 #[derive(Default)]
@@ -34,6 +35,9 @@ struct State {
     history: VecDeque<(Event, usize)>,
     history_bytes: usize,
     steering: HashMap<String, Steering>,
+    // Removals whose association was reclaimed, replayed so a subscriber that
+    // missed one still retires the row.
+    retired: VecDeque<Value>,
 }
 impl State {
     fn retained_meta(&mut self, id: &str) -> Option<&mut serde_json::Map<String, Value>> {
@@ -51,6 +55,19 @@ impl State {
         }) else {
             return;
         };
+        if let Some(mut removal) = self
+            .positions
+            .get(&retired)
+            .map(|&position| self.nodes[position].1.clone())
+        {
+            if let Some(removal) = removal.as_object_mut() {
+                removal.remove("description");
+            }
+            if self.retired.len() == RETIRED {
+                self.retired.pop_front();
+            }
+            self.retired.push_back(removal);
+        }
         let mut dropped = std::collections::HashSet::from([retired]);
         self.nodes.retain(|(owner, update)| {
             let id = update["sessionId"].as_str().unwrap_or_default();
@@ -105,6 +122,9 @@ impl Stream {
         // preserves its original cross-session order. Snapshot + tail fits QUEUE.
         // This is a partial tail: ACP allows chunks before identity, including
         // when the original message upsert has fallen outside the replay budget.
+        for removal in &state.retired {
+            let _ = sender.send((parent.clone(), removal.clone()));
+        }
         for (owner, update) in &state.nodes {
             // Ownership is needed even for no-history resumes. Cached grants
             // are not fresh authorizations on a new subscription.
@@ -194,6 +214,7 @@ impl Stream {
             update["_meta"][crate::events::SUBAGENT_RUNTIME_META] = runtime;
         }
         state.steering.insert(id.to_owned(), steering);
+        state.retired.retain(|removal| removal["sessionId"] != id);
         Self::publish(&mut state, "", update);
     }
 
@@ -1023,9 +1044,33 @@ mod tests {
             &runtime,
         );
         let ids = ids(&stream);
-        assert_eq!(ids.len(), NODES);
+        assert_eq!(ids.len(), NODES + 1);
         assert!(ids.contains(&"late".to_owned()));
-        assert!(!ids.contains(&"child-0".to_owned()));
+        let mut snapshot = stream.subscribe("parent".into(), false);
+        let (owner, removal) = snapshot.try_recv().unwrap();
+        assert_eq!(
+            (owner.as_str(), &removal["sessionId"]),
+            ("parent", &json!("child-0"))
+        );
+        assert_eq!(removal["state"]["state"], "unknown");
+        stream.announce(
+            "child-1",
+            "worker",
+            "task",
+            SubagentStatus::Removed,
+            1,
+            &runtime,
+        );
+        stream.announce(
+            "child-0",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            2,
+            &runtime,
+        );
+        let mut snapshot = stream.subscribe("parent".into(), false);
+        assert_ne!(snapshot.try_recv().unwrap().1["sessionId"], "child-0");
     }
 
     #[test]
