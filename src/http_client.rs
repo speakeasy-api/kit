@@ -214,6 +214,46 @@ fn linux_trust_signature_for_paths(
                 if !hash_metadata(&mut hasher, &meta, stable_before, cutoff_since_epoch) {
                     return None;
                 }
+                if meta.is_dir() {
+                    let mut entries: Vec<_> = std::fs::read_dir(path)
+                        .ok()?
+                        .collect::<Result<Vec<_>, _>>()
+                        .ok()?;
+                    entries.sort_by_key(|entry| entry.file_name());
+                    for entry in entries {
+                        let name = entry.file_name();
+                        hash_bytes(&mut hasher, name.as_encoded_bytes());
+                        let entry_path = entry.path();
+                        if let Ok(sym) = std::fs::symlink_metadata(&entry_path)
+                            && sym.file_type().is_symlink()
+                        {
+                            hasher.update(&[2]);
+                            let target = std::fs::read_link(&entry_path).ok()?;
+                            hash_bytes(&mut hasher, target.as_os_str().as_encoded_bytes());
+                            if !hash_metadata(&mut hasher, &sym, stable_before, cutoff_since_epoch)
+                            {
+                                return None;
+                            }
+                        }
+                        match std::fs::metadata(&entry_path) {
+                            Ok(entry_meta) => {
+                                hasher.update(&[1]);
+                                if !hash_metadata(
+                                    &mut hasher,
+                                    &entry_meta,
+                                    stable_before,
+                                    cutoff_since_epoch,
+                                ) {
+                                    return None;
+                                }
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                hasher.update(&[0]);
+                            }
+                            Err(_) => return None,
+                        }
+                    }
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 hasher.update(&[0]);
@@ -314,5 +354,31 @@ mod tests {
         )
         .unwrap();
         assert_ne!(sig1, sig2);
+
+        // In-place PEM edit inside a trust directory changes the signature even
+        // when the directory's own mtime/ctime is unchanged.
+        let trust_dir = tempfile::tempdir().unwrap();
+        let pem = trust_dir.path().join("corp-ca.pem");
+        std::fs::write(&pem, b"-----BEGIN CERTIFICATE-----\nAAA\n").unwrap();
+        let dir_future = std::fs::metadata(&pem).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(60);
+        let dir_sig1 = super::linux_trust_signature_for_paths(
+            None,
+            Some(trust_dir.path().as_os_str()),
+            &[trust_dir.path().to_path_buf()],
+            dir_future,
+        )
+        .unwrap();
+        std::fs::write(&pem, b"-----BEGIN CERTIFICATE-----\nBBB-ROTATED\n").unwrap();
+        let dir_future2 = std::fs::metadata(&pem).unwrap().modified().unwrap()
+            + std::time::Duration::from_secs(60);
+        let dir_sig2 = super::linux_trust_signature_for_paths(
+            None,
+            Some(trust_dir.path().as_os_str()),
+            &[trust_dir.path().to_path_buf()],
+            dir_future2,
+        )
+        .unwrap();
+        assert_ne!(dir_sig1, dir_sig2);
     }
 }

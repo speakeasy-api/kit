@@ -3175,6 +3175,18 @@ impl SkillTreeSnapshot {
         })
     }
 
+    fn canonical_roots(&self) -> Vec<PathBuf> {
+        self.roots
+            .iter()
+            .map(|root| {
+                root.resolved
+                    .as_ref()
+                    .map(|(canonical, _)| canonical.clone())
+                    .unwrap_or_else(|| root.path.clone())
+            })
+            .collect()
+    }
+
     fn validate(
         &self,
         roots: &[PathBuf],
@@ -3289,12 +3301,18 @@ impl SkillSpecCache {
         &self,
         roots: &[PathBuf],
         disk_ready: &[bool],
-        compute: impl FnOnce() -> Option<ToolSpec>,
+        compute: impl FnOnce(&[PathBuf]) -> Option<ToolSpec>,
     ) -> (Option<ToolSpec>, BTreeSet<String>) {
         #[cfg(not(unix))]
         {
-            let _ = (roots, disk_ready);
-            let spec = compute();
+            let _ = disk_ready;
+            let canonical: Vec<PathBuf> = roots
+                .iter()
+                .map(|path| {
+                    crate::resilient_fs::canonicalize(path).unwrap_or_else(|_| path.clone())
+                })
+                .collect();
+            let spec = compute(&canonical);
             let names = DynamicSkillTool::base_names(spec.as_ref());
             (spec, names)
         }
@@ -3326,7 +3344,16 @@ impl SkillSpecCache {
 
             let before = stable_before
                 .and_then(|cutoff| SkillTreeSnapshot::capture(roots, disk_ready, cutoff));
-            let spec = compute();
+            let canonical_roots: Vec<PathBuf> = match before.as_ref() {
+                Some(snapshot) => snapshot.canonical_roots(),
+                None => roots
+                    .iter()
+                    .map(|path| {
+                        crate::resilient_fs::canonicalize(path).unwrap_or_else(|_| path.clone())
+                    })
+                    .collect(),
+            };
+            let spec = compute(&canonical_roots);
             let names = DynamicSkillTool::base_names(spec.as_ref());
 
             // Verify nothing changed on disk or finished storage recovery during
@@ -3404,13 +3431,15 @@ impl Tool for CachedLocalSkillTool {
 
     fn current_spec(&self) -> Option<ToolSpec> {
         let default_roots = default_skill_roots(&self.root);
+        let default_count = default_roots.len();
         let mut roots = default_roots.clone();
         roots.extend(self.skill_directories.iter().cloned());
         let disk_ready = disk_ready_for_roots(&roots);
         self.cache
-            .get_or_refresh(&roots, &disk_ready, || {
-                build_skill_registry_with_disk_ready(
+            .get_or_refresh(&roots, &disk_ready, |canonical_roots| {
+                build_skill_registry_with_canonical_defaults(
                     &default_roots,
+                    &canonical_roots[..default_count],
                     &self.package_roots,
                     &self.skill_directories,
                     &disk_ready,
@@ -3453,12 +3482,6 @@ struct DynamicSkillTool {
     base_cache: SkillSpecCache,
 }
 
-struct BaseSkillSnapshot {
-    roots: Vec<PathBuf>,
-    disk_ready: Vec<bool>,
-    base: Result<Arc<dyn Tool>, String>,
-}
-
 impl DynamicSkillTool {
     fn new_with_base(
         root: PathBuf,
@@ -3481,29 +3504,47 @@ impl DynamicSkillTool {
         })
     }
 
-    fn base_with_snapshot(&self) -> BaseSkillSnapshot {
-        let roots = default_skill_roots(&self.root);
-        let disk_ready = disk_ready_for_roots(&roots);
-        let base = build_skill_registry_with_disk_ready(&roots, &[], &[], &disk_ready)
-            .tool_registry()
-            .get(&ToolName::new("skill"))
-            .ok_or_else(|| "default skill registry did not provide the skill tool".to_owned());
-        BaseSkillSnapshot {
-            roots,
-            disk_ready,
-            base,
-        }
-    }
-
     fn cached_base_spec(&self) -> (Option<ToolSpec>, BTreeSet<String>) {
         let roots = default_skill_roots(&self.root);
         let disk_ready = disk_ready_for_roots(&roots);
-        self.base_cache.get_or_refresh(&roots, &disk_ready, || {
-            build_skill_registry_with_disk_ready(&roots, &[], &[], &disk_ready)
+        self.base_cache
+            .get_or_refresh(&roots, &disk_ready, |canonical_defaults| {
+                build_skill_registry_with_canonical_defaults(
+                    &roots,
+                    canonical_defaults,
+                    &[],
+                    &[],
+                    &disk_ready,
+                )
                 .tool_registry()
                 .get(&ToolName::new("skill"))
                 .and_then(|tool| tool.current_spec())
-        })
+            })
+    }
+
+    fn require_cached_base_names(&self) -> Result<BTreeSet<String>, ToolError> {
+        let roots = default_skill_roots(&self.root);
+        let disk_ready = disk_ready_for_roots(&roots);
+        if disk_ready.iter().all(|&ready| !ready) {
+            return Err(ToolError::Unavailable(
+                "default skill registry did not provide the skill tool".to_owned(),
+            ));
+        }
+        let (_, names) =
+            self.base_cache
+                .get_or_refresh(&roots, &disk_ready, |canonical_defaults| {
+                    build_skill_registry_with_canonical_defaults(
+                        &roots,
+                        canonical_defaults,
+                        &[],
+                        &[],
+                        &disk_ready,
+                    )
+                    .tool_registry()
+                    .get(&ToolName::new("skill"))
+                    .and_then(|tool| tool.current_spec())
+                });
+        Ok(names)
     }
 
     fn requested_name(request: &ToolRequest) -> Result<&str, ToolError> {
@@ -3571,17 +3612,10 @@ impl Tool for DynamicSkillTool {
         &self,
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
-        let BaseSkillSnapshot {
-            roots,
-            disk_ready,
-            base,
-        } = self.base_with_snapshot();
-        let base = base.map_err(ToolError::Unavailable)?;
+        let names = self.require_cached_base_names()?;
         let requested = Self::requested_name(request)?;
-        let (_, names) = self
-            .base_cache
-            .get_or_refresh(&roots, &disk_ready, || base.current_spec());
         if names.contains(requested) {
+            let base = default_skill_tool(&self.root).map_err(ToolError::Unavailable)?;
             base.proposed_requests(request)
         } else {
             Ok(Vec::new())
@@ -3595,16 +3629,9 @@ impl Tool for DynamicSkillTool {
     ) -> Result<ToolResult, ToolError> {
         let _generation = self.plugins.generation_lease().await;
         let name = Self::requested_name(&request)?.to_owned();
-        let BaseSkillSnapshot {
-            roots,
-            disk_ready,
-            base,
-        } = self.base_with_snapshot();
-        let base = base.map_err(ToolError::Unavailable)?;
-        let (_, names) = self
-            .base_cache
-            .get_or_refresh(&roots, &disk_ready, || base.current_spec());
+        let names = self.require_cached_base_names()?;
         if names.contains(&name) {
+            let base = default_skill_tool(&self.root).map_err(ToolError::Unavailable)?;
             return base.invoke(request, context).await;
         }
         let snapshot = self.plugins.snapshot();
@@ -3673,6 +3700,23 @@ fn build_skill_registry_with_disk_ready(
         .iter()
         .map(|path| crate::resilient_fs::canonicalize(path).unwrap_or_else(|_| path.clone()))
         .collect::<Vec<_>>();
+    build_skill_registry_with_canonical_defaults(
+        default_roots,
+        &canonical_defaults,
+        package_roots,
+        skill_directories,
+        disk_ready,
+    )
+}
+
+fn build_skill_registry_with_canonical_defaults(
+    default_roots: &[PathBuf],
+    canonical_defaults: &[PathBuf],
+    package_roots: &[PathBuf],
+    skill_directories: &[PathBuf],
+    disk_ready: &[bool],
+) -> SkillRegistry {
+    let canonical_defaults = canonical_defaults.to_vec();
     let canonical_package_roots = package_roots
         .iter()
         .filter_map(|path| crate::resilient_fs::canonicalize(path).ok())
@@ -4988,11 +5032,11 @@ mod user_question_tests {
         // Missing root caches cleanly and reuses the result without re-invoking compute.
         let cache = SkillSpecCache::default();
         let mut calls = 0usize;
-        let (first, _) = cache.get_or_refresh(&roots, &disk_ready, || {
+        let (first, _) = cache.get_or_refresh(&roots, &disk_ready, |_| {
             calls += 1;
             None
         });
-        let (second, _) = cache.get_or_refresh(&roots, &disk_ready, || {
+        let (second, _) = cache.get_or_refresh(&roots, &disk_ready, |_| {
             calls += 1;
             None
         });
