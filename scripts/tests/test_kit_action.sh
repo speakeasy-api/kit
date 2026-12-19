@@ -5,6 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"
 unset KIT_MCP_SERVERS
+export KIT_INSTALL_TOKEN=fixture
 export RUNNER_TEMP="$work" GITHUB_OUTPUT="$work/outputs" KIT_BINARY="$work/mock kit"
 export KIT_PROJECT_ROOT='project dir' KIT_MCP_CONFIG='my config.json'
 mkdir "$KIT_PROJECT_ROOT"
@@ -31,12 +32,12 @@ servers = json.loads(Path(sys.argv[1]).read_text())["mcpServers"]
 assert servers.pop("public") == {"type": "http", "url": "https://public.example/mcp"}
 assert set(servers) == {"one", "two"}
 for name, server in servers.items():
-    url = f"https://service.example/{name}"
+    url = f"https://service.example/{name}?workspace=docs"
     assert server["url"] == url
     auth = server["auth"]
     command = auth.pop("tokenCommand")
     assert command[0] == "/bin/sh" and Path(command[1]).is_file()
-    assert command[2] == "https://issuer.example"
+    assert command[2] == "https://issuer.example/"
     assert auth == {
         "type": "workload_identity", "resource": url, "grant": "jwtBearer",
         "tokenEndpoint": "https://issuer.example/token", "endpointMode": "explicit",
@@ -45,15 +46,15 @@ assert (Path.home() / ".kit/config.toml").exists() == (os.environ["KIT_PROVIDER"
 PYTEST
 fi
 [[ ${11} == $'--help\n$(exit 1) "quoted"' && $# == 11 ]]
-[[ -z ${GITHUB_OUTPUT+x} && -z ${GITHUB_ENV+x} ]]
+[[ -z ${KIT_INSTALL_TOKEN+x} && -z ${GITHUB_OUTPUT+x} && -z ${GITHUB_ENV+x} ]]
 printf '%s' "$HOME" > home-path
 if [[ $5 == speakeasy ]]; then
-  grep -q 'tokenCommand = \["/bin/sh", .*github-oidc-token.sh", "https://issuer.example"\]' "$HOME/.kit/config.toml"
+  grep -q 'tokenCommand = \["/bin/sh", .*github-oidc-token.sh", "https://issuer.example/"\]' "$HOME/.kit/config.toml"
   grep -q 'tokenEndpoint = "https://issuer.example/token"' "$HOME/.kit/config.toml"
 fi
 case ${MODE:-} in
   fail) echo partial; exit 42 ;;
-  empty) echo ' ' ;;
+  empty) printf '\342\200\203\n' ;;
   *) printf 'first\nsession_id: embedded\nEOF\n::notice::last\n' ;;
 esac
 echo 'session_id: final'
@@ -65,9 +66,17 @@ run || { cat log; exit 1; }
 file=$(sed -n '1s/^response-file=//p' outputs)
 delimiter=$(sed -n '2s/^response<<//p' outputs)
 [[ -n $delimiter && $(tail -1 outputs) == "$delimiter" ]]
-printf 'first\nsession_id: embedded\nEOF\n::notice::last\n' > expected
+printf 'first\nsession_id: embedded\nEOF\n::notice::last' > expected
 diff -u expected "$file"
-sed '1,2d;$d' outputs | diff -u expected -
+python3 - "$file" <<'PYTEST'
+from pathlib import Path
+import sys
+
+_, framing, payload = Path("outputs").read_bytes().split(b"\n", 2)
+end = b"\n" + framing.split(b"<<")[1] + b"\n"
+assert payload.endswith(end)
+assert payload[:-len(end)] == Path(sys.argv[1]).read_bytes()
+PYTEST
 if grep -q '::notice::' log; then exit 1; fi
 : > outputs
 status=0
@@ -85,8 +94,8 @@ ACTIONS_ID_TOKEN_REQUEST_TOKEN=fixture run || { cat log; exit 1; }
 [[ -s outputs && ! -e $(cat home-path) ]]
 
 export KIT_MCP_SERVERS='{
-  "one": {"url":"https://service.example/one","auth":"github-oidc"},
-  "two": {"url":"https://service.example/two","auth":"github-oidc"},
+  "one": {"url":"https://service.example/one?workspace=docs","auth":"github-oidc"},
+  "two": {"url":"https://service.example/two?workspace=docs","auth":"github-oidc"},
   "public": {"url":"https://public.example/mcp"}
 }'
 export ACTIONS_ID_TOKEN_REQUEST_TOKEN=fixture
@@ -103,3 +112,7 @@ if KIT_MCP_SERVERS='{"one":{"url":"http://example.org"}}' run; then exit 1; fi
 grep -q 'HTTPS URL' log
 if KIT_MCP_SERVERS='{"one":{"url":"https://example.org","auth":"typo"}}' run; then exit 1; fi
 grep -q 'MCP auth must be' log
+if KIT_MCP_SERVERS='{"one":{"url":"https://example.org","url":"https://other.org"}}' run; then exit 1; fi
+grep -q 'Duplicate key' log
+if KIT_MCP_SERVERS='{"one":{},"one":{"url":"https://example.org"}}' run; then exit 1; fi
+grep -q 'Duplicate key' log

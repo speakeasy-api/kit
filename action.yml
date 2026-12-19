@@ -38,6 +38,7 @@ runs:
         KIT_PROMPT: ${{ inputs.prompt }}
         KIT_PROVIDER: ${{ inputs.provider }}
         KIT_MODEL: ${{ inputs.model }}
+        KIT_INSTALL_TOKEN: ${{ !inputs.kit-path && inputs.version == 'latest' && github.token || '' }}
         KIT_VERSION: ${{ inputs.version }}
         KIT_BINARY: ${{ inputs.kit-path }}
         KIT_PROJECT_ROOT: ${{ inputs.root }}

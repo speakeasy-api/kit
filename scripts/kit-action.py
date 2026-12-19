@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import uuid
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
 ACTION = Path(__file__).resolve().parents[1]
@@ -28,7 +29,7 @@ def https_url(name, value):
 
 
 def workload(resource):
-    issuer = https_url("SPEAKEASY_WORKLOAD_ISSUER", required("SPEAKEASY_WORKLOAD_ISSUER")).rstrip("/")
+    issuer = https_url("SPEAKEASY_WORKLOAD_ISSUER", required("SPEAKEASY_WORKLOAD_ISSUER"))
     if not os.getenv("ACTIONS_ID_TOKEN_REQUEST_URL") or not os.getenv("ACTIONS_ID_TOKEN_REQUEST_TOKEN"):
         raise SystemExit("GitHub OIDC requires permissions: id-token: write")
     # Each exchange needs a fresh GitHub OIDC token, including renewals.
@@ -36,9 +37,32 @@ def workload(resource):
         "tokenCommand": ["/bin/sh", str(ACTION / "scripts/github-oidc-token.sh"), issuer],
         "endpointMode": "explicit",
         "grant": "jwtBearer",
-        "tokenEndpoint": f"{issuer}/token",
+        "tokenEndpoint": f"{issuer.rstrip('/')}/token",
         "resource": resource,
     }
+
+
+def unique_members(pairs):
+    members = {}
+    for key, value in pairs:
+        if key in members:
+            raise SystemExit("Duplicate key in mcp-servers")
+        members[key] = value
+    return members
+
+
+def mcp_url(value):
+    error = "MCP server url must be an HTTPS URL without credentials or a fragment"
+    if not isinstance(value, str) or re.search(r"[\s\x00-\x1f\x7f#\\]", value):
+        raise SystemExit(error)
+    try:
+        parsed = urlsplit(value)
+        _ = parsed.port  # Validate the port, including its range.
+    except ValueError:
+        raise SystemExit(error)
+    if parsed.scheme != "https" or not parsed.hostname or parsed.username is not None:
+        raise SystemExit(error)
+    return value
 
 
 def configure_mcp(home):
@@ -49,7 +73,7 @@ def configure_mcp(home):
     if not raw:
         return Path(path).resolve(strict=True) if path else None
     try:
-        servers = json.loads(raw)
+        servers = json.loads(raw, object_pairs_hook=unique_members)
     except json.JSONDecodeError as error:
         raise SystemExit(f"Invalid mcp-servers JSON: {error}")
     if not isinstance(servers, dict) or not servers:
@@ -58,7 +82,7 @@ def configure_mcp(home):
     for name, server in servers.items():
         if not name.strip() or not isinstance(server, dict) or server.keys() - {"url", "auth"}:
             raise SystemExit("Each named MCP server requires url and optionally auth")
-        url = https_url("MCP server url", server.get("url"))
+        url = mcp_url(server.get("url"))
         entry = {"type": "http", "url": url}
         if "auth" in server:
             if server["auth"] != "github-oidc":
@@ -93,6 +117,7 @@ project_id = "{project}"
 
 
 def main():
+    install_token = os.environ.pop("KIT_INSTALL_TOKEN", "")
     prompt = required("KIT_PROMPT")
     provider = required("KIT_PROVIDER")
     model = required("KIT_MODEL")
@@ -114,10 +139,13 @@ def main():
             if not re.fullmatch(r"latest|v?\d+\.\d+\.\d+", required("KIT_VERSION")):
                 raise SystemExit("Expected latest or a Kit version such as v0.3.8")
             binary = home / "bin/kit"
+            installer_env = dict(os.environ, KIT_INSTALL_DIR=str(binary.parent))
+            if install_token:
+                installer_env["GITHUB_TOKEN"] = install_token
             subprocess.run(
                 ["sh", ACTION / "install.sh"],
                 check=True,
-                env=dict(os.environ, KIT_INSTALL_DIR=str(binary.parent)),
+                env=installer_env,
             )
 
         args = [binary, "prompt", "--root", root, "--provider", provider, "--model", model]
@@ -137,10 +165,10 @@ def main():
             raise SystemExit(result.returncode)
 
     response = re.sub(rb"(?:^|\n)session_id: [^\n]+\n?\Z", b"", result.stdout)
-    if not response.strip():
+    if not response.decode("utf-8").strip():
         raise SystemExit("Kit returned an empty answer")
     with tempfile.NamedTemporaryFile(dir=temp, suffix=".md", delete=False) as file:
-        file.write(response + b"\n")
+        file.write(response)
     delimiter = secrets.token_hex(32)
     with open(required("GITHUB_OUTPUT"), "ab") as outputs:
         outputs.write(f"response-file={file.name}\nresponse<<{delimiter}\n".encode())

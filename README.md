@@ -207,16 +207,18 @@ jobs:
         run: cat "$ANSWER" >> "$GITHUB_STEP_SUMMARY"
 ```
 
-Kit can run commands and edit files with the job's access. Use trusted checkouts and prompts. Pass `steps.kit.outputs.response` through `env` for multiline text, or read `response-file` later in the same job. Both omit the session ID. The step fails if Kit exits unsuccessfully or returns an empty answer.
+Kit can run commands and edit files with the job's access. Use trusted checkouts and prompts. For short answers, pass `steps.kit.outputs.response` through `env`. For large answers or unknown lengths, read `response-file` later in the same job to avoid environment size limits. Both omit the session ID. The step fails if Kit exits unsuccessfully or returns an empty answer.
 
 - **Provider:** Use `anthropic` with `ANTHROPIC_API_KEY`, `gemini` with `GEMINI_API_KEY`, or `openrouter` with `OPENROUTER_API_KEY`. Choose a model for that provider.
 - **Speakeasy OIDC:** Configure your workload to trust the GitHub job, grant `id-token: write`, and select `speakeasy`. Set `SPEAKEASY_WORKLOAD_ISSUER` (also the OIDC audience), `SPEAKEASY_INFERENCE_URL` (chat completions endpoint), and `SPEAKEASY_PROJECT_ID` (UUID) in the step's `env`. The runner needs `jq` and `curl`.
 - **Project:** Set `root` for a subdirectory and `mcp-config` for an MCP JSON file. Both paths resolve from the workspace. Each invocation uses a temporary home.
-- **Version:** Pin the action with `uses: speakeasy-api/kit@<commit-sha>` and the CLI separately with `version: v0.3.8`. By default the action installs the latest checksum-verified release on Linux x64/Arm64 or macOS Arm64. Set `kit-path` to use an existing executable instead. The action requires Bash and Python 3.
+- **Version:** Pin the action with `uses: speakeasy-api/kit@<commit-sha>` and the CLI separately with `version: v0.3.8`. By default the action installs the latest checksum-verified release on Linux x64/Arm64 or macOS Arm64. Set `kit-path` to use an existing executable instead. The action requires Bash and Python 3. GitHub OIDC requires Kit v0.3.2 or later, whether installed with `version` or supplied through `kit-path`.
 
 #### Authenticate MCP servers with GitHub OIDC
 
-Grant the job `contents: read` and `id-token: write`. Configure the authorization server to trust this GitHub workload and allow access to each MCP resource. For example, use Gemini for inference and GitHub OIDC for an MCP server:
+Grant the job `contents: read` and `id-token: write`. Configure the authorization server to trust this GitHub workload and allow access to each MCP resource. Kit and its tools inherit the job’s OIDC request credentials and can request tokens for other audiences. Use trusted MCP servers and restrict the job identity’s access to the resources it needs.
+
+For example, use Gemini for inference and GitHub OIDC for an MCP server:
 
 ```yaml
 - uses: speakeasy-api/kit@main
@@ -236,9 +238,9 @@ Grant the job `contents: read` and `id-token: write`. Configure the authorizatio
       }
 ```
 
-Replace the example URL with your HTTPS MCP endpoint. Kit requests a fresh GitHub assertion for each exchange, including renewals, and exchanges it at `<issuer>/token` using the server URL as the resource. The runner needs `curl` and `jq`. Only Speakeasy inference also needs the project ID and inference URL.
+Replace the example URL with your HTTPS MCP endpoint. All `github-oidc` servers share `SPEAKEASY_WORKLOAD_ISSUER` as the exact GitHub audience. The issuer must support the JWT bearer grant (RFC 7523) at `<issuer>/token`. Kit requests a fresh assertion for every exchange, including renewals, with the server URL as the resource. The runner needs `curl` and `jq`. Only Speakeasy inference also needs the project ID and inference URL.
 
-`mcp-servers` accepts a JSON object keyed by server name. Omit `auth` for public servers. For other authentication methods or transports, use [`mcp-config`](docs/user/mcp.md) instead. Supply only one of these inputs.
+`mcp-servers` accepts a JSON object keyed by server name. Omit `auth` for public servers. For different issuers, token endpoints, grants, or transports, use [`mcp-config`](docs/user/mcp.md) instead. Supply only one of these inputs.
 
 ### Coming from Claude Code or Codex
 
