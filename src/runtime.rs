@@ -563,6 +563,7 @@ impl SessionSelection {
 pub(crate) struct AcpForkState {
     pub execution_modes: crate::ExecutionModes,
     pub source_session_id: String,
+    pub source_incarnation: Option<String>,
     pub transcript: Vec<Item>,
     pub model: ForkModel,
     pub parent_context: Option<(String, String)>,
@@ -754,6 +755,7 @@ pub(crate) struct AcpDriver {
     pub structured_completion: bool,
     pub adapter: SelectableAdapter,
     pub canonical_transcript: Vec<Item>,
+    pub session_incarnation: Option<String>,
     /// Set when a resumed session's recorded model could not be restored.
     pub model_fallback: Option<String>,
     /// Usage without a producing model predates model records, so it can only be
@@ -2483,6 +2485,7 @@ impl Runtime {
             .ok_or_else(|| AcpRuntimeError::SessionNotFound(source_session_id.clone()))?;
         Ok(AcpForkState {
             source_session_id,
+            source_incarnation: source.session_incarnation,
             transcript: source.items,
             model: ForkModel::Saved(source.model, source.reasoning_effort),
             execution_modes: source.execution_modes.unwrap_or(self.mode_defaults),
@@ -2550,6 +2553,9 @@ impl Runtime {
         let session_id = request.id.clone();
         let fork_modes = forked.as_ref().map(|state| state.execution_modes);
         let fork_source = forked.as_ref().map(|state| state.source_session_id.clone());
+        let fork_source_incarnation = forked
+            .as_ref()
+            .and_then(|state| state.source_incarnation.clone());
         let (forked_transcript, fork_model, parent_context) = match forked {
             Some(forked) => (
                 Some(forked.transcript),
@@ -2668,6 +2674,8 @@ impl Runtime {
                             .reasoning_effort()
                             .map_err(AcpRuntimeError::Loop)?,
                         model: selection.id(),
+                        forked_from: fork_source.clone(),
+                        forked_from_incarnation: fork_source_incarnation.clone(),
                     };
                     let opened = crate::session::open_uncommitted_with_settings(
                         &self.root,
@@ -2848,6 +2856,7 @@ impl Runtime {
         }
         // User interaction remains foreground-only, outside backgroundable compose.
         builder = builder.add_tool_source(self.user_question_tools(context.ask_user));
+        let session_incarnation = opened.session_incarnation.clone();
         let driver = builder
             .mutator(compactor)
             .observer(context.integration.as_ref().clone())
@@ -2882,6 +2891,7 @@ impl Runtime {
             structured_completion: self.base_depth > 0,
             adapter,
             canonical_transcript,
+            session_incarnation,
             model_fallback,
             unattributed_usage_applies,
         };

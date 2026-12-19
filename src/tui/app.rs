@@ -898,6 +898,7 @@ pub struct App {
     pub effort_choices: Vec<EffortChoice>,
     pub effort_dialog: Option<EffortDialog>,
     pub session_choices: Vec<crate::session::CatalogEntry>,
+    pub(crate) session_choice_rows: Vec<SessionLineageRow>,
     pub session_dialog: Option<SessionDialog>,
     pub file_picker: Option<FilePickerDialog>,
     session_catalog_pending: bool,
@@ -1211,6 +1212,7 @@ impl App {
             effort_choices: Vec::new(),
             effort_dialog: None,
             session_choices: Vec::new(),
+            session_choice_rows: Vec::new(),
             session_dialog: None,
             file_picker: None,
             session_catalog_pending: false,
@@ -2348,7 +2350,9 @@ impl App {
                         self.toast("no sessions found for this workspace");
                     }
                     Ok(entries) => {
-                        self.session_choices = entries;
+                        let (ordered, rows) = arrange_session_lineage(entries);
+                        self.session_choices = ordered;
+                        self.session_choice_rows = rows;
                         self.file_picker = None;
                         self.session_dialog = Some(SessionDialog {
                             selected: 0,
@@ -5496,7 +5500,236 @@ fn open_url(url: &str) {
 #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
 fn open_url(_url: &str) {}
 
-/// Fixtures and test accessors; not an alternate live event protocol.
+/// Display metadata for one row in the lineage-grouped session picker.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SessionLineageRow {
+    /// Tree-connector prefix drawn before the row (empty for roots).
+    pub(crate) prefix: String,
+    /// Parent session ID when the parent is absent from the workspace catalog
+    /// (or replaced by a different session incarnation). Never set for edges
+    /// rejected to break a cycle.
+    pub(crate) orphan_parent: Option<String>,
+    /// Parent session ID when a session with that ID exists in the catalog but
+    /// lacks a matching durable incarnation (e.g. legacy v8 parent without an
+    /// incarnation), so the link cannot be confirmed against ID reuse.
+    pub(crate) unverified_parent: Option<String>,
+    /// Immediate parent session ID when indentation reached the depth cap, so
+    /// capped descendants stay distinguishable from siblings in the same column.
+    pub(crate) capped_parent: Option<String>,
+    /// Nesting depth in the lineage forest (`0` for roots).
+    pub(crate) depth: usize,
+}
+
+/// Groups sessions into a cycle-safe lineage forest ordered by each family's
+/// most recent activity, returning display-ordered entries and structured row
+/// metadata. Runs iteratively in O(N) traversal time so deep chains cannot
+/// stall or overflow the stack. When no entry has `forked_from`, the original
+/// order is preserved with empty row metadata.
+pub(crate) fn arrange_session_lineage(
+    entries: Vec<crate::session::CatalogEntry>,
+) -> (Vec<crate::session::CatalogEntry>, Vec<SessionLineageRow>) {
+    let count = entries.len();
+    if count == 0 || entries.iter().all(|entry| entry.forked_from.is_none()) {
+        return (entries, vec![SessionLineageRow::default(); count]);
+    }
+    let id_to_index: HashMap<&str, usize> = entries
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| (entry.id.as_str(), index))
+        .collect();
+    let mut candidate_parent: Vec<Option<usize>> = vec![None; count];
+    let mut missing_parent: Vec<bool> = vec![false; count];
+    let mut unverified_parent: Vec<bool> = vec![false; count];
+    for (index, entry) in entries.iter().enumerate() {
+        let Some(parent_id) = entry.forked_from.as_deref() else {
+            continue;
+        };
+        let Some(&parent_idx) = id_to_index.get(parent_id) else {
+            missing_parent[index] = true;
+            continue;
+        };
+        if parent_idx == index {
+            continue;
+        }
+        // Only attach when both parent and fork carry matching durable
+        // incarnations; two missing incarnations cannot prove the session was
+        // not deleted and recreated with the same ID by an older binary.
+        match (
+            entries[parent_idx].session_incarnation.as_deref(),
+            entry.forked_from_incarnation.as_deref(),
+        ) {
+            (Some(parent_inc), Some(expected_inc)) if parent_inc == expected_inc => {
+                candidate_parent[index] = Some(parent_idx);
+            }
+            (None, None) => {
+                unverified_parent[index] = true;
+            }
+            _ => {
+                missing_parent[index] = true;
+            }
+        }
+    }
+
+    // Break cycles in the functional candidate graph iteratively in O(N).
+    // state: 0 = unvisited, 1 = on current walk, 2 = settled.
+    let mut state: Vec<u8> = vec![0; count];
+    let mut walk: Vec<usize> = Vec::new();
+    for start in 0..count {
+        if state[start] != 0 {
+            continue;
+        }
+        let mut curr = start;
+        while state[curr] == 0 {
+            state[curr] = 1;
+            walk.push(curr);
+            if let Some(next) = candidate_parent[curr] {
+                curr = next;
+            } else {
+                break;
+            }
+        }
+        if state[curr] == 1
+            && let Some(&closing) = walk.last()
+        {
+            // Reject the cycle-closing edge; do not mark it as a missing parent.
+            candidate_parent[closing] = None;
+        }
+        for node in walk.drain(..) {
+            state[node] = 2;
+        }
+    }
+
+    let mut children: Vec<Vec<usize>> = vec![Vec::new(); count];
+    let mut roots: Vec<usize> = Vec::new();
+    for (index, parent) in candidate_parent.iter().enumerate() {
+        if let Some(parent_idx) = *parent {
+            children[parent_idx].push(index);
+        } else {
+            roots.push(index);
+        }
+    }
+
+    // Iterative preorder collection followed by reverse bottom-up aggregation.
+    let mut preorder = Vec::with_capacity(count);
+    let mut stack = roots.clone();
+    while let Some(node) = stack.pop() {
+        preorder.push(node);
+        for &child in &children[node] {
+            stack.push(child);
+        }
+    }
+    let mut subtree_max: Vec<u64> = entries.iter().map(|entry| entry.updated_at).collect();
+    for &node in preorder.iter().rev() {
+        if let Some(parent_idx) = candidate_parent[node] {
+            subtree_max[parent_idx] = subtree_max[parent_idx].max(subtree_max[node]);
+        }
+    }
+
+    let key = |index: usize| (std::cmp::Reverse(subtree_max[index]), index);
+    roots.sort_by_key(|&index| key(index));
+    for list in &mut children {
+        list.sort_by_key(|&index| key(index));
+    }
+
+    // Allow up to 3 rail columns (depths 1..=4) before compacting omitted depth.
+    const MAX_RAIL_COLUMNS: usize = 3;
+    enum EmitFrame {
+        Visit {
+            node: usize,
+            parent: Option<usize>,
+            is_last: bool,
+        },
+        PopRail,
+    }
+
+    let mut order = Vec::with_capacity(count);
+    let mut rows = Vec::with_capacity(count);
+    let mut rails: Vec<bool> = Vec::new();
+    let mut emit_stack: Vec<EmitFrame> = Vec::with_capacity(roots.len());
+    for &root in roots.iter().rev() {
+        emit_stack.push(EmitFrame::Visit {
+            node: root,
+            parent: None,
+            is_last: true,
+        });
+    }
+    while let Some(frame) = emit_stack.pop() {
+        match frame {
+            EmitFrame::PopRail => {
+                rails.pop();
+            }
+            EmitFrame::Visit {
+                node,
+                parent,
+                is_last,
+            } => {
+                order.push(node);
+                let row = if let Some(parent_idx) = parent {
+                    let depth = rails.len() + 1;
+                    let mut prefix = String::new();
+                    let omitted = rails.len().saturating_sub(MAX_RAIL_COLUMNS);
+                    let capped_parent = if omitted > 0 {
+                        for &has_more in &rails[..MAX_RAIL_COLUMNS.saturating_sub(1)] {
+                            prefix.push_str(if has_more { "│  " } else { "   " });
+                        }
+                        prefix.push_str(&format!("…+{omitted} "));
+                        Some(entries[parent_idx].id.clone())
+                    } else {
+                        for &has_more in &rails {
+                            prefix.push_str(if has_more { "│  " } else { "   " });
+                        }
+                        None
+                    };
+                    prefix.push_str(if is_last { "└─ " } else { "├─ " });
+                    SessionLineageRow {
+                        prefix,
+                        orphan_parent: None,
+                        unverified_parent: None,
+                        capped_parent,
+                        depth,
+                    }
+                } else {
+                    SessionLineageRow {
+                        prefix: String::new(),
+                        orphan_parent: missing_parent[node]
+                            .then(|| entries[node].forked_from.clone())
+                            .flatten(),
+                        unverified_parent: unverified_parent[node]
+                            .then(|| entries[node].forked_from.clone())
+                            .flatten(),
+                        capped_parent: None,
+                        depth: 0,
+                    }
+                };
+                rows.push(row);
+                let child_list = &children[node];
+                if !child_list.is_empty() {
+                    if parent.is_some() {
+                        emit_stack.push(EmitFrame::PopRail);
+                        rails.push(!is_last);
+                    }
+                    let last_idx = child_list.len() - 1;
+                    for (pos, &child) in child_list.iter().enumerate().rev() {
+                        emit_stack.push(EmitFrame::Visit {
+                            node: child,
+                            parent: Some(node),
+                            is_last: pos == last_idx,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    let mut slots: Vec<Option<crate::session::CatalogEntry>> =
+        entries.into_iter().map(Some).collect();
+    let ordered: Vec<crate::session::CatalogEntry> = order
+        .into_iter()
+        .filter_map(|index| slots[index].take())
+        .collect();
+    (ordered, rows)
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -9250,6 +9483,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                session_incarnation: None,
+                forked_from: None,
+                forked_from_incarnation: None,
             },
         ])));
         assert_eq!(app.session_choices[0].id, "saved");
@@ -9269,6 +9505,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                session_incarnation: None,
+                forked_from: None,
+                forked_from_incarnation: None,
             })
             .collect();
         app.session_dialog = Some(super::SessionDialog {
@@ -9296,6 +9535,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                session_incarnation: None,
+                forked_from: None,
+                forked_from_incarnation: None,
             })
             .collect();
         app.session_dialog = Some(super::SessionDialog {
@@ -9479,6 +9721,144 @@ mod tests {
     }
 
     #[test]
+    fn arrange_session_lineage_groups_forks_newest_first_and_handles_orphans_and_cycles() {
+        let entry =
+            |id: &str, updated_at: u64, forked_from: Option<&str>| crate::session::CatalogEntry {
+                id: id.into(),
+                title: Some(id.into()),
+                preview: None,
+                is_subagent: false,
+                additional_directories: Vec::new(),
+                updated_at,
+                session_incarnation: Some(format!("inc-{id}")),
+                forked_from: forked_from.map(str::to_owned),
+                forked_from_incarnation: forked_from.map(|parent| format!("inc-{parent}")),
+            };
+        let (ordered, rows) = super::arrange_session_lineage(vec![
+            entry("fork-new", 500, Some("root-old")),
+            entry("solo", 400, None),
+            entry("orphan", 300, Some("deleted-parent")),
+            entry("fork-older", 200, Some("root-old")),
+            entry("root-old", 100, None),
+        ]);
+        let summary: Vec<(&str, &str, Option<&str>)> = ordered
+            .iter()
+            .zip(rows.iter())
+            .map(|(e, r)| (e.id.as_str(), r.prefix.as_str(), r.orphan_parent.as_deref()))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("root-old", "", None),
+                ("fork-new", "├─ ", None),
+                ("fork-older", "└─ ", None),
+                ("solo", "", None),
+                ("orphan", "", Some("deleted-parent")),
+            ]
+        );
+
+        // Cycles break cleanly and never surface the rejected edge as an orphan link.
+        let (cyclic, cyclic_rows) = super::arrange_session_lineage(vec![
+            entry("a", 200, Some("b")),
+            entry("b", 100, Some("a")),
+        ]);
+        assert_eq!(cyclic.len(), 2);
+        assert_eq!(cyclic_rows.len(), 2);
+        assert!(cyclic_rows.iter().all(|row| row.orphan_parent.is_none()));
+        assert!(
+            cyclic_rows
+                .iter()
+                .all(|row| row.unverified_parent.is_none())
+        );
+
+        // A replacement session reusing an explicit ID does not adopt old forks.
+        let mut replacement = entry("project", 500, None);
+        replacement.session_incarnation = Some("inc-new".into());
+        let mut old_fork = entry("fork-1", 400, Some("project"));
+        old_fork.session_incarnation = Some("inc-fork".into());
+        old_fork.forked_from_incarnation = Some("inc-old".into());
+        let (replaced, replaced_rows) = super::arrange_session_lineage(vec![replacement, old_fork]);
+        assert_eq!(replaced[0].id, "project");
+        assert_eq!(replaced[1].id, "fork-1");
+        assert_eq!(replaced_rows[1].prefix, "");
+        assert_eq!(replaced_rows[1].orphan_parent.as_deref(), Some("project"));
+
+        // Two missing incarnations (e.g. v8 replacement reusing a legacy parent ID)
+        // stay unverified at depth 0 instead of drawing a confirmed parent-child edge.
+        let legacy_replacement = crate::session::CatalogEntry {
+            id: "project".into(),
+            title: Some("Replacement".into()),
+            preview: None,
+            is_subagent: false,
+            additional_directories: Vec::new(),
+            updated_at: 500,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
+        };
+        let legacy_fork = crate::session::CatalogEntry {
+            id: "branch".into(),
+            title: Some("Branch".into()),
+            preview: None,
+            is_subagent: false,
+            additional_directories: Vec::new(),
+            updated_at: 400,
+            session_incarnation: Some("inc-branch".into()),
+            forked_from: Some("project".into()),
+            forked_from_incarnation: None,
+        };
+        let (legacy_ordered, legacy_rows) =
+            super::arrange_session_lineage(vec![legacy_replacement, legacy_fork]);
+        let branch_pos = legacy_ordered
+            .iter()
+            .position(|entry| entry.id == "branch")
+            .unwrap();
+        assert_eq!(legacy_rows[branch_pos].depth, 0);
+        assert_eq!(legacy_rows[branch_pos].prefix, "");
+        assert_eq!(legacy_rows[branch_pos].orphan_parent, None);
+        assert_eq!(
+            legacy_rows[branch_pos].unverified_parent.as_deref(),
+            Some("project")
+        );
+
+        // Capped descendants remain distinguishable from siblings at the cap boundary.
+        let deep = vec![
+            entry("r0", 10, None),
+            entry("r1", 20, Some("r0")),
+            entry("r2", 30, Some("r1")),
+            entry("r3", 40, Some("r2")),
+            entry("fork", 60, Some("r3")),
+            entry("child", 70, Some("fork")),
+            entry("sibling", 50, Some("r3")),
+        ];
+        let (deep_ordered, deep_rows) = super::arrange_session_lineage(deep);
+        let child_pos = deep_ordered.iter().position(|e| e.id == "child").unwrap();
+        let sibling_pos = deep_ordered.iter().position(|e| e.id == "sibling").unwrap();
+        assert!(
+            deep_rows[child_pos].prefix.contains("…+1 "),
+            "{:?}",
+            deep_rows[child_pos]
+        );
+        assert_eq!(deep_rows[child_pos].capped_parent.as_deref(), Some("fork"));
+        assert!(!deep_rows[sibling_pos].prefix.contains("…+"));
+        assert_eq!(deep_rows[sibling_pos].capped_parent, None);
+
+        // Deep fork chains run iteratively without overflowing the stack.
+        let mut chain = Vec::with_capacity(5_000);
+        chain.push(entry("s-0", 1, None));
+        for idx in 1..5_000_usize {
+            let parent = format!("s-{}", idx - 1);
+            chain.push(entry(&format!("s-{idx}"), (idx + 1) as u64, Some(&parent)));
+        }
+        let (chain_ordered, chain_rows) = super::arrange_session_lineage(chain);
+        assert_eq!(chain_ordered.len(), 5_000);
+        assert_eq!(chain_rows.len(), 5_000);
+        assert_eq!(chain_ordered[0].id, "s-0");
+        assert_eq!(chain_ordered[4_999].id, "s-4999");
+        assert_eq!(chain_rows[4_999].capped_parent.as_deref(), Some("s-4998"));
+    }
+
+    #[test]
     fn session_dialog_renames_in_place_and_preserves_selection() {
         let mut app = app();
         app.session_choices = ["newer", "older"]
@@ -9490,6 +9870,9 @@ mod tests {
                 preview: None,
                 is_subagent: false,
                 updated_at: 0,
+                session_incarnation: None,
+                forked_from: None,
+                forked_from_incarnation: None,
             })
             .collect();
         app.session_dialog = Some(super::SessionDialog {
@@ -9547,6 +9930,9 @@ mod tests {
             preview: None,
             is_subagent: false,
             updated_at: 0,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
         }];
         app.session_dialog = Some(super::SessionDialog {
             selected: 0,

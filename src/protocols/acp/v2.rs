@@ -1377,6 +1377,7 @@ impl Server {
             subagents: Some(driver.subagents.clone()),
             voice_monitor: voice_state.monitor(&canonical_transcript),
             session_id: session_id.clone(),
+            session_incarnation: driver.session_incarnation.clone(),
             runtime: Arc::clone(&runtime),
             integration: Arc::clone(&self.integration),
             handle: handle.clone(),
@@ -1896,6 +1897,7 @@ struct SessionActor<S: ModelSession> {
     subagents: Option<crate::tools::subagent::Subagents>,
     voice_monitor: crate::runtime::voice_state::VoiceMonitor,
     session_id: wire::SessionId,
+    session_incarnation: Option<String>,
     runtime: Arc<Runtime>,
     integration: Arc<AcpIntegration>,
     handle: AcpSessionHandle,
@@ -1923,6 +1925,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
         subagents,
         mut voice_monitor,
         session_id,
+        session_incarnation,
         runtime,
         integration,
         handle,
@@ -2184,6 +2187,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                         }
                         Ok(AcpForkState {
                             source_session_id: session_id.to_string(),
+                            source_incarnation: session_incarnation.clone(),
                             transcript,
                             model: ForkModel::Live(
                                 adapter.selection().map_err(AcpRuntimeError::Loop)?,
@@ -3050,11 +3054,30 @@ fn catalog_session_info(entry: &crate::session::CatalogEntry, cwd: &Path) -> wir
             .additional_directories(entry.additional_directories.clone())
             .title(entry.title.as_deref().map(str::to_owned))
             .updated_at(entry.updated_at_rfc3339());
+    let mut meta = serde_json::Map::new();
     if entry.is_subagent {
-        info = info.meta(serde_json::Map::from_iter([(
-            "dev.kit.subagent".into(),
-            serde_json::Value::Bool(true),
-        )]));
+        meta.insert("dev.kit.subagent".into(), serde_json::Value::Bool(true));
+    }
+    if let Some(incarnation) = &entry.session_incarnation {
+        meta.insert(
+            "dev.kit.session_incarnation".into(),
+            serde_json::Value::String(incarnation.clone()),
+        );
+    }
+    if let Some(parent) = &entry.forked_from {
+        meta.insert(
+            "dev.kit.forked_from".into(),
+            serde_json::Value::String(parent.clone()),
+        );
+    }
+    if let Some(parent_incarnation) = &entry.forked_from_incarnation {
+        meta.insert(
+            "dev.kit.forked_from_incarnation".into(),
+            serde_json::Value::String(parent_incarnation.clone()),
+        );
+    }
+    if !meta.is_empty() {
+        info = info.meta(meta);
     }
     info
 }
@@ -5623,6 +5646,7 @@ mod tests {
                         subagents: None,
                         voice_monitor,
                         session_id: id.clone(),
+                        session_incarnation: None,
                         runtime,
                         integration: Arc::clone(&state.integration),
                         handle: handle.clone(),
@@ -9603,6 +9627,9 @@ for line in sys.stdin:
                 preview: Some("Saved session preview".into()),
                 is_subagent: true,
                 updated_at: 0,
+                session_incarnation: Some("inc-child".into()),
+                forked_from: Some("parent-session".into()),
+                forked_from_incarnation: Some("inc-parent".into()),
             },
             &PathBuf::from("/workspace"),
         );
@@ -9612,6 +9639,12 @@ for line in sys.stdin:
         assert_eq!(encoded["title"], "Saved session");
         assert_eq!(encoded["updatedAt"], "1970-01-01T00:00:00.000Z");
         assert_eq!(encoded["_meta"]["dev.kit.subagent"], true);
+        assert_eq!(encoded["_meta"]["dev.kit.session_incarnation"], "inc-child");
+        assert_eq!(encoded["_meta"]["dev.kit.forked_from"], "parent-session");
+        assert_eq!(
+            encoded["_meta"]["dev.kit.forked_from_incarnation"],
+            "inc-parent"
+        );
     }
 
     #[tokio::test]

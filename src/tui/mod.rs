@@ -7438,6 +7438,9 @@ mod tests {
                     preview: None,
                     is_subagent: false,
                     updated_at: 0,
+                    session_incarnation: None,
+                    forked_from: None,
+                    forked_from_incarnation: None,
                 },
             ])));
             handle(

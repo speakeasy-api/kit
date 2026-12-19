@@ -2108,6 +2108,7 @@ impl Server {
             subagents: Some(driver.subagents.clone()),
             voice_monitor: voice_state.monitor(&canonical_transcript),
             session_id: session_id.clone(),
+            session_incarnation: driver.session_incarnation.clone(),
             runtime: Arc::clone(&runtime),
             integration: Arc::clone(&self.integration),
             binding,
@@ -2491,6 +2492,7 @@ struct SessionActor<S: ModelSession> {
     subagents: Option<crate::tools::subagent::Subagents>,
     voice_monitor: crate::runtime::voice_state::VoiceMonitor,
     session_id: agentkit_acp::SessionId,
+    session_incarnation: Option<String>,
     runtime: Arc<Runtime>,
     integration: Arc<AcpIntegration>,
     binding: SessionBindingGuard,
@@ -2538,6 +2540,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
         subagents,
         mut voice_monitor,
         session_id,
+        session_incarnation,
         runtime,
         integration,
         binding,
@@ -2786,6 +2789,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                         }
                         Ok(AcpForkState {
                             source_session_id: session_id.to_string(),
+                            source_incarnation: session_incarnation.clone(),
                             transcript,
                             model: ForkModel::Live(
                                 adapter.selection().map_err(AcpRuntimeError::Loop)?,
@@ -7955,6 +7959,7 @@ pub(super) mod tests {
             subagents: None,
             voice_monitor: crate::runtime::voice_state::VoiceState::default().monitor(&[]),
             session_id: acp_session_id.clone(),
+            session_incarnation: None,
             runtime,
             integration: Arc::clone(&integration),
             binding: SessionBindingGuard::new(Arc::clone(&integration), acp_session_id.clone()),

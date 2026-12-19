@@ -134,6 +134,11 @@ fn retained_bytes(root_capacity: usize, entries: &[CatalogEntry], capacity: usiz
                 e.id.capacity()
                     + e.title.as_ref().map_or(0, String::capacity)
                     + e.preview.as_ref().map_or(0, String::capacity)
+                    + e.session_incarnation.as_ref().map_or(0, String::capacity)
+                    + e.forked_from.as_ref().map_or(0, String::capacity)
+                    + e.forked_from_incarnation
+                        .as_ref()
+                        .map_or(0, String::capacity)
                     + e.additional_directories.capacity() * std::mem::size_of::<PathBuf>()
                     + e.additional_directories
                         .iter()
@@ -156,12 +161,39 @@ mod tests {
                 is_subagent: false,
                 additional_directories: vec![],
                 updated_at: 0,
+                session_incarnation: None,
+                forked_from: None,
+                forked_from_incarnation: None,
             })
             .collect()
     }
     fn resume(cache: &CatalogPages, root: &str, cursor: &str) -> Result<Page, Error> {
         cache.resume(Path::new(root), Cursor::parse(cursor)?, 1)
     }
+    #[test]
+    fn retained_bytes_counts_lineage_and_incarnation_allocations() {
+        let mut list = vec![CatalogEntry {
+            id: "branch".into(),
+            title: None,
+            preview: None,
+            is_subagent: false,
+            additional_directories: vec![],
+            updated_at: 0,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
+        }];
+        let before = retained_bytes(0, &list, list.capacity());
+        let inc = String::from("inc-branch-12345");
+        let parent = String::from("parent-session-12345");
+        let parent_inc = String::from("inc-parent-12345");
+        let expected = inc.capacity() + parent.capacity() + parent_inc.capacity();
+        list[0].session_incarnation = Some(inc);
+        list[0].forked_from = Some(parent);
+        list[0].forked_from_incarnation = Some(parent_inc);
+        assert_eq!(retained_bytes(0, &list, list.capacity()), before + expected);
+    }
+
     #[test]
     fn session_list_snapshots_preserve_mutated_catalog_and_independent_roots() {
         let cache = CatalogPages::default();
