@@ -1861,16 +1861,15 @@ impl Fs {
                         }
                     } else {
                         // Keep ancestor directory renames so later writes under `to`
-                        // stay valid, while tracking the remapped lost file path.
-                        let remapped: Vec<PathBuf> = tracked
-                            .iter()
-                            .filter_map(|p| p.strip_prefix(from).ok().map(|rel| to.join(rel)))
-                            .collect();
-                        for path in remapped {
-                            if !tracked.iter().any(|p| p == &path) {
-                                Self::detach_lost_path(s, &path);
-                                Self::record_lost_create(s, &path);
-                                tracked.push(path);
+                        // stay valid, and move the tracked lost file path from
+                        // `from/...` to `to/...` so a later independent reuse of
+                        // the old `from/...` path is not discarded.
+                        for p in &mut tracked {
+                            if let Ok(rel) = p.strip_prefix(from) {
+                                let moved = to.join(rel);
+                                Self::detach_lost_path(s, &moved);
+                                Self::record_lost_create(s, &moved);
+                                *p = moved;
                             }
                         }
                         remaining.push_back(pending);
@@ -1884,6 +1883,9 @@ impl Fs {
                     if tracked.iter().any(|p| path == p || path.starts_with(p)) {
                         self.abandon(&pending.action);
                     } else {
+                        // An independent later mutation reusing a vacated source path
+                        // supersedes any earlier lost-create marker at that path.
+                        s.lost_creates.retain(|lost| lost != path);
                         remaining.push_back(pending);
                     }
                 }

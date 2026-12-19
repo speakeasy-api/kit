@@ -3089,4 +3089,27 @@ fn buffered_create_new_conflict_keeps_ancestor_directory_rename_and_unrelated_wr
         io::ErrorKind::AlreadyExists
     );
     t.fs.require_disk(dst.join("new")).unwrap();
+
+    // Recreating the old source path after an ancestor rename is an independent
+    // write and must be replayed rather than discarded.
+    let src2 = t.path("src2");
+    let dst2 = t.path("dst2");
+    t.fs.create_dir(&src2).unwrap();
+    t.faults.arm(Point::Rename, libc::ENOSPC);
+    t.fs.create_new(src2.join("lost"), b"ours").unwrap();
+    t.fs.rename(&src2, &dst2).unwrap();
+    t.fs.create_dir(&src2).unwrap();
+    t.fs.write(src2.join("lost"), b"new file").unwrap();
+    native::write(src2.join("lost"), b"other writer").unwrap();
+    t.faults.clear();
+
+    let report = t.fs.recover();
+    assert_eq!(report.remaining_operations, 0);
+    assert_eq!(native::read(src2.join("lost")).unwrap(), b"new file");
+    assert_eq!(native::read(dst2.join("lost")).unwrap(), b"other writer");
+    t.fs.require_disk(src2.join("lost")).unwrap();
+    assert_eq!(
+        t.fs.require_disk(dst2.join("lost")).unwrap_err().kind(),
+        io::ErrorKind::AlreadyExists
+    );
 }
