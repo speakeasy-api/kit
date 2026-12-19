@@ -490,7 +490,7 @@ pub enum Action {
     },
     Fork {
         session_id: Option<String>,
-        prompt: Option<String>,
+        prompt: Option<SubmittedPrompt>,
     },
     ListSessions,
     RenameSession {
@@ -946,6 +946,7 @@ pub struct App {
     pub can_steer: bool,
     pub can_queue: bool,
     pub can_fork: bool,
+    pub session_picker_fork_on_enter: bool,
     pub(super) selected_prompt: Option<super::wire::RequestId>,
     pub(super) queue_focused: bool,
     /// Asynchronous selector closure must not redirect stale destructive keys.
@@ -1253,6 +1254,7 @@ impl App {
             can_steer: false,
             can_queue: false,
             can_fork: false,
+            session_picker_fork_on_enter: false,
             selected_prompt: None,
             queue_focused: false,
             queue_handoff: false,
@@ -3200,47 +3202,40 @@ impl App {
         self.session_setup = None;
     }
 
-    /// Adopts a newly created fork of the currently displayed session.
-    ///
-    /// Keeps the rendered transcript and its incremental caches intact while
-    /// resetting session-scoped ephemeral state (subagents, elicitations,
-    /// pending prompts, and composer attachments).
-    pub fn adopt_forked_session(&mut self, session_id: String) {
-        self.session_id = Some(session_id);
-        self.session_setup = None;
-        self.elicitations.clear();
-        self.model_switch = None;
-        self.selected_prompt = None;
-        self.queue_focused = false;
-        self.queue_handoff = false;
-        self.session_catalog_pending = false;
+    /// Resets the view for an authoritative forked session replay while
+    /// preserving recoverable rejected-submission drafts in `pending_prompts`.
+    pub fn reset_for_fork(&mut self, session_id: String) {
+        let drafts: VecDeque<PendingPrompt> = self
+            .pending_prompts
+            .drain(..)
+            .filter(|pending| pending.status.is_draft())
+            .collect();
+        self.begin_session(SessionPresentation::Conversation);
+        self.finish_session_setup(session_id);
         self.session_dialog = None;
-        self.file_picker = None;
-        self.clear_attachments();
-        self.phase = Phase::Idle;
-        self.turn_started = None;
-        self.prompt_started = None;
-        self.prompt_seen = false;
-        self.pending_prompts.clear();
-        self.compacting = false;
-        self.child_focus = None;
-        self.session_messages.clear();
-        self.child_sessions.clear();
-        self.child_views.clear();
-        self.agents_selected = None;
-        self.agents_keyboard_focus = false;
-        self.child_back_area = Rect::default();
-        self.agents_auto_opened = false;
-        self.cost = None;
-        self.agent_costs.clear();
-        self.agents.clear();
-        self.agent_versions.clear();
-        self.cleaned_agent_ids.clear();
-        self.cleaned_agent_ancestors.clear();
-        self.agents_scroll = 0;
-        self.agents_viewport = 0;
-        self.agents_area = Rect::default();
-        self.press = None;
+        for draft in &drafts {
+            self.reserve_attachment_numbers(&draft.prompt.attachments);
+            self.retain_attachment_files(&draft.prompt.attachments);
+        }
+        self.next_attachment = self.next_attachment.max(self.submitted_attachment);
+        self.pending_prompts = drafts;
+    }
+
+    /// Re-applies attachment numbering watermarks after replaying a forked
+    /// transcript so subsequent composer attachments never collide with
+    /// inherited `[Image #N]` or `[Audio #N]` labels or retained drafts.
+    pub fn sync_fork_attachment_watermarks(&mut self) {
+        let max_draft = self
+            .pending_prompts
+            .iter()
+            .filter(|pending| pending.status.is_draft())
+            .flat_map(|pending| pending.prompt.attachments.iter())
+            .filter_map(attachment_number)
+            .max();
+        if let Some(number) = max_draft {
+            self.submitted_attachment = self.submitted_attachment.max(number);
+        }
+        self.next_attachment = self.next_attachment.max(self.submitted_attachment);
     }
 
     /// Reset the view before ACP assigns the replacement session an ID.
@@ -4043,8 +4038,19 @@ impl App {
                 dialog.selected =
                     (dialog.selected + 1).min(self.session_choices.len().saturating_sub(1));
             }
-            KeyCode::Char('f' | 'F') if self.can_fork => {
-                if let Some(entry) = self.session_choices.get(dialog.selected) {
+            KeyCode::Char('f' | 'F')
+                if self.can_fork
+                    && !self.session_picker_fork_on_enter
+                    && !key.modifiers.intersects(
+                        KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER,
+                    ) =>
+            {
+                let selected = dialog.selected;
+                if self.working() || self.has_unsettled_prompts() {
+                    self.toast("wait for the current turn to settle before forking");
+                    return Action::None;
+                }
+                if let Some(entry) = self.session_choices.get(selected) {
                     let id = entry.id.clone();
                     self.session_dialog = None;
                     return Action::Fork {
@@ -4060,6 +4066,12 @@ impl App {
                 if let Some(entry) = self.session_choices.get(dialog.selected) {
                     let id = entry.id.clone();
                     self.session_dialog = None;
+                    if self.session_picker_fork_on_enter {
+                        return Action::Fork {
+                            session_id: Some(id),
+                            prompt: None,
+                        };
+                    }
                     return Action::Resume(id);
                 }
             }
@@ -4767,12 +4779,17 @@ impl App {
                     },
                     Parsed::Fork { prompt } => {
                         if !self.can_fork {
+                            self.editor.insert_str(&input);
                             self.toast("this agent does not support session forking");
+                            Action::None
+                        } else if self.working() || self.has_unsettled_prompts() {
+                            self.editor.insert_str(&input);
+                            self.toast("wait for the current turn to settle before forking");
                             Action::None
                         } else {
                             Action::Fork {
                                 session_id: None,
-                                prompt: prompt.map(str::to_string),
+                                prompt: prompt.map(|text| self.submitted_prompt(text)),
                             }
                         }
                     }
@@ -9261,7 +9278,7 @@ mod tests {
     }
 
     #[test]
-    fn session_dialog_forks_selected_session_only_when_supported() {
+    fn session_dialog_forks_selected_session_only_when_supported_unmodified_and_settled() {
         let mut app = app();
         app.session_choices = ["newer", "older"]
             .into_iter()
@@ -9286,6 +9303,43 @@ mod tests {
         assert!(app.session_dialog.is_some());
 
         app.can_fork = true;
+        for modifiers in [
+            KeyModifiers::CONTROL,
+            KeyModifiers::ALT,
+            KeyModifiers::SUPER,
+        ] {
+            assert!(matches!(
+                app.handle_key(KeyEvent::new(KeyCode::Char('f'), modifiers)),
+                Action::None
+            ));
+            assert!(app.session_dialog.is_some());
+        }
+
+        // Unsettled turn or pending prompt blocks forking from the picker.
+        app.phase = Phase::Working;
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Char('f'))),
+            Action::None
+        ));
+        assert!(app.session_dialog.is_some());
+
+        app.phase = Phase::Idle;
+        app.pending_prompts.push_back(super::PendingPrompt {
+            id: super::super::wire::RequestId::Number(1),
+            prompt: super::SubmittedPrompt {
+                text: "in flight".into(),
+                attachments: Vec::new(),
+            },
+            delivery: None,
+            status: super::PendingPromptStatus::Waiting,
+        });
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Char('f'))),
+            Action::None
+        ));
+        assert!(app.session_dialog.is_some());
+        app.pending_prompts.clear();
+
         assert!(matches!(
             app.handle_key(press(KeyCode::Char('f'))),
             Action::Fork {
@@ -9294,10 +9348,24 @@ mod tests {
             } if id == "older"
         ));
         assert!(app.session_dialog.is_none());
+
+        // Startup --fork picker maps Enter to Action::Fork.
+        app.session_picker_fork_on_enter = true;
+        app.session_dialog = Some(super::SessionDialog {
+            selected: 0,
+            rename: None,
+        });
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::Fork {
+                session_id: Some(id),
+                prompt: None,
+            } if id == "newer"
+        ));
     }
 
     #[test]
-    fn fork_slash_command_requires_capability_and_idle_state() {
+    fn fork_slash_command_requires_capability_settled_state_and_preserves_attachments() {
         let mut app = app();
         app.paste("/fork try plan B");
         assert!(matches!(
@@ -9309,9 +9377,11 @@ mod tests {
                 .as_ref()
                 .is_some_and(|(toast, _)| toast.contains("does not support session forking"))
         );
+        assert_eq!(app.editor.text(), "/fork try plan B");
 
         app.can_fork = true;
         app.phase = Phase::Working;
+        app.editor.clear();
         app.paste("/fork");
         assert!(matches!(
             app.handle_key(press(KeyCode::Enter)),
@@ -9323,39 +9393,77 @@ mod tests {
         );
 
         app.phase = Phase::Idle;
+        app.pending_prompts.push_back(super::PendingPrompt {
+            id: super::super::wire::RequestId::Number(1),
+            prompt: super::SubmittedPrompt {
+                text: "still pending".into(),
+                attachments: Vec::new(),
+            },
+            delivery: None,
+            status: super::PendingPromptStatus::Waiting,
+        });
         app.editor.clear();
-        app.paste("/fork try plan B");
+        app.paste("/fork later");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "/fork later");
+        app.pending_prompts.clear();
+
+        app.editor.clear();
+        app.attachments.push(super::Attachment {
+            placeholder: "[Image #1]".into(),
+            path: PathBuf::from("/tmp/img.png"),
+            kind: super::AttachmentKind::Image,
+            mime_type: "image/png",
+            size: 12,
+            temporary: None,
+        });
+        app.paste("/fork describe [Image #1]");
         assert!(matches!(
             app.handle_key(press(KeyCode::Enter)),
             Action::Fork {
                 session_id: None,
                 prompt: Some(prompt),
-            } if prompt == "try plan B"
+            } if prompt.text == "describe [Image #1]" && prompt.attachments.len() == 1
         ));
     }
 
     #[test]
-    fn adopt_forked_session_preserves_transcript_and_clears_ephemeral_state() {
+    fn reset_for_fork_preserves_drafts_and_keeps_replayed_attachment_numbers_distinct() {
         let mut app = app();
         app.start_session("source".into());
+        app.pending_prompts.push_back(super::PendingPrompt {
+            id: super::super::wire::RequestId::Number(1),
+            prompt: super::SubmittedPrompt {
+                text: "recoverable draft".into(),
+                attachments: Vec::new(),
+            },
+            delivery: None,
+            status: super::PendingPromptStatus::Draft,
+        });
+        app.reset_for_fork("fork-1".into());
+        assert_eq!(app.session_id.as_deref(), Some("fork-1"));
+        assert_eq!(app.pending_prompts.len(), 1);
+        assert!(app.phase == Phase::Idle);
+        assert!(app.child_sessions.is_empty());
+
+        // Replaying a user message with [Image #1](file://...) advances the attachment watermark.
         app.apply(Update::UserMessage {
             id: "u1".into(),
-            text: "keep this history".into(),
+            text: "see [Image #1](file:///tmp/img.png)".into(),
             images: Vec::new(),
             append: false,
         });
-        app.apply(Update::AgentMessage {
-            id: "a1".into(),
-            text: "assistant reply".into(),
-            append: false,
-        });
-        let block_count = app.blocks.len();
-        app.adopt_forked_session("fork-1".into());
-        assert_eq!(app.session_id.as_deref(), Some("fork-1"));
-        assert_eq!(app.blocks.len(), block_count);
-        assert!(app.phase == Phase::Idle);
-        assert!(app.child_sessions.is_empty());
-        assert!(app.agents.is_empty());
+        app.sync_fork_attachment_watermarks();
+        app.attach(
+            PathBuf::from("/tmp/next.png"),
+            "image/png",
+            super::AttachmentKind::Image,
+            10,
+        );
+        assert!(app.editor.text().contains("[Image #2]"));
     }
 
     #[test]

@@ -27,7 +27,7 @@ mod startup;
 mod subagent_sessions;
 
 pub use program_reports::set_program_resume_token;
-pub use startup::pick_session;
+pub use startup::{StartupPickerMode, pick_session, pick_session_with_mode};
 mod theme;
 mod ui;
 mod wrap;
@@ -564,6 +564,93 @@ const MAX_OUTPUT_LINES: usize = 5_000;
 struct ActiveSessionRoute {
     id: String,
     generation: u64,
+}
+
+/// Buffers notifications for non-active sessions while `session/fork` is in
+/// flight so replay updates and early post-fork notifications are never lost
+/// before the client learns the new fork ID.
+///
+/// Lock order is strictly `ActiveSessionRoute` -> `ForkStaging`.
+#[derive(Default)]
+struct ForkStaging(Mutex<Option<Vec<UpdateSessionNotification>>>);
+
+struct ForkStagingGuard {
+    route: Arc<Mutex<ActiveSessionRoute>>,
+    staging: Arc<ForkStaging>,
+    armed: bool,
+}
+
+impl ForkStagingGuard {
+    fn begin(route: &Arc<Mutex<ActiveSessionRoute>>, staging: &Arc<ForkStaging>) -> Self {
+        let displaced = if let Ok(_route_guard) = route.lock() {
+            staging
+                .0
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.replace(Vec::new()))
+        } else {
+            None
+        };
+        drop(displaced);
+        Self {
+            route: Arc::clone(route),
+            staging: Arc::clone(staging),
+            armed: true,
+        }
+    }
+
+    fn commit(mut self, new_id: String) -> (Option<u64>, Vec<UpdateSessionNotification>) {
+        self.armed = false;
+        let (generation, buffered) = if let Ok(mut route) = self.route.lock() {
+            route.id = new_id.clone();
+            route.generation = route.generation.wrapping_add(1);
+            let generation = route.generation;
+            let buffered = self
+                .staging
+                .0
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+                .unwrap_or_default();
+            (Some(generation), buffered)
+        } else {
+            (None, Vec::new())
+        };
+        let matching = buffered
+            .into_iter()
+            .filter(|notification| notification.session_id.to_string() == new_id)
+            .collect();
+        (generation, matching)
+    }
+}
+
+impl Drop for ForkStagingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let displaced = if let Ok(_route_guard) = self.route.lock() {
+            self.staging.0.lock().ok().and_then(|mut slot| slot.take())
+        } else {
+            None
+        };
+        drop(displaced);
+    }
+}
+
+fn fork_request_with_replay(
+    session_id: wire::SessionId,
+    root: PathBuf,
+    replay: bool,
+) -> wire::ForkSessionRequest {
+    let request = wire::ForkSessionRequest::new(session_id, root);
+    if replay {
+        let mut meta = serde_json::Map::new();
+        meta.insert("kit/fork/replay".into(), serde_json::Value::Bool(true));
+        request.meta(meta)
+    } else {
+        request
+    }
 }
 
 struct QueuedUpdate {
@@ -1200,14 +1287,22 @@ pub enum InitialSession {
     Fork(String),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ForkCapabilities {
+    fork: bool,
+    replay: bool,
+}
+
 async fn request_initial_session(
     connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
-    initial: &InitialSession,
-    can_fork: bool,
+    initial: &mut InitialSession,
+    capabilities: ForkCapabilities,
     transition_session: &Arc<Mutex<ActiveSessionRoute>>,
+    fork_staging: &Arc<ForkStaging>,
+    updates_tx: &mpsc::UnboundedSender<QueuedUpdate>,
     root: &Path,
 ) -> Result<(wire::SessionId, Vec<SessionConfigOption>), agent_client_protocol::Error> {
-    match initial {
+    match initial.clone() {
         InitialSession::New => {
             let response = connection
                 .send_request(wire::NewSessionRequest::new(root.to_path_buf()))
@@ -1216,6 +1311,7 @@ async fn request_initial_session(
             Ok((response.session_id, response.config_options))
         }
         InitialSession::Resume(resume_id) => {
+            transition_route(transition_session, resume_id.clone());
             let response = connection
                 .send_request(
                     wire::ResumeSessionRequest::new(resume_id.clone(), root.to_path_buf())
@@ -1223,21 +1319,22 @@ async fn request_initial_session(
                 )
                 .block_task()
                 .await?;
-            Ok((
-                wire::SessionId::new(resume_id.clone()),
-                response.config_options,
-            ))
+            Ok((wire::SessionId::new(resume_id), response.config_options))
         }
         InitialSession::Fork(source_id) => {
-            if !can_fork {
+            if !capabilities.fork {
                 return Err(agent_client_protocol::Error::into_internal_error(
                     std::io::Error::other("this agent does not support session forking"),
                 ));
             }
+            let staging_guard = capabilities
+                .replay
+                .then(|| ForkStagingGuard::begin(transition_session, fork_staging));
             let forked = connection
-                .send_request(wire::ForkSessionRequest::new(
-                    source_id.clone(),
+                .send_request(fork_request_with_replay(
+                    wire::SessionId::new(source_id.clone()),
                     root.to_path_buf(),
+                    capabilities.replay,
                 ))
                 .block_task()
                 .await?;
@@ -1245,12 +1342,53 @@ async fn request_initial_session(
             let persisted_id = durable_session_id(&fork_id).map_err(|error| {
                 agent_client_protocol::Error::into_internal_error(std::io::Error::other(error))
             })?;
-            connection
+            // Once the fork is durably created, any retry must open this copy
+            // instead of creating a duplicate fork.
+            *initial = InitialSession::Resume(persisted_id.clone());
+            if let Some(guard) = staging_guard {
+                let (generation, staged) = guard.commit(persisted_id.clone());
+                if let Some(generation) = generation {
+                    for notification in staged {
+                        for update in subagent_sessions::translate(notification, &persisted_id) {
+                            let queued = if matches!(update, Update::AvailableCommands { .. }) {
+                                QueuedUpdate::global(update)
+                            } else {
+                                QueuedUpdate::for_session(generation, update)
+                            };
+                            let _ = updates_tx.send(queued);
+                        }
+                    }
+                }
+                return Ok((fork_id, forked.config_options));
+            }
+            if let Err(error) = connection
                 .send_request(CloseSessionRequest::new(fork_id.clone()))
                 .block_task()
-                .await?;
-            transition_route(transition_session, persisted_id);
-            let resumed = request_resume(connection, fork_id.clone(), root.to_path_buf()).await?;
+                .await
+            {
+                return Err(agent_client_protocol::Error::into_internal_error(
+                    std::io::Error::other(format!(
+                        "forked session {source_id} → {persisted_id}, but could not prepare replay ({}); resume with: kit tui --root {} --resume {persisted_id}",
+                        error_detail(&error),
+                        root.display()
+                    )),
+                ));
+            }
+            transition_route(transition_session, persisted_id.clone());
+            let resumed = match request_resume(connection, fork_id.clone(), root.to_path_buf())
+                .await
+            {
+                Ok(resumed) => resumed,
+                Err(error) => {
+                    return Err(agent_client_protocol::Error::into_internal_error(
+                        std::io::Error::other(format!(
+                            "forked session {source_id} → {persisted_id}, but could not open it ({}); resume with: kit tui --root {} --resume {persisted_id}",
+                            error_detail(&error),
+                            root.display()
+                        )),
+                    ));
+                }
+            };
             Ok((fork_id, resumed.config_options))
         }
     }
@@ -1306,7 +1444,6 @@ async fn recover_session_draft<W: std::io::Write>(
 async fn replace_session(
     connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
     session_id: &mut wire::SessionId,
-    transition_session: &Arc<Mutex<ActiveSessionRoute>>,
     root: &Path,
     model: Option<&str>,
 ) -> Result<Vec<SessionConfigOption>, agent_client_protocol::Error> {
@@ -1314,14 +1451,11 @@ async fn replace_session(
         .send_request(CloseSessionRequest::new(session_id.clone()))
         .block_task()
         .await?;
-    let (id, mut options) = request_initial_session(
-        connection,
-        &InitialSession::New,
-        false,
-        transition_session,
-        root,
-    )
-    .await?;
+    let response = connection
+        .send_request(wire::NewSessionRequest::new(root.to_path_buf()))
+        .block_task()
+        .await?;
+    let (id, mut options) = (response.session_id, response.config_options);
     // Exit cleanup must close the replacement even if restoring defaults fails.
     *session_id = id;
     if let Some(choice) = model {
@@ -2059,6 +2193,8 @@ async fn run_client(
         let cleanup_root = root.clone();
         let transition_session = Arc::clone(&active_persisted_id);
         let notification_session = Arc::clone(&active_persisted_id);
+        let fork_staging = Arc::new(ForkStaging::default());
+        let notification_staging = Arc::clone(&fork_staging);
         let notification_recovery = Arc::clone(&recovery_ingress);
         let result = {
             let root = root.clone();
@@ -2066,6 +2202,7 @@ async fn run_client(
             let a2a = a2a.clone();
             let auth_invocation = auth_invocation.clone();
             let initial_session = initial_session.clone();
+            let fork_updates_tx = updates_tx.clone();
             agent_client_protocol::Client
         .v2()
         .on_receive_request(
@@ -2082,7 +2219,19 @@ async fn run_client(
                     }
                     return Ok(());
                 }
-                let current = notification_session.lock().ok().map(|route| route.clone());
+                let current = match notification_session.lock() {
+                    Ok(route) => {
+                        if route.id != notification.session_id.to_string()
+                            && let Ok(mut staging) = notification_staging.0.lock()
+                            && let Some(buffer) = staging.as_mut()
+                        {
+                            buffer.push(notification);
+                            return Ok(());
+                        }
+                        Some(route.clone())
+                    }
+                    Err(_) => None,
+                };
                 for update in current.as_ref().map_or_else(Vec::new, |route| {
                     subagent_sessions::translate(notification, &route.id)
                 }) {
@@ -2156,13 +2305,30 @@ async fn run_client(
                 .session
                 .as_ref()
                 .is_some_and(|session| session.fork.is_some());
+            let can_fork_replay = can_fork
+                && initialized
+                    .capabilities
+                    .meta
+                    .as_ref()
+                    .is_some_and(|meta| meta.contains_key("kit/fork/replay"));
+            let fork_capabilities = ForkCapabilities {
+                fork: can_fork,
+                replay: can_fork_replay,
+            };
+            let initial_fork_source = match &initial_session {
+                InitialSession::Fork(source_id) => Some(source_id.clone()),
+                InitialSession::New | InitialSession::Resume(_) => None,
+            };
+            let mut initial_session = initial_session;
 
             let initial = match bounded_cancellable_request(
                 request_initial_session(
                     &connection,
-                    &initial_session,
-                    can_fork,
+                    &mut initial_session,
+                    fork_capabilities,
                     &transition_session,
+                    &fork_staging,
+                    &fork_updates_tx,
                     &root,
                 ),
                 &mut exit_rx,
@@ -2324,9 +2490,11 @@ async fn run_client(
                                             let requested = bounded_cancellable_request(
                                                 request_initial_session(
                                                     &connection,
-                                                    &initial_session,
-                                                    can_fork,
+                                                    &mut initial_session,
+                                                    fork_capabilities,
                                                     &transition_session,
+                                                    &fork_staging,
+                                                    &fork_updates_tx,
                                                     &root,
                                                 ),
                                                 &mut exit_rx,
@@ -2432,7 +2600,7 @@ async fn run_client(
                 active.id = active_session_id.clone();
             }
             app.start_session(active_session_id.clone());
-            if let InitialSession::Fork(source_id) = &initial_session {
+            if let Some(source_id) = initial_fork_source {
                 app.toast(format!("forked session {source_id} → {active_session_id}"));
             }
             reports.resume(&app);
@@ -2774,7 +2942,7 @@ async fn run_client(
                                     let config_options = {
                                         let model = saved_model_default.as_ref().map(|choice| choice.id.as_str());
                                         let mut replacement = pin!(replace_session(
-                                            &connection, &mut session_id, &transition_session, &root, model,
+                                            &connection, &mut session_id, &root, model,
                                         ));
                                         loop {
                                             let edited = {
@@ -2837,14 +3005,37 @@ async fn run_client(
                                     session_id: requested_target,
                                     prompt: first_prompt,
                                 } => {
-                                    voice.stop();
-                                    voice.notify_state(&connection, &session_id);
+                                    let restore_draft = |app: &mut App, prompt: Option<SubmittedPrompt>| {
+                                        if let Some(prompt) = prompt {
+                                            app.paste(&prompt.text);
+                                            app.restore_attachments(prompt.attachments);
+                                        }
+                                    };
+                                    if app.working() || app.has_unsettled_prompts() {
+                                        restore_draft(&mut app, first_prompt);
+                                        app.note("wait for the current turn to settle before forking");
+                                        continue;
+                                    }
+                                    if voice.handoff.is_some() {
+                                        restore_draft(&mut app, first_prompt);
+                                        app.note("a voice task is pending; cancel it or wait before forking");
+                                        continue;
+                                    }
+                                    let prepared_prompt = match first_prompt {
+                                        Some(prompt) => match prompt_blocks(&prompt) {
+                                            Ok(blocks) => Some((prompt, blocks)),
+                                            Err(error) => {
+                                                restore_draft(&mut app, Some(prompt));
+                                                app.note(error);
+                                                continue;
+                                            }
+                                        },
+                                        None => None,
+                                    };
                                     let current_persisted_id = match durable_session_id(&session_id) {
                                         Ok(id) => id,
                                         Err(error) => {
-                                            if let Some(text) = first_prompt {
-                                                app.paste(&text);
-                                            }
+                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
                                             app.note(format!("could not fork session: {error}"));
                                             continue;
                                         }
@@ -2852,16 +3043,16 @@ async fn run_client(
                                     let target_id = requested_target
                                         .unwrap_or_else(|| current_persisted_id.clone());
                                     if let Err(error) = crate::session::validate_id(&target_id) {
-                                        if let Some(text) = first_prompt {
-                                            app.paste(&text);
-                                        }
+                                        restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
                                         app.note(format!("invalid session id: {error}"));
                                         continue;
                                     }
-                                    let forking_active = target_id == current_persisted_id;
-                                    let fork_request = wire::ForkSessionRequest::new(
+                                    let staging_guard = can_fork_replay
+                                        .then(|| ForkStagingGuard::begin(&transition_session, &fork_staging));
+                                    let fork_request = fork_request_with_replay(
                                         wire::SessionId::new(target_id.clone()),
                                         root.clone(),
+                                        can_fork_replay,
                                     );
                                     let forked = match connection
                                         .send_request(fork_request)
@@ -2870,9 +3061,8 @@ async fn run_client(
                                     {
                                         Ok(response) => response,
                                         Err(error) => {
-                                            if let Some(text) = first_prompt {
-                                                app.paste(&text);
-                                            }
+                                            drop(staging_guard);
+                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
                                             app.note(format!(
                                                 "could not fork session {target_id}: {}",
                                                 error_detail(&error)
@@ -2883,75 +3073,82 @@ async fn run_client(
                                     let new_persisted_id = match durable_session_id(&forked.session_id) {
                                         Ok(id) => id,
                                         Err(error) => {
+                                            drop(staging_guard);
                                             let _ = connection
                                                 .send_request(CloseSessionRequest::new(forked.session_id))
                                                 .block_task()
                                                 .await;
-                                            if let Some(text) = first_prompt {
-                                                app.paste(&text);
-                                            }
+                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
                                             app.note(format!("could not fork session: {error}"));
                                             continue;
                                         }
                                     };
-                                    if forking_active {
-                                        let previous_session_id = session_id.clone();
+                                    let previous_session_id = session_id.clone();
+                                    if let Some(guard) = staging_guard {
+                                        voice.stop();
+                                        voice.notify_state(&connection, &previous_session_id);
+                                        let (generation, staged) = guard.commit(new_persisted_id.clone());
                                         session_id = forked.session_id;
-                                        transition_route(&transition_session, new_persisted_id.clone());
                                         let close_warning = connection
                                             .send_request(CloseSessionRequest::new(previous_session_id))
                                             .block_task()
                                             .await
                                             .err()
                                             .map(|error| error.message);
-                                        app.adopt_forked_session(new_persisted_id.clone());
+                                        images.clear();
+                                        app.reset_for_fork(new_persisted_id.clone());
+                                        for notification in staged {
+                                            for update in subagent_sessions::translate(notification, &new_persisted_id) {
+                                                app.apply(update);
+                                            }
+                                        }
+                                        app.sync_fork_attachment_watermarks();
                                         reports.resume(&app);
                                         refresh_config_state(&mut app, Some(&forked.config_options));
                                         if let Some(warning) = close_warning {
                                             app.note(format!(
-                                                "forked session {current_persisted_id} → {new_persisted_id} (warning: could not close previous session: {warning})"
+                                                "forked session {target_id} → {new_persisted_id} (warning: could not close previous session: {warning})"
                                             ));
                                         } else {
                                             app.note(format!(
-                                                "forked session {current_persisted_id} → {new_persisted_id}"
+                                                "forked session {target_id} → {new_persisted_id}"
                                             ));
                                         }
-                                        if let Some(text) = first_prompt {
-                                            let generation = transition_session.lock().ok().map(|route| route.generation);
+                                        if let Some((prompt, blocks)) = prepared_prompt {
                                             if let Some(generation) = generation {
-                                                let blocks = vec![ContentBlock::Text(wire::TextContent::new(text.clone()))];
-                                                let prompt = SubmittedPrompt { text, attachments: Vec::new() };
                                                 submit_prompt(
                                                     &mut app, &connection, generation, &updates_tx, prompt,
                                                     wire::PromptRequest::new(session_id.clone(), blocks),
                                                 );
                                             } else {
-                                                app.paste(&text);
+                                                restore_draft(&mut app, Some(prompt));
                                                 app.note("Could not submit the first prompt; it remains in the composer.");
                                             }
                                         }
                                     } else {
-                                        // Forking a saved non-active session requires replaying its history.
-                                        // Close the newly attached fork first while the current session is still untouched.
+                                        // Fallback for ACP v2 agents without `kit/fork/replay`.
                                         if let Err(error) = connection
                                             .send_request(CloseSessionRequest::new(forked.session_id.clone()))
                                             .block_task()
                                             .await
                                         {
+                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
                                             app.note(format!(
-                                                "forked session {target_id} → {new_persisted_id}, but could not prepare replay: {}",
+                                                "forked session {target_id} → {new_persisted_id}, but could not prepare replay ({}); resume with: /resume {new_persisted_id}",
                                                 error.message
                                             ));
                                             continue;
                                         }
-                                        let previous_session_id = session_id.clone();
+                                        voice.stop();
+                                        voice.notify_state(&connection, &previous_session_id);
                                         if let Err(error) = connection
                                             .send_request(CloseSessionRequest::new(previous_session_id.clone()))
                                             .block_task()
                                             .await
                                         {
+                                            restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
                                             app.note(format!(
-                                                "forked session {target_id} → {new_persisted_id}, but could not close the current session: {}",
+                                                "forked session {target_id} → {new_persisted_id}, but could not close the current session ({}); resume with: /resume {new_persisted_id}",
                                                 error.message
                                             ));
                                             continue;
@@ -2959,7 +3156,7 @@ async fn run_client(
                                         session_id = forked.session_id;
                                         transition_route(&transition_session, new_persisted_id.clone());
                                         images.clear();
-                                        app.start_session(new_persisted_id.clone());
+                                        app.reset_for_fork(new_persisted_id.clone());
                                         match request_resume(&connection, session_id.clone(), root.clone()).await {
                                             Ok(response) => {
                                                 reports.resume(&app);
@@ -2967,15 +3164,28 @@ async fn run_client(
                                                 app.toast(format!(
                                                     "forked session {target_id} → {new_persisted_id}"
                                                 ));
+                                                if let Some((prompt, blocks)) = prepared_prompt {
+                                                    let generation = transition_session.lock().ok().map(|route| route.generation);
+                                                    if let Some(generation) = generation {
+                                                        submit_prompt(
+                                                            &mut app, &connection, generation, &updates_tx, prompt,
+                                                            wire::PromptRequest::new(session_id.clone(), blocks),
+                                                        );
+                                                    } else {
+                                                        restore_draft(&mut app, Some(prompt));
+                                                        app.note("Could not submit the first prompt; it remains in the composer.");
+                                                    }
+                                                }
                                             }
                                             Err(error) => {
+                                                restore_draft(&mut app, prepared_prompt.map(|(p, _)| p));
                                                 session_id = previous_session_id;
                                                 transition_route(
                                                     &transition_session,
                                                     current_persisted_id.clone(),
                                                 );
                                                 images.clear();
-                                                app.start_session(current_persisted_id);
+                                                app.reset_for_fork(current_persisted_id);
                                                 let restored = request_resume(
                                                     &connection,
                                                     session_id.clone(),
@@ -2989,7 +3199,7 @@ async fn run_client(
                                                             Some(&response.config_options),
                                                         );
                                                         app.note(format!(
-                                                            "forked session {target_id} → {new_persisted_id}, but could not open it: {}",
+                                                            "forked session {target_id} → {new_persisted_id}, but could not open it ({}); resume with: /resume {new_persisted_id}",
                                                             error.message
                                                         ));
                                                     }
@@ -8828,14 +9038,9 @@ a = [still text]
                     .block_task()
                     .await?;
                 let mut current = active_session.session_id.clone();
-                let route = Arc::new(Mutex::new(ActiveSessionRoute {
-                    id: current.to_string(),
-                    generation: 0,
-                }));
                 let result = super::replace_session(
                     &connection,
                     &mut current,
-                    &route,
                     &workspace,
                     Some("openrouter:missing"),
                 )
@@ -8894,10 +9099,14 @@ a = [still text]
             id: "placeholder".into(),
             generation: 0,
         }));
+        let fork_staging = Arc::new(super::ForkStaging::default());
         let notification_route = Arc::clone(&route);
+        let notification_staging = Arc::clone(&fork_staging);
         let client_route = Arc::clone(&route);
+        let client_staging = Arc::clone(&fork_staging);
         let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel::<QueuedUpdate>();
         let notifications = updates_tx.clone();
+        let client_updates_tx = updates_tx.clone();
         let workspace_for_client = workspace.clone();
         let source_for_client = source_id.clone();
 
@@ -8905,7 +9114,19 @@ a = [still text]
             .v2()
             .on_receive_notification(
                 async move |notification: UpdateSessionNotification, _cx| {
-                    let current = notification_route.lock().ok().map(|route| route.clone());
+                    let current = match notification_route.lock() {
+                        Ok(route) => {
+                            if route.id != notification.session_id.to_string()
+                                && let Ok(mut staging) = notification_staging.0.lock()
+                                && let Some(buffer) = staging.as_mut()
+                            {
+                                buffer.push(notification);
+                                return Ok(());
+                            }
+                            Some(route.clone())
+                        }
+                        Err(_) => None,
+                    };
                     for update in current.as_ref().map_or_else(Vec::new, |route| {
                         super::subagent_sessions::translate(notification, &route.id)
                     }) {
@@ -8931,28 +9152,46 @@ a = [still text]
                     .session
                     .as_ref()
                     .is_some_and(|session| session.fork.is_some());
+                let can_fork_replay = can_fork
+                    && initialized
+                        .capabilities
+                        .meta
+                        .as_ref()
+                        .is_some_and(|meta| meta.contains_key("kit/fork/replay"));
                 assert!(can_fork);
+                assert!(can_fork_replay);
 
                 // Capability check fails closed when agent does not advertise fork.
+                let mut denied_initial = super::InitialSession::Fork(source_for_client.clone());
                 let denied = super::request_initial_session(
                     &connection,
-                    &super::InitialSession::Fork(source_for_client.clone()),
-                    false,
+                    &mut denied_initial,
+                    super::ForkCapabilities::default(),
                     &client_route,
+                    &client_staging,
+                    &client_updates_tx,
                     &workspace_for_client,
                 )
                 .await;
                 assert!(denied.is_err());
 
+                let mut initial = super::InitialSession::Fork(source_for_client.clone());
                 let (fork_id, _options) = super::request_initial_session(
                     &connection,
-                    &super::InitialSession::Fork(source_for_client.clone()),
-                    can_fork,
+                    &mut initial,
+                    super::ForkCapabilities {
+                        fork: can_fork,
+                        replay: can_fork_replay,
+                    },
                     &client_route,
+                    &client_staging,
+                    &client_updates_tx,
                     &workspace_for_client,
                 )
                 .await?;
                 assert_ne!(fork_id.to_string(), source_for_client);
+                // Once committed, startup retries target the created fork via Resume.
+                assert_eq!(initial, super::InitialSession::Resume(fork_id.to_string()));
                 let active = client_route.lock().unwrap().clone();
                 assert_eq!(active.id, fork_id.to_string());
                 assert_eq!(active.generation, 1);

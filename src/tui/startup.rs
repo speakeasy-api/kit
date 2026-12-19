@@ -24,6 +24,13 @@ enum PickerUpdate {
     Clipboard(ClipboardRoute, ClipboardResult),
 }
 
+/// Startup action performed when Enter selects a session in the pre-TUI picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupPickerMode {
+    Resume,
+    Fork,
+}
+
 /// Pick an existing workspace session without creating or resuming a session.
 /// Cancellation and an empty catalog return `None`.
 /// The caller must await this future to completion and signal cancellation via
@@ -32,16 +39,30 @@ pub async fn pick_session(
     root: &Path,
     stop: &mut Stop,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    pick_session_with_mode(root, StartupPickerMode::Resume, stop).await
+}
+
+/// Interactive startup session picker for `kit tui --resume` and `kit tui --fork`.
+pub async fn pick_session_with_mode(
+    root: &Path,
+    mode: StartupPickerMode,
+    stop: &mut Stop,
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let backend = std::sync::Arc::new(crate::resilient_fs::DiskBackend);
     let Some((root, entries)) = scan_catalog(root.to_path_buf(), backend, stop).await? else {
         return Ok(None);
     };
     if entries.is_empty() {
-        eprintln!("no resumable sessions for workspace {}", root.display());
+        let label = match mode {
+            StartupPickerMode::Resume => "resumable",
+            StartupPickerMode::Fork => "forkable",
+        };
+        eprintln!("no {label} sessions for workspace {}", root.display());
         return Ok(None);
     }
 
     let mut app = App::new(root.clone(), String::new(), String::new(), String::new());
+    app.session_picker_fork_on_enter = mode == StartupPickerMode::Fork;
     app.apply(Update::SessionCatalog(Ok(entries)));
     // The caller retains signal handlers across selection and startup. Restore the
     // terminal on both successful cancellation and fallible reads/draws.
@@ -137,7 +158,11 @@ pub async fn pick_session(
             };
             match action {
                 Action::Quit => return Ok(None),
-                Action::Resume(id) => return Ok(Some(id)),
+                Action::Resume(id)
+                | Action::Fork {
+                    session_id: Some(id),
+                    ..
+                } => return Ok(Some(id)),
                 Action::RenameSession {
                     session_id,
                     display_name,

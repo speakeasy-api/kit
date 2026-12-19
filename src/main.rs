@@ -2999,7 +2999,13 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     None => return Ok(()),
                 },
                 (Some(Some(id)), None) => kit::tui::InitialSession::Resume(id),
-                (None, Some(None)) => match kit::tui::pick_session(&root, &mut stop).await? {
+                (None, Some(None)) => match kit::tui::pick_session_with_mode(
+                    &root,
+                    kit::tui::StartupPickerMode::Fork,
+                    &mut stop,
+                )
+                .await?
+                {
                     Some(id) => kit::tui::InitialSession::Fork(id),
                     None => return Ok(()),
                 },
