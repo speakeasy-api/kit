@@ -484,8 +484,14 @@ impl PreparedPrivateReplace {
                 )?;
                 Fs::entry(&mut state, path, Some(object))?;
             }
-            let action =
-                Fs::put_action(&mut state, &self.path, self.image, self.permissions, false);
+            let action = Fs::put_action(
+                &mut state,
+                &self.path,
+                self.image,
+                self.permissions,
+                false,
+                None,
+            );
             fs.submit(&mut state, action)?;
             // Quiescence excludes old live handles; acquisitions creating one
             // invalidate the ticket. Therefore replacement cannot rebind a handle.
@@ -677,6 +683,7 @@ enum Action {
         image: Image,
         permissions: Permissions,
         create_new: bool,
+        object_identity: Option<u64>,
         stage: u8,
     },
     Mkdir {
@@ -1541,6 +1548,7 @@ impl Fs {
         image: Image,
         permissions: Permissions,
         create_new: bool,
+        object_identity: Option<u64>,
     ) -> Action {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         s.next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1565,6 +1573,7 @@ impl Fs {
             image,
             permissions,
             create_new,
+            object_identity,
             stage: 0,
         }
     }
@@ -1831,19 +1840,28 @@ impl Fs {
             s.lost_creates.push_back(path.to_path_buf());
         }
     }
-    fn detach_lost_path(s: &mut State, lost_path: &Path) {
+    fn detach_lost_object(s: &mut State, lost_identity: Option<u64>) {
+        let Some(lost_identity) = lost_identity else {
+            return;
+        };
         for object in s.objects.iter().filter_map(|w| w.upgrade()) {
             if let Ok(mut object) = lock(&object)
-                && object.path.as_deref() == Some(lost_path)
+                && object.meta.identity == lost_identity
             {
                 object.path = None;
             }
         }
-        s.entries.retain(|entry| entry.path != lost_path);
+        s.entries.retain(|entry| {
+            !entry
+                .object
+                .as_ref()
+                .and_then(|o| lock(o).ok())
+                .is_some_and(|o| o.meta.identity == lost_identity)
+        });
     }
-    fn discard_create_conflict(&self, s: &mut State, lost_path: &Path) {
+    fn discard_create_conflict(&self, s: &mut State, lost_path: &Path, lost_identity: Option<u64>) {
         let mut tracked = vec![lost_path.to_path_buf()];
-        Self::detach_lost_path(s, lost_path);
+        Self::detach_lost_object(s, lost_identity);
         Self::record_lost_create(s, lost_path);
 
         let mut remaining = VecDeque::with_capacity(s.pending.len());
@@ -1855,7 +1873,6 @@ impl Fs {
                         let destination = to.clone();
                         self.abandon(&pending.action);
                         if moved_from_lost && !tracked.iter().any(|p| p == &destination) {
-                            Self::detach_lost_path(s, &destination);
                             Self::record_lost_create(s, &destination);
                             tracked.push(destination);
                         }
@@ -1867,7 +1884,6 @@ impl Fs {
                         for p in &mut tracked {
                             if let Ok(rel) = p.strip_prefix(from) {
                                 let moved = to.join(rel);
-                                Self::detach_lost_path(s, &moved);
                                 Self::record_lost_create(s, &moved);
                                 *p = moved;
                             }
@@ -1933,6 +1949,7 @@ impl Fs {
                                 Action::Put {
                                     path,
                                     create_new: true,
+                                    object_identity,
                                     stage: 2,
                                     ..
                                 },
@@ -1940,10 +1957,11 @@ impl Fs {
                         }) = s.pending.front()
                     {
                         let lost_path = path.clone();
+                        let lost_identity = *object_identity;
                         if let Some(lost) = s.pending.pop_front() {
                             self.abandon(&lost.action);
                         }
-                        self.discard_create_conflict(s, &lost_path);
+                        self.discard_create_conflict(s, &lost_path, lost_identity);
                         discarded_conflict.get_or_insert((lost_path, e));
                         continue;
                     }
@@ -1971,6 +1989,7 @@ impl Fs {
                 image,
                 permissions,
                 create_new,
+                object_identity: _,
                 stage,
             } => {
                 let directory = path.parent().ok_or_else(|| {
@@ -2347,6 +2366,7 @@ impl Fs {
             Image::memory(data.clone()),
             perms,
             create_new,
+            Some(meta.identity),
         );
         self.submit(&mut s, a)?;
         if new_object {
@@ -3052,7 +3072,14 @@ impl OpenOptions {
                 modified: SystemTime::now(),
             };
             let obj = fs.live_object(&s, &p)?;
-            let a = Fs::put_action(&mut s, &p, Image::memory(data.clone()), perms, o.create_new);
+            let a = Fs::put_action(
+                &mut s,
+                &p,
+                Image::memory(data.clone()),
+                perms,
+                o.create_new,
+                Some(meta.identity),
+            );
             fs.submit(&mut s, a)?;
             let object = if let Some(obj) = obj {
                 *lock(&obj)? = Object::memory(data.clone(), meta);
@@ -3196,7 +3223,7 @@ impl File {
         if let Some(path) = &path {
             s.entries.try_reserve(1).map_err(|_| allocation_oom())?;
             s.objects.try_reserve(1).map_err(|_| allocation_oom())?;
-            let action = Fs::put_action(&mut s, path, image.clone(), perms, false);
+            let action = Fs::put_action(&mut s, path, image.clone(), perms, false, None);
             self.fs.submit(&mut s, action)
         } else {
             self.fs.reserve(&mut s, image.payload_bytes(), 0)?;

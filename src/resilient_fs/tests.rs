@@ -3100,6 +3100,10 @@ fn buffered_create_new_conflict_keeps_ancestor_directory_rename_and_unrelated_wr
     t.fs.rename(&src2, &dst2).unwrap();
     t.fs.create_dir(&src2).unwrap();
     t.fs.write(src2.join("lost"), b"new file").unwrap();
+    let mut handle = OpenOptions::new()
+        .append(true)
+        .open_in(&t.fs, src2.join("lost"))
+        .unwrap();
     native::write(src2.join("lost"), b"other writer").unwrap();
     t.faults.clear();
 
@@ -3112,4 +3116,8 @@ fn buffered_create_new_conflict_keeps_ancestor_directory_rename_and_unrelated_wr
         t.fs.require_disk(dst2.join("lost")).unwrap_err().kind(),
         io::ErrorKind::AlreadyExists
     );
+    // Open handle to the recreated replacement file must remain attached after recovery.
+    handle.write_all(b"!").unwrap();
+    handle.sync_data().unwrap();
+    assert_eq!(native::read(src2.join("lost")).unwrap(), b"new file!");
 }
