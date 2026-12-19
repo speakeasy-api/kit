@@ -899,6 +899,7 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
             metadata_path(parent, session_id),
             catalog_metadata_path(parent, session_id),
             parent.join(format!("{session_id}.catalog.metadata.json")),
+            fork_cursor_store_path(parent, session_id),
             path.with_extension("workspace.metadata.json"),
         ] {
             match guarded.remove_file(&metadata) {
@@ -929,6 +930,10 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
     // linger or be restored by an in-flight scan.
     let scoped_dir = workspace_storage_directory(directory, &root);
     remove_disposable_index(&scoped_dir, &workspace_catalog_index_path(&scoped_dir));
+    remove_disposable_index(
+        &scoped_dir,
+        &fork_cursor_store_path(&scoped_dir, session_id),
+    );
     remove_disposable_index(directory, &global_bindings_index_path(directory));
     finish_deletion()
 }
@@ -3861,6 +3866,110 @@ fn backfill_catalog(
 // order; a stale cache is harmless because readers validate its fingerprint.
 fn catalog_metadata_path(directory: &Path, id: &str) -> PathBuf {
     directory.join(format!("{id}.catalog.v2.metadata.json"))
+}
+
+const FORK_CURSOR_STORE_VERSION: u32 = 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ForkCursorKind {
+    BeforeUserMessage,
+    AfterAgentMessage,
+    AfterToolCall,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct IssuedForkCursor {
+    pub(crate) cursor_id: String,
+    pub(crate) kind: ForkCursorKind,
+    pub(crate) entity_id: String,
+    pub(crate) occurrence_digest: String,
+    pub(crate) forkable: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DurableForkCursorStore {
+    pub(crate) version: u32,
+    pub(crate) session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) session_incarnation: Option<String>,
+    pub(crate) entries: Vec<IssuedForkCursor>,
+}
+
+impl DurableForkCursorStore {
+    pub(crate) fn empty(
+        session_id: impl Into<String>,
+        session_incarnation: Option<String>,
+    ) -> Self {
+        Self {
+            version: FORK_CURSOR_STORE_VERSION,
+            session_id: session_id.into(),
+            session_incarnation,
+            entries: Vec::new(),
+        }
+    }
+}
+
+fn fork_cursor_store_path(directory: &Path, id: &str) -> PathBuf {
+    directory.join(format!("{id}.cursors.v1.json"))
+}
+
+pub(crate) fn load_fork_cursors(
+    root: &Path,
+    session_id: &str,
+    expected_incarnation: Option<&str>,
+) -> DurableForkCursorStore {
+    let empty =
+        || DurableForkCursorStore::empty(session_id, expected_incarnation.map(str::to_owned));
+    if validate_id(session_id).is_err() {
+        return empty();
+    }
+    let Ok(directory) = default_directory() else {
+        return empty();
+    };
+    let scoped = workspace_storage_directory(&directory, &canonical_workspace(root));
+    let Ok(bytes) = fs::best_effort_global().read(fork_cursor_store_path(&scoped, session_id))
+    else {
+        return empty();
+    };
+    let Ok(store) = serde_json::from_slice::<DurableForkCursorStore>(&bytes) else {
+        return empty();
+    };
+    if store.version != FORK_CURSOR_STORE_VERSION
+        || store.session_id != session_id
+        || store.session_incarnation.as_deref() != expected_incarnation
+    {
+        return empty();
+    }
+    let mut seen = std::collections::HashSet::with_capacity(store.entries.len());
+    if store.entries.iter().any(|entry| {
+        entry.cursor_id.is_empty()
+            || entry.entity_id.is_empty()
+            || entry.occurrence_digest.is_empty()
+            || !seen.insert(entry.cursor_id.as_str())
+    }) {
+        return empty();
+    }
+    store
+}
+
+pub(crate) fn save_fork_cursors(root: &Path, store: &DurableForkCursorStore) {
+    if validate_id(&store.session_id).is_err() {
+        return;
+    }
+    let Ok(directory) = default_directory() else {
+        return;
+    };
+    let scoped = workspace_storage_directory(&directory, &canonical_workspace(root));
+    let filesystem = fs::best_effort_global();
+    if let Ok(output) = serde_json::to_vec(store)
+        && filesystem.create_dir_all(&scoped).is_ok()
+    {
+        let _ =
+            filesystem.replace_private(fork_cursor_store_path(&scoped, &store.session_id), &output);
+    }
 }
 
 fn valid_catalog_directory(path: &Path) -> bool {

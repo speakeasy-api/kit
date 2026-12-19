@@ -254,7 +254,7 @@ Older sessions stored directly under `~/.kit/sessions` or under `<root>/.kit/ses
 
 ACP v1 clients restore a closed durable session with `session/load` and discover sessions with the optional `session/list` capability. ACP v2 clients use `session/list` and `session/resume`. Both list variants use the same newest-first catalog, optional exact-cwd filter, and opaque `offset:<n>` pagination cursors, and return titles and RFC 3339 updated times. Both versions use the exact durable session ID and return the same model and reasoning configuration options as `session/new`.
 
-To fork a conversation from a different ACP server, send `session/fork` with the source session ID and its workspace as `cwd`. The fork uses saved history; wait for the current turn to finish if you need its latest output. Omit `cursorId` to fork the entire conversation. Kit does not support partial forks.
+To fork a conversation from an ACP v2 client, send `session/fork` with the source session ID and its workspace as `cwd`. Omit `cursorId` to fork the entire conversation, or pass a `cursorId` announced by Kit via `CursorUpdate` (with `capabilities.fork`) to fork at that earlier safe boundary (before a committed user message, after a completed assistant reply, or after a completed tool-call batch). Unknown, cross-session, incomplete-batch, or compacted-away cursors are rejected with `-32602` rather than falling back to a whole-session fork. For cross-server forks, wait for the current turn to finish if you need its latest output.
 
 When upgrading Kit, restart both servers before forking an open session. Older writers can expose a session before creation succeeds. If you cannot upgrade the source server, close the source session before forking it.
 

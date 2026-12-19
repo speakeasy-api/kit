@@ -316,6 +316,12 @@ fn transcript_replay(
     replay
 }
 
+/// Borrowed check matching [`user_replay_content`] without cloning text or
+/// re-encoding inline media payloads.
+pub(super) fn is_replayable_user_part(part: &Part) -> bool {
+    matches!(part, Part::Text(_) | Part::Media(_) | Part::File(_))
+}
+
 pub(super) fn user_replay_content(part: &Part) -> Option<ContentChunk> {
     let content = match part {
         Part::Text(text) => ContentBlock::Text(TextContent::new(text.text.clone())),

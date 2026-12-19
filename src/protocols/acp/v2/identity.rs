@@ -10,6 +10,7 @@ use std::{
     sync::{Arc, RwLock},
 };
 pub(super) const KEY: &str = "dev.kit.acp.message_id";
+pub(crate) const PROMPT_GROUP_KEY: &str = "dev.kit.acp.prompt_group";
 const PROMPT_KEY: &str = "dev.kit.acp.prompt_key";
 pub(super) const ORDER_KEY: &str = "dev.kit.acp.presentation_order";
 pub(super) const SECTIONS_KEY: &str = "dev.kit.acp.thought_sections";
@@ -24,9 +25,13 @@ pub(super) struct ThoughtSection {
 }
 pub(super) fn stamp_user(items: &mut [agentkit_core::Item]) -> super::wire::MessageId {
     let id = super::wire::MessageId::new(format!("kit-user-{}", crate::session::new_id()));
+    let has_user = items.iter().any(|item| item.kind == ItemKind::User);
     for item in items {
         if item.kind == ItemKind::User {
             item.metadata.insert(KEY.into(), id.to_string().into());
+        } else if has_user && item.kind == ItemKind::Context {
+            item.metadata
+                .insert(PROMPT_GROUP_KEY.into(), id.to_string().into());
         }
     }
     id
