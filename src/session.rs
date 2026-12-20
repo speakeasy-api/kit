@@ -44,9 +44,9 @@ pub(crate) const SUBAGENT_SESSION_ORIGIN: &str = "subagent";
 pub(crate) const TOP_LEVEL_SESSION_ORIGIN: &str = "top_level";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Borrowed mirror of [`Record`] for zero-clone JSONL serialization on hot
-/// append, replacement, and initial-batch paths. Field order and serde
-/// attributes must stay identical to [`Record`].
+/// Borrowed JSONL transcript record serializer for zero-clone writes on hot
+/// append, replacement, migration, and initial-batch paths. Field order and
+/// serde attributes must stay identical to the test-only `Record` fixture type.
 #[derive(Serialize)]
 struct RecordRef<'a> {
     schema_version: u32,
@@ -172,8 +172,8 @@ where
     deserializer.deserialize_option(OptVisitor)
 }
 
-/// Borrowing mirror of [`Record`] for zero-allocation envelope deserialization
-/// when scanning JSONL transcripts line-by-line.
+/// Borrowing JSONL transcript record deserializer for zero-allocation envelope
+/// parsing when scanning transcripts line-by-line.
 #[derive(Deserialize)]
 struct RecordBorrow<'a> {
     schema_version: u32,

@@ -810,6 +810,9 @@ pub(super) fn image_references_with_fence(
     source: &str,
     initial_fence: Option<(char, usize)>,
 ) -> Vec<(Range<usize>, String)> {
+    if !source.contains("![") {
+        return Vec::new();
+    }
     image_references_before(source, source.len(), false, 0, None, initial_fence)
 }
 
@@ -823,9 +826,6 @@ fn image_references_before(
     matches: Option<&DelimiterMatches>,
     initial_fence: Option<(char, usize)>,
 ) -> Vec<(Range<usize>, String)> {
-    if !source.contains("![") {
-        return Vec::new();
-    }
     // Fence segmentation takes priority even over image syntax that starts on
     // an earlier line. Retain the document scanner for multiline helper input.
     if first_only && first_newline < source.len() {
@@ -894,9 +894,6 @@ fn collect_inline_images(
     images: &mut Vec<(Range<usize>, String)>,
     matches: Option<&DelimiterMatches>,
 ) {
-    if !source.contains("![") {
-        return;
-    }
     let owned;
     let matches = match matches {
         Some(matches) => matches,
