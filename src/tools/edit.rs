@@ -267,10 +267,7 @@ impl Tool for EditTool {
             | EditInput::Edit { path, .. }
             | EditInput::Delete { path } => rooted(&self.root, path)?,
         };
-        let root = self.root.clone();
-        tokio::task::spawn_blocking(move || execute_edit(&root, request, input, path))
-            .await
-            .map_err(|error| ToolError::Internal(error.to_string()))?
+        execute_edit(&self.root, request, input, path)
     }
 }
 
@@ -493,7 +490,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invoke_adds_edits_and_deletes_on_blocking_pool() {
+    async fn invoke_adds_edits_and_deletes() {
         use std::sync::Arc;
 
         use agentkit_core::{MetadataMap, SessionId, ToolCallId, TurnId};

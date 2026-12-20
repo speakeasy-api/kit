@@ -4518,33 +4518,61 @@ fn media_attachment(root: &Path, value: &str) -> Option<Attachment> {
     })
 }
 
+fn read_bounded_attachment(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    let hint = file
+        .metadata()
+        .ok()
+        .filter(std::fs::Metadata::is_file)
+        .map_or(0, |meta| meta.len());
+    if hint > MAX_ATTACHMENT_BYTES {
+        return Err(format!("{} exceeds the 10 MiB limit", path.display()));
+    }
+    let mut bytes = Vec::with_capacity(hint as usize);
+    file.take(MAX_ATTACHMENT_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
+        return Err(format!("{} exceeds the 10 MiB limit", path.display()));
+    }
+    Ok(bytes)
+}
+
+enum AttachmentPayload<'a> {
+    InlineEncoded(&'a str),
+    FileBytes(Vec<u8>),
+}
+
 fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> {
     let mut total = 0_u64;
     let mut media = Vec::with_capacity(prompt.attachments.len());
     for attachment in &prompt.attachments {
-        let bytes = if let Some(encoded) = &attachment.inline_data {
-            STANDARD
+        let (size, payload) = if let Some(encoded) = &attachment.inline_data {
+            let decoded_len = STANDARD
                 .decode(encoded)
                 .map_err(|error| format!("could not decode {}: {error}", attachment.placeholder))?
+                .len() as u64;
+            if decoded_len > MAX_ATTACHMENT_BYTES {
+                return Err(format!(
+                    "{} exceeds the 10 MiB limit",
+                    attachment.placeholder
+                ));
+            }
+            (decoded_len, AttachmentPayload::InlineEncoded(encoded))
         } else {
-            std::fs::read(&attachment.path)
-                .map_err(|error| format!("could not read {}: {error}", attachment.path.display()))?
+            let bytes = read_bounded_attachment(&attachment.path)?;
+            (bytes.len() as u64, AttachmentPayload::FileBytes(bytes))
         };
-        if bytes.len() as u64 > MAX_ATTACHMENT_BYTES {
-            let label = if attachment.inline_data.is_some() {
-                attachment.placeholder.clone()
-            } else {
-                attachment.path.display().to_string()
-            };
-            return Err(format!("{label} exceeds the 10 MiB limit"));
-        }
         total = total
-            .checked_add(bytes.len() as u64)
+            .checked_add(size)
             .ok_or_else(|| "attachment size overflow".to_string())?;
         if total > MAX_TOTAL_ATTACHMENT_BYTES {
             return Err("attachments exceed the 20 MiB total limit".into());
         }
-        media.push((attachment, bytes));
+        media.push((attachment, payload));
     }
 
     let mut model_text = prompt.text.clone();
@@ -4563,8 +4591,11 @@ fn prompt_blocks(prompt: &SubmittedPrompt) -> Result<Vec<ContentBlock>, String> 
         }
     }
     let mut blocks = vec![ContentBlock::Text(wire::TextContent::new(model_text))];
-    for (attachment, bytes) in media {
-        let data = STANDARD.encode(bytes);
+    for (attachment, payload) in media {
+        let data = match payload {
+            AttachmentPayload::InlineEncoded(encoded) => encoded.to_owned(),
+            AttachmentPayload::FileBytes(bytes) => STANDARD.encode(bytes),
+        };
         blocks.push(match attachment.kind {
             AttachmentKind::Image => {
                 let uri = if attachment.inline_data.is_none() {

@@ -277,34 +277,6 @@ pub(crate) fn latest_cause(session_id: &str, window: (u64, u64)) -> Option<Strin
     latest_cause_in(&PathBuf::from(home).join(".kit/errors"), session_id, window)
 }
 
-/// Best-effort cleanup of a deleted session's fatal and retry error logs.
-pub(crate) fn remove_session(session_id: &str) {
-    if crate::session::validate_id(session_id).is_err() {
-        return;
-    }
-    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
-        return;
-    };
-    remove_session_in(&PathBuf::from(home).join(".kit/errors"), session_id);
-}
-
-fn remove_session_in(base: &Path, session_id: &str) {
-    if crate::session::validate_id(session_id).is_err() {
-        return;
-    }
-    let is_real_dir = |path: &Path| {
-        std::fs::symlink_metadata(path)
-            .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
-    };
-    if !is_real_dir(base) {
-        return;
-    }
-    let dir = base.join(session_id);
-    if is_real_dir(&dir) {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
-
 fn latest_cause_in(base: &Path, session_id: &str, (since, until): (u64, u64)) -> Option<String> {
     let directory = base.join(session_id);
     let (_, path) = fs::read_dir(&directory)
@@ -1393,51 +1365,5 @@ mod tests {
                 & 0o777,
             0o700
         );
-    }
-
-    #[test]
-    fn remove_session_in_reclaims_error_logs_and_leaves_siblings() {
-        let root = tempfile::tempdir().unwrap();
-        write_in(
-            root.path(),
-            "session-a",
-            Surface::Acp,
-            "runtime",
-            "runtime_error",
-            "failed",
-        )
-        .unwrap();
-        write_in(
-            root.path(),
-            "session-b",
-            Surface::Acp,
-            "runtime",
-            "runtime_error",
-            "failed",
-        )
-        .unwrap();
-
-        super::remove_session_in(root.path(), "session-a");
-
-        assert!(!root.path().join("session-a").exists());
-        assert!(root.path().join("session-b").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn remove_session_in_skips_symlinks() {
-        use std::os::unix::fs::symlink;
-
-        let temp = tempfile::tempdir().unwrap();
-        let outside = temp.path().join("outside");
-        std::fs::create_dir_all(&outside).unwrap();
-        std::fs::write(outside.join("keep.txt"), b"important").unwrap();
-        let base = temp.path().join("errors");
-        std::fs::create_dir_all(&base).unwrap();
-        symlink(&outside, base.join("session-link")).unwrap();
-
-        super::remove_session_in(&base, "session-link");
-
-        assert!(outside.join("keep.txt").exists());
     }
 }

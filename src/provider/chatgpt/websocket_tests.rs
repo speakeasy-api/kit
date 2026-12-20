@@ -91,6 +91,7 @@ async fn session_with_retries(endpoint: &str, max_retries: usize) -> OpenAiSubsc
         pending_hint: None,
         context_window: super::tests::context_window(Some(200_000)),
         authentication_binding,
+        image_cache: ImageNormalizationCache::default(),
     }
 }
 

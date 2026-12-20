@@ -105,6 +105,7 @@ pub(crate) fn rebind_forked_transcript(transcript: &mut [Item], session_id: &str
 }
 
 /// Kind of safe fork boundary inside a canonical transcript.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ForkBoundaryKind {
     /// Immediately before a committed user message with durable message identity
@@ -120,6 +121,7 @@ pub(crate) enum ForkBoundaryKind {
 }
 
 /// One validated, unambiguous fork point in a canonical transcript.
+#[cfg(test)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ForkBoundary {
     pub(crate) kind: ForkBoundaryKind,
@@ -212,6 +214,38 @@ fn tool_occurrence_digest(
     hasher.finalize().to_hex().to_string()
 }
 
+pub(crate) enum ForkBoundarySource<'a> {
+    BeforeUserMessage {
+        id: &'a str,
+        item: &'a Item,
+    },
+    AfterAgentMessage {
+        id: &'a str,
+        items: &'a [&'a Item],
+    },
+    AfterToolCall {
+        call_id: &'a str,
+        call_item: &'a Item,
+        call: &'a ToolCallPart,
+        result_item: &'a Item,
+    },
+}
+
+impl ForkBoundarySource<'_> {
+    pub(crate) fn occurrence_digest(&self, scratch: &mut Vec<u8>) -> String {
+        match *self {
+            Self::BeforeUserMessage { id, item } => user_occurrence_digest(scratch, id, item),
+            Self::AfterAgentMessage { id, items } => agent_occurrence_digest(scratch, id, items),
+            Self::AfterToolCall {
+                call_id,
+                call_item,
+                call,
+                result_item,
+            } => tool_occurrence_digest(scratch, call_id, call_item, call, result_item),
+        }
+    }
+}
+
 /// Computes every safe, unambiguous fork boundary in `transcript` in timeline order.
 ///
 /// Boundaries are anchored only to durable persisted identities (`message_id_key`
@@ -220,13 +254,50 @@ fn tool_occurrence_digest(
 /// cuts exclude contiguous attached prompt `Context` items, recovery-absorbed user
 /// directives and interrupted responses are excluded, and detached/repaired tool
 /// placeholders never establish completed tool boundaries.
+#[cfg(test)]
 pub(crate) fn fork_boundaries(
     transcript: &[Item],
     message_id_key: &str,
     is_replayable_part: impl Fn(&Part) -> bool,
 ) -> Vec<ForkBoundary> {
-    let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
     let mut hash_scratch = Vec::with_capacity(4096);
+    let mut boundaries = Vec::new();
+    scan_fork_boundaries(
+        transcript,
+        message_id_key,
+        is_replayable_part,
+        |source, prefix_len, _source_end_idx| {
+            let kind = match source {
+                ForkBoundarySource::BeforeUserMessage { id, .. } => {
+                    ForkBoundaryKind::BeforeUserMessage(id.to_owned())
+                }
+                ForkBoundarySource::AfterAgentMessage { id, .. } => {
+                    ForkBoundaryKind::AfterAgentMessage(id.to_owned())
+                }
+                ForkBoundarySource::AfterToolCall { call_id, .. } => {
+                    ForkBoundaryKind::AfterToolCall(call_id.to_owned())
+                }
+            };
+            boundaries.push(ForkBoundary {
+                kind,
+                prefix_len,
+                occurrence_digest: source.occurrence_digest(&mut hash_scratch),
+            });
+        },
+    );
+    boundaries
+}
+
+/// Scans every safe, unambiguous fork boundary in `transcript` in timeline order,
+/// invoking `visit(source, prefix_len, source_end_idx)` without computing digests
+/// up front so callers can hash selectively or reuse cached prefix digests.
+pub(crate) fn scan_fork_boundaries(
+    transcript: &[Item],
+    message_id_key: &str,
+    is_replayable_part: impl Fn(&Part) -> bool,
+    mut visit: impl FnMut(ForkBoundarySource<'_>, usize, usize),
+) {
+    let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
     let active: Vec<usize> = transcript
         .iter()
         .enumerate()
@@ -316,7 +387,6 @@ pub(crate) fn fork_boundaries(
     }
 
     // Pass 2: walk timeline by complete provider responses and tool batches.
-    let mut boundaries = Vec::new();
     let mut open_calls: HashSet<&str> = HashSet::new();
     let mut pending_detached_calls: HashSet<&str> = HashSet::new();
     let mut absorbed_user_ids: HashSet<&str> = HashSet::new();
@@ -380,11 +450,11 @@ pub(crate) fn fork_boundaries(
                     let contiguous_context = pos - group_start;
                     let total_context = prompt_group_counts.get(id).copied().unwrap_or(0);
                     if contiguous_context == total_context && group_start > 0 {
-                        boundaries.push(ForkBoundary {
-                            kind: ForkBoundaryKind::BeforeUserMessage(id.to_owned()),
-                            prefix_len: active[group_start],
-                            occurrence_digest: user_occurrence_digest(&mut hash_scratch, id, item),
-                        });
+                        visit(
+                            ForkBoundarySource::BeforeUserMessage { id, item },
+                            active[group_start],
+                            idx,
+                        );
                     }
                 }
                 pos += 1;
@@ -443,15 +513,14 @@ pub(crate) fn fork_boundaries(
                     && let Some(id) = last_text_id
                     && agent_id_runs.get(id) == Some(&1)
                 {
-                    boundaries.push(ForkBoundary {
-                        kind: ForkBoundaryKind::AfterAgentMessage(id.to_owned()),
-                        prefix_len: run_end_idx + 1,
-                        occurrence_digest: agent_occurrence_digest(
-                            &mut hash_scratch,
+                    visit(
+                        ForkBoundarySource::AfterAgentMessage {
                             id,
-                            &run_items,
-                        ),
-                    });
+                            items: &run_items,
+                        },
+                        run_end_idx + 1,
+                        run_end_idx,
+                    );
                 }
             }
             ItemKind::Tool => {
@@ -482,17 +551,16 @@ pub(crate) fn fork_boundaries(
                     && tool_result_id_counts.get(anchor_id) == Some(&1)
                     && let Some(&(call_item_idx, call)) = batch_calls.get(anchor_id)
                 {
-                    boundaries.push(ForkBoundary {
-                        kind: ForkBoundaryKind::AfterToolCall(anchor_id.to_owned()),
-                        prefix_len: idx + 1,
-                        occurrence_digest: tool_occurrence_digest(
-                            &mut hash_scratch,
-                            anchor_id,
-                            &transcript[call_item_idx],
+                    visit(
+                        ForkBoundarySource::AfterToolCall {
+                            call_id: anchor_id,
+                            call_item: &transcript[call_item_idx],
                             call,
-                            item,
-                        ),
-                    });
+                            result_item: item,
+                        },
+                        idx + 1,
+                        idx,
+                    );
                 }
                 pos += 1;
             }
@@ -515,8 +583,6 @@ pub(crate) fn fork_boundaries(
             }
         }
     }
-
-    boundaries
 }
 
 /// Reports whether any tool call in `transcript` is still unanswered.

@@ -1004,6 +1004,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
                 pending_hint,
                 context_window: ContextWindowDiscovery::start_proxy(self.clone(), proxy.clone()),
                 authentication_binding,
+                image_cache: ImageNormalizationCache::default(),
             });
         }
         let credentials = load_credentials(
@@ -1040,6 +1041,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
             pending_hint,
             context_window: ContextWindowDiscovery::start(self.clone(), credentials, binding),
             authentication_binding,
+            image_cache: ImageNormalizationCache::default(),
         })
     }
 
@@ -1200,11 +1202,74 @@ struct PendingModeHint {
     retry_observer: Option<Arc<dyn agentkit_loop::RetryObserver>>,
 }
 
+const MAX_IMAGE_CACHE_ENTRIES: usize = 16;
+const MAX_IMAGE_CACHE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, PartialEq, Eq)]
+struct ImageCacheKey {
+    digest: blake3::Hash,
+    raw_text: bool,
+    mime_type: String,
+    exceeds_wire_budget: bool,
+}
+
+#[derive(Clone)]
+enum CachedNormalizedImage {
+    Unchanged,
+    Jpeg(Arc<[u8]>),
+}
+
+#[derive(Default)]
+struct ImageNormalizationCache {
+    entries: Vec<(ImageCacheKey, CachedNormalizedImage)>,
+    total_bytes: usize,
+}
+
+impl ImageNormalizationCache {
+    fn get(&mut self, key: &ImageCacheKey) -> Option<CachedNormalizedImage> {
+        let index = self.entries.iter().position(|(k, _)| k == key)?;
+        let entry = self.entries.remove(index);
+        let value = entry.1.clone();
+        self.entries.push(entry);
+        Some(value)
+    }
+
+    fn insert(&mut self, key: ImageCacheKey, value: CachedNormalizedImage) {
+        let entry_bytes = match &value {
+            CachedNormalizedImage::Unchanged => 0,
+            CachedNormalizedImage::Jpeg(bytes) => bytes.len(),
+        };
+        if entry_bytes > MAX_IMAGE_CACHE_BYTES {
+            return;
+        }
+        if let Some(existing) = self.entries.iter().position(|(k, _)| k == &key) {
+            let (_, removed) = self.entries.remove(existing);
+            if let CachedNormalizedImage::Jpeg(bytes) = removed {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+            }
+        }
+        while self.entries.len() >= MAX_IMAGE_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(entry_bytes) > MAX_IMAGE_CACHE_BYTES
+        {
+            if self.entries.is_empty() {
+                break;
+            }
+            let (_, evicted) = self.entries.remove(0);
+            if let CachedNormalizedImage::Jpeg(bytes) = evicted {
+                self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        self.entries.push((key, value));
+    }
+}
+
 pub struct OpenAiSubscriptionSession {
     pending_hint: Option<Box<PendingModeHint>>,
     inner: OpenAIResponsesSession,
     context_window: Arc<ContextWindowDiscovery>,
     authentication_binding: String,
+    image_cache: ImageNormalizationCache,
 }
 
 #[async_trait]
@@ -1244,14 +1309,29 @@ impl ModelSession for OpenAiSubscriptionSession {
             supports_tool_output_images(model),
         )?;
         migrate_legacy_continuations(&mut request, &self.authentication_binding)?;
-        let normalization_cancellation = cancellation.clone();
-        let request = tokio::task::spawn_blocking(move || {
-            normalize_openai_images(request, normalization_cancellation.as_ref())
-        })
-        .await
-        .map_err(|_| {
-            tool_image_normalization_error(protocol("Responses image normalization task failed"))
-        })??;
+        let request = if transcript_needs_image_normalization(&request.transcript) {
+            let normalization_cancellation = cancellation.clone();
+            let mut image_cache = std::mem::take(&mut self.image_cache);
+            let (returned_cache, normalized) = tokio::task::spawn_blocking(move || {
+                let result = normalize_openai_images_cached(
+                    request,
+                    normalization_cancellation.as_ref(),
+                    &mut image_cache,
+                );
+                (image_cache, result)
+            })
+            .await
+            .map_err(|_| {
+                tool_image_normalization_error(protocol(
+                    "Responses image normalization task failed",
+                ))
+            })?;
+            self.image_cache = returned_cache;
+            normalized?
+        } else {
+            check_image_cancellation(cancellation.as_ref())?;
+            request
+        };
         self.inner
             .begin_turn(request, cancellation)
             .await
@@ -1275,9 +1355,44 @@ fn supports_tool_output_images(model: &str) -> bool {
     model == "gpt-5.4"
 }
 
+fn transcript_needs_image_normalization(transcript: &[agentkit_core::Item]) -> bool {
+    fn parts_need_normalization(parts: &[Part], depth: usize) -> bool {
+        if depth > MAX_TOOL_RESULT_DEPTH {
+            return true;
+        }
+        parts.iter().any(|part| match part {
+            Part::Media(media) => media.modality == Modality::Image,
+            Part::ToolResult(result) => match &result.output {
+                ToolOutput::Parts(nested) => parts_need_normalization(nested, depth + 1),
+                _ => false,
+            },
+            _ => false,
+        })
+    }
+    transcript.iter().any(|item| {
+        matches!(
+            item.kind,
+            ItemKind::User | ItemKind::Context | ItemKind::Tool
+        ) && parts_need_normalization(&item.parts, 0)
+    })
+}
+
+#[cfg(test)]
 fn normalize_openai_images(
+    request: TurnRequest,
+    cancellation: Option<&agentkit_core::TurnCancellation>,
+) -> Result<TurnRequest, LoopError> {
+    normalize_openai_images_cached(
+        request,
+        cancellation,
+        &mut ImageNormalizationCache::default(),
+    )
+}
+
+fn normalize_openai_images_cached(
     mut request: TurnRequest,
     cancellation: Option<&agentkit_core::TurnCancellation>,
+    cache: &mut ImageNormalizationCache,
 ) -> Result<TurnRequest, LoopError> {
     for item in &mut request.transcript {
         check_image_cancellation(cancellation)?;
@@ -1285,7 +1400,7 @@ fn normalize_openai_images(
             item.kind,
             ItemKind::User | ItemKind::Context | ItemKind::Tool
         ) {
-            let result = normalize_openai_parts(&mut item.parts, cancellation, 0);
+            let result = normalize_openai_parts(&mut item.parts, cancellation, cache, 0);
             if item.metadata.get("kit.projected_tool_images") == Some(&Value::Bool(true)) {
                 result.map_err(tool_image_normalization_error)?;
             } else {
@@ -1299,6 +1414,7 @@ fn normalize_openai_images(
 fn normalize_openai_parts(
     parts: &mut [Part],
     cancellation: Option<&agentkit_core::TurnCancellation>,
+    cache: &mut ImageNormalizationCache,
     depth: usize,
 ) -> Result<(), LoopError> {
     if depth > MAX_TOOL_RESULT_DEPTH {
@@ -1310,21 +1426,42 @@ fn normalize_openai_parts(
             Part::Media(media) if media.modality == Modality::Image => {
                 let exceeds_wire_budget = serialized_image_bytes(&media.data, &media.mime_type)
                     .is_some_and(|bytes| bytes > MAX_FIELD_BYTES);
-                if let Some(source) = inline_image_bytes(&media.data, &media.mime_type)?
-                    && let Some(normalized) = normalize_image_bytes(
-                        source,
-                        &media.mime_type,
-                        exceeds_wire_budget,
-                        cancellation,
-                    )?
-                {
+                let Some(source) = prepare_inline_image(&media.data, &media.mime_type)? else {
+                    continue;
+                };
+                let key = ImageCacheKey {
+                    digest: source.digest(),
+                    raw_text: source.is_base64_text(),
+                    mime_type: media.mime_type.clone(),
+                    exceeds_wire_budget,
+                };
+                if let Some(cached) = cache.get(&key) {
+                    if let CachedNormalizedImage::Jpeg(bytes) = cached {
+                        media.mime_type = "image/jpeg".into();
+                        media.data = DataRef::InlineBytes(bytes.to_vec());
+                    }
+                    continue;
+                }
+                let decoded = source.decode()?;
+                if let Some(normalized) = normalize_image_bytes(
+                    decoded.as_ref(),
+                    &media.mime_type,
+                    exceeds_wire_budget,
+                    cancellation,
+                )? {
+                    cache.insert(
+                        key,
+                        CachedNormalizedImage::Jpeg(Arc::from(normalized.as_slice())),
+                    );
                     media.mime_type = "image/jpeg".into();
                     media.data = DataRef::InlineBytes(normalized);
+                } else {
+                    cache.insert(key, CachedNormalizedImage::Unchanged);
                 }
             }
             Part::ToolResult(result) => {
                 if let ToolOutput::Parts(parts) = &mut result.output {
-                    normalize_openai_parts(parts, cancellation, depth + 1)
+                    normalize_openai_parts(parts, cancellation, cache, depth + 1)
                         .map_err(tool_image_normalization_error)?;
                 }
             }
@@ -1355,7 +1492,7 @@ fn check_image_cancellation(
 }
 
 fn serialized_image_bytes(data: &DataRef, mime_type: &str) -> Option<usize> {
-    let prefix = format!("data:{mime_type};base64,").len();
+    let prefix = "data:".len() + mime_type.len() + ";base64,".len();
     match data {
         DataRef::InlineBytes(bytes) => Some(prefix + bytes.len().div_ceil(3) * 4),
         DataRef::InlineText(text) if text.starts_with("data:") => Some(text.len()),
@@ -1365,31 +1502,63 @@ fn serialized_image_bytes(data: &DataRef, mime_type: &str) -> Option<usize> {
     }
 }
 
-fn inline_image_bytes(data: &DataRef, mime_type: &str) -> Result<Option<Vec<u8>>, LoopError> {
+enum InlineImageSource<'a> {
+    Bytes(&'a [u8]),
+    Base64(&'a str),
+}
+
+impl<'a> InlineImageSource<'a> {
+    fn digest(&self) -> blake3::Hash {
+        match self {
+            Self::Bytes(bytes) => blake3::hash(bytes),
+            Self::Base64(text) => blake3::hash(text.as_bytes()),
+        }
+    }
+
+    fn is_base64_text(&self) -> bool {
+        matches!(self, Self::Base64(_))
+    }
+
+    fn decode(self) -> Result<std::borrow::Cow<'a, [u8]>, LoopError> {
+        match self {
+            Self::Bytes(bytes) => Ok(std::borrow::Cow::Borrowed(bytes)),
+            Self::Base64(text) => {
+                let bytes = BASE64
+                    .decode(text)
+                    .map_err(|_| protocol("Responses image is not valid base64"))?;
+                if bytes.len() > MAX_SOURCE_IMAGE_BYTES {
+                    return Err(protocol(IMAGE_SOURCE_BYTES_ERROR));
+                }
+                Ok(std::borrow::Cow::Owned(bytes))
+            }
+        }
+    }
+}
+
+fn prepare_inline_image<'a>(
+    data: &'a DataRef,
+    mime_type: &str,
+) -> Result<Option<InlineImageSource<'a>>, LoopError> {
     let text = match data {
         DataRef::InlineText(text) | DataRef::Uri(text) if text.starts_with("data:") => text
-            .strip_prefix(&format!("data:{mime_type};base64,"))
+            .strip_prefix("data:")
+            .and_then(|rest| rest.strip_prefix(mime_type))
+            .and_then(|rest| rest.strip_prefix(";base64,"))
             .ok_or_else(|| protocol("Responses image data URL is not canonical base64"))?,
-        DataRef::InlineText(text) => text,
+        DataRef::InlineText(text) => text.as_str(),
         DataRef::Uri(_) | DataRef::Handle(_) => return Ok(None),
         DataRef::InlineBytes(bytes) => {
             if bytes.len() > MAX_SOURCE_IMAGE_BYTES {
                 return Err(protocol(IMAGE_SOURCE_BYTES_ERROR));
             }
-            return Ok(Some(bytes.clone()));
+            return Ok(Some(InlineImageSource::Bytes(bytes.as_slice())));
         }
     };
     let max_base64_bytes = MAX_SOURCE_IMAGE_BYTES.div_ceil(3) * 4;
     if text.len() > max_base64_bytes {
         return Err(protocol(IMAGE_SOURCE_BYTES_ERROR));
     }
-    let bytes = BASE64
-        .decode(text)
-        .map_err(|_| protocol("Responses image is not valid base64"))?;
-    if bytes.len() > MAX_SOURCE_IMAGE_BYTES {
-        return Err(protocol(IMAGE_SOURCE_BYTES_ERROR));
-    }
-    Ok(Some(bytes))
+    Ok(Some(InlineImageSource::Base64(text)))
 }
 
 // The WebP codec allocates EXIF from declared chunk ranges. Check those ranges
@@ -1422,13 +1591,13 @@ fn validate_webp_ranges(bytes: &[u8]) -> Result<(), LoopError> {
 }
 
 fn normalize_image_bytes(
-    bytes: Vec<u8>,
+    bytes: &[u8],
     mime_type: &str,
     exceeds_wire_budget: bool,
     cancellation: Option<&agentkit_core::TurnCancellation>,
 ) -> Result<Option<Vec<u8>>, LoopError> {
     check_image_cancellation(cancellation)?;
-    let mut reader = ImageReader::new(Cursor::new(bytes.as_slice()));
+    let mut reader = ImageReader::new(Cursor::new(bytes));
     if let Some(format) = ImageFormat::from_mime_type(mime_type) {
         reader.set_format(format);
     } else {
@@ -1437,7 +1606,7 @@ fn normalize_image_bytes(
             .map_err(|_| protocol("Responses image format could not be detected"))?;
     }
     if reader.format() == Some(ImageFormat::WebP) {
-        validate_webp_ranges(&bytes)?;
+        validate_webp_ranges(bytes)?;
     }
     let mut limits = Limits::default();
     // Source axes are bounded by the pixel budget, not the output-axis limit.
@@ -1468,14 +1637,19 @@ fn normalize_image_bytes(
         DynamicImage::from_decoder(decoder).map_err(|_| protocol(IMAGE_DECODE_ERROR))?;
     image.apply_orientation(orientation);
     check_image_cancellation(cancellation)?;
-    let rgba = image.into_rgba8();
-    let rgb = RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
-        let pixel = rgba.get_pixel(x, y).0;
-        let alpha = u16::from(pixel[3]);
-        let flatten =
-            |channel: u8| ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8;
-        Rgb([flatten(pixel[0]), flatten(pixel[1]), flatten(pixel[2])])
-    });
+    let rgb = if image.color().has_alpha() {
+        let rgba = image.into_rgba8();
+        RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
+            let pixel = rgba.get_pixel(x, y).0;
+            let alpha = u16::from(pixel[3]);
+            let flatten = |channel: u8| {
+                ((u16::from(channel) * alpha + 255 * (255 - alpha) + 127) / 255) as u8
+            };
+            Rgb([flatten(pixel[0]), flatten(pixel[1]), flatten(pixel[2])])
+        })
+    } else {
+        image.into_rgb8()
+    };
     encode_image_to_budget(DynamicImage::ImageRgb8(rgb), cancellation).map(Some)
 }
 
@@ -2497,7 +2671,8 @@ mod tests {
                 .with_metadata(metadata.clone()),
         )];
 
-        normalize_openai_parts(&mut parts, None, 0).unwrap();
+        normalize_openai_parts(&mut parts, None, &mut ImageNormalizationCache::default(), 0)
+            .unwrap();
 
         let Part::Media(media) = &parts[0] else {
             panic!("expected normalized media");
@@ -2649,6 +2824,7 @@ mod tests {
             pending_hint: None,
             context_window: tests::context_window(None),
             authentication_binding: "unused".into(),
+            image_cache: ImageNormalizationCache::default(),
         };
         let mut request = image_tool_request();
         let Part::ToolResult(result) = &mut request.transcript[0].parts[0] else {
@@ -2686,7 +2862,12 @@ mod tests {
         )];
 
         assert!(matches!(
-            normalize_openai_parts(&mut parts, Some(&cancellation), 0),
+            normalize_openai_parts(
+                &mut parts,
+                Some(&cancellation),
+                &mut ImageNormalizationCache::default(),
+                0,
+            ),
             Err(LoopError::Cancelled)
         ));
     }
@@ -3029,6 +3210,70 @@ mod tests {
         assert!(catalog.known_models.contains("hidden"));
         assert!(catalog.known_models.contains("same-priority"));
         assert!(!catalog.known_models.contains("bad slug"));
+    }
+
+    #[test]
+    fn image_normalization_cache_reuses_and_bounds_entries() {
+        use agentkit_core::{Item, MetadataMap, SessionId, TurnId};
+
+        let mut image = RgbImage::new(MAX_IMAGE_DIMENSION + 16, 64);
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            *pixel = Rgb([(x % 251) as u8, (y % 251) as u8, 42]);
+        }
+        let mut png = Vec::new();
+        DynamicImage::ImageRgb8(image)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        let make_request = || TurnRequest {
+            session_id: SessionId::new("img-cache"),
+            turn_id: TurnId::new("turn-1"),
+            transcript: vec![Item::new(
+                ItemKind::User,
+                vec![Part::media(
+                    Modality::Image,
+                    "image/png",
+                    DataRef::InlineBytes(png.clone()),
+                )],
+            )],
+            available_tools: Vec::new(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut cache = ImageNormalizationCache::default();
+        let first = normalize_openai_images_cached(make_request(), None, &mut cache).unwrap();
+        assert_eq!(cache.entries.len(), 1);
+        assert!(cache.total_bytes > 0);
+        let second = normalize_openai_images_cached(make_request(), None, &mut cache).unwrap();
+        assert_eq!(first.transcript, second.transcript);
+        assert_eq!(cache.entries.len(), 1);
+
+        // Text-only transcripts bypass image normalization entirely.
+        let text_only = TurnRequest {
+            session_id: SessionId::new("text-only"),
+            turn_id: TurnId::new("turn-1"),
+            transcript: vec![Item::text(ItemKind::User, "hello")],
+            available_tools: Vec::new(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        assert!(!transcript_needs_image_normalization(&text_only.transcript));
+        assert!(transcript_needs_image_normalization(
+            &make_request().transcript
+        ));
+
+        // Eviction respects MAX_IMAGE_CACHE_ENTRIES.
+        for idx in 0..(MAX_IMAGE_CACHE_ENTRIES + 4) {
+            cache.insert(
+                ImageCacheKey {
+                    digest: blake3::hash(&idx.to_le_bytes()),
+                    raw_text: false,
+                    mime_type: "image/png".into(),
+                    exceeds_wire_budget: false,
+                },
+                CachedNormalizedImage::Unchanged,
+            );
+        }
+        assert_eq!(cache.entries.len(), MAX_IMAGE_CACHE_ENTRIES);
     }
 }
 
