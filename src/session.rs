@@ -773,13 +773,13 @@ pub(crate) fn delete(root: &Path, session_id: &str) -> Result<(), String> {
     validate_id(session_id)?;
     let directory = default_directory()?;
     let root = resolve_delete_workspace_in(root, &directory, session_id)?;
-    delete_in(&root, &directory, session_id)
+    delete_in_with_cleanup(&root, &directory, session_id, true)
 }
 
 /// Deletes only from the known workspace of an owned session. Unlike ID-only
 /// discovery, a missing session must never redirect deletion to another root.
 pub(crate) fn delete_workspace(root: &Path, session_id: &str) -> Result<(), String> {
-    delete_in(root, &default_directory()?, session_id)
+    delete_in_with_cleanup(root, &default_directory()?, session_id, true)
 }
 
 // ID-only protocol requests must not silently select the connection's cwd when
@@ -874,7 +874,17 @@ fn has_orphaned_creation_marker(scoped: &Path) -> Result<bool, String> {
         && !strict.try_exists(scoped).map_err(|e| e.to_string())?)
 }
 
+#[cfg(test)]
 pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Result<(), String> {
+    delete_in_with_cleanup(root, directory, session_id, false)
+}
+
+fn delete_in_with_cleanup(
+    root: &Path,
+    directory: &Path,
+    session_id: &str,
+    cleanup_session_dirs: bool,
+) -> Result<(), String> {
     validate_id(session_id)?;
     let root = canonical_workspace(root);
     let scoped = transcript_path(&workspace_storage_directory(directory, &root), session_id);
@@ -932,6 +942,15 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
             &unique[0].with_extension("creating"),
         )
     };
+    let cleanup_auxiliary_dirs = |filesystem: &Fs| {
+        if cleanup_session_dirs
+            && !session_id_exists_in_any_workspace(filesystem, directory, session_id)
+        {
+            crate::artifacts::remove_session(&root, session_id);
+            crate::managed_files::FileStore::new(&root).remove_session(session_id);
+            crate::fatal::remove_session(session_id);
+        }
+    };
     let Some(authority) = select_authority_with(
         filesystem,
         directory,
@@ -945,7 +964,9 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         // Recovery above drained queued transcript operations. Recheck under
         // the scoped writer lease before completing a marker-only deletion.
         if has_orphaned_creation_marker(&unique[0])? {
-            return finish_deletion();
+            finish_deletion()?;
+            cleanup_auxiliary_dirs(filesystem);
+            return Ok(());
         }
         return Err(format!(
             "session {session_id:?} does not exist in {}",
@@ -1025,7 +1046,51 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         &fork_cursor_store_path(&scoped_dir, session_id),
     );
     remove_disposable_index(directory, &global_bindings_index_path(directory));
-    finish_deletion()
+    finish_deletion()?;
+    cleanup_auxiliary_dirs(filesystem);
+    Ok(())
+}
+
+/// Conservatively reports whether `session_id` still exists under any workspace
+/// in `directory`, failing closed (`true`) on I/O errors so shared global
+/// auxiliary directories are never deleted while another workspace owns the ID.
+fn session_id_exists_in_any_workspace(filesystem: &Fs, directory: &Path, session_id: &str) -> bool {
+    let strict = fs::global();
+    let global = transcript_path(directory, session_id);
+    if filesystem.try_exists(&global).unwrap_or(true)
+        || strict.try_exists(&global).unwrap_or(true)
+        || strict
+            .try_exists(global.with_extension("creating"))
+            .unwrap_or(true)
+    {
+        return true;
+    }
+    let entries = match filesystem.read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return true;
+        };
+        let Ok(file_type) = entry.file_type() else {
+            return true;
+        };
+        if !file_type.is_dir() || !entry.file_name().to_string_lossy().starts_with("w-") {
+            continue;
+        }
+        let candidate = transcript_path(&entry.path(), session_id);
+        if filesystem.try_exists(&candidate).unwrap_or(true)
+            || strict.try_exists(&candidate).unwrap_or(true)
+            || strict
+                .try_exists(candidate.with_extension("creating"))
+                .unwrap_or(true)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn finish_delete_recovery(filesystem: &Fs) -> Result<(), String> {
@@ -6946,6 +7011,56 @@ mod tests {
         );
         assert!(global.exists());
         assert_eq!(load(temp.path(), "collision").unwrap(), before);
+    }
+
+    #[test]
+    fn session_id_exists_in_any_workspace_tracks_shared_ids_across_workspaces() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = session_directory(temp.path());
+        let workspace_a = temp.path().join("workspace-a");
+        let workspace_b = temp.path().join("workspace-b");
+        fs::create_dir_all(&workspace_a).unwrap();
+        fs::create_dir_all(&workspace_b).unwrap();
+        let filesystem = fs::best_effort_global();
+
+        assert!(!session_id_exists_in_any_workspace(
+            filesystem, &directory, "shared"
+        ));
+        drop(
+            open_in(
+                &workspace_a,
+                &directory,
+                "shared",
+                false,
+                false,
+                vec![Item::text(ItemKind::User, "from a")],
+            )
+            .unwrap(),
+        );
+        drop(
+            open_in(
+                &workspace_b,
+                &directory,
+                "shared",
+                false,
+                false,
+                vec![Item::text(ItemKind::User, "from b")],
+            )
+            .unwrap(),
+        );
+        assert!(session_id_exists_in_any_workspace(
+            filesystem, &directory, "shared"
+        ));
+
+        delete_in(&workspace_a, &directory, "shared").unwrap();
+        assert!(session_id_exists_in_any_workspace(
+            filesystem, &directory, "shared"
+        ));
+
+        delete_in(&workspace_b, &directory, "shared").unwrap();
+        assert!(!session_id_exists_in_any_workspace(
+            filesystem, &directory, "shared"
+        ));
     }
 
     fn item_text(item: &Item) -> &str {

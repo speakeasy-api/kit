@@ -289,15 +289,21 @@ pub(crate) fn deletion_text(request: &ToolRequest, path: &Path) -> Option<String
     (text.len() <= MAX_DIFF_TEXT).then_some(text)
 }
 
+/// Returns whether `diff` could publish an update for `request` given `old_len`.
+/// Callers can use this to avoid cloning large or unobserved files purely for diffing.
+pub(crate) fn wants_diff(request: &ToolRequest, old_len: usize) -> bool {
+    old_len <= MAX_DIFF_TEXT
+        && subscribers(&request.session_id.0) > 0
+        && request.session_id.0.len() <= MAX_ID
+        && request.call_id.0.len() <= MAX_ID
+        && request.call_id.0.contains(":compose:")
+}
+
 /// Publish only committed file changes. None denotes an absent file, not empty
 /// text. The patch contains both wire shapes; each protocol's typed decoder
 /// retains only its own fields. No renderable v2 git patch is synthesized.
 pub(crate) fn diff(request: &ToolRequest, path: &Path, old: Option<&str>, new: Option<&str>) {
-    if subscribers(&request.session_id.0) == 0
-        || request.session_id.0.len() > MAX_ID
-        || request.call_id.0.len() > MAX_ID
-        || !request.call_id.0.contains(":compose:")
-    {
+    if !wants_diff(request, old.map_or(0, str::len)) {
         return;
     }
     let Some(content) = diff_content(path, old, new) else {

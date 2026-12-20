@@ -691,3 +691,36 @@ fn collect_selected_files_preserves_plain_results_and_cancels_on_file_marker() {
     let error = collect_selected_files(&malformed_file, Some(&cancellation)).unwrap_err();
     assert_eq!(error, "managed file operation cancelled");
 }
+
+#[test]
+fn remove_session_reclaims_snapshots_and_exports_and_skips_symlinks() {
+    let f = Fixture::new();
+    let png = disk::read(f.source("src.png", ImageFormat::Png, 4, 4)).unwrap();
+    let exported = f
+        .store
+        .import_bytes("sess-a", "gen.png", &png, None)
+        .unwrap();
+    let keep = f
+        .store
+        .import_bytes("sess-b", "keep.png", &png, None)
+        .unwrap();
+    assert!(f.store.session_directory("sess-a").exists());
+    assert!(PathBuf::from(exported.path.as_deref().unwrap()).exists());
+
+    f.store.remove_session("sess-a");
+
+    assert!(!f.store.session_directory("sess-a").exists());
+    assert!(f.store.resolve("sess-b", &keep).is_ok());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let outside = tempfile::tempdir().unwrap();
+        disk::write(outside.path().join("keep.txt"), b"important").unwrap();
+        let linked_dir = f.store.session_directory("sess-link");
+        symlink(outside.path(), &linked_dir).unwrap();
+        f.store.remove_session("sess-link");
+        assert!(outside.path().join("keep.txt").exists());
+    }
+}

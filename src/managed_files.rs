@@ -101,6 +101,22 @@ impl FileStore {
             .join(blake3::hash(session.as_bytes()).to_hex().as_str())
     }
 
+    /// Best-effort cleanup of a deleted session's managed image snapshots and
+    /// generated exports.
+    pub(crate) fn remove_session(&self, session: &str) {
+        let is_real_dir = |path: &Path| {
+            std::fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_dir())
+        };
+        if !is_real_dir(&self.base) {
+            return;
+        }
+        let dir = self.session_directory(session);
+        if is_real_dir(&dir) {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     pub(crate) fn import(
         &self,
         session: &str,
