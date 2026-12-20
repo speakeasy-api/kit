@@ -518,7 +518,7 @@ pub(super) fn providers(
         preparations,
         http_client,
         machine_slots: Sessions::default(),
-        refreshes: Mutex::default(),
+        refreshes: Arc::default(),
         retirements: Arc::default(),
         retry_after: Mutex::default(),
         known_oauth_bindings: Mutex::default(),
@@ -566,6 +566,28 @@ async fn register_confidential(
 type Retirement = Shared<BoxFuture<'static, Result<(), HookError>>>;
 type Retirements = Mutex<HashMap<(String, String), Retirement>>;
 
+struct RefreshSlot {
+    task: Arc<RefreshTask>,
+    _cleanup: AbortOnDropHandle<()>,
+}
+type Refreshes = Mutex<HashMap<String, RefreshSlot>>;
+
+const RETRY_AFTER_PRUNE_MIN: usize = 64;
+
+struct RetryAfterRegistry {
+    entries: HashMap<String, tokio::time::Instant>,
+    next_prune_len: usize,
+}
+
+impl Default for RetryAfterRegistry {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_prune_len: RETRY_AFTER_PRUNE_MIN,
+        }
+    }
+}
+
 struct HookOAuth {
     storage: CredentialStorage,
     owners: super::RegistrationOwners,
@@ -573,10 +595,10 @@ struct HookOAuth {
     http_client: Option<reqwest::Client>,
     machine_slots: Sessions,
     retirements: Arc<Retirements>,
-    retry_after: Mutex<HashMap<String, tokio::time::Instant>>,
+    retry_after: Mutex<RetryAfterRegistry>,
     // One SDK owner per binding for the lifetime of the host provider. The
     // exchange gate serializes replacement, including across providers.
-    refreshes: Mutex<HashMap<String, Arc<RefreshTask>>>,
+    refreshes: Arc<Refreshes>,
     // Once a grant or challenge was observed, a failed read cannot opt a hook
     // back into anonymous delivery. Never hold this lock over storage or I/O.
     known_oauth_bindings: Mutex<HashSet<String>>,
@@ -622,12 +644,13 @@ impl HookOAuth {
     fn check_retry(&self, key: &str) -> Result<(), HookError> {
         let mut retries = self.retry_after.lock().map_err(|_| provider_failed())?;
         if retries
+            .entries
             .get(key)
             .is_some_and(|until| *until > tokio::time::Instant::now())
         {
             return Err(provider_failed());
         }
-        retries.remove(key);
+        retries.entries.remove(key);
         Ok(())
     }
 
@@ -647,8 +670,17 @@ impl HookOAuth {
                 if let Some(until) = now.checked_add(delay)
                     && let Ok(mut retries) = self.retry_after.lock()
                 {
-                    retries.retain(|_, existing| *existing > now);
-                    retries.insert(key.to_owned(), until);
+                    // Amortize expiry sweeps by doubling the threshold when
+                    // live entries remain, avoiding O(N^2) work under bursts.
+                    if retries.entries.len() >= retries.next_prune_len {
+                        retries.entries.retain(|_, existing| *existing > now);
+                        retries.next_prune_len = retries
+                            .entries
+                            .len()
+                            .saturating_mul(2)
+                            .max(RETRY_AFTER_PRUNE_MIN);
+                    }
+                    retries.entries.insert(key.to_owned(), until);
                 }
             }
         }
@@ -742,20 +774,41 @@ impl HookOAuth {
                     },
                 ));
                 let authority_key = store.authority.identity();
+                let refreshes_weak = Arc::downgrade(&self.refreshes);
+                let cleanup_key = authority_key.to_owned();
+                let cleanup_task = Arc::clone(&task);
+                // Tied to provider ownership via `AbortOnDropHandle` inside the
+                // slot: provider drop cancels in-flight work, while a cancelled
+                // delivery waiter still clears the entry once publication ends.
+                let cleanup = AbortOnDropHandle::new(tokio::spawn(async move {
+                    let _ = cleanup_task.wait().await;
+                    if let Some(refreshes) = refreshes_weak.upgrade() {
+                        let removed = refreshes.lock().ok().and_then(|mut map| {
+                            map.get(&cleanup_key)
+                                .is_some_and(|slot| Arc::ptr_eq(&slot.task, &cleanup_task))
+                                .then(|| map.remove(&cleanup_key))
+                                .flatten()
+                        });
+                        drop(removed);
+                    }
+                }));
                 let previous = self
                     .refreshes
                     .lock()
                     .map_err(|_| provider_failed())?
-                    .insert(authority_key.to_owned(), task.clone());
+                    .insert(
+                        authority_key.to_owned(),
+                        RefreshSlot {
+                            task: Arc::clone(&task),
+                            _cleanup: cleanup,
+                        },
+                    );
                 drop(previous);
                 let wait_result = task.wait().await;
-                // Only clear once the task has finished; if this future is
-                // cancelled mid-flight, `refreshes` keeps the task alive
-                // through publication. Drop any removed Arc outside the lock.
                 let finished = self.refreshes.lock().ok().and_then(|mut refreshes| {
                     refreshes
                         .get(authority_key)
-                        .is_some_and(|current| Arc::ptr_eq(current, &task))
+                        .is_some_and(|slot| Arc::ptr_eq(&slot.task, &task))
                         .then(|| refreshes.remove(authority_key))
                         .flatten()
                 });

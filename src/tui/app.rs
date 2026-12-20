@@ -822,7 +822,6 @@ pub(super) const MAX_REWRAP_CACHED_BYTES: usize = 512 * 1024;
 /// multi-week sessions retain bounded memory without losing scrollback.
 pub(super) const MAX_CACHED_TRANSCRIPT_ROWS: usize = 4_096;
 pub(super) const CACHED_TRANSCRIPT_ROWS_TARGET: usize = 3_072;
-pub(super) const TRANSCRIPT_EVICT_MARGIN_BLOCKS: usize = 64;
 
 pub(super) struct CachedTranscriptBlock {
     pub revision: u64,
@@ -1076,6 +1075,7 @@ pub struct App {
     pub(super) transcript_prefixes: Vec<usize>,
     pub(super) transcript_cache_width: usize,
     pub(super) cached_transcript_rows: usize,
+    pub(super) resident_transcript_blocks: BTreeSet<usize>,
     pub(super) rewrap_cached_lines: usize,
     pub(super) rewrap_cached_bytes: usize,
     retained_image_source_bytes: usize,
@@ -1391,6 +1391,7 @@ impl App {
             transcript_prefixes: vec![0],
             transcript_cache_width: 0,
             cached_transcript_rows: 0,
+            resident_transcript_blocks: BTreeSet::new(),
             rewrap_cached_lines: 0,
             rewrap_cached_bytes: 0,
             retained_image_source_bytes: 0,
@@ -1605,6 +1606,8 @@ impl App {
     /// Aligns cache bookkeeping for tests and other direct transcript setup.
     pub(super) fn sync_transcript_cache(&mut self) {
         if self.transcript_cache.len() > self.blocks.len() {
+            self.resident_transcript_blocks
+                .retain(|&index| index < self.blocks.len());
             for cached in self.transcript_cache.drain(self.blocks.len()..).flatten() {
                 self.cached_transcript_rows = self
                     .cached_transcript_rows
@@ -2901,11 +2904,17 @@ impl App {
     }
 
     pub(super) fn evict_transcript_cache(&mut self) {
-        for cached in self.transcript_cache.iter_mut().flatten() {
-            let (freed_rows, freed_rewrap_lines, freed_rewrap_bytes) = cached.evict();
-            self.cached_transcript_rows = self.cached_transcript_rows.saturating_sub(freed_rows);
-            self.rewrap_cached_lines = self.rewrap_cached_lines.saturating_sub(freed_rewrap_lines);
-            self.rewrap_cached_bytes = self.rewrap_cached_bytes.saturating_sub(freed_rewrap_bytes);
+        let resident = std::mem::take(&mut self.resident_transcript_blocks);
+        for index in resident {
+            if let Some(Some(cached)) = self.transcript_cache.get_mut(index) {
+                let (freed_rows, freed_rewrap_lines, freed_rewrap_bytes) = cached.evict();
+                self.cached_transcript_rows =
+                    self.cached_transcript_rows.saturating_sub(freed_rows);
+                self.rewrap_cached_lines =
+                    self.rewrap_cached_lines.saturating_sub(freed_rewrap_lines);
+                self.rewrap_cached_bytes =
+                    self.rewrap_cached_bytes.saturating_sub(freed_rewrap_bytes);
+            }
         }
     }
 
@@ -3476,6 +3485,7 @@ impl App {
         self.transcript_prefixes.push(0);
         self.transcript_cache_width = 0;
         self.cached_transcript_rows = 0;
+        self.resident_transcript_blocks.clear();
         self.rewrap_cached_lines = 0;
         self.rewrap_cached_bytes = 0;
         self.retained_image_source_bytes = 0;

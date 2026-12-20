@@ -1808,38 +1808,61 @@ fn evict_distant_transcript_cache(app: &mut App) {
     let Some((vis_start, vis_end)) = visible_block_range(app) else {
         return;
     };
-    let keep_start = vis_start.saturating_sub(crate::tui::app::TRANSCRIPT_EVICT_MARGIN_BLOCKS);
-    let keep_end = (vis_end + crate::tui::app::TRANSCRIPT_EVICT_MARGIN_BLOCKS).min(len - 1);
     let sel_range = selection_block_range(app);
     let tail_block = len - 1;
     let target = crate::tui::app::CACHED_TRANSCRIPT_ROWS_TARGET;
+    let is_pinned = |index: usize| {
+        index == tail_block
+            || (index >= vis_start && index <= vis_end)
+            || sel_range.is_some_and(|(s, e)| index >= s && index <= e)
+    };
 
-    let mut try_evict = |index: usize| -> bool {
-        if app.cached_transcript_rows <= target {
-            return true;
-        }
-        if index == tail_block || sel_range.is_some_and(|(s, e)| index >= s && index <= e) {
-            return false;
-        }
-        if let Some(cached) = app.transcript_cache[index].as_mut()
+    // Only walk resident (non-evicted) block indices, evicting furthest from
+    // the visible viewport first until the row target is met or only pinned
+    // blocks remain resident.
+    let below: Vec<usize> = app
+        .resident_transcript_blocks
+        .range(..vis_start)
+        .copied()
+        .filter(|&index| !is_pinned(index))
+        .collect();
+    let mut above: Vec<usize> = app
+        .resident_transcript_blocks
+        .range(vis_end.saturating_add(1)..)
+        .copied()
+        .filter(|&index| !is_pinned(index))
+        .collect();
+    let mut below_idx = 0;
+
+    while app.cached_transcript_rows > target {
+        let next = match (below.get(below_idx).copied(), above.last().copied()) {
+            (Some(lo), Some(hi)) => {
+                if vis_start.saturating_sub(lo) >= hi.saturating_sub(vis_end) {
+                    below_idx += 1;
+                    lo
+                } else {
+                    above.pop();
+                    hi
+                }
+            }
+            (Some(lo), None) => {
+                below_idx += 1;
+                lo
+            }
+            (None, Some(hi)) => {
+                above.pop();
+                hi
+            }
+            (None, None) => break,
+        };
+        app.resident_transcript_blocks.remove(&next);
+        if let Some(cached) = app.transcript_cache[next].as_mut()
             && !cached.evicted
         {
             let (freed_rows, freed_rewrap_lines, freed_rewrap_bytes) = cached.evict();
             app.cached_transcript_rows = app.cached_transcript_rows.saturating_sub(freed_rows);
             app.rewrap_cached_lines = app.rewrap_cached_lines.saturating_sub(freed_rewrap_lines);
             app.rewrap_cached_bytes = app.rewrap_cached_bytes.saturating_sub(freed_rewrap_bytes);
-        }
-        app.cached_transcript_rows <= target
-    };
-
-    for index in 0..keep_start {
-        if try_evict(index) {
-            return;
-        }
-    }
-    for index in (keep_end + 1..len).rev() {
-        if try_evict(index) {
-            return;
         }
     }
 }
@@ -1851,14 +1874,18 @@ fn refresh_transcript_cache_with_images(app: &mut App, images: &mut ImageRuntime
     // Otherwise a large append or replacement can move follow-bottom to cards
     // outside the old viewport and leave them stale for a frame.
     let refreshed = refresh_transcript_cache_pass(app, images, width, None);
+    refresh_transcript_cache_pass(app, images, width, Some(&refreshed));
+    // Materialize evicted blocks against the final post-animation prefixes so
+    // an animated timer wrap cannot shift an evicted block into view unrendered.
     if let Some((vis_start, vis_end)) = visible_block_range(app) {
-        let len = app.blocks.len();
-        mark_evicted_in_range(app, vis_start.saturating_sub(8), (vis_end + 8).min(len - 1));
+        mark_evicted_in_range(app, vis_start, vis_end);
     }
     if let Some((sel_start, sel_end)) = selection_block_range(app) {
         mark_evicted_in_range(app, sel_start, sel_end);
     }
-    refresh_transcript_cache_pass(app, images, width, Some(&refreshed));
+    if !app.transcript_dirty.is_empty() {
+        refresh_transcript_cache_pass(app, images, width, None);
+    }
     evict_distant_transcript_cache(app);
 }
 
@@ -1943,6 +1970,9 @@ fn refresh_transcript_cache_pass(
             continue;
         }
         let missing = app.transcript_cache[block_index].is_none();
+        let was_evicted = app.transcript_cache[block_index]
+            .as_ref()
+            .is_some_and(|cached| cached.evicted);
         let old_count = app.transcript_cache[block_index]
             .as_ref()
             .map_or(0, |cached| cached.row_count);
@@ -1957,7 +1987,7 @@ fn refresh_transcript_cache_pass(
             },
             _ => None,
         };
-        let cached = if let Some(text) = text {
+        let mut cached = if let Some(text) = text {
             let taken = app.transcript_cache[block_index].take();
             let can_rewrap = width_changed
                 && width > 0
@@ -2068,10 +2098,29 @@ fn refresh_transcript_cache_pass(
             last_changed_count = block_index;
             layout_changed |= !missing;
         }
+        let next_cached_rows = app
+            .cached_transcript_rows
+            .saturating_sub(old_materialized_rows)
+            + cached.rows.len();
+        // On terminal resize, measure updated height metadata for already-evicted
+        // or over-budget blocks without retaining their rendered rows in memory;
+        // visible blocks are materialized after final prefixes are computed.
+        if width_changed
+            && (was_evicted || next_cached_rows > crate::tui::app::MAX_CACHED_TRANSCRIPT_ROWS)
+        {
+            let (_, freed_rewrap_lines, freed_rewrap_bytes) = cached.evict();
+            app.rewrap_cached_lines = app.rewrap_cached_lines.saturating_sub(freed_rewrap_lines);
+            app.rewrap_cached_bytes = app.rewrap_cached_bytes.saturating_sub(freed_rewrap_bytes);
+        }
         app.cached_transcript_rows = app
             .cached_transcript_rows
             .saturating_sub(old_materialized_rows)
             + cached.rows.len();
+        if cached.evicted {
+            app.resident_transcript_blocks.remove(&block_index);
+        } else {
+            app.resident_transcript_blocks.insert(block_index);
+        }
         app.transcript_cache[block_index] = Some(cached);
         if refreshed_content.is_none() {
             refreshed.push(block_index);
@@ -9249,6 +9298,62 @@ mod tests {
                 child.app.transcript_cache[0]
                     .as_ref()
                     .is_some_and(|cached| cached.evicted && cached.row_count > 0)
+            );
+        }
+
+        #[test]
+        fn tall_blocks_and_resize_stay_within_row_budget_and_materialize_post_animation() {
+            use crate::tui::app::MAX_CACHED_TRANSCRIPT_ROWS;
+            let mut app = app();
+            app.viewport = 40;
+            app.follow = true;
+            // 100 blocks of 70 rows each (7,000 rows) would overflow any fixed
+            // 64-block margin; row-budgeted eviction must still cap cached rows.
+            for index in 0..100 {
+                let mut text = String::new();
+                for line in 0..70 {
+                    text.push_str(&format!(
+                        "tall-{index:03} line-{line:02} with enough prose to wrap when narrowed\n"
+                    ));
+                }
+                app.apply(Update::AgentMessage {
+                    id: format!("tall-{index}"),
+                    text,
+                    append: false,
+                });
+            }
+            let mut images = ImageRuntime::disabled();
+            refresh_transcript_cache_with_images(&mut app, &mut images, 100);
+            assert!(
+                app.cached_transcript_rows <= MAX_CACHED_TRANSCRIPT_ROWS,
+                "tall blocks must stay within row budget (got {})",
+                app.cached_transcript_rows
+            );
+            assert!(
+                app.transcript_cache[0]
+                    .as_ref()
+                    .is_some_and(|cached| cached.evicted && cached.row_count > 0)
+            );
+
+            // Narrowing the terminal updates offscreen heights without retaining
+            // evicted scrollback rows while materializing the visible viewport.
+            refresh_transcript_cache_with_images(&mut app, &mut images, 32);
+            assert!(
+                app.cached_transcript_rows <= MAX_CACHED_TRANSCRIPT_ROWS,
+                "resize must not retain offscreen rebuilt rows (got {})",
+                app.cached_transcript_rows
+            );
+            assert!(
+                app.transcript_cache[0]
+                    .as_ref()
+                    .is_some_and(|cached| cached.evicted && cached.row_count > 70),
+                "narrowed offscreen block must update row_count while remaining evicted"
+            );
+            assert!(
+                app.transcript_cache[99]
+                    .as_ref()
+                    .is_some_and(|cached| !cached.evicted && !cached.rows.is_empty()),
+                "visible tail block must stay materialized after resize"
             );
         }
     }

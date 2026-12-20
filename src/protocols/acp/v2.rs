@@ -3391,6 +3391,9 @@ impl SessionCursorTracker {
                 ))
         });
         let dirty = store.entries.len() != before_len;
+        if dirty && store.entries.capacity() > store.entries.len().saturating_mul(2).max(16) {
+            store.entries.shrink_to_fit();
+        }
 
         let mut tracker = Self {
             root,
@@ -3519,8 +3522,12 @@ impl SessionCursorTracker {
     }
 
     fn rebuild_entry_index(&mut self) {
-        self.entry_index.clear();
-        self.entry_index.reserve(self.store.entries.len());
+        if self.entry_index.capacity() > self.store.entries.len().saturating_mul(2).max(16) {
+            self.entry_index = HashMap::with_capacity(self.store.entries.len());
+        } else {
+            self.entry_index.clear();
+            self.entry_index.reserve(self.store.entries.len());
+        }
         for (idx, entry) in self.store.entries.iter().enumerate() {
             self.entry_index
                 .entry((
@@ -3657,6 +3664,9 @@ impl SessionCursorTracker {
             keep
         });
         if self.store.entries.len() != before_len {
+            if self.store.entries.capacity() > self.store.entries.len().saturating_mul(2).max(16) {
+                self.store.entries.shrink_to_fit();
+            }
             self.rebuild_entry_index();
         }
 
@@ -3664,6 +3674,9 @@ impl SessionCursorTracker {
         if !revoked_ids.is_empty() {
             for cursor_id in &revoked_ids {
                 self.announced.remove(cursor_id);
+            }
+            if self.announced.capacity() > self.announced.len().saturating_mul(2).max(16) {
+                self.announced.shrink_to_fit();
             }
             let mut revoked_for_attachment = Vec::new();
             self.active_order.retain(|id| {
@@ -11248,30 +11261,79 @@ for line in sys.stdin:
             "pruned revoked cursor ID must stay rejected"
         );
 
-        // Legacy persisted store containing `forkable: false` tombstones is pruned on open.
+        // Legacy persisted store containing many `forkable: false` tombstones
+        // (including one matching a retained occurrence) is pruned and shrunk on open.
+        let original_active_ids: Vec<String> = tracker
+            .store
+            .entries
+            .iter()
+            .map(|entry| entry.cursor_id.clone())
+            .collect();
         let mut legacy_store = tracker.store.clone();
         legacy_store.session_id = session_id.to_string();
+        let active_sample = tracker.store.entries[0].clone();
         legacy_store.entries.push(crate::session::IssuedForkCursor {
-            cursor_id: "cur-legacy-tombstone".into(),
-            kind: crate::session::ForkCursorKind::BeforeUserMessage,
-            entity_id: "u-old".into(),
-            occurrence_digest: "deadbeef".into(),
+            cursor_id: "cur-legacy-revoked-matching".into(),
+            kind: active_sample.kind,
+            entity_id: active_sample.entity_id,
+            occurrence_digest: active_sample.occurrence_digest,
             forkable: false,
         });
+        for i in 0..200 {
+            legacy_store.entries.push(crate::session::IssuedForkCursor {
+                cursor_id: format!("cur-legacy-tombstone-{i}"),
+                kind: crate::session::ForkCursorKind::BeforeUserMessage,
+                entity_id: format!("u-old-{i}"),
+                occurrence_digest: format!("deadbeef-{i}"),
+                forkable: false,
+            });
+        }
+        let legacy_capacity = legacy_store.entries.capacity();
         crate::session::save_fork_cursors(root.path(), &legacy_store);
         let replayed = transcript_replay(&session_id, &final_transcript);
-        let (reopened, _) = SessionCursorTracker::open(
+        let (mut reopened, _) = SessionCursorTracker::open(
             Some(root.path().to_path_buf()),
             &session_id,
             None,
             &final_transcript,
             &replayed,
         );
-        assert_eq!(reopened.store.entries.len(), 2);
+        let reopened_ids: Vec<String> = reopened
+            .store
+            .entries
+            .iter()
+            .map(|entry| entry.cursor_id.clone())
+            .collect();
+        assert_eq!(
+            reopened_ids, original_active_ids,
+            "original active cursor IDs must survive reopening from persisted store"
+        );
         assert_eq!(reopened.entry_index.len(), 2);
+        assert!(
+            reopened.store.entries.capacity() < legacy_capacity,
+            "pruning legacy tombstones must shrink backing Vec capacity"
+        );
         assert!(
             reopened.dirty,
             "pruning legacy tombstones on open should mark store dirty"
         );
+        let (flush_root, flushed_store) = reopened
+            .take_dirty_snapshot()
+            .expect("expected dirty snapshot after pruning");
+        crate::session::save_fork_cursors(&flush_root, &flushed_store);
+        let reloaded =
+            crate::session::load_fork_cursors(root.path(), &session_id.to_string(), None);
+        assert_eq!(
+            reloaded
+                .entries
+                .iter()
+                .map(|entry| entry.cursor_id.as_str())
+                .collect::<Vec<_>>(),
+            original_active_ids
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+        );
+        let _ = crate::session::delete_workspace(root.path(), &session_id.to_string());
     }
 }

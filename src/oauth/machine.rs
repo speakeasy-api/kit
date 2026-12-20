@@ -1,5 +1,10 @@
 //! Short-lived machine credentials. Only interactive grants enter durable storage.
-use std::{collections::HashMap, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
 
 use tokio::sync::{Mutex, OwnedMutexGuard};
 use tracing::instrument::WithSubscriber;
@@ -110,30 +115,95 @@ pub(crate) async fn resolve_secret_ref(reference: &str) -> Result<Zeroizing<Stri
 /// For adapters that don't already own a transport session gate. Only the
 /// binding's lock spans discovery and exchange, never the registry lock.
 #[derive(Default)]
-pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Mutex<Session>>>>);
+pub(crate) struct Sessions(Mutex<SessionsRegistry>);
 
-const SESSION_PRUNE_THRESHOLD: usize = 64;
+const SESSION_PRUNE_MIN: usize = 64;
+const PREFERRED_METHOD_CAPACITY: usize = 256;
+
+struct SessionsRegistry {
+    slots: HashMap<String, Arc<Mutex<Session>>>,
+    next_prune_len: usize,
+    /// Retains learned auth methods for pruned bindings under a bounded cap so
+    /// expiring a token does not force a rejected Basic fallback on reconnect.
+    preferred_methods: HashMap<String, &'static str>,
+    preferred_order: VecDeque<String>,
+}
+
+impl Default for SessionsRegistry {
+    fn default() -> Self {
+        Self {
+            slots: HashMap::new(),
+            next_prune_len: SESSION_PRUNE_MIN,
+            preferred_methods: HashMap::new(),
+            preferred_order: VecDeque::new(),
+        }
+    }
+}
+
+impl SessionsRegistry {
+    fn remember_method(&mut self, key: String, method: &'static str) {
+        if let Some(existing) = self.preferred_methods.get_mut(&key) {
+            *existing = method;
+            return;
+        }
+        while self.preferred_methods.len() >= PREFERRED_METHOD_CAPACITY {
+            let Some(oldest) = self.preferred_order.pop_front() else {
+                break;
+            };
+            self.preferred_methods.remove(&oldest);
+        }
+        self.preferred_order.push_back(key.clone());
+        self.preferred_methods.insert(key, method);
+    }
+}
 
 impl Sessions {
     pub(crate) async fn lock(&self, key: &str) -> OwnedMutexGuard<Session> {
         let (slot, pruned) = {
-            let mut map = self.0.lock().await;
+            let mut registry = self.0.lock().await;
             let mut pruned = Vec::new();
-            if map.len() >= SESSION_PRUNE_THRESHOLD {
+            // Amortize expiry sweeps by doubling `next_prune_len` when active
+            // slots remain, avoiding O(N) scans under the shared lock.
+            if registry.slots.len() >= registry.next_prune_len {
                 let current_time = now();
-                map.retain(|existing_key, slot| {
-                    let drop_slot = existing_key != key
-                        && Arc::strong_count(slot) == 1
-                        && slot
-                            .try_lock()
-                            .is_ok_and(|session| session.is_expired_at(current_time));
-                    if drop_slot {
-                        pruned.push(Arc::clone(slot));
+                let mut remembered = Vec::new();
+                registry.slots.retain(|existing_key, slot| {
+                    let Some(guard) = (existing_key != key && Arc::strong_count(slot) == 1)
+                        .then(|| slot.try_lock().ok())
+                        .flatten()
+                    else {
+                        return true;
+                    };
+                    if !guard.is_expired_at(current_time) {
+                        return true;
                     }
-                    !drop_slot
+                    if let Some(method) = guard.preferred_method {
+                        remembered.push((existing_key.clone(), method));
+                    }
+                    drop(guard);
+                    pruned.push(Arc::clone(slot));
+                    false
                 });
+                for (existing_key, method) in remembered {
+                    registry.remember_method(existing_key, method);
+                }
+                registry.next_prune_len = registry
+                    .slots
+                    .len()
+                    .saturating_mul(2)
+                    .max(SESSION_PRUNE_MIN);
             }
-            let slot = map.entry(key.to_owned()).or_default().clone();
+            let remembered_method = registry.preferred_methods.get(key).copied();
+            let slot = registry
+                .slots
+                .entry(key.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(Session {
+                        cached: None,
+                        preferred_method: remembered_method,
+                    }))
+                })
+                .clone();
             (slot, pruned)
         };
         drop(pruned);
@@ -238,12 +308,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn prunes_expired_unreferenced_slots_while_preserving_live_and_held_slots() {
+    async fn prunes_expired_unreferenced_slots_while_preserving_live_held_and_preferred_methods() {
         let sessions = Sessions::default();
-        // Fill past threshold with expired unreferenced slots.
-        for i in 0..SESSION_PRUNE_THRESHOLD {
+        // Fill past threshold with expired unreferenced slots, including one
+        // with a learned non-default auth method.
+        for i in 0..SESSION_PRUNE_MIN {
             let mut slot = sessions.lock(&format!("expired-{i}")).await;
-            slot.publish("old".into(), Some(now()), "basic").unwrap();
+            let method = if i == 0 {
+                "client_secret_post"
+            } else {
+                "basic"
+            };
+            slot.publish("old".into(), Some(now()), method).unwrap();
         }
         // Keep one unexpired cached token and one actively held slot.
         {
@@ -253,16 +329,21 @@ mod tests {
         let held = sessions.lock("held-slot").await;
 
         let _trigger = sessions.lock("trigger").await;
-        let map = sessions.0.lock().await;
-        assert!(
-            map.len() <= 3,
-            "expired unreferenced slots should be pruned (remaining: {})",
-            map.len()
-        );
-        assert!(map.contains_key("live-token"));
-        assert!(map.contains_key("held-slot"));
-        assert!(map.contains_key("trigger"));
-        drop(map);
+        {
+            let registry = sessions.0.lock().await;
+            assert!(
+                registry.slots.len() <= 3,
+                "expired unreferenced slots should be pruned (remaining: {})",
+                registry.slots.len()
+            );
+            assert!(registry.slots.contains_key("live-token"));
+            assert!(registry.slots.contains_key("held-slot"));
+            assert!(registry.slots.contains_key("trigger"));
+        }
+        // Reconnecting to a pruned binding restores its learned preferred_method.
+        let reconnected = sessions.lock("expired-0").await;
+        assert_eq!(reconnected.preferred_method, Some("client_secret_post"));
+        drop(reconnected);
         drop(held);
     }
 }
