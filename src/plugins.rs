@@ -137,7 +137,7 @@ enum GitSourceRevision<'a> {
     Planned(&'a PlannedGitRevision),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct CachedPathStat {
     stat_signature: blake3::Hash,
     tree_fingerprint: blake3::Hash,
@@ -196,6 +196,7 @@ pub(crate) struct StagedPlugins {
     pub(crate) resolved: Arc<ResolvedPlugins>,
     source_fingerprint: SourceFingerprint,
     cleaned_at: Option<std::time::Instant>,
+    fingerprint_changed: bool,
 }
 
 impl SourcePlan {
@@ -419,6 +420,13 @@ impl PluginRuntime {
     /// or skill-directory cleanup without holding `generation_writer`. Returns `false`
     /// if another runtime already published a newer generation.
     pub(crate) fn publish_fingerprint_only(&self, staged: StagedPlugins) -> bool {
+        if staged.cleaned_at.is_none() && !staged.fingerprint_changed {
+            let published = match self.inner.published.read() {
+                Ok(published) => published,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            return Arc::ptr_eq(&published.resolved, &staged.resolved);
+        }
         let mut published = match self.inner.published.write() {
             Ok(published) => published,
             Err(poisoned) => poisoned.into_inner(),
@@ -503,6 +511,7 @@ enum BlockingStage {
         resolved: Arc<ResolvedPlugins>,
         source_fingerprint: SourceFingerprint,
         cleaned_at: Option<std::time::Instant>,
+        fingerprint_changed: bool,
     },
     Fresh {
         resolved: ResolvedPlugins,
@@ -534,6 +543,11 @@ async fn stage_with_skill_cache(
             }
         };
         let config_hash = blake3::hash(contents.as_bytes());
+        let config_hash_unchanged = published
+            .source_fingerprint
+            .as_ref()
+            .and_then(|fingerprint| fingerprint.config_cache.as_ref())
+            .is_some_and(|(hash, _)| *hash == config_hash);
         let configs = if let Some(cached_configs) = published
             .source_fingerprint
             .as_ref()
@@ -580,6 +594,7 @@ async fn stage_with_skill_cache(
                 resolved: published.resolved,
                 source_fingerprint,
                 cleaned_at,
+                fingerprint_changed: !config_hash_unchanged,
             });
         }
         // Polls still inspect every local source and config entry, but reuse
@@ -603,6 +618,9 @@ async fn stage_with_skill_cache(
         if let Some(mut source_fingerprint) = published.source_fingerprint.filter(|fingerprint| {
             fingerprint.complete && fingerprint.candidate == source_plan.candidate_fingerprint
         }) {
+            let fingerprint_changed = !config_hash_unchanged
+                || source_fingerprint.remote_revisions != source_plan.remote_revisions
+                || source_fingerprint.path_stats != source_plan.path_stats;
             source_fingerprint.remote_revisions = source_plan.remote_revisions;
             source_fingerprint.path_stats = source_plan.path_stats;
             source_fingerprint.config_cache = Some((config_hash, configs));
@@ -610,6 +628,7 @@ async fn stage_with_skill_cache(
                 resolved: published.resolved,
                 source_fingerprint,
                 cleaned_at,
+                fingerprint_changed,
             });
         }
         if cleaned_at.is_none() {
@@ -648,10 +667,12 @@ async fn stage_with_skill_cache(
             resolved,
             source_fingerprint,
             cleaned_at,
+            fingerprint_changed,
         } => Ok(StagedPlugins {
             resolved,
             source_fingerprint,
             cleaned_at,
+            fingerprint_changed,
         }),
         BlockingStage::Fresh {
             mut resolved,
@@ -669,6 +690,7 @@ async fn stage_with_skill_cache(
                 resolved: Arc::new(resolved),
                 source_fingerprint,
                 cleaned_at,
+                fingerprint_changed: true,
             })
         }
     }

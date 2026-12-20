@@ -2648,33 +2648,53 @@ impl McpRuntime {
     ) -> Result<login::Reset, String> {
         let mut outcome = login::Reset::default();
         loop {
-            // Snapshot the published generation, then perform all config reads,
-            // downloads, and package resolution without holding runtime locks.
+            // Snapshot only lightweight metadata up front, then perform config
+            // reads and plugin staging concurrently without holding runtime
+            // locks. `reload_flight` serializes all writers to `self.inner.reload`,
+            // so cloning the full `entries`/`plugins`/`plugin_entries` maps can
+            // wait until a change or non-ConfigOnly reload actually needs them.
             let (
                 current_sources,
-                current_entries,
-                current_plugins,
-                current_plugin_entries,
                 current_plugin_resolved,
                 plugin_source,
+                current_plugin_entries_empty,
             ) = {
                 let state = self.inner.reload.lock().await;
                 (
                     state.sources.clone(),
-                    state.entries.clone(),
-                    state.plugins.clone(),
-                    state.plugin_entries.clone(),
                     state.plugin_resolved.clone(),
                     state.plugin_source.clone(),
+                    state.plugin_entries.is_empty(),
                 )
             };
-            let staged_plugins = match &plugin_source {
-                Some(source) => Some(if refresh_remote {
-                    source.stage().await?
-                } else {
-                    source.stage_for_poll().await?
-                }),
-                None => None,
+            let source_descriptors: Vec<ConfigSource> = current_sources
+                .iter()
+                .map(|current| current.source.clone())
+                .collect();
+            let stage_plugins = async {
+                match &plugin_source {
+                    Some(source) => Ok(Some(if refresh_remote {
+                        source.stage().await?
+                    } else {
+                        source.stage_for_poll().await?
+                    })),
+                    None => Ok::<_, String>(None),
+                }
+            };
+            // Only overlap config reads with local poll staging (ConfigOnly, no
+            // remote probes, no session batch). Use `join` so both tasks finish
+            // before returning any error, keeping `reload_flight` held for the
+            // full lifetime of all work started by this reload.
+            let overlap_poll_reads = !refresh_remote
+                && matches!(login, login::Reload::ConfigOnly)
+                && session_source.is_none();
+            let (staged_plugins, early_sources) = if overlap_poll_reads {
+                let (staged_result, sources_result) =
+                    futures_util::future::join(stage_plugins, read_sources(&source_descriptors))
+                        .await;
+                (staged_result?, sources_result.ok())
+            } else {
+                (stage_plugins.await?, None)
             };
             let plugins_same_snapshot = staged_plugins.as_ref().is_none_or(|staged| {
                 current_plugin_resolved
@@ -2689,11 +2709,11 @@ impl McpRuntime {
                 .as_ref()
                 .map(|staged| Arc::downgrade(&staged.resolved))
                 .unwrap_or(current_plugin_resolved);
-            let (plugin_prepared, plugin_entries, plugins_unchanged) = match &staged_plugins {
-                Some(_) if plugins_reusable => (current_plugins, current_plugin_entries, true),
+            let (prepared_plugins_override, plugins_unchanged) = match &staged_plugins {
+                Some(_) if plugins_reusable => (None, true),
                 Some(staged) if staged.resolved.mcp_plugins.is_empty() => {
-                    let unchanged = plugins_same_snapshot && current_plugin_entries.is_empty();
-                    (BTreeMap::new(), BTreeMap::new(), unchanged)
+                    let unchanged = plugins_same_snapshot && current_plugin_entries_empty;
+                    (Some((BTreeMap::new(), BTreeMap::new())), unchanged)
                 }
                 Some(staged) => {
                     let plugins = staged.resolved.mcp_plugins.clone();
@@ -2701,10 +2721,11 @@ impl McpRuntime {
                         tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
                             .await
                             .map_err(|error| error.to_string())??;
-                    let unchanged = plugins_same_snapshot && entries == current_plugin_entries;
-                    (prepared, entries, unchanged)
+                    let unchanged = plugins_same_snapshot
+                        && entries == self.inner.reload.lock().await.plugin_entries;
+                    (Some((prepared, entries)), unchanged)
                 }
-                None => (current_plugins, current_plugin_entries, true),
+                None => (None, true),
             };
             // The reload-flight permit covers this snapshot/merge through publication.
             // Never merge at admission: concurrent disjoint batches must see the
@@ -2721,11 +2742,22 @@ impl McpRuntime {
                 }
                 None => BTreeSet::new(),
             };
-            let source_descriptors: Vec<ConfigSource> = current_sources
-                .iter()
-                .map(|current| current.source.clone())
-                .collect();
-            let raw_sources = read_sources(&source_descriptors).await?;
+            // Use the overlapped speculative read only to confirm an unchanged
+            // no-op poll: if plugins changed, any source bytes differed, or the
+            // early read failed, re-read after plugin work finishes before
+            // acting on or publishing any change.
+            let raw_sources = match early_sources {
+                Some(raw_sources)
+                    if plugins_unchanged
+                        && current_sources
+                            .iter()
+                            .zip(&raw_sources)
+                            .all(|(current, raw)| current.raw == *raw) =>
+                {
+                    raw_sources
+                }
+                _ => read_sources(&source_descriptors).await?,
+            };
             let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
             let mut sources_unchanged = session_source.is_none();
             for ((current, source), mut raw) in current_sources
@@ -2779,6 +2811,15 @@ impl McpRuntime {
                     .retain(|_, gate| gate.strong_count() > 0);
                 return Ok(outcome);
             }
+
+            let (current_entries, plugin_prepared, plugin_entries) = {
+                let state = self.inner.reload.lock().await;
+                let (plugin_prepared, plugin_entries) = match prepared_plugins_override {
+                    Some(pair) => pair,
+                    None => (state.plugins.clone(), state.plugin_entries.clone()),
+                };
+                (state.entries.clone(), plugin_prepared, plugin_entries)
+            };
 
             // Configured, project, and explicit files retain their declared
             // precedence over the newly staged plugin baseline.
