@@ -836,6 +836,7 @@ struct Server {
     sessions: Mutex<HashMap<wire::SessionId, SessionHandle>>,
     catalog_pages: crate::protocols::acp::session_pagination::CatalogPages,
     file_search: Arc<Mutex<Option<crate::file_search::WorkspaceFileSearchState>>>,
+    restore_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Server {
@@ -865,6 +866,7 @@ impl Server {
             sessions: Mutex::new(HashMap::new()),
             catalog_pages: crate::protocols::acp::session_pagination::CatalogPages::default(),
             file_search: Arc::new(Mutex::new(None)),
+            restore_permits: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 
@@ -1115,6 +1117,10 @@ impl Server {
             .runtime
             .claim_session_load(&request.session_id.to_string())?;
         if !claim.is_configured() {
+            let _permit = Arc::clone(&self.restore_permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| AcpRuntimeError::ClientClosed)?;
             let check_root = root.clone();
             let check_id = request.session_id.to_string();
             let belongs = tokio::task::spawn_blocking(move || {

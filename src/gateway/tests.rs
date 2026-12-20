@@ -2444,6 +2444,14 @@ async fn restore_checks_coalesce_concurrent_lookups_and_clean_up_on_cancellation
     cancelled.abort();
     let _ = cancelled.await;
     drop(held);
+    // An immediate retry racing the exiting zero-waiter worker must succeed
+    // rather than joining a sender that exits without publishing a result.
+    assert!(
+        checks
+            .belongs_to_workspace(root.clone(), session_id.clone())
+            .await
+            .unwrap()
+    );
     tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             if checks.in_flight.lock().unwrap().is_empty() {

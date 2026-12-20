@@ -372,7 +372,30 @@ impl RestoreChecks {
                 let Ok(_permit) = permits.acquire_owned().await else {
                     return;
                 };
-                if tx.receiver_count() == 0 {
+                // Decide zero-waiter abandonment atomically with map removal so
+                // a reconnect cannot subscribe to a sender that exits without
+                // publishing a result.
+                let abandoned = {
+                    let removed = if let Ok(mut map) = _guard.in_flight.lock() {
+                        if tx.receiver_count() == 0 {
+                            let removed = if map
+                                .get(&_guard.key)
+                                .is_some_and(|entry| entry.ptr_eq(&_guard.tx))
+                            {
+                                map.remove(&_guard.key)
+                            } else {
+                                None
+                            };
+                            Some(removed)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    removed.is_some()
+                };
+                if abandoned {
                     return;
                 }
                 let result = tokio::task::spawn_blocking(move || {
@@ -381,7 +404,10 @@ impl RestoreChecks {
                 .await
                 .map_err(|error| format!("session lookup failed: {error}"))
                 .and_then(|result| result);
-                let _ = tx.send(Some(result));
+                // Store the completed result even if receiver_count() is
+                // momentarily zero so any subscriber that joined before guard
+                // drop still observes it.
+                let _ = tx.send_replace(Some(result));
             });
         }
         let outcome = rx
