@@ -1392,6 +1392,7 @@ impl Server {
         } else {
             Vec::new()
         };
+        let metadata_observer = driver.adapter.session_observer();
         let (mut cursors, cursor_updates) = SessionCursorTracker::open(
             Some(runtime.root().to_path_buf()),
             &session_id,
@@ -1399,6 +1400,9 @@ impl Server {
             &canonical_transcript,
             &replay_updates,
         );
+        if let Some(observer) = &metadata_observer {
+            cursors.track_replace_generation(observer.replace_generation_counter());
+        }
         let pending_cursors = cursors.take_dirty_snapshot();
         replay_updates.extend(cursor_updates);
         let skill_catalog = skill_catalog::SkillCatalogMonitor::new(&driver.skills)
@@ -1412,7 +1416,6 @@ impl Server {
         let (tx, rx) = mpsc::channel(8);
         let busy = Arc::new(AtomicBool::new(false));
         let voice_state = crate::runtime::voice_state::VoiceState::default();
-        let metadata_observer = driver.adapter.session_observer();
         let prompt_keys = Arc::new(identity::PromptKeys::restore(
             &session_id,
             &canonical_transcript,
@@ -3182,24 +3185,23 @@ fn invalid_replay_cursor() -> AcpRuntimeError {
     AcpRuntimeError::Unsupported("invalid or no longer retained ACP replay cursor".into())
 }
 
+#[cfg(test)]
 fn current_fork_boundaries(transcript: &[Item]) -> Vec<crate::transcript::ForkBoundary> {
     crate::transcript::fork_boundaries(transcript, identity::KEY, super::is_replayable_user_part)
 }
 
-fn boundary_key(
-    kind: &crate::transcript::ForkBoundaryKind,
-) -> (crate::session::ForkCursorKind, &str) {
-    match kind {
-        crate::transcript::ForkBoundaryKind::BeforeUserMessage(id) => (
-            crate::session::ForkCursorKind::BeforeUserMessage,
-            id.as_str(),
-        ),
-        crate::transcript::ForkBoundaryKind::AfterAgentMessage(id) => (
-            crate::session::ForkCursorKind::AfterAgentMessage,
-            id.as_str(),
-        ),
-        crate::transcript::ForkBoundaryKind::AfterToolCall(id) => {
-            (crate::session::ForkCursorKind::AfterToolCall, id.as_str())
+fn boundary_source_key<'a>(
+    source: &crate::transcript::ForkBoundarySource<'a>,
+) -> (crate::session::ForkCursorKind, &'a str) {
+    match *source {
+        crate::transcript::ForkBoundarySource::BeforeUserMessage { id, .. } => {
+            (crate::session::ForkCursorKind::BeforeUserMessage, id)
+        }
+        crate::transcript::ForkBoundarySource::AfterAgentMessage { id, .. } => {
+            (crate::session::ForkCursorKind::AfterAgentMessage, id)
+        }
+        crate::transcript::ForkBoundarySource::AfterToolCall { call_id, .. } => {
+            (crate::session::ForkCursorKind::AfterToolCall, call_id)
         }
     }
 }
@@ -3227,33 +3229,6 @@ fn boundary_anchor(kind: crate::session::ForkCursorKind, entity_id: &str) -> wir
     }
 }
 
-fn boundary_into_key(
-    kind: crate::transcript::ForkBoundaryKind,
-) -> (crate::session::ForkCursorKind, String) {
-    match kind {
-        crate::transcript::ForkBoundaryKind::BeforeUserMessage(id) => {
-            (crate::session::ForkCursorKind::BeforeUserMessage, id)
-        }
-        crate::transcript::ForkBoundaryKind::AfterAgentMessage(id) => {
-            (crate::session::ForkCursorKind::AfterAgentMessage, id)
-        }
-        crate::transcript::ForkBoundaryKind::AfterToolCall(id) => {
-            (crate::session::ForkCursorKind::AfterToolCall, id)
-        }
-    }
-}
-
-fn boundary_descriptor(
-    kind: &crate::transcript::ForkBoundaryKind,
-) -> (crate::session::ForkCursorKind, String, wire::CursorAnchor) {
-    let (cursor_kind, entity_id) = boundary_key(kind);
-    (
-        cursor_kind,
-        entity_id.to_owned(),
-        boundary_anchor(cursor_kind, entity_id),
-    )
-}
-
 fn fork_cursor_capabilities() -> wire::CursorCapabilities {
     wire::CursorCapabilities::new().fork(wire::CursorForkCapabilities::new())
 }
@@ -3273,16 +3248,34 @@ fn resolve_issued_fork_prefix(
         .iter()
         .find(|entry| entry.cursor_id == target && entry.forkable)
         .ok_or_else(invalid_fork_cursor)?;
-    current_fork_boundaries(transcript)
-        .into_iter()
-        .find(|boundary| {
-            let (kind, entity_id, _) = boundary_descriptor(&boundary.kind);
-            kind == entry.kind
+    let mut hash_scratch = Vec::new();
+    let mut matched_prefix = None;
+    crate::transcript::scan_fork_boundaries(
+        transcript,
+        identity::KEY,
+        super::is_replayable_user_part,
+        |source, prefix_len, _source_end_idx| {
+            if matched_prefix.is_some() {
+                return;
+            }
+            let (kind, entity_id) = boundary_source_key(&source);
+            if kind == entry.kind
                 && entity_id == entry.entity_id
-                && boundary.occurrence_digest == entry.occurrence_digest
-        })
-        .map(|boundary| boundary.prefix_len)
-        .ok_or_else(invalid_fork_cursor)
+                && source.occurrence_digest(&mut hash_scratch) == entry.occurrence_digest
+            {
+                matched_prefix = Some(prefix_len);
+            }
+        },
+    );
+    matched_prefix.ok_or_else(invalid_fork_cursor)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CachedBoundaryKey {
+    kind: crate::session::ForkCursorKind,
+    entity_id: String,
+    prefix_len: usize,
+    source_end_idx: usize,
 }
 
 /// Tracks issued ACP session cursors for one live attachment and persists
@@ -3297,6 +3290,10 @@ struct SessionCursorTracker {
     active_order: Vec<wire::CursorId>,
     active_set: std::collections::HashSet<wire::CursorId>,
     hidden_anchors: std::collections::HashSet<(crate::session::ForkCursorKind, String)>,
+    replace_generation_source: Option<Arc<std::sync::atomic::AtomicU64>>,
+    cached_replace_generation: Option<u64>,
+    cached_transcript_len: usize,
+    cached_digests: HashMap<CachedBoundaryKey, String>,
 }
 
 impl Default for SessionCursorTracker {
@@ -3310,11 +3307,20 @@ impl Default for SessionCursorTracker {
             active_order: Vec::new(),
             active_set: std::collections::HashSet::new(),
             hidden_anchors: std::collections::HashSet::new(),
+            replace_generation_source: None,
+            cached_replace_generation: None,
+            cached_transcript_len: 0,
+            cached_digests: HashMap::new(),
         }
     }
 }
 
 impl SessionCursorTracker {
+    fn track_replace_generation(&mut self, counter: Arc<std::sync::atomic::AtomicU64>) {
+        self.cached_replace_generation = Some(counter.load(Ordering::Acquire));
+        self.replace_generation_source = Some(counter);
+    }
+
     fn open(
         root: Option<PathBuf>,
         session_id: &wire::SessionId,
@@ -3350,16 +3356,38 @@ impl SessionCursorTracker {
             active_order: Vec::new(),
             active_set: std::collections::HashSet::new(),
             hidden_anchors: std::collections::HashSet::new(),
+            replace_generation_source: None,
+            cached_replace_generation: None,
+            cached_transcript_len: canonical_transcript.len(),
+            cached_digests: HashMap::new(),
         };
 
-        let current = current_fork_boundaries(canonical_transcript);
+        let mut hash_scratch = Vec::with_capacity(4096);
+        let mut current: Vec<(CachedBoundaryKey, String)> = Vec::new();
+        crate::transcript::scan_fork_boundaries(
+            canonical_transcript,
+            identity::KEY,
+            super::is_replayable_user_part,
+            |source, prefix_len, source_end_idx| {
+                let (kind, entity_id) = boundary_source_key(&source);
+                let key = CachedBoundaryKey {
+                    kind,
+                    entity_id: entity_id.to_owned(),
+                    prefix_len,
+                    source_end_idx,
+                };
+                let digest = source.occurrence_digest(&mut hash_scratch);
+                current.push((key, digest));
+            },
+        );
+        tracker.cached_digests = current
+            .iter()
+            .map(|(key, digest)| (key.clone(), digest.clone()))
+            .collect();
         let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, &str, &str)> =
             current
                 .iter()
-                .map(|boundary| {
-                    let (kind, entity_id) = boundary_key(&boundary.kind);
-                    (kind, entity_id, boundary.occurrence_digest.as_str())
-                })
+                .map(|(key, digest)| (key.kind, key.entity_id.as_str(), digest.as_str()))
                 .collect();
 
         // Permanently revoke stored cursors whose occurrence is no longer retained.
@@ -3459,15 +3487,15 @@ impl SessionCursorTracker {
         }
 
         let mut updates = Vec::new();
-        for boundary in current {
-            let (kind, entity_id, anchor) = boundary_descriptor(&boundary.kind);
+        for (key, occurrence_digest) in current {
+            let kind = key.kind;
+            let entity_id = key.entity_id;
             if !replayed_entities.contains(&(kind, entity_id.clone())) {
                 tracker.hidden_anchors.insert((kind, entity_id));
                 continue;
             }
-            let Some(cursor_id) =
-                tracker.ensure_issued(kind, entity_id, boundary.occurrence_digest)
-            else {
+            let anchor = boundary_anchor(kind, &entity_id);
+            let Some(cursor_id) = tracker.ensure_issued(kind, entity_id, occurrence_digest) else {
                 continue;
             };
             tracker.announced.insert(cursor_id.clone());
@@ -3537,14 +3565,58 @@ impl SessionCursorTracker {
         transcript: &[Item],
         mut emit: impl FnMut(wire::UpdateSessionNotification),
     ) {
-        let current = current_fork_boundaries(transcript);
+        let current_gen = self
+            .replace_generation_source
+            .as_ref()
+            .map(|counter| counter.load(Ordering::Acquire));
+        let can_reuse = current_gen.is_some()
+            && current_gen == self.cached_replace_generation
+            && transcript.len() >= self.cached_transcript_len;
+        if !can_reuse {
+            self.cached_digests.clear();
+        }
+        let mut hash_scratch = Vec::new();
+        let mut current: Vec<(CachedBoundaryKey, String)> = Vec::new();
+        crate::transcript::scan_fork_boundaries(
+            transcript,
+            identity::KEY,
+            super::is_replayable_user_part,
+            |source, prefix_len, source_end_idx| {
+                let (kind, entity_id) = boundary_source_key(&source);
+                let cache_key = CachedBoundaryKey {
+                    kind,
+                    entity_id: entity_id.to_owned(),
+                    prefix_len,
+                    source_end_idx,
+                };
+                let digest = if can_reuse && source_end_idx < self.cached_transcript_len {
+                    if let Some(cached) = self.cached_digests.get(&cache_key) {
+                        cached.clone()
+                    } else {
+                        source.occurrence_digest(&mut hash_scratch)
+                    }
+                } else {
+                    source.occurrence_digest(&mut hash_scratch)
+                };
+                current.push((cache_key, digest));
+            },
+        );
+        if current_gen.is_some() {
+            self.cached_digests = current
+                .iter()
+                .map(|(key, digest)| (key.clone(), digest.clone()))
+                .collect();
+            self.cached_replace_generation = current_gen;
+            self.cached_transcript_len = transcript.len();
+        } else {
+            self.cached_digests.clear();
+            self.cached_replace_generation = None;
+            self.cached_transcript_len = 0;
+        }
         let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, &str, &str)> =
             current
                 .iter()
-                .map(|boundary| {
-                    let (kind, entity_id) = boundary_key(&boundary.kind);
-                    (kind, entity_id, boundary.occurrence_digest.as_str())
-                })
+                .map(|(key, digest)| (key.kind, key.entity_id.as_str(), digest.as_str()))
                 .collect();
 
         // Permanently revoke stored cursors whose occurrence is no longer retained.
@@ -3587,14 +3659,15 @@ impl SessionCursorTracker {
         }
 
         // Announce newly committed boundaries visible to this attachment in timeline order.
-        for boundary in current {
-            let (kind, entity_id) = boundary_into_key(boundary.kind);
+        for (boundary_key, occurrence_digest) in current {
+            let kind = boundary_key.kind;
+            let entity_id = boundary_key.entity_id;
             if !self.hidden_anchors.is_empty()
                 && self.hidden_anchors.contains(&(kind, entity_id.clone()))
             {
                 continue;
             }
-            let key = (kind, entity_id, boundary.occurrence_digest);
+            let key = (kind, entity_id, occurrence_digest);
             let cursor_id = if let Some(&idx) = self.entry_index.get(&key) {
                 let existing = &self.store.entries[idx];
                 if !existing.forkable {
@@ -9330,6 +9403,62 @@ mod tests {
             before_res.prefix_len, 3,
             "BeforeUserMessage must cut before the prompt's leading Context item"
         );
+
+        // Verify append-only replace-generation digest caching matches fresh digests
+        // and invalidates immediately when a transcript replacement occurs.
+        {
+            let replace_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+            let base = vec![
+                Item::text(ItemKind::System, "system prompt"),
+                make_user("turn one", "cache-u1"),
+                make_agent("answer one", "cache-a1"),
+            ];
+            let replayed = partial_transcript_replay(&source_session, &base, None).unwrap();
+            let (mut cached_tracker, _) =
+                SessionCursorTracker::open(None, &source_session, None, &base, &replayed);
+            cached_tracker.track_replace_generation(Arc::clone(&replace_gen));
+
+            let mut extended = base.clone();
+            extended.push(make_user("turn two", "cache-u2"));
+            extended.push(make_agent("answer two", "cache-a2"));
+            let mut appended_updates = Vec::new();
+            cached_tracker.sync(&source_session, &extended, |update| {
+                appended_updates.push(update);
+            });
+            assert_eq!(appended_updates.len(), 2);
+            let a1_cursor = cached_tracker
+                .store
+                .entries
+                .iter()
+                .find(|entry| entry.entity_id == "cache-a1")
+                .map(|entry| wire::CursorId::new(entry.cursor_id.clone()))
+                .unwrap();
+            assert_eq!(
+                cached_tracker
+                    .resolve_fork_prefix(&extended, &a1_cursor)
+                    .unwrap(),
+                3
+            );
+
+            // Simulate a mutator rewriting a retained item and bumping replace_generation.
+            let mut rewritten = extended;
+            rewritten[2] = make_agent("answer one rewritten", "cache-a1");
+            replace_gen.fetch_add(1, Ordering::AcqRel);
+            let mut rewrite_updates = Vec::new();
+            cached_tracker.sync(&source_session, &rewritten, |update| {
+                rewrite_updates.push(update);
+            });
+            assert!(
+                cached_tracker
+                    .resolve_fork_prefix(&rewritten, &a1_cursor)
+                    .is_err(),
+                "mutated occurrence must revoke previous cursor after replace_generation bump"
+            );
+            assert!(
+                rewrite_updates.len() >= 2,
+                "expected revocation and fresh cursor issuance after rewrite: {rewrite_updates:?}"
+            );
+        }
 
         // End-to-end ACP v2 cursor replay + live & persisted mid-session forks.
         drop(

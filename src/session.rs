@@ -596,7 +596,7 @@ impl LiveSessionInfo {
 // All summary values have inert drops; no callback or await separates generation
 // and summary assignment. Best-effort accepted buffering is not a disk guarantee.
 #[derive(Clone)]
-pub struct SessionObserver(Arc<Mutex<Writer>>);
+pub struct SessionObserver(Arc<Mutex<Writer>>, Arc<AtomicU64>);
 
 struct Writer {
     session_id: String,
@@ -1869,7 +1869,7 @@ fn finish_open(
         forked_from_incarnation: writer.forked_from_incarnation.clone(),
         children,
         transcript,
-        observer: SessionObserver(Arc::new(Mutex::new(writer))),
+        observer: SessionObserver(Arc::new(Mutex::new(writer)), Arc::new(AtomicU64::new(0))),
     })
 }
 
@@ -2044,10 +2044,18 @@ impl SessionObserver {
             .commit_creation()
     }
 
+    /// Monotonic counter incremented before every transcript replacement so
+    /// append-only observers (such as fork-cursor digest caches) can detect
+    /// rewrites without locking the writer.
+    pub(crate) fn replace_generation_counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.1)
+    }
+
     /// Best-effort records a complete transcript replacement produced by a mutator.
     /// Existing append records remain intact, while readers treat this record as
     /// a new canonical snapshot.
     pub fn replace(&self, transcript: &[Item]) -> Result<(), String> {
+        self.1.fetch_add(1, Ordering::AcqRel);
         let filtered: Vec<&Item> = transcript
             .iter()
             .filter(|item| !crate::protocols::acp::model_switch::is_compact_marker(item))
@@ -2108,12 +2116,7 @@ impl TranscriptObserver for SessionObserver {
         // As with appends, storage is best-effort and cannot roll back that
         // commit. Keep the existing loss-domain semantics; report rejected
         // writes rather than claiming that the replacement reached disk.
-        let filtered: Vec<_> = items
-            .iter()
-            .filter(|item| !crate::protocols::acp::model_switch::is_compact_marker(item))
-            .cloned()
-            .collect();
-        if let Err(error) = self.replace(&filtered) {
+        if let Err(error) = self.replace(items) {
             tracing::warn!(%session_id, %error, "could not persist committed transcript replacement");
         }
     }
