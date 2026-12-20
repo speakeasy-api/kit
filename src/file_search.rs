@@ -327,62 +327,54 @@ pub async fn search_workspace(
     query: String,
     activation: u64,
 ) -> Result<Vec<FileMatch>, String> {
-    let cached = {
-        let guard = state
-            .lock()
-            .map_err(|error| format!("file search state is unavailable: {error}"))?;
-        guard.as_ref().and_then(|cached| {
+    let cached = match state.try_lock() {
+        Ok(guard) => guard.as_ref().and_then(|cached| {
             (activation <= cached.activation)
                 .then(|| (Arc::clone(&cached.search), Arc::clone(&cached.permits)))
-        })
+        }),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+        Err(std::sync::TryLockError::Poisoned(error)) => {
+            return Err(format!("file search state is unavailable: {error}"));
+        }
     };
-    if let Some((search, permits)) = cached {
-        // Bound concurrent full-index matches per connection before entering
-        // the blocking pool so rapid picker edits cannot pile up CPU/memory.
-        let permit = permits
-            .acquire_owned()
-            .await
-            .map_err(|_| "file search matcher is unavailable".to_string())?;
-        return tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            search.search(&query)
+
+    let (search, permits) = match cached {
+        Some(hit) => hit,
+        None => tokio::task::spawn_blocking(move || {
+            let mut guard = state
+                .lock()
+                .map_err(|error| format!("file search state is unavailable: {error}"))?;
+            // The activation identifies a picker instance independently of its query.
+            // This lets a later query initialize the snapshot if it wins the request
+            // race, while older or same-activation requests cannot trigger a rescan.
+            if let Some(cached) = guard.as_ref()
+                && activation <= cached.activation
+            {
+                return Ok::<_, String>((Arc::clone(&cached.search), Arc::clone(&cached.permits)));
+            }
+            // Build before committing: an error leaves the old snapshot and
+            // activation intact. Reuse the existing permit pool so concurrent
+            // matches across activation refreshes stay bounded per connection.
+            let search = Arc::new(WorkspaceFileSearch::start(root)?);
+            let permits = guard
+                .as_ref()
+                .map(|cached| Arc::clone(&cached.permits))
+                .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MATCHES)));
+            let previous = guard.replace(WorkspaceFileSearchState {
+                activation,
+                search: Arc::clone(&search),
+                permits: Arc::clone(&permits),
+            });
+            drop(guard);
+            drop(previous);
+            Ok((search, permits))
         })
         .await
-        .map_err(|error| format!("file search worker failed: {error}"))?;
-    }
+        .map_err(|error| format!("file search worker failed: {error}"))??,
+    };
 
-    let (search, permits) = tokio::task::spawn_blocking(move || {
-        let mut guard = state
-            .lock()
-            .map_err(|error| format!("file search state is unavailable: {error}"))?;
-        // The activation identifies a picker instance independently of its query.
-        // This lets a later query initialize the snapshot if it wins the request
-        // race, while older or same-activation requests cannot trigger a rescan.
-        if let Some(cached) = guard.as_ref()
-            && activation <= cached.activation
-        {
-            return Ok::<_, String>((Arc::clone(&cached.search), Arc::clone(&cached.permits)));
-        }
-        // Build before committing: an error leaves the old snapshot and
-        // activation intact. Reuse the existing permit pool so concurrent
-        // matches across activation refreshes stay bounded per connection.
-        let search = Arc::new(WorkspaceFileSearch::start(root)?);
-        let permits = guard
-            .as_ref()
-            .map(|cached| Arc::clone(&cached.permits))
-            .unwrap_or_else(|| Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_MATCHES)));
-        let previous = guard.replace(WorkspaceFileSearchState {
-            activation,
-            search: Arc::clone(&search),
-            permits: Arc::clone(&permits),
-        });
-        drop(guard);
-        drop(previous);
-        Ok((search, permits))
-    })
-    .await
-    .map_err(|error| format!("file search worker failed: {error}"))??;
-
+    // Bound concurrent full-index matches per connection before entering the
+    // blocking pool so rapid picker edits cannot pile up CPU/memory.
     let permit = permits
         .acquire_owned()
         .await
@@ -736,6 +728,31 @@ mod tests {
         assert!(futures_util::poll!(&mut pending).is_pending());
 
         drop(held);
+        let matches = pending.await.unwrap();
+        assert!(matches.iter().any(|item| item.relative_path == "README.md"));
+    }
+
+    #[tokio::test]
+    async fn contended_refresh_does_not_block_async_caller() {
+        let workspace = workspace();
+        let root = workspace.path().canonicalize().unwrap();
+        let state = Arc::new(Mutex::new(None));
+        search_workspace(Arc::clone(&state), root.clone(), String::new(), 1)
+            .await
+            .unwrap();
+
+        let mut pending = Box::pin(search_workspace(
+            Arc::clone(&state),
+            root.clone(),
+            "README".into(),
+            1,
+        ));
+        {
+            let _held = state.lock().unwrap();
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(std::future::Future::poll(pending.as_mut(), &mut context).is_pending());
+        }
+
         let matches = pending.await.unwrap();
         assert!(matches.iter().any(|item| item.relative_path == "README.md"));
     }
