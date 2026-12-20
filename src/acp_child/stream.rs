@@ -708,6 +708,20 @@ impl Routes {
         }
         Self::forward_registered(&mut state.live, remote, update);
     }
+
+    /// Borrows `update` and clones it only when `remote` has an active stream
+    /// route or an open resume buffer waiting for it.
+    pub(crate) fn forward_borrowed(&self, remote: &str, update: &Value) {
+        let Ok(mut state) = self.0.lock() else { return };
+        let has_live = state.live.contains_key(remote);
+        if !has_live {
+            if let Some(resume) = &mut state.resume {
+                resume.record(remote, update.clone());
+            }
+            return;
+        }
+        Self::forward_registered(&mut state.live, remote, update.clone());
+    }
     fn forward_registered(routes: &mut HashMap<String, Route>, remote: &str, mut update: Value) {
         let Some(route) = routes.get(remote).cloned() else {
             return;
