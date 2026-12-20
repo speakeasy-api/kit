@@ -5950,7 +5950,11 @@ impl App {
                 };
                 let head =
                     self.transcript_position_clamped(mouse.column as usize, mouse.row as usize);
-                self.selection = Some(Selection { anchor, head });
+                let next = Some(Selection { anchor, head });
+                if self.selection == next {
+                    return Action::None;
+                }
+                self.selection = next;
                 return Action::Redraw;
             }
             MouseEventKind::Up(MouseButton::Left) => {

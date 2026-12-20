@@ -22,18 +22,20 @@ pub(crate) async fn finalize(
     cancellation: Option<TurnCancellation>,
 ) -> Result<ToolOutput, ToolError> {
     let output = if let ToolOutput::Structured(value) = output {
-        let store = crate::managed_files::FileStore::new(root);
-        let session = session.to_owned();
-        let (value, selected) = tokio::task::spawn_blocking(move || {
-            let selected = store.selected_parts(&session, &value, cancellation.as_ref());
-            (value, selected)
-        })
-        .await
-        .map_err(|error| delivery_failed(error.to_string()))?;
-        let selected = selected.map_err(delivery_failed)?;
-        if selected.is_empty() {
+        let selected_files =
+            crate::managed_files::collect_selected_files(&value, cancellation.as_ref())
+                .map_err(delivery_failed)?;
+        if selected_files.is_empty() {
             ToolOutput::Structured(value)
         } else {
+            let store = crate::managed_files::FileStore::new(root);
+            let session = session.to_owned();
+            let selected = tokio::task::spawn_blocking(move || {
+                store.resolve_selected_parts(&session, selected_files, cancellation.as_ref())
+            })
+            .await
+            .map_err(|error| delivery_failed(error.to_string()))?
+            .map_err(delivery_failed)?;
             // Keep each position label adjacent to its image, even when the
             // ordinary JSON spills. Reserve label bytes from the text budget.
             let label_bytes = selected

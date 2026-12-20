@@ -53,6 +53,24 @@ impl Editor {
         self.text.trim().is_empty()
     }
 
+    /// Soft-wraps the prompt to `width` columns as byte ranges into `self.text`,
+    /// paired with the cursor's `(row, column)` cell in the wrapped layout.
+    pub fn row_ranges_with_cursor(&self, width: usize) -> (Vec<(usize, usize)>, (usize, usize)) {
+        if self.text.is_empty() {
+            return (vec![(0, 0)], (0, 0));
+        }
+        let mut ranges = self.rows(width);
+        let index = self.cursor_row(&ranges);
+        let (start, _) = ranges[index];
+        let mut cursor = (index, self.text[start..self.cursor].width());
+        if cursor.1 >= width.max(1) {
+            let end = self.text.len();
+            ranges.push((end, end));
+            cursor = (ranges.len() - 1, 0);
+        }
+        (ranges, cursor)
+    }
+
     /// Soft-wraps the prompt to `width` columns, with the cursor's cell in the
     /// wrapped layout.
     ///
@@ -60,18 +78,11 @@ impl Editor {
     /// wrapping and cursor placement have to agree: both come from this one
     /// pass over the buffer.
     pub fn wrapped(&self, width: usize) -> (Vec<String>, (usize, usize)) {
-        let ranges = self.rows(width);
-        let index = self.cursor_row(&ranges);
-        let (start, _) = ranges[index];
-        let mut rows: Vec<String> = ranges
-            .iter()
-            .map(|(start, end)| self.text[*start..*end].to_string())
+        let (ranges, cursor) = self.row_ranges_with_cursor(width);
+        let rows = ranges
+            .into_iter()
+            .map(|(start, end)| self.text[start..end].to_string())
             .collect();
-        let mut cursor = (index, self.text[start..self.cursor].width());
-        if cursor.1 >= width.max(1) {
-            rows.push(String::new());
-            cursor = (rows.len() - 1, 0);
-        }
         (rows, cursor)
     }
 
@@ -92,6 +103,7 @@ impl Editor {
     }
 
     /// Display rows the prompt needs at `width` columns.
+    #[cfg(test)]
     pub fn display_rows(&self, width: usize) -> usize {
         let ranges = self.rows(width);
         let index = self.cursor_row(&ranges);
