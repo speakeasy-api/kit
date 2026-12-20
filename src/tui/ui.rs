@@ -1802,6 +1802,7 @@ fn mark_evicted_in_range(app: &mut App, start: usize, end: usize) {
 
 fn evict_distant_transcript_cache(app: &mut App) {
     if app.cached_transcript_rows <= crate::tui::app::MAX_CACHED_TRANSCRIPT_ROWS {
+        app.eviction_pinned_floor = None;
         return;
     }
     let len = app.blocks.len();
@@ -1809,29 +1810,72 @@ fn evict_distant_transcript_cache(app: &mut App) {
         return;
     };
     let sel_range = selection_block_range(app);
+    let floor_key = crate::tui::app::EvictionPinnedFloor {
+        cached_rows: app.cached_transcript_rows,
+        vis_start,
+        vis_end,
+        selection: sel_range,
+    };
+    if app.eviction_pinned_floor == Some(floor_key) {
+        return;
+    }
     let tail_block = len - 1;
     let target = crate::tui::app::CACHED_TRANSCRIPT_ROWS_TARGET;
-    let is_pinned = |index: usize| {
-        index == tail_block
-            || (index >= vis_start && index <= vis_end)
-            || sel_range.is_some_and(|(s, e)| index >= s && index <= e)
-    };
 
-    // Only walk resident (non-evicted) block indices, evicting furthest from
-    // the visible viewport first until the row target is met or only pinned
-    // blocks remain resident.
-    let below: Vec<usize> = app
-        .resident_transcript_blocks
-        .range(..vis_start)
-        .copied()
-        .filter(|&index| !is_pinned(index))
-        .collect();
-    let mut above: Vec<usize> = app
-        .resident_transcript_blocks
-        .range(vis_end.saturating_add(1)..)
-        .copied()
-        .filter(|&index| !is_pinned(index))
-        .collect();
+    // Collect only evictable resident block indices outside both the visible
+    // viewport and any active selection, so an oversized selection never
+    // causes repeated scans across pinned history.
+    let mut below = Vec::new();
+    let mut above = Vec::new();
+    match sel_range {
+        Some((sel_start, sel_end)) => {
+            let below_first_end = vis_start.min(sel_start);
+            below.extend(
+                app.resident_transcript_blocks
+                    .range(..below_first_end)
+                    .copied()
+                    .filter(|&index| index != tail_block),
+            );
+            if sel_end.saturating_add(1) < vis_start {
+                below.extend(
+                    app.resident_transcript_blocks
+                        .range(sel_end.saturating_add(1)..vis_start)
+                        .copied()
+                        .filter(|&index| index != tail_block),
+                );
+            }
+            let above_start = vis_end.saturating_add(1);
+            if above_start < sel_start {
+                above.extend(
+                    app.resident_transcript_blocks
+                        .range(above_start..sel_start)
+                        .copied()
+                        .filter(|&index| index != tail_block),
+                );
+            }
+            let above_second_start = above_start.max(sel_end.saturating_add(1));
+            above.extend(
+                app.resident_transcript_blocks
+                    .range(above_second_start..)
+                    .copied()
+                    .filter(|&index| index != tail_block),
+            );
+        }
+        None => {
+            below.extend(
+                app.resident_transcript_blocks
+                    .range(..vis_start)
+                    .copied()
+                    .filter(|&index| index != tail_block),
+            );
+            above.extend(
+                app.resident_transcript_blocks
+                    .range(vis_end.saturating_add(1)..)
+                    .copied()
+                    .filter(|&index| index != tail_block),
+            );
+        }
+    }
     let mut below_idx = 0;
 
     while app.cached_transcript_rows > target {
@@ -1865,6 +1909,14 @@ fn evict_distant_transcript_cache(app: &mut App) {
             app.rewrap_cached_bytes = app.rewrap_cached_bytes.saturating_sub(freed_rewrap_bytes);
         }
     }
+    app.eviction_pinned_floor = (app.cached_transcript_rows
+        > crate::tui::app::MAX_CACHED_TRANSCRIPT_ROWS)
+        .then_some(crate::tui::app::EvictionPinnedFloor {
+            cached_rows: app.cached_transcript_rows,
+            vis_start,
+            vis_end,
+            selection: sel_range,
+        });
 }
 
 /// Renders the transcript, tagging each line with the tool call it belongs to

@@ -573,10 +573,12 @@ struct RefreshSlot {
 type Refreshes = Mutex<HashMap<String, RefreshSlot>>;
 
 const RETRY_AFTER_PRUNE_MIN: usize = 64;
+const RETRY_AFTER_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 struct RetryAfterRegistry {
     entries: HashMap<String, tokio::time::Instant>,
     next_prune_len: usize,
+    last_prune_at: Option<tokio::time::Instant>,
 }
 
 impl Default for RetryAfterRegistry {
@@ -584,6 +586,7 @@ impl Default for RetryAfterRegistry {
         Self {
             entries: HashMap::new(),
             next_prune_len: RETRY_AFTER_PRUNE_MIN,
+            last_prune_at: None,
         }
     }
 }
@@ -670,10 +673,16 @@ impl HookOAuth {
                 if let Some(until) = now.checked_add(delay)
                     && let Ok(mut retries) = self.retry_after.lock()
                 {
-                    // Amortize expiry sweeps by doubling the threshold when
-                    // live entries remain, avoiding O(N^2) work under bursts.
-                    if retries.entries.len() >= retries.next_prune_len {
+                    // Amortize expiry sweeps on bursts and still reclaim expired
+                    // entries periodically when the entry count stabilizes.
+                    let should_prune = retries.entries.len() >= retries.next_prune_len
+                        || (retries.entries.len() >= RETRY_AFTER_PRUNE_MIN
+                            && retries.last_prune_at.is_none_or(|last| {
+                                now.saturating_duration_since(last) >= RETRY_AFTER_PRUNE_INTERVAL
+                            }));
+                    if should_prune {
                         retries.entries.retain(|_, existing| *existing > now);
+                        retries.last_prune_at = Some(now);
                         retries.next_prune_len = retries
                             .entries
                             .len()

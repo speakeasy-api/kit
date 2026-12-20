@@ -818,6 +818,14 @@ pub(super) type TaggedTranscriptLine = (super::wrap::LinkedLine, TranscriptTag);
 /// within a small fixed footprint.
 pub(super) const MAX_REWRAP_CACHED_LINES: usize = 8_192;
 pub(super) const MAX_REWRAP_CACHED_BYTES: usize = 512 * 1024;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct EvictionPinnedFloor {
+    pub cached_rows: usize,
+    pub vis_start: usize,
+    pub vis_end: usize,
+    pub selection: Option<(usize, usize)>,
+}
+
 /// Bounds rendered transcript rows kept materialized across an `App` so
 /// multi-week sessions retain bounded memory without losing scrollback.
 pub(super) const MAX_CACHED_TRANSCRIPT_ROWS: usize = 4_096;
@@ -1076,6 +1084,7 @@ pub struct App {
     pub(super) transcript_cache_width: usize,
     pub(super) cached_transcript_rows: usize,
     pub(super) resident_transcript_blocks: BTreeSet<usize>,
+    pub(super) eviction_pinned_floor: Option<EvictionPinnedFloor>,
     pub(super) rewrap_cached_lines: usize,
     pub(super) rewrap_cached_bytes: usize,
     retained_image_source_bytes: usize,
@@ -1392,6 +1401,7 @@ impl App {
             transcript_cache_width: 0,
             cached_transcript_rows: 0,
             resident_transcript_blocks: BTreeSet::new(),
+            eviction_pinned_floor: None,
             rewrap_cached_lines: 0,
             rewrap_cached_bytes: 0,
             retained_image_source_bytes: 0,
@@ -3486,6 +3496,7 @@ impl App {
         self.transcript_cache_width = 0;
         self.cached_transcript_rows = 0;
         self.resident_transcript_blocks.clear();
+        self.eviction_pinned_floor = None;
         self.rewrap_cached_lines = 0;
         self.rewrap_cached_bytes = 0;
         self.retained_image_source_bytes = 0;

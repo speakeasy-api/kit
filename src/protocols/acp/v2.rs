@@ -11288,6 +11288,18 @@ for line in sys.stdin:
                 forkable: false,
             });
         }
+        // Create a real backing session so `delete_workspace` cleans up both
+        // transcript and cursor sidecar cleanly after verifying persistence.
+        drop(
+            crate::session::open(
+                root.path(),
+                &session_id.to_string(),
+                false,
+                false,
+                final_transcript.clone(),
+            )
+            .unwrap(),
+        );
         let legacy_capacity = legacy_store.entries.capacity();
         crate::session::save_fork_cursors(root.path(), &legacy_store);
         let replayed = transcript_replay(&session_id, &final_transcript);
@@ -11334,6 +11346,12 @@ for line in sys.stdin:
                 .map(String::as_str)
                 .collect::<Vec<_>>()
         );
-        let _ = crate::session::delete_workspace(root.path(), &session_id.to_string());
+        crate::session::delete_workspace(root.path(), &session_id.to_string()).unwrap();
+        assert!(
+            crate::session::load_fork_cursors(root.path(), &session_id.to_string(), None)
+                .entries
+                .is_empty(),
+            "delete_workspace must remove the cursor sidecar cleanly"
+        );
     }
 }

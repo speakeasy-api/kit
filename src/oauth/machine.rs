@@ -118,11 +118,13 @@ pub(crate) async fn resolve_secret_ref(reference: &str) -> Result<Zeroizing<Stri
 pub(crate) struct Sessions(Mutex<SessionsRegistry>);
 
 const SESSION_PRUNE_MIN: usize = 64;
+const SESSION_PRUNE_INTERVAL_SECS: u64 = 60;
 const PREFERRED_METHOD_CAPACITY: usize = 256;
 
 struct SessionsRegistry {
     slots: HashMap<String, Arc<Mutex<Session>>>,
     next_prune_len: usize,
+    last_prune_at: u64,
     /// Retains learned auth methods for pruned bindings under a bounded cap so
     /// expiring a token does not force a rejected Basic fallback on reconnect.
     preferred_methods: HashMap<String, &'static str>,
@@ -134,6 +136,7 @@ impl Default for SessionsRegistry {
         Self {
             slots: HashMap::new(),
             next_prune_len: SESSION_PRUNE_MIN,
+            last_prune_at: 0,
             preferred_methods: HashMap::new(),
             preferred_order: VecDeque::new(),
         }
@@ -162,10 +165,15 @@ impl Sessions {
         let (slot, pruned) = {
             let mut registry = self.0.lock().await;
             let mut pruned = Vec::new();
-            // Amortize expiry sweeps by doubling `next_prune_len` when active
-            // slots remain, avoiding O(N) scans under the shared lock.
-            if registry.slots.len() >= registry.next_prune_len {
-                let current_time = now();
+            // Sweep on burst growth or periodically once the registry is at
+            // least `SESSION_PRUNE_MIN` so idle expired bindings are still
+            // reclaimed when the total binding count stabilizes.
+            let current_time = now();
+            let should_prune = registry.slots.len() >= registry.next_prune_len
+                || (registry.slots.len() >= SESSION_PRUNE_MIN
+                    && current_time.saturating_sub(registry.last_prune_at)
+                        >= SESSION_PRUNE_INTERVAL_SECS);
+            if should_prune {
                 let mut remembered = Vec::new();
                 registry.slots.retain(|existing_key, slot| {
                     let Some(guard) = (existing_key != key && Arc::strong_count(slot) == 1)
@@ -187,6 +195,7 @@ impl Sessions {
                 for (existing_key, method) in remembered {
                     registry.remember_method(existing_key, method);
                 }
+                registry.last_prune_at = current_time;
                 registry.next_prune_len = registry
                     .slots
                     .len()
@@ -345,5 +354,29 @@ mod tests {
         assert_eq!(reconnected.preferred_method, Some("client_secret_post"));
         drop(reconnected);
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn periodic_sweep_reclaims_expired_slots_at_stable_binding_count() {
+        let sessions = Sessions::default();
+        let mut held = Vec::new();
+        for i in 0..SESSION_PRUNE_MIN {
+            let mut slot = sessions.lock(&format!("held-{i}")).await;
+            slot.publish("old".into(), Some(now()), "basic").unwrap();
+            held.push(slot);
+        }
+        // First sweep sees all 64 slots held and raises next_prune_len to 128.
+        drop(sessions.lock("active").await);
+        assert!(sessions.0.lock().await.next_prune_len > SESSION_PRUNE_MIN);
+
+        // Release all held slots and advance past the periodic sweep interval.
+        drop(held);
+        sessions.0.lock().await.last_prune_at =
+            now().saturating_sub(SESSION_PRUNE_INTERVAL_SECS + 1);
+        drop(sessions.lock("active").await);
+
+        let registry = sessions.0.lock().await;
+        assert_eq!(registry.slots.len(), 1);
+        assert!(registry.slots.contains_key("active"));
     }
 }
