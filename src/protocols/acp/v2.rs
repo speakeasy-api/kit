@@ -1060,7 +1060,7 @@ impl Server {
         request: wire::NewSessionRequest,
         connection: V2ConnectionTo<Client>,
     ) -> Result<(wire::NewSessionResponse, oneshot::Sender<()>), AcpRuntimeError> {
-        Runtime::workspace_root(&request.cwd.0)?;
+        Runtime::workspace_root_async(&request.cwd.0).await?;
         let claim = self.runtime.claim_session()?;
         let attached = self
             .attach_session(
@@ -1110,17 +1110,24 @@ impl Server {
     > {
         let replay = request.replay_from.is_some();
         let replay_cursor = parse_replay_cursor(request.replay_from.as_ref(), &request.session_id)?;
-        let root = Runtime::workspace_root(&request.cwd.0)?;
+        let root = Runtime::workspace_root_async(&request.cwd.0).await?;
         let claim = self
             .runtime
             .claim_session_load(&request.session_id.to_string())?;
-        if !claim.is_configured()
-            && !crate::session::belongs_to_workspace(&root, &request.session_id.to_string())
-                .map_err(AcpRuntimeError::Loop)?
-        {
-            return Err(AcpRuntimeError::SessionNotFound(
-                request.session_id.to_string(),
-            ));
+        if !claim.is_configured() {
+            let check_root = root.clone();
+            let check_id = request.session_id.to_string();
+            let belongs = tokio::task::spawn_blocking(move || {
+                crate::session::belongs_to_workspace(&check_root, &check_id)
+            })
+            .await
+            .map_err(|error| AcpRuntimeError::Loop(format!("session lookup failed: {error}")))?
+            .map_err(AcpRuntimeError::Loop)?;
+            if !belongs {
+                return Err(AcpRuntimeError::SessionNotFound(
+                    request.session_id.to_string(),
+                ));
+            }
         }
         let attached = self
             .attach_session(
@@ -1160,13 +1167,14 @@ impl Server {
             .map(|cursor| crate::protocols::acp::session_pagination::Cursor::parse(cursor.as_ref()))
             .transpose()
             .map_err(|_| ListSessionsError::InvalidCursor)?;
-        let cwd = Runtime::workspace_root(
+        let cwd = Runtime::workspace_root_async(
             request
                 .cwd
                 .as_ref()
                 .map(|path| path.0.as_path())
                 .unwrap_or(self.runtime.root()),
         )
+        .await
         .map_err(|error| {
             if cursor.is_some() {
                 ListSessionsError::InvalidCursor

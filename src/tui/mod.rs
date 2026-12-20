@@ -3329,11 +3329,17 @@ async fn run_client(
                                     };
                                     // Session switching has no `--force` flag. Reclaim only a
                                     // lock that the OS proves no live Kit process still holds.
-                                    if let Err(error) = crate::session::load(&root, &requested_id)
-                                        .and_then(|_| {
-                                            crate::session::remove_stale_lock(&root, &requested_id)
-                                        })
-                                    {
+                                    let prepare_root = root.clone();
+                                    let prepare_id = requested_id.clone();
+                                    let prepared = tokio::task::spawn_blocking(move || {
+                                        crate::session::prepare_resume(&prepare_root, &prepare_id)
+                                    })
+                                    .await
+                                    .map_err(|error| {
+                                        format!("session resume check failed: {error}")
+                                    })
+                                    .and_then(|result| result);
+                                    if let Err(error) = prepared {
                                         app.note(format!("could not resume session: {error}"));
                                         continue;
                                     }

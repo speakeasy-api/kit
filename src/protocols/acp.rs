@@ -1834,7 +1834,7 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<(NewSessionResponse, oneshot::Sender<()>), AcpRuntimeError> {
         // session/new retains the configured-or-generated selection semantics.
-        Runtime::workspace_root(&request.cwd)?;
+        Runtime::workspace_root_async(&request.cwd).await?;
         let claim = self.runtime.claim_session()?;
         let attached = self
             .attach_session(
@@ -1872,14 +1872,16 @@ impl Server {
             .map(|cursor| session_pagination::Cursor::parse(cursor.as_ref()))
             .transpose()
             .map_err(|_| ListSessionsError::InvalidCursor)?;
-        let cwd = Runtime::workspace_root(request.cwd.as_deref().unwrap_or(self.runtime.root()))
-            .map_err(|error| {
-                if cursor.is_some() {
-                    ListSessionsError::InvalidCursor
-                } else {
-                    ListSessionsError::Runtime(error)
-                }
-            })?;
+        let cwd =
+            Runtime::workspace_root_async(request.cwd.as_deref().unwrap_or(self.runtime.root()))
+                .await
+                .map_err(|error| {
+                    if cursor.is_some() {
+                        ListSessionsError::InvalidCursor
+                    } else {
+                        ListSessionsError::Runtime(error)
+                    }
+                })?;
         let page = if let Some(cursor) = cursor {
             self.catalog_pages
                 .resume(&cwd, cursor, SESSION_LIST_PAGE_SIZE)

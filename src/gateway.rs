@@ -634,7 +634,15 @@ async fn handle(
                     ])));
                 }
                 drop(entries);
-                if !crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)? {
+                let check_root = root.clone();
+                let check_id = id.clone();
+                let belongs = tokio::task::spawn_blocking(move || {
+                    crate::session::belongs_to_workspace(&check_root, &check_id)
+                })
+                .await
+                .map_err(|error| Failure::unavailable(format!("session lookup failed: {error}")))?
+                .map_err(Failure::bad)?;
+                if !belongs {
                     return Err(Failure::root("session does not belong to this project"));
                 }
             }
