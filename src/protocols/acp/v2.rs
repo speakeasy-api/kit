@@ -836,6 +836,7 @@ struct Server {
     sessions: Mutex<HashMap<wire::SessionId, SessionHandle>>,
     catalog_pages: crate::protocols::acp::session_pagination::CatalogPages,
     file_search: Arc<Mutex<Option<crate::file_search::WorkspaceFileSearchState>>>,
+    restore_permits: Arc<tokio::sync::Semaphore>,
 }
 
 impl Server {
@@ -865,6 +866,7 @@ impl Server {
             sessions: Mutex::new(HashMap::new()),
             catalog_pages: crate::protocols::acp::session_pagination::CatalogPages::default(),
             file_search: Arc::new(Mutex::new(None)),
+            restore_permits: Arc::new(tokio::sync::Semaphore::new(4)),
         }
     }
 
@@ -1114,18 +1116,29 @@ impl Server {
         let claim = self
             .runtime
             .claim_session_load(&request.session_id.to_string())?;
-        if !claim.is_configured()
-            && !crate::session::belongs_to_workspace(&root, &request.session_id.to_string())
-                .map_err(AcpRuntimeError::Loop)?
-        {
-            return Err(AcpRuntimeError::SessionNotFound(
-                request.session_id.to_string(),
-            ));
+        if !claim.is_configured() {
+            let _permit = Arc::clone(&self.restore_permits)
+                .acquire_owned()
+                .await
+                .map_err(|_| AcpRuntimeError::ClientClosed)?;
+            let check_root = root.clone();
+            let check_id = request.session_id.to_string();
+            let belongs = tokio::task::spawn_blocking(move || {
+                crate::session::belongs_to_workspace(&check_root, &check_id)
+            })
+            .await
+            .map_err(|error| AcpRuntimeError::Loop(format!("session lookup failed: {error}")))?
+            .map_err(AcpRuntimeError::Loop)?;
+            if !belongs {
+                return Err(AcpRuntimeError::SessionNotFound(
+                    request.session_id.to_string(),
+                ));
+            }
         }
         let attached = self
             .attach_session(
                 SessionSetup {
-                    cwd: request.cwd.0,
+                    cwd: root,
                     additional_directories: request
                         .additional_directories
                         .into_iter()
@@ -1160,13 +1173,14 @@ impl Server {
             .map(|cursor| crate::protocols::acp::session_pagination::Cursor::parse(cursor.as_ref()))
             .transpose()
             .map_err(|_| ListSessionsError::InvalidCursor)?;
-        let cwd = Runtime::workspace_root(
+        let cwd = Runtime::workspace_root_async(
             request
                 .cwd
                 .as_ref()
                 .map(|path| path.0.as_path())
                 .unwrap_or(self.runtime.root()),
         )
+        .await
         .map_err(|error| {
             if cursor.is_some() {
                 ListSessionsError::InvalidCursor

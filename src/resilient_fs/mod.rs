@@ -777,6 +777,16 @@ pub fn best_effort_global() -> &'static Fs {
     BEST_EFFORT_GLOBAL.get_or_init(|| global().best_effort(64 * 1024 * 1024, 4096))
 }
 
+/// Lock-free native file reader returned by [`Fs::open_clean_native_reader`]
+/// when no in-memory overlay entries, pending operations, or redirects exist.
+pub(crate) struct CleanNativeReader(Box<dyn BackendFile>);
+
+impl Read for CleanNativeReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
 impl Fs {
     pub fn new(backend: Arc<dyn Backend>) -> Self {
         Self::with_budget(backend, 64 * 1024 * 1024, 4096)
@@ -2336,6 +2346,36 @@ impl Fs {
         image.read_at(0, &mut data)?;
         Ok(std::mem::take(&mut *data))
     }
+
+    /// Opens a clean native file for lock-free streaming reads when no overlay
+    /// entries, pending operations, or redirects are active. Returns `Ok(None)`
+    /// when callers should fall back to [`Self::read`] so dirty overlays apply
+    /// buffered patches in one pass.
+    pub(crate) fn open_clean_native_reader<P: AsRef<Path>>(
+        &self,
+        path: P,
+    ) -> io::Result<Option<CleanNativeReader>> {
+        let norm = self.norm(path.as_ref())?;
+        let fast = {
+            let s = self.state()?;
+            s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
+        };
+        if !fast {
+            return Ok(None);
+        }
+        self.secure_path_disk(&norm, false)?;
+        self.service
+            .backend
+            .open(
+                &norm,
+                &DiskOpenOptions {
+                    read: true,
+                    ..Default::default()
+                },
+            )
+            .map(|file| Some(CleanNativeReader(file)))
+    }
+
     pub fn read_to_string<P: AsRef<Path>>(&self, path: P) -> io::Result<String> {
         String::from_utf8(self.read(path)?)
             .map_err(|e| error(io::ErrorKind::InvalidData, &e.to_string()))

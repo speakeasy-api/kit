@@ -20,19 +20,20 @@ use std::{
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
-        Arc,
+        Arc, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
 };
 use tokio::{
     io::AsyncWriteExt,
-    sync::{Mutex, mpsc, oneshot, watch},
+    sync::{Mutex, Semaphore, mpsc, oneshot, watch},
 };
 const LEASE: Duration = Duration::from_secs(15);
 const MAX_REPLAY: usize = 8 * 1024 * 1024;
 const MAX_HTTP_FRAME: usize = 1024 * 1024;
 const MAX_QUEUE: usize = 4096;
+const MAX_CONCURRENT_RESTORE_CHECKS: usize = 4;
 
 fn object<const N: usize>(fields: [(&str, Value); N]) -> Value {
     Value::Object(
@@ -294,6 +295,133 @@ impl IntoResponse for Failure {
             .into_response()
     }
 }
+type RestoreCheckSender = watch::Sender<Option<Result<bool, String>>>;
+type RestoreCheckMap = std::sync::Mutex<HashMap<(PathBuf, String), Weak<RestoreCheckSender>>>;
+
+/// Bounds blocking-pool admission and coalesces concurrent workspace ownership
+/// checks for the same `(root, session_id)` pair.
+///
+/// Writers: `belongs_to_workspace` inserts on miss; `RestoreCheckGuard::drop`
+/// removes the entry only when the stored `Weak` still matches the finishing
+/// sender. The map lock never spans `.await` or drops senders while held.
+struct RestoreChecks {
+    permits: Arc<Semaphore>,
+    in_flight: Arc<RestoreCheckMap>,
+}
+
+impl Default for RestoreChecks {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(MAX_CONCURRENT_RESTORE_CHECKS)),
+            in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+struct RestoreCheckGuard {
+    in_flight: Arc<RestoreCheckMap>,
+    key: (PathBuf, String),
+    tx: Weak<RestoreCheckSender>,
+}
+
+impl Drop for RestoreCheckGuard {
+    fn drop(&mut self) {
+        let removed = if let Ok(mut map) = self.in_flight.lock() {
+            if map
+                .get(&self.key)
+                .is_some_and(|entry| entry.ptr_eq(&self.tx))
+            {
+                map.remove(&self.key)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        drop(removed);
+    }
+}
+
+impl RestoreChecks {
+    async fn belongs_to_workspace(&self, root: PathBuf, id: String) -> Result<bool, Failure> {
+        let key = (root.clone(), id.clone());
+        let (mut rx, spawn_tx) = {
+            let mut map = self
+                .in_flight
+                .lock()
+                .map_err(|_| Failure::unavailable("gateway restore lookup state poisoned"))?;
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                (existing.subscribe(), None)
+            } else {
+                let (tx, rx) = watch::channel(None);
+                let tx = Arc::new(tx);
+                map.insert(key.clone(), Arc::downgrade(&tx));
+                (rx, Some(tx))
+            }
+        };
+        if let Some(tx) = spawn_tx {
+            let permits = Arc::clone(&self.permits);
+            let in_flight = Arc::clone(&self.in_flight);
+            let guard = RestoreCheckGuard {
+                in_flight,
+                key,
+                tx: Arc::downgrade(&tx),
+            };
+            tokio::spawn(async move {
+                let _guard = guard;
+                let Ok(_permit) = permits.acquire_owned().await else {
+                    return;
+                };
+                // Decide zero-waiter abandonment atomically with map removal so
+                // a reconnect cannot subscribe to a sender that exits without
+                // publishing a result.
+                let abandoned = {
+                    let removed = if let Ok(mut map) = _guard.in_flight.lock() {
+                        if tx.receiver_count() == 0 {
+                            let removed = if map
+                                .get(&_guard.key)
+                                .is_some_and(|entry| entry.ptr_eq(&_guard.tx))
+                            {
+                                map.remove(&_guard.key)
+                            } else {
+                                None
+                            };
+                            Some(removed)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    removed.is_some()
+                };
+                if abandoned {
+                    return;
+                }
+                let result = tokio::task::spawn_blocking(move || {
+                    crate::session::belongs_to_workspace(&root, &id)
+                })
+                .await
+                .map_err(|error| format!("session lookup failed: {error}"))
+                .and_then(|result| result);
+                // Store the completed result even if receiver_count() is
+                // momentarily zero so any subscriber that joined before guard
+                // drop still observes it.
+                let _ = tx.send_replace(Some(result));
+            });
+        }
+        let outcome = rx
+            .wait_for(Option::is_some)
+            .await
+            .map_err(|_| Failure::unavailable("session lookup failed"))?;
+        match outcome.as_ref() {
+            Some(Ok(belongs)) => Ok(*belongs),
+            Some(Err(error)) => Err(Failure::bad(error.clone())),
+            None => Err(Failure::unavailable("session lookup failed")),
+        }
+    }
+}
+
 struct Gateway {
     // Set only by shutdown while holding sessions; checked again under that
     // lock by create/restore so late HTTP requests cannot escape the drain.
@@ -304,8 +432,19 @@ struct Gateway {
     // completed actors; shutdown takes all entries. No guard spans await or child
     // teardown. Before insertion Child is kill-on-drop; afterwards actor owns it.
     sessions: Mutex<HashMap<String, Entry>>,
+    restore_checks: RestoreChecks,
 }
 impl Gateway {
+    fn new(token: BearerToken, roots: Vec<PathBuf>) -> Arc<Self> {
+        Arc::new(Self {
+            stopping: AtomicBool::new(false),
+            token,
+            roots,
+            sessions: Mutex::new(HashMap::new()),
+            restore_checks: RestoreChecks::default(),
+        })
+    }
+
     async fn reclaim_exited(&self) {
         let exited: Vec<_> = {
             let mut entries = self.sessions.lock().await;
@@ -459,12 +598,7 @@ pub async fn run(args: Args) -> Result<(), Box<dyn std::error::Error>> {
     if roots.is_empty() {
         return Err("at least one --project directory is required".into());
     }
-    let gateway = Arc::new(Gateway {
-        stopping: AtomicBool::new(false),
-        token: BearerToken::load(&path)?,
-        roots,
-        sessions: Mutex::new(HashMap::new()),
-    });
+    let gateway = Gateway::new(BearerToken::load(&path)?, roots);
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     eprintln!(
         "Kit gateway listening on http://{} (private trusted clients only)",
@@ -634,7 +768,11 @@ async fn handle(
                     ])));
                 }
                 drop(entries);
-                if !crate::session::belongs_to_workspace(&root, &id).map_err(Failure::bad)? {
+                let belongs = gateway
+                    .restore_checks
+                    .belongs_to_workspace(root.clone(), id.clone())
+                    .await?;
+                if !belongs {
                     return Err(Failure::root("session does not belong to this project"));
                 }
             }

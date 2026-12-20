@@ -848,7 +848,7 @@ fn resolve_delete_workspace_in(
             session_id,
             false,
             false,
-            HistoricalCapture::None,
+            HistoricalCapture::ValidateOnly,
         )?
         .is_some()
             || marker
@@ -939,7 +939,7 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         session_id,
         false,
         false,
-        HistoricalCapture::None,
+        HistoricalCapture::ValidateOnly,
     )?
     else {
         // Recovery above drained queued transcript operations. Recheck under
@@ -1045,6 +1045,34 @@ fn finish_delete_recovery(filesystem: &Fs) -> Result<(), String> {
 /// repair back is reserved for [`open`], which holds the transcript's lock.
 pub fn load(root: &Path, session_id: &str) -> Result<Vec<Item>, String> {
     load_in(root, &default_directory()?, session_id)
+}
+
+/// Validates that `session_id` exists and is loadable for `root`, then clears
+/// any stale lock without retaining the full transcript in memory.
+#[cfg(feature = "tui")]
+pub(crate) fn prepare_resume(root: &Path, session_id: &str) -> Result<(), String> {
+    validate_id(session_id)?;
+    prepare_resume_in(root, &default_directory()?, session_id)
+}
+
+#[cfg(any(feature = "tui", test))]
+fn prepare_resume_in(root: &Path, directory: &Path, session_id: &str) -> Result<(), String> {
+    validate_id(session_id)?;
+    let workspace_root = canonical_workspace(root);
+    if select_authority_with(
+        fs::best_effort_global(),
+        directory,
+        &workspace_root,
+        session_id,
+        true,
+        false,
+        HistoricalCapture::ValidateOnly,
+    )?
+    .is_none()
+    {
+        return Err(format!("session {session_id:?} does not exist"));
+    }
+    remove_stale_lock_in(&workspace_root, directory, session_id)
 }
 
 pub(crate) fn load_in(
@@ -2779,6 +2807,9 @@ struct HistorySelection {
 /// Controls how much pre-compaction state `read_record_lines` summarizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HistoricalCapture {
+    /// Validate transcript structure and workspace ownership without retaining
+    /// parsed items in memory when ancestry comparison is not required.
+    ValidateOnly,
     /// Do not summarize superseded pre-compaction states.
     None,
     /// Summarize catalog metadata (`is_subagent`, bounded `title`, latest
@@ -2803,8 +2834,12 @@ impl HistoricalCapture {
     fn capture_title_seed(self, has_workspace_root: bool) -> bool {
         match self {
             Self::Migration { only_if_unbound } => !only_if_unbound || !has_workspace_root,
-            Self::None | Self::Catalog => false,
+            Self::ValidateOnly | Self::None | Self::Catalog => false,
         }
+    }
+
+    fn retains_items(self) -> bool {
+        self != Self::ValidateOnly
     }
 }
 
@@ -2825,7 +2860,10 @@ impl HistoricalSummary {
         capture: HistoricalCapture,
         has_workspace_root: bool,
     ) {
-        if capture == HistoricalCapture::None {
+        if matches!(
+            capture,
+            HistoricalCapture::ValidateOnly | HistoricalCapture::None
+        ) {
             return;
         }
         if !self.is_subagent && items.iter().any(is_subagent_item) {
@@ -2864,7 +2902,10 @@ impl HistoricalSummary {
         capture: HistoricalCapture,
         has_workspace_root: bool,
     ) {
-        if capture == HistoricalCapture::None {
+        if matches!(
+            capture,
+            HistoricalCapture::ValidateOnly | HistoricalCapture::None
+        ) {
             return;
         }
         if !self.is_subagent && items.iter().any(is_subagent_item) {
@@ -2987,6 +3028,8 @@ fn read_record_lines<S: AsRef<str>>(
     historical_capture: HistoricalCapture,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
     let mut items = Vec::new();
+    let mut has_items = false;
+    let retain_items = capture_ancestry || historical_capture.retains_items();
     let mut children = BTreeMap::new();
     let mut ancestry = Vec::new();
     let mut reasoning_effort = None;
@@ -3162,10 +3205,11 @@ fn read_record_lines<S: AsRef<str>>(
             record.snapshot,
         ) {
             (Some(item), None, None, None, None) if record.schema_version <= SCHEMA_VERSION => {
+                has_items = true;
                 if capture_ancestry {
                     items.push(item.clone());
                     ancestry.push((HistoryEntry::Item(item), current_selection()));
-                } else {
+                } else if retain_items {
                     items.push(item);
                 }
             }
@@ -3179,6 +3223,7 @@ fn read_record_lines<S: AsRef<str>>(
                         | EXECUTION_SCHEMA_VERSION
                 ) && !replacement.is_empty() =>
             {
+                has_items = true;
                 if !items.is_empty() {
                     historical.observe_owned(
                         std::mem::take(&mut items),
@@ -3189,7 +3234,7 @@ fn read_record_lines<S: AsRef<str>>(
                 if capture_ancestry {
                     items = replacement.clone();
                     ancestry.push((HistoryEntry::Replacement(replacement), current_selection()));
-                } else {
+                } else if retain_items {
                     items = replacement;
                 }
             }
@@ -3207,7 +3252,7 @@ fn read_record_lines<S: AsRef<str>>(
                 if capture_ancestry {
                     children.insert(child.id.clone(), child.clone());
                     ancestry.push((HistoryEntry::Child(Box::new(child)), current_selection()));
-                } else {
+                } else if retain_items {
                     children.insert(child.id.clone(), child);
                 }
             }
@@ -3222,9 +3267,15 @@ fn read_record_lines<S: AsRef<str>>(
                     && !snapshot.replacement.is_empty() =>
             {
                 let mut next = BTreeMap::new();
+                let mut seen_children = (!retain_items)
+                    .then(|| std::collections::HashSet::with_capacity(snapshot.children.len()));
                 for child in &snapshot.children {
                     child.validate()?;
-                    if next.insert(child.id.clone(), child.clone()).is_some() {
+                    if let Some(seen) = seen_children.as_mut() {
+                        if !seen.insert(child.id.as_str()) {
+                            return Err("duplicate child identity in session snapshot".into());
+                        }
+                    } else if next.insert(child.id.clone(), child.clone()).is_some() {
                         return Err("duplicate child identity in session snapshot".into());
                     }
                 }
@@ -3238,6 +3289,7 @@ fn read_record_lines<S: AsRef<str>>(
                 if snapshot.title_seed.as_ref().is_some_and(Vec::is_empty) {
                     return Err("empty title seed in session snapshot".into());
                 }
+                has_items = true;
                 children = next;
                 if capture_ancestry {
                     if let Some(seed) = &snapshot.title_seed {
@@ -3249,7 +3301,7 @@ fn read_record_lines<S: AsRef<str>>(
                     }
                     items = snapshot.replacement.clone();
                     ancestry.push((HistoryEntry::Snapshot(snapshot), current_selection()));
-                } else {
+                } else if retain_items {
                     if let Some(seed) = snapshot.title_seed {
                         historical.observe_owned(
                             seed,
@@ -3277,7 +3329,7 @@ fn read_record_lines<S: AsRef<str>>(
     if let Some(target) = redirect {
         return Ok((workspace_root, StoredTranscript::Redirect(target)));
     }
-    if items.is_empty() {
+    if !has_items {
         return Err(format!("session transcript {} is empty", path.display()));
     }
     Ok((
@@ -4745,7 +4797,16 @@ fn belongs_to_workspace_in(
 ) -> Result<bool, String> {
     validate_id(session_id)?;
     let root = canonical_workspace(root);
-    Ok(select_authority(global_directory, &root, session_id)?.is_some())
+    Ok(select_authority_with(
+        fs::best_effort_global(),
+        global_directory,
+        &root,
+        session_id,
+        true,
+        false,
+        HistoricalCapture::ValidateOnly,
+    )?
+    .is_some())
 }
 
 #[cfg(test)]
@@ -4917,8 +4978,8 @@ fn read_authority_candidate(
         path,
         session_id,
         tolerate_incomplete_tail,
-        true,
-        HistoricalCapture::None,
+        false,
+        HistoricalCapture::ValidateOnly,
     )
 }
 
@@ -4930,6 +4991,27 @@ fn read_authority_candidate_with_options(
     capture_ancestry: bool,
     historical_capture: HistoricalCapture,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
+    if !tolerate_incomplete_tail
+        && let Some(reader) = filesystem
+            .open_clean_native_reader(path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?
+    {
+        let lines = BufReader::new(reader)
+            .lines()
+            .enumerate()
+            .map(|(index, line)| {
+                line.map_err(|error| {
+                    format!("could not read transcript line {}: {error}", index + 1)
+                })
+            });
+        return read_record_lines(
+            path,
+            session_id,
+            lines,
+            capture_ancestry,
+            historical_capture,
+        );
+    }
     let bytes = transcript_snapshot(filesystem, path, tolerate_incomplete_tail)?;
     read_records_bytes_with_options(
         path,
@@ -12136,5 +12218,46 @@ mod tests {
             serde_json::to_vec(&borrowed_replace).unwrap(),
             serde_json::to_vec(&owned_replace).unwrap()
         );
+    }
+
+    #[test]
+    fn prepare_resume_validates_transcript_and_clears_stale_lock() {
+        let workspace = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let storage = tempfile::tempdir().unwrap();
+        let opened = open_in(
+            workspace.path(),
+            storage.path(),
+            "resume-check",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "hello")],
+        )
+        .unwrap();
+        drop(opened);
+
+        let scoped_dir =
+            workspace_storage_directory(storage.path(), &canonical_workspace(workspace.path()));
+        let stale_lock = lock_path(&scoped_dir, "resume-check");
+        std::fs::write(&stale_lock, b"stale").unwrap();
+        assert!(stale_lock.exists());
+
+        prepare_resume_in(workspace.path(), storage.path(), "resume-check").unwrap();
+        assert!(!stale_lock.exists());
+
+        assert!(prepare_resume_in(other.path(), storage.path(), "resume-check").is_err());
+        assert!(prepare_resume_in(workspace.path(), storage.path(), "missing").is_err());
+        assert!(prepare_resume_in(workspace.path(), storage.path(), "../bad").is_err());
+
+        // Corrupt the transcript and verify ValidateOnly still rejects it.
+        let path = super::transcript_path(&scoped_dir, "resume-check");
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap()
+            .write_all(b"not-valid-json\n")
+            .unwrap();
+        assert!(prepare_resume_in(workspace.path(), storage.path(), "resume-check").is_err());
+        assert!(belongs_to_workspace_in(workspace.path(), storage.path(), "resume-check").is_err());
     }
 }

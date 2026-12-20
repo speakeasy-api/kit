@@ -1709,7 +1709,7 @@ impl Runtime {
         self: &Arc<Self>,
         cwd: &Path,
     ) -> Result<Arc<Self>, AcpRuntimeError> {
-        let root = Self::workspace_root(cwd)?;
+        let root = Self::workspace_root_async(cwd).await?;
         if root == self.root {
             return Ok(Arc::clone(self));
         }
@@ -1726,6 +1726,70 @@ impl Runtime {
             .mcp
             .for_workspace(&root, plugins.clone())
             .await
+            .map_err(AcpRuntimeError::Loop)?;
+        let setup_root = root.clone();
+        let setup_plugins = plugins.clone();
+        let fallback_package_roots = self.skill_package_roots.clone();
+        let fallback_skill_directories = self.skill_directories.clone();
+        let hooks_enabled = self.hooks_enabled;
+        let credential_storage = self.credential_storage.clone();
+        let (skills, skill_package_roots, skill_directories, dynamic_skill_tool, hooks) =
+            tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let (package_roots, skill_directories, dynamic_skill_tool, skills) =
+                    if let Some(plugins) = setup_plugins {
+                        let snapshot = plugins.snapshot();
+                        let package_roots = snapshot.package_roots.clone();
+                        let skill_directories = snapshot.skill_directories.clone();
+                        let skills =
+                            build_skill_tools(&setup_root, &package_roots, &skill_directories);
+                        let initial_tool =
+                            if package_roots.is_empty() && skill_directories.is_empty() {
+                                skills.tool_registry().get(&ToolName::new("skill"))
+                            } else {
+                                None
+                            };
+                        let dynamic_skill_tool: Arc<dyn Tool> =
+                            Arc::new(DynamicSkillTool::new_with_base(
+                                setup_root.clone(),
+                                plugins,
+                                initial_tool,
+                            )?);
+                        (
+                            package_roots,
+                            skill_directories,
+                            Some(dynamic_skill_tool),
+                            skills,
+                        )
+                    } else {
+                        let skills = build_skill_tools(
+                            &setup_root,
+                            &fallback_package_roots,
+                            &fallback_skill_directories,
+                        );
+                        (
+                            fallback_package_roots,
+                            fallback_skill_directories,
+                            None,
+                            skills,
+                        )
+                    };
+                let hooks = if hooks_enabled {
+                    crate::ahp::Hooks::load(&setup_root, &credential_storage)
+                } else {
+                    None
+                };
+                Ok((
+                    skills,
+                    package_roots,
+                    skill_directories,
+                    dynamic_skill_tool,
+                    hooks,
+                ))
+            })
+            .await
+            .map_err(|error| {
+                AcpRuntimeError::Loop(format!("workspace runtime setup failed: {error}"))
+            })?
             .map_err(AcpRuntimeError::Loop)?;
         let runtime = Self {
             ask_user_enabled: self.ask_user_enabled,
@@ -1748,23 +1812,35 @@ impl Runtime {
             hook_parent_event: Mutex::new(None),
             mcp,
             eager_mcp_initialization: self.eager_mcp_initialization,
-            plugin_runtime: None,
-            dynamic_skill_tool: None,
-            skills: build_skill_tools(&root, &self.skill_package_roots, &self.skill_directories),
+            plugin_runtime: plugins,
+            dynamic_skill_tool,
+            skills,
             skill_poll_interval: self.skill_poll_interval,
             skill_scan: tokio::sync::Mutex::new(SkillScanCache::default()),
-            skill_package_roots: self.skill_package_roots.clone(),
-            skill_directories: self.skill_directories.clone(),
-            hooks: if self.hooks_enabled {
-                crate::ahp::Hooks::load(&root, &self.credential_storage)
-            } else {
-                None
-            },
+            skill_package_roots,
+            skill_directories,
+            hooks,
             hooks_enabled: self.hooks_enabled,
             compaction: self.compaction,
         };
-        // Dynamic plugin catalogs must use the newly resolved workspace roots.
-        Self::with_plugin_runtime(Arc::new(runtime), plugins).map_err(AcpRuntimeError::Loop)
+        Ok(Arc::new(runtime))
+    }
+
+    pub(crate) async fn workspace_root_async(cwd: &Path) -> Result<PathBuf, AcpRuntimeError> {
+        if cwd.to_str().is_none() {
+            return Err(AcpRuntimeError::Sdk(
+                "session cwd is not valid UTF-8".into(),
+            ));
+        }
+        if !cwd.is_absolute() {
+            return Err(AcpRuntimeError::Loop("session cwd must be absolute".into()));
+        }
+        let cwd = cwd.to_path_buf();
+        tokio::task::spawn_blocking(move || Self::workspace_root(&cwd))
+            .await
+            .map_err(|error| {
+                AcpRuntimeError::Loop(format!("workspace path validation failed: {error}"))
+            })?
     }
 
     pub(crate) fn workspace_root(cwd: &Path) -> Result<PathBuf, AcpRuntimeError> {
