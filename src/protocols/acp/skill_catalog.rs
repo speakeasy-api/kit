@@ -47,13 +47,20 @@ pub(super) async fn poll_commands(
     mut publish: impl FnMut(Vec<(String, String)>),
 ) {
     let mut previous = None;
+    let mut previous_skills: Option<std::sync::Arc<[Skill]>> = None;
     loop {
         match runtime.polled_skills().await {
             Ok(skills) => {
-                let current = commands(&skills);
-                if previous.as_ref() != Some(&current) {
-                    publish(current.clone());
-                    previous = Some(current);
+                if previous_skills
+                    .as_ref()
+                    .is_none_or(|prev| !std::sync::Arc::ptr_eq(prev, &skills))
+                {
+                    let current = commands(&skills);
+                    if previous.as_ref() != Some(&current) {
+                        publish(current.clone());
+                        previous = Some(current);
+                    }
+                    previous_skills = Some(skills);
                 }
             }
             Err(error) => {

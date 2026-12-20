@@ -231,10 +231,35 @@ mod test_support {
         assert!(cached_test_skill_body(&initial).contains("first body"));
         write_cached_test_skill(root.path(), "second body");
         let cached = runtime.polled_skills().await.unwrap();
+        assert!(Arc::ptr_eq(&initial, &cached));
         assert!(cached_test_skill_body(&cached).contains("first body"));
         tokio::time::advance(interval).await;
         let refreshed = runtime.polled_skills().await.unwrap();
+        assert!(!Arc::ptr_eq(&initial, &refreshed));
         assert!(cached_test_skill_body(&refreshed).contains("second body"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn polled_skills_reuses_arc_on_unchanged_stat_cache_hit() {
+        let root = tempfile::tempdir().unwrap();
+        write_cached_test_skill(root.path(), "stable body");
+        // Wait past SKILL_RACY_CLEAN_WINDOW so both mtime and kernel ctime are
+        // eligible for SkillTreeSnapshot caching.
+        tokio::time::sleep(SKILL_RACY_CLEAN_WINDOW + Duration::from_millis(100)).await;
+        let runtime = Runtime::with_skill_poll_interval(
+            Runtime::new(root.path(), "test-model").unwrap(),
+            Duration::from_nanos(1),
+        )
+        .unwrap();
+        let first = runtime.polled_skills().await.unwrap();
+        assert!(cached_test_skill_body(&first).contains("stable body"));
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let second = runtime.polled_skills().await.unwrap();
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "unchanged poll after interval expiry should reuse the cached Arc<[Skill]>"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -748,7 +773,7 @@ pub(crate) struct AcpDriver {
             crate::protocols::acp::v2::identity::Session<HookedSession<SelectableSession>>,
         >,
     >,
-    pub skills: Vec<Skill>,
+    pub skills: Arc<[Skill]>,
     pub mcp: crate::tools::mcp::McpRuntime,
     pub tasks: TaskManagerHandle,
     pub background_jobs: BackgroundJobs,
@@ -813,10 +838,17 @@ type LocalSkillSnapshot = Option<(Arc<SkillTreeSnapshot>, std::time::Instant, Ar
 #[cfg(not(unix))]
 type LocalSkillSnapshot = ();
 
+struct MergedSkillCache {
+    local: Arc<[Skill]>,
+    plugin_resolved: std::sync::Weak<crate::plugins::ResolvedPlugins>,
+    skills: Arc<[Skill]>,
+}
+
 #[derive(Default)]
 struct SkillScanCache {
-    polled: Option<(tokio::time::Instant, Vec<Skill>)>,
+    polled: Option<(tokio::time::Instant, Arc<[Skill]>)>,
     local_snapshot: LocalSkillSnapshot,
+    merged: Option<MergedSkillCache>,
 }
 
 pub struct Runtime {
@@ -1871,8 +1903,14 @@ impl Runtime {
         servers: Vec<agentkit_acp::McpServer>,
         cwd: &Path,
     ) -> Result<crate::tools::mcp::McpRuntime, AcpRuntimeError> {
-        let cwd = crate::resilient_fs::canonicalize(cwd)
-            .map_err(|error| AcpRuntimeError::Loop(error.to_string()))?;
+        let cwd_owned = cwd.to_path_buf();
+        let cwd =
+            tokio::task::spawn_blocking(move || crate::resilient_fs::canonicalize(&cwd_owned))
+                .await
+                .map_err(|error| {
+                    AcpRuntimeError::Loop(format!("workspace canonicalize failed: {error}"))
+                })?
+                .map_err(|error| AcpRuntimeError::Loop(error.to_string()))?;
         if cwd != self.root {
             return Err(AcpRuntimeError::Loop(format!(
                 "this Kit runtime is fixed to {}",
@@ -1893,8 +1931,14 @@ impl Runtime {
         servers: Vec<agentkit_acp::McpServer>,
         cwd: &Path,
     ) -> Result<crate::tools::mcp::McpRuntime, AcpRuntimeError> {
-        let cwd = crate::resilient_fs::canonicalize(cwd)
-            .map_err(|error| AcpRuntimeError::Loop(error.to_string()))?;
+        let cwd_owned = cwd.to_path_buf();
+        let cwd =
+            tokio::task::spawn_blocking(move || crate::resilient_fs::canonicalize(&cwd_owned))
+                .await
+                .map_err(|error| {
+                    AcpRuntimeError::Loop(format!("workspace canonicalize failed: {error}"))
+                })?
+                .map_err(|error| AcpRuntimeError::Loop(error.to_string()))?;
         if cwd != self.root {
             return Err(AcpRuntimeError::Loop(format!(
                 "this Kit runtime is fixed to {}",
@@ -1946,26 +1990,32 @@ impl Runtime {
     // The scan gate serializes prompt and polling refreshes. The complete cache is
     // committed only after a successful scan; cancellation leaves the previous
     // snapshot intact. No caller acquires this gate while holding a plugin lease.
-    pub(crate) async fn polled_skills(&self) -> Result<Vec<Skill>, String> {
+    pub(crate) async fn polled_skills(&self) -> Result<Arc<[Skill]>, String> {
         let mut cache = self.skill_scan.lock().await;
         if let Some((scanned, skills)) = &cache.polled
             && (self.skill_poll_interval.is_zero() || scanned.elapsed() < self.skill_poll_interval)
         {
-            return Ok(skills.clone());
+            return Ok(Arc::clone(skills));
         }
         let cached_local = cache.local_snapshot.clone();
-        let (current, next_local) = self.scan_skills(false, cached_local).await?;
-        cache.polled = Some((tokio::time::Instant::now(), current.skills.clone()));
+        let (current, next_local, next_merged) = self
+            .scan_skills(false, false, cached_local, cache.merged.as_ref())
+            .await?;
+        cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
+        cache.merged = next_merged;
         Ok(current.skills)
     }
 
     pub(crate) async fn current_skills(&self) -> Result<CurrentSkills, String> {
         let mut cache = self.skill_scan.lock().await;
         let cached_local = cache.local_snapshot.clone();
-        let (current, next_local) = self.scan_skills(true, cached_local).await?;
-        cache.polled = Some((tokio::time::Instant::now(), current.skills.clone()));
+        let (current, next_local, next_merged) = self
+            .scan_skills(true, true, cached_local, cache.merged.as_ref())
+            .await?;
+        cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
+        cache.merged = next_merged;
         Ok(current)
     }
 
@@ -1974,7 +2024,7 @@ impl Runtime {
         &self,
         cached: LocalSkillSnapshot,
         use_cache: bool,
-    ) -> Result<(Vec<Skill>, LocalSkillSnapshot), String> {
+    ) -> Result<(Arc<[Skill]>, LocalSkillSnapshot), String> {
         enum Probe {
             Hit((Arc<SkillTreeSnapshot>, std::time::Instant, Arc<[Skill]>)),
             Miss {
@@ -2021,7 +2071,7 @@ impl Runtime {
 
         match probe {
             Probe::Hit((snapshot, cached_at, skills)) => {
-                Ok((skills.to_vec(), Some((snapshot, cached_at, skills))))
+                Ok((Arc::clone(&skills), Some((snapshot, cached_at, skills))))
             }
             Probe::Miss {
                 default_roots,
@@ -2038,7 +2088,8 @@ impl Runtime {
                 )
                 .discover_skills()
                 .await;
-                let skills: Vec<Skill> = registry.skills().into_iter().cloned().collect();
+                let skills: Arc<[Skill]> =
+                    Arc::from(registry.skills().into_iter().cloned().collect::<Vec<_>>());
                 let next_cached = if let Some(snapshot) = before {
                     let parsed_count = skills.len();
                     let parsed_locations: std::collections::HashSet<PathBuf> =
@@ -2068,7 +2119,7 @@ impl Runtime {
                         (
                             Arc::new(snapshot),
                             std::time::Instant::now(),
-                            Arc::from(skills.as_slice()),
+                            Arc::clone(&skills),
                         )
                     })
                 } else {
@@ -2084,18 +2135,23 @@ impl Runtime {
         &self,
         _cached: LocalSkillSnapshot,
         _use_cache: bool,
-    ) -> Result<(Vec<Skill>, LocalSkillSnapshot), String> {
+    ) -> Result<(Arc<[Skill]>, LocalSkillSnapshot), String> {
         let registry = build_skill_registry(&self.root, &[], &[])
             .discover_skills()
             .await;
-        Ok((registry.skills().into_iter().cloned().collect(), ()))
+        Ok((
+            Arc::from(registry.skills().into_iter().cloned().collect::<Vec<_>>()),
+            (),
+        ))
     }
 
     async fn scan_skills(
         &self,
         refresh_remote: bool,
+        pin_generation: bool,
         cached_local: LocalSkillSnapshot,
-    ) -> Result<(CurrentSkills, LocalSkillSnapshot), String> {
+        cached_merged: Option<&MergedSkillCache>,
+    ) -> Result<(CurrentSkills, LocalSkillSnapshot, Option<MergedSkillCache>), String> {
         let refresh = async {
             if self.plugin_runtime.is_some() {
                 if refresh_remote {
@@ -2106,36 +2162,71 @@ impl Runtime {
             }
             Ok::<(), String>(())
         };
-        let ((), (mut skills, next_local)) = futures_util::future::try_join(
+        let ((), (local_skills, next_local)) = futures_util::future::try_join(
             refresh,
             self.discover_local_skills(cached_local, !refresh_remote),
         )
         .await?;
-        let _generation = match &self.plugin_runtime {
-            Some(plugins) => Some(plugins.generation_lease().await),
-            None => None,
+        let _generation = match (&self.plugin_runtime, pin_generation) {
+            (Some(plugins), true) => Some(plugins.generation_lease().await),
+            _ => None,
         };
-        if let Some(plugins) = &self.plugin_runtime {
+        let (skills, next_merged) = if let Some(plugins) = &self.plugin_runtime {
             let snapshot = plugins.snapshot();
-            if !snapshot.skills.is_empty() {
-                let mut names = skills
+            if snapshot.skills.is_empty() {
+                (local_skills, None)
+            } else if let Some(cached) = cached_merged
+                && Arc::ptr_eq(&cached.local, &local_skills)
+                && cached
+                    .plugin_resolved
+                    .upgrade()
+                    .is_some_and(|prev| Arc::ptr_eq(&prev, &snapshot))
+            {
+                let merged = Arc::clone(&cached.skills);
+                (
+                    Arc::clone(&merged),
+                    Some(MergedSkillCache {
+                        local: local_skills,
+                        plugin_resolved: Arc::downgrade(&snapshot),
+                        skills: merged,
+                    }),
+                )
+            } else {
+                let mut merged = local_skills.to_vec();
+                let mut names = merged
                     .iter()
                     .map(|skill| skill.name.clone())
                     .collect::<BTreeSet<_>>();
                 for skill in &snapshot.skills {
                     if names.insert(skill.name.clone()) {
-                        skills.push(skill.clone());
+                        merged.push(skill.clone());
                     }
                 }
+                let merged: Arc<[Skill]> = Arc::from(merged);
+                (
+                    Arc::clone(&merged),
+                    Some(MergedSkillCache {
+                        local: local_skills,
+                        plugin_resolved: Arc::downgrade(&snapshot),
+                        skills: merged,
+                    }),
+                )
             }
-        }
+        } else {
+            (local_skills, None)
+        };
         Ok((
             CurrentSkills {
                 skills,
                 _generation,
-                _plugin_runtime: self.plugin_runtime.clone(),
+                _plugin_runtime: if pin_generation {
+                    self.plugin_runtime.clone()
+                } else {
+                    None
+                },
             },
             next_local,
+            next_merged,
         ))
     }
 
@@ -3169,7 +3260,7 @@ impl Runtime {
 }
 
 pub(crate) struct CurrentSkills {
-    pub(crate) skills: Vec<Skill>,
+    pub(crate) skills: Arc<[Skill]>,
     _generation: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     _plugin_runtime: Option<crate::plugins::PluginRuntime>,
 }
