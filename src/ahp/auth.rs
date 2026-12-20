@@ -642,11 +642,14 @@ impl HookOAuth {
         {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::RETRY_AFTER, value);
-            if let Some(delay) = agentkit_http::retry_hint(&headers)
-                && let Some(until) = tokio::time::Instant::now().checked_add(delay)
-                && let Ok(mut retries) = self.retry_after.lock()
-            {
-                retries.insert(key.to_owned(), until);
+            if let Some(delay) = agentkit_http::retry_hint(&headers) {
+                let now = tokio::time::Instant::now();
+                if let Some(until) = now.checked_add(delay)
+                    && let Ok(mut retries) = self.retry_after.lock()
+                {
+                    retries.retain(|_, existing| *existing > now);
+                    retries.insert(key.to_owned(), until);
+                }
             }
         }
         failure
@@ -738,13 +741,26 @@ impl HookOAuth {
                         Ok(())
                     },
                 ));
+                let authority_key = store.authority.identity();
                 let previous = self
                     .refreshes
                     .lock()
                     .map_err(|_| provider_failed())?
-                    .insert(store.authority.identity().to_owned(), task.clone());
+                    .insert(authority_key.to_owned(), task.clone());
                 drop(previous);
-                match task.wait().await {
+                let wait_result = task.wait().await;
+                // Only clear once the task has finished; if this future is
+                // cancelled mid-flight, `refreshes` keeps the task alive
+                // through publication. Drop any removed Arc outside the lock.
+                let finished = self.refreshes.lock().ok().and_then(|mut refreshes| {
+                    refreshes
+                        .get(authority_key)
+                        .is_some_and(|current| Arc::ptr_eq(current, &task))
+                        .then(|| refreshes.remove(authority_key))
+                        .flatten()
+                });
+                drop(finished);
+                match wait_result {
                     Err(error)
                         if active_method == Some("client_secret_basic")
                             && is_invalid_client_error(&error)

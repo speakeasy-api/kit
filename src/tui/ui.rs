@@ -1741,6 +1741,109 @@ fn welcome_logo() -> Paragraph<'static> {
     Paragraph::new(lines).alignment(Alignment::Center)
 }
 
+fn visible_block_range(app: &App) -> Option<(usize, usize)> {
+    let len = app.blocks.len();
+    if len == 0 || app.transcript_prefixes.len() != len + 1 {
+        return None;
+    }
+    let total = app.transcript_prefixes.last().copied().unwrap_or(0);
+    let viewport = app.viewport.max(1);
+    let bottom = total.saturating_sub(viewport);
+    let offset = if app.follow {
+        bottom
+    } else {
+        app.scroll.min(bottom)
+    };
+    let end = offset.saturating_add(viewport);
+    let start = app
+        .transcript_prefixes
+        .partition_point(|prefix| *prefix <= offset)
+        .saturating_sub(1)
+        .min(len - 1);
+    let last = app
+        .transcript_prefixes
+        .partition_point(|prefix| *prefix < end)
+        .saturating_sub(1)
+        .min(len - 1);
+    Some((start, last.max(start)))
+}
+
+fn selection_block_range(app: &App) -> Option<(usize, usize)> {
+    let selection = app.selection?;
+    let len = app.blocks.len();
+    if len == 0 || app.transcript_prefixes.len() != len + 1 {
+        return None;
+    }
+    let (start_cell, end_cell) = selection.ordered();
+    let start = app
+        .transcript_prefixes
+        .partition_point(|prefix| *prefix <= start_cell.0)
+        .saturating_sub(1)
+        .min(len - 1);
+    let end = app
+        .transcript_prefixes
+        .partition_point(|prefix| *prefix <= end_cell.0)
+        .saturating_sub(1)
+        .min(len - 1);
+    Some((start, end.max(start)))
+}
+
+fn mark_evicted_in_range(app: &mut App, start: usize, end: usize) {
+    let end = end.min(app.transcript_cache.len().saturating_sub(1));
+    for index in start..=end {
+        if app.transcript_cache[index]
+            .as_ref()
+            .is_some_and(|cached| cached.evicted)
+        {
+            app.transcript_dirty.insert(index);
+        }
+    }
+}
+
+fn evict_distant_transcript_cache(app: &mut App) {
+    if app.cached_transcript_rows <= crate::tui::app::MAX_CACHED_TRANSCRIPT_ROWS {
+        return;
+    }
+    let len = app.blocks.len();
+    let Some((vis_start, vis_end)) = visible_block_range(app) else {
+        return;
+    };
+    let keep_start = vis_start.saturating_sub(crate::tui::app::TRANSCRIPT_EVICT_MARGIN_BLOCKS);
+    let keep_end = (vis_end + crate::tui::app::TRANSCRIPT_EVICT_MARGIN_BLOCKS).min(len - 1);
+    let sel_range = selection_block_range(app);
+    let tail_block = len - 1;
+    let target = crate::tui::app::CACHED_TRANSCRIPT_ROWS_TARGET;
+
+    let mut try_evict = |index: usize| -> bool {
+        if app.cached_transcript_rows <= target {
+            return true;
+        }
+        if index == tail_block || sel_range.is_some_and(|(s, e)| index >= s && index <= e) {
+            return false;
+        }
+        if let Some(cached) = app.transcript_cache[index].as_mut()
+            && !cached.evicted
+        {
+            let (freed_rows, freed_rewrap_lines, freed_rewrap_bytes) = cached.evict();
+            app.cached_transcript_rows = app.cached_transcript_rows.saturating_sub(freed_rows);
+            app.rewrap_cached_lines = app.rewrap_cached_lines.saturating_sub(freed_rewrap_lines);
+            app.rewrap_cached_bytes = app.rewrap_cached_bytes.saturating_sub(freed_rewrap_bytes);
+        }
+        app.cached_transcript_rows <= target
+    };
+
+    for index in 0..keep_start {
+        if try_evict(index) {
+            return;
+        }
+    }
+    for index in (keep_end + 1..len).rev() {
+        if try_evict(index) {
+            return;
+        }
+    }
+}
+
 /// Renders the transcript, tagging each line with the tool call it belongs to
 /// so a click on a card can be traced back to it.
 fn refresh_transcript_cache_with_images(app: &mut App, images: &mut ImageRuntime, width: usize) {
@@ -1748,7 +1851,15 @@ fn refresh_transcript_cache_with_images(app: &mut App, images: &mut ImageRuntime
     // Otherwise a large append or replacement can move follow-bottom to cards
     // outside the old viewport and leave them stale for a frame.
     let refreshed = refresh_transcript_cache_pass(app, images, width, None);
+    if let Some((vis_start, vis_end)) = visible_block_range(app) {
+        let len = app.blocks.len();
+        mark_evicted_in_range(app, vis_start.saturating_sub(8), (vis_end + 8).min(len - 1));
+    }
+    if let Some((sel_start, sel_end)) = selection_block_range(app) {
+        mark_evicted_in_range(app, sel_start, sel_end);
+    }
     refresh_transcript_cache_pass(app, images, width, Some(&refreshed));
+    evict_distant_transcript_cache(app);
 }
 
 fn refresh_transcript_cache_pass(
@@ -1812,7 +1923,7 @@ fn refresh_transcript_cache_pass(
             && !animated_owners.contains(&block_index)
             && app.transcript_cache[block_index]
                 .as_ref()
-                .is_some_and(|cached| cached.revision == revision)
+                .is_some_and(|cached| cached.revision == revision && !cached.evicted)
         {
             continue;
         }
@@ -1833,6 +1944,9 @@ fn refresh_transcript_cache_pass(
         }
         let missing = app.transcript_cache[block_index].is_none();
         let old_count = app.transcript_cache[block_index]
+            .as_ref()
+            .map_or(0, |cached| cached.row_count);
+        let old_materialized_rows = app.transcript_cache[block_index]
             .as_ref()
             .map_or(0, |cached| cached.rows.len());
         let text = match &app.blocks[block_index] {
@@ -1872,6 +1986,8 @@ fn refresh_transcript_cache_pass(
                 if let Some(lines) = existing.rewrap_lines.as_ref() {
                     existing.rows = wrap_linked_tagged(lines, width);
                 }
+                existing.row_count = existing.rows.len();
+                existing.evicted = false;
                 existing.rendered_width = width;
                 existing.prefix_valid = false;
                 existing
@@ -1921,9 +2037,12 @@ fn refresh_transcript_cache_pass(
                         transcript_block_rows(app, block_index, width, images.enabled());
                     (rows, cached_images, usize::MAX)
                 };
+            let row_count = rows.len();
             CachedTranscriptBlock {
                 revision,
                 rows,
+                row_count,
+                evicted: false,
                 images: cached_images,
                 stable_prefix_len: 0,
                 prefix_valid: true,
@@ -1944,11 +2063,15 @@ fn refresh_transcript_cache_pass(
                 rewrap_bytes: 0,
             }
         };
-        if missing || cached.rows.len() != old_count {
+        if missing || cached.row_count != old_count {
             first_changed_count = first_changed_count.min(block_index);
             last_changed_count = block_index;
             layout_changed |= !missing;
         }
+        app.cached_transcript_rows = app
+            .cached_transcript_rows
+            .saturating_sub(old_materialized_rows)
+            + cached.rows.len();
         app.transcript_cache[block_index] = Some(cached);
         if refreshed_content.is_none() {
             refreshed.push(block_index);
@@ -1962,7 +2085,7 @@ fn refresh_transcript_cache_pass(
     for index in first_changed_count..app.blocks.len() {
         let rows = app.transcript_cache[index]
             .as_ref()
-            .map_or(0, |cached| cached.rows.len());
+            .map_or(0, |cached| cached.row_count);
         let next = app.transcript_prefixes[index]
             + rows
             + usize::from(rows > 0 && app.transcript_prefixes[index] > 0);
@@ -2009,13 +2132,16 @@ fn incremental_agent_rows(
 ) -> CachedTranscriptBlock {
     let mut cached = previous
         .filter(|cached| {
-            cached.prefix_valid
+            !cached.evicted
+                && cached.prefix_valid
                 && cached.stable_prefix_len <= text.len()
                 && text.is_char_boundary(cached.stable_prefix_len)
         })
         .unwrap_or_else(|| CachedTranscriptBlock {
             revision,
             rows: Vec::new(),
+            row_count: 0,
+            evicted: false,
             images: Vec::new(),
             stable_prefix_len: 0,
             prefix_valid: true,
@@ -2154,6 +2280,8 @@ fn incremental_agent_rows(
         (None, 0)
     };
     cached.rows.extend(rows);
+    cached.row_count = cached.rows.len();
+    cached.evicted = false;
     cached.images = images;
     cached.stable_prefix_len += stable_bytes;
     cached.prefix_rows += new_prefix_rows;
@@ -8994,6 +9122,133 @@ mod tests {
             assert!(
                 app.selection.is_none(),
                 "reflowing replacement above a selection must clear stale coordinates"
+            );
+        }
+
+        #[test]
+        fn viewport_eviction_bounds_cached_rows_while_preserving_scroll_and_selection() {
+            use crate::events::SubagentStatus;
+            use crate::tui::app::{MAX_CACHED_TRANSCRIPT_ROWS, Selection};
+            let mut app = app();
+            app.viewport = 40;
+            app.follow = true;
+            // Build enough multi-line blocks to exceed MAX_CACHED_TRANSCRIPT_ROWS.
+            for index in 0..300 {
+                let mut text = String::new();
+                for line in 0..20 {
+                    text.push_str(&format!("block-{index:03} line-{line:02}\n"));
+                }
+                app.apply(Update::AgentMessage {
+                    id: format!("m-{index}"),
+                    text,
+                    append: false,
+                });
+            }
+            let mut images = ImageRuntime::disabled();
+            refresh_transcript_cache_with_images(&mut app, &mut images, 80);
+
+            let total_before_scroll = *app.transcript_prefixes.last().unwrap();
+            assert!(total_before_scroll > MAX_CACHED_TRANSCRIPT_ROWS);
+            assert!(
+                app.cached_transcript_rows <= MAX_CACHED_TRANSCRIPT_ROWS,
+                "distant blocks should be evicted under row budget (got {})",
+                app.cached_transcript_rows
+            );
+            assert!(
+                app.transcript_cache[0]
+                    .as_ref()
+                    .is_some_and(|cached| cached.evicted && cached.row_count > 0),
+                "top block should be evicted while retaining its measured height"
+            );
+            assert!(
+                app.transcript_cache[299]
+                    .as_ref()
+                    .is_some_and(|cached| !cached.evicted && !cached.rows.is_empty()),
+                "visible bottom block must stay materialized"
+            );
+
+            // Scroll to the top: block 0 re-materializes with exact geometry.
+            app.follow = false;
+            app.scroll = 0;
+            refresh_transcript_cache_with_images(&mut app, &mut images, 80);
+            assert_eq!(
+                *app.transcript_prefixes.last().unwrap(),
+                total_before_scroll,
+                "re-materializing evicted blocks must not shift transcript_prefixes"
+            );
+            assert!(
+                app.transcript_cache[0]
+                    .as_ref()
+                    .is_some_and(|cached| !cached.evicted && !cached.rows.is_empty()),
+                "visible top block must re-materialize on scroll"
+            );
+            assert!(
+                app.cached_transcript_rows <= MAX_CACHED_TRANSCRIPT_ROWS,
+                "scrolling to the top should evict distant bottom blocks"
+            );
+
+            // A selection on block 0 pins it against eviction when scrolling back down.
+            app.selection = Some(Selection {
+                anchor: (0, 0),
+                head: (0, 15),
+            });
+            app.follow = true;
+            refresh_transcript_cache_with_images(&mut app, &mut images, 80);
+            assert!(
+                app.selection.is_some(),
+                "scrolling without reflow must preserve selection"
+            );
+            assert!(
+                app.transcript_cache[0]
+                    .as_ref()
+                    .is_some_and(|cached| !cached.evicted),
+                "selected block must remain pinned while selection is active"
+            );
+            assert!(
+                app.selection_text()
+                    .as_deref()
+                    .is_some_and(|copied| copied.contains("block-000")),
+                "selection copy must still read pinned block text"
+            );
+
+            // Leaving a focused child view evicts its rendered rows while keeping its blocks.
+            app.apply(Update::Runtime(
+                crate::events::RuntimeEvent::SubagentStateChanged {
+                    id: "child-1".into(),
+                    name: "child".into(),
+                    status: SubagentStatus::Working,
+                    outcome: None,
+                    generation: 1,
+                    task: "task".into(),
+                    parent_id: None,
+                    parent_name: None,
+                    harness: "kit".into(),
+                    vendor: crate::events::HarnessVendor::Kit,
+                    model: None,
+                    created_at_unix_ms: 1,
+                    generation_started_at_unix_ms: 1,
+                    generation_finished_at_unix_ms: None,
+                },
+            ));
+            app.focus_child("child-1".into());
+            {
+                let child = app.child_views.get_mut("child-1").unwrap();
+                child.app.apply(Update::AgentMessage {
+                    id: "cm1".into(),
+                    text: "child line one\nchild line two\n".into(),
+                    append: false,
+                });
+                refresh_transcript_cache_with_images(&mut child.app, &mut images, 80);
+                assert!(child.app.cached_transcript_rows > 0);
+            }
+            app.leave_child();
+            let child = app.child_views.get("child-1").unwrap();
+            assert_eq!(child.app.cached_transcript_rows, 0);
+            assert_eq!(child.app.blocks.len(), 1);
+            assert!(
+                child.app.transcript_cache[0]
+                    .as_ref()
+                    .is_some_and(|cached| cached.evicted && cached.row_count > 0)
             );
         }
     }

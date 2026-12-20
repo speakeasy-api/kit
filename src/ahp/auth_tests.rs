@@ -1890,3 +1890,39 @@ async fn refresh_requires_an_issuer_bound_to_the_grant_or_configuration() {
     assert_eq!(error.auth_code(), Some(AuthErrorCode::InteractionRequired));
     assert_eq!(server.token_counter.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn retry_after_prunes_expired_entries_on_new_backoff() {
+    let oauth = super::HookOAuth {
+        storage: CredentialStorage::Memory,
+        owners: super::super::RegistrationOwners::default(),
+        preparations: Arc::new(super::Preparations::default()),
+        http_client: None,
+        machine_slots: super::Sessions::default(),
+        refreshes: std::sync::Mutex::default(),
+        retirements: Arc::default(),
+        retry_after: std::sync::Mutex::default(),
+        known_oauth_bindings: std::sync::Mutex::default(),
+    };
+    let past = tokio::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(10))
+        .unwrap_or_else(tokio::time::Instant::now);
+    {
+        let mut retries = oauth.retry_after.lock().unwrap();
+        retries.insert("stale-1".into(), past);
+        retries.insert("stale-2".into(), past);
+    }
+    let _ = oauth.token_failure(
+        "active",
+        super::AuthError::TokenEndpoint {
+            status: 503,
+            error: None,
+            retry_after: Some("60".into()),
+            refresh: false,
+        },
+    );
+    let retries = oauth.retry_after.lock().unwrap();
+    assert!(retries.contains_key("active"));
+    assert!(!retries.contains_key("stale-1"));
+    assert!(!retries.contains_key("stale-2"));
+}

@@ -3343,37 +3343,13 @@ impl SessionCursorTracker {
         replayed: &[wire::UpdateSessionNotification],
     ) -> (Self, Vec<wire::UpdateSessionNotification>) {
         let session_str = session_id.to_string();
-        let store = match root.as_deref() {
+        let mut store = match root.as_deref() {
             Some(root) => crate::session::load_fork_cursors(
                 root,
                 &session_str,
                 session_incarnation.as_deref(),
             ),
             None => crate::session::DurableForkCursorStore::empty(session_str, session_incarnation),
-        };
-        let mut entry_index = HashMap::with_capacity(store.entries.len());
-        for (idx, entry) in store.entries.iter().enumerate() {
-            entry_index
-                .entry((
-                    entry.kind,
-                    entry.entity_id.clone(),
-                    entry.occurrence_digest.clone(),
-                ))
-                .or_insert(idx);
-        }
-        let mut tracker = Self {
-            root,
-            store,
-            entry_index,
-            dirty: false,
-            announced: std::collections::HashSet::new(),
-            active_order: Vec::new(),
-            active_set: std::collections::HashSet::new(),
-            hidden_anchors: std::collections::HashSet::new(),
-            replace_generation_source: None,
-            cached_replace_generation: None,
-            cached_transcript_len: canonical_transcript.len(),
-            cached_digests: HashMap::new(),
         };
 
         let mut hash_scratch = Vec::with_capacity(4096);
@@ -3394,7 +3370,7 @@ impl SessionCursorTracker {
                 current.push((key, digest));
             },
         );
-        tracker.cached_digests = current
+        let cached_digests = current
             .iter()
             .map(|(key, digest)| (key.clone(), digest.clone()))
             .collect();
@@ -3404,19 +3380,33 @@ impl SessionCursorTracker {
                 .map(|(key, digest)| (key.kind, key.entity_id.as_str(), digest.as_str()))
                 .collect();
 
-        // Permanently revoke stored cursors whose occurrence is no longer retained.
-        for entry in &mut tracker.store.entries {
-            if entry.forkable
-                && !current_occ.contains(&(
+        // Prune revoked/superseded stored cursors whose occurrence is no longer retained.
+        let before_len = store.entries.len();
+        store.entries.retain(|entry| {
+            entry.forkable
+                && current_occ.contains(&(
                     entry.kind,
                     entry.entity_id.as_str(),
                     entry.occurrence_digest.as_str(),
                 ))
-            {
-                entry.forkable = false;
-                tracker.dirty = true;
-            }
-        }
+        });
+        let dirty = store.entries.len() != before_len;
+
+        let mut tracker = Self {
+            root,
+            store,
+            entry_index: HashMap::new(),
+            dirty,
+            announced: std::collections::HashSet::new(),
+            active_order: Vec::new(),
+            active_set: std::collections::HashSet::new(),
+            hidden_anchors: std::collections::HashSet::new(),
+            replace_generation_source: None,
+            cached_replace_generation: None,
+            cached_transcript_len: canonical_transcript.len(),
+            cached_digests,
+        };
+        tracker.rebuild_entry_index();
 
         let mut replayed_entities = std::collections::HashSet::new();
         for notification in replayed {
@@ -3528,6 +3518,20 @@ impl SessionCursorTracker {
         (tracker, updates)
     }
 
+    fn rebuild_entry_index(&mut self) {
+        self.entry_index.clear();
+        self.entry_index.reserve(self.store.entries.len());
+        for (idx, entry) in self.store.entries.iter().enumerate() {
+            self.entry_index
+                .entry((
+                    entry.kind,
+                    entry.entity_id.clone(),
+                    entry.occurrence_digest.clone(),
+                ))
+                .or_insert(idx);
+        }
+    }
+
     fn take_dirty_snapshot(&mut self) -> Option<(PathBuf, crate::session::DurableForkCursorStore)> {
         if !self.dirty {
             return None;
@@ -3633,27 +3637,37 @@ impl SessionCursorTracker {
                 .map(|(key, digest)| (key.kind, key.entity_id.as_str(), digest.as_str()))
                 .collect();
 
-        // Permanently revoke stored cursors whose occurrence is no longer retained.
-        let mut revoked_ids = std::collections::HashSet::new();
-        for entry in &mut self.store.entries {
-            if entry.forkable
-                && !current_occ.contains(&(
+        // Permanently revoke and prune stored cursors whose occurrence is no longer retained.
+        let mut revoked_ids: std::collections::HashSet<wire::CursorId> =
+            std::collections::HashSet::new();
+        let before_len = self.store.entries.len();
+        self.store.entries.retain(|entry| {
+            let keep = entry.forkable
+                && current_occ.contains(&(
                     entry.kind,
                     entry.entity_id.as_str(),
                     entry.occurrence_digest.as_str(),
-                ))
-            {
-                entry.forkable = false;
+                ));
+            if !keep {
+                if entry.forkable {
+                    revoked_ids.insert(wire::CursorId::new(entry.cursor_id.clone()));
+                }
                 self.dirty = true;
-                revoked_ids.insert(entry.cursor_id.clone());
             }
+            keep
+        });
+        if self.store.entries.len() != before_len {
+            self.rebuild_entry_index();
         }
 
         // Only send revocations for cursors actually announced on this attachment.
         if !revoked_ids.is_empty() {
+            for cursor_id in &revoked_ids {
+                self.announced.remove(cursor_id);
+            }
             let mut revoked_for_attachment = Vec::new();
             self.active_order.retain(|id| {
-                if revoked_ids.contains(&id.to_string()) {
+                if revoked_ids.contains(id) {
                     self.active_set.remove(id);
                     revoked_for_attachment.push(id.clone());
                     false
@@ -11179,5 +11193,85 @@ for line in sys.stdin:
             server.list_sessions(request).await,
             Err(ListSessionsError::InvalidCursor)
         ));
+    }
+
+    #[test]
+    fn session_cursor_tracker_prunes_revoked_tombstones_on_compaction_and_open() {
+        let root = tempfile::tempdir().unwrap();
+        let session_id = wire::SessionId::new("cursor-prune-session");
+        let make_user = |text: &str, id: &str| {
+            let mut item = Item::text(ItemKind::User, text);
+            item.metadata
+                .insert(identity::KEY.into(), Value::String(id.into()));
+            item
+        };
+        let make_agent = |text: &str, id: &str| {
+            let mut part = agentkit_core::TextPart::new(text);
+            part.metadata
+                .insert(identity::KEY.into(), Value::String(id.into()));
+            Item::new(ItemKind::Assistant, vec![Part::Text(part)])
+        };
+
+        let mut tracker = SessionCursorTracker::default();
+        let mut first_issued = None;
+        for era in 0..25 {
+            let transcript = vec![
+                Item::text(ItemKind::System, "system"),
+                make_user(&format!("user {era}"), &format!("u-{era}")),
+                make_agent(&format!("agent {era}"), &format!("a-{era}")),
+            ];
+            let mut emitted = Vec::new();
+            tracker.sync(&session_id, &transcript, |update| emitted.push(update));
+            if first_issued.is_none() {
+                first_issued = emitted.iter().find_map(|n| match &n.update {
+                    wire::SessionUpdate::CursorUpdate(cursor) => Some(cursor.cursor_id.clone()),
+                    _ => None,
+                });
+            }
+            assert_eq!(
+                tracker.store.entries.len(),
+                2,
+                "revoked pre-compaction tombstones must be pruned after era {era}"
+            );
+            assert_eq!(tracker.entry_index.len(), 2);
+            assert_eq!(tracker.announced.len(), 2);
+        }
+        let final_transcript = vec![
+            Item::text(ItemKind::System, "system"),
+            make_user("user 24", "u-24"),
+            make_agent("agent 24", "a-24"),
+        ];
+        assert!(
+            tracker
+                .resolve_fork_prefix(&final_transcript, first_issued.as_ref().unwrap())
+                .is_err(),
+            "pruned revoked cursor ID must stay rejected"
+        );
+
+        // Legacy persisted store containing `forkable: false` tombstones is pruned on open.
+        let mut legacy_store = tracker.store.clone();
+        legacy_store.session_id = session_id.to_string();
+        legacy_store.entries.push(crate::session::IssuedForkCursor {
+            cursor_id: "cur-legacy-tombstone".into(),
+            kind: crate::session::ForkCursorKind::BeforeUserMessage,
+            entity_id: "u-old".into(),
+            occurrence_digest: "deadbeef".into(),
+            forkable: false,
+        });
+        crate::session::save_fork_cursors(root.path(), &legacy_store);
+        let replayed = transcript_replay(&session_id, &final_transcript);
+        let (reopened, _) = SessionCursorTracker::open(
+            Some(root.path().to_path_buf()),
+            &session_id,
+            None,
+            &final_transcript,
+            &replayed,
+        );
+        assert_eq!(reopened.store.entries.len(), 2);
+        assert_eq!(reopened.entry_index.len(), 2);
+        assert!(
+            reopened.dirty,
+            "pruning legacy tombstones on open should mark store dirty"
+        );
     }
 }

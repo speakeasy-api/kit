@@ -112,15 +112,31 @@ pub(crate) async fn resolve_secret_ref(reference: &str) -> Result<Zeroizing<Stri
 #[derive(Default)]
 pub(crate) struct Sessions(Mutex<HashMap<String, Arc<Mutex<Session>>>>);
 
+const SESSION_PRUNE_THRESHOLD: usize = 64;
+
 impl Sessions {
     pub(crate) async fn lock(&self, key: &str) -> OwnedMutexGuard<Session> {
-        let slot = self
-            .0
-            .lock()
-            .await
-            .entry(key.to_owned())
-            .or_default()
-            .clone();
+        let (slot, pruned) = {
+            let mut map = self.0.lock().await;
+            let mut pruned = Vec::new();
+            if map.len() >= SESSION_PRUNE_THRESHOLD {
+                let current_time = now();
+                map.retain(|existing_key, slot| {
+                    let drop_slot = existing_key != key
+                        && Arc::strong_count(slot) == 1
+                        && slot
+                            .try_lock()
+                            .is_ok_and(|session| session.is_expired_at(current_time));
+                    if drop_slot {
+                        pruned.push(Arc::clone(slot));
+                    }
+                    !drop_slot
+                });
+            }
+            let slot = map.entry(key.to_owned()).or_default().clone();
+            (slot, pruned)
+        };
+        drop(pruned);
         slot.lock_owned().await
     }
 }
@@ -138,6 +154,12 @@ pub(crate) struct Acquisition {
 }
 
 impl Session {
+    fn is_expired_at(&self, current_time: u64) -> bool {
+        self.cached
+            .as_ref()
+            .is_none_or(|current| current_time >= current.refresh_at)
+    }
+
     /// Retire a rejected acquisition before any fallible work. Cancellation
     /// leaves the slot empty; a late challenge cannot retire a newer token.
     pub(crate) fn reusable(&mut self, rejected: Option<&str>) -> Option<&Acquisition> {
@@ -213,5 +235,34 @@ mod tests {
         assert!(slot.reusable(None).is_none());
         assert_eq!(refresh_at(Some(5), 30), 0);
         assert_eq!(refresh_at(None, 30), u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn prunes_expired_unreferenced_slots_while_preserving_live_and_held_slots() {
+        let sessions = Sessions::default();
+        // Fill past threshold with expired unreferenced slots.
+        for i in 0..SESSION_PRUNE_THRESHOLD {
+            let mut slot = sessions.lock(&format!("expired-{i}")).await;
+            slot.publish("old".into(), Some(now()), "basic").unwrap();
+        }
+        // Keep one unexpired cached token and one actively held slot.
+        {
+            let mut live = sessions.lock("live-token").await;
+            live.publish("fresh".into(), None, "post").unwrap();
+        }
+        let held = sessions.lock("held-slot").await;
+
+        let _trigger = sessions.lock("trigger").await;
+        let map = sessions.0.lock().await;
+        assert!(
+            map.len() <= 3,
+            "expired unreferenced slots should be pruned (remaining: {})",
+            map.len()
+        );
+        assert!(map.contains_key("live-token"));
+        assert!(map.contains_key("held-slot"));
+        assert!(map.contains_key("trigger"));
+        drop(map);
+        drop(held);
     }
 }

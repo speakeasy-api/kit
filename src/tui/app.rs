@@ -818,10 +818,19 @@ pub(super) type TaggedTranscriptLine = (super::wrap::LinkedLine, TranscriptTag);
 /// within a small fixed footprint.
 pub(super) const MAX_REWRAP_CACHED_LINES: usize = 8_192;
 pub(super) const MAX_REWRAP_CACHED_BYTES: usize = 512 * 1024;
+/// Bounds rendered transcript rows kept materialized across an `App` so
+/// multi-week sessions retain bounded memory without losing scrollback.
+pub(super) const MAX_CACHED_TRANSCRIPT_ROWS: usize = 4_096;
+pub(super) const CACHED_TRANSCRIPT_ROWS_TARGET: usize = 3_072;
+pub(super) const TRANSCRIPT_EVICT_MARGIN_BLOCKS: usize = 64;
 
 pub(super) struct CachedTranscriptBlock {
     pub revision: u64,
     pub rows: Vec<CachedTranscriptRow>,
+    /// Last measured row count for this block; preserved when `evicted` is true
+    /// so `transcript_prefixes` and scroll geometry stay exact.
+    pub row_count: usize,
+    pub evicted: bool,
     pub images: Vec<CachedTranscriptImage>,
     /// Byte length of the frozen prefix inside the block's text; replacements
     /// clear `prefix_valid` so append-only streaming needs no duplicate copy
@@ -859,6 +868,32 @@ impl CachedTranscriptBlock {
             hit.range.end = end;
         }
         Some(hit)
+    }
+
+    /// Drops rendered rows, inline image placements, and rewrap buffers while
+    /// keeping `row_count` and width/table invariants so scroll geometry stays
+    /// exact until the block scrolls back into view.
+    pub(super) fn evict(&mut self) -> (usize, usize, usize) {
+        if self.evicted {
+            return (0, 0, 0);
+        }
+        let freed_rows = self.rows.len();
+        let freed_rewrap_lines = self.rewrap_lines.as_ref().map_or(0, Vec::len);
+        let freed_rewrap_bytes = self.rewrap_bytes;
+        self.rows = Vec::new();
+        self.images = Vec::new();
+        self.rewrap_lines = None;
+        self.rewrap_bytes = 0;
+        self.stable_prefix_len = 0;
+        self.prefix_valid = false;
+        self.prefix_rows = 0;
+        self.prefix_lines = 0;
+        self.prefix_open_fence = None;
+        self.open_fence_start_row = None;
+        self.open_fence_start_line = None;
+        self.open_fence_end = None;
+        self.evicted = true;
+        (freed_rows, freed_rewrap_lines, freed_rewrap_bytes)
     }
 }
 
@@ -1040,6 +1075,7 @@ pub struct App {
     pub(super) transcript_thoughts: BTreeSet<usize>,
     pub(super) transcript_prefixes: Vec<usize>,
     pub(super) transcript_cache_width: usize,
+    pub(super) cached_transcript_rows: usize,
     pub(super) rewrap_cached_lines: usize,
     pub(super) rewrap_cached_bytes: usize,
     retained_image_source_bytes: usize,
@@ -1354,6 +1390,7 @@ impl App {
             transcript_thoughts: BTreeSet::new(),
             transcript_prefixes: vec![0],
             transcript_cache_width: 0,
+            cached_transcript_rows: 0,
             rewrap_cached_lines: 0,
             rewrap_cached_bytes: 0,
             retained_image_source_bytes: 0,
@@ -1568,10 +1605,11 @@ impl App {
     /// Aligns cache bookkeeping for tests and other direct transcript setup.
     pub(super) fn sync_transcript_cache(&mut self) {
         if self.transcript_cache.len() > self.blocks.len() {
-            for dropped in self.transcript_cache.drain(self.blocks.len()..) {
-                if let Some(cached) = dropped
-                    && let Some(lines) = cached.rewrap_lines
-                {
+            for cached in self.transcript_cache.drain(self.blocks.len()..).flatten() {
+                self.cached_transcript_rows = self
+                    .cached_transcript_rows
+                    .saturating_sub(cached.rows.len());
+                if let Some(lines) = cached.rewrap_lines {
                     self.rewrap_cached_lines = self.rewrap_cached_lines.saturating_sub(lines.len());
                     self.rewrap_cached_bytes =
                         self.rewrap_cached_bytes.saturating_sub(cached.rewrap_bytes);
@@ -2862,10 +2900,22 @@ impl App {
         }
     }
 
+    pub(super) fn evict_transcript_cache(&mut self) {
+        for cached in self.transcript_cache.iter_mut().flatten() {
+            let (freed_rows, freed_rewrap_lines, freed_rewrap_bytes) = cached.evict();
+            self.cached_transcript_rows = self.cached_transcript_rows.saturating_sub(freed_rows);
+            self.rewrap_cached_lines = self.rewrap_cached_lines.saturating_sub(freed_rewrap_lines);
+            self.rewrap_cached_bytes = self.rewrap_cached_bytes.saturating_sub(freed_rewrap_bytes);
+        }
+    }
+
     fn clear_runtime_status(&mut self) {
         self.child_sessions.clear();
-        for view in self.child_views.values_mut() {
+        for (id, view) in &mut self.child_views {
             view.disable("Child connection unavailable; retained transcript is read-only");
+            if self.child_focus.as_deref() != Some(id.as_str()) {
+                view.app.evict_transcript_cache();
+            }
         }
         for row in self.agents.values_mut() {
             row.focus_can_steer = false;
@@ -3077,6 +3127,9 @@ impl App {
         for id in &removed {
             if let Some(view) = self.child_views.get_mut(id) {
                 view.disable("Child removed; retained transcript is read-only");
+                if self.child_focus.as_deref() != Some(id.as_str()) {
+                    view.app.evict_transcript_cache();
+                }
             }
         }
         self.agents.retain(|id, _| !removed.contains(id));
@@ -3422,6 +3475,7 @@ impl App {
         self.transcript_prefixes.clear();
         self.transcript_prefixes.push(0);
         self.transcript_cache_width = 0;
+        self.cached_transcript_rows = 0;
         self.rewrap_cached_lines = 0;
         self.rewrap_cached_bytes = 0;
         self.retained_image_source_bytes = 0;
