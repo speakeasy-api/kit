@@ -333,14 +333,13 @@ pub(crate) fn collect_selected_files(
     value: &Value,
     cancellation: Option<&TurnCancellation>,
 ) -> Result<Vec<(String, FileReference)>> {
-    check_cancelled(cancellation)?;
     let mut selection = Selection::default();
     let mut pointer = String::new();
     selection.walk(value, &mut pointer, 0)?;
     if selection.files.is_empty() {
-        check_cancelled(cancellation)?;
         return Ok(Vec::new());
     }
+    check_cancelled(cancellation)?;
     let mut validated: HashMap<String, FileReference> = HashMap::new();
     let mut selected = Vec::new();
     let mut label_bytes = 0_usize;

@@ -31,9 +31,18 @@ type Links = BTreeMap<(u16, u16), Rc<Link>>;
 const OSC8_OPEN: &[u8] = b"\x1b]8;";
 const OSC8_CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
 
+struct CachedSpan {
+    y: u16,
+    clipped_start: usize,
+    clipped_end: usize,
+    raw_url: Rc<str>,
+    link: Rc<Link>,
+}
+
 #[derive(Default)]
 struct Metadata {
     links: Links,
+    spans: Vec<CachedSpan>,
     forced: Vec<(u16, u16, Cell)>,
 }
 
@@ -88,6 +97,7 @@ impl<W: Write> HyperlinkBackend<W> {
     }
 }
 
+#[cfg(test)]
 pub struct FrameLinks {
     pub rows: Vec<Vec<LinkHit>>,
     pub left: usize,
@@ -95,28 +105,69 @@ pub struct FrameLinks {
     pub obscured: bool,
 }
 
+pub struct FrameLinksRef<'a> {
+    pub rows: &'a [Vec<LinkHit>],
+    pub left: usize,
+    pub top: usize,
+    pub obscured: bool,
+}
+
 /// Enclose *all* terminal output, including autoresize and cursor updates.
 /// Cursor visibility requests are deferred until after Ratatui positions it.
+#[cfg(test)]
 pub fn draw<W: Write>(
     terminal: &mut Terminal<HyperlinkBackend<W>>,
     render: impl FnOnce(&mut Frame<'_>) -> FrameLinks,
+) -> io::Result<()> {
+    let mut rendered = None;
+    draw_with(
+        terminal,
+        &mut rendered,
+        |frame, slot| *slot = Some(render(frame)),
+        |slot| match slot.as_ref() {
+            Some(links) => FrameLinksRef {
+                rows: &links.rows,
+                left: links.left,
+                top: links.top,
+                obscured: links.obscured,
+            },
+            None => FrameLinksRef {
+                rows: &[],
+                left: 0,
+                top: 0,
+                obscured: true,
+            },
+        },
+    )
+}
+
+/// Enclose *all* terminal output while borrowing hyperlink rows directly from
+/// `state` after `render` finishes, avoiding a per-frame `Vec<Vec<LinkHit>>` clone.
+pub fn draw_with<W: Write, T>(
+    terminal: &mut Terminal<HyperlinkBackend<W>>,
+    state: &mut T,
+    render: impl FnOnce(&mut Frame<'_>, &mut T),
+    links: impl FnOnce(&T) -> FrameLinksRef<'_>,
 ) -> io::Result<()> {
     let metadata = Rc::clone(&terminal.backend().metadata);
     let was_visible = terminal.backend().cursor_visible;
     let result = terminal.backend_mut().begin_frame().and_then(|()| {
         terminal
             .draw(|frame| {
-                let rendered = render(frame);
-                let next = prepare(
+                render(frame, state);
+                let rendered = links(state);
+                let mut previous = metadata.borrow_mut();
+                let (next, next_spans) = prepare(
                     frame.buffer_mut(),
-                    &rendered.rows,
+                    rendered.rows,
                     rendered.left,
                     rendered.top,
                     rendered.obscured,
+                    &previous.spans,
                 );
-                let mut previous = metadata.borrow_mut();
                 previous.forced = invalidate(frame.buffer_mut(), &previous.links, &next);
                 previous.links = next;
+                previous.spans = next_spans;
             })
             .map(|_| ())
     });
@@ -132,11 +183,16 @@ fn prepare(
     left: usize,
     top: usize,
     obscured: bool,
-) -> Links {
+    previous_spans: &[CachedSpan],
+) -> (Links, Vec<CachedSpan>) {
     let mut links = Links::new();
+    let mut next_spans = Vec::new();
     if obscured {
-        return links;
+        return (links, next_spans);
     }
+    let area_left = usize::from(buffer.area.left());
+    let area_right = usize::from(buffer.area.right());
+    let mut hits_buf: Vec<(usize, usize, Rc<Link>)> = Vec::new();
     for (row, hits) in rows.iter().enumerate() {
         let Some(y) = top.checked_add(row).and_then(|y| u16::try_from(y).ok()) else {
             continue;
@@ -144,17 +200,35 @@ fn prepare(
         if y < buffer.area.top() || y >= buffer.area.bottom() {
             continue;
         }
-        if hits.is_empty() {
+        if hits.is_empty() || !hits.iter().any(|hit| !hit.url.starts_with("kit-image:")) {
             continue;
         }
-        let hits: Vec<_> = hits
-            .iter()
+        hits_buf.clear();
+        let mut row_min_x = usize::MAX;
+        let mut row_max_x = 0usize;
+        for hit in hits {
             // Internal on-demand targets require a normal TUI click;
             // terminal modifier-click must not dispatch them to the OS.
-            .filter(|hit| !hit.url.starts_with("kit-image:"))
-            .map(|hit| {
-                let start = left.saturating_add(hit.start);
-                let end = left.saturating_add(hit.end);
+            if hit.url.starts_with("kit-image:") {
+                continue;
+            }
+            let start = left.saturating_add(hit.start);
+            let end = left.saturating_add(hit.end);
+            if start >= end || end <= area_left || start >= area_right {
+                continue;
+            }
+            let clipped_start = start.max(area_left);
+            let clipped_end = end.min(area_right);
+            row_min_x = row_min_x.min(clipped_start);
+            row_max_x = row_max_x.max(clipped_end);
+            let (raw_url, link) = if let Some(cached) = previous_spans.iter().find(|cached| {
+                cached.y == y
+                    && cached.clipped_start == clipped_start
+                    && cached.clipped_end == clipped_end
+                    && cached.raw_url.as_ref() == hit.url.as_str()
+            }) {
+                (Rc::clone(&cached.raw_url), Rc::clone(&cached.link))
+            } else {
                 let url = escape_url(&hit.url);
                 // Anonymous OSC-8 opens allocate a fresh xterm marker whenever
                 // linked cells change. Keep identity stable across partial diffs,
@@ -163,32 +237,46 @@ fn prepare(
                 let id = format!(
                     "kit-{}-{}-{}-{}",
                     y,
-                    start.max(usize::from(buffer.area.left())),
-                    end.min(usize::from(buffer.area.right())),
+                    clipped_start,
+                    clipped_end,
                     blake3::hash(url.as_bytes()).to_hex(),
                 );
-                (start, end, Rc::new(Link { id, url }))
-            })
-            .collect();
+                (Rc::<str>::from(hit.url.as_str()), Rc::new(Link { id, url }))
+            };
+            next_spans.push(CachedSpan {
+                y,
+                clipped_start,
+                clipped_end,
+                raw_url,
+                link: Rc::clone(&link),
+            });
+            hits_buf.push((start, end, link));
+        }
+        if hits_buf.is_empty() {
+            continue;
+        }
         let mut covered_until = buffer.area.left();
         for x in buffer.area.left()..buffer.area.right() {
+            if usize::from(x) >= row_max_x {
+                break;
+            }
             if x < covered_until {
                 continue;
             }
             let cell = &buffer[(x, y)];
             covered_until = x.saturating_add(cell.cell_width().max(1));
-            if cell_is_skipped(cell) {
+            if usize::from(covered_until) <= row_min_x || cell_is_skipped(cell) {
                 continue;
             }
             // Match any overlap, including a hit beginning in a wide grapheme.
-            if let Some((_, _, link)) = hits.iter().rev().find(|(start, end, _)| {
+            if let Some((_, _, link)) = hits_buf.iter().rev().find(|(start, end, _)| {
                 start < end && usize::from(x) < *end && usize::from(covered_until) > *start
             }) {
                 links.insert((x, y), Rc::clone(link));
             }
         }
     }
-    links
+    (links, next_spans)
 }
 
 fn invalidate(buffer: &Buffer, old: &Links, new: &Links) -> Vec<(u16, u16, Cell)> {
