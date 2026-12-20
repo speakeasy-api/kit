@@ -518,7 +518,7 @@ pub(super) fn providers(
         preparations,
         http_client,
         machine_slots: Sessions::default(),
-        refreshes: Mutex::default(),
+        refreshes: Arc::default(),
         retirements: Arc::default(),
         retry_after: Mutex::default(),
         known_oauth_bindings: Mutex::default(),
@@ -566,6 +566,31 @@ async fn register_confidential(
 type Retirement = Shared<BoxFuture<'static, Result<(), HookError>>>;
 type Retirements = Mutex<HashMap<(String, String), Retirement>>;
 
+struct RefreshSlot {
+    task: Arc<RefreshTask>,
+    _cleanup: AbortOnDropHandle<()>,
+}
+type Refreshes = Mutex<HashMap<String, RefreshSlot>>;
+
+const RETRY_AFTER_PRUNE_MIN: usize = 64;
+const RETRY_AFTER_PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct RetryAfterRegistry {
+    entries: HashMap<String, tokio::time::Instant>,
+    next_prune_len: usize,
+    last_prune_at: Option<tokio::time::Instant>,
+}
+
+impl Default for RetryAfterRegistry {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_prune_len: RETRY_AFTER_PRUNE_MIN,
+            last_prune_at: None,
+        }
+    }
+}
+
 struct HookOAuth {
     storage: CredentialStorage,
     owners: super::RegistrationOwners,
@@ -573,10 +598,10 @@ struct HookOAuth {
     http_client: Option<reqwest::Client>,
     machine_slots: Sessions,
     retirements: Arc<Retirements>,
-    retry_after: Mutex<HashMap<String, tokio::time::Instant>>,
+    retry_after: Mutex<RetryAfterRegistry>,
     // One SDK owner per binding for the lifetime of the host provider. The
     // exchange gate serializes replacement, including across providers.
-    refreshes: Mutex<HashMap<String, Arc<RefreshTask>>>,
+    refreshes: Arc<Refreshes>,
     // Once a grant or challenge was observed, a failed read cannot opt a hook
     // back into anonymous delivery. Never hold this lock over storage or I/O.
     known_oauth_bindings: Mutex<HashSet<String>>,
@@ -622,12 +647,13 @@ impl HookOAuth {
     fn check_retry(&self, key: &str) -> Result<(), HookError> {
         let mut retries = self.retry_after.lock().map_err(|_| provider_failed())?;
         if retries
+            .entries
             .get(key)
             .is_some_and(|until| *until > tokio::time::Instant::now())
         {
             return Err(provider_failed());
         }
-        retries.remove(key);
+        retries.entries.remove(key);
         Ok(())
     }
 
@@ -642,11 +668,29 @@ impl HookOAuth {
         {
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::RETRY_AFTER, value);
-            if let Some(delay) = agentkit_http::retry_hint(&headers)
-                && let Some(until) = tokio::time::Instant::now().checked_add(delay)
-                && let Ok(mut retries) = self.retry_after.lock()
-            {
-                retries.insert(key.to_owned(), until);
+            if let Some(delay) = agentkit_http::retry_hint(&headers) {
+                let now = tokio::time::Instant::now();
+                if let Some(until) = now.checked_add(delay)
+                    && let Ok(mut retries) = self.retry_after.lock()
+                {
+                    // Amortize expiry sweeps on bursts and still reclaim expired
+                    // entries periodically when the entry count stabilizes.
+                    let should_prune = retries.entries.len() >= retries.next_prune_len
+                        || (retries.entries.len() >= RETRY_AFTER_PRUNE_MIN
+                            && retries.last_prune_at.is_none_or(|last| {
+                                now.saturating_duration_since(last) >= RETRY_AFTER_PRUNE_INTERVAL
+                            }));
+                    if should_prune {
+                        retries.entries.retain(|_, existing| *existing > now);
+                        retries.last_prune_at = Some(now);
+                        retries.next_prune_len = retries
+                            .entries
+                            .len()
+                            .saturating_mul(2)
+                            .max(RETRY_AFTER_PRUNE_MIN);
+                    }
+                    retries.entries.insert(key.to_owned(), until);
+                }
             }
         }
         failure
@@ -738,13 +782,47 @@ impl HookOAuth {
                         Ok(())
                     },
                 ));
+                let authority_key = store.authority.identity();
+                let refreshes_weak = Arc::downgrade(&self.refreshes);
+                let cleanup_key = authority_key.to_owned();
+                let cleanup_task = Arc::clone(&task);
+                // Tied to provider ownership via `AbortOnDropHandle` inside the
+                // slot: provider drop cancels in-flight work, while a cancelled
+                // delivery waiter still clears the entry once publication ends.
+                let cleanup = AbortOnDropHandle::new(tokio::spawn(async move {
+                    let _ = cleanup_task.wait().await;
+                    if let Some(refreshes) = refreshes_weak.upgrade() {
+                        let removed = refreshes.lock().ok().and_then(|mut map| {
+                            map.get(&cleanup_key)
+                                .is_some_and(|slot| Arc::ptr_eq(&slot.task, &cleanup_task))
+                                .then(|| map.remove(&cleanup_key))
+                                .flatten()
+                        });
+                        drop(removed);
+                    }
+                }));
                 let previous = self
                     .refreshes
                     .lock()
                     .map_err(|_| provider_failed())?
-                    .insert(store.authority.identity().to_owned(), task.clone());
+                    .insert(
+                        authority_key.to_owned(),
+                        RefreshSlot {
+                            task: Arc::clone(&task),
+                            _cleanup: cleanup,
+                        },
+                    );
                 drop(previous);
-                match task.wait().await {
+                let wait_result = task.wait().await;
+                let finished = self.refreshes.lock().ok().and_then(|mut refreshes| {
+                    refreshes
+                        .get(authority_key)
+                        .is_some_and(|slot| Arc::ptr_eq(&slot.task, &task))
+                        .then(|| refreshes.remove(authority_key))
+                        .flatten()
+                });
+                drop(finished);
+                match wait_result {
                     Err(error)
                         if active_method == Some("client_secret_basic")
                             && is_invalid_client_error(&error)

@@ -14,8 +14,11 @@ impl App {
         for row in self.agents.values_mut() {
             row.focus_can_steer = false;
         }
-        for view in self.child_views.values_mut() {
+        for (id, view) in &mut self.child_views {
             view.disable("Child connection unavailable; retained transcript is read-only");
+            if self.child_focus.as_deref() != Some(id.as_str()) {
+                view.app.evict_transcript_cache();
+            }
         }
     }
 
@@ -280,6 +283,9 @@ impl App {
         if self.child_roster_retired(&id) {
             if let Some(view) = self.child_views.get_mut(&id) {
                 view.disable("Child removed; retained transcript is read-only");
+                if self.child_focus.as_deref() != Some(id.as_str()) {
+                    view.app.evict_transcript_cache();
+                }
             }
             return;
         }

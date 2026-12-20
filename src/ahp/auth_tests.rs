@@ -1890,3 +1890,104 @@ async fn refresh_requires_an_issuer_bound_to_the_grant_or_configuration() {
     assert_eq!(error.auth_code(), Some(AuthErrorCode::InteractionRequired));
     assert_eq!(server.token_counter.load(Ordering::SeqCst), 0);
 }
+
+#[test]
+fn retry_after_prunes_expired_entries_on_new_backoff() {
+    let oauth = super::HookOAuth {
+        storage: CredentialStorage::Memory,
+        owners: super::super::RegistrationOwners::default(),
+        preparations: Arc::new(super::Preparations::default()),
+        http_client: None,
+        machine_slots: super::Sessions::default(),
+        refreshes: Arc::default(),
+        retirements: Arc::default(),
+        retry_after: std::sync::Mutex::default(),
+        known_oauth_bindings: std::sync::Mutex::default(),
+    };
+    let past = tokio::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(10))
+        .unwrap_or_else(tokio::time::Instant::now);
+    {
+        let mut retries = oauth.retry_after.lock().unwrap();
+        for index in 0..super::RETRY_AFTER_PRUNE_MIN {
+            retries.entries.insert(format!("stale-{index}"), past);
+        }
+    }
+    let _ = oauth.token_failure(
+        "active",
+        super::AuthError::TokenEndpoint {
+            status: 503,
+            error: None,
+            retry_after: Some("60".into()),
+            refresh: false,
+        },
+    );
+    let retries = oauth.retry_after.lock().unwrap();
+    assert_eq!(retries.entries.len(), 1);
+    assert!(retries.entries.contains_key("active"));
+    assert_eq!(retries.next_prune_len, super::RETRY_AFTER_PRUNE_MIN);
+}
+
+#[tokio::test]
+async fn cancelled_refresh_waiter_clears_completed_task_from_registry() {
+    let (issuer, server) = start_mock_oauth_http_server(true).await;
+    let dir = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(dir.path().join("credentials"));
+    let resource = format!("{issuer}/hooks");
+    let identity = unbound_identity("worker", &resource);
+    let store = KitCredentialStore::for_hook(&storage, "worker", &identity);
+    let oauth = Arc::new(super::HookOAuth {
+        storage: storage.clone(),
+        owners: super::super::RegistrationOwners::default(),
+        preparations: Arc::new(super::Preparations::default()),
+        http_client: None,
+        machine_slots: super::Sessions::default(),
+        refreshes: Arc::default(),
+        retirements: Arc::default(),
+        retry_after: std::sync::Mutex::default(),
+        known_oauth_bindings: std::sync::Mutex::default(),
+    });
+    let provider = super::AuthProviders::builder()
+        .bearer(agenthooksprotocol::auth::BearerAuth::new(Arc::new(
+            super::KitBearerResolver,
+        )))
+        .oauth(oauth.clone())
+        .unbound(oauth.clone())
+        .build();
+    store
+        .save(StoredCredentials {
+            client_id: "worker".into(),
+            client_secret: None,
+            access_token: None,
+            refresh_token: Some("original".into()),
+            expires_at: None,
+            scope: None,
+            issuer: Some(issuer),
+            resource: Some(resource.clone()),
+        })
+        .await
+        .unwrap();
+    let blocked = server.token_response.lock().await;
+    let mut delivery = provider.credential(unbound_event("worker", resource));
+    tokio::select! {
+        _ = server.token_started.notified() => (),
+        _ = &mut delivery => panic!("exchange finished before response"),
+    }
+    assert_eq!(oauth.refreshes.lock().unwrap().len(), 1);
+    drop(delivery);
+    drop(blocked);
+    // Wait for publication to complete, then verify the finished task is removed.
+    let (_gate, _, current) = store.lock_current().await.unwrap();
+    assert_eq!(
+        current.credentials.refresh_token.as_deref(),
+        Some("refresh-token-1")
+    );
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !oauth.refreshes.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "cancelled refresh waiter left completed task in refreshes registry"
+        );
+        tokio::task::yield_now().await;
+    }
+}

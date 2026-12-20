@@ -41,7 +41,11 @@ impl ChildView {
 
 impl App {
     pub fn leave_child(&mut self) {
-        self.child_focus = None;
+        if let Some(previous) = self.child_focus.take()
+            && let Some(view) = self.child_views.get_mut(&previous)
+        {
+            view.app.evict_transcript_cache();
+        }
         self.agents_keyboard_focus = false;
         self.agents_selected = None;
         self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
