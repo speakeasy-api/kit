@@ -6,8 +6,10 @@
 //! persistence for this process; acceptance is not a durability guarantee.
 
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     env,
+    ffi::OsStr,
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -36,6 +38,7 @@ pub const SCHEMA_VERSION: u32 = 3;
 const REDIRECT_SCHEMA_VERSION: u32 = 4;
 const PREVIOUS_SCHEMA_VERSION: u32 = 2;
 const LEGACY_SCHEMA_VERSION: u32 = 1;
+const TRANSCRIPT_READ_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_RFC3339_MILLIS: u64 = 253_402_300_799_999;
 pub(crate) const SESSION_ORIGIN_METADATA_KEY: &str = "dev.kit.session.origin";
 pub(crate) const SUBAGENT_SESSION_ORIGIN: &str = "subagent";
@@ -110,6 +113,41 @@ fn encode_record_ref(record: &RecordRef<'_>) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
+/// Borrowing mirror of [`Record`] for zero-allocation envelope deserialization
+/// when scanning JSONL transcripts line-by-line.
+#[derive(Deserialize)]
+struct RecordBorrow<'a> {
+    schema_version: u32,
+    #[serde(borrow)]
+    session_id: Cow<'a, str>,
+    generation: u64,
+    #[serde(default, borrow)]
+    workspace_root: Option<Cow<'a, str>>,
+    #[serde(default)]
+    item: Option<Item>,
+    #[serde(default)]
+    replacement: Option<Vec<Item>>,
+    #[serde(default)]
+    redirect: Option<PathBuf>,
+    #[serde(default)]
+    child: Option<DurableChild>,
+    #[serde(default)]
+    snapshot: Option<ChildSnapshot>,
+    #[serde(default, borrow)]
+    reasoning_effort: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    model: Option<Cow<'a, str>>,
+    #[serde(default, deserialize_with = "recorded_modes")]
+    execution_modes: Option<crate::ExecutionModes>,
+    #[serde(default, borrow)]
+    session_incarnation: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    forked_from: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    forked_from_incarnation: Option<Cow<'a, str>>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     schema_version: u32,
@@ -2980,16 +3018,29 @@ fn read_records_direct_in(
     path: &Path,
     session_id: &str,
 ) -> Result<StoredTranscript, String> {
+    if let Some(reader) = filesystem
+        .open_clean_native_reader(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?
+    {
+        return read_record_stream(
+            path,
+            session_id,
+            BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, reader),
+            false,
+            HistoricalCapture::None,
+        )
+        .map(|(_, transcript)| transcript);
+    }
     let file = File::open_in(filesystem, path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    let lines = BufReader::new(file)
-        .lines()
-        .enumerate()
-        .map(|(index, line)| {
-            line.map_err(|error| format!("could not read transcript line {}: {error}", index + 1))
-        });
-    read_record_lines(path, session_id, lines, false, HistoricalCapture::None)
-        .map(|(_, transcript)| transcript)
+    read_record_stream(
+        path,
+        session_id,
+        BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, file),
+        false,
+        HistoricalCapture::None,
+    )
+    .map(|(_, transcript)| transcript)
 }
 
 #[cfg(test)]
@@ -3011,40 +3062,96 @@ fn read_records_bytes_with_options(
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
     let text = std::str::from_utf8(bytes)
         .map_err(|error| format!("invalid transcript {}: {error}", path.display()))?;
-    read_record_lines(
-        path,
-        session_id,
-        text.lines().map(Ok),
-        capture_ancestry,
-        historical_capture,
-    )
+    let mut acc = RecordAccumulator::new(path, session_id, capture_ancestry, historical_capture);
+    for (index, line) in text.lines().enumerate() {
+        acc.push_line(index, line)?;
+    }
+    acc.finish()
 }
 
-fn read_record_lines<S: AsRef<str>>(
+fn trim_line_ending(line: &str) -> &str {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn read_record_stream<R: BufRead>(
     path: &Path,
     session_id: &str,
-    lines: impl Iterator<Item = Result<S, String>>,
+    mut reader: R,
     capture_ancestry: bool,
     historical_capture: HistoricalCapture,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
-    let mut items = Vec::new();
-    let mut has_items = false;
-    let retain_items = capture_ancestry || historical_capture.retains_items();
-    let mut children = BTreeMap::new();
-    let mut ancestry = Vec::new();
-    let mut reasoning_effort = None;
-    let mut execution_modes = None;
-    let mut model = None;
-    let mut session_incarnation: Option<String> = None;
-    let mut forked_from: Option<String> = None;
-    let mut forked_from_incarnation: Option<String> = None;
-    let mut workspace_root: Option<PathBuf> = None;
-    let mut expected = 1_u64;
-    let mut historical = HistoricalSummary::default();
-    let mut redirect = None;
-    for (index, line) in lines.enumerate() {
-        let line = line?;
-        let record: Record = serde_json::from_str(line.as_ref())
+    let mut acc = RecordAccumulator::new(path, session_id, capture_ancestry, historical_capture);
+    let mut line = String::new();
+    let mut index = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("could not read transcript line {}: {error}", index + 1))?;
+        if read == 0 {
+            break;
+        }
+        acc.push_line(index, trim_line_ending(&line))?;
+        index += 1;
+    }
+    acc.finish()
+}
+
+struct RecordAccumulator<'a> {
+    path: &'a Path,
+    session_id: &'a str,
+    capture_ancestry: bool,
+    historical_capture: HistoricalCapture,
+    retain_items: bool,
+    items: Vec<Item>,
+    has_items: bool,
+    children: BTreeMap<String, DurableChild>,
+    ancestry: Vec<(HistoryEntry, HistorySelection)>,
+    reasoning_effort: Option<Option<crate::ReasoningEffort>>,
+    execution_modes: Option<crate::ExecutionModes>,
+    model: Option<String>,
+    session_incarnation: Option<String>,
+    forked_from: Option<String>,
+    forked_from_incarnation: Option<String>,
+    workspace_root: Option<PathBuf>,
+    expected: u64,
+    historical: HistoricalSummary,
+    redirect: Option<PathBuf>,
+}
+
+impl<'a> RecordAccumulator<'a> {
+    fn new(
+        path: &'a Path,
+        session_id: &'a str,
+        capture_ancestry: bool,
+        historical_capture: HistoricalCapture,
+    ) -> Self {
+        Self {
+            path,
+            session_id,
+            capture_ancestry,
+            historical_capture,
+            retain_items: capture_ancestry || historical_capture.retains_items(),
+            items: Vec::new(),
+            has_items: false,
+            children: BTreeMap::new(),
+            ancestry: Vec::new(),
+            reasoning_effort: None,
+            execution_modes: None,
+            model: None,
+            session_incarnation: None,
+            forked_from: None,
+            forked_from_incarnation: None,
+            workspace_root: None,
+            expected: 1,
+            historical: HistoricalSummary::default(),
+            redirect: None,
+        }
+    }
+
+    fn push_line(&mut self, index: usize, line: &str) -> Result<(), String> {
+        let record: RecordBorrow<'_> = serde_json::from_str(line)
             .map_err(|error| format!("invalid transcript line {}: {error}", index + 1))?;
         if !matches!(
             record.schema_version,
@@ -3064,29 +3171,29 @@ fn read_record_lines<S: AsRef<str>>(
                 EXECUTION_SCHEMA_VERSION
             ));
         }
-        if record.session_id != session_id || record.generation != expected {
+        if record.session_id.as_ref() != self.session_id || record.generation != self.expected {
             return Err(format!(
                 "invalid session identity or generation on transcript line {}",
                 index + 1
             ));
         }
-        if redirect.is_some() {
+        if self.redirect.is_some() {
             return Err(format!(
                 "session redirect must be the final transcript line ({})",
-                path.display()
+                self.path.display()
             ));
         }
         if let Some(record_workspace) = &record.workspace_root {
-            if workspace_root
-                .as_ref()
-                .is_some_and(|existing| existing != record_workspace)
-            {
-                return Err(format!(
-                    "conflicting workspace roots in transcript {}",
-                    path.display()
-                ));
+            if let Some(existing) = &self.workspace_root {
+                if existing.as_os_str() != OsStr::new(record_workspace.as_ref()) {
+                    return Err(format!(
+                        "conflicting workspace roots in transcript {}",
+                        self.path.display()
+                    ));
+                }
+            } else {
+                self.workspace_root = Some(PathBuf::from(record_workspace.as_ref()));
             }
-            workspace_root = Some(record_workspace.clone());
         }
         let selection = record
             .reasoning_effort
@@ -3117,41 +3224,52 @@ fn read_record_lines<S: AsRef<str>>(
             }
             if let Some(incarnation) = record.session_incarnation {
                 validate_id(&incarnation)?;
-                if session_incarnation
+                if self
+                    .session_incarnation
                     .as_deref()
-                    .is_some_and(|existing| existing != incarnation)
+                    .is_some_and(|existing| existing != incarnation.as_ref())
                 {
                     return Err("conflicting session incarnation in session transcript".into());
                 }
-                session_incarnation = Some(incarnation);
+                if self.session_incarnation.is_none() {
+                    self.session_incarnation = Some(incarnation.into_owned());
+                }
             }
             if let Some(parent) = record.forked_from {
                 validate_id(&parent)?;
-                if parent == session_id {
+                if parent.as_ref() == self.session_id {
                     return Err("invalid self-referential fork lineage record".into());
                 }
-                if forked_from
+                if self
+                    .forked_from
                     .as_deref()
-                    .is_some_and(|existing| existing != parent)
+                    .is_some_and(|existing| existing != parent.as_ref())
                 {
                     return Err("conflicting fork lineage in session transcript".into());
                 }
-                forked_from = Some(parent);
+                if self.forked_from.is_none() {
+                    self.forked_from = Some(parent.into_owned());
+                }
             }
             if let Some(parent_incarnation) = record.forked_from_incarnation {
                 validate_id(&parent_incarnation)?;
-                if forked_from.is_none() {
+                if self.forked_from.is_none() {
                     return Err("forked_from_incarnation requires forked_from".into());
                 }
-                if forked_from_incarnation
+                if self
+                    .forked_from_incarnation
                     .as_deref()
-                    .is_some_and(|existing| existing != parent_incarnation)
+                    .is_some_and(|existing| existing != parent_incarnation.as_ref())
                 {
                     return Err("conflicting fork parent incarnation in session transcript".into());
                 }
-                forked_from_incarnation = Some(parent_incarnation);
+                if self.forked_from_incarnation.is_none() {
+                    self.forked_from_incarnation = Some(parent_incarnation.into_owned());
+                }
             }
-            if session_incarnation.is_some() && session_incarnation == forked_from_incarnation {
+            if self.session_incarnation.is_some()
+                && self.session_incarnation == self.forked_from_incarnation
+            {
                 return Err("invalid self-referential fork incarnation record".into());
             }
         }
@@ -3175,13 +3293,13 @@ fn read_record_lines<S: AsRef<str>>(
                 return Err("invalid session selection record".into());
             }
             if record.execution_modes.is_some() {
-                execution_modes = record.execution_modes;
+                self.execution_modes = record.execution_modes;
             }
             if selection.is_some() {
-                reasoning_effort = selection;
+                self.reasoning_effort = selection;
             }
-            if selected_model.is_some() {
-                model = selected_model;
+            if let Some(selected_model) = selected_model {
+                self.model = Some(selected_model.into_owned());
             }
         } else if matches!(
             record.schema_version,
@@ -3190,12 +3308,12 @@ fn read_record_lines<S: AsRef<str>>(
             return Err("session selection record missing selection".into());
         }
         let current_selection = || HistorySelection {
-            reasoning_effort,
-            model: model.clone(),
-            execution_modes,
-            session_incarnation: session_incarnation.clone(),
-            forked_from: forked_from.clone(),
-            forked_from_incarnation: forked_from_incarnation.clone(),
+            reasoning_effort: self.reasoning_effort,
+            model: self.model.clone(),
+            execution_modes: self.execution_modes,
+            session_incarnation: self.session_incarnation.clone(),
+            forked_from: self.forked_from.clone(),
+            forked_from_incarnation: self.forked_from_incarnation.clone(),
         };
         match (
             record.item,
@@ -3205,12 +3323,13 @@ fn read_record_lines<S: AsRef<str>>(
             record.snapshot,
         ) {
             (Some(item), None, None, None, None) if record.schema_version <= SCHEMA_VERSION => {
-                has_items = true;
-                if capture_ancestry {
-                    items.push(item.clone());
-                    ancestry.push((HistoryEntry::Item(item), current_selection()));
-                } else if retain_items {
-                    items.push(item);
+                self.has_items = true;
+                if self.capture_ancestry {
+                    self.items.push(item.clone());
+                    self.ancestry
+                        .push((HistoryEntry::Item(item), current_selection()));
+                } else if self.retain_items {
+                    self.items.push(item);
                 }
             }
             (None, Some(replacement), None, None, None)
@@ -3223,37 +3342,39 @@ fn read_record_lines<S: AsRef<str>>(
                         | EXECUTION_SCHEMA_VERSION
                 ) && !replacement.is_empty() =>
             {
-                has_items = true;
-                if !items.is_empty() {
-                    historical.observe_owned(
-                        std::mem::take(&mut items),
-                        historical_capture,
-                        workspace_root.is_some(),
+                self.has_items = true;
+                if !self.items.is_empty() {
+                    self.historical.observe_owned(
+                        std::mem::take(&mut self.items),
+                        self.historical_capture,
+                        self.workspace_root.is_some(),
                     );
                 }
-                if capture_ancestry {
-                    items = replacement.clone();
-                    ancestry.push((HistoryEntry::Replacement(replacement), current_selection()));
-                } else if retain_items {
-                    items = replacement;
+                if self.capture_ancestry {
+                    self.items = replacement.clone();
+                    self.ancestry
+                        .push((HistoryEntry::Replacement(replacement), current_selection()));
+                } else if self.retain_items {
+                    self.items = replacement;
                 }
             }
             (None, None, Some(target), None, None)
                 if record.schema_version == REDIRECT_SCHEMA_VERSION
                     && record.workspace_root.is_some() =>
             {
-                redirect = Some(target);
+                self.redirect = Some(target);
             }
             (None, None, None, Some(child), None)
                 if record.schema_version == CHILD_SCHEMA_VERSION
                     && record.workspace_root.is_some() =>
             {
                 child.validate()?;
-                if capture_ancestry {
-                    children.insert(child.id.clone(), child.clone());
-                    ancestry.push((HistoryEntry::Child(Box::new(child)), current_selection()));
-                } else if retain_items {
-                    children.insert(child.id.clone(), child);
+                if self.capture_ancestry {
+                    self.children.insert(child.id.clone(), child.clone());
+                    self.ancestry
+                        .push((HistoryEntry::Child(Box::new(child)), current_selection()));
+                } else if self.retain_items {
+                    self.children.insert(child.id.clone(), child);
                 }
             }
             (None, None, None, None, Some(snapshot))
@@ -3267,7 +3388,7 @@ fn read_record_lines<S: AsRef<str>>(
                     && !snapshot.replacement.is_empty() =>
             {
                 let mut next = BTreeMap::new();
-                let mut seen_children = (!retain_items)
+                let mut seen_children = (!self.retain_items)
                     .then(|| std::collections::HashSet::with_capacity(snapshot.children.len()));
                 for child in &snapshot.children {
                     child.validate()?;
@@ -3279,42 +3400,44 @@ fn read_record_lines<S: AsRef<str>>(
                         return Err("duplicate child identity in session snapshot".into());
                     }
                 }
-                if !items.is_empty() {
-                    historical.observe_owned(
-                        std::mem::take(&mut items),
-                        historical_capture,
-                        workspace_root.is_some(),
+                if !self.items.is_empty() {
+                    self.historical.observe_owned(
+                        std::mem::take(&mut self.items),
+                        self.historical_capture,
+                        self.workspace_root.is_some(),
                     );
                 }
                 if snapshot.title_seed.as_ref().is_some_and(Vec::is_empty) {
                     return Err("empty title seed in session snapshot".into());
                 }
-                has_items = true;
-                children = next;
-                if capture_ancestry {
+                self.has_items = true;
+                self.children = next;
+                if self.capture_ancestry {
                     if let Some(seed) = &snapshot.title_seed {
-                        historical.observe_slice(
+                        self.historical.observe_slice(
                             seed,
-                            historical_capture,
-                            workspace_root.is_some(),
+                            self.historical_capture,
+                            self.workspace_root.is_some(),
                         );
                     }
-                    items = snapshot.replacement.clone();
-                    ancestry.push((HistoryEntry::Snapshot(snapshot), current_selection()));
-                } else if retain_items {
+                    self.items = snapshot.replacement.clone();
+                    self.ancestry
+                        .push((HistoryEntry::Snapshot(snapshot), current_selection()));
+                } else if self.retain_items {
                     if let Some(seed) = snapshot.title_seed {
-                        historical.observe_owned(
+                        self.historical.observe_owned(
                             seed,
-                            historical_capture,
-                            workspace_root.is_some(),
+                            self.historical_capture,
+                            self.workspace_root.is_some(),
                         );
                     }
-                    items = snapshot.replacement;
+                    self.items = snapshot.replacement;
                 }
             }
             (None, None, None, None, None) if selects => {
-                if capture_ancestry {
-                    ancestry.push((HistoryEntry::Settings, current_selection()));
+                if self.capture_ancestry {
+                    self.ancestry
+                        .push((HistoryEntry::Settings, current_selection()));
                 }
             }
             _ => {
@@ -3324,31 +3447,38 @@ fn read_record_lines<S: AsRef<str>>(
                 ));
             }
         }
-        expected += 1;
+        self.expected += 1;
+        Ok(())
     }
-    if let Some(target) = redirect {
-        return Ok((workspace_root, StoredTranscript::Redirect(target)));
+
+    fn finish(self) -> Result<(Option<PathBuf>, StoredTranscript), String> {
+        if let Some(target) = self.redirect {
+            return Ok((self.workspace_root, StoredTranscript::Redirect(target)));
+        }
+        if !self.has_items {
+            return Err(format!(
+                "session transcript {} is empty",
+                self.path.display()
+            ));
+        }
+        Ok((
+            self.workspace_root.clone(),
+            StoredTranscript::History(Box::new(TranscriptHistory {
+                reasoning_effort: self.reasoning_effort,
+                execution_modes: self.execution_modes,
+                model: self.model,
+                session_incarnation: self.session_incarnation,
+                forked_from: self.forked_from,
+                forked_from_incarnation: self.forked_from_incarnation,
+                workspace_root: self.workspace_root,
+                children: self.children.into_values().collect(),
+                ancestry: self.ancestry,
+                items: self.items,
+                generation: self.expected - 1,
+                historical: self.historical,
+            })),
+        ))
     }
-    if !has_items {
-        return Err(format!("session transcript {} is empty", path.display()));
-    }
-    Ok((
-        workspace_root.clone(),
-        StoredTranscript::History(Box::new(TranscriptHistory {
-            reasoning_effort,
-            execution_modes,
-            model,
-            session_incarnation,
-            forked_from,
-            forked_from_incarnation,
-            workspace_root,
-            children: children.into_values().collect(),
-            ancestry,
-            items,
-            generation: expected - 1,
-            historical,
-        })),
-    ))
 }
 
 fn canonical_workspace(root: &Path) -> PathBuf {
@@ -3390,10 +3520,93 @@ fn workspace_directory(root: &Path) -> PathBuf {
 }
 
 fn transcript_workspace(path: &Path, session_id: &str) -> Result<Option<PathBuf>, String> {
-    let bytes = fs::best_effort_global()
+    transcript_workspace_in(fs::best_effort_global(), path, session_id)
+}
+
+fn transcript_workspace_in(
+    filesystem: &Fs,
+    path: &Path,
+    session_id: &str,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(reader) = filesystem
+        .open_clean_native_reader(path)
+        .map_err(|error| format!("could not read {}: {error}", path.display()))?
+    {
+        return transcript_workspace_stream(
+            path,
+            session_id,
+            BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, reader),
+        );
+    }
+    let bytes = filesystem
         .read(path)
         .map_err(|error| format!("could not read {}: {error}", path.display()))?;
     transcript_workspace_bytes(path, session_id, &bytes)
+}
+
+fn parse_workspace_line(
+    path: &Path,
+    session_id: &str,
+    index: usize,
+    line: &str,
+    workspace: &mut Option<PathBuf>,
+) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct WorkspaceRecord<'a> {
+        #[serde(borrow)]
+        session_id: Cow<'a, str>,
+        #[serde(default, borrow)]
+        workspace_root: Option<Cow<'a, str>>,
+    }
+    let record: WorkspaceRecord<'_> = serde_json::from_str(line)
+        .map_err(|error| format!("invalid transcript line {}: {error}", index + 1))?;
+    if record.session_id.as_ref() != session_id {
+        return Err(format!(
+            "invalid session identity on transcript line {}",
+            index + 1
+        ));
+    }
+    if let Some(record_workspace) = record.workspace_root {
+        if let Some(existing) = workspace.as_ref() {
+            if existing.as_os_str() != OsStr::new(record_workspace.as_ref()) {
+                return Err(format!(
+                    "conflicting workspace roots in transcript {}",
+                    path.display()
+                ));
+            }
+        } else {
+            *workspace = Some(PathBuf::from(record_workspace.into_owned()));
+        }
+    }
+    Ok(())
+}
+
+fn transcript_workspace_stream<R: BufRead>(
+    path: &Path,
+    session_id: &str,
+    mut reader: R,
+) -> Result<Option<PathBuf>, String> {
+    let mut workspace = None;
+    let mut line = String::new();
+    let mut index = 0usize;
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|error| format!("could not read transcript line {}: {error}", index + 1))?;
+        if read == 0 {
+            break;
+        }
+        parse_workspace_line(
+            path,
+            session_id,
+            index,
+            trim_line_ending(&line),
+            &mut workspace,
+        )?;
+        index += 1;
+    }
+    Ok(workspace)
 }
 
 fn transcript_workspace_bytes(
@@ -3401,36 +3614,11 @@ fn transcript_workspace_bytes(
     session_id: &str,
     bytes: &[u8],
 ) -> Result<Option<PathBuf>, String> {
-    #[derive(Deserialize)]
-    struct WorkspaceRecord {
-        session_id: String,
-        #[serde(default)]
-        workspace_root: Option<PathBuf>,
-    }
     let text = std::str::from_utf8(bytes)
         .map_err(|error| format!("invalid transcript {}: {error}", path.display()))?;
     let mut workspace = None;
     for (index, line) in text.lines().enumerate() {
-        let record: WorkspaceRecord = serde_json::from_str(line)
-            .map_err(|error| format!("invalid transcript line {}: {error}", index + 1))?;
-        if record.session_id != session_id {
-            return Err(format!(
-                "invalid session identity on transcript line {}",
-                index + 1
-            ));
-        }
-        if let Some(record_workspace) = record.workspace_root {
-            if workspace
-                .as_ref()
-                .is_some_and(|workspace| workspace != &record_workspace)
-            {
-                return Err(format!(
-                    "conflicting workspace roots in transcript {}",
-                    path.display()
-                ));
-            }
-            workspace = Some(record_workspace);
-        }
+        parse_workspace_line(path, session_id, index, line, &mut workspace)?;
     }
     Ok(workspace)
 }
@@ -4769,8 +4957,7 @@ fn cached_workspace_binding(
     {
         return Ok(cache.workspace);
     }
-    let bytes = filesystem.read(path).map_err(|error| error.to_string())?;
-    let workspace = transcript_workspace_bytes(path, id, &bytes)?;
+    let workspace = transcript_workspace_in(filesystem, path, id)?;
     if backfill
         && let Some(fingerprint) = fingerprint
         && transcript_fingerprint(filesystem, path).as_ref() == Some(&fingerprint)
@@ -4996,18 +5183,10 @@ fn read_authority_candidate_with_options(
             .open_clean_native_reader(path)
             .map_err(|error| format!("could not read {}: {error}", path.display()))?
     {
-        let lines = BufReader::new(reader)
-            .lines()
-            .enumerate()
-            .map(|(index, line)| {
-                line.map_err(|error| {
-                    format!("could not read transcript line {}: {error}", index + 1)
-                })
-            });
-        return read_record_lines(
+        return read_record_stream(
             path,
             session_id,
-            lines,
+            BufReader::with_capacity(TRANSCRIPT_READ_BUFFER_BYTES, reader),
             capture_ancestry,
             historical_capture,
         );
@@ -12259,5 +12438,30 @@ mod tests {
             .unwrap();
         assert!(prepare_resume_in(workspace.path(), storage.path(), "resume-check").is_err());
         assert!(belongs_to_workspace_in(workspace.path(), storage.path(), "resume-check").is_err());
+    }
+
+    #[test]
+    fn streaming_borrowed_parser_handles_escaped_json_strings_and_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("escaped.jsonl");
+        let item = serde_json::to_string(&Item::text(ItemKind::User, "hello")).unwrap();
+        // Exercise escaped workspace_root (\u002f) and CRLF line endings on both
+        // `read_records_direct_in` and `transcript_workspace_in`.
+        let content = format!(
+            "{{\"schema_version\":3,\"session_id\":\"escaped\",\"generation\":1,\"workspace_root\":\"\\u002ftmp\\u002fproj\",\"item\":{item}}}\r\n{{\"schema_version\":3,\"session_id\":\"escaped\",\"generation\":2,\"workspace_root\":\"/tmp/proj\",\"item\":{item}}}\r\n"
+        );
+        std::fs::write(&path, content.as_bytes()).unwrap();
+        let filesystem = fs::best_effort_global();
+        let StoredTranscript::History(history) =
+            read_records_direct_in(filesystem, &path, "escaped").unwrap()
+        else {
+            panic!("expected history");
+        };
+        assert_eq!(history.workspace_root, Some(PathBuf::from("/tmp/proj")));
+        assert_eq!(history.items.len(), 2);
+        assert_eq!(
+            transcript_workspace_in(filesystem, &path, "escaped").unwrap(),
+            Some(PathBuf::from("/tmp/proj"))
+        );
     }
 }

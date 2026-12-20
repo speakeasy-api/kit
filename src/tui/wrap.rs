@@ -122,6 +122,57 @@ pub fn wrap_linked_tagged<T: Clone>(
     wrap_linked_tagged_measured(lines, width, 0).0
 }
 
+/// Owned counterpart to [`wrap_linked_tagged`] that moves spans and tags
+/// directly without cloning when lines fit within `width`.
+pub fn wrap_linked_tagged_owned<T: Clone>(
+    lines: impl IntoIterator<Item = (LinkedLine, T)>,
+    width: usize,
+) -> Vec<WrappedLinkedRow<T>> {
+    wrap_linked_tagged_owned_measured(lines, width, 0).0
+}
+
+/// Owned counterpart to [`wrap_linked_tagged_measured`].
+pub fn wrap_linked_tagged_owned_measured<T: Clone>(
+    lines: impl IntoIterator<Item = (LinkedLine, T)>,
+    width: usize,
+    prefix_lines: usize,
+) -> (Vec<WrappedLinkedRow<T>>, usize, usize) {
+    if width == 0 {
+        return (Vec::new(), 0, 0);
+    }
+    let iter = lines.into_iter();
+    let mut wrapped = Vec::with_capacity(iter.size_hint().0);
+    let mut max_line_width = 0;
+    let mut prefix_max_line_width = 0;
+    for (index, (line, tag)) in iter.enumerate() {
+        let line_width = line.width();
+        max_line_width = max_line_width.max(line_width);
+        if index < prefix_lines {
+            prefix_max_line_width = prefix_max_line_width.max(line_width);
+        }
+        if line_width <= width {
+            let (line, hits) = linked_flush(line.spans);
+            wrapped.push((line, tag, hits, String::new()));
+            continue;
+        }
+        let rows = wrap_linked_line_with_width(&line, line_width, width);
+        let mut rows_iter = rows.into_iter().peekable();
+        let mut tag = Some(tag);
+        while let Some((row, separator)) = rows_iter.next() {
+            let (line, hits) = linked_flush(row);
+            let Some(row_tag) = (if rows_iter.peek().is_none() {
+                tag.take()
+            } else {
+                tag.clone()
+            }) else {
+                continue;
+            };
+            wrapped.push((line, row_tag, hits, separator));
+        }
+    }
+    (wrapped, max_line_width, prefix_max_line_width)
+}
+
 /// Wraps `lines` to `width` while returning `(rows, max_line_width, prefix_max_line_width)`
 /// from a single display-width measurement pass over each logical line.
 pub fn wrap_linked_tagged_measured<T: Clone>(
@@ -140,6 +191,11 @@ pub fn wrap_linked_tagged_measured<T: Clone>(
         max_line_width = max_line_width.max(line_width);
         if index < prefix_lines {
             prefix_max_line_width = prefix_max_line_width.max(line_width);
+        }
+        if line_width <= width {
+            let (line, hits) = linked_flush_ref(&line.spans);
+            wrapped.push((line, tag.clone(), hits, String::new()));
+            continue;
         }
         for (row, separator) in wrap_linked_line_with_width(line, line_width, width) {
             let (line, hits) = linked_flush(row);
@@ -376,31 +432,47 @@ fn trim_linked_and_push(
     }
 }
 
-fn linked_flush(spans: Vec<LinkedSpan>) -> (Line<'static>, Vec<LinkHit>) {
-    let has_links = spans.iter().any(|linked| linked.url.is_some());
-    let mut hits: Vec<LinkHit> = Vec::new();
-    if has_links {
-        let mut column = 0;
-        for linked in &spans {
-            let span_width = linked.span.content.width();
-            if let Some(url) = &linked.url {
-                if let Some(hit) = hits.last_mut()
-                    && hit.end == column
-                    && hit.url == *url
-                {
-                    hit.end += span_width;
-                } else {
-                    hits.push(LinkHit {
-                        start: column,
-                        end: column + span_width,
-                        url: url.clone(),
-                    });
-                }
-            }
-            column += span_width;
-        }
+fn linked_hits(spans: &[LinkedSpan]) -> Vec<LinkHit> {
+    if !spans.iter().any(|linked| linked.url.is_some()) {
+        return Vec::new();
     }
+    let mut hits: Vec<LinkHit> = Vec::new();
+    let mut column = 0;
+    for linked in spans {
+        let span_width = display_width(linked.span.content.as_ref());
+        if let Some(url) = &linked.url {
+            if let Some(hit) = hits.last_mut()
+                && hit.end == column
+                && hit.url == *url
+            {
+                hit.end += span_width;
+            } else {
+                hits.push(LinkHit {
+                    start: column,
+                    end: column + span_width,
+                    url: url.clone(),
+                });
+            }
+        }
+        column += span_width;
+    }
+    hits
+}
+
+fn linked_flush(spans: Vec<LinkedSpan>) -> (Line<'static>, Vec<LinkHit>) {
+    let hits = linked_hits(&spans);
     let line = Line::from(spans.into_iter().map(|span| span.span).collect::<Vec<_>>());
+    (line, hits)
+}
+
+fn linked_flush_ref(spans: &[LinkedSpan]) -> (Line<'static>, Vec<LinkHit>) {
+    let hits = linked_hits(spans);
+    let line = Line::from(
+        spans
+            .iter()
+            .map(|span| span.span.clone())
+            .collect::<Vec<_>>(),
+    );
     (line, hits)
 }
 
@@ -686,5 +758,52 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert_eq!(joined_first, "\u{2764}\u{fe0f} abcd");
+    }
+
+    #[test]
+    fn owned_wrapping_matches_borrowed_wrapping_across_unwrapped_wrapped_and_linked_lines() {
+        use super::{LinkedSpan, wrap_linked_tagged_measured, wrap_linked_tagged_owned_measured};
+        let input = vec![
+            (
+                LinkedLine::plain(Line::from("short unwrapped line")),
+                "tag-0".to_string(),
+            ),
+            (
+                LinkedLine::new(vec![
+                    LinkedSpan {
+                        span: Span::raw("prefix "),
+                        url: None,
+                        image_end: false,
+                    },
+                    LinkedSpan {
+                        span: Span::raw("click"),
+                        url: Some("https://example.com".into()),
+                        image_end: false,
+                    },
+                    LinkedSpan {
+                        span: Span::raw(" here"),
+                        url: Some("https://example.com".into()),
+                        image_end: false,
+                    },
+                ]),
+                "tag-1".to_string(),
+            ),
+            (
+                LinkedLine::plain(Line::from(
+                    "• bullet with enough prose to wrap across lines",
+                ))
+                .with_leading_gutter(),
+                "tag-2".to_string(),
+            ),
+            (
+                LinkedLine::plain(Line::from("café 界 wide unicode line that wraps")),
+                "tag-3".to_string(),
+            ),
+        ];
+        for width in [0, 8, 18, 80] {
+            let borrowed = wrap_linked_tagged_measured(&input, width, 2);
+            let owned = wrap_linked_tagged_owned_measured(input.clone(), width, 2);
+            assert_eq!(borrowed, owned, "mismatch at width {width}");
+        }
     }
 }
