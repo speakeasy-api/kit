@@ -3267,14 +3267,16 @@ fn read_record_lines<S: AsRef<str>>(
                     && !snapshot.replacement.is_empty() =>
             {
                 let mut next = BTreeMap::new();
-                let mut seen_children = std::collections::HashSet::new();
+                let mut seen_children = (!retain_items)
+                    .then(|| std::collections::HashSet::with_capacity(snapshot.children.len()));
                 for child in &snapshot.children {
                     child.validate()?;
-                    if !seen_children.insert(child.id.as_str()) {
+                    if let Some(seen) = seen_children.as_mut() {
+                        if !seen.insert(child.id.as_str()) {
+                            return Err("duplicate child identity in session snapshot".into());
+                        }
+                    } else if next.insert(child.id.clone(), child.clone()).is_some() {
                         return Err("duplicate child identity in session snapshot".into());
-                    }
-                    if retain_items {
-                        next.insert(child.id.clone(), child.clone());
                     }
                 }
                 if !items.is_empty() {
@@ -4989,10 +4991,12 @@ fn read_authority_candidate_with_options(
     capture_ancestry: bool,
     historical_capture: HistoricalCapture,
 ) -> Result<(Option<PathBuf>, StoredTranscript), String> {
-    if !tolerate_incomplete_tail {
-        let file = File::open_in(filesystem, path)
-            .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-        let lines = BufReader::new(file)
+    if !tolerate_incomplete_tail
+        && let Some(reader) = filesystem
+            .open_clean_native_reader(path)
+            .map_err(|error| format!("could not read {}: {error}", path.display()))?
+    {
+        let lines = BufReader::new(reader)
             .lines()
             .enumerate()
             .map(|(index, line)| {

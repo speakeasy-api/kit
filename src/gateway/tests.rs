@@ -27,12 +27,10 @@ impl Harness {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "boundary-secret").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: vec![directory.path().canonicalize().unwrap()],
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(
+            BearerToken::load(&token).unwrap(),
+            vec![directory.path().canonicalize().unwrap()],
+        );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/acp/v2", listener.local_addr().unwrap());
         let app = router(gateway.clone()).unwrap();
@@ -2358,4 +2356,102 @@ fn polling_backlog_does_not_retrigger_activity_watch() {
         !activity.has_changed().unwrap(),
         "poll itself must not bump activity so teardown suppression cannot busy-loop"
     );
+}
+
+#[tokio::test]
+async fn restore_checks_coalesce_concurrent_lookups_and_clean_up_on_cancellation() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let session_id = crate::session::new_id();
+    let opened = crate::session::open(
+        &root,
+        &session_id,
+        false,
+        false,
+        vec![agentkit_core::Item::text(
+            agentkit_core::ItemKind::User,
+            "hello",
+        )],
+    )
+    .unwrap();
+    drop(opened);
+
+    let checks = Arc::new(RestoreChecks::default());
+    // Hold all permits so concurrent callers queue on the same coalesced entry.
+    let held = Arc::clone(&checks.permits)
+        .acquire_many_owned(MAX_CONCURRENT_RESTORE_CHECKS as u32)
+        .await
+        .unwrap();
+
+    let c1 = Arc::clone(&checks);
+    let r1 = root.clone();
+    let s1 = session_id.clone();
+    let first = tokio::spawn(async move { c1.belongs_to_workspace(r1, s1).await });
+
+    let c2 = Arc::clone(&checks);
+    let r2 = root.clone();
+    let s2 = session_id.clone();
+    let second = tokio::spawn(async move { c2.belongs_to_workspace(r2, s2).await });
+
+    // Wait until the single coalesced entry is registered.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if checks.in_flight.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(checks.in_flight.lock().unwrap().len(), 1);
+
+    drop(held);
+    assert!(first.await.unwrap().unwrap());
+    assert!(second.await.unwrap().unwrap());
+
+    // Entry cleans up once the coalesced task drops its guard.
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if checks.in_flight.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Cancelled caller queued behind exhausted permits must also leave the map empty.
+    let held = Arc::clone(&checks.permits)
+        .acquire_many_owned(MAX_CONCURRENT_RESTORE_CHECKS as u32)
+        .await
+        .unwrap();
+    let c3 = Arc::clone(&checks);
+    let r3 = root.clone();
+    let s3 = session_id.clone();
+    let cancelled = tokio::spawn(async move { c3.belongs_to_workspace(r3, s3).await });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if checks.in_flight.lock().unwrap().len() == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    cancelled.abort();
+    let _ = cancelled.await;
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if checks.in_flight.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
 }

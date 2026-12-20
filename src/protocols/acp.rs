@@ -1834,7 +1834,7 @@ impl Server {
         connection: ConnectionTo<Client>,
     ) -> Result<(NewSessionResponse, oneshot::Sender<()>), AcpRuntimeError> {
         // session/new retains the configured-or-generated selection semantics.
-        Runtime::workspace_root_async(&request.cwd).await?;
+        Runtime::workspace_root(&request.cwd)?;
         let claim = self.runtime.claim_session()?;
         let attached = self
             .attach_session(

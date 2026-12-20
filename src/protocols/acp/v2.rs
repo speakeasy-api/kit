@@ -1060,7 +1060,7 @@ impl Server {
         request: wire::NewSessionRequest,
         connection: V2ConnectionTo<Client>,
     ) -> Result<(wire::NewSessionResponse, oneshot::Sender<()>), AcpRuntimeError> {
-        Runtime::workspace_root_async(&request.cwd.0).await?;
+        Runtime::workspace_root(&request.cwd.0)?;
         let claim = self.runtime.claim_session()?;
         let attached = self
             .attach_session(
@@ -1110,7 +1110,7 @@ impl Server {
     > {
         let replay = request.replay_from.is_some();
         let replay_cursor = parse_replay_cursor(request.replay_from.as_ref(), &request.session_id)?;
-        let root = Runtime::workspace_root_async(&request.cwd.0).await?;
+        let root = Runtime::workspace_root(&request.cwd.0)?;
         let claim = self
             .runtime
             .claim_session_load(&request.session_id.to_string())?;
@@ -1132,7 +1132,7 @@ impl Server {
         let attached = self
             .attach_session(
                 SessionSetup {
-                    cwd: request.cwd.0,
+                    cwd: root,
                     additional_directories: request
                         .additional_directories
                         .into_iter()

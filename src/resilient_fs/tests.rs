@@ -3138,3 +3138,40 @@ fn buffered_create_new_conflict_keeps_ancestor_directory_rename_and_unrelated_wr
     stale_handle.set_len(0).unwrap();
     assert_eq!(native::read(&overwritten).unwrap(), b"other writer");
 }
+
+#[test]
+fn open_clean_native_reader_streams_clean_files_and_defers_dirty_overlays() {
+    let t = Fixture::new();
+    let path = t.path("transcript.jsonl");
+    t.fs.write(&path, b"line-1\nline-2\n").unwrap();
+
+    let mut reader =
+        t.fs.open_clean_native_reader(&path)
+            .unwrap()
+            .expect("clean storage should open native reader");
+    let mut contents = String::new();
+    reader.read_to_string(&mut contents).unwrap();
+    assert_eq!(contents, "line-1\nline-2\n");
+
+    // Once a buffered overlay write is pending, open_clean_native_reader must
+    // return Ok(None) so callers fall back to Fs::read's single-pass overlay.
+    t.faults.arm(Point::Write, libc::ENOSPC);
+    let dirty_path = t.path("dirty.jsonl");
+    t.fs.write(&dirty_path, b"buffered\n").unwrap();
+    assert!(
+        t.fs.open_clean_native_reader(&dirty_path)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(t.fs.read(&dirty_path).unwrap(), b"buffered\n");
+
+    t.faults.clear();
+    assert_eq!(t.fs.recover().remaining_operations, 0);
+    let mut recovered =
+        t.fs.open_clean_native_reader(&dirty_path)
+            .unwrap()
+            .expect("clean storage after recovery should reopen native reader");
+    contents.clear();
+    recovered.read_to_string(&mut contents).unwrap();
+    assert_eq!(contents, "buffered\n");
+}

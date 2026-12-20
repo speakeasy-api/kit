@@ -822,12 +822,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "test-token").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: Vec::new(),
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(BearerToken::load(&token).unwrap(), Vec::new());
         let connection = Connection::new(gateway);
         let (peer, endpoint) = BoundedChannel::duplex(ChannelLimits::default()).unwrap();
         peer.tx
@@ -930,12 +925,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "test-token").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: Vec::new(),
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(BearerToken::load(&token).unwrap(), Vec::new());
         let mut connection = Connection::new(gateway);
         let mut actors = Vec::new();
         for (index, count) in batches.iter().copied().enumerate() {
@@ -1066,12 +1056,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "test-token").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: Vec::new(),
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(BearerToken::load(&token).unwrap(), Vec::new());
         let (sender, mut receiver) = mpsc::channel::<Envelope>(2);
         let (_stopped, stopped) = watch::channel(());
         let mut connection = Connection::new(gateway);
@@ -1129,12 +1114,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "test-token").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: Vec::new(),
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(BearerToken::load(&token).unwrap(), Vec::new());
         let mut connection = Connection::new(gateway);
         let [resident, unrelated] = ["resident", "unrelated"].map(|session| {
             let mut actor = isolated_actor();
@@ -1241,12 +1221,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "test-token").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: Vec::new(),
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(BearerToken::load(&token).unwrap(), Vec::new());
         let (mut channel, mut peer) = BoundedChannel::duplex(ChannelLimits::default()).unwrap();
         send(
             &peer,
@@ -1448,12 +1423,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "test-token").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: Vec::new(),
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(BearerToken::load(&token).unwrap(), Vec::new());
         let (sender, mut receiver) = mpsc::channel::<Envelope>(4);
         let (_stopped, stopped) = watch::channel(());
         let (activity_tx, activity) = watch::channel(0u64);
@@ -1521,12 +1491,7 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let token = directory.path().join("token");
         std::fs::write(&token, "test-token").unwrap();
-        let gateway = Arc::new(Gateway {
-            stopping: AtomicBool::new(false),
-            token: BearerToken::load(&token).unwrap(),
-            roots: Vec::new(),
-            sessions: Mutex::new(HashMap::new()),
-        });
+        let gateway = Gateway::new(BearerToken::load(&token).unwrap(), Vec::new());
         let mut connection = Connection::new(gateway);
         let [(mut active_rx, active_tx), (mut idle_rx, _idle_tx)] = ["active", "idle"].map(|id| {
             let (sender, receiver) = mpsc::channel::<Envelope>(4);
