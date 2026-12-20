@@ -808,6 +808,17 @@ impl std::fmt::Display for LogoutAuthenticationError {
     }
 }
 
+#[cfg(unix)]
+type LocalSkillSnapshot = Option<(Arc<SkillTreeSnapshot>, std::time::Instant, Arc<[Skill]>)>;
+#[cfg(not(unix))]
+type LocalSkillSnapshot = ();
+
+#[derive(Default)]
+struct SkillScanCache {
+    polled: Option<(tokio::time::Instant, Vec<Skill>)>,
+    local_snapshot: LocalSkillSnapshot,
+}
+
 pub struct Runtime {
     ask_user_enabled: bool,
     eval: Option<crate::tools::EvalTool>,
@@ -837,7 +848,7 @@ pub struct Runtime {
     dynamic_skill_tool: Option<Arc<dyn Tool>>,
     skills: Arc<SkillRegistry>,
     skill_poll_interval: Duration,
-    skill_scan: tokio::sync::Mutex<Option<(tokio::time::Instant, Vec<Skill>)>>,
+    skill_scan: tokio::sync::Mutex<SkillScanCache>,
     skill_package_roots: Vec<PathBuf>,
     skill_directories: Vec<PathBuf>,
     hooks: Option<Arc<crate::ahp::Hooks>>,
@@ -966,7 +977,7 @@ impl Runtime {
             dynamic_skill_tool: None,
             skills,
             skill_poll_interval: Duration::from_secs(5),
-            skill_scan: tokio::sync::Mutex::new(None),
+            skill_scan: tokio::sync::Mutex::new(SkillScanCache::default()),
             skill_package_roots: Vec::new(),
             skill_directories: Vec::new(),
             hooks: None,
@@ -1741,7 +1752,7 @@ impl Runtime {
             dynamic_skill_tool: None,
             skills: build_skill_tools(&root, &self.skill_package_roots, &self.skill_directories),
             skill_poll_interval: self.skill_poll_interval,
-            skill_scan: tokio::sync::Mutex::new(None),
+            skill_scan: tokio::sync::Mutex::new(SkillScanCache::default()),
             skill_package_roots: self.skill_package_roots.clone(),
             skill_directories: self.skill_directories.clone(),
             hooks: if self.hooks_enabled {
@@ -1861,24 +1872,154 @@ impl Runtime {
     // snapshot intact. No caller acquires this gate while holding a plugin lease.
     pub(crate) async fn polled_skills(&self) -> Result<Vec<Skill>, String> {
         let mut cache = self.skill_scan.lock().await;
-        if let Some((scanned, skills)) = &*cache
+        if let Some((scanned, skills)) = &cache.polled
             && (self.skill_poll_interval.is_zero() || scanned.elapsed() < self.skill_poll_interval)
         {
             return Ok(skills.clone());
         }
-        let current = self.scan_skills(false).await?;
-        *cache = Some((tokio::time::Instant::now(), current.skills.clone()));
+        let cached_local = cache.local_snapshot.clone();
+        let (current, next_local) = self.scan_skills(false, cached_local).await?;
+        cache.polled = Some((tokio::time::Instant::now(), current.skills.clone()));
+        cache.local_snapshot = next_local;
         Ok(current.skills)
     }
 
     pub(crate) async fn current_skills(&self) -> Result<CurrentSkills, String> {
         let mut cache = self.skill_scan.lock().await;
-        let current = self.scan_skills(true).await?;
-        *cache = Some((tokio::time::Instant::now(), current.skills.clone()));
+        let cached_local = cache.local_snapshot.clone();
+        let (current, next_local) = self.scan_skills(true, cached_local).await?;
+        cache.polled = Some((tokio::time::Instant::now(), current.skills.clone()));
+        cache.local_snapshot = next_local;
         Ok(current)
     }
 
-    async fn scan_skills(&self, refresh_remote: bool) -> Result<CurrentSkills, String> {
+    #[cfg(unix)]
+    async fn discover_local_skills(
+        &self,
+        cached: LocalSkillSnapshot,
+        use_cache: bool,
+    ) -> Result<(Vec<Skill>, LocalSkillSnapshot), String> {
+        enum Probe {
+            Hit((Arc<SkillTreeSnapshot>, std::time::Instant, Arc<[Skill]>)),
+            Miss {
+                default_roots: Vec<PathBuf>,
+                canonical_roots: Vec<PathBuf>,
+                disk_ready: Vec<bool>,
+                before: Option<SkillTreeSnapshot>,
+            },
+        }
+
+        let root = self.root.clone();
+        let probe = tokio::task::spawn_blocking(move || {
+            let default_roots = default_skill_roots(&root);
+            let disk_ready = disk_ready_for_roots(&default_roots);
+            let stable_before = std::time::SystemTime::now().checked_sub(SKILL_RACY_CLEAN_WINDOW);
+            if use_cache
+                && let Some(cutoff) = stable_before
+                && let Some((snapshot, cached_at, skills)) = cached
+                && cached_at.elapsed() < SKILL_STAT_CACHE_TTL
+                && snapshot.validate(&default_roots, &disk_ready, cutoff)
+            {
+                return Probe::Hit((snapshot, cached_at, skills));
+            }
+            let before = stable_before
+                .and_then(|cutoff| SkillTreeSnapshot::capture(&default_roots, &disk_ready, cutoff));
+            let canonical_roots = match before.as_ref() {
+                Some(snapshot) => snapshot.canonical_roots(),
+                None => default_roots
+                    .iter()
+                    .map(|path| {
+                        crate::resilient_fs::canonicalize(path).unwrap_or_else(|_| path.clone())
+                    })
+                    .collect(),
+            };
+            Probe::Miss {
+                default_roots,
+                canonical_roots,
+                disk_ready,
+                before,
+            }
+        })
+        .await
+        .map_err(|error| format!("skill discovery probe task failed: {error}"))?;
+
+        match probe {
+            Probe::Hit((snapshot, cached_at, skills)) => {
+                Ok((skills.to_vec(), Some((snapshot, cached_at, skills))))
+            }
+            Probe::Miss {
+                default_roots,
+                canonical_roots,
+                disk_ready,
+                before,
+            } => {
+                let registry = build_skill_registry_with_canonical_defaults(
+                    &default_roots,
+                    &canonical_roots,
+                    &[],
+                    &[],
+                    &disk_ready,
+                )
+                .discover_skills()
+                .await;
+                let skills: Vec<Skill> = registry.skills().into_iter().cloned().collect();
+                let next_cached = if let Some(snapshot) = before {
+                    let parsed_count = skills.len();
+                    let parsed_locations: std::collections::HashSet<PathBuf> =
+                        if parsed_count < snapshot.manifests.len() {
+                            skills.iter().map(|skill| skill.location.clone()).collect()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
+                    let valid = tokio::task::spawn_blocking(move || {
+                        let manifests_readable = parsed_count >= snapshot.manifests.len()
+                            || snapshot.manifests.iter().all(|manifest| {
+                                parsed_locations.contains(&manifest.path)
+                                    || std::fs::read_to_string(&manifest.path).is_ok()
+                            });
+                        let ok = manifests_readable
+                            && std::time::SystemTime::now()
+                                .checked_sub(SKILL_RACY_CLEAN_WINDOW)
+                                .is_some_and(|after_cutoff| {
+                                    let after_disk = disk_ready_for_roots(&default_roots);
+                                    snapshot.validate(&default_roots, &after_disk, after_cutoff)
+                                });
+                        ok.then_some(snapshot)
+                    })
+                    .await
+                    .map_err(|error| format!("skill discovery verify task failed: {error}"))?;
+                    valid.map(|snapshot| {
+                        (
+                            Arc::new(snapshot),
+                            std::time::Instant::now(),
+                            Arc::from(skills.as_slice()),
+                        )
+                    })
+                } else {
+                    None
+                };
+                Ok((skills, next_cached))
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    async fn discover_local_skills(
+        &self,
+        _cached: LocalSkillSnapshot,
+        _use_cache: bool,
+    ) -> Result<(Vec<Skill>, LocalSkillSnapshot), String> {
+        let registry = build_skill_registry(&self.root, &[], &[])
+            .discover_skills()
+            .await;
+        Ok((registry.skills().into_iter().cloned().collect(), ()))
+    }
+
+    async fn scan_skills(
+        &self,
+        refresh_remote: bool,
+        cached_local: LocalSkillSnapshot,
+    ) -> Result<(CurrentSkills, LocalSkillSnapshot), String> {
         let refresh = async {
             if self.plugin_runtime.is_some() {
                 if refresh_remote {
@@ -1889,35 +2030,37 @@ impl Runtime {
             }
             Ok::<(), String>(())
         };
-        let discover = async {
-            Ok::<_, String>(
-                build_skill_registry(&self.root, &[], &[])
-                    .discover_skills()
-                    .await,
-            )
-        };
-        let ((), registry) = futures_util::future::try_join(refresh, discover).await?;
+        let ((), (mut skills, next_local)) = futures_util::future::try_join(
+            refresh,
+            self.discover_local_skills(cached_local, !refresh_remote),
+        )
+        .await?;
         let _generation = match &self.plugin_runtime {
             Some(plugins) => Some(plugins.generation_lease().await),
             None => None,
         };
-        let mut skills = registry.skills().into_iter().cloned().collect::<Vec<_>>();
         if let Some(plugins) = &self.plugin_runtime {
-            let mut names = skills
-                .iter()
-                .map(|skill| skill.name.clone())
-                .collect::<BTreeSet<_>>();
-            for skill in &plugins.snapshot().skills {
-                if names.insert(skill.name.clone()) {
-                    skills.push(skill.clone());
+            let snapshot = plugins.snapshot();
+            if !snapshot.skills.is_empty() {
+                let mut names = skills
+                    .iter()
+                    .map(|skill| skill.name.clone())
+                    .collect::<BTreeSet<_>>();
+                for skill in &snapshot.skills {
+                    if names.insert(skill.name.clone()) {
+                        skills.push(skill.clone());
+                    }
                 }
             }
         }
-        Ok(CurrentSkills {
-            skills,
-            _generation,
-            _plugin_runtime: self.plugin_runtime.clone(),
-        })
+        Ok((
+            CurrentSkills {
+                skills,
+                _generation,
+                _plugin_runtime: self.plugin_runtime.clone(),
+            },
+            next_local,
+        ))
     }
 
     fn compose_with(&self, depth: usize, subagents: Subagents) -> ComposeOnly {
