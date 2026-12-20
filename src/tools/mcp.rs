@@ -2681,9 +2681,21 @@ impl McpRuntime {
                     None => Ok::<_, String>(None),
                 }
             };
-            let (staged_plugins, raw_sources) =
-                futures_util::future::try_join(stage_plugins, read_sources(&source_descriptors))
-                    .await?;
+            // Only overlap config reads with local poll staging (ConfigOnly, no
+            // remote probes, no session batch). Use `join` so both tasks finish
+            // before returning any error, keeping `reload_flight` held for the
+            // full lifetime of all work started by this reload.
+            let overlap_poll_reads = !refresh_remote
+                && matches!(login, login::Reload::ConfigOnly)
+                && session_source.is_none();
+            let (staged_plugins, mut raw_sources_opt) = if overlap_poll_reads {
+                let (staged_result, sources_result) =
+                    futures_util::future::join(stage_plugins, read_sources(&source_descriptors))
+                        .await;
+                (staged_result?, Some(sources_result?))
+            } else {
+                (stage_plugins.await?, None)
+            };
             let plugins_same_snapshot = staged_plugins.as_ref().is_none_or(|staged| {
                 current_plugin_resolved
                     .upgrade()
@@ -2715,6 +2727,12 @@ impl McpRuntime {
                 }
                 None => (None, true),
             };
+            // If plugins changed during an overlapped poll, re-read config
+            // sources after plugin work finished so edits made during staging
+            // are not superseded by the earlier read.
+            if !plugins_unchanged {
+                raw_sources_opt = None;
+            }
             // The reload-flight permit covers this snapshot/merge through publication.
             // Never merge at admission: concurrent disjoint batches must see the
             // preceding publication. Keep retained source cwd values unchanged.
@@ -2729,6 +2747,10 @@ impl McpRuntime {
                     prepared.keys().cloned().collect::<BTreeSet<_>>()
                 }
                 None => BTreeSet::new(),
+            };
+            let raw_sources = match raw_sources_opt {
+                Some(raw_sources) => raw_sources,
+                None => read_sources(&source_descriptors).await?,
             };
             let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
             let mut sources_unchanged = session_source.is_none();

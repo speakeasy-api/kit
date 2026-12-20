@@ -245,20 +245,27 @@ mod test_support {
         let root = tempfile::tempdir().unwrap();
         write_cached_test_skill(root.path(), "stable body");
         // Wait past SKILL_RACY_CLEAN_WINDOW so both mtime and kernel ctime are
-        // eligible for SkillTreeSnapshot caching.
+        // eligible for SkillTreeSnapshot caching, using a controlled root so
+        // developer $HOME skills cannot invalidate the snapshot.
         tokio::time::sleep(SKILL_RACY_CLEAN_WINDOW + Duration::from_millis(100)).await;
-        let runtime = Runtime::with_skill_poll_interval(
-            Runtime::new(root.path(), "test-model").unwrap(),
-            Duration::from_nanos(1),
-        )
-        .unwrap();
-        let first = runtime.polled_skills().await.unwrap();
+        let controlled_roots = vec![root.path().join(".agents/skills")];
+        let (first, cached) =
+            Runtime::discover_local_skills_in_roots(controlled_roots.clone(), None, true)
+                .await
+                .unwrap();
+        let LocalSkills::Cached(first) = first else {
+            panic!("expected cached local skills after racy-clean window");
+        };
         assert!(cached_test_skill_body(&first).contains("stable body"));
-        tokio::time::sleep(Duration::from_millis(2)).await;
-        let second = runtime.polled_skills().await.unwrap();
+        let (second, _) = Runtime::discover_local_skills_in_roots(controlled_roots, cached, true)
+            .await
+            .unwrap();
+        let LocalSkills::Cached(second) = second else {
+            panic!("expected stat-cache hit on unchanged controlled root");
+        };
         assert!(
             Arc::ptr_eq(&first, &second),
-            "unchanged poll after interval expiry should reuse the cached Arc<[Skill]>"
+            "unchanged poll should reuse the cached Arc<[Skill]>"
         );
     }
 
@@ -839,9 +846,14 @@ type LocalSkillSnapshot = Option<(Arc<SkillTreeSnapshot>, std::time::Instant, Ar
 type LocalSkillSnapshot = ();
 
 struct MergedSkillCache {
-    local: Arc<[Skill]>,
+    local: std::sync::Weak<[Skill]>,
     plugin_resolved: std::sync::Weak<crate::plugins::ResolvedPlugins>,
     skills: Arc<[Skill]>,
+}
+
+enum LocalSkills {
+    Cached(Arc<[Skill]>),
+    Uncached(Vec<Skill>),
 }
 
 #[derive(Default)]
@@ -2024,7 +2036,17 @@ impl Runtime {
         &self,
         cached: LocalSkillSnapshot,
         use_cache: bool,
-    ) -> Result<(Arc<[Skill]>, LocalSkillSnapshot), String> {
+    ) -> Result<(LocalSkills, LocalSkillSnapshot), String> {
+        Self::discover_local_skills_in_roots(default_skill_roots(&self.root), cached, use_cache)
+            .await
+    }
+
+    #[cfg(unix)]
+    async fn discover_local_skills_in_roots(
+        default_roots: Vec<PathBuf>,
+        cached: LocalSkillSnapshot,
+        use_cache: bool,
+    ) -> Result<(LocalSkills, LocalSkillSnapshot), String> {
         enum Probe {
             Hit((Arc<SkillTreeSnapshot>, std::time::Instant, Arc<[Skill]>)),
             Miss {
@@ -2035,9 +2057,7 @@ impl Runtime {
             },
         }
 
-        let root = self.root.clone();
         let probe = tokio::task::spawn_blocking(move || {
-            let default_roots = default_skill_roots(&root);
             let disk_ready = disk_ready_for_roots(&default_roots);
             let stable_before = std::time::SystemTime::now().checked_sub(SKILL_RACY_CLEAN_WINDOW);
             if use_cache
@@ -2070,9 +2090,10 @@ impl Runtime {
         .map_err(|error| format!("skill discovery probe task failed: {error}"))?;
 
         match probe {
-            Probe::Hit((snapshot, cached_at, skills)) => {
-                Ok((Arc::clone(&skills), Some((snapshot, cached_at, skills))))
-            }
+            Probe::Hit((snapshot, cached_at, skills)) => Ok((
+                LocalSkills::Cached(Arc::clone(&skills)),
+                Some((snapshot, cached_at, skills)),
+            )),
             Probe::Miss {
                 default_roots,
                 canonical_roots,
@@ -2088,9 +2109,8 @@ impl Runtime {
                 )
                 .discover_skills()
                 .await;
-                let skills: Arc<[Skill]> =
-                    Arc::from(registry.skills().into_iter().cloned().collect::<Vec<_>>());
-                let next_cached = if let Some(snapshot) = before {
+                let skills: Vec<Skill> = registry.skills().into_iter().cloned().collect();
+                let valid = if let Some(snapshot) = before {
                     let parsed_count = skills.len();
                     let parsed_locations: std::collections::HashSet<PathBuf> =
                         if parsed_count < snapshot.manifests.len() {
@@ -2098,7 +2118,7 @@ impl Runtime {
                         } else {
                             std::collections::HashSet::new()
                         };
-                    let valid = tokio::task::spawn_blocking(move || {
+                    tokio::task::spawn_blocking(move || {
                         let manifests_readable = parsed_count >= snapshot.manifests.len()
                             || snapshot.manifests.iter().all(|manifest| {
                                 parsed_locations.contains(&manifest.path)
@@ -2114,18 +2134,19 @@ impl Runtime {
                         ok.then_some(snapshot)
                     })
                     .await
-                    .map_err(|error| format!("skill discovery verify task failed: {error}"))?;
-                    valid.map(|snapshot| {
-                        (
-                            Arc::new(snapshot),
-                            std::time::Instant::now(),
-                            Arc::clone(&skills),
-                        )
-                    })
+                    .map_err(|error| format!("skill discovery verify task failed: {error}"))?
                 } else {
                     None
                 };
-                Ok((skills, next_cached))
+                if let Some(snapshot) = valid {
+                    let skills: Arc<[Skill]> = Arc::from(skills);
+                    Ok((
+                        LocalSkills::Cached(Arc::clone(&skills)),
+                        Some((Arc::new(snapshot), std::time::Instant::now(), skills)),
+                    ))
+                } else {
+                    Ok((LocalSkills::Uncached(skills), None))
+                }
             }
         }
     }
@@ -2135,12 +2156,12 @@ impl Runtime {
         &self,
         _cached: LocalSkillSnapshot,
         _use_cache: bool,
-    ) -> Result<(Arc<[Skill]>, LocalSkillSnapshot), String> {
+    ) -> Result<(LocalSkills, LocalSkillSnapshot), String> {
         let registry = build_skill_registry(&self.root, &[], &[])
             .discover_skills()
             .await;
         Ok((
-            Arc::from(registry.skills().into_iter().cloned().collect::<Vec<_>>()),
+            LocalSkills::Uncached(registry.skills().into_iter().cloned().collect()),
             (),
         ))
     }
@@ -2167,58 +2188,79 @@ impl Runtime {
             self.discover_local_skills(cached_local, !refresh_remote),
         )
         .await?;
-        let _generation = match (&self.plugin_runtime, pin_generation) {
-            (Some(plugins), true) => Some(plugins.generation_lease().await),
-            _ => None,
+        // Always take a read lease around plugin snapshot selection so polling
+        // cannot observe an outgoing generation while a publication holds the
+        // writer; only `current_skills` keeps the lease alive across return.
+        let (generation, snapshot) = match &self.plugin_runtime {
+            Some(plugins) => {
+                let lease = plugins.generation_lease().await;
+                let snapshot = plugins.snapshot();
+                (pin_generation.then_some(lease), Some(snapshot))
+            }
+            None => (None, None),
         };
-        let (skills, next_merged) = if let Some(plugins) = &self.plugin_runtime {
-            let snapshot = plugins.snapshot();
-            if snapshot.skills.is_empty() {
-                (local_skills, None)
-            } else if let Some(cached) = cached_merged
-                && Arc::ptr_eq(&cached.local, &local_skills)
-                && cached
-                    .plugin_resolved
-                    .upgrade()
-                    .is_some_and(|prev| Arc::ptr_eq(&prev, &snapshot))
-            {
-                let merged = Arc::clone(&cached.skills);
-                (
-                    Arc::clone(&merged),
-                    Some(MergedSkillCache {
-                        local: local_skills,
-                        plugin_resolved: Arc::downgrade(&snapshot),
-                        skills: merged,
-                    }),
-                )
-            } else {
-                let mut merged = local_skills.to_vec();
-                let mut names = merged
+        let (skills, next_merged) = match (local_skills, snapshot) {
+            (LocalSkills::Cached(local), Some(snapshot)) if !snapshot.skills.is_empty() => {
+                if let Some(cached) = cached_merged
+                    && cached
+                        .local
+                        .upgrade()
+                        .is_some_and(|prev| Arc::ptr_eq(&prev, &local))
+                    && cached
+                        .plugin_resolved
+                        .upgrade()
+                        .is_some_and(|prev| Arc::ptr_eq(&prev, &snapshot))
+                {
+                    let merged = Arc::clone(&cached.skills);
+                    (
+                        Arc::clone(&merged),
+                        Some(MergedSkillCache {
+                            local: Arc::downgrade(&local),
+                            plugin_resolved: Arc::downgrade(&snapshot),
+                            skills: merged,
+                        }),
+                    )
+                } else {
+                    let mut merged = local.to_vec();
+                    let mut names = merged
+                        .iter()
+                        .map(|skill| skill.name.clone())
+                        .collect::<BTreeSet<_>>();
+                    for skill in &snapshot.skills {
+                        if names.insert(skill.name.clone()) {
+                            merged.push(skill.clone());
+                        }
+                    }
+                    let merged: Arc<[Skill]> = Arc::from(merged);
+                    (
+                        Arc::clone(&merged),
+                        Some(MergedSkillCache {
+                            local: Arc::downgrade(&local),
+                            plugin_resolved: Arc::downgrade(&snapshot),
+                            skills: merged,
+                        }),
+                    )
+                }
+            }
+            (LocalSkills::Uncached(mut local), Some(snapshot)) if !snapshot.skills.is_empty() => {
+                let mut names = local
                     .iter()
                     .map(|skill| skill.name.clone())
                     .collect::<BTreeSet<_>>();
                 for skill in &snapshot.skills {
                     if names.insert(skill.name.clone()) {
-                        merged.push(skill.clone());
+                        local.push(skill.clone());
                     }
                 }
-                let merged: Arc<[Skill]> = Arc::from(merged);
-                (
-                    Arc::clone(&merged),
-                    Some(MergedSkillCache {
-                        local: local_skills,
-                        plugin_resolved: Arc::downgrade(&snapshot),
-                        skills: merged,
-                    }),
-                )
+                (Arc::from(local), None)
             }
-        } else {
-            (local_skills, None)
+            (LocalSkills::Cached(local), _) => (local, None),
+            (LocalSkills::Uncached(local), _) => (Arc::from(local), None),
         };
         Ok((
             CurrentSkills {
                 skills,
-                _generation,
+                _generation: generation,
                 _plugin_runtime: if pin_generation {
                     self.plugin_runtime.clone()
                 } else {

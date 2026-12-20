@@ -47,20 +47,26 @@ pub(super) async fn poll_commands(
     mut publish: impl FnMut(Vec<(String, String)>),
 ) {
     let mut previous = None;
-    let mut previous_skills: Option<std::sync::Arc<[Skill]>> = None;
+    let mut previous_skills: Option<std::sync::Weak<[Skill]>> = None;
     loop {
+        let interval = runtime.skill_poll_interval();
         match runtime.polled_skills().await {
             Ok(skills) => {
                 if previous_skills
                     .as_ref()
-                    .is_none_or(|prev| !std::sync::Arc::ptr_eq(prev, &skills))
+                    .and_then(std::sync::Weak::upgrade)
+                    .is_none_or(|prev| !std::sync::Arc::ptr_eq(&prev, &skills))
                 {
                     let current = commands(&skills);
                     if previous.as_ref() != Some(&current) {
                         publish(current.clone());
                         previous = Some(current);
                     }
-                    previous_skills = Some(skills);
+                    previous_skills = if interval.is_zero() {
+                        None
+                    } else {
+                        Some(std::sync::Arc::downgrade(&skills))
+                    };
                 }
             }
             Err(error) => {
@@ -72,8 +78,9 @@ pub(super) async fn poll_commands(
                 }
             }
         }
-        let interval = runtime.skill_poll_interval();
         if interval.is_zero() {
+            previous = None;
+            previous_skills = None;
             std::future::pending::<()>().await;
         }
         tokio::time::sleep(interval).await;
