@@ -116,10 +116,13 @@ struct PluginRuntimeInner {
     generation_barrier: Arc<tokio::sync::RwLock<()>>,
 }
 
+const SKILL_GENERATION_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
+
 #[derive(Clone)]
 struct PublishedPlugins {
     resolved: Arc<ResolvedPlugins>,
     source_fingerprint: Option<SourceFingerprint>,
+    last_cleanup: Option<std::time::Instant>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -192,6 +195,7 @@ struct BlockingResolution {
 pub(crate) struct StagedPlugins {
     pub(crate) resolved: Arc<ResolvedPlugins>,
     source_fingerprint: SourceFingerprint,
+    cleaned_at: Option<std::time::Instant>,
 }
 
 impl SourcePlan {
@@ -325,6 +329,7 @@ impl PluginRuntime {
                 published: RwLock::new(PublishedPlugins {
                     resolved: Arc::new(initial),
                     source_fingerprint: None,
+                    last_cleanup: None,
                 }),
                 generation_barrier: Arc::new(tokio::sync::RwLock::new(())),
             }),
@@ -394,23 +399,38 @@ impl PluginRuntime {
             published.resolved = staged.resolved;
         }
         published.source_fingerprint = Some(staged.source_fingerprint);
+        if let Some(cleaned_at) = staged.cleaned_at {
+            published.last_cleanup = Some(cleaned_at);
+        }
         let current = published.resolved.clone();
         drop(published);
         if !unchanged {
             cleanup_runtime_skill_generations(&self.inner.skill_cache_root, &current);
+            let mut published = match self.inner.published.write() {
+                Ok(published) => published,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            published.last_cleanup = Some(std::time::Instant::now());
         }
     }
 
     /// Updates only the cached source fingerprint when the published `ResolvedPlugins`
     /// generation is still identical by pointer, avoiding any generation replacement
-    /// or skill-directory cleanup without holding `generation_writer`.
-    pub(crate) fn publish_fingerprint_only(&self, staged: StagedPlugins) {
+    /// or skill-directory cleanup without holding `generation_writer`. Returns `false`
+    /// if another runtime already published a newer generation.
+    pub(crate) fn publish_fingerprint_only(&self, staged: StagedPlugins) -> bool {
         let mut published = match self.inner.published.write() {
             Ok(published) => published,
             Err(poisoned) => poisoned.into_inner(),
         };
         if Arc::ptr_eq(&published.resolved, &staged.resolved) {
             published.source_fingerprint = Some(staged.source_fingerprint);
+            if let Some(cleaned_at) = staged.cleaned_at {
+                published.last_cleanup = Some(cleaned_at);
+            }
+            true
+        } else {
+            false
         }
     }
 }
@@ -482,10 +502,12 @@ enum BlockingStage {
     Reused {
         resolved: Arc<ResolvedPlugins>,
         source_fingerprint: SourceFingerprint,
+        cleaned_at: Option<std::time::Instant>,
     },
     Fresh {
         resolved: ResolvedPlugins,
         source_fingerprint: SourceFingerprint,
+        cleaned_at: Option<std::time::Instant>,
     },
 }
 
@@ -531,8 +553,14 @@ async fn stage_with_skill_cache(
                     .plugins,
             )
         };
-        if published.source_fingerprint.is_none() {
+        let mut cleaned_at = None;
+        if published.source_fingerprint.is_none()
+            || published
+                .last_cleanup
+                .is_none_or(|at| at.elapsed() >= SKILL_GENERATION_CLEANUP_INTERVAL)
+        {
             cleanup_runtime_skill_generations(&skill_cache_root, &published.resolved);
+            cleaned_at = Some(std::time::Instant::now());
         }
         if configs.is_empty()
             && let Some(mut source_fingerprint) =
@@ -551,6 +579,7 @@ async fn stage_with_skill_cache(
             return Ok(BlockingStage::Reused {
                 resolved: published.resolved,
                 source_fingerprint,
+                cleaned_at,
             });
         }
         // Polls still inspect every local source and config entry, but reuse
@@ -580,9 +609,13 @@ async fn stage_with_skill_cache(
             return Ok(BlockingStage::Reused {
                 resolved: published.resolved,
                 source_fingerprint,
+                cleaned_at,
             });
         }
-        cleanup_runtime_skill_generations(&skill_cache_root, &published.resolved);
+        if cleaned_at.is_none() {
+            cleanup_runtime_skill_generations(&skill_cache_root, &published.resolved);
+            cleaned_at = Some(std::time::Instant::now());
+        }
         let resolution = resolve_blocking(
             &configs,
             &runtime_root,
@@ -605,6 +638,7 @@ async fn stage_with_skill_cache(
         Ok(BlockingStage::Fresh {
             resolved: resolution.resolved,
             source_fingerprint,
+            cleaned_at,
         })
     })
     .await
@@ -613,13 +647,16 @@ async fn stage_with_skill_cache(
         BlockingStage::Reused {
             resolved,
             source_fingerprint,
+            cleaned_at,
         } => Ok(StagedPlugins {
             resolved,
             source_fingerprint,
+            cleaned_at,
         }),
         BlockingStage::Fresh {
             mut resolved,
             source_fingerprint,
+            cleaned_at,
         } => {
             if !resolved.skill_directories.is_empty() {
                 require_skill_directories(&resolved.skill_directories)?;
@@ -631,6 +668,7 @@ async fn stage_with_skill_cache(
             Ok(StagedPlugins {
                 resolved: Arc::new(resolved),
                 source_fingerprint,
+                cleaned_at,
             })
         }
     }

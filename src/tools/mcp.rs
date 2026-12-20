@@ -239,7 +239,7 @@ struct ReloadState {
     entries: BTreeMap<String, Vec<u8>>,
     plugins: BTreeMap<String, PreparedServer>,
     plugin_entries: BTreeMap<String, Vec<u8>>,
-    plugin_resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
+    plugin_resolved: Weak<crate::plugins::ResolvedPlugins>,
     plugin_source: Option<crate::plugins::PluginRuntime>,
 }
 
@@ -1567,6 +1567,15 @@ fn contained_plugin_path(
     Ok(resolved)
 }
 
+fn has_stdio_plugin_servers(plugins: &[crate::plugins::ResolvedPluginMcp]) -> bool {
+    plugins.iter().any(|plugin| {
+        plugin
+            .servers
+            .iter()
+            .any(|server| matches!(server.transport, PluginMcpTransport::Stdio { .. }))
+    })
+}
+
 fn prepare_plugins(
     plugins: &[crate::plugins::ResolvedPluginMcp],
 ) -> Result<PreparedConfiguration, String> {
@@ -1867,7 +1876,7 @@ pub(crate) async fn connect_with_initialization(
     connect_inner(
         sources.into_config_sources(),
         plugins,
-        None,
+        Weak::new(),
         None,
         interactive_oauth_enabled,
         credential_storage,
@@ -1903,7 +1912,7 @@ pub(crate) async fn connect_dynamic_with_initialization(
     connect_inner(
         sources.into_config_sources(),
         &snapshot.mcp_plugins,
-        Some(Arc::clone(&snapshot)),
+        Arc::downgrade(&snapshot),
         Some(plugins),
         interactive_oauth_enabled,
         credential_storage,
@@ -1915,7 +1924,7 @@ pub(crate) async fn connect_dynamic_with_initialization(
 async fn connect_inner(
     sources: Vec<ConfigSource>,
     plugins: &[crate::plugins::ResolvedPluginMcp],
-    plugin_resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
+    plugin_resolved: Weak<crate::plugins::ResolvedPlugins>,
     plugin_source: Option<crate::plugins::PluginRuntime>,
     interactive_oauth_enabled: bool,
     credential_storage: CredentialStorage,
@@ -1954,7 +1963,7 @@ fn build_runtime(
     source_states: Vec<SourceState>,
     plugin_prepared: PreparedServers,
     plugin_entries: ServerFingerprints,
-    plugin_resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
+    plugin_resolved: Weak<crate::plugins::ResolvedPlugins>,
     plugin_source: Option<crate::plugins::PluginRuntime>,
     interactive_oauth_enabled: bool,
     credential_storage: CredentialStorage,
@@ -2192,7 +2201,7 @@ impl McpRuntime {
                     .await
                     .map_err(|error| error.to_string())??
             };
-            (prepared, entries, Some(snapshot))
+            (prepared, entries, Arc::downgrade(&snapshot))
         } else {
             (plugins, plugin_entries, plugin_resolved)
         };
@@ -2667,27 +2676,35 @@ impl McpRuntime {
                 }),
                 None => None,
             };
-            let plugins_unchanged = staged_plugins.as_ref().is_none_or(|staged| {
+            let plugins_same_snapshot = staged_plugins.as_ref().is_none_or(|staged| {
                 current_plugin_resolved
-                    .as_ref()
-                    .is_some_and(|current| Arc::ptr_eq(current, &staged.resolved))
+                    .upgrade()
+                    .is_some_and(|current| Arc::ptr_eq(&current, &staged.resolved))
             });
+            let plugins_reusable = plugins_same_snapshot
+                && staged_plugins
+                    .as_ref()
+                    .is_none_or(|staged| !has_stdio_plugin_servers(&staged.resolved.mcp_plugins));
             let next_plugin_resolved = staged_plugins
                 .as_ref()
-                .map(|staged| Arc::clone(&staged.resolved))
-                .or(current_plugin_resolved);
-            let (plugin_prepared, plugin_entries) = match &staged_plugins {
-                Some(_) if plugins_unchanged => (current_plugins, current_plugin_entries),
+                .map(|staged| Arc::downgrade(&staged.resolved))
+                .unwrap_or(current_plugin_resolved);
+            let (plugin_prepared, plugin_entries, plugins_unchanged) = match &staged_plugins {
+                Some(_) if plugins_reusable => (current_plugins, current_plugin_entries, true),
                 Some(staged) if staged.resolved.mcp_plugins.is_empty() => {
-                    (BTreeMap::new(), BTreeMap::new())
+                    let unchanged = plugins_same_snapshot && current_plugin_entries.is_empty();
+                    (BTreeMap::new(), BTreeMap::new(), unchanged)
                 }
                 Some(staged) => {
                     let plugins = staged.resolved.mcp_plugins.clone();
-                    tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
-                        .await
-                        .map_err(|error| error.to_string())??
+                    let (prepared, entries) =
+                        tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
+                            .await
+                            .map_err(|error| error.to_string())??;
+                    let unchanged = plugins_same_snapshot && entries == current_plugin_entries;
+                    (prepared, entries, unchanged)
                 }
-                None => (current_plugins, current_plugin_entries),
+                None => (current_plugins, current_plugin_entries, true),
             };
             // The reload-flight permit covers this snapshot/merge through publication.
             // Never merge at admission: concurrent disjoint batches must see the
@@ -2750,9 +2767,16 @@ impl McpRuntime {
             if plugins_unchanged && sources_unchanged && matches!(login, login::Reload::ConfigOnly)
             {
                 self.ensure_healthy()?;
-                if let (Some(source), Some(staged)) = (&plugin_source, staged_plugins) {
-                    source.publish_fingerprint_only(staged);
+                if let (Some(source), Some(staged)) = (&plugin_source, staged_plugins)
+                    && !source.publish_fingerprint_only(staged)
+                {
+                    continue;
                 }
+                self.inner
+                    .operations
+                    .lock()
+                    .await
+                    .retain(|_, gate| gate.strong_count() > 0);
                 return Ok(outcome);
             }
 
@@ -4708,7 +4732,7 @@ pub fn empty() -> McpRuntime {
             entries: BTreeMap::new(),
             plugins: BTreeMap::new(),
             plugin_entries: BTreeMap::new(),
-            plugin_resolved: None,
+            plugin_resolved: Weak::new(),
             plugin_source: None,
         },
         true,
@@ -7456,6 +7480,84 @@ mod tests {
         drop(initialization);
         reloading.await.unwrap().unwrap();
         assert_eq!(plugins.snapshot().mcp_plugins.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unchanged_reload_recreates_stdio_data_dir_prunes_gates_and_releases_retired_snapshots()
+    {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.toml");
+        let package = directory.path().join("plugin");
+        let data_root = directory.path().join("data");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(
+            package.join("plugin.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"stdio-plugin"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            package.join("mcp.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/mcp.schema.json","mcpServers":{"local":{"type":"stdio","command":"echo","cwd":"${PLUGIN_DATA}/work"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "[plugins.stdio]\nsource = 'path'\npath = '{}'\n",
+                package.display()
+            ),
+        )
+        .unwrap();
+        let plugins = PluginRuntime::load(
+            config.clone(),
+            directory.path().to_path_buf(),
+            directory.path().join("cache"),
+            data_root.clone(),
+        )
+        .await
+        .unwrap();
+        let runtime = super::connect_dynamic(
+            None::<&Path>,
+            plugins.clone(),
+            true,
+            CredentialStorage::Memory,
+        )
+        .await
+        .unwrap();
+        let work = plugins.snapshot().mcp_plugins[0].data_dir.join("work");
+        assert!(work.is_dir());
+
+        // Deleting a mutable stdio working directory must be recreated on reload even when
+        // the plugin snapshot itself did not change.
+        std::fs::remove_dir(&work).unwrap();
+        assert!(!work.exists());
+        runtime.refresh().await.unwrap();
+        assert!(work.is_dir());
+
+        // Unchanged poll reloads still prune dead weak operation gates.
+        let gate = runtime.operation_gate("local").await;
+        assert!(runtime.inner.operations.lock().await.contains_key("local"));
+        drop(gate);
+        runtime.refresh_for_skill_poll().await.unwrap();
+        assert!(!runtime.inner.operations.lock().await.contains_key("local"));
+
+        // Weak identity tracking in ReloadState does not pin retired ResolvedPlugins snapshots.
+        let idle = super::connect_dynamic(
+            None::<&Path>,
+            plugins.clone(),
+            true,
+            CredentialStorage::Memory,
+        )
+        .await
+        .unwrap();
+        let retired = Arc::downgrade(&plugins.snapshot());
+        std::fs::write(&config, "").unwrap();
+        runtime.refresh().await.unwrap();
+        assert!(
+            retired.upgrade().is_none(),
+            "idle session runtime must not pin retired ResolvedPlugins snapshot"
+        );
+        drop(idle);
     }
 
     #[tokio::test]

@@ -1897,6 +1897,7 @@ impl Runtime {
     async fn discover_local_skills(
         &self,
         cached: LocalSkillSnapshot,
+        use_cache: bool,
     ) -> Result<(Vec<Skill>, LocalSkillSnapshot), String> {
         enum Probe {
             Hit((Arc<SkillTreeSnapshot>, std::time::Instant, Arc<[Skill]>)),
@@ -1913,7 +1914,8 @@ impl Runtime {
             let default_roots = default_skill_roots(&root);
             let disk_ready = disk_ready_for_roots(&default_roots);
             let stable_before = std::time::SystemTime::now().checked_sub(SKILL_RACY_CLEAN_WINDOW);
-            if let Some(cutoff) = stable_before
+            if use_cache
+                && let Some(cutoff) = stable_before
                 && let Some((snapshot, cached_at, skills)) = cached
                 && cached_at.elapsed() < SKILL_STAT_CACHE_TTL
                 && snapshot.validate(&default_roots, &disk_ready, cutoff)
@@ -1962,13 +1964,26 @@ impl Runtime {
                 .await;
                 let skills: Vec<Skill> = registry.skills().into_iter().cloned().collect();
                 let next_cached = if let Some(snapshot) = before {
+                    let parsed_count = skills.len();
+                    let parsed_locations: std::collections::HashSet<PathBuf> =
+                        if parsed_count < snapshot.manifests.len() {
+                            skills.iter().map(|skill| skill.location.clone()).collect()
+                        } else {
+                            std::collections::HashSet::new()
+                        };
                     let valid = tokio::task::spawn_blocking(move || {
-                        let ok = std::time::SystemTime::now()
-                            .checked_sub(SKILL_RACY_CLEAN_WINDOW)
-                            .is_some_and(|after_cutoff| {
-                                let after_disk = disk_ready_for_roots(&default_roots);
-                                snapshot.validate(&default_roots, &after_disk, after_cutoff)
+                        let manifests_readable = parsed_count >= snapshot.manifests.len()
+                            || snapshot.manifests.iter().all(|manifest| {
+                                parsed_locations.contains(&manifest.path)
+                                    || std::fs::read_to_string(&manifest.path).is_ok()
                             });
+                        let ok = manifests_readable
+                            && std::time::SystemTime::now()
+                                .checked_sub(SKILL_RACY_CLEAN_WINDOW)
+                                .is_some_and(|after_cutoff| {
+                                    let after_disk = disk_ready_for_roots(&default_roots);
+                                    snapshot.validate(&default_roots, &after_disk, after_cutoff)
+                                });
                         ok.then_some(snapshot)
                     })
                     .await
@@ -1989,7 +2004,11 @@ impl Runtime {
     }
 
     #[cfg(not(unix))]
-    async fn discover_local_skills(&self, _cached: ()) -> Result<(Vec<Skill>, ()), String> {
+    async fn discover_local_skills(
+        &self,
+        _cached: LocalSkillSnapshot,
+        _use_cache: bool,
+    ) -> Result<(Vec<Skill>, LocalSkillSnapshot), String> {
         let registry = build_skill_registry(&self.root, &[], &[])
             .discover_skills()
             .await;
@@ -2011,9 +2030,11 @@ impl Runtime {
             }
             Ok::<(), String>(())
         };
-        let ((), (mut skills, next_local)) =
-            futures_util::future::try_join(refresh, self.discover_local_skills(cached_local))
-                .await?;
+        let ((), (mut skills, next_local)) = futures_util::future::try_join(
+            refresh,
+            self.discover_local_skills(cached_local, !refresh_remote),
+        )
+        .await?;
         let _generation = match &self.plugin_runtime {
             Some(plugins) => Some(plugins.generation_lease().await),
             None => None,
@@ -3285,8 +3306,6 @@ impl SkillTreeSnapshot {
                             stable_before,
                             cutoff_since_epoch,
                         )?);
-                    } else if ft.is_symlink() {
-                        return None;
                     }
                 }
             }

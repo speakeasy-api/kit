@@ -204,6 +204,23 @@ async fn project_mcp_source_is_canonical_root_and_tracks_absence() {
     assert!(!child.legacy_mcp_config);
 }
 
+#[cfg(unix)]
+#[test]
+fn skill_tree_snapshot_ignores_descendant_symlinks() {
+    let dir = tempfile::tempdir().unwrap();
+    let skill_dir = dir.path().join("demo");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    let manifest = skill_dir.join("SKILL.md");
+    std::fs::write(&manifest, "---\nname: demo\ndescription: Demo\n---\nbody\n").unwrap();
+    std::os::unix::fs::symlink("missing-target", skill_dir.join("resource-link")).unwrap();
+
+    let cutoff = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+    assert!(
+        crate::runtime::SkillTreeSnapshot::capture(&[dir.path().to_path_buf()], &[true], cutoff)
+            .is_some()
+    );
+}
+
 #[test]
 fn resolved_reasoning_effort_reaches_root_adapter_and_kit_children() {
     let root = tempfile::tempdir().unwrap();
