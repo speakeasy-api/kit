@@ -1832,6 +1832,20 @@ fn refresh_transcript_cache_pass(
                         && existing.rewrap_lines.is_some()
                 });
             if can_rewrap && let Some(mut existing) = taken {
+                if let (Some(start_line), Some(content_end)) =
+                    (existing.open_fence_start_line, existing.open_fence_end)
+                    && let Some(lines) = existing.rewrap_lines.as_mut()
+                {
+                    let end = existing.prefix_lines.min(lines.len());
+                    for line in &mut lines[start_line.min(end)..end] {
+                        if let Some(hit) = &mut line.1.1 {
+                            hit.range.end = content_end;
+                        }
+                    }
+                }
+                existing.open_fence_start_row = None;
+                existing.open_fence_start_line = None;
+                existing.open_fence_end = None;
                 if let Some(lines) = existing.rewrap_lines.as_ref() {
                     existing.rows = wrap_linked_tagged(lines, width);
                 }
@@ -8403,6 +8417,51 @@ mod tests {
         let expected = super::agent_block_rows(full_text, 0, 24, false).0;
         let actual = &app.transcript_cache[0].as_ref().unwrap().rows;
         assert_transcript_rows_equal(actual, &expected);
+    }
+
+    #[test]
+    fn resize_preserves_code_copy_ranges_when_streamed_fence_closes_without_trailing_newline() {
+        let mut app = App::new(
+            PathBuf::from("/tmp/kit"),
+            "openai-subscription".into(),
+            "gpt-5.4".into(),
+            "0:0".into(),
+        );
+        let first_line = format!("// {}", "x".repeat(100));
+        app.apply(Update::AgentMessage {
+            id: "no-trailing-nl".into(),
+            text: format!("```rust\n{first_line}\n"),
+            append: true,
+        });
+        refresh_transcript_cache(&mut app, 120);
+
+        // Close the fence without a trailing newline so the closing delimiter
+        // remains outside the frozen stable prefix.
+        app.apply(Update::AgentMessage {
+            id: "no-trailing-nl".into(),
+            text: "let answer = 42;\n```".into(),
+            append: true,
+        });
+        refresh_transcript_cache(&mut app, 120);
+        refresh_transcript_cache(&mut app, 20);
+
+        let full_text = match &app.blocks[0] {
+            Block::Agent(text) => text.as_str(),
+            _ => unreachable!(),
+        };
+        let expected_snippet = format!("{first_line}\nlet answer = 42;");
+        let cached = app.transcript_cache[0].as_ref().unwrap();
+        let mut checked = 0;
+        for row_index in 0..cached.rows.len() {
+            if let Some(hit) = cached.resolved_code_hit(row_index) {
+                assert_eq!(&full_text[hit.range], expected_snippet);
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 4,
+            "expected wrapped code rows to carry resolved copy hits"
+        );
     }
 
     #[test]
