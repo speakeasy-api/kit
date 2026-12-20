@@ -2936,16 +2936,9 @@ async fn finish_active_turn<S: ModelSession + Send + 'static>(
         |error| sink.update(error_diagnostic_notification(session_id, error)),
     )
     .await;
-    let dirty_cursors =
-        cursors.sync_in_memory(session_id, &driver.snapshot().transcript, |update| {
-            let _ = sink.update(update);
-        });
-    if let Some((root, store)) = dirty_cursors {
-        let _ = tokio::task::spawn_blocking(move || {
-            crate::session::save_fork_cursors(&root, &store);
-        })
-        .await;
-    }
+    cursors.sync(session_id, &driver.snapshot().transcript, |update| {
+        let _ = sink.update(update);
+    });
     integration.finish_prompt(session_id);
     result
 }
@@ -3519,24 +3512,12 @@ impl SessionCursorTracker {
         resolve_issued_fork_prefix(&self.store, transcript, cursor_id)
     }
 
-    #[cfg(test)]
     fn sync(
         &mut self,
         session_id: &wire::SessionId,
         transcript: &[Item],
-        emit: impl FnMut(wire::UpdateSessionNotification),
-    ) {
-        if let Some((root, store)) = self.sync_in_memory(session_id, transcript, emit) {
-            crate::session::save_fork_cursors(&root, &store);
-        }
-    }
-
-    fn sync_in_memory(
-        &mut self,
-        session_id: &wire::SessionId,
-        transcript: &[Item],
         mut emit: impl FnMut(wire::UpdateSessionNotification),
-    ) -> Option<(PathBuf, crate::session::DurableForkCursorStore)> {
+    ) {
         let current = current_fork_boundaries(transcript);
         let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, &str, &str)> =
             current
@@ -3609,7 +3590,9 @@ impl SessionCursorTracker {
             ));
         }
 
-        self.take_dirty_snapshot()
+        if let Some((root, store)) = self.take_dirty_snapshot() {
+            crate::session::save_fork_cursors(&root, &store);
+        }
     }
 }
 

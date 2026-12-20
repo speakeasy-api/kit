@@ -242,6 +242,7 @@ impl Tool for EvalTool {
                 .acquire()
                 .await
                 .map_err(|_| failure("Evaluation is unavailable."))?;
+            let client = client().await?;
             let storage = self.storage.clone();
             let credentials =
                 tokio::task::spawn_blocking(move || typesafe_auth::resolve_api_key(&storage))
@@ -249,7 +250,7 @@ impl Tool for EvalTool {
                     .map_err(|_| failure("TypeSafe key could not be loaded."))?
                     .map_err(|_| failure("TypeSafe key could not be loaded."))?
                     .ok_or_else(|| failure("Use kit auth login typesafe before evaluating."))?;
-            let value = submit(&client().await?, URL, credentials.api_key(), &body).await?;
+            let value = submit(&client, URL, credentials.api_key(), &body).await?;
             Ok(ToolResult::new(ToolResultPart::success(
                 request.call_id,
                 ToolOutput::structured(value),

@@ -239,6 +239,7 @@ impl Tool for ImageGenTool {
                 tokio::task::spawn_blocking(move || payload(input, &store, &session))
                     .await
                     .map_err(|_| failure("image input worker failed"))??;
+            let client = shared_client().await?;
             let storage = self.storage.clone();
             let credentials = tokio::task::spawn_blocking(move || {
                 auth::access_token(&storage, auth::checked_deadline(Duration::from_secs(30))?)
@@ -253,7 +254,6 @@ impl Tool for ImageGenTool {
             let account = credentials
                 .account_id()
                 .ok_or_else(|| failure("subscription account is missing"))?;
-            let client = shared_client().await?;
             let bytes = submit(
                 &client,
                 &format!("https://chatgpt.com/backend-api/codex/images/{endpoint}"),

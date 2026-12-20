@@ -6,83 +6,205 @@
 //! is never orphaned across runtime lifetimes, and on Linux it tracks system CA
 //! trust paths so rotated or removed roots take effect without a restart.
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 struct CachedClient {
     runtime_id: tokio::runtime::Id,
     #[cfg(target_os = "linux")]
     trust_signature: blake3::Hash,
-    #[cfg(target_os = "linux")]
-    cert_file_env: Option<std::ffi::OsString>,
-    #[cfg(target_os = "linux")]
-    cert_dir_env: Option<std::ffi::OsString>,
-    #[cfg(target_os = "linux")]
-    trust_checked_at: std::time::Instant,
     client: reqwest::Client,
+}
+
+struct InFlightRefresh {
+    id: u64,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+struct CacheState {
+    cached: Option<CachedClient>,
+    in_flight: Option<InFlightRefresh>,
+    next_seq: u64,
+    verified_seq: u64,
+}
+
+struct InFlightGuard<'a> {
+    state: &'a Mutex<CacheState>,
+    id: u64,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = match self.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if guard
+            .in_flight
+            .as_ref()
+            .is_some_and(|active| active.id == self.id)
+        {
+            guard.in_flight = None;
+        }
+        drop(guard);
+        self.notify.notify_waiters();
+    }
 }
 
 /// Process-level cache holding at most one runtime-scoped `reqwest::Client`.
 pub(crate) struct SharedHttpClient {
-    // Leaf lock guarding purely derived client state; never held across
-    // `reqwest::ClientBuilder::build`, filesystem I/O, or `.await`.
-    cached: Mutex<Option<CachedClient>>,
+    // Leaf lock guarding purely derived client and refresh-coordination state;
+    // never held across `reqwest::ClientBuilder::build`, filesystem I/O, or `.await`.
+    state: Mutex<CacheState>,
 }
 
 impl SharedHttpClient {
     pub(crate) const fn new() -> Self {
         Self {
-            cached: Mutex::new(None),
+            state: Mutex::new(CacheState {
+                cached: None,
+                in_flight: None,
+                next_seq: 1,
+                verified_seq: 0,
+            }),
         }
-    }
-
-    fn try_get_cached(&self, runtime_id: tokio::runtime::Id) -> Option<reqwest::Client> {
-        #[cfg(target_os = "linux")]
-        let (cert_file_env, cert_dir_env) = (
-            std::env::var_os("SSL_CERT_FILE"),
-            std::env::var_os("SSL_CERT_DIR"),
-        );
-        let guard = match self.cached.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let cached = guard.as_ref()?;
-        if cached.runtime_id != runtime_id {
-            return None;
-        }
-        #[cfg(target_os = "linux")]
-        if cached.cert_file_env != cert_file_env
-            || cached.cert_dir_env != cert_dir_env
-            || cached.trust_checked_at.elapsed() >= TRUST_RECHECK_INTERVAL
-        {
-            return None;
-        }
-        Some(cached.client.clone())
     }
 
     pub(crate) async fn get_or_try_init_async<E: Send + 'static>(
         &'static self,
         build: fn() -> Result<reqwest::Client, E>,
     ) -> Result<reqwest::Client, E> {
+        #[cfg(target_os = "linux")]
+        let probe = linux_trust_roots_signature;
+        #[cfg(not(target_os = "linux"))]
+        let probe = || Some(());
+        self.get_or_try_init_async_with_probe(probe, build).await
+    }
+
+    async fn get_or_try_init_async_with_probe<T, E>(
+        &'static self,
+        trust_probe: fn() -> Option<T>,
+        build: fn() -> Result<reqwest::Client, E>,
+    ) -> Result<reqwest::Client, E>
+    where
+        T: PartialEq + Copy + Send + 'static,
+        E: Send + 'static,
+        Self: TrustProbeAdapter<T>,
+    {
         let Some(runtime_id) = tokio::runtime::Handle::try_current()
             .ok()
             .map(|handle| handle.id())
         else {
             return build();
         };
-        if let Some(client) = self.try_get_cached(runtime_id) {
-            return Ok(client);
+
+        #[cfg(target_os = "linux")]
+        let arrived_seq = {
+            let mut guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            let seq = guard.next_seq;
+            guard.next_seq = guard.next_seq.wrapping_add(1);
+            seq
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            let guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.cached.as_ref()
+                && cached.runtime_id == runtime_id
+            {
+                return Ok(cached.client.clone());
+            }
         }
-        // Offload cold OS TLS root loading and Linux CA trust directory scans
-        // so async reactor workers never stall on filesystem I/O.
-        tokio::task::spawn_blocking(move || self.get_or_try_init(build))
-            .await
-            .unwrap_or_else(|_| build())
+
+        loop {
+            enum Action {
+                Hit(reqwest::Client),
+                Wait(tokio::sync::futures::OwnedNotified),
+                Lead(u64, Arc<tokio::sync::Notify>),
+            }
+
+            let action = {
+                let mut guard = match self.state.lock() {
+                    Ok(guard) => guard,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if let Some(cached) = guard.cached.as_ref()
+                    && cached.runtime_id == runtime_id
+                    && {
+                        #[cfg(target_os = "linux")]
+                        {
+                            guard.verified_seq >= arrived_seq
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        {
+                            true
+                        }
+                    }
+                {
+                    Action::Hit(cached.client.clone())
+                } else if let Some(in_flight) = guard.in_flight.as_ref() {
+                    Action::Wait(Arc::clone(&in_flight.notify).notified_owned())
+                } else {
+                    let refresh_seq = guard.next_seq;
+                    guard.next_seq = guard.next_seq.wrapping_add(1);
+                    let notify = Arc::new(tokio::sync::Notify::new());
+                    guard.in_flight = Some(InFlightRefresh {
+                        id: refresh_seq,
+                        notify: Arc::clone(&notify),
+                    });
+                    Action::Lead(refresh_seq, notify)
+                }
+            };
+
+            match action {
+                Action::Hit(client) => return Ok(client),
+                Action::Wait(notified) => {
+                    notified.await;
+                }
+                Action::Lead(refresh_seq, notify) => {
+                    let guard = InFlightGuard {
+                        state: &self.state,
+                        id: refresh_seq,
+                        notify,
+                    };
+                    // Offload OS TLS root loading and Linux CA trust directory
+                    // scans so async workers never stall on filesystem I/O.
+                    return tokio::task::spawn_blocking(move || {
+                        let _guard = guard;
+                        self.refresh_with_probe(runtime_id, refresh_seq, trust_probe, build)
+                    })
+                    .await
+                    .unwrap_or_else(|_| build());
+                }
+            }
+        }
     }
 
     pub(crate) fn get_or_try_init<E>(
         &self,
         build: impl FnOnce() -> Result<reqwest::Client, E>,
     ) -> Result<reqwest::Client, E> {
+        #[cfg(target_os = "linux")]
+        let probe = linux_trust_roots_signature;
+        #[cfg(not(target_os = "linux"))]
+        let probe = || Some(());
+        self.get_or_try_init_with_probe(probe, build)
+    }
+
+    fn get_or_try_init_with_probe<T, E>(
+        &self,
+        trust_probe: impl Fn() -> Option<T>,
+        build: impl FnOnce() -> Result<reqwest::Client, E>,
+    ) -> Result<reqwest::Client, E>
+    where
+        T: PartialEq + Copy,
+        Self: TrustProbeAdapter<T>,
+    {
         let Some(runtime_id) = tokio::runtime::Handle::try_current()
             .ok()
             .map(|handle| handle.id())
@@ -90,93 +212,114 @@ impl SharedHttpClient {
             return build();
         };
 
-        if let Some(client) = self.try_get_cached(runtime_id) {
-            return Ok(client);
-        }
-
-        #[cfg(target_os = "linux")]
-        let (cert_file_env, cert_dir_env, trust_signature) = {
-            let cert_file_env = std::env::var_os("SSL_CERT_FILE");
-            let cert_dir_env = std::env::var_os("SSL_CERT_DIR");
-            let Some(sig) = linux_trust_roots_signature_with_env(
-                cert_file_env.as_deref(),
-                cert_dir_env.as_deref(),
-            ) else {
-                return build();
-            };
-            (cert_file_env, cert_dir_env, sig)
-        };
-
-        {
-            let mut guard = match self.cached.lock() {
+        let refresh_seq = {
+            let mut guard = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if let Some(cached) = guard.as_mut()
+            #[cfg(not(target_os = "linux"))]
+            if let Some(cached) = guard.cached.as_ref()
                 && cached.runtime_id == runtime_id
-                && {
-                    #[cfg(target_os = "linux")]
-                    {
-                        cached.trust_signature == trust_signature
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        true
-                    }
-                }
             {
-                #[cfg(target_os = "linux")]
-                {
-                    cached.cert_file_env = cert_file_env;
-                    cached.cert_dir_env = cert_dir_env;
-                    cached.trust_checked_at = std::time::Instant::now();
-                }
                 return Ok(cached.client.clone());
+            }
+            let seq = guard.next_seq;
+            guard.next_seq = guard.next_seq.wrapping_add(1);
+            seq
+        };
+
+        self.refresh_with_probe(runtime_id, refresh_seq, trust_probe, build)
+    }
+
+    fn refresh_with_probe<T, E>(
+        &self,
+        runtime_id: tokio::runtime::Id,
+        refresh_seq: u64,
+        trust_probe: impl Fn() -> Option<T>,
+        build: impl FnOnce() -> Result<reqwest::Client, E>,
+    ) -> Result<reqwest::Client, E>
+    where
+        T: PartialEq + Copy,
+        Self: TrustProbeAdapter<T>,
+    {
+        let Some(signature) = trust_probe() else {
+            return build();
+        };
+
+        {
+            let mut guard = match self.state.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.cached.as_ref()
+                && cached.runtime_id == runtime_id
+                && Self::matches_signature(cached, signature)
+            {
+                let client = cached.client.clone();
+                guard.verified_seq = guard.verified_seq.max(refresh_seq);
+                return Ok(client);
             }
         }
 
         let client = build()?;
 
-        #[cfg(target_os = "linux")]
-        let publish = {
-            let current_file = std::env::var_os("SSL_CERT_FILE");
-            let current_dir = std::env::var_os("SSL_CERT_DIR");
-            current_file == cert_file_env
-                && current_dir == cert_dir_env
-                && linux_trust_roots_signature_with_env(
-                    current_file.as_deref(),
-                    current_dir.as_deref(),
-                ) == Some(trust_signature)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let publish = true;
-
-        if publish {
-            let mut guard = match self.cached.lock() {
+        if trust_probe() == Some(signature) {
+            let mut guard = match self.state.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            *guard = Some(CachedClient {
-                runtime_id,
-                #[cfg(target_os = "linux")]
-                trust_signature,
-                #[cfg(target_os = "linux")]
-                cert_file_env,
-                #[cfg(target_os = "linux")]
-                cert_dir_env,
-                #[cfg(target_os = "linux")]
-                trust_checked_at: std::time::Instant::now(),
-                client: client.clone(),
-            });
+            guard.cached = Some(Self::into_cached(runtime_id, signature, client.clone()));
+            guard.verified_seq = guard.verified_seq.max(refresh_seq);
         }
         Ok(client)
     }
 }
 
+trait TrustProbeAdapter<T> {
+    fn matches_signature(cached: &CachedClient, signature: T) -> bool;
+    fn into_cached(
+        runtime_id: tokio::runtime::Id,
+        signature: T,
+        client: reqwest::Client,
+    ) -> CachedClient;
+}
+
+#[cfg(target_os = "linux")]
+impl TrustProbeAdapter<blake3::Hash> for SharedHttpClient {
+    fn matches_signature(cached: &CachedClient, signature: blake3::Hash) -> bool {
+        cached.trust_signature == signature
+    }
+
+    fn into_cached(
+        runtime_id: tokio::runtime::Id,
+        signature: blake3::Hash,
+        client: reqwest::Client,
+    ) -> CachedClient {
+        CachedClient {
+            runtime_id,
+            trust_signature: signature,
+            client,
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl TrustProbeAdapter<()> for SharedHttpClient {
+    fn matches_signature(_cached: &CachedClient, _signature: ()) -> bool {
+        true
+    }
+
+    fn into_cached(
+        runtime_id: tokio::runtime::Id,
+        _signature: (),
+        client: reqwest::Client,
+    ) -> CachedClient {
+        CachedClient { runtime_id, client }
+    }
+}
+
 #[cfg(target_os = "linux")]
 const TRUST_RACY_CLEAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
-#[cfg(target_os = "linux")]
-const TRUST_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(target_os = "linux")]
 const LINUX_TRUST_PATHS: &[&str] = &[
@@ -196,20 +339,24 @@ const LINUX_TRUST_PATHS: &[&str] = &[
 ];
 
 #[cfg(target_os = "linux")]
-fn linux_trust_roots_signature_with_env(
-    cert_file: Option<&std::ffi::OsStr>,
-    cert_dir: Option<&std::ffi::OsStr>,
-) -> Option<blake3::Hash> {
+fn linux_trust_roots_signature() -> Option<blake3::Hash> {
     let stable_before = std::time::SystemTime::now().checked_sub(TRUST_RACY_CLEAN_WINDOW)?;
     let mut paths = Vec::with_capacity(LINUX_TRUST_PATHS.len() + 2);
-    if let Some(file) = cert_file.filter(|value| !value.is_empty()) {
+    let cert_file = std::env::var_os("SSL_CERT_FILE");
+    let cert_dir = std::env::var_os("SSL_CERT_DIR");
+    if let Some(file) = cert_file.as_ref().filter(|value| !value.is_empty()) {
         paths.push(std::path::PathBuf::from(file));
     }
-    if let Some(dirs) = cert_dir.filter(|value| !value.is_empty()) {
+    if let Some(dirs) = cert_dir.as_ref().filter(|value| !value.is_empty()) {
         paths.extend(std::env::split_paths(dirs));
     }
     paths.extend(LINUX_TRUST_PATHS.iter().map(std::path::PathBuf::from));
-    linux_trust_signature_for_paths(cert_file, cert_dir, &paths, stable_before)
+    linux_trust_signature_for_paths(
+        cert_file.as_deref(),
+        cert_dir.as_deref(),
+        &paths,
+        stable_before,
+    )
 }
 
 #[cfg(target_os = "linux")]
@@ -359,6 +506,16 @@ mod tests {
 
     use super::SharedHttpClient;
 
+    #[cfg(target_os = "linux")]
+    fn stable_probe() -> Option<blake3::Hash> {
+        Some(blake3::hash(b"stable-test-trust-store"))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn stable_probe() -> Option<()> {
+        Some(())
+    }
+
     #[test]
     fn scopes_cached_clients_to_their_owning_tokio_runtime() {
         let cache = SharedHttpClient::new();
@@ -369,8 +526,12 @@ mod tests {
         };
 
         // Outside a Tokio runtime, never caches.
-        cache.get_or_try_init(build).unwrap();
-        cache.get_or_try_init(build).unwrap();
+        cache
+            .get_or_try_init_with_probe(stable_probe, build)
+            .unwrap();
+        cache
+            .get_or_try_init_with_probe(stable_probe, build)
+            .unwrap();
         assert_eq!(builds.load(Ordering::SeqCst), 2);
 
         // Within one Tokio runtime, reuses the cached client.
@@ -379,8 +540,12 @@ mod tests {
             .build()
             .unwrap();
         rt1.block_on(async {
-            cache.get_or_try_init(build).unwrap();
-            cache.get_or_try_init(build).unwrap();
+            cache
+                .get_or_try_init_with_probe(stable_probe, build)
+                .unwrap();
+            cache
+                .get_or_try_init_with_probe(stable_probe, build)
+                .unwrap();
         });
         assert_eq!(builds.load(Ordering::SeqCst), 3);
         drop(rt1);
@@ -391,8 +556,12 @@ mod tests {
             .build()
             .unwrap();
         rt2.block_on(async {
-            cache.get_or_try_init(build).unwrap();
-            cache.get_or_try_init(build).unwrap();
+            cache
+                .get_or_try_init_with_probe(stable_probe, build)
+                .unwrap();
+            cache
+                .get_or_try_init_with_probe(stable_probe, build)
+                .unwrap();
         });
         assert_eq!(builds.load(Ordering::SeqCst), 4);
     }
@@ -411,8 +580,14 @@ mod tests {
             .build()
             .unwrap();
         rt1.block_on(async {
-            CACHE.get_or_try_init_async(build).await.unwrap();
-            CACHE.get_or_try_init_async(build).await.unwrap();
+            CACHE
+                .get_or_try_init_async_with_probe(stable_probe, build)
+                .await
+                .unwrap();
+            CACHE
+                .get_or_try_init_async_with_probe(stable_probe, build)
+                .await
+                .unwrap();
         });
         assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
         drop(rt1);
@@ -422,10 +597,89 @@ mod tests {
             .build()
             .unwrap();
         rt2.block_on(async {
-            CACHE.get_or_try_init_async(build).await.unwrap();
-            CACHE.get_or_try_init_async(build).await.unwrap();
+            CACHE
+                .get_or_try_init_async_with_probe(stable_probe, build)
+                .await
+                .unwrap();
+            CACHE
+                .get_or_try_init_async_with_probe(stable_probe, build)
+                .await
+                .unwrap();
         });
         assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn async_cache_coalesces_concurrent_cold_misses() {
+        static CACHE: SharedHttpClient = SharedHttpClient::new();
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        fn build() -> Result<reqwest::Client, &'static str> {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            BUILDS.fetch_add(1, Ordering::SeqCst);
+            reqwest::Client::builder().build().map_err(|_| "build")
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut tasks = Vec::new();
+            for _ in 0..8 {
+                tasks.push(tokio::spawn(async {
+                    CACHE
+                        .get_or_try_init_async_with_probe(stable_probe, build)
+                        .await
+                        .unwrap();
+                }));
+            }
+            for task in tasks {
+                task.await.unwrap();
+            }
+        });
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn async_cache_immediately_rebuilds_when_linux_trust_changes_in_place() {
+        static CACHE: SharedHttpClient = SharedHttpClient::new();
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        static GENERATION: AtomicUsize = AtomicUsize::new(1);
+
+        fn probe() -> Option<blake3::Hash> {
+            let generation = GENERATION.load(Ordering::SeqCst);
+            Some(blake3::hash(&generation.to_le_bytes()))
+        }
+        fn build() -> Result<reqwest::Client, &'static str> {
+            BUILDS.fetch_add(1, Ordering::SeqCst);
+            reqwest::Client::builder().build().map_err(|_| "build")
+        }
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            CACHE
+                .get_or_try_init_async_with_probe(probe, build)
+                .await
+                .unwrap();
+            CACHE
+                .get_or_try_init_async_with_probe(probe, build)
+                .await
+                .unwrap();
+            assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+
+            // Simulate in-place bundle replacement without waiting or env change.
+            GENERATION.store(2, Ordering::SeqCst);
+            CACHE
+                .get_or_try_init_async_with_probe(probe, build)
+                .await
+                .unwrap();
+            assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
+        });
     }
 
     #[cfg(target_os = "linux")]

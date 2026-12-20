@@ -22,13 +22,14 @@ use super::{
     app::{
         AgentPart, AgentTreeRow, App, Block, CachedTranscriptBlock, CachedTranscriptImage,
         CachedTranscriptRow, CodeHit, ComposeView, EffortDialog, FilePickerDialog,
-        FilePickerStatus, ForkPointDialog, ForkPointFilter, MAX_REWRAP_CACHED_LINES, ModelDialog,
-        Phase, SessionRename, SessionSetup, TaggedTranscriptLine, ToolCall, UserMessage,
+        FilePickerStatus, ForkPointDialog, ForkPointFilter, MAX_REWRAP_CACHED_BYTES,
+        MAX_REWRAP_CACHED_LINES, ModelDialog, Phase, SessionRename, SessionSetup,
+        TaggedTranscriptLine, ToolCall, UserMessage,
     },
     command,
     image::{ImageRuntime, RESERVED_ROWS},
     markdown, theme,
-    wrap::{LinkedLine, LinkedSpan, wrap_linked_tagged},
+    wrap::{LinkedLine, LinkedSpan, wrap_linked_tagged, wrap_linked_tagged_measured},
 };
 
 const SIDE_BY_SIDE_WIDTH: u16 = 108;
@@ -1827,6 +1828,7 @@ fn refresh_transcript_cache_pass(
                     existing.revision == revision
                         && existing.images_enabled == images.enabled()
                         && !existing.has_table
+                        && !existing.has_open_fence
                         && existing.rewrap_lines.is_some()
                 });
             if can_rewrap && let Some(mut existing) = taken {
@@ -1837,15 +1839,18 @@ fn refresh_transcript_cache_pass(
                 existing.prefix_valid = false;
                 existing
             } else {
-                if let Some(lines) = taken
-                    .as_ref()
-                    .and_then(|cached| cached.rewrap_lines.as_ref())
+                if let Some(cached) = taken.as_ref()
+                    && let Some(lines) = cached.rewrap_lines.as_ref()
                 {
                     app.rewrap_cached_lines = app.rewrap_cached_lines.saturating_sub(lines.len());
+                    app.rewrap_cached_bytes =
+                        app.rewrap_cached_bytes.saturating_sub(cached.rewrap_bytes);
                 }
                 let previous = taken.filter(|_| !width_changed);
-                let remaining_rewrap_budget =
+                let remaining_rewrap_lines =
                     MAX_REWRAP_CACHED_LINES.saturating_sub(app.rewrap_cached_lines);
+                let remaining_rewrap_bytes =
+                    MAX_REWRAP_CACHED_BYTES.saturating_sub(app.rewrap_cached_bytes);
                 let built = incremental_agent_rows(
                     text,
                     block_index,
@@ -1853,19 +1858,22 @@ fn refresh_transcript_cache_pass(
                     images.enabled(),
                     revision,
                     previous,
-                    remaining_rewrap_budget,
+                    remaining_rewrap_lines,
+                    remaining_rewrap_bytes,
                 );
                 if let Some(lines) = built.rewrap_lines.as_ref() {
                     app.rewrap_cached_lines += lines.len();
+                    app.rewrap_cached_bytes += built.rewrap_bytes;
                 }
                 built
             }
         } else {
-            if let Some(lines) = app.transcript_cache[block_index]
-                .as_ref()
-                .and_then(|cached| cached.rewrap_lines.as_ref())
+            if let Some(cached) = app.transcript_cache[block_index].as_ref()
+                && let Some(lines) = cached.rewrap_lines.as_ref()
             {
                 app.rewrap_cached_lines = app.rewrap_cached_lines.saturating_sub(lines.len());
+                app.rewrap_cached_bytes =
+                    app.rewrap_cached_bytes.saturating_sub(cached.rewrap_bytes);
             }
             let (rows, cached_images, max_line_width) =
                 if let Block::User(message) = &app.blocks[block_index] {
@@ -1887,13 +1895,16 @@ fn refresh_transcript_cache_pass(
                 prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
                 prefix_open_fence: None,
                 open_fence_start_row: None,
+                open_fence_start_line: None,
                 open_fence_end: None,
                 rendered_width: width,
                 images_enabled: images.enabled(),
                 max_line_width,
                 prefix_max_line_width: max_line_width,
                 has_table: false,
+                has_open_fence: false,
                 rewrap_lines: None,
+                rewrap_bytes: 0,
             }
         };
         if missing || cached.rows.len() != old_count {
@@ -1934,6 +1945,21 @@ fn refresh_transcript_cache_pass(
 /// line and everything after it remain one renderer input: table lookahead,
 /// unfinished fences (including copy ranges), links and images retain the full
 /// renderer's semantics. Replacements and width changes safely start over.
+fn rewrap_lines_bytes(lines: &[TaggedTranscriptLine]) -> usize {
+    lines
+        .iter()
+        .fold(std::mem::size_of_val(lines), |acc, (line, (tool, _, _))| {
+            let spans_bytes = line.spans.capacity() * std::mem::size_of::<LinkedSpan>()
+                + line.spans.iter().fold(0usize, |span_acc, span| {
+                    span_acc
+                        + span.span.content.len()
+                        + span.url.as_ref().map_or(0, String::capacity)
+                });
+            acc + spans_bytes + tool.as_ref().map_or(0, String::capacity)
+        })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn incremental_agent_rows(
     text: &str,
     block: usize,
@@ -1941,7 +1967,8 @@ fn incremental_agent_rows(
     reserve_images: bool,
     revision: u64,
     previous: Option<CachedTranscriptBlock>,
-    remaining_rewrap_budget: usize,
+    remaining_rewrap_lines: usize,
+    remaining_rewrap_bytes: usize,
 ) -> CachedTranscriptBlock {
     let mut cached = previous
         .filter(|cached| {
@@ -1960,20 +1987,32 @@ fn incremental_agent_rows(
             prefix_syntax_budget: markdown::SYNTAX_DOCUMENT_BUDGET,
             prefix_open_fence: None,
             open_fence_start_row: None,
+            open_fence_start_line: None,
             open_fence_end: None,
             rendered_width: width,
             images_enabled: reserve_images,
             max_line_width: 0,
             prefix_max_line_width: 0,
             has_table: false,
+            has_open_fence: false,
             rewrap_lines: None,
+            rewrap_bytes: 0,
         });
     let offset = cached.stable_prefix_len;
     let suffix = &text[offset..];
     let (stable_bytes, stable_lines) =
         markdown::stable_prefix_split(suffix, reserve_images, cached.prefix_open_fence.as_ref());
     cached.rows.truncate(cached.prefix_rows);
+    let mut retained_rewrap = if offset == 0 {
+        Some(Vec::new())
+    } else if let Some(mut lines) = cached.rewrap_lines.take() {
+        lines.truncate(cached.prefix_lines);
+        Some(lines)
+    } else {
+        None
+    };
     let initial_fence = cached.prefix_open_fence.take();
+    let keep_suffix_lines = retained_rewrap.is_some();
     let rendered = agent_block_rows_incremental(
         text,
         offset,
@@ -1983,11 +2022,7 @@ fn incremental_agent_rows(
         cached.prefix_syntax_budget,
         initial_fence,
         stable_lines,
-        if offset == 0 {
-            remaining_rewrap_budget
-        } else {
-            0
-        },
+        keep_suffix_lines,
     );
     let mut rows = rendered.rows;
     let mut images = rendered.images;
@@ -2008,6 +2043,15 @@ fn incremental_agent_rows(
     } else {
         None
     };
+    let next_open_fence_start_line = if rendered.fence_after_prefix.is_some() {
+        if let Some(opened_line) = rendered.opened_fence_line {
+            Some(cached.prefix_lines + opened_line)
+        } else {
+            cached.open_fence_start_line
+        }
+    } else {
+        None
+    };
     let fence_closed =
         rendered.fence_after_prefix.is_none() || rendered.opened_fence_line.is_some();
     if fence_closed
@@ -2016,6 +2060,18 @@ fn incremental_agent_rows(
     {
         for row in &mut cached.rows[start_row..cached.prefix_rows] {
             if let Some(hit) = &mut row.1.1 {
+                hit.range.end = content_end;
+            }
+        }
+    }
+    if fence_closed
+        && let (Some(start_line), Some(content_end)) =
+            (cached.open_fence_start_line, rendered.continued_fence_end)
+        && let Some(rewrap) = retained_rewrap.as_mut()
+    {
+        let end = cached.prefix_lines.min(rewrap.len());
+        for line in &mut rewrap[start_line.min(end)..end] {
+            if let Some(hit) = &mut line.1.1 {
                 hit.range.end = content_end;
             }
         }
@@ -2037,6 +2093,29 @@ fn incremental_agent_rows(
     for image in &mut images {
         image.row += cached.rows.len();
     }
+    let block_syntax_highlighted = cached.prefix_syntax_budget < markdown::SYNTAX_DOCUMENT_BUDGET
+        || rendered.syntax_highlighted;
+    let (rewrap_lines, rewrap_bytes) = if block_syntax_highlighted
+        && !rendered.has_table
+        && images.is_empty()
+        && let Some(mut prefix_rewrap) = retained_rewrap
+        && let Some(mut suffix_rewrap) = rendered.rewrap_lines
+    {
+        for line in &mut suffix_rewrap {
+            if let Some(index) = &mut line.1.2 {
+                *index += cached.prefix_lines;
+            }
+        }
+        prefix_rewrap.extend(suffix_rewrap);
+        let bytes = rewrap_lines_bytes(&prefix_rewrap);
+        if prefix_rewrap.len() <= remaining_rewrap_lines && bytes <= remaining_rewrap_bytes {
+            (Some(prefix_rewrap), bytes)
+        } else {
+            (None, 0)
+        }
+    } else {
+        (None, 0)
+    };
     cached.rows.extend(rows);
     cached.images = images;
     cached.stable_prefix_len += stable_bytes;
@@ -2045,6 +2124,7 @@ fn incremental_agent_rows(
     cached.prefix_syntax_budget = rendered.budget_after_prefix;
     cached.prefix_open_fence = rendered.fence_after_prefix;
     cached.open_fence_start_row = next_open_fence_start_row;
+    cached.open_fence_start_line = next_open_fence_start_line;
     cached.open_fence_end = next_open_fence_end;
     cached.rendered_width = width;
     cached.images_enabled = reserve_images;
@@ -2053,7 +2133,9 @@ fn incremental_agent_rows(
         .max(rendered.prefix_max_line_width);
     cached.max_line_width = cached.prefix_max_line_width.max(rendered.max_line_width);
     cached.has_table = rendered.has_table;
-    cached.rewrap_lines = rendered.rewrap_lines;
+    cached.has_open_fence = rendered.has_open_fence;
+    cached.rewrap_lines = rewrap_lines;
+    cached.rewrap_bytes = rewrap_bytes;
     cached.revision = revision;
     cached
 }
@@ -2090,12 +2172,11 @@ fn user_block_rows_with_width(
             theme::bold(theme::text_color()),
             &labels,
         ));
-        max_line_width = max_line_width.max(line.width());
         line_start += text.len() + 1;
-        rows.extend(wrap_linked_tagged(
-            &[(line, (None, None, Some(line_index)))],
-            width,
-        ));
+        let (wrapped, line_width, _) =
+            wrap_linked_tagged_measured(&[(line, (None, None, Some(line_index)))], width, 0);
+        max_line_width = max_line_width.max(line_width);
+        rows.extend(wrapped);
     }
     // Reserve a visual-only rule row. Join its empty source to the preceding
     // logical line so copying across blocks adds neither glyphs nor line breaks.
@@ -2122,6 +2203,8 @@ struct IncrementalAgentRows {
     max_line_width: usize,
     prefix_max_line_width: usize,
     has_table: bool,
+    syntax_highlighted: bool,
+    has_open_fence: bool,
     rewrap_lines: Option<Vec<TaggedTranscriptLine>>,
 }
 
@@ -2140,7 +2223,7 @@ fn agent_block_rows(
         markdown::SYNTAX_DOCUMENT_BUDGET,
         None,
         0,
-        0,
+        false,
     );
     (rendered.rows, rendered.images)
 }
@@ -2155,32 +2238,28 @@ fn agent_block_rows_incremental(
     syntax_budget: usize,
     initial_fence: Option<markdown::OpenFenceState>,
     prefix_lines: usize,
-    rewrap_budget: usize,
+    retain_rewrap_lines: bool,
 ) -> IncrementalAgentRows {
     let text = &full_text[base_offset..];
     let mut rows = Vec::new();
     let mut placements = Vec::new();
-    let scan_images = reserve_images && text.contains("![");
     let initial_fence_marker = initial_fence.as_ref().map(|f| (f.marker, f.length));
+    let image_references = if reserve_images && text.contains("![") {
+        markdown::image_references_with_fence(text, initial_fence_marker)
+    } else {
+        Vec::new()
+    };
+    let has_images = !image_references.is_empty();
     let rendered = markdown::render_copyable_incremental(
         full_text,
         base_offset,
         Some(width),
-        scan_images,
+        has_images,
         syntax_budget,
         initial_fence,
         prefix_lines,
     );
-    let mut max_line_width = 0;
-    let mut prefix_max_line_width = 0;
-    for (line_index, (line, _, _)) in rendered.lines.iter().enumerate() {
-        let line_width = line.width();
-        max_line_width = max_line_width.max(line_width);
-        if line_index < prefix_lines {
-            prefix_max_line_width = prefix_max_line_width.max(line_width);
-        }
-    }
-    if !scan_images {
+    if !has_images {
         let lines = rendered
             .lines
             .into_iter()
@@ -2193,13 +2272,10 @@ fn agent_block_rows_incremental(
                 (line, (None, code, Some(line_index)))
             })
             .collect::<Vec<TaggedTranscriptLine>>();
-        rows.extend(wrap_linked_tagged(&lines, width));
-        let rewrap_lines = (base_offset == 0
-            && !rendered.has_table
-            && rendered.syntax_highlighted
-            && !rendered.has_open_fence
-            && lines.len() <= rewrap_budget)
-            .then_some(lines);
+        let (wrapped, max_line_width, prefix_max_line_width) =
+            wrap_linked_tagged_measured(&lines, width, prefix_lines);
+        rows.extend(wrapped);
+        let rewrap_lines = (retain_rewrap_lines && !rendered.has_table).then_some(lines);
         return IncrementalAgentRows {
             rows,
             images: placements,
@@ -2210,21 +2286,26 @@ fn agent_block_rows_incremental(
             max_line_width,
             prefix_max_line_width,
             has_table: rendered.has_table,
+            syntax_highlighted: rendered.syntax_highlighted,
+            has_open_fence: rendered.has_open_fence,
             rewrap_lines,
         };
     }
-    let mut references = markdown::image_references_with_fence(text, initial_fence_marker)
-        .into_iter()
-        .peekable();
+    let mut references = image_references.into_iter().peekable();
+    let mut max_line_width = 0;
+    let mut prefix_max_line_width = 0;
     for (line_index, (line, code, source)) in rendered.lines.into_iter().enumerate() {
         let code = code.map(|range| CodeHit {
             block: block_index,
             range,
         });
-        rows.extend(wrap_linked_tagged(
-            &[(line, (None, code, Some(line_index)))],
-            width,
-        ));
+        let (wrapped, line_width, _) =
+            wrap_linked_tagged_measured(&[(line, (None, code, Some(line_index)))], width, 0);
+        max_line_width = max_line_width.max(line_width);
+        if line_index < prefix_lines {
+            prefix_max_line_width = prefix_max_line_width.max(line_width);
+        }
+        rows.extend(wrapped);
         while references
             .peek()
             .is_some_and(|(range, _)| range.end <= source.end)
@@ -2259,6 +2340,8 @@ fn agent_block_rows_incremental(
         max_line_width,
         prefix_max_line_width,
         has_table: rendered.has_table,
+        syntax_highlighted: rendered.syntax_highlighted,
+        has_open_fence: rendered.has_open_fence,
         rewrap_lines: None,
     }
 }
@@ -8284,6 +8367,83 @@ mod tests {
                 "rewrapped rows diverged at width {width}"
             );
         }
+    }
+
+    #[test]
+    fn streamed_code_fence_retains_rewrap_lines_for_first_resize() {
+        let mut app = App::new(
+            PathBuf::from("/tmp/kit"),
+            "openai-subscription".into(),
+            "gpt-5.4".into(),
+            "0:0".into(),
+        );
+        app.apply(Update::AgentMessage {
+            id: "stream-code".into(),
+            text: "```rust\nlet answer = 42;\n".into(),
+            append: true,
+        });
+        refresh_transcript_cache(&mut app, 80);
+        assert!(app.transcript_cache[0].as_ref().unwrap().has_open_fence);
+
+        app.apply(Update::AgentMessage {
+            id: "stream-code".into(),
+            text: "```\nA trailing prose line long enough to wrap at narrow widths.\n".into(),
+            append: true,
+        });
+        refresh_transcript_cache(&mut app, 80);
+        let cached = app.transcript_cache[0].as_ref().unwrap();
+        assert!(!cached.has_open_fence);
+        assert!(cached.rewrap_lines.is_some());
+
+        refresh_transcript_cache(&mut app, 24);
+        let full_text = match &app.blocks[0] {
+            Block::Agent(text) => text.as_str(),
+            _ => unreachable!(),
+        };
+        let expected = super::agent_block_rows(full_text, 0, 24, false).0;
+        let actual = &app.transcript_cache[0].as_ref().unwrap().rows;
+        assert_transcript_rows_equal(actual, &expected);
+    }
+
+    #[test]
+    fn rewrap_cache_enforces_byte_budget() {
+        let mut app = App::new(
+            PathBuf::from("/tmp/kit"),
+            "openai-subscription".into(),
+            "gpt-5.4".into(),
+            "0:0".into(),
+        );
+        let huge = format!(
+            "```rust\nlet x = 1;\n```\n{}",
+            "x".repeat(super::MAX_REWRAP_CACHED_BYTES + 1024)
+        );
+        app.blocks.push(Block::Agent(huge));
+        refresh_transcript_cache(&mut app, 80);
+        assert!(
+            app.transcript_cache[0]
+                .as_ref()
+                .unwrap()
+                .rewrap_lines
+                .is_none()
+        );
+        assert_eq!(app.rewrap_cached_bytes, 0);
+    }
+
+    #[test]
+    fn image_like_code_retains_rewrap_lines_on_image_capable_terminals() {
+        let mut app = App::new(
+            PathBuf::from("/tmp/kit"),
+            "openai-subscription".into(),
+            "gpt-5.4".into(),
+            "0:0".into(),
+        );
+        app.blocks
+            .push(Block::Agent("```rust\n#![allow(dead_code)]\n```\n".into()));
+        let mut images = ImageRuntime::with_picker(ratatui_image::picker::Picker::halfblocks());
+        refresh_transcript_cache_with_images(&mut app, &mut images, 80);
+        let cached = app.transcript_cache[0].as_ref().unwrap();
+        assert!(cached.images.is_empty());
+        assert!(cached.rewrap_lines.is_some());
     }
 
     #[test]

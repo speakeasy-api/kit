@@ -94,7 +94,7 @@ impl LinkedLine {
         )
     }
 
-    pub(crate) fn width(&self) -> usize {
+    fn width(&self) -> usize {
         self.spans
             .iter()
             .map(|span| display_width(span.span.content.as_ref()))
@@ -109,6 +109,8 @@ pub struct LinkHit {
     pub url: String,
 }
 
+pub type WrappedLinkedRow<T> = (Line<'static>, T, Vec<LinkHit>, String);
+
 /// Wraps lines whose spans carry exact link identity, retaining that identity
 /// in the hit ranges for every display row produced. The final tuple field is
 /// source whitespace removed before that row, so copy can restore word wraps
@@ -116,24 +118,45 @@ pub struct LinkHit {
 pub fn wrap_linked_tagged<T: Clone>(
     lines: &[(LinkedLine, T)],
     width: usize,
-) -> Vec<(Line<'static>, T, Vec<LinkHit>, String)> {
+) -> Vec<WrappedLinkedRow<T>> {
+    wrap_linked_tagged_measured(lines, width, 0).0
+}
+
+/// Wraps `lines` to `width` while returning `(rows, max_line_width, prefix_max_line_width)`
+/// from a single display-width measurement pass over each logical line.
+pub fn wrap_linked_tagged_measured<T: Clone>(
+    lines: &[(LinkedLine, T)],
+    width: usize,
+    prefix_lines: usize,
+) -> (Vec<WrappedLinkedRow<T>>, usize, usize) {
     if width == 0 {
-        return Vec::new();
+        return (Vec::new(), 0, 0);
     }
     let mut wrapped = Vec::with_capacity(lines.len());
-    for (line, tag) in lines {
-        for (row, separator) in wrap_linked_line(line, width) {
+    let mut max_line_width = 0;
+    let mut prefix_max_line_width = 0;
+    for (index, (line, tag)) in lines.iter().enumerate() {
+        let line_width = line.width();
+        max_line_width = max_line_width.max(line_width);
+        if index < prefix_lines {
+            prefix_max_line_width = prefix_max_line_width.max(line_width);
+        }
+        for (row, separator) in wrap_linked_line_with_width(line, line_width, width) {
             let (line, hits) = linked_flush(row);
             wrapped.push((line, tag.clone(), hits, separator));
         }
     }
-    wrapped
+    (wrapped, max_line_width, prefix_max_line_width)
 }
 
 /// Takes the pending spans as a line, without the trailing space that the
 /// wrap point left behind.
-fn wrap_linked_line(line: &LinkedLine, width: usize) -> Vec<(Vec<LinkedSpan>, String)> {
-    if line.width() <= width {
+fn wrap_linked_line_with_width(
+    line: &LinkedLine,
+    line_width: usize,
+    width: usize,
+) -> Vec<(Vec<LinkedSpan>, String)> {
+    if line_width <= width {
         return vec![(line.spans.clone(), String::new())];
     }
     let indent = hanging_indent_linked(&line.spans, line.leading_gutter).min(width / 2);

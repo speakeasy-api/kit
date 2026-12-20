@@ -28,19 +28,14 @@ pub fn fetch_usage(
             );
         }
     };
-    let shared_client = std::sync::OnceLock::<Result<reqwest::blocking::Client, String>>::new();
-    let get_client = || -> Result<reqwest::blocking::Client, String> {
-        shared_client.get_or_init(client).clone()
-    };
     let results = std::thread::scope(|scope| {
         let workers: Vec<_> = providers
             .iter()
             .map(|name| {
-                let get_client = &get_client;
                 scope.spawn(move || {
                     let result = match *name {
-                        "openai" => openai(storage, get_client),
-                        _ => openrouter(storage, explicit_key, get_client),
+                        "openai" => openai(storage),
+                        _ => openrouter(storage, explicit_key),
                     };
                     (*name, result)
                 })
@@ -118,10 +113,7 @@ fn send(request: reqwest::blocking::RequestBuilder) -> Result<reqwest::blocking:
         .map_err(|_| "Usage request failed or timed out; retry later.".into())
 }
 
-fn openai(
-    storage: &CredentialStorage,
-    get_client: &(dyn Fn() -> Result<reqwest::blocking::Client, String> + Sync),
-) -> Result<Option<String>, String> {
+fn openai(storage: &CredentialStorage) -> Result<Option<String>, String> {
     if !openai_auth::has_credentials(storage)
         .map_err(|_| "Could not read OpenAI credentials.".to_string())?
     {
@@ -131,7 +123,7 @@ fn openai(
     let token = openai_auth::access_token(storage, deadline).map_err(|_| {
         "Could not refresh OpenAI authentication. Run `kit auth login openai`.".to_string()
     })?;
-    let client = get_client()?;
+    let client = client()?;
     let request = |token: &openai_auth::TokenRecord| {
         let mut req = client
             .get("https://chatgpt.com/backend-api/wham/usage")
@@ -161,7 +153,6 @@ fn openai(
 fn openrouter(
     storage: &CredentialStorage,
     explicit_key: Option<&OpenRouterApiKey>,
-    get_client: &(dyn Fn() -> Result<reqwest::blocking::Client, String> + Sync),
 ) -> Result<Option<String>, String> {
     let key = adapter::resolve_openrouter_key(storage, explicit_key, |name| std::env::var(name))
         .map_err(|_| "Could not resolve OpenRouter credentials.".to_string())?;
@@ -170,7 +161,7 @@ fn openrouter(
     };
     let key = OpenRouterApiKey::new(key);
     let response = send(
-        get_client()?
+        client()?
             .get("https://openrouter.ai/api/v1/key")
             .bearer_auth(key.as_str()),
     )?;
