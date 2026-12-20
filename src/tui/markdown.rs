@@ -727,7 +727,10 @@ impl DelimiterMatches {
             image_parentheses: std::collections::HashMap::new(),
             link_destinations: std::collections::HashMap::new(),
         };
-        if !source.contains('[') && !source.contains('(') {
+        // Both markdown links (`[label](url)`) and images (`![alt](url)`)
+        // require `](`. Skipping when absent avoids 4 HashMap/Vec allocations
+        // and full-line byte scans on prose containing ordinary `(` or `[`.
+        if !source.contains("](") {
             return matches;
         }
         let mut raw_brackets = Vec::new();
@@ -807,6 +810,9 @@ pub(super) fn image_references_with_fence(
     source: &str,
     initial_fence: Option<(char, usize)>,
 ) -> Vec<(Range<usize>, String)> {
+    if !source.contains("![") {
+        return Vec::new();
+    }
     image_references_before(source, source.len(), false, 0, None, initial_fence)
 }
 
@@ -1027,6 +1033,9 @@ fn next_markdown_link<'a>(
     before: usize,
     matches: &DelimiterMatches,
 ) -> Option<Link<'a>> {
+    if matches.raw_label_ends.is_empty() {
+        return None;
+    }
     let mut offset = 0;
     while offset < before {
         let Some(relative_start) = source[offset..before].find('[') else {
