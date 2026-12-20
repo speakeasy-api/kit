@@ -410,7 +410,11 @@ Any ACP-compatible client can use Kit. Use `kit acp` for stdio. Use `kit serve -
 
 #### Run Kit in Paseo
 
-Install Kit on the machine running the Paseo daemon. If the daemon user hasn’t configured Kit yet, run `kit init` as that user before signing in with `kit auth login openai` or another provider as shown in [Quick start](#quick-start). Then install [Kit for Paseo](https://paseo.sh/plugins/speakeasy-api/kit-paseo) from the marketplace:
+Install Kit on the machine running the Paseo daemon. Run the following steps as the daemon user:
+
+1. If Kit isn’t configured yet, run `kit init`.
+2. If you’re not signed in, run `kit auth login openai` or use another provider from [Quick start](#quick-start).
+3. Install [Kit for Paseo](https://paseo.sh/plugins/speakeasy-api/kit-paseo) from the marketplace:
 
 ```sh
 paseo plugin add speakeasy-api/kit-paseo
