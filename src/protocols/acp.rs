@@ -696,12 +696,8 @@ struct PersistenceChange<R> {
     reply: oneshot::Sender<Result<R, AcpRuntimeError>>,
 }
 
-fn mode_enabled(value: Option<&str>) -> Result<bool, agent_client_protocol::Error> {
-    match value {
-        Some("on") => Ok(true),
-        Some("off") => Ok(false),
-        _ => Err(model_switch::error("execution mode must be on or off")),
-    }
+fn mode_enabled(value: Option<bool>) -> Result<bool, agent_client_protocol::Error> {
+    value.ok_or_else(|| model_switch::error("execution mode requires a boolean value"))
 }
 
 async fn request_persistence<R>(
@@ -2364,13 +2360,7 @@ impl Server {
         request: SetSessionConfigOptionRequest,
     ) -> Result<SetSessionConfigOptionResponse, agent_client_protocol::Error> {
         if request.config_id.to_string() == PERSISTENT_CONFIG_ID {
-            let enabled = mode_enabled(
-                request
-                    .value
-                    .as_value_id()
-                    .map(|id| id.to_string())
-                    .as_deref(),
-            )?;
+            let enabled = mode_enabled(request.value.as_bool())?;
             let sender = self
                 .sessions
                 .lock()
@@ -2791,6 +2781,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                             &catalog,
                             &request.config_id.to_string(),
                             request.value.as_value_id().map(|id| id.to_string()),
+                            request.value.as_bool(),
                             &cancellation,
                         )
                         .await?;
@@ -3107,17 +3098,6 @@ fn config_options_for(
     let effort_options = effort_choices(adapter.reasoning_efforts(), reasoning_effort)
         .map(|(value, name)| SessionConfigSelectOption::new(value, name))
         .collect();
-    let toggle = |id: &'static str, name: &'static str, enabled: bool| {
-        SessionConfigOption::select(
-            id,
-            name,
-            if enabled { "on" } else { "off" },
-            vec![
-                SessionConfigSelectOption::new("off", "Off"),
-                SessionConfigSelectOption::new("on", "On"),
-            ],
-        )
-    };
     vec![
         SessionConfigOption::select(MODEL_CONFIG_ID, "Model", current.id(), groups)
             .category(SessionConfigOptionCategory::Model),
@@ -3135,8 +3115,8 @@ fn config_options_for(
             )],
         )
         .category(SessionConfigOptionCategory::ThoughtLevel),
-        toggle(ULTRA_CONFIG_ID, "Ultra", modes.ultra),
-        toggle(PERSISTENT_CONFIG_ID, "Persistent", modes.persistent),
+        SessionConfigOption::boolean(ULTRA_CONFIG_ID, "Ultra", modes.ultra),
+        SessionConfigOption::boolean(PERSISTENT_CONFIG_ID, "Persistent", modes.persistent),
     ]
 }
 
@@ -3154,6 +3134,7 @@ async fn recheck_compacted_target(
             catalog,
             MODEL_CONFIG_ID,
             Some(target.id()),
+            None,
             cancellation,
         )
         .await?;
@@ -3168,24 +3149,25 @@ async fn preflight_config<'a>(
     catalog: &[ModelGroup],
     config_id: &str,
     value: Option<String>,
+    enabled: Option<bool>,
     cancellation: &agentkit_core::TurnCancellation,
 ) -> Result<(Option<ModelSelection>, ConfigCommit<'a>), agent_client_protocol::Error> {
+    if config_id == ULTRA_CONFIG_ID {
+        let enabled = mode_enabled(enabled)?;
+        if cancellation.is_cancelled() {
+            return Err(model_switch::error("configuration change cancelled"));
+        }
+        let patch = crate::ExecutionModeOverrides {
+            ultra: Some(enabled),
+            ..Default::default()
+        };
+        return Ok((
+            None,
+            Box::new(move || adapter.update_execution_modes(patch)),
+        ));
+    }
     let value = value.ok_or_else(|| model_switch::error("selection requires an id value"))?;
     let (target, effort) = match config_id {
-        ULTRA_CONFIG_ID => {
-            let enabled = mode_enabled(Some(&value))?;
-            if cancellation.is_cancelled() {
-                return Err(model_switch::error("configuration change cancelled"));
-            }
-            let patch = crate::ExecutionModeOverrides {
-                ultra: Some(enabled),
-                ..Default::default()
-            };
-            return Ok((
-                None,
-                Box::new(move || adapter.update_execution_modes(patch)),
-            ));
-        }
         MODEL_CONFIG_ID => {
             let model =
                 ModelSelection::from_id(&value).map_err(|error| model_switch::error(&error))?;
@@ -7555,7 +7537,7 @@ pub(super) mod tests {
             server.set_config(SetSessionConfigOptionRequest::new(
                 session_id.clone(),
                 "persistent",
-                "off",
+                false,
             )),
         )
         .await
@@ -8474,7 +8456,7 @@ pub(super) mod tests {
             .unwrap();
             assert_eq!(
                 serde_json::to_value(response).unwrap()["configOptions"][3]["currentValue"],
-                if enabled { "on" } else { "off" }
+                enabled
             );
         }
         background_jobs.register_foreground_for_test("background-call");
@@ -8618,6 +8600,7 @@ pub(super) mod tests {
             &catalog,
             MODEL_CONFIG_ID,
             Some("openai-subscription:gpt-5.4-mini".into()),
+            None,
             &CancellationController::new().handle().checkpoint(),
         )
         .await
@@ -8655,6 +8638,7 @@ pub(super) mod tests {
                     &catalog,
                     config,
                     Some(value.into()),
+                    None,
                     &cancellation
                 )
                 .await
@@ -8672,6 +8656,7 @@ pub(super) mod tests {
             &catalog,
             REASONING_EFFORT_CONFIG_ID,
             Some("default".into()),
+            None,
             &cancellation,
         )
         .await
@@ -8800,6 +8785,7 @@ pub(super) mod tests {
             &catalog,
             REASONING_EFFORT_CONFIG_ID,
             Some("high".into()),
+            None,
             &CancellationController::new().handle().checkpoint(),
         )
         .await
@@ -8821,6 +8807,7 @@ pub(super) mod tests {
             &catalog,
             REASONING_EFFORT_CONFIG_ID,
             Some("default".into()),
+            None,
             &CancellationController::new().handle().checkpoint(),
         )
         .await
@@ -8837,6 +8824,7 @@ pub(super) mod tests {
             &catalog,
             REASONING_EFFORT_CONFIG_ID,
             Some("auto".into()),
+            None,
             &CancellationController::new().handle().checkpoint(),
         )
         .await
@@ -9984,7 +9972,7 @@ pub(super) mod tests {
                     .send_request(SetSessionConfigOptionRequest::new(
                         source.session_id.clone(),
                         ULTRA_CONFIG_ID,
-                        "on",
+                        true,
                     ))
                     .block_task()
                     .await?;

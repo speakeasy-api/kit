@@ -180,7 +180,7 @@ args = ["acp"]
 
 Kit supplies the child’s runtime settings automatically. Use `kit --help` and `kit acp --help` to check the installed command interface when configuring an executable override.
 
-Kit advertises `ultra` and `persistent` as independent ACP session options with values `on` and `off`. User-created forks inherit both [execution modes](getting-started-and-configuration.md#use-ultra-and-persistent-together-or-separately). Built-in subagents start with both off.
+Kit advertises `ultra` and `persistent` as independent boolean ACP session options. To change either mode with `session/set_config_option`, send `"type": "boolean"` and set `value` to `true` or `false`. User-created forks inherit both [execution modes](getting-started-and-configuration.md#use-ultra-and-persistent-together-or-separately). Built-in subagents start with both off.
 
 Kit's ACP server also advertises a separate reasoning-effort session selector with `Automatic` (`auto`), `Default` (`default`), and the levels available for the selected model. `Automatic` allows mode-specific effort hints. Read the returned options again after changing models. Changes take effect on the next turn without changing the selected model. `Default` leaves the effort unset, preserving provider defaults and `OPENROUTER_REASONING_EFFORT` when OpenRouter supplies one. Set the startup default with top-level `reasoning_effort` or `--reasoning-effort`; the bundled TUI exposes the same selector through `/effort`. Built-in `acp.kit` children inherit the startup value resolved from CLI and TOML, while generic ACP harnesses keep their own behavior.
 

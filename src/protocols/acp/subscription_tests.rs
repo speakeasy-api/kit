@@ -256,7 +256,7 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
     .unwrap();
     assert_eq!(
         serde_json::to_value(response).unwrap()["configOptions"][3]["currentValue"],
-        "on"
+        true
     );
     resume.notify_one();
     assert!(

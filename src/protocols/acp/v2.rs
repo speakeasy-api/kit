@@ -1718,8 +1718,7 @@ impl Server {
             )
         };
         if request.config_id.to_string() == super::PERSISTENT_CONFIG_ID {
-            let enabled =
-                super::mode_enabled(request.value.as_id().map(|id| id.to_string()).as_deref())?;
+            let enabled = super::mode_enabled(request.value.as_bool())?;
             return super::request_persistence(persistence, enabled)
                 .await
                 .map_err(sdk_error);
@@ -2178,6 +2177,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                             &catalog,
                             &request.config_id.to_string(),
                             request.value.as_id().map(|id| id.to_string()),
+                            request.value.as_bool(),
                             &cancellation,
                         )
                         .await?;
@@ -3140,17 +3140,6 @@ fn v2_config_options_for(
     let effort_options = super::effort_choices(adapter.reasoning_efforts(), reasoning)
         .map(|(value, name)| wire::SessionConfigSelectOption::new(value, name))
         .collect();
-    let toggle = |id: &'static str, name: &'static str, enabled: bool| {
-        wire::SessionConfigOption::select(
-            id,
-            name,
-            if enabled { "on" } else { "off" },
-            vec![
-                wire::SessionConfigSelectOption::new("off", "Off"),
-                wire::SessionConfigSelectOption::new("on", "On"),
-            ],
-        )
-    };
     vec![
         wire::SessionConfigOption::select(super::MODEL_CONFIG_ID, "Model", current.id(), groups)
             .category(wire::SessionConfigOptionCategory::Model),
@@ -3167,8 +3156,12 @@ fn v2_config_options_for(
             )],
         )
         .category(wire::SessionConfigOptionCategory::ThoughtLevel),
-        toggle(super::ULTRA_CONFIG_ID, "Ultra", modes.ultra),
-        toggle(super::PERSISTENT_CONFIG_ID, "Persistent", modes.persistent),
+        wire::SessionConfigOption::boolean(super::ULTRA_CONFIG_ID, "Ultra", modes.ultra),
+        wire::SessionConfigOption::boolean(
+            super::PERSISTENT_CONFIG_ID,
+            "Persistent",
+            modes.persistent,
+        ),
     ]
 }
 
@@ -5992,35 +5985,39 @@ mod tests {
             let session_id = created["result"]["sessionId"].as_str().unwrap().to_owned();
             // Exercise config changes and rejected values using the real
             // session actor. No provider generation request is necessary.
+            for index in [2, 3] {
+                let option = &created["result"]["configOptions"][index];
+                assert_eq!(option["type"], "boolean");
+                assert_eq!(option["currentValue"], false);
+                assert!(option.get("options").is_none());
+            }
             for (offset, config, value, valid) in [
-                (0, "reasoning_effort", "high", true),
-                (1, "unknown", "high", false),
-                (2, "reasoning_effort", "invalid", false),
-                (3, "model", "openrouter:not-offered", false),
-                (4, "model", "openrouter:test-model", true),
-                (5, "ultra", "on", true),
-                (6, "persistent", "on", true),
-                (7, "ultra", "true", false),
-                (8, "reasoning_effort", "default", true),
-                (9, "ultra", "off", true),
-                (10, "persistent", "off", true),
+                (0, "reasoning_effort", serde_json::json!("high"), true),
+                (1, "unknown", serde_json::json!("high"), false),
+                (2, "reasoning_effort", serde_json::json!("invalid"), false),
+                (
+                    3,
+                    "model",
+                    serde_json::json!("openrouter:not-offered"),
+                    false,
+                ),
+                (4, "model", serde_json::json!("openrouter:test-model"), true),
+                (5, "ultra", serde_json::json!(true), true),
+                (6, "persistent", serde_json::json!(true), true),
+                (7, "ultra", serde_json::json!("on"), false),
+                (8, "reasoning_effort", serde_json::json!("default"), true),
+                (9, "ultra", serde_json::json!(false), true),
+                (10, "persistent", serde_json::json!(false), true),
+                (11, "persistent", serde_json::json!("off"), false),
             ] {
                 let id = 3 + offset;
-                let request = if version == 1 {
-                    serde_json::to_value(agentkit_acp::SetSessionConfigOptionRequest::new(
-                        session_id.clone(),
-                        config,
-                        value,
-                    ))
-                    .unwrap()
-                } else {
-                    serde_json::to_value(wire::SetSessionConfigOptionRequest::new(
-                        session_id.clone(),
-                        config,
-                        value,
-                    ))
-                    .unwrap()
-                };
+                let mut request =
+                    serde_json::json!({"sessionId":session_id, "configId":config, "value":value});
+                if value.is_boolean() {
+                    request["type"] = "boolean".into();
+                } else if version == 2 {
+                    request["type"] = "id".into();
+                }
                 send_wire(&client, "session/set_config_option", id, request);
                 let mut response = None;
                 let mut options = None;
@@ -6046,21 +6043,21 @@ mod tests {
                         .find(|option| option[key] == config)
                         .unwrap();
                     assert_eq!(selected["currentValue"], value);
-                    if config == "persistent" && value == "on" {
+                    if config == "persistent" && value == true {
                         assert_eq!(options[1]["currentValue"], "high");
                     }
                     if config == "reasoning_effort" && value == "default" {
                         assert_eq!(options[2][key], "ultra");
-                        assert_eq!(options[2]["currentValue"], "on");
+                        assert_eq!(options[2]["currentValue"], true);
                         assert_eq!(options[3][key], "persistent");
-                        assert_eq!(options[3]["currentValue"], "on");
+                        assert_eq!(options[3]["currentValue"], true);
                     }
                 }
             }
             send_wire(
                 &client,
                 "session/close",
-                14,
+                15,
                 serde_json::json!({"sessionId":session_id}),
             );
             loop {
@@ -6069,7 +6066,7 @@ mod tests {
                     frame["params"]["update"]["sessionUpdate"], "config_option_update",
                     "late update: {frame}"
                 );
-                if frame["id"] == 14 {
+                if frame["id"] == 15 {
                     assert!(frame.get("result").is_some(), "{frame}");
                     break;
                 }
@@ -6479,7 +6476,7 @@ mod tests {
                 assert_eq!(tasks.list_running().await.len(), 1);
                 // A config change must not wait for the blocked prompt, or
                 // cancel the job which is holding up prompt admission.
-                for value in ["on", "off"] {
+                for value in [true, false] {
                     let response = timeout(Duration::from_secs(3), state.set_config(
                         wire::SetSessionConfigOptionRequest::new(id.clone(), "persistent", value),
                     )).await.expect("persistence toggle waited for prompt completion").unwrap();
@@ -7862,7 +7859,7 @@ mod tests {
             server.set_config(wire::SetSessionConfigOptionRequest::new(
                 session_id.clone(),
                 "persistent",
-                "off",
+                false,
             )),
         )
         .await
@@ -11096,6 +11093,7 @@ for line in sys.stdin:
                 &catalog,
                 super::super::MODEL_CONFIG_ID,
                 Some("openai-subscription:gpt-5.4-mini".into()),
+                None,
                 &CancellationController::new().handle().checkpoint(),
             )
             .await

@@ -1620,9 +1620,11 @@ fn current_config_value(options: &[SessionConfigOption], config_id: &str) -> Opt
 }
 
 fn execution_mode_state(options: &[SessionConfigOption], id: &str) -> Option<bool> {
-    match current_config_value(options, id).as_deref() {
-        Some("on") => Some(true),
-        Some("off") => Some(false),
+    let option = options
+        .iter()
+        .find(|option| option.config_id.to_string() == id)?;
+    match &option.kind {
+        SessionConfigKind::Boolean(toggle) => Some(toggle.current_value),
         _ => None,
     }
 }
@@ -1674,7 +1676,7 @@ async fn select_execution_mode(
         .send_request(SetSessionConfigOptionRequest::new(
             session_id.clone(),
             id,
-            value,
+            enabled,
         ))
         .block_task()
         .await;
@@ -9436,26 +9438,16 @@ a = [still text]
             "test".into(),
             String::new(),
         );
-        let toggle = |id: &'static str, value: &'static str| {
-            SessionConfigOption::select(
-                id,
-                id,
-                value,
-                vec![
-                    SessionConfigSelectOption::new("off", "Off"),
-                    SessionConfigSelectOption::new("on", "On"),
-                ],
-            )
-        };
+        let toggle = |id: &'static str, value| SessionConfigOption::boolean(id, id, value);
         refresh_config_state(
             &mut app,
-            Some(&[toggle("ultra", "on"), toggle("persistent", "off")]),
+            Some(&[toggle("ultra", true), toggle("persistent", false)]),
         );
         assert_eq!(
             app.execution_modes,
             [("ultra", true), ("persistent", false)].into()
         );
-        refresh_config_state(&mut app, Some(&[toggle("persistent", "on")]));
+        refresh_config_state(&mut app, Some(&[toggle("persistent", true)]));
         assert_eq!(app.execution_modes, [("persistent", true)].into());
         refresh_config_state(&mut app, None);
         assert!(app.execution_modes.is_empty());
