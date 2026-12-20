@@ -67,14 +67,7 @@ impl CodeSyntax {
     }
 
     pub(super) fn line(&mut self, raw: &str, budget: &mut usize) -> Vec<Span<'static>> {
-        let plain = || {
-            let expanded = if raw.contains('\t') {
-                raw.replace('\t', "    ")
-            } else {
-                raw.to_owned()
-            };
-            vec![Span::styled(expanded, theme::code())]
-        };
+        let plain = || vec![Span::styled(expand_tabs(raw).into_owned(), theme::code())];
         if raw.len() > LINE_LIMIT || raw.len() + 1 > *budget {
             self.parser = None;
         }
@@ -112,12 +105,24 @@ impl CodeSyntax {
     }
 }
 
-fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
-    let expanded = if text.contains('\t') {
-        std::borrow::Cow::Owned(text.replace('\t', "    "))
-    } else {
-        std::borrow::Cow::Borrowed(text)
+fn expand_tabs(text: &str) -> std::borrow::Cow<'_, str> {
+    let Some(first_tab) = text.find('\t') else {
+        return std::borrow::Cow::Borrowed(text);
     };
+    let mut expanded = String::with_capacity(text.len() + 3);
+    expanded.push_str(&text[..first_tab]);
+    for ch in text[first_tab..].chars() {
+        if ch == '\t' {
+            expanded.push_str("    ");
+        } else {
+            expanded.push(ch);
+        }
+    }
+    std::borrow::Cow::Owned(expanded)
+}
+
+fn push_span(spans: &mut Vec<Span<'static>>, text: &str, style: Style) {
+    let expanded = expand_tabs(text);
     if let Some(last) = spans.last_mut()
         && last.style == style
     {

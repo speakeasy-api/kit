@@ -41,6 +41,12 @@ pub(super) struct IncrementalRender {
     pub continued_fence_end: Option<usize>,
     /// First `lines` index belonging to `fence_after_prefix` if it opened inside `suffix`.
     pub opened_fence_line: Option<usize>,
+    /// True when layout depended on `max_width` via at least one Markdown table.
+    pub has_table: bool,
+    /// True when at least one fenced code line consumed syntax-highlighting budget.
+    pub syntax_highlighted: bool,
+    /// True when a fenced code block remained unclosed at EOF.
+    pub has_open_fence: bool,
 }
 
 #[cfg(test)]
@@ -198,6 +204,8 @@ pub(super) fn render_copyable_incremental(
         } else {
             None
         };
+    let initial_syntax_budget = syntax_budget;
+    let mut has_table = false;
     let mut budget_after_prefix = syntax_budget;
     let mut fence_after_prefix: Option<OpenFenceState> = None;
     let mut opened_fence_line: Option<usize> = None;
@@ -283,6 +291,7 @@ pub(super) fn render_copyable_incremental(
             continue;
         }
         if let Some((end, table)) = table_at(&raw_lines, index, max_width) {
+            has_table = true;
             let last = table.len() - 1;
             let source_end = raw_lines[end - 1].0 + raw_lines[end - 1].1.len();
             lines.extend(table.into_iter().enumerate().map(|(index, line)| {
@@ -332,6 +341,7 @@ pub(super) fn render_copyable_incremental(
             lines.push((line, None, source_range));
         }
     }
+    let has_open_fence = fence.is_some();
     if let Some((_, _, _, content)) = fence {
         lines.push((
             code_frame("└─ code"),
@@ -345,6 +355,9 @@ pub(super) fn render_copyable_incremental(
         fence_after_prefix,
         continued_fence_end,
         opened_fence_line,
+        has_table,
+        syntax_highlighted: syntax_budget < initial_syntax_budget,
+        has_open_fence,
     }
 }
 

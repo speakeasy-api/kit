@@ -122,7 +122,7 @@ async fn sends_all_questions_once_and_preserves_results() {
     let (url, peer) = peer(200, expected.to_string()).await;
     let body = payload(input()).unwrap();
     assert_eq!(
-        submit(&client().unwrap(), &url, "fake-key", &body)
+        submit(&client().await.unwrap(), &url, "fake-key", &body)
             .await
             .unwrap(),
         expected
@@ -140,7 +140,7 @@ async fn safe_errors_for_rejected_keys_limits_and_malformed_results() {
     ] {
         let (url, peer) = peer(status, body.into()).await;
         let error = submit(
-            &client().unwrap(),
+            &client().await.unwrap(),
             &url,
             "fake-key",
             &payload(input()).unwrap(),

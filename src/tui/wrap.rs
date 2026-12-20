@@ -94,7 +94,7 @@ impl LinkedLine {
         )
     }
 
-    fn width(&self) -> usize {
+    pub(crate) fn width(&self) -> usize {
         self.spans
             .iter()
             .map(|span| display_width(span.span.content.as_ref()))

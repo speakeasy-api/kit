@@ -12,6 +12,12 @@ struct CachedClient {
     runtime_id: tokio::runtime::Id,
     #[cfg(target_os = "linux")]
     trust_signature: blake3::Hash,
+    #[cfg(target_os = "linux")]
+    cert_file_env: Option<std::ffi::OsString>,
+    #[cfg(target_os = "linux")]
+    cert_dir_env: Option<std::ffi::OsString>,
+    #[cfg(target_os = "linux")]
+    trust_checked_at: std::time::Instant,
     client: reqwest::Client,
 }
 
@@ -29,6 +35,50 @@ impl SharedHttpClient {
         }
     }
 
+    fn try_get_cached(&self, runtime_id: tokio::runtime::Id) -> Option<reqwest::Client> {
+        #[cfg(target_os = "linux")]
+        let (cert_file_env, cert_dir_env) = (
+            std::env::var_os("SSL_CERT_FILE"),
+            std::env::var_os("SSL_CERT_DIR"),
+        );
+        let guard = match self.cached.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let cached = guard.as_ref()?;
+        if cached.runtime_id != runtime_id {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        if cached.cert_file_env != cert_file_env
+            || cached.cert_dir_env != cert_dir_env
+            || cached.trust_checked_at.elapsed() >= TRUST_RECHECK_INTERVAL
+        {
+            return None;
+        }
+        Some(cached.client.clone())
+    }
+
+    pub(crate) async fn get_or_try_init_async<E: Send + 'static>(
+        &'static self,
+        build: fn() -> Result<reqwest::Client, E>,
+    ) -> Result<reqwest::Client, E> {
+        let Some(runtime_id) = tokio::runtime::Handle::try_current()
+            .ok()
+            .map(|handle| handle.id())
+        else {
+            return build();
+        };
+        if let Some(client) = self.try_get_cached(runtime_id) {
+            return Ok(client);
+        }
+        // Offload cold OS TLS root loading and Linux CA trust directory scans
+        // so async reactor workers never stall on filesystem I/O.
+        tokio::task::spawn_blocking(move || self.get_or_try_init(build))
+            .await
+            .unwrap_or_else(|_| build())
+    }
+
     pub(crate) fn get_or_try_init<E>(
         &self,
         build: impl FnOnce() -> Result<reqwest::Client, E>,
@@ -40,17 +90,29 @@ impl SharedHttpClient {
             return build();
         };
 
+        if let Some(client) = self.try_get_cached(runtime_id) {
+            return Ok(client);
+        }
+
         #[cfg(target_os = "linux")]
-        let Some(trust_signature) = linux_trust_roots_signature() else {
-            return build();
+        let (cert_file_env, cert_dir_env, trust_signature) = {
+            let cert_file_env = std::env::var_os("SSL_CERT_FILE");
+            let cert_dir_env = std::env::var_os("SSL_CERT_DIR");
+            let Some(sig) = linux_trust_roots_signature_with_env(
+                cert_file_env.as_deref(),
+                cert_dir_env.as_deref(),
+            ) else {
+                return build();
+            };
+            (cert_file_env, cert_dir_env, sig)
         };
 
         {
-            let guard = match self.cached.lock() {
+            let mut guard = match self.cached.lock() {
                 Ok(guard) => guard,
                 Err(poisoned) => poisoned.into_inner(),
             };
-            if let Some(cached) = guard.as_ref()
+            if let Some(cached) = guard.as_mut()
                 && cached.runtime_id == runtime_id
                 && {
                     #[cfg(target_os = "linux")]
@@ -63,6 +125,12 @@ impl SharedHttpClient {
                     }
                 }
             {
+                #[cfg(target_os = "linux")]
+                {
+                    cached.cert_file_env = cert_file_env;
+                    cached.cert_dir_env = cert_dir_env;
+                    cached.trust_checked_at = std::time::Instant::now();
+                }
                 return Ok(cached.client.clone());
             }
         }
@@ -70,7 +138,16 @@ impl SharedHttpClient {
         let client = build()?;
 
         #[cfg(target_os = "linux")]
-        let publish = linux_trust_roots_signature() == Some(trust_signature);
+        let publish = {
+            let current_file = std::env::var_os("SSL_CERT_FILE");
+            let current_dir = std::env::var_os("SSL_CERT_DIR");
+            current_file == cert_file_env
+                && current_dir == cert_dir_env
+                && linux_trust_roots_signature_with_env(
+                    current_file.as_deref(),
+                    current_dir.as_deref(),
+                ) == Some(trust_signature)
+        };
         #[cfg(not(target_os = "linux"))]
         let publish = true;
 
@@ -83,6 +160,12 @@ impl SharedHttpClient {
                 runtime_id,
                 #[cfg(target_os = "linux")]
                 trust_signature,
+                #[cfg(target_os = "linux")]
+                cert_file_env,
+                #[cfg(target_os = "linux")]
+                cert_dir_env,
+                #[cfg(target_os = "linux")]
+                trust_checked_at: std::time::Instant::now(),
                 client: client.clone(),
             });
         }
@@ -92,6 +175,8 @@ impl SharedHttpClient {
 
 #[cfg(target_os = "linux")]
 const TRUST_RACY_CLEAN_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const TRUST_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[cfg(target_os = "linux")]
 const LINUX_TRUST_PATHS: &[&str] = &[
@@ -111,24 +196,20 @@ const LINUX_TRUST_PATHS: &[&str] = &[
 ];
 
 #[cfg(target_os = "linux")]
-fn linux_trust_roots_signature() -> Option<blake3::Hash> {
+fn linux_trust_roots_signature_with_env(
+    cert_file: Option<&std::ffi::OsStr>,
+    cert_dir: Option<&std::ffi::OsStr>,
+) -> Option<blake3::Hash> {
     let stable_before = std::time::SystemTime::now().checked_sub(TRUST_RACY_CLEAN_WINDOW)?;
     let mut paths = Vec::with_capacity(LINUX_TRUST_PATHS.len() + 2);
-    let cert_file = std::env::var_os("SSL_CERT_FILE");
-    let cert_dir = std::env::var_os("SSL_CERT_DIR");
-    if let Some(file) = cert_file.as_ref().filter(|value| !value.is_empty()) {
+    if let Some(file) = cert_file.filter(|value| !value.is_empty()) {
         paths.push(std::path::PathBuf::from(file));
     }
-    if let Some(dirs) = cert_dir.as_ref().filter(|value| !value.is_empty()) {
+    if let Some(dirs) = cert_dir.filter(|value| !value.is_empty()) {
         paths.extend(std::env::split_paths(dirs));
     }
     paths.extend(LINUX_TRUST_PATHS.iter().map(std::path::PathBuf::from));
-    linux_trust_signature_for_paths(
-        cert_file.as_deref(),
-        cert_dir.as_deref(),
-        &paths,
-        stable_before,
-    )
+    linux_trust_signature_for_paths(cert_file, cert_dir, &paths, stable_before)
 }
 
 #[cfg(target_os = "linux")]
@@ -314,6 +395,37 @@ mod tests {
             cache.get_or_try_init(build).unwrap();
         });
         assert_eq!(builds.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn async_cache_reuses_client_within_runtime_and_rebuilds_across_runtimes() {
+        static CACHE: SharedHttpClient = SharedHttpClient::new();
+        static BUILDS: AtomicUsize = AtomicUsize::new(0);
+        fn build() -> Result<reqwest::Client, &'static str> {
+            BUILDS.fetch_add(1, Ordering::SeqCst);
+            reqwest::Client::builder().build().map_err(|_| "build")
+        }
+
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt1.block_on(async {
+            CACHE.get_or_try_init_async(build).await.unwrap();
+            CACHE.get_or_try_init_async(build).await.unwrap();
+        });
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 1);
+        drop(rt1);
+
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt2.block_on(async {
+            CACHE.get_or_try_init_async(build).await.unwrap();
+            CACHE.get_or_try_init_async(build).await.unwrap();
+        });
+        assert_eq!(BUILDS.load(Ordering::SeqCst), 2);
     }
 
     #[cfg(target_os = "linux")]

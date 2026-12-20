@@ -302,16 +302,24 @@ impl Loader {
         std::thread::Builder::new()
             .name("tui-image-loader".into())
             .spawn(move || {
-                let client = reqwest::blocking::Client::builder()
-                    .timeout(Duration::from_secs(10))
-                    .connect_timeout(Duration::from_secs(3))
-                    .redirect(reqwest::redirect::Policy::limited(5))
-                    .build()
-                    .ok();
+                // Lazily construct the blocking HTTP client only when a remote
+                // image URL is requested, avoiding spawning a background Tokio
+                // runtime and loading OS TLS roots on local-only TUI sessions.
+                let mut client: Option<reqwest::blocking::Client> = None;
+                let mut client_attempted = false;
                 while let Ok((key, source)) = work.recv() {
                     let decoded = match source {
                         LoadSource::Bytes(image) => decode(&image),
                         LoadSource::Destination(destination) => {
+                            if matches!(destination, Destination::Http(_)) && !client_attempted {
+                                client_attempted = true;
+                                client = reqwest::blocking::Client::builder()
+                                    .timeout(Duration::from_secs(10))
+                                    .connect_timeout(Duration::from_secs(3))
+                                    .redirect(reqwest::redirect::Policy::limited(5))
+                                    .build()
+                                    .ok();
+                            }
                             load_destination(destination, client.as_ref())
                         }
                     };
