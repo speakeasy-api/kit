@@ -519,8 +519,9 @@ pub(crate) fn subagent_usage(update: &Value) -> Option<crate::events::SubagentUs
     if update["sessionUpdate"] != "usage_update" {
         return None;
     }
-    let usage: agent_client_protocol::v2::schema::UsageUpdate =
-        serde_json::from_value(update.clone()).ok()?;
+    let usage =
+        <agent_client_protocol::v2::schema::UsageUpdate as serde::Deserialize>::deserialize(update)
+            .ok()?;
     Some(crate::events::SubagentUsage {
         used: usage.used,
         size: usage.size,
@@ -539,7 +540,7 @@ fn roster_activity(update: &SessionUpdate) -> Option<crate::events::SubagentActi
                 .meta
                 .as_ref()?
                 .get(crate::protocols::acp::retry_projection::META_KEY)?;
-            serde_json::from_value(progress.clone())
+            serde::Deserialize::deserialize(progress)
                 .ok()
                 .map(|progress| SubagentActivity::Retry { progress })
         }
@@ -1613,17 +1614,19 @@ async fn run(
                 protocol::normalize_config_options(&mut params["update"]);
                 let is_config_update =
                     params["update"]["sessionUpdate"].as_str() == Some("config_option_update");
-                if is_config_update
-                    && let Ok(notification) =
-                        <SessionNotification as serde::Deserialize>::deserialize(&params)
-                    && let SessionUpdate::ConfigOptionUpdate(update) = notification.update
-                {
-                    notification_snapshots.set(notification.session_id, update.config_options)?;
-                }
-                notification_stream_routes.forward(&session_id.to_string(), params["update"].clone());
                 if is_config_update {
+                    if let Ok(notification) =
+                        <SessionNotification as serde::Deserialize>::deserialize(&params)
+                        && let SessionUpdate::ConfigOptionUpdate(update) = notification.update
+                    {
+                        notification_snapshots.set(notification.session_id, update.config_options)?;
+                    }
+                    notification_stream_routes
+                        .forward(session_id.0.as_ref(), params["update"].take());
                     return Ok(());
                 }
+                notification_stream_routes
+                    .forward_borrowed(session_id.0.as_ref(), &params["update"]);
                 let state = protocol::foreground(&params)?;
                 let repeated_idle = if let Some(state) = &state {
                     notification_snapshots.repeated_idle(&session_id, state)?
@@ -1667,38 +1670,77 @@ async fn run(
                 }
                 // Capture rich tool values without round-tripping through the v1
                 // schema, which silently drops v2 diff entries and terminal events.
-                // Build the owned value before locking; recording has no callbacks,
-                // wakeups, or awaits and shares ChildOutput's existing byte budget.
-                let tool_update = matches!(params["update"]["sessionUpdate"].as_str(),
-                    Some("tool_call" | "tool_call_update" | "tool_call_content_chunk"
-                        | "terminal_update" | "terminal_output_chunk"));
-                if tool_update {
-                    let value = params["update"].clone();
-                    route.record_output(|output| output.record_tool_value(value))?;
-                }
-                // Reuse normalized configuration identifiers for captured output.
-                // Avoid deserializing SessionNotification on tool updates when no
-                // parent stream needs roster activity metadata.
+                // Avoid cloning `params["update"]` and skip full `SessionNotification`
+                // deserialization when no parent stream needs tool roster metadata.
+                let update_kind = params["update"]["sessionUpdate"].as_str();
+                let tool_update = matches!(
+                    update_kind,
+                    Some(
+                        "tool_call"
+                            | "tool_call_update"
+                            | "tool_call_content_chunk"
+                            | "terminal_update"
+                            | "terminal_output_chunk"
+                    )
+                );
                 let emit_stream_meta = !route.owner.is_empty() && route.stream.is_some();
-                if tool_update && !emit_stream_meta {
+                if tool_update {
+                    let tool_activity = if emit_stream_meta
+                        && match update_kind {
+                            Some("tool_call") => true,
+                            Some("tool_call_update") => {
+                                params["update"].get("title").is_some()
+                                    || params["update"].get("status").is_some()
+                            }
+                            _ => false,
+                        } {
+                        <SessionNotification as serde::Deserialize>::deserialize(&params)
+                            .ok()
+                            .and_then(|notification| roster_activity(&notification.update))
+                            .and_then(|activity| serde_json::to_value(&activity).ok())
+                    } else {
+                        None
+                    };
+                    let value = params["update"].take();
+                    route.record_output(|output| output.record_tool_value(value))?;
+                    if let (Some(stream), Some(value)) = (&route.stream, tool_activity) {
+                        stream.meta(
+                            &route.owner,
+                            route.generation,
+                            crate::events::SUBAGENT_ACTIVITY_META,
+                            value,
+                        );
+                    }
                     return Ok(());
                 }
-                let Ok(notification) = <SessionNotification as serde::Deserialize>::deserialize(&params) else { return Ok(()); };
+                let Ok(notification) =
+                    <SessionNotification as serde::Deserialize>::deserialize(&params)
+                else {
+                    return Ok(());
+                };
                 if emit_stream_meta && let Some(stream) = &route.stream {
                     if let Some(activity) = roster_activity(&notification.update)
                         && let Ok(value) = serde_json::to_value(&activity)
                     {
-                        stream.meta(&route.owner, route.generation, crate::events::SUBAGENT_ACTIVITY_META, value);
+                        stream.meta(
+                            &route.owner,
+                            route.generation,
+                            crate::events::SUBAGENT_ACTIVITY_META,
+                            value,
+                        );
                     }
                     if let Some(usage) = subagent_usage(&params["update"])
                         && let Ok(value) = serde_json::to_value(&usage)
                     {
-                        stream.meta(&route.owner, route.generation, crate::events::SUBAGENT_USAGE_META, value);
+                        stream.meta(
+                            &route.owner,
+                            route.generation,
+                            crate::events::SUBAGENT_USAGE_META,
+                            value,
+                        );
                     }
                 }
-                if !tool_update {
-                    route.record_output(|output| output.record(notification.update))?;
-                }
+                route.record_output(|output| output.record(notification.update))?;
                 Ok(())
             },
             agent_client_protocol::on_receive_notification!(),

@@ -639,23 +639,14 @@ impl SelectableAdapter {
                 };
                 match adapter.model_catalog().await {
                     Ok(catalog) => {
-                        let discovered = DiscoveredModels {
-                            models: catalog.visible_models().to_vec(),
-                            context_windows: catalog.context_windows().clone(),
-                            hidden_models: catalog.known_models().clone(),
-                        };
-                        if listed(&discovered, &selection.model) {
+                        if catalog_lists_model(&catalog, &selection.model) {
                             return true;
                         }
                         if catalog.is_from_disk() {
-                            return adapter.model_catalog_live().await.map_or(true, |live| {
-                                let live_discovered = DiscoveredModels {
-                                    models: live.visible_models().to_vec(),
-                                    context_windows: live.context_windows().clone(),
-                                    hidden_models: live.known_models().clone(),
-                                };
-                                listed(&live_discovered, &selection.model)
-                            });
+                            return adapter
+                                .model_catalog_live()
+                                .await
+                                .map_or(true, |live| catalog_lists_model(&live, &selection.model));
                         }
                         false
                     }
@@ -1969,11 +1960,21 @@ pub(super) fn project_tool_output_images(
     const MAX_NODES: usize = 100_000;
     const MAX_DEPTH: usize = 64;
     let mut visited = 0;
+    let mut needs_projection = false;
     let mut pending = Vec::new();
     for item in &request.transcript {
         visited += 1;
         if visited > MAX_NODES {
             return Err(tool_image_traversal_error());
+        }
+        if !needs_projection
+            && item.kind == agentkit_core::ItemKind::Notification
+            && matches!(item.parts.first(), Some(Part::Text(text)) if text.text.starts_with("Background tool results: "))
+            && item.parts.iter().any(
+                |part| matches!(part, Part::Structured(value) if is_detached_result(&value.value)),
+            )
+        {
+            needs_projection = true;
         }
         // Store only one iterator per nesting level, never a transcript-wide
         // frontier or one entry per sibling. Bound both traversal and stack size.
@@ -1987,6 +1988,14 @@ pub(super) fn project_tool_output_images(
             if visited > MAX_NODES {
                 return Err(tool_image_traversal_error());
             }
+            if !needs_projection
+                && pending.len() >= 2
+                && (matches!(part, Part::ToolResult(_))
+                    || (!native
+                        && matches!(part, Part::Media(media) if media.modality == Modality::Image)))
+            {
+                needs_projection = true;
+            }
             if let Part::ToolResult(result) = part
                 && let ToolOutput::Parts(parts) = &result.output
             {
@@ -1996,6 +2005,10 @@ pub(super) fn project_tool_output_images(
                 pending.push(parts.iter());
             }
         }
+    }
+
+    if !needs_projection {
+        return Ok(request);
     }
 
     let mut transcript = Vec::with_capacity(request.transcript.len());
@@ -3581,6 +3594,15 @@ fn listed(discovered: &DiscoveredModels, model: &str) -> bool {
     discovered.models.is_empty()
         || discovered.models.iter().any(|listed| listed == model)
         || discovered.hidden_models.contains(model)
+}
+
+fn catalog_lists_model(catalog: &super::chatgpt::SubscriptionModelCatalog, model: &str) -> bool {
+    catalog.visible_models().is_empty()
+        || catalog
+            .visible_models()
+            .iter()
+            .any(|listed| listed == model)
+        || catalog.known_models().contains(model)
 }
 
 fn fallback_catalog() -> DiscoveredModels {
