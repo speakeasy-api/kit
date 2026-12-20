@@ -811,6 +811,14 @@ pub(super) struct CachedTranscriptImage {
     pub destination: Option<String>,
 }
 
+pub(super) type TranscriptTag = (Option<String>, Option<CodeHit>, Option<usize>);
+pub(super) type TaggedTranscriptLine = (super::wrap::LinkedLine, TranscriptTag);
+/// Bounds retained unwrapped lines and aggregate heap allocations across all
+/// blocks in an `App` so long multi-week sessions keep resize acceleration
+/// within a small fixed footprint.
+pub(super) const MAX_REWRAP_CACHED_LINES: usize = 8_192;
+pub(super) const MAX_REWRAP_CACHED_BYTES: usize = 512 * 1024;
+
 pub(super) struct CachedTranscriptBlock {
     pub revision: u64,
     pub rows: Vec<CachedTranscriptRow>,
@@ -825,9 +833,20 @@ pub(super) struct CachedTranscriptBlock {
     pub prefix_syntax_budget: usize,
     pub prefix_open_fence: Option<super::markdown::OpenFenceState>,
     pub open_fence_start_row: Option<usize>,
+    pub open_fence_start_line: Option<usize>,
     /// Live end byte offset for an unclosed fence's frozen rows, resolved on
     /// viewport materialization in O(1) per append and finalized once on close.
     pub open_fence_end: Option<usize>,
+    pub rendered_width: usize,
+    pub images_enabled: bool,
+    /// Widest unwrapped logical line in this block (`usize::MAX` for blocks
+    /// whose layout depends directly on terminal width beyond line wrapping).
+    pub max_line_width: usize,
+    pub prefix_max_line_width: usize,
+    pub has_table: bool,
+    pub has_open_fence: bool,
+    pub rewrap_lines: Option<Vec<TaggedTranscriptLine>>,
+    pub rewrap_bytes: usize,
 }
 
 impl CachedTranscriptBlock {
@@ -1021,6 +1040,8 @@ pub struct App {
     pub(super) transcript_thoughts: BTreeSet<usize>,
     pub(super) transcript_prefixes: Vec<usize>,
     pub(super) transcript_cache_width: usize,
+    pub(super) rewrap_cached_lines: usize,
+    pub(super) rewrap_cached_bytes: usize,
     retained_image_source_bytes: usize,
     image_source_limit_noticed: bool,
     attachment_cache: SessionAttachmentCache,
@@ -1333,6 +1354,8 @@ impl App {
             transcript_thoughts: BTreeSet::new(),
             transcript_prefixes: vec![0],
             transcript_cache_width: 0,
+            rewrap_cached_lines: 0,
+            rewrap_cached_bytes: 0,
             retained_image_source_bytes: 0,
             image_source_limit_noticed: false,
             attachment_cache: SessionAttachmentCache::default(),
@@ -1544,7 +1567,17 @@ impl App {
 
     /// Aligns cache bookkeeping for tests and other direct transcript setup.
     pub(super) fn sync_transcript_cache(&mut self) {
-        self.transcript_cache.truncate(self.blocks.len());
+        if self.transcript_cache.len() > self.blocks.len() {
+            for dropped in self.transcript_cache.drain(self.blocks.len()..) {
+                if let Some(cached) = dropped
+                    && let Some(lines) = cached.rewrap_lines
+                {
+                    self.rewrap_cached_lines = self.rewrap_cached_lines.saturating_sub(lines.len());
+                    self.rewrap_cached_bytes =
+                        self.rewrap_cached_bytes.saturating_sub(cached.rewrap_bytes);
+                }
+            }
+        }
         self.transcript_revisions.truncate(self.blocks.len());
         self.transcript_dirty
             .retain(|index| *index < self.blocks.len());
@@ -3389,6 +3422,8 @@ impl App {
         self.transcript_prefixes.clear();
         self.transcript_prefixes.push(0);
         self.transcript_cache_width = 0;
+        self.rewrap_cached_lines = 0;
+        self.rewrap_cached_bytes = 0;
         self.retained_image_source_bytes = 0;
         self.image_source_limit_noticed = false;
         self.attachment_cache.clear();

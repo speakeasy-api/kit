@@ -165,18 +165,20 @@ fn validate_response(value: Value, body: &Value) -> Result<Value, ToolError> {
     }
     Ok(value)
 }
-fn client() -> Result<reqwest::Client, ToolError> {
+async fn client() -> Result<reqwest::Client, ToolError> {
     static CLIENT: crate::http_client::SharedHttpClient =
         crate::http_client::SharedHttpClient::new();
-    CLIENT.get_or_try_init(|| {
-        reqwest::Client::builder()
-            .retry(reqwest::retry::never())
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(TIMEOUT)
-            .build()
-            .map_err(|_| failure("Evaluation is temporarily unavailable."))
-    })
+    CLIENT
+        .get_or_try_init_async(|| {
+            reqwest::Client::builder()
+                .retry(reqwest::retry::never())
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(10))
+                .timeout(TIMEOUT)
+                .build()
+                .map_err(|_| failure("Evaluation is temporarily unavailable."))
+        })
+        .await
 }
 async fn submit(
     client: &reqwest::Client,
@@ -240,6 +242,7 @@ impl Tool for EvalTool {
                 .acquire()
                 .await
                 .map_err(|_| failure("Evaluation is unavailable."))?;
+            let client = client().await?;
             let storage = self.storage.clone();
             let credentials =
                 tokio::task::spawn_blocking(move || typesafe_auth::resolve_api_key(&storage))
@@ -247,7 +250,7 @@ impl Tool for EvalTool {
                     .map_err(|_| failure("TypeSafe key could not be loaded."))?
                     .map_err(|_| failure("TypeSafe key could not be loaded."))?
                     .ok_or_else(|| failure("Use kit auth login typesafe before evaluating."))?;
-            let value = submit(&client()?, URL, credentials.api_key(), &body).await?;
+            let value = submit(&client, URL, credentials.api_key(), &body).await?;
             Ok(ToolResult::new(ToolResultPart::success(
                 request.call_id,
                 ToolOutput::structured(value),

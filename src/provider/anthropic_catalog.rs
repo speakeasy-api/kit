@@ -36,17 +36,19 @@ pub(super) async fn discover(url: &str, key: &str) -> Result<Vec<Model>, String>
         .await
         .map_err(|_| "Anthropic model discovery timed out".to_owned())?
 }
-fn client() -> Result<reqwest::Client, String> {
+async fn client() -> Result<reqwest::Client, String> {
     static CLIENT: crate::http_client::SharedHttpClient =
         crate::http_client::SharedHttpClient::new();
-    CLIENT.get_or_try_init(|| {
-        reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(5))
-            .build()
-            .map_err(|_| "Could not build Anthropic discovery client".to_owned())
-    })
+    CLIENT
+        .get_or_try_init_async(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(3))
+                .timeout(Duration::from_secs(5))
+                .build()
+                .map_err(|_| "Could not build Anthropic discovery client".to_owned())
+        })
+        .await
 }
 
 /// Retrieve accepts aliases as well as canonical IDs. Keep the requested completion
@@ -59,7 +61,7 @@ pub(super) async fn retrieve(url: &str, key: &str, model: &str) -> Result<Model,
             .pop_if_empty()
             .push(model);
         let mut bytes_left = MAX_BYTES;
-        let bytes = read_model_response(&client()?, url, key, &mut bytes_left).await?;
+        let bytes = read_model_response(&client().await?, url, key, &mut bytes_left).await?;
         serde_json::from_slice(&bytes).map_err(|_| "Invalid Anthropic model metadata".into())
     })
     .await
@@ -112,7 +114,7 @@ async fn read_model_response(
 }
 
 async fn fetch(url: &str, key: &str) -> Result<Vec<Model>, String> {
-    let client = client()?;
+    let client = client().await?;
     let mut models = Vec::new();
     let mut cursor: Option<String> = None;
     let mut model_count = 0;
