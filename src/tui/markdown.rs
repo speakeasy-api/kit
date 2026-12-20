@@ -727,7 +727,10 @@ impl DelimiterMatches {
             image_parentheses: std::collections::HashMap::new(),
             link_destinations: std::collections::HashMap::new(),
         };
-        if !source.contains('[') && !source.contains('(') {
+        // Both markdown links (`[label](url)`) and images (`![alt](url)`)
+        // require `](`. Skipping when absent avoids 4 HashMap/Vec allocations
+        // and full-line byte scans on prose containing ordinary `(` or `[`.
+        if !source.contains("](") {
             return matches;
         }
         let mut raw_brackets = Vec::new();
@@ -820,6 +823,9 @@ fn image_references_before(
     matches: Option<&DelimiterMatches>,
     initial_fence: Option<(char, usize)>,
 ) -> Vec<(Range<usize>, String)> {
+    if !source.contains("![") {
+        return Vec::new();
+    }
     // Fence segmentation takes priority even over image syntax that starts on
     // an earlier line. Retain the document scanner for multiline helper input.
     if first_only && first_newline < source.len() {
@@ -888,6 +894,9 @@ fn collect_inline_images(
     images: &mut Vec<(Range<usize>, String)>,
     matches: Option<&DelimiterMatches>,
 ) {
+    if !source.contains("![") {
+        return;
+    }
     let owned;
     let matches = match matches {
         Some(matches) => matches,
@@ -1027,6 +1036,9 @@ fn next_markdown_link<'a>(
     before: usize,
     matches: &DelimiterMatches,
 ) -> Option<Link<'a>> {
+    if matches.raw_label_ends.is_empty() {
+        return None;
+    }
     let mut offset = 0;
     while offset < before {
         let Some(relative_start) = source[offset..before].find('[') else {

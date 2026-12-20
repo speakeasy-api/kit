@@ -85,7 +85,7 @@ pub struct WorkspaceFileSearch {
 
 pub struct WorkspaceFileSearchState {
     activation: u64,
-    search: WorkspaceFileSearch,
+    search: Arc<WorkspaceFileSearch>,
 }
 
 impl WorkspaceFileSearch {
@@ -326,25 +326,32 @@ pub async fn search_workspace(
     activation: u64,
 ) -> Result<Vec<FileMatch>, String> {
     tokio::task::spawn_blocking(move || {
-        let mut state = state
-            .lock()
-            .map_err(|error| format!("file search state is unavailable: {error}"))?;
-        // The activation identifies a picker instance independently of its query.
-        // This lets a later query initialize the snapshot if it wins the request
-        // race, while older or same-activation requests cannot trigger a rescan.
-        if let Some(cached) = state.as_ref()
-            && activation <= cached.activation
-        {
-            return cached.search.search(&query);
-        }
-        // Build and query before committing: an error leaves the old snapshot
-        // and activation intact. No callbacks or awaits occur in the commit.
-        let search = WorkspaceFileSearch::start(root)?;
-        let matches = search.search(&query)?;
-        let previous = state.replace(WorkspaceFileSearchState { activation, search });
-        drop(state);
-        drop(previous);
-        Ok(matches)
+        let search = {
+            let mut state = state
+                .lock()
+                .map_err(|error| format!("file search state is unavailable: {error}"))?;
+            // The activation identifies a picker instance independently of its query.
+            // This lets a later query initialize the snapshot if it wins the request
+            // race, while older or same-activation requests cannot trigger a rescan.
+            if let Some(cached) = state.as_ref()
+                && activation <= cached.activation
+            {
+                Arc::clone(&cached.search)
+            } else {
+                // Build before committing: an error leaves the old snapshot and
+                // activation intact. Release the lock before running fuzzy search
+                // or dropping the replaced index.
+                let search = Arc::new(WorkspaceFileSearch::start(root)?);
+                let previous = state.replace(WorkspaceFileSearchState {
+                    activation,
+                    search: Arc::clone(&search),
+                });
+                drop(state);
+                drop(previous);
+                search
+            }
+        };
+        search.search(&query)
     })
     .await
     .map_err(|error| format!("file search worker failed: {error}"))?

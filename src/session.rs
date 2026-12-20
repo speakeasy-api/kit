@@ -9,7 +9,6 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     env,
-    ffi::OsStr,
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -113,15 +112,75 @@ fn encode_record_ref(record: &RecordRef<'_>) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
+/// Deserializes a JSON string as `Cow::Borrowed` when unescaped, falling back
+/// to `Cow::Owned` only when JSON unescaping is needed. Serde's default `Cow`
+/// deserializer calls `deserialize_string`, which always allocates.
+fn deserialize_borrowed_cow<'de, D>(deserializer: D) -> Result<Cow<'de, str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Cow<'de, str>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(value))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(value))
+        }
+    }
+    deserializer.deserialize_str(Visitor)
+}
+
+fn deserialize_borrowed_opt_cow<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserialize_borrowed_cow(deserializer).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptVisitor)
+}
+
 /// Borrowing mirror of [`Record`] for zero-allocation envelope deserialization
 /// when scanning JSONL transcripts line-by-line.
 #[derive(Deserialize)]
 struct RecordBorrow<'a> {
     schema_version: u32,
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "deserialize_borrowed_cow")]
     session_id: Cow<'a, str>,
     generation: u64,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     workspace_root: Option<Cow<'a, str>>,
     #[serde(default)]
     item: Option<Item>,
@@ -133,21 +192,21 @@ struct RecordBorrow<'a> {
     child: Option<DurableChild>,
     #[serde(default)]
     snapshot: Option<ChildSnapshot>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     reasoning_effort: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     model: Option<Cow<'a, str>>,
     #[serde(default, deserialize_with = "recorded_modes")]
     execution_modes: Option<crate::ExecutionModes>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     session_incarnation: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     forked_from: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     forked_from_incarnation: Option<Cow<'a, str>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     schema_version: u32,
@@ -3185,7 +3244,7 @@ impl<'a> RecordAccumulator<'a> {
         }
         if let Some(record_workspace) = &record.workspace_root {
             if let Some(existing) = &self.workspace_root {
-                if existing.as_os_str() != OsStr::new(record_workspace.as_ref()) {
+                if existing.as_path() != Path::new(record_workspace.as_ref()) {
                     return Err(format!(
                         "conflicting workspace roots in transcript {}",
                         self.path.display()
@@ -3553,9 +3612,9 @@ fn parse_workspace_line(
 ) -> Result<(), String> {
     #[derive(Deserialize)]
     struct WorkspaceRecord<'a> {
-        #[serde(borrow)]
+        #[serde(borrow, deserialize_with = "deserialize_borrowed_cow")]
         session_id: Cow<'a, str>,
-        #[serde(default, borrow)]
+        #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
         workspace_root: Option<Cow<'a, str>>,
     }
     let record: WorkspaceRecord<'_> = serde_json::from_str(line)
@@ -3568,7 +3627,7 @@ fn parse_workspace_line(
     }
     if let Some(record_workspace) = record.workspace_root {
         if let Some(existing) = workspace.as_ref() {
-            if existing.as_os_str() != OsStr::new(record_workspace.as_ref()) {
+            if existing.as_path() != Path::new(record_workspace.as_ref()) {
                 return Err(format!(
                     "conflicting workspace roots in transcript {}",
                     path.display()
@@ -5143,7 +5202,7 @@ fn transcript_snapshot(
             .map_or(0, |index| index + 1);
         let tail = &bytes[tail_start..];
         let incomplete = match std::str::from_utf8(tail) {
-            Ok(_) => serde_json::from_slice::<Record>(tail)
+            Ok(tail) => serde_json::from_str::<RecordBorrow<'_>>(tail)
                 .is_err_and(|error| error.classify() == serde_json::error::Category::Eof),
             Err(error) => error.error_len().is_none(),
         };
@@ -5625,7 +5684,7 @@ fn lock_migration_sources(
 fn write_migration_record(
     filesystem: &Fs,
     path: &Path,
-    record: &Record,
+    record: &impl Serialize,
     create: bool,
 ) -> Result<(), String> {
     write_migration_record_with(filesystem, path, record, create, |file, encoded| {
@@ -5636,7 +5695,7 @@ fn write_migration_record(
 fn write_migration_record_with(
     filesystem: &Fs,
     path: &Path,
-    record: &Record,
+    record: &impl Serialize,
     create: bool,
     write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<(), String> {
@@ -5754,85 +5813,65 @@ fn establish_scoped_authority(
     };
     let title_seed =
         title_seed.filter(|seed| *seed != items && existing_items.as_deref() != Some(*seed));
+    let reasoning_effort_recorded = reasoning_effort.map(recorded_effort);
     if !children.is_empty() || had_children {
-        return write_migration_record(
-            filesystem,
-            path,
-            &Record {
-                schema_version: schema_version(CHILD_SCHEMA_VERSION),
-                session_id: session_id.into(),
-                generation,
-                workspace_root: Some(root.to_path_buf()),
-                item: None,
-                replacement: None,
-                redirect: None,
-                child: None,
-                reasoning_effort: reasoning_effort.map(recorded_effort),
-                execution_modes,
-                model: model.map(str::to_owned),
-                session_incarnation: session_incarnation.map(str::to_owned),
-                forked_from: forked_from.map(str::to_owned),
-                forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
-                snapshot: Some(ChildSnapshot {
-                    replacement: items.to_vec(),
-                    children: children.to_vec(),
-                    title_seed: title_seed.map(<[Item]>::to_vec),
-                }),
-            },
-            !exists,
+        let snapshot = ChildSnapshot {
+            replacement: items.to_vec(),
+            children: children.to_vec(),
+            title_seed: title_seed.map(<[Item]>::to_vec),
+        };
+        let mut record = RecordRef::new(
+            schema_version(CHILD_SCHEMA_VERSION),
+            session_id,
+            generation,
+            Some(root),
         );
+        record.reasoning_effort = reasoning_effort_recorded.as_deref();
+        record.execution_modes = execution_modes;
+        record.model = model;
+        record.session_incarnation = session_incarnation;
+        record.forked_from = forked_from;
+        record.forked_from_incarnation = forked_from_incarnation;
+        record.snapshot = Some(&snapshot);
+        return write_migration_record(filesystem, path, &record, !exists);
     }
     let mut create = !exists;
     if let Some(title_seed) = title_seed {
-        write_migration_record(
-            filesystem,
-            path,
-            &Record {
-                schema_version: schema_version(SCHEMA_VERSION),
-                session_id: session_id.into(),
-                generation,
-                workspace_root: Some(root.to_path_buf()),
-                item: None,
-                replacement: Some(title_seed.to_vec()),
-                redirect: None,
-                child: None,
-                reasoning_effort: reasoning_effort.map(recorded_effort),
-                execution_modes,
-                model: model.map(str::to_owned),
-                session_incarnation: session_incarnation.map(str::to_owned),
-                forked_from: forked_from.map(str::to_owned),
-                forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
-                snapshot: None,
-            },
-            create,
-        )?;
+        let seed_refs: Vec<&Item> = title_seed.iter().collect();
+        let mut record = RecordRef::new(
+            schema_version(SCHEMA_VERSION),
+            session_id,
+            generation,
+            Some(root),
+        );
+        record.replacement = Some(&seed_refs);
+        record.reasoning_effort = reasoning_effort_recorded.as_deref();
+        record.execution_modes = execution_modes;
+        record.model = model;
+        record.session_incarnation = session_incarnation;
+        record.forked_from = forked_from;
+        record.forked_from_incarnation = forked_from_incarnation;
+        write_migration_record(filesystem, path, &record, create)?;
         generation = generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
         create = false;
     }
-    write_migration_record(
-        filesystem,
-        path,
-        &Record {
-            schema_version: schema_version(SCHEMA_VERSION),
-            session_id: session_id.into(),
-            generation,
-            workspace_root: Some(root.to_path_buf()),
-            item: None,
-            replacement: Some(items.to_vec()),
-            redirect: None,
-            child: None,
-            reasoning_effort: reasoning_effort.map(recorded_effort),
-            execution_modes,
-            model: model.map(str::to_owned),
-            session_incarnation: session_incarnation.map(str::to_owned),
-            forked_from: forked_from.map(str::to_owned),
-            forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
-            snapshot: None,
-        },
-        create,
-    )?;
+    let item_refs: Vec<&Item> = items.iter().collect();
+    let mut record = RecordRef::new(
+        schema_version(SCHEMA_VERSION),
+        session_id,
+        generation,
+        Some(root),
+    );
+    record.replacement = Some(&item_refs);
+    record.reasoning_effort = reasoning_effort_recorded.as_deref();
+    record.execution_modes = execution_modes;
+    record.model = model;
+    record.session_incarnation = session_incarnation;
+    record.forked_from = forked_from;
+    record.forked_from_incarnation = forked_from_incarnation;
+    write_migration_record(filesystem, path, &record, create)?;
     Ok(())
 }
 
@@ -5856,28 +5895,9 @@ fn redirect_legacy_transcript(
             return Err(format!("invalid session redirect in {}", path.display()));
         }
     };
-    write_migration_record(
-        filesystem,
-        path,
-        &Record {
-            schema_version: REDIRECT_SCHEMA_VERSION,
-            session_id: session_id.into(),
-            generation,
-            workspace_root: Some(root.to_path_buf()),
-            item: None,
-            replacement: None,
-            redirect: Some(target),
-            child: None,
-            reasoning_effort: None,
-            execution_modes: None,
-            model: None,
-            snapshot: None,
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        },
-        false,
-    )
+    let mut record = RecordRef::new(REDIRECT_SCHEMA_VERSION, session_id, generation, Some(root));
+    record.redirect = Some(&target);
+    write_migration_record(filesystem, path, &record, false)
 }
 
 fn legacy_transcript_for_workspace(
@@ -12463,5 +12483,31 @@ mod tests {
             transcript_workspace_in(filesystem, &path, "escaped").unwrap(),
             Some(PathBuf::from("/tmp/proj"))
         );
+
+        // Equivalent path spellings (e.g. trailing slash) preserve Path equality,
+        // and unescaped JSON strings truly borrow zero-copy.
+        let slash_path = dir.path().join("slash.jsonl");
+        let slash_content = format!(
+            "{{\"schema_version\":3,\"session_id\":\"slash\",\"generation\":1,\"workspace_root\":\"/tmp/proj/\",\"item\":{item}}}\n{{\"schema_version\":3,\"session_id\":\"slash\",\"generation\":2,\"workspace_root\":\"/tmp/proj\",\"item\":{item}}}\n"
+        );
+        std::fs::write(&slash_path, slash_content.as_bytes()).unwrap();
+        let StoredTranscript::History(slash_history) =
+            read_records_direct_in(filesystem, &slash_path, "slash").unwrap()
+        else {
+            panic!("expected history");
+        };
+        assert_eq!(slash_history.items.len(), 2);
+        assert_eq!(
+            transcript_workspace_in(filesystem, &slash_path, "slash").unwrap(),
+            Some(PathBuf::from("/tmp/proj/"))
+        );
+        let unescaped = "{\"schema_version\":3,\"session_id\":\"borrow\",\"generation\":1,\"workspace_root\":\"/tmp/proj\",\"model\":\"gpt-5\"}";
+        let borrowed: RecordBorrow<'_> = serde_json::from_str(unescaped).unwrap();
+        assert!(matches!(borrowed.session_id, Cow::Borrowed("borrow")));
+        assert!(matches!(
+            borrowed.workspace_root,
+            Some(Cow::Borrowed("/tmp/proj"))
+        ));
+        assert!(matches!(borrowed.model, Some(Cow::Borrowed("gpt-5"))));
     }
 }
