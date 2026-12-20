@@ -2688,11 +2688,11 @@ impl McpRuntime {
             let overlap_poll_reads = !refresh_remote
                 && matches!(login, login::Reload::ConfigOnly)
                 && session_source.is_none();
-            let (staged_plugins, mut raw_sources_opt) = if overlap_poll_reads {
+            let (staged_plugins, early_sources) = if overlap_poll_reads {
                 let (staged_result, sources_result) =
                     futures_util::future::join(stage_plugins, read_sources(&source_descriptors))
                         .await;
-                (staged_result?, Some(sources_result?))
+                (staged_result?, sources_result.ok())
             } else {
                 (stage_plugins.await?, None)
             };
@@ -2727,12 +2727,6 @@ impl McpRuntime {
                 }
                 None => (None, true),
             };
-            // If plugins changed during an overlapped poll, re-read config
-            // sources after plugin work finished so edits made during staging
-            // are not superseded by the earlier read.
-            if !plugins_unchanged {
-                raw_sources_opt = None;
-            }
             // The reload-flight permit covers this snapshot/merge through publication.
             // Never merge at admission: concurrent disjoint batches must see the
             // preceding publication. Keep retained source cwd values unchanged.
@@ -2748,9 +2742,21 @@ impl McpRuntime {
                 }
                 None => BTreeSet::new(),
             };
-            let raw_sources = match raw_sources_opt {
-                Some(raw_sources) => raw_sources,
-                None => read_sources(&source_descriptors).await?,
+            // Use the overlapped speculative read only to confirm an unchanged
+            // no-op poll: if plugins changed, any source bytes differed, or the
+            // early read failed, re-read after plugin work finishes before
+            // acting on or publishing any change.
+            let raw_sources = match early_sources {
+                Some(raw_sources)
+                    if plugins_unchanged
+                        && current_sources
+                            .iter()
+                            .zip(&raw_sources)
+                            .all(|(current, raw)| current.raw == *raw) =>
+                {
+                    raw_sources
+                }
+                _ => read_sources(&source_descriptors).await?,
             };
             let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
             let mut sources_unchanged = session_source.is_none();
