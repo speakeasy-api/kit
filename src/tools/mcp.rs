@@ -239,6 +239,7 @@ struct ReloadState {
     entries: BTreeMap<String, Vec<u8>>,
     plugins: BTreeMap<String, PreparedServer>,
     plugin_entries: BTreeMap<String, Vec<u8>>,
+    plugin_resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
     plugin_source: Option<crate::plugins::PluginRuntime>,
 }
 
@@ -1358,7 +1359,13 @@ fn validate_server_names<'a>(names: impl Iterator<Item = &'a String>) -> Result<
     let names = names.collect::<Vec<_>>();
     for (index, name) in names.iter().enumerate() {
         for other in &names[index + 1..] {
-            if name.starts_with(&format!("{other}_")) || other.starts_with(&format!("{name}_")) {
+            if name
+                .strip_prefix(other.as_str())
+                .is_some_and(|rest| rest.starts_with('_'))
+                || other
+                    .strip_prefix(name.as_str())
+                    .is_some_and(|rest| rest.starts_with('_'))
+            {
                 return Err(format!(
                     "MCP server names {name:?} and {other:?} produce ambiguous tool names"
                 ));
@@ -1748,22 +1755,55 @@ fn prepare_plugin_server(
     })
 }
 
+fn read_disk_source(path: &Path, required: bool) -> Result<Option<Vec<u8>>, String> {
+    match crate::config_files::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "could not read MCP config {}: {error}",
+            path.display()
+        )),
+    }
+}
+
 async fn read_source(source: &ConfigSource) -> Result<Option<Vec<u8>>, String> {
     if let Some(bytes) = &source.session_bytes {
         return Ok(Some(bytes.to_vec()));
     }
     let path = source.path.clone();
-    match tokio::task::spawn_blocking(move || crate::config_files::read(&path))
+    let required = source.required;
+    tokio::task::spawn_blocking(move || read_disk_source(&path, required))
         .await
         .map_err(|error| format!("MCP config read task failed: {error}"))?
-    {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if !source.required && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!(
-            "could not read MCP config {}: {error}",
-            source.path.display()
-        )),
+}
+
+async fn read_sources(sources: &[ConfigSource]) -> Result<Vec<Option<Vec<u8>>>, String> {
+    let mut results = Vec::with_capacity(sources.len());
+    let mut disk = Vec::new();
+    for (index, source) in sources.iter().enumerate() {
+        if let Some(bytes) = &source.session_bytes {
+            results.push(Some(bytes.to_vec()));
+        } else {
+            results.push(None);
+            disk.push((index, source.path.clone(), source.required));
+        }
     }
+    if disk.is_empty() {
+        return Ok(results);
+    }
+    let loaded = tokio::task::spawn_blocking(move || {
+        let mut out = Vec::with_capacity(disk.len());
+        for (index, path, required) in disk {
+            out.push((index, read_disk_source(&path, required)?));
+        }
+        Ok::<_, String>(out)
+    })
+    .await
+    .map_err(|error| format!("MCP config read task failed: {error}"))??;
+    for (index, raw) in loaded {
+        results[index] = raw;
+    }
+    Ok(results)
 }
 
 fn prepare_sources(
@@ -1828,6 +1868,7 @@ pub(crate) async fn connect_with_initialization(
         sources.into_config_sources(),
         plugins,
         None,
+        None,
         interactive_oauth_enabled,
         credential_storage,
         eager_initialization,
@@ -1862,6 +1903,7 @@ pub(crate) async fn connect_dynamic_with_initialization(
     connect_inner(
         sources.into_config_sources(),
         &snapshot.mcp_plugins,
+        Some(Arc::clone(&snapshot)),
         Some(plugins),
         interactive_oauth_enabled,
         credential_storage,
@@ -1873,25 +1915,31 @@ pub(crate) async fn connect_dynamic_with_initialization(
 async fn connect_inner(
     sources: Vec<ConfigSource>,
     plugins: &[crate::plugins::ResolvedPluginMcp],
+    plugin_resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
     plugin_source: Option<crate::plugins::PluginRuntime>,
     interactive_oauth_enabled: bool,
     credential_storage: CredentialStorage,
     eager_initialization: bool,
 ) -> Result<McpRuntime, String> {
-    let plugins = plugins.to_vec();
-    let (plugin_prepared, plugin_entries) =
+    let (plugin_prepared, plugin_entries) = if plugins.is_empty() {
+        (BTreeMap::new(), BTreeMap::new())
+    } else {
+        let plugins = plugins.to_vec();
         tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
             .await
-            .map_err(|error| error.to_string())??;
-    let mut source_states = Vec::with_capacity(sources.len());
-    for source in sources {
-        let raw = read_source(&source).await?;
-        source_states.push(SourceState { source, raw });
-    }
+            .map_err(|error| error.to_string())??
+    };
+    let raw_sources = read_sources(&sources).await?;
+    let source_states = sources
+        .into_iter()
+        .zip(raw_sources)
+        .map(|(source, raw)| SourceState { source, raw })
+        .collect();
     let runtime = build_runtime(
         source_states,
         plugin_prepared,
         plugin_entries,
+        plugin_resolved,
         plugin_source,
         interactive_oauth_enabled,
         credential_storage,
@@ -1906,6 +1954,7 @@ fn build_runtime(
     source_states: Vec<SourceState>,
     plugin_prepared: PreparedServers,
     plugin_entries: ServerFingerprints,
+    plugin_resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
     plugin_source: Option<crate::plugins::PluginRuntime>,
     interactive_oauth_enabled: bool,
     credential_storage: CredentialStorage,
@@ -1951,6 +2000,7 @@ fn build_runtime(
             entries,
             plugins: plugin_prepared,
             plugin_entries,
+            plugin_resolved,
             plugin_source,
         },
         interactive_oauth_enabled,
@@ -2066,7 +2116,7 @@ impl McpRuntime {
         let session_source = session_config_source(servers, cwd)?;
         // Clone a consistent source/plugin generation. Release the reload lock
         // before reads, validation, backend work, or initialization.
-        let (sources, plugins, plugin_entries, plugin_source) = {
+        let (sources, plugins, plugin_entries, plugin_resolved, plugin_source) = {
             let state = self.inner.reload.lock().await;
             self.ensure_healthy()?;
             (
@@ -2077,14 +2127,16 @@ impl McpRuntime {
                     .collect::<Vec<_>>(),
                 state.plugins.clone(),
                 state.plugin_entries.clone(),
+                state.plugin_resolved.clone(),
                 state.plugin_source.clone(),
             )
         };
-        let mut source_states = Vec::with_capacity(sources.len() + 1);
-        for source in sources {
-            let raw = read_source(&source).await?;
-            source_states.push(SourceState { source, raw });
-        }
+        let raw_sources = read_sources(&sources).await?;
+        let mut source_states: Vec<SourceState> = sources
+            .into_iter()
+            .zip(raw_sources)
+            .map(|(source, raw)| SourceState { source, raw })
+            .collect();
         source_states.push(SourceState {
             raw: read_source(&session_source).await?,
             source: session_source,
@@ -2093,6 +2145,7 @@ impl McpRuntime {
             source_states,
             plugins,
             plugin_entries,
+            plugin_resolved,
             plugin_source,
             self.inner.interactive_oauth_enabled,
             self.inner.credential_storage.clone(),
@@ -2108,7 +2161,7 @@ impl McpRuntime {
         plugin_source: Option<crate::plugins::PluginRuntime>,
     ) -> Result<Self, String> {
         self.ensure_healthy()?;
-        let (sources, plugins, plugin_entries) = {
+        let (sources, plugins, plugin_entries, plugin_resolved) = {
             let state = self.inner.reload.lock().await;
             self.ensure_healthy()?;
             (
@@ -2126,27 +2179,34 @@ impl McpRuntime {
                     .collect::<Vec<_>>(),
                 state.plugins.clone(),
                 state.plugin_entries.clone(),
+                state.plugin_resolved.clone(),
             )
         };
-        let (plugins, plugin_entries) = if let Some(plugins) = &plugin_source {
+        let (plugins, plugin_entries, plugin_resolved) = if let Some(plugins) = &plugin_source {
             let snapshot = plugins.snapshot();
-            tokio::task::spawn_blocking(move || prepare_plugins(&snapshot.mcp_plugins))
-                .await
-                .map_err(|error| error.to_string())??
+            let (prepared, entries) = if snapshot.mcp_plugins.is_empty() {
+                (BTreeMap::new(), BTreeMap::new())
+            } else {
+                let mcp_plugins = snapshot.mcp_plugins.clone();
+                tokio::task::spawn_blocking(move || prepare_plugins(&mcp_plugins))
+                    .await
+                    .map_err(|error| error.to_string())??
+            };
+            (prepared, entries, Some(snapshot))
         } else {
-            (plugins, plugin_entries)
+            (plugins, plugin_entries, plugin_resolved)
         };
-        let mut states = Vec::with_capacity(sources.len());
-        for source in sources {
-            states.push(SourceState {
-                raw: read_source(&source).await?,
-                source,
-            });
-        }
+        let raw_sources = read_sources(&sources).await?;
+        let states = sources
+            .into_iter()
+            .zip(raw_sources)
+            .map(|(source, raw)| SourceState { source, raw })
+            .collect();
         build_runtime(
             states,
             plugins,
             plugin_entries,
+            plugin_resolved,
             plugin_source,
             self.inner.interactive_oauth_enabled,
             self.inner.credential_storage.clone(),
@@ -2586,6 +2646,7 @@ impl McpRuntime {
                 current_entries,
                 current_plugins,
                 current_plugin_entries,
+                current_plugin_resolved,
                 plugin_source,
             ) = {
                 let state = self.inner.reload.lock().await;
@@ -2594,6 +2655,7 @@ impl McpRuntime {
                     state.entries.clone(),
                     state.plugins.clone(),
                     state.plugin_entries.clone(),
+                    state.plugin_resolved.clone(),
                     state.plugin_source.clone(),
                 )
             };
@@ -2605,7 +2667,20 @@ impl McpRuntime {
                 }),
                 None => None,
             };
+            let plugins_unchanged = staged_plugins.as_ref().is_none_or(|staged| {
+                current_plugin_resolved
+                    .as_ref()
+                    .is_some_and(|current| Arc::ptr_eq(current, &staged.resolved))
+            });
+            let next_plugin_resolved = staged_plugins
+                .as_ref()
+                .map(|staged| Arc::clone(&staged.resolved))
+                .or(current_plugin_resolved);
             let (plugin_prepared, plugin_entries) = match &staged_plugins {
+                Some(_) if plugins_unchanged => (current_plugins, current_plugin_entries),
+                Some(staged) if staged.resolved.mcp_plugins.is_empty() => {
+                    (BTreeMap::new(), BTreeMap::new())
+                }
                 Some(staged) => {
                     let plugins = staged.resolved.mcp_plugins.clone();
                     tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
@@ -2629,10 +2704,19 @@ impl McpRuntime {
                 }
                 None => BTreeSet::new(),
             };
+            let source_descriptors: Vec<ConfigSource> = current_sources
+                .iter()
+                .map(|current| current.source.clone())
+                .collect();
+            let raw_sources = read_sources(&source_descriptors).await?;
             let mut next_sources = Vec::with_capacity(current_sources.len() + 1);
-            for current in &current_sources {
-                let mut source = current.source.clone();
-                let mut raw = read_source(&source).await?;
+            let mut sources_unchanged = session_source.is_none();
+            for ((current, source), mut raw) in current_sources
+                .iter()
+                .zip(source_descriptors)
+                .zip(raw_sources)
+            {
+                let mut source = source;
                 if !submitted.is_empty() && source.session_bytes.is_some() {
                     let mut config: BTreeMap<String, BTreeMap<String, Value>> =
                         serde_json::from_slice(raw.as_deref().ok_or("missing session MCP config")?)
@@ -2642,12 +2726,16 @@ impl McpRuntime {
                         .ok_or("missing session MCP servers")?;
                     servers.retain(|name, _| !submitted.contains(name));
                     if servers.is_empty() {
+                        sources_unchanged = false;
                         continue;
                     }
                     let bytes = serde_json::to_vec(&config)
                         .map_err(|error| format!("could not encode session MCP config: {error}"))?;
                     source.session_bytes = Some(Arc::from(bytes.clone()));
                     raw = Some(bytes);
+                }
+                if raw != current.raw {
+                    sources_unchanged = false;
                 }
                 next_sources.push(SourceState { source, raw });
             }
@@ -2657,6 +2745,15 @@ impl McpRuntime {
                     source: source.clone(),
                     raw: read_source(source).await?,
                 });
+            }
+
+            if plugins_unchanged && sources_unchanged && matches!(login, login::Reload::ConfigOnly)
+            {
+                self.ensure_healthy()?;
+                if let (Some(source), Some(staged)) = (&plugin_source, staged_plugins) {
+                    source.publish_fingerprint_only(staged);
+                }
+                return Ok(outcome);
             }
 
             // Configured, project, and explicit files retain their declared
@@ -2844,6 +2941,7 @@ impl McpRuntime {
                 state.entries = entries;
                 state.plugins = plugin_prepared;
                 state.plugin_entries = plugin_entries;
+                state.plugin_resolved = next_plugin_resolved;
                 if let (Some(source), Some(staged)) = (&plugin_source, staged_plugins) {
                     source.publish(staged);
                 }
@@ -4610,6 +4708,7 @@ pub fn empty() -> McpRuntime {
             entries: BTreeMap::new(),
             plugins: BTreeMap::new(),
             plugin_entries: BTreeMap::new(),
+            plugin_resolved: None,
             plugin_source: None,
         },
         true,

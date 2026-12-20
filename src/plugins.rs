@@ -149,6 +149,7 @@ struct SourceFingerprint {
     path_stats: BTreeMap<PathBuf, CachedPathStat>,
     loaded: BTreeSet<String>,
     complete: bool,
+    config_cache: Option<(blake3::Hash, Arc<BTreeMap<String, PluginConfig>>)>,
 }
 
 #[derive(Clone)]
@@ -270,6 +271,7 @@ impl SourcePlan {
                 .cloned()
                 .collect(),
             complete,
+            config_cache: None,
         })
     }
 }
@@ -398,6 +400,19 @@ impl PluginRuntime {
             cleanup_runtime_skill_generations(&self.inner.skill_cache_root, &current);
         }
     }
+
+    /// Updates only the cached source fingerprint when the published `ResolvedPlugins`
+    /// generation is still identical by pointer, avoiding any generation replacement
+    /// or skill-directory cleanup without holding `generation_writer`.
+    pub(crate) fn publish_fingerprint_only(&self, staged: StagedPlugins) {
+        let mut published = match self.inner.published.write() {
+            Ok(published) => published,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if Arc::ptr_eq(&published.resolved, &staged.resolved) {
+            published.source_fingerprint = Some(staged.source_fingerprint);
+        }
+    }
 }
 
 impl Drop for PluginRuntimeInner {
@@ -496,16 +511,48 @@ async fn stage_with_skill_cache(
                 ));
             }
         };
-        let configs = if contents.is_empty() {
-            BTreeMap::new()
+        let config_hash = blake3::hash(contents.as_bytes());
+        let configs = if let Some(cached_configs) = published
+            .source_fingerprint
+            .as_ref()
+            .and_then(|fingerprint| fingerprint.config_cache.as_ref())
+            .filter(|(hash, _)| *hash == config_hash)
+            .map(|(_, configs)| Arc::clone(configs))
+        {
+            cached_configs
+        } else if contents.is_empty() {
+            Arc::new(BTreeMap::new())
         } else {
-            toml::from_str::<PluginConfigFile>(&contents)
-                .map_err(|error| {
-                    format!("invalid plugin config {}: {error}", config_path.display())
-                })?
-                .plugins
+            Arc::new(
+                toml::from_str::<PluginConfigFile>(&contents)
+                    .map_err(|error| {
+                        format!("invalid plugin config {}: {error}", config_path.display())
+                    })?
+                    .plugins,
+            )
         };
-        cleanup_runtime_skill_generations(&skill_cache_root, &published.resolved);
+        if published.source_fingerprint.is_none() {
+            cleanup_runtime_skill_generations(&skill_cache_root, &published.resolved);
+        }
+        if configs.is_empty()
+            && let Some(mut source_fingerprint) =
+                published.source_fingerprint.clone().filter(|fp| {
+                    fp.complete
+                        && fp.loaded.is_empty()
+                        && fp.remote_revisions.is_empty()
+                        && fp.path_stats.is_empty()
+                        && fp
+                            .config_cache
+                            .as_ref()
+                            .is_some_and(|(_, cached)| cached.is_empty())
+                })
+        {
+            source_fingerprint.config_cache = Some((config_hash, configs));
+            return Ok(BlockingStage::Reused {
+                resolved: published.resolved,
+                source_fingerprint,
+            });
+        }
         // Polls still inspect every local source and config entry, but reuse
         // verified remote revisions. Invocation probes mutable refs and falls
         // back to the verified revision when the remote is unreachable.
@@ -529,11 +576,13 @@ async fn stage_with_skill_cache(
         }) {
             source_fingerprint.remote_revisions = source_plan.remote_revisions;
             source_fingerprint.path_stats = source_plan.path_stats;
+            source_fingerprint.config_cache = Some((config_hash, configs));
             return Ok(BlockingStage::Reused {
                 resolved: published.resolved,
                 source_fingerprint,
             });
         }
+        cleanup_runtime_skill_generations(&skill_cache_root, &published.resolved);
         let resolution = resolve_blocking(
             &configs,
             &runtime_root,
@@ -552,6 +601,7 @@ async fn stage_with_skill_cache(
         let mut source_fingerprint =
             source_plan.verified_fingerprint(&configs, &resolution.git_revisions, complete)?;
         source_fingerprint.loaded.extend(resolution.cached);
+        source_fingerprint.config_cache = Some((config_hash, configs));
         Ok(BlockingStage::Fresh {
             resolved: resolution.resolved,
             source_fingerprint,
