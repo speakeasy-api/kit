@@ -29,7 +29,10 @@ use super::{
     command,
     image::{ImageRuntime, RESERVED_ROWS},
     markdown, theme,
-    wrap::{LinkedLine, LinkedSpan, wrap_linked_tagged, wrap_linked_tagged_measured},
+    wrap::{
+        LinkedLine, LinkedSpan, wrap_linked_tagged, wrap_linked_tagged_measured,
+        wrap_linked_tagged_owned, wrap_linked_tagged_owned_measured,
+    },
 };
 
 const SIDE_BY_SIDE_WIDTH: u16 = 108;
@@ -1484,8 +1487,8 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     app.viewport = inner.height as usize;
     refresh_transcript_cache_with_images(app, images, width);
     let working_rows = if app.working() {
-        wrap_linked_tagged(
-            &[(LinkedLine::plain(working_line(app)), (None, None, None))],
+        wrap_linked_tagged_owned(
+            [(LinkedLine::plain(working_line(app)), (None, None, None))],
             width,
         )
     } else {
@@ -2440,7 +2443,7 @@ fn user_block_rows_with_width(
         ));
         line_start += text.len() + 1;
         let (wrapped, line_width, _) =
-            wrap_linked_tagged_measured(&[(line, (None, None, Some(line_index)))], width, 0);
+            wrap_linked_tagged_owned_measured([(line, (None, None, Some(line_index)))], width, 0);
         max_line_width = max_line_width.max(line_width);
         rows.extend(wrapped);
     }
@@ -2526,7 +2529,10 @@ fn agent_block_rows_incremental(
         prefix_lines,
     );
     if !has_images {
-        let lines = rendered
+        let keep_rewrap = retain_rewrap_lines
+            && !rendered.has_table
+            && (syntax_budget < markdown::SYNTAX_DOCUMENT_BUDGET || rendered.syntax_highlighted);
+        let mapped = rendered
             .lines
             .into_iter()
             .enumerate()
@@ -2536,12 +2542,18 @@ fn agent_block_rows_incremental(
                     range,
                 });
                 (line, (None, code, Some(line_index)))
-            })
-            .collect::<Vec<TaggedTranscriptLine>>();
-        let (wrapped, max_line_width, prefix_max_line_width) =
-            wrap_linked_tagged_measured(&lines, width, prefix_lines);
+            });
+        let (wrapped, max_line_width, prefix_max_line_width, rewrap_lines) = if keep_rewrap {
+            let lines = mapped.collect::<Vec<TaggedTranscriptLine>>();
+            let (wrapped, max_w, prefix_w) =
+                wrap_linked_tagged_measured(&lines, width, prefix_lines);
+            (wrapped, max_w, prefix_w, Some(lines))
+        } else {
+            let (wrapped, max_w, prefix_w) =
+                wrap_linked_tagged_owned_measured(mapped, width, prefix_lines);
+            (wrapped, max_w, prefix_w, None)
+        };
         rows.extend(wrapped);
-        let rewrap_lines = (retain_rewrap_lines && !rendered.has_table).then_some(lines);
         return IncrementalAgentRows {
             rows,
             images: placements,
@@ -2566,7 +2578,7 @@ fn agent_block_rows_incremental(
             range,
         });
         let (wrapped, line_width, _) =
-            wrap_linked_tagged_measured(&[(line, (None, code, Some(line_index)))], width, 0);
+            wrap_linked_tagged_owned_measured([(line, (None, code, Some(line_index)))], width, 0);
         max_line_width = max_line_width.max(line_width);
         if line_index < prefix_lines {
             prefix_max_line_width = prefix_max_line_width.max(line_width);
@@ -2632,19 +2644,20 @@ fn append_agent_rows(
         None,
         0,
     );
-    let lines = rendered
-        .lines
-        .into_iter()
-        .enumerate()
-        .map(|(line_index, (line, code, _))| {
-            let code = code.map(|range| CodeHit {
-                block,
-                range: range.start + offset..range.end + offset,
-            });
-            (line, (None, code, Some(line_index)))
-        })
-        .collect::<Vec<TaggedTranscriptLine>>();
-    rows.extend(wrap_linked_tagged(&lines, width));
+    rows.extend(wrap_linked_tagged_owned(
+        rendered
+            .lines
+            .into_iter()
+            .enumerate()
+            .map(|(line_index, (line, code, _))| {
+                let code = code.map(|range| CodeHit {
+                    block,
+                    range: range.start + offset..range.end + offset,
+                });
+                (line, (None, code, Some(line_index)))
+            }),
+        width,
+    ));
 }
 
 fn agent_parts_rows(
@@ -2873,26 +2886,27 @@ fn single_transcript_block_rows(
             None,
         ),
     };
-    let lines = block_lines
-        .into_iter()
-        .enumerate()
-        .map(|(line_index, (line, code))| {
-            let code = code.map(|range| CodeHit {
-                block: block_index,
-                range,
-            });
-            (line, (call.clone(), code, Some(line_index)))
-        })
-        .collect::<Vec<TaggedTranscriptLine>>();
-    let mut rows = wrap_linked_tagged(&lines, width);
+    let mut rows = wrap_linked_tagged_owned(
+        block_lines
+            .into_iter()
+            .enumerate()
+            .map(|(line_index, (line, code))| {
+                let code = code.map(|range| CodeHit {
+                    block: block_index,
+                    range,
+                });
+                (line, (call.clone(), code, Some(line_index)))
+            }),
+        width,
+    );
     let mut placements = Vec::new();
     if let Block::Tool(call) = block
         && call.expanded
         && (!call.is_compose() || call.compose_view == ComposeView::Output)
     {
         for (source, image) in call.images.iter().enumerate() {
-            rows.extend(wrap_linked_tagged(
-                &[(
+            rows.extend(wrap_linked_tagged_owned(
+                [(
                     LinkedLine::plain(Line::from(Span::styled(
                         format!("   [Image: {}]", image.mime_type),
                         theme::dim(),
