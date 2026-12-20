@@ -4627,25 +4627,29 @@ fn draw_frame<W: std::io::Write>(
     app: &mut app::App,
     images: &mut image::ImageRuntime,
 ) -> std::io::Result<()> {
-    hyperlinks::draw(terminal, |frame| {
-        ui::draw(frame, app, images);
-        // Child views render no overlays, including command completions for
-        // literal slash drafts. Only the root view uses those controls.
-        let (app, obscured) = app
-            .child_focus
-            .as_ref()
-            .and_then(|id| app.child_views.get(id))
-            .map_or_else(
-                || (&*app, ui::native_links_obscured(app)),
-                |child| (&*child.app, false),
-            );
-        hyperlinks::FrameLinks {
-            rows: app.row_links.clone(),
-            left: app.transcript_left,
-            top: app.transcript_top,
-            obscured,
-        }
-    })
+    hyperlinks::draw_with(
+        terminal,
+        app,
+        |frame, app| ui::draw(frame, app, images),
+        |app| {
+            // Child views render no overlays, including command completions for
+            // literal slash drafts. Only the root view uses those controls.
+            let (app, obscured) = app
+                .child_focus
+                .as_ref()
+                .and_then(|id| app.child_views.get(id))
+                .map_or_else(
+                    || (app, ui::native_links_obscured(app)),
+                    |child| (&child.app, false),
+                );
+            hyperlinks::FrameLinksRef {
+                rows: &app.row_links,
+                left: app.transcript_left,
+                top: app.transcript_top,
+                obscured,
+            }
+        },
+    )
 }
 
 /// Owns terminal modes across fallible setup, dropped futures, and unwind.

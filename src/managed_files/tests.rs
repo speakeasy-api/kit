@@ -675,3 +675,19 @@ fn historical_references_and_envelopes_migrate_without_rewriting() {
         assert!(f.select(&malformed).is_err());
     }
 }
+
+#[test]
+fn collect_selected_files_preserves_plain_results_and_cancels_on_file_marker() {
+    let controller = agentkit_core::CancellationController::new();
+    let cancellation = controller.handle().checkpoint();
+    controller.interrupt();
+    let plain = json!({"answer": 42});
+    assert!(
+        collect_selected_files(&plain, Some(&cancellation))
+            .unwrap()
+            .is_empty()
+    );
+    let malformed_file = json!({"$kit": "file"});
+    let error = collect_selected_files(&malformed_file, Some(&cancellation)).unwrap_err();
+    assert_eq!(error, "managed file operation cancelled");
+}

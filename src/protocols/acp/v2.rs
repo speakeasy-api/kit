@@ -3204,35 +3204,54 @@ fn boundary_key(
     }
 }
 
+fn boundary_anchor(kind: crate::session::ForkCursorKind, entity_id: &str) -> wire::CursorAnchor {
+    match kind {
+        crate::session::ForkCursorKind::BeforeUserMessage => {
+            wire::CursorAnchor::UserMessage(wire::CursorMessageAnchor::new(
+                wire::MessageId::new(entity_id.to_owned()),
+                wire::CursorAnchorPosition::Before,
+            ))
+        }
+        crate::session::ForkCursorKind::AfterAgentMessage => {
+            wire::CursorAnchor::AgentMessage(wire::CursorMessageAnchor::new(
+                wire::MessageId::new(entity_id.to_owned()),
+                wire::CursorAnchorPosition::After,
+            ))
+        }
+        crate::session::ForkCursorKind::AfterToolCall => {
+            wire::CursorAnchor::ToolCall(wire::CursorToolCallAnchor::new(
+                wire::ToolCallId::new(entity_id.to_owned()),
+                wire::CursorAnchorPosition::After,
+            ))
+        }
+    }
+}
+
+fn boundary_into_key(
+    kind: crate::transcript::ForkBoundaryKind,
+) -> (crate::session::ForkCursorKind, String) {
+    match kind {
+        crate::transcript::ForkBoundaryKind::BeforeUserMessage(id) => {
+            (crate::session::ForkCursorKind::BeforeUserMessage, id)
+        }
+        crate::transcript::ForkBoundaryKind::AfterAgentMessage(id) => {
+            (crate::session::ForkCursorKind::AfterAgentMessage, id)
+        }
+        crate::transcript::ForkBoundaryKind::AfterToolCall(id) => {
+            (crate::session::ForkCursorKind::AfterToolCall, id)
+        }
+    }
+}
+
 fn boundary_descriptor(
     kind: &crate::transcript::ForkBoundaryKind,
 ) -> (crate::session::ForkCursorKind, String, wire::CursorAnchor) {
-    match kind {
-        crate::transcript::ForkBoundaryKind::BeforeUserMessage(id) => (
-            crate::session::ForkCursorKind::BeforeUserMessage,
-            id.clone(),
-            wire::CursorAnchor::UserMessage(wire::CursorMessageAnchor::new(
-                wire::MessageId::new(id.clone()),
-                wire::CursorAnchorPosition::Before,
-            )),
-        ),
-        crate::transcript::ForkBoundaryKind::AfterAgentMessage(id) => (
-            crate::session::ForkCursorKind::AfterAgentMessage,
-            id.clone(),
-            wire::CursorAnchor::AgentMessage(wire::CursorMessageAnchor::new(
-                wire::MessageId::new(id.clone()),
-                wire::CursorAnchorPosition::After,
-            )),
-        ),
-        crate::transcript::ForkBoundaryKind::AfterToolCall(id) => (
-            crate::session::ForkCursorKind::AfterToolCall,
-            id.clone(),
-            wire::CursorAnchor::ToolCall(wire::CursorToolCallAnchor::new(
-                wire::ToolCallId::new(id.clone()),
-                wire::CursorAnchorPosition::After,
-            )),
-        ),
-    }
+    let (cursor_kind, entity_id) = boundary_key(kind);
+    (
+        cursor_kind,
+        entity_id.to_owned(),
+        boundary_anchor(cursor_kind, entity_id),
+    )
 }
 
 fn fork_cursor_capabilities() -> wire::CursorCapabilities {
@@ -3545,35 +3564,48 @@ impl SessionCursorTracker {
         }
 
         // Only send revocations for cursors actually announced on this attachment.
-        let mut revoked_for_attachment = Vec::new();
-        self.active_order.retain(|id| {
-            if revoked_ids.contains(&id.to_string()) {
-                self.active_set.remove(id);
-                revoked_for_attachment.push(id.clone());
-                false
-            } else {
-                true
+        if !revoked_ids.is_empty() {
+            let mut revoked_for_attachment = Vec::new();
+            self.active_order.retain(|id| {
+                if revoked_ids.contains(&id.to_string()) {
+                    self.active_set.remove(id);
+                    revoked_for_attachment.push(id.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for cursor_id in revoked_for_attachment {
+                emit(wire::UpdateSessionNotification::new(
+                    session_id.clone(),
+                    wire::SessionUpdate::CursorUpdate(
+                        wire::CursorUpdate::new(cursor_id)
+                            .capabilities(wire::CursorCapabilities::new()),
+                    ),
+                ));
             }
-        });
-        for cursor_id in revoked_for_attachment {
-            emit(wire::UpdateSessionNotification::new(
-                session_id.clone(),
-                wire::SessionUpdate::CursorUpdate(
-                    wire::CursorUpdate::new(cursor_id)
-                        .capabilities(wire::CursorCapabilities::new()),
-                ),
-            ));
         }
 
         // Announce newly committed boundaries visible to this attachment in timeline order.
         for boundary in current {
-            let (kind, entity_id, anchor) = boundary_descriptor(&boundary.kind);
-            if self.hidden_anchors.contains(&(kind, entity_id.clone())) {
+            let (kind, entity_id) = boundary_into_key(boundary.kind);
+            if !self.hidden_anchors.is_empty()
+                && self.hidden_anchors.contains(&(kind, entity_id.clone()))
+            {
                 continue;
             }
-            let Some(cursor_id) = self.ensure_issued(kind, entity_id, boundary.occurrence_digest)
-            else {
-                continue;
+            let key = (kind, entity_id, boundary.occurrence_digest);
+            let cursor_id = if let Some(&idx) = self.entry_index.get(&key) {
+                let existing = &self.store.entries[idx];
+                if !existing.forkable {
+                    continue;
+                }
+                wire::CursorId::new(existing.cursor_id.clone())
+            } else {
+                let Some(cursor_id) = self.ensure_issued(key.0, key.1.clone(), key.2) else {
+                    continue;
+                };
+                cursor_id
             };
             if !self.active_set.insert(cursor_id.clone()) {
                 continue;
@@ -3582,7 +3614,7 @@ impl SessionCursorTracker {
             let mut update =
                 wire::CursorUpdate::new(cursor_id.clone()).capabilities(fork_cursor_capabilities());
             if self.announced.insert(cursor_id) {
-                update = update.anchor(anchor);
+                update = update.anchor(boundary_anchor(kind, &key.1));
             }
             emit(wire::UpdateSessionNotification::new(
                 session_id.clone(),

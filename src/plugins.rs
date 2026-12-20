@@ -365,38 +365,9 @@ impl PluginRuntime {
         runner: Arc<dyn GitRunner + Send>,
         refresh_remote: bool,
     ) -> Result<StagedPlugins, String> {
-        let contents = match crate::config_files::read_to_string(&self.inner.config_path) {
-            Ok(contents) => contents,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-            Err(error) => {
-                return Err(bounded_diagnostic(format!(
-                    "could not read plugin config {}: {error}",
-                    self.inner.config_path.display()
-                )));
-            }
-        };
-        let configs = if contents.is_empty() {
-            BTreeMap::new()
-        } else {
-            toml::from_str::<PluginConfigFile>(&contents)
-                .map_err(|error| {
-                    bounded_diagnostic(format!(
-                        "invalid plugin config {}: {error}",
-                        self.inner.config_path.display()
-                    ))
-                })?
-                .plugins
-        };
-        cleanup_runtime_skill_generations(&self.inner.skill_cache_root, &self.snapshot());
-        stage_with_skill_cache(
-            &self.inner,
-            &configs,
-            self.published(),
-            runner,
-            refresh_remote,
-        )
-        .await
-        .map_err(bounded_diagnostic)
+        stage_with_skill_cache(&self.inner, self.published(), runner, refresh_remote)
+            .await
+            .map_err(bounded_diagnostic)
     }
 
     pub(crate) async fn generation_lease(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
@@ -423,7 +394,9 @@ impl PluginRuntime {
         published.source_fingerprint = Some(staged.source_fingerprint);
         let current = published.resolved.clone();
         drop(published);
-        cleanup_runtime_skill_generations(&self.inner.skill_cache_root, &current);
+        if !unchanged {
+            cleanup_runtime_skill_generations(&self.inner.skill_cache_root, &current);
+        }
     }
 }
 
@@ -480,11 +453,13 @@ async fn resolve_with_skill_cache(
     .await
     .map_err(|error| format!("plugin resolver task failed: {error}"))??;
     let mut resolved = resolution.resolved;
-    require_skill_directories(&resolved.skill_directories)?;
-    let registry = SkillRegistry::from_skill_dirs(resolved.skill_directories.clone())
-        .discover_skills()
-        .await;
-    resolved.skills = registry.skills().into_iter().cloned().collect();
+    if !resolved.skill_directories.is_empty() {
+        require_skill_directories(&resolved.skill_directories)?;
+        let registry = SkillRegistry::from_skill_dirs(resolved.skill_directories.clone())
+            .discover_skills()
+            .await;
+        resolved.skills = registry.skills().into_iter().cloned().collect();
+    }
     Ok(resolved)
 }
 
@@ -501,17 +476,36 @@ enum BlockingStage {
 
 async fn stage_with_skill_cache(
     inner: &PluginRuntimeInner,
-    configs: &BTreeMap<String, PluginConfig>,
     published: PublishedPlugins,
     runner: Arc<dyn GitRunner + Send>,
     refresh_remote: bool,
 ) -> Result<StagedPlugins, String> {
-    let configs = configs.clone();
+    let config_path = inner.config_path.clone();
     let runtime_root = inner.runtime_root.clone();
     let cache_root = inner.cache_root.clone();
     let skill_cache_root = inner.skill_cache_root.clone();
     let data_root = inner.data_root.clone();
     let staged = tokio::task::spawn_blocking(move || -> Result<BlockingStage, String> {
+        let contents = match crate::config_files::read_to_string(&config_path) {
+            Ok(contents) => contents,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(error) => {
+                return Err(format!(
+                    "could not read plugin config {}: {error}",
+                    config_path.display()
+                ));
+            }
+        };
+        let configs = if contents.is_empty() {
+            BTreeMap::new()
+        } else {
+            toml::from_str::<PluginConfigFile>(&contents)
+                .map_err(|error| {
+                    format!("invalid plugin config {}: {error}", config_path.display())
+                })?
+                .plugins
+        };
+        cleanup_runtime_skill_generations(&skill_cache_root, &published.resolved);
         // Polls still inspect every local source and config entry, but reuse
         // verified remote revisions. Invocation probes mutable refs and falls
         // back to the verified revision when the remote is unreachable.
@@ -577,11 +571,13 @@ async fn stage_with_skill_cache(
             mut resolved,
             source_fingerprint,
         } => {
-            require_skill_directories(&resolved.skill_directories)?;
-            let registry = SkillRegistry::from_skill_dirs(resolved.skill_directories.clone())
-                .discover_skills()
-                .await;
-            resolved.skills = registry.skills().into_iter().cloned().collect();
+            if !resolved.skill_directories.is_empty() {
+                require_skill_directories(&resolved.skill_directories)?;
+                let registry = SkillRegistry::from_skill_dirs(resolved.skill_directories.clone())
+                    .discover_skills()
+                    .await;
+                resolved.skills = registry.skills().into_iter().cloned().collect();
+            }
             Ok(StagedPlugins {
                 resolved: Arc::new(resolved),
                 source_fingerprint,
