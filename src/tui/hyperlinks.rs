@@ -3,7 +3,7 @@
 //! stream in runs, so every changed grapheme is printed once.
 use std::{
     cell::RefCell,
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{self, Write},
     rc::Rc,
 };
@@ -31,18 +31,12 @@ type Links = BTreeMap<(u16, u16), Rc<Link>>;
 const OSC8_OPEN: &[u8] = b"\x1b]8;";
 const OSC8_CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
 
-struct CachedSpan {
-    y: u16,
-    clipped_start: usize,
-    clipped_end: usize,
-    raw_url: Rc<str>,
-    link: Rc<Link>,
-}
+type SpanCache = HashMap<(u16, usize, usize), Vec<(Rc<str>, Rc<Link>)>>;
 
 #[derive(Default)]
 struct Metadata {
     links: Links,
-    spans: Vec<CachedSpan>,
+    spans: SpanCache,
     forced: Vec<(u16, u16, Cell)>,
 }
 
@@ -183,10 +177,10 @@ fn prepare(
     left: usize,
     top: usize,
     obscured: bool,
-    previous_spans: &[CachedSpan],
-) -> (Links, Vec<CachedSpan>) {
+    previous_spans: &SpanCache,
+) -> (Links, SpanCache) {
     let mut links = Links::new();
-    let mut next_spans = Vec::new();
+    let mut next_spans = SpanCache::new();
     if obscured {
         return (links, next_spans);
     }
@@ -221,13 +215,14 @@ fn prepare(
             let clipped_end = end.min(area_right);
             row_min_x = row_min_x.min(clipped_start);
             row_max_x = row_max_x.max(clipped_end);
-            let (raw_url, link) = if let Some(cached) = previous_spans.iter().find(|cached| {
-                cached.y == y
-                    && cached.clipped_start == clipped_start
-                    && cached.clipped_end == clipped_end
-                    && cached.raw_url.as_ref() == hit.url.as_str()
-            }) {
-                (Rc::clone(&cached.raw_url), Rc::clone(&cached.link))
+            let span_key = (y, clipped_start, clipped_end);
+            let (raw_url, link) = if let Some((cached_url, cached_link)) =
+                previous_spans.get(&span_key).and_then(|candidates| {
+                    candidates
+                        .iter()
+                        .find(|(raw_url, _)| raw_url.as_ref() == hit.url.as_str())
+                }) {
+                (Rc::clone(cached_url), Rc::clone(cached_link))
             } else {
                 let url = escape_url(&hit.url);
                 // Anonymous OSC-8 opens allocate a fresh xterm marker whenever
@@ -243,13 +238,13 @@ fn prepare(
                 );
                 (Rc::<str>::from(hit.url.as_str()), Rc::new(Link { id, url }))
             };
-            next_spans.push(CachedSpan {
-                y,
-                clipped_start,
-                clipped_end,
-                raw_url,
-                link: Rc::clone(&link),
-            });
+            let bucket = next_spans.entry(span_key).or_default();
+            if !bucket
+                .iter()
+                .any(|(existing_url, _)| existing_url.as_ref() == raw_url.as_ref())
+            {
+                bucket.push((raw_url, Rc::clone(&link)));
+            }
             hits_buf.push((start, end, link));
         }
         if hits_buf.is_empty() {

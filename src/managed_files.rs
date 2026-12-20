@@ -335,7 +335,7 @@ pub(crate) fn collect_selected_files(
 ) -> Result<Vec<(String, FileReference)>> {
     let mut selection = Selection::default();
     let mut pointer = String::new();
-    selection.walk(value, &mut pointer, 0)?;
+    selection.walk(value, &mut pointer, 0, cancellation)?;
     if selection.files.is_empty() {
         return Ok(Vec::new());
     }
@@ -466,13 +466,23 @@ struct Selection {
 }
 
 impl Selection {
-    fn walk(&mut self, value: &Value, pointer: &mut String, depth: usize) -> Result<()> {
+    fn walk(
+        &mut self,
+        value: &Value,
+        pointer: &mut String,
+        depth: usize,
+        cancellation: Option<&TurnCancellation>,
+    ) -> Result<()> {
+        if !self.files.is_empty() {
+            check_cancelled(cancellation)?;
+        }
         self.nodes += 1;
         if self.nodes > MAX_NODES || depth > MAX_DEPTH || pointer.len() > 2048 {
             return Err("compose return exceeds file-selection traversal budget".into());
         }
         match value {
             Value::Object(object) if object.get("$kit").and_then(Value::as_str) == Some("file") => {
+                check_cancelled(cancellation)?;
                 if self.files.len() >= MAX_OCCURRENCES {
                     return Err("compose return exceeds 64 File reference occurrences".into());
                 }
@@ -492,13 +502,13 @@ impl Selection {
                         .all(|(left, right)| left <= right);
                 if already_sorted {
                     for (key, child) in object.iter() {
-                        self.walk_object_entry(key, child, pointer, saved, depth)?;
+                        self.walk_object_entry(key, child, pointer, saved, depth, cancellation)?;
                     }
                 } else {
                     let mut entries = object.iter().collect::<Vec<_>>();
                     entries.sort_unstable_by_key(|(a, _)| *a);
                     for (key, child) in entries {
-                        self.walk_object_entry(key, child, pointer, saved, depth)?;
+                        self.walk_object_entry(key, child, pointer, saved, depth, cancellation)?;
                     }
                 }
             }
@@ -510,7 +520,7 @@ impl Selection {
                 for (index, child) in array.iter().enumerate() {
                     use std::fmt::Write as _;
                     let _ = write!(pointer, "/{index}");
-                    let result = self.walk(child, pointer, depth + 1);
+                    let result = self.walk(child, pointer, depth + 1, cancellation);
                     pointer.truncate(saved);
                     result?;
                 }
@@ -527,6 +537,7 @@ impl Selection {
         pointer: &mut String,
         saved: usize,
         depth: usize,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<()> {
         if key.len() > MAX_HEADER_BYTES {
             return Err("compose return key exceeds file-selection label budget".into());
@@ -543,7 +554,7 @@ impl Selection {
         } else {
             pointer.push_str(key);
         }
-        let result = self.walk(child, pointer, depth + 1);
+        let result = self.walk(child, pointer, depth + 1, cancellation);
         pointer.truncate(saved);
         result
     }
