@@ -102,22 +102,10 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime) {
     }
     // Two border columns plus the `›` gutter; the prompt grows as the wrapped
     // text needs more rows, up to the cap.
-    let start_width = frame
-        .area()
-        .width
-        .saturating_sub(4)
-        .clamp(1, START_MAX_WIDTH);
-    let start_prompt_width = start_width.saturating_sub(4).max(1) as usize;
     let available_start_prompt_rows = frame
         .area()
         .height
         .saturating_sub(START_LOGO_ROWS + START_LOGO_GAP + 1);
-    let start_prompt_rows = (app
-        .editor
-        .display_rows(start_prompt_width)
-        .clamp(1, MAX_PROMPT_ROWS) as u16
-        + START_PROMPT_CHROME_ROWS)
-        .min(available_start_prompt_rows);
     let show_start = frame.area().width >= 20
         && available_start_prompt_rows >= START_MIN_PROMPT_ROWS
         && !app.agents_keyboard_focus
@@ -128,17 +116,30 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime) {
         && !app.show_logs;
 
     let (prompt_area, prompt_viewport, picker_below) = if show_start {
+        let start_width = frame
+            .area()
+            .width
+            .saturating_sub(4)
+            .clamp(1, START_MAX_WIDTH);
+        let start_prompt_width = start_width.saturating_sub(4).max(1) as usize;
+        let (ranges, cursor) = app.editor.row_ranges_with_cursor(start_prompt_width);
+        let start_prompt_rows = (ranges.len().clamp(1, MAX_PROMPT_ROWS) as u16
+            + START_PROMPT_CHROME_ROWS)
+            .min(available_start_prompt_rows);
         app.prompt_width = start_prompt_width;
-        let (prompt, viewport) = draw_start(frame, app, start_width, start_prompt_rows);
+        let (prompt, viewport) = draw_start(
+            frame,
+            app,
+            start_width,
+            start_prompt_rows,
+            (start_prompt_width, &ranges, cursor),
+        );
         (prompt, viewport, true)
     } else {
         let prompt_width = frame.area().width.saturating_sub(4).max(1) as usize;
         app.prompt_width = prompt_width;
-        let prompt_rows = app
-            .editor
-            .display_rows(prompt_width)
-            .clamp(1, MAX_PROMPT_ROWS) as u16
-            + 2;
+        let (ranges, cursor) = app.editor.row_ranges_with_cursor(prompt_width);
+        let prompt_rows = ranges.len().clamp(1, MAX_PROMPT_ROWS) as u16 + 2;
         let logs_rows = if app.show_logs { 9 } else { 0 };
         let narrow = frame.area().width < SIDE_BY_SIDE_WIDTH;
         let pending_rows = dock_rows(app, narrow) as u16;
@@ -162,7 +163,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime) {
             draw_logs(frame, app, logs);
         }
         draw_dock(frame, app, pending, narrow);
-        let viewport = draw_prompt(frame, app, prompt);
+        let viewport = draw_prompt(frame, app, prompt, (prompt_width, &ranges, cursor));
         draw_command_popup(frame, app, prompt);
         draw_status(frame, app, status);
         (prompt, viewport, false)
@@ -262,11 +263,8 @@ fn draw_child(
         .unwrap_or_else(|| "Subagent".into());
     let app = &mut child.app;
     app.prompt_width = frame.area().width.saturating_sub(4).max(1) as usize;
-    let prompt_rows = app
-        .editor
-        .display_rows(app.prompt_width)
-        .clamp(1, MAX_PROMPT_ROWS) as u16
-        + 2;
+    let (child_ranges, child_cursor) = app.editor.row_ranges_with_cursor(app.prompt_width);
+    let prompt_rows = child_ranges.len().clamp(1, MAX_PROMPT_ROWS) as u16 + 2;
     let [back, title, notice, body, prompt, footer] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Length(1),
@@ -325,13 +323,21 @@ fn draw_child(
         let [gutter, field] =
             Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
         frame.render_widget(Paragraph::new("›").style(theme::accent()), gutter);
-        let (rows, (cursor_row, cursor_column)) = app.editor.wrapped(field.width.max(1) as usize);
+        let field_width = field.width.max(1) as usize;
+        let fallback;
+        let (ranges, (cursor_row, cursor_column)) = if field_width == app.prompt_width {
+            (child_ranges.as_slice(), child_cursor)
+        } else {
+            fallback = app.editor.row_ranges_with_cursor(field_width);
+            (fallback.0.as_slice(), fallback.1)
+        };
         let first = cursor_row.saturating_sub(usize::from(field.height.saturating_sub(1)));
-        let lines: Vec<Line<'_>> = rows
-            .into_iter()
+        let input = app.editor.text();
+        let lines: Vec<Line<'_>> = ranges
+            .iter()
             .skip(first)
             .take(field.height as usize)
-            .map(Line::from)
+            .map(|&(start, end)| Line::from(&input[start..end]))
             .collect();
         frame.render_widget(Paragraph::new(lines), field);
         if !root.agents_keyboard_focus && field.width > 0 && field.height > 0 {
@@ -1410,6 +1416,7 @@ fn draw_start(
     app: &App,
     width: u16,
     prompt_rows: u16,
+    prewrapped: (usize, &[(usize, usize)], (usize, usize)),
 ) -> (Rect, PromptViewport) {
     let area = frame.area();
     let height = START_LOGO_ROWS + START_LOGO_GAP + prompt_rows + 1;
@@ -1421,7 +1428,7 @@ fn draw_start(
     y += START_LOGO_ROWS + START_LOGO_GAP;
 
     let prompt = Rect::new(x, y, width, prompt_rows);
-    let viewport = draw_start_prompt(frame, app, prompt);
+    let viewport = draw_start_prompt(frame, app, prompt, prewrapped);
     draw_command_popup(frame, app, prompt);
     let status = Rect::new(x, y + prompt_rows, width, 1);
     draw_status(frame, app, status);
@@ -1587,7 +1594,21 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             materialize(row, row.1.1.clone());
         }
     }
-    let row_widths: Vec<usize> = visible.iter().map(ratatui::text::Line::width).collect();
+    let row_widths = app.selection.map(|selection| {
+        let (start, end) = selection.ordered();
+        visible
+            .iter()
+            .enumerate()
+            .map(|(row_index, line)| {
+                let line_index = offset + row_index;
+                if line_index >= start.0 && line_index <= end.0 {
+                    line.width()
+                } else {
+                    0
+                }
+            })
+            .collect::<Vec<_>>()
+    });
     frame.render_widget(Paragraph::new(visible), inner);
     for row in user_rules {
         frame.render_widget(
@@ -1600,7 +1621,9 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
         );
     }
-    draw_selection(frame, app, inner, offset, &row_widths);
+    if let Some(row_widths) = row_widths.as_deref() {
+        draw_selection(frame, app, inner, offset, row_widths);
+    }
     for (block_index, source_index, destination, y) in visible_images {
         if let Some(destination) = destination {
             if let Some(image) =
@@ -3701,7 +3724,12 @@ fn pending_prompt_lines(app: &App, width: usize) -> Vec<(Line<'static>, bool)> {
         .collect()
 }
 
-fn draw_start_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptViewport {
+fn draw_start_prompt(
+    frame: &mut Frame<'_>,
+    app: &App,
+    area: Rect,
+    prewrapped: (usize, &[(usize, usize)], (usize, usize)),
+) -> PromptViewport {
     let inner = draw_start_prompt_frame(frame, area);
     let [input, _, metadata] = Layout::vertical([
         Constraint::Min(1),
@@ -3709,7 +3737,7 @@ fn draw_start_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptView
         Constraint::Length(1),
     ])
     .areas(inner);
-    let viewport = draw_prompt_editor(frame, app, input, theme::dim());
+    let viewport = draw_prompt_editor(frame, app, input, theme::dim(), prewrapped);
 
     let metadata = Rect {
         x: metadata.x + 2,
@@ -3763,7 +3791,12 @@ fn draw_command_popup(frame: &mut Frame<'_>, app: &App, anchor: Rect) {
     );
 }
 
-fn draw_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptViewport {
+fn draw_prompt(
+    frame: &mut Frame<'_>,
+    app: &App,
+    area: Rect,
+    prewrapped: (usize, &[(usize, usize)], (usize, usize)),
+) -> PromptViewport {
     let border = if app.phase == Phase::Working && (app.can_steer || app.can_queue)
         || app.phase == Phase::Idle
     {
@@ -3797,7 +3830,7 @@ fn draw_prompt(frame: &mut Frame<'_>, app: &App, area: Rect) -> PromptViewport {
         .border_style(border);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    draw_prompt_editor(frame, app, inner, theme::faint())
+    draw_prompt_editor(frame, app, inner, theme::faint(), prewrapped)
 }
 
 fn draw_start_prompt_frame(frame: &mut Frame<'_>, area: Rect) -> Rect {
@@ -3837,6 +3870,7 @@ fn draw_prompt_editor(
     app: &App,
     area: Rect,
     placeholder_style: Style,
+    prewrapped: (usize, &[(usize, usize)], (usize, usize)),
 ) -> PromptViewport {
     let [gutter, field] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(area);
@@ -3846,9 +3880,17 @@ fn draw_prompt_editor(
     );
 
     let height = field.height as usize;
-    let (rows, (cursor_row, cursor_column)) = app.editor.wrapped(field.width as usize);
+    let field_width = field.width as usize;
+    let fallback;
+    let (ranges, (cursor_row, cursor_column)) = if field_width == prewrapped.0 {
+        (prewrapped.1, prewrapped.2)
+    } else {
+        fallback = app.editor.row_ranges_with_cursor(field_width);
+        (fallback.0.as_slice(), fallback.1)
+    };
     // Keep the cursor's row on screen when the prompt is taller than the box.
     let first = cursor_row.saturating_sub(height.saturating_sub(1));
+    let visible_end = first.saturating_add(height).min(ranges.len());
     let lines: Vec<Line<'static>> = if app.editor.text().is_empty() {
         vec![Line::from(Span::styled(
             if app.phase == Phase::Working && app.can_steer {
@@ -3861,16 +3903,12 @@ fn draw_prompt_editor(
             placeholder_style,
         ))]
     } else {
-        prompt_lines(
-            rows,
+        prompt_lines_for_ranges(
+            &ranges[first..visible_end],
             app.editor.text(),
             &app.available_commands,
             !app.auth_methods.is_empty(),
         )
-        .into_iter()
-        .skip(first)
-        .take(height)
-        .collect()
     };
     frame.render_widget(Paragraph::new(lines), field);
     if !app.queue_focused && !app.agents_keyboard_focus {
@@ -3888,38 +3926,77 @@ fn draw_prompt_editor(
     }
 }
 
+#[cfg(test)]
 fn prompt_lines(
     rows: Vec<String>,
     input: &str,
     available_commands: &[command::Command],
     login_available: bool,
 ) -> Vec<Line<'static>> {
-    let mut highlights = command::known_token(input, available_commands, login_available)
-        .into_iter()
-        .collect::<Vec<_>>();
-    highlights.extend(input.char_indices().filter_map(|(start, character)| {
-        if character != '@'
-            || start > 0
-                && !input[..start]
-                    .chars()
-                    .next_back()
-                    .is_some_and(char::is_whitespace)
-        {
-            return None;
-        }
-        let end = input[start..]
-            .char_indices()
-            .skip(1)
-            .find_map(|(offset, character)| character.is_whitespace().then_some(start + offset))
-            .unwrap_or(input.len());
-        Some(start..end)
-    }));
     let mut offset = 0;
-    rows.into_iter()
+    let ranges: Vec<(usize, usize)> = rows
+        .into_iter()
         .map(|row| {
             let start = input[offset..].find(&row).map_or(offset, |at| offset + at);
             let end = start + row.len();
             offset = end;
+            (start, end)
+        })
+        .collect();
+    prompt_lines_for_ranges(&ranges, input, available_commands, login_available)
+}
+
+fn prompt_lines_for_ranges(
+    ranges: &[(usize, usize)],
+    input: &str,
+    available_commands: &[command::Command],
+    login_available: bool,
+) -> Vec<Line<'static>> {
+    if ranges.is_empty() {
+        return Vec::new();
+    }
+    let mut highlights = command::known_token(input, available_commands, login_available)
+        .into_iter()
+        .collect::<Vec<_>>();
+    // Scan `@` mentions only across the visible byte slice (expanded to
+    // enclosing whitespace so tokens wrapped across soft breaks stay highlighted).
+    let raw_start = ranges.iter().map(|&(start, _)| start).min().unwrap_or(0);
+    let raw_end = ranges.iter().map(|&(_, end)| end).max().unwrap_or(0);
+    let scan_start = input[..raw_start]
+        .rfind(char::is_whitespace)
+        .map_or(0, |index| {
+            index + input[index..].chars().next().map_or(0, char::len_utf8)
+        });
+    let scan_end = input[raw_end..]
+        .find(char::is_whitespace)
+        .map_or(input.len(), |offset| raw_end + offset);
+    if input[scan_start..scan_end].contains('@') {
+        highlights.extend(input[scan_start..scan_end].char_indices().filter_map(
+            |(rel_start, character)| {
+                let start = scan_start + rel_start;
+                if character != '@'
+                    || start > 0
+                        && !input[..start]
+                            .chars()
+                            .next_back()
+                            .is_some_and(char::is_whitespace)
+                {
+                    return None;
+                }
+                let end = input[start..]
+                    .char_indices()
+                    .skip(1)
+                    .find_map(|(offset, character)| {
+                        character.is_whitespace().then_some(start + offset)
+                    })
+                    .unwrap_or(input.len());
+                Some(start..end)
+            },
+        ));
+    }
+    ranges
+        .iter()
+        .map(|&(start, end)| {
             let mut spans = Vec::new();
             let mut cursor = start;
             for range in highlights
@@ -7831,6 +7908,30 @@ mod tests {
             .collect::<String>();
 
         assert_eq!(highlighted, "@src/tui/app.rs");
+    }
+
+    #[test]
+    fn highlights_wrapped_file_mention_when_first_row_scrolled_off() {
+        let mut editor = crate::tui::editor::Editor::default();
+        editor.insert_str("prefix @src/tui/editor.rs suffix");
+        let (ranges, _) = editor.row_ranges_with_cursor(12);
+        // Render only the tail slice starting mid-token.
+        let tail = super::prompt_lines_for_ranges(&ranges[1..], editor.text(), &[], false);
+        let highlighted = tail
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style == crate::tui::theme::accent())
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        let full = super::prompt_lines_for_ranges(&ranges, editor.text(), &[], false);
+        let full_tail_highlighted = full[1..]
+            .iter()
+            .flat_map(|line| &line.spans)
+            .filter(|span| span.style == crate::tui::theme::accent())
+            .map(|span| span.content.as_ref())
+            .collect::<String>();
+        assert!(!highlighted.is_empty());
+        assert_eq!(highlighted, full_tail_highlighted);
     }
 
     #[test]

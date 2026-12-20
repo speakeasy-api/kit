@@ -19,19 +19,24 @@ fn resolve_in(
         std::env::current_dir()?.join(path)
     };
     let mut resolved = PathBuf::new();
+    let mut last_known_dir = false;
     for component in absolute.components() {
         match component {
-            Component::Prefix(_) | Component::RootDir => resolved.push(component.as_os_str()),
+            Component::Prefix(_) | Component::RootDir => {
+                resolved.push(component.as_os_str());
+                last_known_dir = false;
+            }
             Component::CurDir => {}
             Component::ParentDir => {
-                if !is_directory(filesystem, &resolved, false)? {
+                if !last_known_dir && !is_directory(filesystem, &resolved, false)? {
                     return Err(io::ErrorKind::NotADirectory.into());
                 }
                 // Popping a root has no effect, as with native path traversal.
                 resolved.pop();
+                last_known_dir = false;
             }
             Component::Normal(name) => {
-                if !is_directory(filesystem, &resolved, allow_missing)? {
+                if !last_known_dir && !is_directory(filesystem, &resolved, allow_missing)? {
                     return Err(io::ErrorKind::NotADirectory.into());
                 }
                 resolved.push(name);
@@ -40,7 +45,10 @@ fn resolve_in(
                     Err(error) if allow_missing && error.kind() == io::ErrorKind::NotFound => None,
                     Err(error) => return Err(error),
                 };
-                if metadata.is_some_and(|metadata| metadata.file_type().is_symlink()) {
+                if metadata
+                    .as_ref()
+                    .is_some_and(|metadata| metadata.file_type().is_symlink())
+                {
                     if *links == 40 {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidInput,
@@ -58,6 +66,9 @@ fn resolve_in(
                             .join(target)
                     };
                     resolved = resolve_in(filesystem, &target, links, allow_missing)?;
+                    last_known_dir = false;
+                } else {
+                    last_known_dir = metadata.as_ref().is_some_and(|metadata| metadata.is_dir());
                 }
             }
         }

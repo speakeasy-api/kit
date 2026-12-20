@@ -4120,6 +4120,12 @@ impl Drop for BackgroundJobGuard {
     }
 }
 
+struct CachedComposeSpec {
+    inner_spec: ToolSpec,
+    hidden_specs: Vec<ToolSpec>,
+    spec: ToolSpec,
+}
+
 #[derive(Clone)]
 struct BackgroundableCompose {
     inner: ComposeTool,
@@ -4127,6 +4133,9 @@ struct BackgroundableCompose {
     background_jobs: BackgroundJobs,
     root: PathBuf,
     hidden_tools: agentkit_tools_core::ToolRegistry,
+    // Leaf lock guarding a purely derived ToolSpec cache; never held across
+    // nested spec computation or `.await`.
+    cached_spec: Arc<std::sync::Mutex<Option<CachedComposeSpec>>>,
 }
 
 impl BackgroundableCompose {
@@ -4143,6 +4152,7 @@ impl BackgroundableCompose {
             background_jobs,
             root,
             hidden_tools,
+            cached_spec: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -4178,10 +4188,33 @@ impl Tool for BackgroundableCompose {
     }
 
     fn current_spec(&self) -> Option<ToolSpec> {
-        self.inner.current_spec().map(|mut spec| {
-            spec.description = hidden_tool_description(&self.hidden_tools.specs());
-            backgroundable_spec(spec)
-        })
+        let inner_spec = self.inner.current_spec()?;
+        let hidden_specs = self.hidden_tools.specs();
+        {
+            let guard = match self.cached_spec.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.as_ref()
+                && cached.inner_spec == inner_spec
+                && cached.hidden_specs == hidden_specs
+            {
+                return Some(cached.spec.clone());
+            }
+        }
+        let mut next = inner_spec.clone();
+        next.description = hidden_tool_description(&hidden_specs);
+        let spec = backgroundable_spec(next);
+        let mut guard = match self.cached_spec.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(CachedComposeSpec {
+            inner_spec,
+            hidden_specs,
+            spec: spec.clone(),
+        });
+        Some(spec)
     }
 
     fn proposed_requests(

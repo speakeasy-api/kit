@@ -290,56 +290,27 @@ impl FileStore {
         Ok(bytes)
     }
 
+    #[cfg(test)]
     pub(crate) fn selected_parts(
         &self,
         session: &str,
         value: &Value,
         cancellation: Option<&TurnCancellation>,
     ) -> Result<Vec<Part>> {
-        let mut selection = Selection::default();
-        let mut pointer = String::new();
-        selection.walk(value, &mut pointer, 0)?;
-        let mut validated: HashMap<String, FileReference> = HashMap::new();
-        let mut selected = Vec::new();
-        let mut label_bytes = 0_usize;
-        let mut bytes = 0_u64;
-        let mut pixels = 0_u64;
-        for (pointer, reference) in selection.files {
-            check_cancelled(cancellation)?;
-            reference.validate()?;
-            if let Some(previous) = validated.get(&reference.id) {
-                if !previous.same_snapshot(&reference) {
-                    return Err("duplicate file reference has contradictory metadata".into());
-                }
-                continue;
-            }
-            bytes += reference.size_bytes;
-            pixels += reference.pixels();
-            if validated.len() >= MAX_IMAGES
-                || bytes > MAX_DELIVERY_BYTES
-                || pixels > MAX_DELIVERY_PIXELS
-            {
-                return Err(
-                    "selected images exceed delivery budget (8 images, 16 MiB, 32 megapixels)"
-                        .into(),
-                );
-            }
-            let label = format!(
-                "Image #{} at JSON Pointer {}: {}",
-                validated.len() + 1,
-                serde_json::to_string(&pointer).map_err(display)?,
-                reference.name
-            );
-            label_bytes += label.len();
-            if label_bytes > MAX_LABEL_BYTES {
-                return Err("selected image labels exceed the 4 KiB label budget".into());
-            }
-            validated.insert(reference.id.clone(), reference.clone());
-            selected.push((label, reference));
+        let selected = collect_selected_files(value, cancellation)?;
+        if selected.is_empty() {
+            return Ok(Vec::new());
         }
-        // Preflight all occurrence metadata and descriptor/label budgets before
-        // reading any payload. Nothing is emitted until every object resolves.
-        let mut parts = Vec::new();
+        self.resolve_selected_parts(session, selected, cancellation)
+    }
+
+    pub(crate) fn resolve_selected_parts(
+        &self,
+        session: &str,
+        selected: Vec<(String, FileReference)>,
+        cancellation: Option<&TurnCancellation>,
+    ) -> Result<Vec<Part>> {
+        let mut parts = Vec::with_capacity(selected.len() * 2);
         for (label, reference) in selected {
             check_cancelled(cancellation)?;
             let data = self.resolve(session, &reference)?;
@@ -353,6 +324,61 @@ impl FileStore {
         check_cancelled(cancellation)?;
         Ok(parts)
     }
+}
+
+/// Pure in-memory traversal and budget preflight for managed `$kit: "file"`
+/// references in a compose return value. Callers can skip blocking storage
+/// resolution completely when the returned list is empty.
+pub(crate) fn collect_selected_files(
+    value: &Value,
+    cancellation: Option<&TurnCancellation>,
+) -> Result<Vec<(String, FileReference)>> {
+    check_cancelled(cancellation)?;
+    let mut selection = Selection::default();
+    let mut pointer = String::new();
+    selection.walk(value, &mut pointer, 0)?;
+    if selection.files.is_empty() {
+        check_cancelled(cancellation)?;
+        return Ok(Vec::new());
+    }
+    let mut validated: HashMap<String, FileReference> = HashMap::new();
+    let mut selected = Vec::new();
+    let mut label_bytes = 0_usize;
+    let mut bytes = 0_u64;
+    let mut pixels = 0_u64;
+    for (pointer, reference) in selection.files {
+        check_cancelled(cancellation)?;
+        reference.validate()?;
+        if let Some(previous) = validated.get(&reference.id) {
+            if !previous.same_snapshot(&reference) {
+                return Err("duplicate file reference has contradictory metadata".into());
+            }
+            continue;
+        }
+        bytes += reference.size_bytes;
+        pixels += reference.pixels();
+        if validated.len() >= MAX_IMAGES
+            || bytes > MAX_DELIVERY_BYTES
+            || pixels > MAX_DELIVERY_PIXELS
+        {
+            return Err(
+                "selected images exceed delivery budget (8 images, 16 MiB, 32 megapixels)".into(),
+            );
+        }
+        let label = format!(
+            "Image #{} at JSON Pointer {}: {}",
+            validated.len() + 1,
+            serde_json::to_string(&pointer).map_err(display)?,
+            reference.name
+        );
+        label_bytes += label.len();
+        if label_bytes > MAX_LABEL_BYTES {
+            return Err("selected image labels exceed the 4 KiB label budget".into());
+        }
+        validated.insert(reference.id.clone(), reference.clone());
+        selected.push((label, reference));
+    }
+    Ok(selected)
 }
 
 impl FileReference {
@@ -459,24 +485,22 @@ impl Selection {
                 if object.len() > MAX_NODES - self.nodes {
                     return Err("compose return exceeds file-selection traversal budget".into());
                 }
-                let mut entries = object.iter().collect::<Vec<_>>();
-                entries.sort_unstable_by_key(|(a, _)| *a);
                 let saved = pointer.len();
-                for (key, child) in entries {
-                    if key.len() > MAX_HEADER_BYTES {
-                        return Err("compose return key exceeds file-selection label budget".into());
+                let already_sorted = object.len() <= 1
+                    || object
+                        .keys()
+                        .zip(object.keys().skip(1))
+                        .all(|(left, right)| left <= right);
+                if already_sorted {
+                    for (key, child) in object.iter() {
+                        self.walk_object_entry(key, child, pointer, saved, depth)?;
                     }
-                    pointer.push('/');
-                    for ch in key.chars() {
-                        match ch {
-                            '~' => pointer.push_str("~0"),
-                            '/' => pointer.push_str("~1"),
-                            _ => pointer.push(ch),
-                        }
+                } else {
+                    let mut entries = object.iter().collect::<Vec<_>>();
+                    entries.sort_unstable_by_key(|(a, _)| *a);
+                    for (key, child) in entries {
+                        self.walk_object_entry(key, child, pointer, saved, depth)?;
                     }
-                    let result = self.walk(child, pointer, depth + 1);
-                    pointer.truncate(saved);
-                    result?;
                 }
             }
             Value::Array(array) => {
@@ -495,6 +519,34 @@ impl Selection {
             _ => {}
         }
         Ok(())
+    }
+
+    fn walk_object_entry(
+        &mut self,
+        key: &str,
+        child: &Value,
+        pointer: &mut String,
+        saved: usize,
+        depth: usize,
+    ) -> Result<()> {
+        if key.len() > MAX_HEADER_BYTES {
+            return Err("compose return key exceeds file-selection label budget".into());
+        }
+        pointer.push('/');
+        if key.contains(['~', '/']) {
+            for ch in key.chars() {
+                match ch {
+                    '~' => pointer.push_str("~0"),
+                    '/' => pointer.push_str("~1"),
+                    _ => pointer.push(ch),
+                }
+            }
+        } else {
+            pointer.push_str(key);
+        }
+        let result = self.walk(child, pointer, depth + 1);
+        pointer.truncate(saved);
+        result
     }
 }
 
