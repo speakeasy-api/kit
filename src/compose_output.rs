@@ -8,8 +8,143 @@ pub(crate) const MAX_MODEL_OUTPUT_BYTES: usize = 8 * 1024;
 
 // Direct Runlet returns of text are delivered as JSON strings. A serialized
 // JSON fragment can be charged separately by subtracting its two outer quotes.
-pub(crate) fn model_json_string_bytes(text: String) -> usize {
-    serde_json::Value::String(text).to_string().len()
+pub(crate) fn model_json_string_bytes(value: &Value) -> usize {
+    2usize.saturating_add(value_json_bytes_inner(value, true, usize::MAX).unwrap_or(usize::MAX))
+}
+
+fn json_string_bytes(text: &str, double_escape: bool) -> usize {
+    let bytes = text.as_bytes();
+    if double_escape {
+        let mut total = 4usize.saturating_add(bytes.len());
+        for &byte in bytes {
+            total = total.saturating_add(match byte {
+                b'"' | b'\\' => 3,
+                0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
+                0x00..=0x1F => 6,
+                _ => 0,
+            });
+        }
+        total
+    } else {
+        let mut total = 2usize.saturating_add(bytes.len());
+        for &byte in bytes {
+            total = total.saturating_add(match byte {
+                b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 1,
+                0x00..=0x1F => 5,
+                _ => 0,
+            });
+        }
+        total
+    }
+}
+
+fn json_number_bytes(number: &serde_json::Number) -> usize {
+    if let Some(unsigned) = number.as_u64() {
+        return if unsigned == 0 {
+            1
+        } else {
+            unsigned.ilog10() as usize + 1
+        };
+    }
+    if let Some(signed) = number.as_i64() {
+        // `as_u64()` already handled non-negative integers.
+        return 2 + signed.unsigned_abs().ilog10() as usize;
+    }
+    struct FmtCounter(usize);
+    impl std::fmt::Write for FmtCounter {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            self.0 = self.0.saturating_add(s.len());
+            Ok(())
+        }
+    }
+    let mut counter = FmtCounter(0);
+    let _ = std::fmt::Write::write_fmt(&mut counter, format_args!("{number}"));
+    counter.0
+}
+
+fn value_json_bytes_inner(value: &Value, double_escape: bool, budget: usize) -> Option<usize> {
+    fn visit(value: &Value, double_escape: bool, budget: usize, total: &mut usize) -> bool {
+        let added = match value {
+            Value::Null => 4,
+            Value::Bool(true) => 4,
+            Value::Bool(false) => 5,
+            Value::Number(number) => json_number_bytes(number),
+            Value::String(text) => json_string_bytes(text, double_escape),
+            Value::Array(items) => {
+                let overhead = 2usize.saturating_add(items.len().saturating_sub(1));
+                *total = total.saturating_add(overhead);
+                if *total > budget {
+                    return false;
+                }
+                for item in items {
+                    if !visit(item, double_escape, budget, total) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            Value::Object(entries) => {
+                // `{}` + `,` between entries + `:` after each key.
+                let overhead = 2usize
+                    .saturating_add(entries.len().saturating_sub(1))
+                    .saturating_add(entries.len());
+                *total = total.saturating_add(overhead);
+                if *total > budget {
+                    return false;
+                }
+                for (key, entry) in entries {
+                    *total = total.saturating_add(json_string_bytes(key, double_escape));
+                    if *total > budget || !visit(entry, double_escape, budget, total) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+        };
+        *total = total.saturating_add(added);
+        *total <= budget
+    }
+
+    let mut total = 0;
+    visit(value, double_escape, budget, &mut total).then_some(total)
+}
+
+fn fits_json_budget<T: serde::Serialize>(value: &T, budget: usize) -> Result<bool, ToolError> {
+    struct BoundedCounter {
+        count: usize,
+        limit: usize,
+    }
+
+    impl std::io::Write for BoundedCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.count = self.count.saturating_add(buf.len());
+            if self.count > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "output exceeds inline budget",
+                ));
+            }
+            Ok(buf.len())
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.write(buf).map(|_| ())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = BoundedCounter {
+        count: 0,
+        limit: budget,
+    };
+    match serde_json::to_writer(&mut counter, value) {
+        Ok(()) => Ok(true),
+        Err(_) if counter.count > budget => Ok(false),
+        Err(error) => Err(ToolError::Internal(error.to_string())),
+    }
 }
 
 /// Resolve only the final Runlet JSON value. Both foreground and detached
@@ -110,18 +245,24 @@ async fn guard_text(
     output: ToolOutput,
     budget: usize,
 ) -> Result<ToolOutput, ToolError> {
+    let fits = match &output {
+        ToolOutput::Text(text) => text.len() <= budget,
+        ToolOutput::Structured(value) => value_json_bytes_inner(value, false, budget).is_some(),
+        other => fits_json_budget(other, budget)?,
+    };
+    if fits {
+        return Ok(output);
+    }
+
     let body =
-        match &output {
-            ToolOutput::Text(text) => text.clone(),
-            ToolOutput::Structured(value) => serde_json::to_string(value)
+        match output {
+            ToolOutput::Text(text) => text,
+            ToolOutput::Structured(value) => serde_json::to_string(&value)
                 .map_err(|error| ToolError::Internal(error.to_string()))?,
-            other => serde_json::to_string(other)
+            other => serde_json::to_string(&other)
                 .map_err(|error| ToolError::Internal(error.to_string()))?,
         };
     let original_bytes = body.len();
-    if original_bytes <= budget {
-        return Ok(output);
-    }
 
     let body = Arc::new(body);
     let artifact_body = Arc::clone(&body);
@@ -162,9 +303,8 @@ async fn guard_text(
                 Value::from(artifact_error.as_deref()),
             ),
         ]));
-        let replacement_bytes = serde_json::to_vec(&replacement)
-            .map_err(|error| ToolError::Internal(error.to_string()))?
-            .len();
+        let replacement_bytes =
+            value_json_bytes_inner(&replacement, false, usize::MAX).unwrap_or(usize::MAX);
         if replacement_bytes <= budget {
             return Ok(ToolOutput::structured(replacement));
         }
@@ -342,5 +482,89 @@ mod tests {
         let tail = rest.split_once("]...\n").unwrap().1;
         assert!(rest.contains(&format!("offset: {start}")));
         assert_eq!(format!("{head}{}{tail}", &expected[start..end]), expected);
+    }
+
+    #[test]
+    fn value_json_byte_counters_match_serde_json_across_all_types_and_escapes() {
+        let all_ascii: String = (0u8..=0x7F).map(char::from).collect();
+        let samples = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(1),
+            json!(9),
+            json!(10),
+            json!(99),
+            json!(100),
+            json!(-1),
+            json!(-9),
+            json!(-10),
+            json!(u64::MAX),
+            json!(i64::MAX),
+            json!(i64::MIN),
+            json!(0.0),
+            json!(-0.0),
+            json!(1.25),
+            json!(-1.25),
+            json!(1e30),
+            json!(1e-10),
+            json!(""),
+            json!(all_ascii),
+            json!("café 日本語 🚀 \u{2028}\u{2029} \"\\/\x08\x0c\n\r\t\x00\x1f"),
+            json!([]),
+            json!({}),
+            json!({
+                "ascii": all_ascii,
+                "nested": [null, true, false, 0, -1, i64::MIN, u64::MAX, 1.25, {"k\"\\\n\x01": "v\"\\\t\x00"}],
+            }),
+        ];
+        for sample in samples {
+            let serialized = sample.to_string();
+            let double_serialized = serde_json::Value::String(serialized.clone()).to_string();
+            assert_eq!(
+                super::value_json_bytes_inner(&sample, false, usize::MAX),
+                Some(serialized.len()),
+                "single-escaped byte count mismatch for {serialized}"
+            );
+            assert_eq!(
+                super::value_json_bytes_inner(&sample, false, serialized.len()),
+                Some(serialized.len()),
+            );
+            if !serialized.is_empty() {
+                assert_eq!(
+                    super::value_json_bytes_inner(&sample, false, serialized.len() - 1),
+                    None,
+                );
+            }
+            assert_eq!(
+                super::model_json_string_bytes(&sample),
+                double_serialized.len(),
+                "double-escaped byte count mismatch for {serialized}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn guard_structured_honors_exact_inline_budget_boundary() {
+        let directory = tempfile::tempdir().unwrap();
+        let overhead = json!({"s": ""}).to_string().len();
+        let exact = json!({"s": "a".repeat(MAX_MODEL_OUTPUT_BYTES - overhead)});
+        assert_eq!(exact.to_string().len(), MAX_MODEL_OUTPUT_BYTES);
+        let kept = guard(directory.path(), ToolOutput::structured(exact.clone()))
+            .await
+            .unwrap();
+        assert_eq!(kept, ToolOutput::Structured(exact));
+
+        let over = json!({"s": "a".repeat(MAX_MODEL_OUTPUT_BYTES - overhead + 1)});
+        assert_eq!(over.to_string().len(), MAX_MODEL_OUTPUT_BYTES + 1);
+        let spilled = guard(directory.path(), ToolOutput::structured(over))
+            .await
+            .unwrap();
+        let ToolOutput::Structured(spilled) = spilled else {
+            panic!("expected spilled structured output");
+        };
+        assert_eq!(spilled["original_bytes"], MAX_MODEL_OUTPUT_BYTES + 1);
+        assert!(spilled["artifact"].is_string());
     }
 }

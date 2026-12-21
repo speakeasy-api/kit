@@ -95,7 +95,7 @@ fn compact_skill(
         .into_iter()
         .collect(),
     );
-    if crate::compose_output::model_json_string_bytes(row.to_string()) > max_row_bytes {
+    if crate::compose_output::model_json_string_bytes(&row) > max_row_bytes {
         return None;
     }
     let description = &manifest.frontmatter.description;
