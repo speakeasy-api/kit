@@ -115,3 +115,35 @@ async fn config_insertion_then_external_path_plugin_edit_on_same_subscription() 
         wait_for_skill(&mut live, Some(description)).await;
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn retargeted_agents_root_observes_edits_in_new_location() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    for (dir, description) in [(first.path(), "First"), (second.path(), "Second")] {
+        let skill = dir.join("skills/event-skill");
+        fs::create_dir_all(&skill).unwrap();
+        write_skill(&skill.join("SKILL.md"), description);
+    }
+    let link = root.path().join(".agents");
+    symlink(first.path(), &link).unwrap();
+    let runtime = Runtime::with_skill_poll_interval(
+        Runtime::new(root.path(), "test-model").unwrap(),
+        POLL_INTERVAL,
+    )
+    .unwrap();
+    let mut live = runtime.subscribe_catalog().await;
+    wait_for_skill(&mut live, Some("First")).await;
+    let tmp = root.path().join("new-link");
+    symlink(second.path(), &tmp).unwrap();
+    fs::rename(tmp, &link).unwrap();
+    wait_for_skill(&mut live, Some("Second")).await;
+    write_skill(
+        &second.path().join("skills/event-skill/SKILL.md"),
+        "Updated",
+    );
+    wait_for_skill(&mut live, Some("Updated")).await;
+}

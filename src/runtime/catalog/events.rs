@@ -8,8 +8,10 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use notify::event::{AccessKind, AccessMode};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::{Notify, watch};
+mod plan;
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub(super) struct Sources {
@@ -25,25 +27,13 @@ impl Sources {
             || self.files.iter().any(|file| file.starts_with(path))
     }
 
-    // Watch the nearest existing parent as well as each tree. Editors rename
-    // temporary files over manifests; an entire root can also disappear.
-    fn plan(&mut self) -> BTreeMap<PathBuf, RecursiveMode> {
-        let mut paths = BTreeMap::new();
-        for target in self.trees.iter_mut().chain(&mut self.files) {
-            if let Some(parent) = target.ancestors().skip(1).find(|p| p.is_dir()) {
-                let base = parent.canonicalize().unwrap_or_else(|_| parent.to_owned());
-                if let Ok(rest) = target.strip_prefix(parent) {
-                    *target = base.join(rest);
-                }
-                paths.insert(base, RecursiveMode::NonRecursive);
-            }
+    fn invalidates(&self, event: &Event) -> bool {
+        match event.kind {
+            EventKind::Access(AccessKind::Close(AccessMode::Write)) => {}
+            EventKind::Access(_) => return false,
+            _ => {}
         }
-        for tree in &self.trees {
-            if tree.is_dir() {
-                paths.insert(tree.clone(), RecursiveMode::Recursive);
-            }
-        }
-        paths
+        event.paths.is_empty() || event.paths.iter().any(|p| self.relevant(p))
     }
 }
 
@@ -51,6 +41,7 @@ impl Sources {
 struct Signal {
     dirty: Notify,
     failed: AtomicBool,
+    rebuild: AtomicBool,
 }
 
 struct Backend {
@@ -71,12 +62,11 @@ impl Backend {
         let (sources, filter) = watch::channel(Sources::default());
         let callback = move |result: notify::Result<Event>| {
             let dirty = match result {
-                Ok(event) => {
-                    event.need_rescan()
-                        || (!matches!(event.kind, EventKind::Access(_))
-                            && (event.paths.is_empty()
-                                || event.paths.iter().any(|p| filter.borrow().relevant(p))))
+                Ok(event) if event.need_rescan() => {
+                    signal.rebuild.store(true, Ordering::Release);
+                    true
                 }
+                Ok(event) => filter.borrow().invalidates(&event),
                 Err(_) => {
                     signal.failed.store(true, Ordering::Release);
                     true
@@ -95,48 +85,68 @@ impl Backend {
         })
     }
 
-    fn update(&mut self, mut sources: Sources) -> notify::Result<bool> {
-        let mut desired = BTreeMap::new();
-        for (path, mode) in sources.plan() {
-            #[cfg(unix)]
-            let identity = {
-                use std::os::unix::fs::MetadataExt;
-                let metadata = path.metadata()?;
-                (metadata.dev(), metadata.ino())
-            };
-            desired.insert(
-                path,
-                Registration {
-                    mode,
-                    #[cfg(unix)]
-                    identity,
-                },
-            );
-        }
-        if desired.is_empty() {
-            return Ok(false);
-        }
-        self.sources.send_replace(sources);
-        if desired == self.registered {
-            return Ok(true);
-        }
-        let mut paths = self.watcher.paths_mut();
-        self.registered.retain(|path, old| {
-            if desired.get(path) == Some(old) {
-                return true;
+    fn update(&mut self, sources: &Sources) -> notify::Result<bool> {
+        let mut plan = plan::plan(sources)?;
+        // The nearest parent or tree identity can change before registration.
+        // Bound retries under continuous churn, then use degraded reconciliation.
+        for _ in 0..3 {
+            let desired = registrations(&plan)?;
+            self.sources.send_replace(plan.filter.clone());
+            if desired.is_empty() {
+                return Ok(false);
             }
-            let _ = paths.remove(path);
-            false
-        });
-        let complete = desired.len();
-        for (path, registration) in desired {
-            if !self.registered.contains_key(&path) && paths.add(&path, registration.mode).is_ok() {
-                self.registered.insert(path, registration);
+            if desired == self.registered {
+                return Ok(plan.complete);
             }
+            let mut paths = self.watcher.paths_mut();
+            self.registered.retain(|path, old| {
+                if desired.get(path) == Some(old) {
+                    return true;
+                }
+                let _ = paths.remove(path);
+                false
+            });
+            let mut failure = None;
+            for (path, registration) in &desired {
+                if !self.registered.contains_key(path)
+                    && let Err(error) = paths.add(path, registration.mode)
+                {
+                    failure = Some(error);
+                    break;
+                }
+            }
+            paths.commit()?;
+            // Drop this backend on failure so partial native registrations
+            // cannot accumulate between attempts.
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            self.registered = desired;
+            plan = plan::plan(sources)?;
         }
-        paths.commit()?;
-        Ok(self.registered.len() == complete)
+        Ok(false)
     }
+}
+
+fn registrations(plan: &plan::Plan) -> std::io::Result<BTreeMap<PathBuf, Registration>> {
+    let mut desired = BTreeMap::new();
+    for (path, mode) in &plan.paths {
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let metadata = path.metadata()?;
+            (metadata.dev(), metadata.ino())
+        };
+        desired.insert(
+            path.clone(),
+            Registration {
+                mode: *mode,
+                #[cfg(unix)]
+                identity,
+            },
+        );
+    }
+    Ok(desired)
 }
 
 #[derive(Default)]
@@ -154,14 +164,17 @@ impl Changes {
         let previous = self.backend.take();
         let result = tokio::task::spawn_blocking(move || {
             let failed = signal.failed.swap(false, Ordering::AcqRel);
+            // Windows directory handles follow renamed trees. Reopen them on
+            // invalidation or reconciliation, including same-path replacements.
+            let rebuild = signal.rebuild.swap(false, Ordering::AcqRel) || cfg!(windows);
             let mut backend = match previous {
-                Some(backend) if !failed => backend,
+                Some(backend) if !failed && !rebuild => backend,
                 stale => {
                     drop(stale);
                     Backend::new(signal)?
                 }
             };
-            let complete = backend.update(sources)?;
+            let complete = backend.update(&sources)?;
             Ok::<_, notify::Error>((backend, complete))
         })
         .await;
@@ -199,5 +212,51 @@ impl Changes {
         }
         let _ = futures_util::FutureExt::now_or_never(self.signal.dirty.notified());
         true
+    }
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_macros,
+    clippy::unwrap_used
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn close_write_but_not_close_read_invalidates_config() {
+        let file = PathBuf::from("config.toml");
+        let sources = Sources {
+            files: vec![file.clone()],
+            trees: Vec::new(),
+        };
+        let close =
+            |mode| Event::new(EventKind::Access(AccessKind::Close(mode))).add_path(file.clone());
+        assert!(sources.invalidates(&close(AccessMode::Write)));
+        assert!(!sources.invalidates(&close(AccessMode::Read)));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[tokio::test]
+    async fn native_config_callback_without_periodic_reconciliation() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("config.toml");
+        std::fs::write(&file, "before").unwrap();
+        let signal = Arc::new(Signal::default());
+        let mut backend = Backend::new(signal.clone()).unwrap();
+        assert!(
+            backend
+                .update(&Sources {
+                    files: vec![file.clone()],
+                    trees: vec![]
+                })
+                .unwrap()
+        );
+        std::fs::write(file, "after").unwrap();
+        tokio::time::timeout(Duration::from_secs(10), signal.dirty.notified())
+            .await
+            .unwrap();
+        assert!(!signal.failed.load(Ordering::Acquire));
     }
 }
