@@ -2649,12 +2649,46 @@ where
         request: SummaryRequest,
         cancellation: Option<agentkit_core::TurnCancellation>,
     ) -> Result<SummaryResult, CompactionError> {
+        // Even unbounded inference must not stall foreground compaction. One
+        // timer covers the first proposal, all retries and hook installation.
+        let budget = std::time::Duration::from_secs(
+            crate::request_budget::RequestBudget::current().seconds(),
+        );
+        let operation = tokio::time::timeout(
+            budget,
+            self.summarize_and_install(request, cancellation.as_ref()),
+        );
+        let result = if let Some(cancel) = cancellation.as_ref() {
+            use futures_util::future::{Either, select};
+            match select(
+                std::pin::pin!(cancel.cancelled()),
+                std::pin::pin!(operation),
+            )
+            .await
+            {
+                Either::Left(_) => return Err(CompactionError::Cancelled),
+                Either::Right((result, _)) => result,
+            }
+        } else {
+            operation.await
+        };
         if cancellation
             .as_ref()
             .is_some_and(|value| value.is_cancelled())
         {
             return Err(CompactionError::Cancelled);
         }
+        result
+            .map_err(|_| CompactionError::Failed("compaction recovery deadline exceeded".into()))?
+    }
+}
+
+impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
+    async fn summarize_and_install(
+        &self,
+        request: SummaryRequest,
+        cancellation: Option<&agentkit_core::TurnCancellation>,
+    ) -> Result<SummaryResult, CompactionError> {
         let mut instructions = SUMMARY_PROMPT.to_owned();
         if let Some(hooks) = &self.hooks {
             let before = hooks
@@ -2663,15 +2697,12 @@ where
                     &request.items,
                     request.reason == CompactionReason::Manual,
                     SUMMARY_PROMPT,
-                    cancellation.as_ref(),
+                    cancellation,
                 )
                 .await;
             // Cancellation is a terminal interruption, not a policy denial. The
             // SDK reports cancellation during dispatch as a hook error.
-            if cancellation
-                .as_ref()
-                .is_some_and(|value| value.is_cancelled())
-            {
+            if cancellation.is_some_and(|value| value.is_cancelled()) {
                 return Err(CompactionError::Cancelled);
             }
             match before {
@@ -2683,7 +2714,7 @@ where
                     )));
                 }
                 Some(crate::ahp::Compaction::Summary(summary)) => {
-                    return self.installed(&request, summary, true).await;
+                    return self.installed(&request, summary, None).await;
                 }
                 Some(crate::ahp::Compaction::Instructions(replacement)) => {
                     instructions = replacement;
@@ -2699,16 +2730,12 @@ where
         let mut prompt = build_summary_prompt(&request)?;
         // One output retry shares the context recovery attempt cap and deadline.
         // Only a context rejection warrants discarding more of the history.
-        let mut deadline = None;
         let mut retries_left = 3;
         let mut retried_output = false;
-        let summary = loop {
+        let (reason, summary) = loop {
             // Each summary Agent creates a fresh cancellation checkpoint. Do
             // not let a new generation hide cancellation between attempts.
-            if cancellation
-                .as_ref()
-                .is_some_and(|value| value.is_cancelled())
-            {
+            if cancellation.is_some_and(|value| value.is_cancelled()) {
                 return Err(CompactionError::Cancelled);
             }
             let proposed = prompt.clone();
@@ -2721,7 +2748,7 @@ where
                         Item::text(ItemKind::User, proposed),
                     ])
                     .telemetry(self.telemetry);
-                if let Some(cancellation) = &cancellation {
+                if let Some(cancellation) = cancellation {
                     builder = builder.cancellation(cancellation.handle().clone());
                 }
                 let mut driver = builder
@@ -2759,33 +2786,21 @@ where
                     }
                 }
             };
-            let outcome = if let Some(deadline) = deadline {
-                tokio::time::timeout_at(deadline, run).await.map_err(|_| {
-                    CompactionError::Failed("compaction recovery deadline exceeded".into())
-                })?
-            } else {
-                run.await
-            };
-            if cancellation
-                .as_ref()
-                .is_some_and(|value| value.is_cancelled())
-            {
+            let outcome = run.await;
+            if cancellation.is_some_and(|value| value.is_cancelled()) {
                 return Err(CompactionError::Cancelled);
             }
             let shrink_prompt = match outcome {
                 Ok((reason, summary)) => {
-                    let failure = if reason == FinishReason::MaxTokens {
-                        "compaction summary was truncated"
-                    } else if unwrap_compaction_summary(&summary).trim().is_empty() {
-                        "compaction summary is empty"
-                    } else {
-                        break summary;
+                    let needs_retry = match reason {
+                        FinishReason::MaxTokens => true,
+                        FinishReason::Completed => {
+                            unwrap_compaction_summary(&summary).trim().is_empty()
+                        }
+                        _ => false,
                     };
-                    if retried_output
-                        || retries_left == 0
-                        || !matches!(reason, FinishReason::Completed | FinishReason::MaxTokens)
-                    {
-                        return Err(CompactionError::Failed(failure.into()));
+                    if !needs_retry || retried_output || retries_left == 0 {
+                        break (reason, summary);
                     }
                     retried_output = true;
                     instructions.push_str(
@@ -2798,12 +2813,6 @@ where
                 Err(error) => return Err(CompactionError::Failed(error.to_string())),
             };
             retries_left -= 1;
-            deadline.get_or_insert_with(|| {
-                tokio::time::Instant::now()
-                    + std::time::Duration::from_secs(
-                        crate::request_budget::RequestBudget::current().seconds(),
-                    )
-            });
             if shrink_prompt {
                 let smaller = smaller_summary_prompt(&request, prompt.len() / 2)?;
                 if smaller.len() >= prompt.len() {
@@ -2814,33 +2823,18 @@ where
                 prompt = smaller;
             }
         };
-        let installed = self.installed(&request, summary, false);
-        let result = if let Some(deadline) = deadline {
-            tokio::time::timeout_at(deadline, installed)
-                .await
-                .map_err(|_| {
-                    CompactionError::Failed("compaction recovery deadline exceeded".into())
-                })?
-        } else {
-            installed.await
-        };
-        if cancellation
-            .as_ref()
-            .is_some_and(|value| value.is_cancelled())
-        {
-            return Err(CompactionError::Cancelled);
-        }
-        result
+        self.installed(&request, summary, Some(reason)).await
     }
-}
 
-impl<M> KitCompactionBackend<M> {
     async fn installed(
         &self,
         request: &SummaryRequest,
         summary: String,
-        supplied: bool,
+        model_finish: Option<FinishReason>,
     ) -> Result<SummaryResult, CompactionError> {
+        // A hook can repair a truncated draft, but merely echoing it cannot
+        // turn an incomplete checkpoint into a usable one.
+        let truncated = (model_finish == Some(FinishReason::MaxTokens)).then(|| summary.clone());
         let summary = match &self.hooks {
             Some(hooks) => {
                 hooks
@@ -2848,12 +2842,17 @@ impl<M> KitCompactionBackend<M> {
                         &self.owner_session_id.to_string(),
                         &request.items,
                         summary,
-                        supplied,
+                        model_finish.is_none(),
                     )
                     .await
             }
             None => summary,
         };
+        if truncated.as_ref() == Some(&summary) {
+            return Err(CompactionError::Failed(
+                "compaction summary was truncated".into(),
+            ));
+        }
         if unwrap_compaction_summary(&summary).trim().is_empty() {
             return Err(CompactionError::Failed(
                 "compaction summary is empty".into(),
@@ -3772,6 +3771,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn after_hook_can_repair_only_the_final_invalid_summary() {
+        use crate::ahp::test_support::{hooks, intercept};
+        for invalid in [
+            (FinishReason::Completed, ""),
+            (FinishReason::MaxTokens, "partial"),
+        ] {
+            for replacement in ["repaired checkpoint", " ", invalid.1] {
+                let (mut backend, requests) = rejecting_backend(true, usize::MAX);
+                backend.adapter.invalid_output = Some(invalid.clone());
+                let (hooks, hook_backend) = hooks(vec![intercept(&["context.compact.after"])]);
+                hook_backend.respond(
+                    "context.compact.after",
+                    json!([{"type": "modify", "target": "summary", "operation": "replace", "value": [{
+                        "id": "s/0", "kind": "text", "mediaType": "text/plain", "selection": "body", "text": replacement
+                    }]}]),
+                );
+                backend.hooks = Some(hooks);
+                let result = backend.summarize(recovery_summary_request(), None).await;
+                assert_eq!(requests.try_iter().count(), 2);
+                assert_eq!(hook_backend.events("context.compact.after").len(), 1);
+                if replacement == "repaired checkpoint" {
+                    assert_eq!(
+                        item_text(&result.unwrap().items[0]).map(unwrap_compaction_summary),
+                        Some(replacement)
+                    );
+                } else {
+                    assert!(matches!(result, Err(CompactionError::Failed(_))));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn accepted_summary_is_not_preemptively_shrunk() {
         let (backend, requests) = rejecting_backend(true, usize::MAX);
         let request = recovery_summary_request();
@@ -3780,11 +3812,11 @@ mod tests {
         assert_eq!(requests.try_iter().collect::<Vec<_>>(), [original]);
     }
 
-    /// External model boundary that rejects the first proposal and leaves a
-    /// reduced request in flight until the owning deadline drops it.
+    /// External model boundary that stalls on the initial or reduced proposal.
     #[derive(Clone)]
     struct StalledSummary {
         inner: RejectingSummary,
+        stall_first: bool,
         cancel_on_rejection: Option<Arc<agentkit_core::CancellationController>>,
     }
 
@@ -3807,10 +3839,10 @@ mod tests {
             let reduced = request.transcript.iter().filter_map(item_text).any(|text| {
                 text.contains("intermediate history omitted after provider context rejection")
             });
-            if reduced {
+            if self.stall_first || reduced {
                 self.inner
                     .requests
-                    .send("reduced request in flight".into())
+                    .send("request in flight".into())
                     .unwrap();
                 return std::future::pending().await;
             }
@@ -3835,6 +3867,7 @@ mod tests {
             KitCompactionBackend {
                 adapter: StalledSummary {
                     inner: backend.adapter,
+                    stall_first: false,
                     cancel_on_rejection: cancel,
                 },
                 telemetry: backend.telemetry,
@@ -3844,6 +3877,26 @@ mod tests {
             },
             requests,
         )
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn foreground_summary_deadline_bounds_the_first_proposal() {
+        for reason in [
+            CompactionReason::Manual,
+            CompactionReason::TranscriptTooLong,
+        ] {
+            let (mut backend, requests) = stalled_backend(None);
+            backend.adapter.stall_first = true;
+            let mut request = recovery_summary_request();
+            request.reason = reason;
+            let guard = std::time::Duration::from_secs(
+                crate::request_budget::RequestBudget::current().seconds() + 1,
+            );
+            let result = tokio::time::timeout(guard, backend.summarize(request, None)).await;
+            assert!(matches!(result, Ok(Err(CompactionError::Failed(message)))
+                if message == "compaction recovery deadline exceeded"));
+            assert_eq!(requests.try_iter().count(), 1);
+        }
     }
 
     #[tokio::test(start_paused = true)]
