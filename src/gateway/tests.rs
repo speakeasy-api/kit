@@ -2463,3 +2463,63 @@ async fn restore_checks_coalesce_concurrent_lookups_and_clean_up_on_cancellation
     .await
     .unwrap();
 }
+
+#[test]
+fn gateway_journal_and_attachment_share_arc_payloads_across_live_and_replay() {
+    let (activity_tx, _activity) = watch::channel(0u64);
+    let mut actor = Actor {
+        id: "shared-sess".into(),
+        root: PathBuf::from("/tmp/shared"),
+        restore: false,
+        closed: false,
+        attachment: Some(Attachment {
+            id: "att-1".into(),
+            touched: Instant::now(),
+            next: 0,
+            events: VecDeque::new(),
+            bytes: 0,
+            live: true,
+        }),
+        committed_owner: None,
+        serial: 0,
+        pending: HashMap::new(),
+        initialized: None,
+        session_result: Some(json!({"sessionId": "shared-sess", "configOptions": []})),
+        state: json!({"sessionUpdate": "state_update", "state": "running"}),
+        journal: VecDeque::new(),
+        journal_bytes: 0,
+        replay_complete: true,
+        activity: activity_tx,
+    };
+    let notif = json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {
+            "sessionId": "shared-sess",
+            "update": {"sessionUpdate": "agent_message", "id": "m1", "content": []}
+        }
+    });
+    let bytes = json_byte_len(&notif);
+    assert!(actor.output_sized(notif.clone(), bytes).is_none());
+    assert_eq!(actor.journal.len(), 1);
+    let att_events = &actor.attachment.as_ref().unwrap().events;
+    assert_eq!(att_events.len(), 1);
+    assert!(
+        Arc::ptr_eq(&actor.journal[0].0, &att_events[0].1),
+        "live fan-out should share one Arc<Value> between journal and attachment"
+    );
+
+    let replayed = actor
+        .startup_messages(
+            json!({"sessionId": "shared-sess", "configOptions": []}),
+            json!(9),
+            true,
+            "att-2",
+        )
+        .unwrap();
+    assert!(
+        Arc::ptr_eq(&actor.journal[0].0, &replayed[0].0),
+        "replay startup should share journal Arc<Value> entries without deep cloning"
+    );
+    assert_eq!(*replayed[0].0, notif);
+}

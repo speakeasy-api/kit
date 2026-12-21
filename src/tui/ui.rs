@@ -1831,9 +1831,16 @@ fn draw_line_truncated(
                 return;
             }
             buf[(col, y)].set_symbol(symbol).set_style(style);
-            let cont = style
-                .bg
-                .map_or_else(Style::default, |bg| Style::default().bg(bg));
+            let mut cont = Style::default();
+            if let Some(bg) = style.bg {
+                cont = cont.bg(bg);
+            }
+            if style.add_modifier.contains(Modifier::REVERSED) {
+                cont = cont.add_modifier(Modifier::REVERSED);
+                if let Some(fg) = style.fg {
+                    cont = cont.fg(fg);
+                }
+            }
             let next_col = col + width;
             col += 1;
             while col < next_col {
@@ -2372,13 +2379,7 @@ fn rewrap_lines_bytes(lines: &[TaggedTranscriptLine]) -> usize {
     lines
         .iter()
         .fold(std::mem::size_of_val(lines), |acc, (line, (tool, _, _))| {
-            let spans_bytes = line.spans.capacity() * std::mem::size_of::<LinkedSpan>()
-                + line.spans.iter().fold(0usize, |span_acc, span| {
-                    span_acc
-                        + span.span.content.len()
-                        + span.url.as_ref().map_or(0, String::capacity)
-                });
-            acc + spans_bytes + tool.as_deref().map_or(0, str::len)
+            acc + line.heap_bytes() + tool.as_deref().map_or(0, str::len)
         })
 }
 
@@ -2595,7 +2596,7 @@ fn user_block_rows_with_width(
             })
             .collect::<Vec<_>>();
         labels.sort_by_key(|(range, _)| range.start);
-        line.spans.extend(markdown::inline_spans_with_image_labels(
+        line.extend_linked(markdown::inline_spans_with_image_labels(
             text,
             theme::bold(theme::text_color()),
             &labels,
@@ -8659,14 +8660,13 @@ mod tests {
             "inspect [Image #1](file:///tmp/image_(1).png)",
             true,
         )];
-        let links = lines[0]
-            .spans
+        let spans = lines[0].linked_spans_cloned();
+        let links = spans
             .iter()
             .filter_map(|span| span.url.as_deref())
             .collect::<Vec<_>>();
         assert_eq!(links, ["file:///tmp/image_(1).png"]);
-        let displayed = lines[0]
-            .spans
+        let displayed = spans
             .iter()
             .map(|span| span.span.content.as_ref())
             .collect::<String>();
@@ -9853,6 +9853,16 @@ mod tests {
             assert_eq!(buf[(2, 0)].bg, theme::composer().bg.unwrap());
             assert!(buf[(1, 0)].modifier.contains(Modifier::UNDERLINED));
             assert!(!buf[(2, 0)].modifier.contains(Modifier::UNDERLINED));
+
+            // Reverse-video selection highlights must carry REVERSED and fg onto
+            // the continuation cell without leaking UNDERLINED.
+            let mut rev_buf = ratatui::buffer::Buffer::empty(area);
+            let rev_style = theme::accent().add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
+            let rev_spans = [Span::styled("a😀b", rev_style)];
+            super::super::draw_line_truncated(&mut rev_buf, 0, 0, Style::default(), &rev_spans, 5);
+            assert!(rev_buf[(2, 0)].modifier.contains(Modifier::REVERSED));
+            assert!(!rev_buf[(2, 0)].modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(rev_buf[(2, 0)].fg, rev_buf[(1, 0)].fg);
         }
 
         #[test]
