@@ -3796,37 +3796,40 @@ fn agent_lines(
     [first, second, Line::from(third)]
 }
 
-/// Collapses runs of whitespace to single spaces while stopping once the
-/// display width exceeds `max_width` so long excerpts do not allocate a full
-/// normalized copy before truncation.
+/// Collapses runs of whitespace to single spaces before truncating to
+/// `max_width`. For printable-ASCII inputs (where every byte has width 1 and
+/// no later character can contract an earlier ligature), stops at
+/// `max_width + 1` bytes so long excerpts do not allocate a full copy.
 fn collapse_whitespace_truncated(text: &str, max_width: usize) -> String {
     if max_width == 0 {
         return String::new();
     }
-    // Keep one extra character beyond `max_width` so `truncate_to_width` knows
-    // whether to append an ellipsis.
-    let mut collapsed = String::with_capacity(max_width.saturating_add(4));
-    let mut width = 0usize;
+    let additive_ascii = text
+        .bytes()
+        .all(|byte| (0x20..=0x7e).contains(&byte) || byte.is_ascii_whitespace());
+    let mut collapsed = String::with_capacity(if additive_ascii {
+        max_width.saturating_add(4)
+    } else {
+        text.len()
+    });
     let mut first = true;
     for word in text.split_whitespace() {
         if !first {
             collapsed.push(' ');
-            width += 1;
-            if width > max_width
-                && (collapsed.is_ascii() || UnicodeWidthStr::width(collapsed.as_str()) > max_width)
-            {
+            if additive_ascii && collapsed.len() > max_width {
                 break;
             }
         }
         first = false;
-        for grapheme in UnicodeSegmentation::graphemes(word, true) {
-            collapsed.push_str(grapheme);
-            width += UnicodeWidthStr::width(grapheme);
-            if width > max_width
-                && (collapsed.is_ascii() || UnicodeWidthStr::width(collapsed.as_str()) > max_width)
-            {
-                return truncate_to_width(&collapsed, max_width);
+        if additive_ascii {
+            let need = max_width.saturating_add(1).saturating_sub(collapsed.len());
+            if word.len() >= need {
+                collapsed.push_str(&word[..need]);
+                break;
             }
+            collapsed.push_str(word);
+        } else {
+            collapsed.push_str(word);
         }
     }
     truncate_to_width(&collapsed, max_width)
