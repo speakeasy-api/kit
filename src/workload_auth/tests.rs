@@ -292,7 +292,7 @@ mod command {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn slow_commands_time_out() {
         let dir = tempfile::tempdir().unwrap();
         let argv = script(dir.path(), "exec sleep 30", &[]);

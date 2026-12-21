@@ -1457,8 +1457,9 @@ async fn bridge_healthy_connection_exceeds_former_lifetime_output_limit() {
     // previous turn's idle event is the pacing boundary, not elapsed time or an
     // assumption about socket buffering. The same bridge/HTTP connection and
     // resident session remain alive for the entire sequence.
-    static ANSWER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "x".repeat(64 * 1024));
-    const TURNS: usize = 129;
+    static ANSWER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "x".repeat(512 * 1024));
+    const TURNS: usize = 17;
     assert!(TURNS * ANSWER.len() > 8 * 1024 * 1024);
 
     let (fixture, mut requests, provider) = controlled_provider().await;
@@ -2956,7 +2957,8 @@ async fn bridge_recovery_replaced_controller_never_steals_session_back() {
 
 #[tokio::test]
 async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and_running() {
-    static ANSWER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| "h".repeat(64 * 1024));
+    static ANSWER: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| "h".repeat(512 * 1024));
     let (fixture, mut requests, provider) = controlled_provider().await;
     let (mut gateway, url) = fixture.gateway().await;
     let mut seed = SdkClient::connect(&url).await;
@@ -2970,7 +2972,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     let id = created["result"]["sessionId"].as_str().unwrap();
     // Pace every turn on actual idle, not socket buffering or a sleep. Each
     // individual turn fits egress while cumulative journal history exceeds 8MiB.
-    for turn in 0..129 {
+    for turn in 0..17 {
         seed.start_prompt(3 + turn, id, "Grow history").await;
         let (_, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
         release.send(ANSWER.as_str()).unwrap();

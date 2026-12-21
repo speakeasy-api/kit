@@ -38,7 +38,6 @@ agent-client-protocol-http = { package = "agentkit-acp-http", version = "=5.4.0"
 agentkit-acp = { version = "=0.13.1", features = ["unstable-prompt-delivery"] }
 agentkit-adapter-completions = "=0.11.1"
 agentkit-core = "=0.10.5"
-agentkit-context = "=0.10.5"
 agentkit-compaction = "=0.11.0"
 agentkit-loop = { version = "=0.11.4", features = ["otel"] }
 agentkit-mcp = "=0.13.0"
@@ -54,7 +53,6 @@ agentkit-tool-skills = "=0.10.8"
 agentkit-tools-core = "=0.10.5"
 arboard = { version = "=3.6.1", default-features = false, features = ["image-data"], optional = true }
 async-trait = "=0.1.92"
-atomicwrites = "=0.4.4"
 axum = "=0.8.9"
 base64 = "=0.23.1"
 blake3 = "=1.8.7"
@@ -141,3 +139,34 @@ debug = "line-tables-only"
 # link times, binary sizes, and cache footprints without losing file and line
 # numbers in kit backtraces.
 debug = 0
+
+# Unconditional image and compression codec crates run hot pixel/deflate loops
+# in dev builds and tests (e.g. 12MP JPEG normalization). Optimizing only these
+# leaf crates keeps dependency compile cost minimal while cutting codec runtime
+# by >20x.
+[profile.dev.package.image]
+opt-level = 2
+
+[profile.dev.package.zune-jpeg]
+opt-level = 2
+
+[profile.dev.package.zune-core]
+opt-level = 2
+
+[profile.dev.package.png]
+opt-level = 2
+
+[profile.dev.package.fdeflate]
+opt-level = 2
+
+[profile.dev.package.flate2]
+opt-level = 2
+
+[profile.dev.package.zlib-rs]
+opt-level = 2
+
+[profile.dev.package.crc32fast]
+opt-level = 2
+
+[profile.dev.package.simd-adler32]
+opt-level = 2

@@ -222,19 +222,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agentkit-context"
-version = "0.10.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4b3c5c91fed4a5ceb3afa3584877aa94304c2bccb2b383ddb964b4c0024165e8"
-dependencies = [
- "agentkit-core",
- "async-fs",
- "async-trait",
- "serde_json",
- "thiserror 2.0.18",
-]
-
-[[package]]
 name = "agentkit-core"
 version = "0.10.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -810,17 +797,6 @@ name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
-
-[[package]]
-name = "atomicwrites"
-version = "0.4.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ef1bb8d1b645fe38d51dfc331d720fb5fc2c94b440c76cc79c80ff265ca33e3"
-dependencies = [
- "rustix 0.38.44",
- "tempfile",
- "windows-sys 0.52.0",
-]
 
 [[package]]
 name = "autocfg"
@@ -2871,7 +2847,6 @@ dependencies = [
  "agentkit-acp-sdk",
  "agentkit-adapter-completions",
  "agentkit-compaction",
- "agentkit-context",
  "agentkit-core",
  "agentkit-http",
  "agentkit-loop",
@@ -2887,7 +2862,6 @@ dependencies = [
  "agentkit-tools-core",
  "arboard",
  "async-trait",
- "atomicwrites",
  "axum",
  "base64 0.23.1",
  "blake3",

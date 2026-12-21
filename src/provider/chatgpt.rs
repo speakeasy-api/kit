@@ -2766,7 +2766,7 @@ mod tests {
     fn selected_twelve_megapixel_jpeg_normalizes_to_native_wire_budget() {
         // Keep a high-detail region in an otherwise flat 12MP image: the valid
         // source exceeds the wire field limit but fits the managed-file limits.
-        let mut image = RgbImage::from_pixel(4000, 3000, Rgb([255, 255, 255]));
+        let mut image = RgbImage::from_raw(4000, 3000, vec![255u8; 4000 * 3000 * 3]).unwrap();
         for y in 0..800u32 {
             for x in 0..800u32 {
                 let mut value = x
