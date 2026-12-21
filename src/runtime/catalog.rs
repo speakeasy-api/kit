@@ -249,7 +249,7 @@ mod tests {
             Runtime::with_plugin_runtime(Runtime::new(path, "test-model").unwrap(), Some(plugins))
                 .unwrap();
         let mcp = path.join("mcp.json");
-        std::fs::write(&mcp, "{}").unwrap();
+        std::fs::write(&mcp, r#"{"mcpServers":{}}"#).unwrap();
         let runtime = Runtime::with_mcp_config(
             runtime,
             Some(&mcp),
@@ -271,17 +271,19 @@ mod tests {
         )
         .unwrap();
         tokio::time::advance(Duration::from_secs(61)).await;
-        tokio::time::timeout(
-            Duration::from_secs(180),
-            live.wait_for(|skills| {
-                skills
-                    .as_ref()
-                    .is_some_and(|list| list.iter().any(|s| s.name == "hello"))
-            }),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        drop(
+            tokio::time::timeout(
+                Duration::from_secs(180),
+                live.wait_for(|skills| {
+                    skills
+                        .as_ref()
+                        .is_some_and(|list| list.iter().any(|s| s.name == "hello"))
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap(),
+        );
         assert!(runtime.current_skills().await.is_err());
         assert!(
             runtime
@@ -292,7 +294,7 @@ mod tests {
                 .iter()
                 .any(|s| s.name == "hello")
         );
-        std::fs::write(&mcp, "{}").unwrap();
+        std::fs::write(&mcp, r#"{"mcpServers":{}}"#).unwrap();
         runtime.current_skills().await.unwrap();
     }
 }
