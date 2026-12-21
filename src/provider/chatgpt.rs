@@ -383,7 +383,7 @@ impl SubscriptionModelCatalog {
 }
 
 fn subscription_resilience() -> ResilienceConfig {
-    crate::request_budget::RequestBudget::current().resilience()
+    crate::request_budget::RequestBudget::current().subscription_resilience()
 }
 
 #[derive(Clone, Debug)]

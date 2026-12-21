@@ -67,11 +67,19 @@ impl RequestBudget {
     pub(crate) fn resilience(self) -> agentkit_http::ResilienceConfig {
         agentkit_http::ResilienceConfig {
             retry_budget: self.0.map(Duration::from_secs).unwrap_or(Duration::MAX),
+            // Keep standard API attempts and idle reads short enough to retry
+            // within a one-minute request budget.
+            ..agentkit_http::ResilienceConfig::default()
+        }
+    }
+
+    pub(crate) fn subscription_resilience(self) -> agentkit_http::ResilienceConfig {
+        agentkit_http::ResilienceConfig {
             attempt_timeout: Some(Duration::from_secs(600)),
             stream_idle_timeout: Some(Duration::from_secs(300)),
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
-            ..agentkit_http::ResilienceConfig::unbounded()
+            ..self.resilience()
         }
     }
 }
@@ -86,6 +94,18 @@ mod tests {
         let budget = RequestBudget::default();
         let default = budget.resilience();
         assert!(default.is_unbounded());
+        for budget in [budget, RequestBudget::try_from(60).unwrap()] {
+            let api = budget.resilience();
+            let subscription = budget.subscription_resilience();
+            assert_eq!(api.retry_budget, subscription.retry_budget);
+            assert_eq!(api.attempt_timeout, Some(Duration::from_secs(30)));
+            assert_eq!(api.stream_idle_timeout, Some(Duration::from_secs(30)));
+            assert_eq!(subscription.attempt_timeout, Some(Duration::from_secs(600)));
+            assert_eq!(
+                subscription.stream_idle_timeout,
+                Some(Duration::from_secs(300))
+            );
+        }
         assert_eq!(budget.cli_value().parse::<RequestBudget>().unwrap(), budget);
         assert_eq!(budget.seconds(), 60);
         assert!(
