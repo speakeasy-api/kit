@@ -3810,7 +3810,7 @@ const MAX_DOCK_ROWS: usize = 4;
 
 fn dock_entry_count(app: &App, narrow: bool) -> usize {
     usize::from(app.pending_fork_checkout.is_some())
-        + app.background_calls().len()
+        + app.background_call_count()
         + usize::from(dock_agents_row(app, narrow))
         + app.pending_prompts.len()
 }
@@ -3867,7 +3867,7 @@ fn draw_dock(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool) {
             entries.push((spread(left, right, width), true));
         }
     }
-    for call in app.background_calls() {
+    for call in app.background_calls_iter() {
         let focused = app.focus_call().is_some_and(|focus| focus.id == call.id);
         let mut right = vec![Span::styled(timing_label(call.elapsed()), theme::dim())];
         if focused {
@@ -4362,7 +4362,7 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
             theme::dim(),
         ));
     }
-    let background = app.background_calls().len();
+    let background = app.background_call_count();
     if background > 0 {
         left.push(Span::styled(
             format!(" · {background} background"),

@@ -62,7 +62,7 @@ impl Editor {
         let mut ranges = self.rows(width);
         let index = self.cursor_row(&ranges);
         let (start, _) = ranges[index];
-        let mut cursor = (index, self.text[start..self.cursor].width());
+        let mut cursor = (index, display_width(&self.text[start..self.cursor]));
         if cursor.1 >= width.max(1) {
             let end = self.text.len();
             ranges.push((end, end));
@@ -94,7 +94,7 @@ impl Editor {
         let ranges = self.rows(width);
         let index = self.offset_row(&ranges, offset);
         let (start, _) = ranges[index];
-        let column = prefix[start..].width();
+        let column = display_width(&prefix[start..]);
         Some(if column >= width {
             (index + 1, 0)
         } else {
@@ -143,14 +143,13 @@ impl Editor {
     /// Byte ranges of the display rows, one per wrapped or logical line.
     fn rows(&self, width: usize) -> Vec<(usize, usize)> {
         let width = width.max(1);
-        let mut ranges = Vec::new();
+        if self.text.len() <= width && self.text.bytes().all(is_printable_ascii) {
+            return vec![(0, self.text.len())];
+        }
+        let mut ranges = Vec::with_capacity(self.text.len() / width + 1);
         let mut line_start = 0;
         for line in self.text.split('\n') {
-            ranges.extend(
-                segments(line, width)
-                    .into_iter()
-                    .map(|(start, end)| (line_start + start, line_start + end)),
-            );
+            push_segments(line, width, line_start, &mut ranges);
             line_start += line.len() + 1;
         }
         ranges
@@ -432,20 +431,61 @@ impl Editor {
     }
 }
 
-/// Byte ranges of one logical line's display rows, breaking after spaces when
-/// possible and mid-word only when a word cannot fit on a row of its own.
-fn segments(line: &str, width: usize) -> Vec<(usize, usize)> {
-    let mut segments = Vec::new();
+fn is_printable_ascii(byte: u8) -> bool {
+    (0x20..=0x7e).contains(&byte)
+}
+
+fn display_width(text: &str) -> usize {
+    if text.bytes().all(is_printable_ascii) {
+        text.len()
+    } else {
+        text.width()
+    }
+}
+
+/// Appends byte ranges of one logical line's display rows (shifted by
+/// `line_start`) into `out`, breaking after spaces when possible and mid-word
+/// only when a word cannot fit on a row of its own.
+fn push_segments(line: &str, width: usize, line_start: usize, out: &mut Vec<(usize, usize)>) {
+    if line.bytes().all(is_printable_ascii) {
+        if line.len() <= width {
+            out.push((line_start, line_start + line.len()));
+            return;
+        }
+        let bytes = line.as_bytes();
+        let mut start = 0;
+        let mut used = 0;
+        let mut last_break = None;
+        for (index, &byte) in bytes.iter().enumerate() {
+            if used + 1 > width {
+                let cut = last_break.filter(|cut| *cut > start).unwrap_or(index);
+                if cut > start {
+                    out.push((line_start + start, line_start + cut));
+                    start = cut;
+                    used = index - start;
+                } else {
+                    used = 0;
+                }
+                last_break = None;
+            }
+            used += 1;
+            if byte == b' ' {
+                last_break = Some(index + 1);
+            }
+        }
+        out.push((line_start + start, line_start + line.len()));
+        return;
+    }
+
     let mut start = 0;
     let mut used = 0;
     let mut last_break = None;
     for (index, character) in line.char_indices() {
-        let mut utf8 = [0u8; 4];
-        let advance = character.encode_utf8(&mut utf8).width();
+        let advance = line[index..index + character.len_utf8()].width();
         if used + advance > width {
             let cut = last_break.filter(|cut| *cut > start).unwrap_or(index);
             if cut > start {
-                segments.push((start, cut));
+                out.push((line_start + start, line_start + cut));
                 start = cut;
                 used = line[start..index].width();
             } else {
@@ -459,8 +499,14 @@ fn segments(line: &str, width: usize) -> Vec<(usize, usize)> {
             last_break = Some(index + character.len_utf8());
         }
     }
-    segments.push((start, line.len()));
-    segments
+    out.push((line_start + start, line_start + line.len()));
+}
+
+#[cfg(test)]
+fn segments(line: &str, width: usize) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    push_segments(line, width, 0, &mut out);
+    out
 }
 
 fn is_word(character: char) -> bool {
@@ -682,5 +728,30 @@ mod tests {
             rows.iter()
                 .all(|&(start, end)| line[start..end].width() <= 2)
         );
+    }
+
+    #[test]
+    fn ascii_fast_path_wrapping_matches_multiline_and_narrow_widths() {
+        let mut ed = Editor::default();
+        ed.insert_str("  alpha   superlongtoken beta\nshort\n");
+        for width in [1, 3, 7, 12, 80] {
+            let (ranges, cursor) = ed.row_ranges_with_cursor(width);
+            assert!(!ranges.is_empty());
+            assert!(cursor.0 < ranges.len());
+            let mut joined = String::new();
+            let mut prev_end = 0;
+            for &(start, end) in &ranges {
+                assert!(start <= end);
+                assert!(end <= ed.text().len());
+                assert!(end - start <= width);
+                if start > prev_end {
+                    assert_eq!(&ed.text()[prev_end..start], "\n");
+                    joined.push('\n');
+                }
+                joined.push_str(&ed.text()[start..end]);
+                prev_end = end;
+            }
+            assert_eq!(joined, ed.text(), "mismatch at width {width}");
+        }
     }
 }
