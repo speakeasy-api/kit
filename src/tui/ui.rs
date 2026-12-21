@@ -1,6 +1,6 @@
 //! Frame drawing: header, transcript, prompt, and status.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use agent_client_protocol::v2::schema::{ToolCallStatus, ToolKind};
 use ratatui::{
@@ -30,7 +30,7 @@ use super::{
     image::{ImageRuntime, RESERVED_ROWS},
     markdown, theme,
     wrap::{
-        LinkedLine, LinkedSpan, spaces, wrap_linked_tagged, wrap_linked_tagged_measured,
+        LinkedLine, LinkedSpan, RowLinks, spaces, wrap_linked_tagged, wrap_linked_tagged_measured,
         wrap_linked_tagged_owned, wrap_linked_tagged_owned_measured,
     },
 };
@@ -1557,7 +1557,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                 }
                 row_calls.push(None);
                 row_code.push(None);
-                row_links.push(Vec::new());
+                row_links.push(RowLinks::default());
             }
             let content_start = span_start + separator_rows;
             if let Some(block) = &cache[block_index] {
@@ -1614,7 +1614,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             }
             row_calls.push(None);
             row_code.push(None);
-            row_links.push(Vec::new());
+            row_links.push(RowLinks::default());
         }
         let content_start = separator_row + 1;
         let first_row = offset.saturating_sub(content_start);
@@ -1641,12 +1641,13 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     }
     frame.render_widget(Paragraph::new(visible), inner);
     if !user_rules.is_empty() {
-        let rule = ratatui::symbols::border::ROUNDED
-            .horizontal_bottom
-            .repeat(inner.width as usize);
+        let rule = repeat_bar_symbol(
+            ratatui::symbols::border::ROUNDED.horizontal_bottom,
+            inner.width as usize,
+        );
         for row in user_rules {
             frame.render_widget(
-                Span::styled(rule.as_str(), theme::accent()),
+                Span::styled(rule.as_ref(), theme::accent()),
                 Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
             );
         }
@@ -1741,10 +1742,12 @@ fn draw_selection(
 fn repeat_bar_symbol(symbol: &str, count: usize) -> std::borrow::Cow<'static, str> {
     const HEAVY_BARS: &str = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
     const UPPER_BARS: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
+    const LIGHT_BARS: &str = "────────────────────────────────────────────────────────────────";
     let bytes = count.saturating_mul(symbol.len());
     match symbol {
         "━" if bytes <= HEAVY_BARS.len() => std::borrow::Cow::Borrowed(&HEAVY_BARS[..bytes]),
         "▔" if bytes <= UPPER_BARS.len() => std::borrow::Cow::Borrowed(&UPPER_BARS[..bytes]),
+        "─" if bytes <= LIGHT_BARS.len() => std::borrow::Cow::Borrowed(&LIGHT_BARS[..bytes]),
         _ => std::borrow::Cow::Owned(symbol.repeat(count)),
     }
 }
@@ -2261,7 +2264,7 @@ fn rewrap_lines_bytes(lines: &[TaggedTranscriptLine]) -> usize {
                         + span.span.content.len()
                         + span.url.as_ref().map_or(0, String::capacity)
                 });
-            acc + spans_bytes + tool.as_ref().map_or(0, String::capacity)
+            acc + spans_bytes + tool.as_deref().map_or(0, str::len)
         })
 }
 
@@ -2496,7 +2499,7 @@ fn user_block_rows_with_width(
     rows.push((
         Line::default(),
         (None, None, source_line),
-        Vec::new(),
+        RowLinks::default(),
         String::new(),
     ));
     (rows, max_line_width)
@@ -2638,7 +2641,7 @@ fn agent_block_rows_incremental(
                 (
                     Line::default(),
                     (None, None, None),
-                    Vec::new(),
+                    RowLinks::default(),
                     String::new(),
                 )
             }));
@@ -2743,7 +2746,7 @@ fn agent_parts_rows(
                         (
                             Line::default(),
                             (None, None, None),
-                            Vec::new(),
+                            RowLinks::default(),
                             String::new(),
                         )
                     }));
@@ -2795,7 +2798,7 @@ fn transcript_block_rows(
             rows.extend(wrap_linked_tagged(
                 &[(
                     LinkedLine::plain(Line::from(Span::styled(label, theme::faint()))),
-                    (Some(call.id.clone()), None, None),
+                    (Some(Arc::<str>::from(call.id.as_str())), None, None),
                 )],
                 width,
             ));
@@ -2857,7 +2860,7 @@ fn single_transcript_block_rows(
                 width,
                 block_index,
             ))),
-            Some(call.id.clone()),
+            Some(Arc::<str>::from(call.id.as_str())),
         ),
         Block::TurnDuration {
             background,
@@ -2953,7 +2956,7 @@ fn single_transcript_block_rows(
                         format!("   [Image: {}]", image.mime_type),
                         theme::dim(),
                     ))),
-                    (Some(call.id.clone()), None, None),
+                    (Some(Arc::<str>::from(call.id.as_str())), None, None),
                 )],
                 width,
             ));
@@ -2961,11 +2964,12 @@ fn single_transcript_block_rows(
                 continue;
             }
             let row = rows.len();
+            let call_id = Arc::<str>::from(call.id.as_str());
             rows.extend((0..RESERVED_ROWS).map(|_| {
                 (
                     Line::default(),
-                    (Some(call.id.clone()), None, None),
-                    Vec::new(),
+                    (Some(Arc::clone(&call_id)), None, None),
+                    RowLinks::default(),
                     String::new(),
                 )
             }));
@@ -8310,7 +8314,7 @@ mod tests {
         assert!(frame.contains("old row 0"), "{frame}");
         assert!(!frame.contains("visible link"), "{frame}");
         assert_eq!(app.row_links.len(), app.viewport);
-        assert!(app.row_links.iter().all(Vec::is_empty));
+        assert!(app.row_links.iter().all(|links| links.is_empty()));
     }
 
     #[test]

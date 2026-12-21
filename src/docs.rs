@@ -86,7 +86,10 @@ impl<'a> SearchIndex<'a> {
 
     pub fn search(&self, query: &str) -> Result<SearchResponse, SearchError> {
         let query = validate_query(query)?;
+        Ok(self.search_validated(query))
+    }
 
+    fn search_validated(&self, query: &str) -> SearchResponse {
         let normalized = query.to_lowercase();
         let mut terms = tokenize(query)
             .into_iter()
@@ -146,12 +149,12 @@ impl<'a> SearchIndex<'a> {
             });
         }
         let truncated = content_truncated || available > matches.len();
-        Ok(SearchResponse {
+        SearchResponse {
             query: query.to_owned(),
             version: env!("CARGO_PKG_VERSION"),
             matches,
             truncated,
-        })
+        }
     }
 }
 
@@ -167,7 +170,7 @@ fn validate_query(query: &str) -> Result<&str, SearchError> {
 }
 
 pub fn bundled_search(query: &str) -> Result<SearchResponse, SearchError> {
-    validate_query(query)?;
+    let query = validate_query(query)?;
     static INDEX: OnceLock<SearchIndex<'static>> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
         let documents = BUNDLED_DOCUMENTS
@@ -176,7 +179,7 @@ pub fn bundled_search(query: &str) -> Result<SearchResponse, SearchError> {
             .collect::<Vec<_>>();
         SearchIndex::new(&documents)
     });
-    index.search(query)
+    Ok(index.search_validated(query))
 }
 
 fn chunks<'a>(document: &Document<'a>) -> Vec<Chunk<'a>> {
@@ -485,5 +488,14 @@ mod tests {
                 assert!(truncated);
             }
         }
+    }
+
+    #[test]
+    fn bundled_search_rejects_empty_and_oversized_queries() {
+        assert_eq!(bundled_search("   "), Err(SearchError::EmptyQuery));
+        assert_eq!(
+            bundled_search(&"x".repeat(MAX_QUERY_CHARS + 1)),
+            Err(SearchError::QueryTooLong)
+        );
     }
 }
