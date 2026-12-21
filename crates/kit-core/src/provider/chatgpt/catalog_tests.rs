@@ -369,12 +369,14 @@ async fn foreground_catalog_lookup_does_not_wait_out_background_discovery() {
         .unwrap();
     // Background discovery now owns cache initialization and its request stalls.
     let _stalled = request(&listener).await;
-    let started = std::time::Instant::now();
+    tokio::time::pause();
+    let started = tokio::time::Instant::now();
     let lookup = tokio::time::timeout(MODEL_CATALOG_BACKGROUND_TIMEOUT, adapter.model_catalog())
         .await
         .expect("foreground lookup waited for background discovery");
     assert!(lookup.is_err());
     assert!(started.elapsed() < MODEL_CATALOG_AUTH_TIMEOUT * 2);
+    tokio::time::resume();
     drop(session);
 }
 

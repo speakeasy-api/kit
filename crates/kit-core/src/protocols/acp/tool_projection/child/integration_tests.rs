@@ -9,7 +9,10 @@ async fn successful_subagent_prompt_and_fork_project_before_completion_on_both_p
     for child_v2 in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
-        let mut args = vec![format!("{}/fixtures/mock-acp.py", crate::REPO_ROOT)];
+        let mut args = vec![
+            format!("{}/fixtures/mock-acp.py", crate::REPO_ROOT),
+            "--prompt-delay=0".into(),
+        ];
         if child_v2 {
             args.push("--v2".into());
         }

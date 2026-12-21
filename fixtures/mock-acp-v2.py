@@ -44,6 +44,8 @@ repeat_idle_before = option("--repeat-idle-before")
 close_release = option("--close-release")
 close_release_session = option("--close-release-session")
 fail_close_session = option("--fail-close-session")
+active_release = option("--active-release")
+rollover_step_dir = option("--rollover-step-dir")
 prompt_capability_names = set((option("--prompt-capabilities") or "image,audio").split(","))
 model_ids = ["mock/default", "mock/requested"]
 
@@ -174,9 +176,23 @@ def prompt(request):
             session_update(session_id, {"sessionUpdate": "state_update", "state": "idle", "stopReason": "refusal"})
             for index in range(12):
                 rollover_turn(session_id, f"wrong-{index}", params["prompt"])
-                time.sleep(1)
+                if rollover_step_dir is not None:
+                    with open(os.path.join(rollover_step_dir, f"sent-{index}"), "w", encoding="utf-8"):
+                        pass
+                    next_gate = os.path.join(rollover_step_dir, f"next-{index}")
+                    while not os.path.exists(next_gate):
+                        time.sleep(0.005)
+                else:
+                    time.sleep(1)
             return
-        time.sleep(6)  # A stale Idle must not expire while this foreground turn is active.
+        if active_release is not None:
+            if request_log is not None:
+                with open(request_log + ".active-before-echo", "w", encoding="utf-8"):
+                    pass
+            while not os.path.exists(active_release):
+                time.sleep(0.005)
+        else:
+            time.sleep(6)  # A stale Idle must not expire while this foreground turn is active.
         session_update(session_id, {"sessionUpdate": "user_message", "messageId": message_id,
                                     "content": params["prompt"]})
         session_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "active-answer",
@@ -235,7 +251,14 @@ def prompt(request):
         whole = text == "MOCK_LONG_WHOLE_THOUGHT_NO_RUNNING"
         session_update(session_id, {"sessionUpdate": "agent_thought" if whole else "agent_thought_chunk",
                                     "messageId": "thought-1", "content": [thought] if whole else thought})
-        time.sleep(6)  # The real Idle arrives after Kit's ambiguity window.
+        if active_release is not None:
+            if request_log is not None:
+                with open(request_log + ".thought-sent", "w", encoding="utf-8"):
+                    pass
+            while not os.path.exists(active_release):
+                time.sleep(0.005)
+        else:
+            time.sleep(6)  # The real Idle arrives after Kit's ambiguity window.
         text = "streaming"
     answer_patches = {"MOCK_ANSWER_PATCH_OMITTED": {},
                       "MOCK_ANSWER_PATCH_NULL": {"content": None},
@@ -273,6 +296,9 @@ def prompt(request):
                                         "content": [{**empty_extension, "_meta": {"hint": "ignored"}}]})
         if delayed_receipt:
             respond(request["id"], {"messageId": message_id})
+        if request_log is not None:
+            with open(request_log + ".answerless-idle", "w", encoding="utf-8"):
+                pass
         return
     if text == "MOCK_CAPTURE_IMAGE_ECHOES":
         for _ in range(5):
