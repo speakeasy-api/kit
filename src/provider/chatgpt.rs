@@ -2766,17 +2766,21 @@ mod tests {
     fn selected_twelve_megapixel_jpeg_normalizes_to_native_wire_budget() {
         // Keep a high-detail region in an otherwise flat 12MP image: the valid
         // source exceeds the wire field limit but fits the managed-file limits.
-        let image = RgbImage::from_fn(4000, 3000, |x, y| {
-            if x >= 800 || y >= 800 {
-                return Rgb([255, 255, 255]);
+        let mut image = RgbImage::from_pixel(4000, 3000, Rgb([255, 255, 255]));
+        for y in 0..800u32 {
+            for x in 0..800u32 {
+                let mut value = x
+                    .wrapping_mul(747_796_405)
+                    .wrapping_add(y.wrapping_mul(2_891_336_453));
+                value = (value ^ (value >> 16)).wrapping_mul(2_246_822_519);
+                value ^= value >> 13;
+                image.put_pixel(
+                    x,
+                    y,
+                    Rgb([value as u8, (value >> 8) as u8, (value >> 16) as u8]),
+                );
             }
-            let mut value = x
-                .wrapping_mul(747_796_405)
-                .wrapping_add(y.wrapping_mul(2_891_336_453));
-            value = (value ^ (value >> 16)).wrapping_mul(2_246_822_519);
-            value ^= value >> 13;
-            Rgb([value as u8, (value >> 8) as u8, (value >> 16) as u8])
-        });
+        }
         let mut jpeg = Vec::new();
         image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 100)
             .encode_image(&DynamicImage::ImageRgb8(image))

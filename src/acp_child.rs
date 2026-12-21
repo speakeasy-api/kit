@@ -5553,103 +5553,108 @@ for line in sys.stdin:
         .expect("cancellation must target the in-flight request");
     }
 
-    #[tokio::test]
-    async fn cancelled_or_timed_out_fork_retains_serialization_until_remote_settlement() {
-        for cancel in [true, false] {
-            let root = tempfile::tempdir().unwrap();
-            let release = root.path().join("release-fork");
-            let log = root.path().join("requests.jsonl");
-            let close_release = root.path().join("release-close");
-            let mut profiles = BTreeMap::new();
-            profiles.insert(
-                "mock".into(),
-                AcpHarnessProfile {
-                    command: "python3".into(),
-                    args: vec![
-                        format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
-                        format!("--fork-release={}", release.display()),
-                        format!("--request-log={}", log.display()),
-                        format!("--close-release={}", close_release.display()),
-                        "--close-release-session=base".into(),
-                    ],
-                    permissions: AcpPermissionPolicy::Deny,
-                },
-            );
-            let config = ChildConfig {
-                additional_directories: Vec::new(),
-                root: root.path().to_path_buf(),
-                model: "unused".into(),
-                provider: Default::default(),
-                reasoning_effort: None,
-                openrouter_api_key: None,
-                configured_mcp_config: None,
-                configured_mcp_config_inherited: false,
-                legacy_mcp_config: false,
-                mcp_config: None,
-                credential_storage: Default::default(),
-                telemetry: Default::default(),
-                harnesses: AcpHarnesses::new(profiles).unwrap(),
-                default_harness: "acp.mock".into(),
-                parent_id: None,
-                parent_name: None,
-                tree_slots: None,
-                inspection_only: false,
-                prompt_cache_key: None,
-                ahp_parent_event: None,
-            };
-            let base = ChildSession::start(
-                config,
-                "acp.mock".into(),
-                None,
-                None,
-                1,
-                TurnCancellation::default(),
-            )
+    async fn assert_fork_retains_serialization_until_remote_settlement(cancel: bool) {
+        let root = tempfile::tempdir().unwrap();
+        let release = root.path().join("release-fork");
+        let log = root.path().join("requests.jsonl");
+        let close_release = root.path().join("release-close");
+        let mut profiles = BTreeMap::new();
+        profiles.insert(
+            "mock".into(),
+            AcpHarnessProfile {
+                command: "python3".into(),
+                args: vec![
+                    format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
+                    format!("--fork-release={}", release.display()),
+                    format!("--request-log={}", log.display()),
+                    format!("--close-release={}", close_release.display()),
+                    "--close-release-session=base".into(),
+                ],
+                permissions: AcpPermissionPolicy::Deny,
+            },
+        );
+        let config = ChildConfig {
+            additional_directories: Vec::new(),
+            root: root.path().to_path_buf(),
+            model: "unused".into(),
+            provider: Default::default(),
+            reasoning_effort: None,
+            openrouter_api_key: None,
+            configured_mcp_config: None,
+            configured_mcp_config_inherited: false,
+            legacy_mcp_config: false,
+            mcp_config: None,
+            credential_storage: Default::default(),
+            telemetry: Default::default(),
+            harnesses: AcpHarnesses::new(profiles).unwrap(),
+            default_harness: "acp.mock".into(),
+            parent_id: None,
+            parent_name: None,
+            tree_slots: None,
+            inspection_only: false,
+            prompt_cache_key: None,
+            ahp_parent_event: None,
+        };
+        let base = ChildSession::start(
+            config,
+            "acp.mock".into(),
+            None,
+            None,
+            1,
+            TurnCancellation::default(),
+        )
+        .await
+        .unwrap();
+        let controller = agentkit_core::CancellationController::new();
+        let cancellation = controller.handle().checkpoint();
+        let child = base.clone();
+        let fork = tokio::spawn(async move { child.fork(None, None, &cancellation).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        if cancel {
+            controller.interrupt();
+        }
+        let outcome = tokio::time::timeout(HANDSHAKE + Duration::from_secs(5), fork)
             .await
+            .unwrap()
             .unwrap();
-            let controller = agentkit_core::CancellationController::new();
-            let cancellation = controller.handle().checkpoint();
-            let child = base.clone();
-            let fork = tokio::spawn(async move { child.fork(None, None, &cancellation).await });
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if cancel {
-                controller.interrupt();
-            }
-            let outcome = tokio::time::timeout(HANDSHAKE + Duration::from_secs(5), fork)
+        if cancel {
+            assert!(matches!(outcome, Err(ChildError::Cancelled)));
+        } else {
+            assert!(matches!(outcome, Err(ChildError::Failed(_))));
+        }
+        assert_request_cancelled(&log, "session/fork").await;
+        assert!(base.serial.try_lock().is_err());
+        let mut next = Box::pin(base.prompt(
+            "s-test".into(),
+            "source survives cancellation".into(),
+            TurnCancellation::default(),
+        ));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(20), &mut next)
+                .await
+                .is_err()
+        );
+        std::fs::write(release, b"ready").unwrap();
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), next)
                 .await
                 .unwrap()
-                .unwrap();
-            if cancel {
-                assert!(matches!(outcome, Err(ChildError::Cancelled)));
-            } else {
-                assert!(matches!(outcome, Err(ChildError::Failed(_))));
-            }
-            assert_request_cancelled(&log, "session/fork").await;
-            assert!(base.serial.try_lock().is_err());
-            let mut next = Box::pin(base.prompt(
-                "s-test".into(),
-                "source survives cancellation".into(),
-                TurnCancellation::default(),
-            ));
-            assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut next)
-                    .await
-                    .is_err()
-            );
-            std::fs::write(release, b"ready").unwrap();
-            assert_eq!(
-                tokio::time::timeout(Duration::from_secs(5), next)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .text,
-                "source survives cancellation"
-            );
-            assert!(base.close().await.is_err());
-            assert_request_cancelled(&log, "session/close").await;
-            std::fs::write(close_release, b"ready").unwrap();
-            base.close().await.unwrap();
-        }
+                .unwrap()
+                .text,
+            "source survives cancellation"
+        );
+        assert!(base.close().await.is_err());
+        assert_request_cancelled(&log, "session/close").await;
+        std::fs::write(close_release, b"ready").unwrap();
+        base.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_timed_out_fork_retains_serialization_until_remote_settlement() {
+        tokio::join!(
+            assert_fork_retains_serialization_until_remote_settlement(true),
+            assert_fork_retains_serialization_until_remote_settlement(false),
+        );
     }
 
     fn config_options_fixture() -> Vec<SessionConfigOption> {

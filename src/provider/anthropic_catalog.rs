@@ -164,37 +164,44 @@ async fn fetch(url: &str, key: &str) -> Result<Vec<Model>, String> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::{
-        io::{Read, Write},
-        net::TcpListener,
-    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
 
-    fn server(responses: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
+    async fn server(
+        responses: Vec<(u16, String)>,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/v1/models", listener.local_addr().unwrap());
-        let handle = std::thread::spawn(move || {
-            responses.into_iter().map(|(status, body)| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            let (mut stream, _) = loop {
-                match listener.accept() {
-                    Ok(connection) => break connection,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock && std::time::Instant::now() < deadline => std::thread::sleep(Duration::from_millis(5)),
-                    Err(error) => panic!("fixture accept failed: {error}"),
+        let handle = tokio::spawn(async move {
+            let mut requests = Vec::with_capacity(responses.len());
+            for (status, body) in responses {
+                let (mut stream, _) =
+                    tokio::time::timeout(Duration::from_secs(10), listener.accept())
+                        .await
+                        .expect("fixture accept timed out")
+                        .unwrap();
+                let mut request = Vec::new();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = stream.read(&mut buf).await.unwrap();
+                        assert!(n > 0);
+                        request.extend_from_slice(&buf[..n]);
+                    }
+                })
+                .await
+                .expect("fixture read timed out");
+                let header = format!(
+                    "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/leak\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                if stream.write_all(header.as_bytes()).await.is_ok() {
+                    // An over-limit client may close before reading the body.
+                    let _ = stream.write_all(body.as_bytes()).await;
                 }
-            };
-            stream.set_nonblocking(false).unwrap();
-            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-            stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
-            let mut request = Vec::new();
-            while !request.ends_with(b"\r\n\r\n") {
-                let mut byte = [0];
-                stream.read_exact(&mut byte).unwrap();
-                request.push(byte[0]);
+                requests.push(String::from_utf8(request).unwrap());
             }
-            write!(stream, "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/leak\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
-            String::from_utf8(request).unwrap()
-        }).collect()
+            requests
         });
         (url, handle)
     }
@@ -206,13 +213,14 @@ mod tests {
             json!({"id":"canonical-id", "max_input_tokens":77777,
             "max_tokens":8192,"capabilities":{"thinking":{"supported":true}}})
             .to_string(),
-        )]);
+        )])
+        .await;
         let model = retrieve(&url, "alias-key", "alias/with?#space name")
             .await
             .unwrap();
         assert_eq!(model.id, "canonical-id");
         assert_eq!(model.context_window(), Some(77777));
-        let requests = handle.join().unwrap();
+        let requests = handle.await.unwrap();
         assert!(requests[0].starts_with("GET /v1/models/alias%2Fwith%3F%23space%20name HTTP/1.1"));
         assert!(requests[0].contains("x-api-key: alias-key"));
         assert!(requests[0].contains("anthropic-version: 2023-06-01"));
@@ -227,9 +235,9 @@ mod tests {
             (500, "{}".to_owned(), false),
             (200, json!({"id":"canonical-id"}).to_string(), false),
         ] {
-            let (url, handle) = server(vec![(status, body)]);
+            let (url, handle) = server(vec![(status, body)]).await;
             assert_eq!(confirmed_missing(&url, "test", "alias").await, missing);
-            let _ = handle.join();
+            let _ = handle.await;
         }
     }
 
@@ -241,9 +249,9 @@ mod tests {
             (200, "invalid".to_owned()),
             (200, " ".repeat(MAX_BYTES + 1)),
         ] {
-            let (url, handle) = server(vec![(status, body)]);
+            let (url, handle) = server(vec![(status, body)]).await;
             assert!(retrieve(&url, "test", "alias").await.is_err());
-            let _ = handle.join();
+            let _ = handle.await;
         }
     }
 
@@ -254,7 +262,8 @@ mod tests {
                 "capabilities":{"thinking":{"supported":true,"types":{"enabled":{"supported":true}}}},"future_field":true}],
                 "has_more":true,"last_id":"cursor /+"}).to_string()),
             (200, json!({"data":[{"id":"custom-second","max_input_tokens":null,"max_tokens":null}],"has_more":false,"last_id":null}).to_string()),
-        ]);
+        ])
+        .await;
         let models = discover(&url, "secret-one").await.unwrap();
         assert_eq!(models.len(), 2);
         assert_eq!(models[0].context_window(), Some(77777));
@@ -262,7 +271,7 @@ mod tests {
         assert!(models[0].supports("/thinking/types/enabled/supported"));
         assert!(!models[1].supports("/thinking/supported"));
         assert_eq!(models[1].context_window(), None);
-        let requests = handle.join().unwrap();
+        let requests = handle.await.unwrap();
         for request in &requests {
             let request = request.to_ascii_lowercase();
             assert!(request.contains("x-api-key: secret-one\r\n"));
@@ -289,29 +298,29 @@ mod tests {
                     .to_string(),
             ),
         ] {
-            let (url, handle) = server(vec![(status, body)]);
+            let (url, handle) = server(vec![(status, body)]).await;
             assert!(discover(&url, "test").await.is_err());
             // An over-limit response can close while the fixture is still writing.
-            let _ = handle.join();
+            let _ = handle.await;
         }
         let body = json!({"data":[],"has_more":true,"last_id":"same"}).to_string();
-        let (url, handle) = server(vec![(200, body.clone()), (200, body)]);
+        let (url, handle) = server(vec![(200, body.clone()), (200, body)]).await;
         assert!(
             discover(&url, "test")
                 .await
                 .unwrap_err()
                 .contains("repeated")
         );
-        handle.join().unwrap();
+        handle.await.unwrap();
     }
 
     #[tokio::test]
     async fn discovery_is_not_cached_across_credentials() {
         let body = json!({"data":[],"has_more":false}).to_string();
-        let (url, handle) = server(vec![(200, body.clone()), (200, body)]);
+        let (url, handle) = server(vec![(200, body.clone()), (200, body)]).await;
         discover(&url, "key-one").await.unwrap();
         discover(&url, "key-two").await.unwrap();
-        let requests = handle.join().unwrap();
+        let requests = handle.await.unwrap();
         assert!(requests[0].contains("key-one"));
         assert!(requests[1].contains("key-two"));
     }

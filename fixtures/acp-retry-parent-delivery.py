@@ -5,6 +5,7 @@ This verifies delivery, not provider retry accounting or retry rate limiting.
 The child cannot finish until its scheduled notice reaches the parent's client.
 """
 import collections
+import concurrent.futures
 import http.server
 import json
 import os
@@ -169,9 +170,18 @@ def run(version, background, notice_support=True):
                 server.shutdown()
 
 
-for protocol in (1, 2):
-    for detached in (False, True):
-        run(protocol, detached)
-
-for detached in (False, True):
-    run(1, detached, notice_support=False)
+cases = [
+    (protocol, detached, True)
+    for protocol in (1, 2)
+    for detached in (False, True)
+] + [
+    (1, detached, False)
+    for detached in (False, True)
+]
+with concurrent.futures.ThreadPoolExecutor(max_workers=len(cases)) as pool:
+    futures = [
+        pool.submit(run, protocol, detached, notice_support)
+        for protocol, detached, notice_support in cases
+    ]
+    for future in futures:
+        future.result()
