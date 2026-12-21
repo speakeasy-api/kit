@@ -5431,19 +5431,35 @@ fn user_message_of(blocks: Vec<ContentBlock>) -> (String, Vec<UserImage>) {
 fn message_of(content: ContentBlock) -> Option<String> {
     match content {
         ContentBlock::Text(text) => Some(text.text),
+        other => message_ref(&other).map(std::borrow::Cow::into_owned),
+    }
+}
+
+fn message_ref(content: &ContentBlock) -> Option<std::borrow::Cow<'_, str>> {
+    match content {
+        ContentBlock::Text(text) => Some(std::borrow::Cow::Borrowed(&text.text)),
         ContentBlock::Image(image) => Some(
             image
                 .uri
+                .as_deref()
                 .filter(|uri| safe_media_uri(uri))
-                .map_or_else(|| "[Image]".to_string(), |uri| format!("[Image]({uri})")),
+                .map_or(std::borrow::Cow::Borrowed("[Image]"), |uri| {
+                    std::borrow::Cow::Owned(format!("[Image]({uri})"))
+                }),
         ),
-        ContentBlock::Audio(_) => Some("[Audio]".into()),
-        ContentBlock::ResourceLink(link) => {
-            safe_media_uri(link.uri.as_ref()).then(|| format!("[{}]({})", link.name, link.uri))
-        }
-        ContentBlock::Resource(_) => Some("[Media resource]".into()),
+        ContentBlock::Audio(_) => Some(std::borrow::Cow::Borrowed("[Audio]")),
+        ContentBlock::ResourceLink(link) => safe_media_uri(link.uri.as_ref())
+            .then(|| std::borrow::Cow::Owned(format!("[{}]({})", link.name, link.uri))),
+        ContentBlock::Resource(_) => Some(std::borrow::Cow::Borrowed("[Media resource]")),
         _ => None,
     }
+}
+
+fn looks_like_json_value(text: &str) -> bool {
+    matches!(
+        text.trim_ascii_start().as_bytes().first().copied(),
+        Some(b'{' | b'[' | b'"' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
+    )
 }
 
 fn safe_media_uri(uri: &str) -> bool {
@@ -5519,7 +5535,9 @@ fn raw_output_without_media(output: &Value, depth: usize) -> Value {
                 .collect(),
         ),
         Value::String(text) => {
-            if let Ok(value) = serde_json::from_str::<Value>(text) {
+            if looks_like_json_value(text)
+                && let Ok(value) = serde_json::from_str::<Value>(text)
+            {
                 raw_output_without_media(&value, depth + 1)
             } else {
                 Value::String(redact_image_data_urls(text))
@@ -5534,6 +5552,9 @@ fn raw_output_without_media(output: &Value, depth: usize) -> Value {
 // must survive redaction. No payload decoding or network access is needed.
 fn redact_image_data_urls(text: &str) -> String {
     const PREFIX: &str = "data:image/";
+    if !text.contains(PREFIX) {
+        return text.to_owned();
+    }
     let mut result = String::new();
     let mut copied = 0;
     for (start, _) in text.match_indices(PREFIX) {
@@ -5610,10 +5631,14 @@ fn tool_images_of(content: &[ToolCallContent]) -> Vec<UserImage> {
 fn output_of(content: Option<&[ToolCallContent]>) -> Vec<String> {
     let mut output = Vec::new();
     for entry in content.unwrap_or_default() {
+        let remaining = MAX_OUTPUT_LINES.saturating_sub(output.len());
+        if remaining == 0 {
+            break;
+        }
         match entry {
             ToolCallContent::Content(content) => {
-                if let Some(text) = message_of(content.content.clone()) {
-                    output.extend(readable(&text));
+                if let Some(text) = message_ref(&content.content) {
+                    push_readable_lines(&mut output, &text, remaining);
                 }
             }
             ToolCallContent::Diff(diff) => output.push(format!(
@@ -5625,11 +5650,7 @@ fn output_of(content: Option<&[ToolCallContent]>) -> Vec<String> {
             )),
             _ => {}
         }
-        if output.len() >= MAX_OUTPUT_LINES {
-            break;
-        }
     }
-    output.truncate(MAX_OUTPUT_LINES);
     output
 }
 
@@ -5639,15 +5660,31 @@ fn output_of(content: Option<&[ToolCallContent]>) -> Vec<String> {
 /// — otherwise the card shows one endless line full of `\n` escapes — and an
 /// object or array is pretty-printed.
 fn readable(text: &str) -> Vec<String> {
-    let rendered = match serde_json::from_str::<Value>(text) {
-        Ok(Value::String(inner)) => inner,
-        Ok(value) => serde_json::to_string_pretty(&value).unwrap_or_else(|_| text.to_string()),
-        Err(_) => text.to_string(),
+    let mut lines = Vec::new();
+    push_readable_lines(&mut lines, text, usize::MAX);
+    lines
+}
+
+fn push_readable_lines(output: &mut Vec<String>, text: &str, max_lines: usize) {
+    let rendered = if looks_like_json_value(text) {
+        match serde_json::from_str::<Value>(text) {
+            Ok(Value::String(inner)) => std::borrow::Cow::Owned(inner),
+            Ok(value) => match serde_json::to_string_pretty(&value) {
+                Ok(pretty) => std::borrow::Cow::Owned(pretty),
+                Err(_) => std::borrow::Cow::Borrowed(text),
+            },
+            Err(_) => std::borrow::Cow::Borrowed(text),
+        }
+    } else {
+        std::borrow::Cow::Borrowed(text)
     };
-    rendered
-        .lines()
-        .map(|line| line.replace('\t', "    "))
-        .collect()
+    output.extend(rendered.lines().take(max_lines).map(|line| {
+        if line.as_bytes().contains(&b'\t') {
+            line.replace('\t', "    ")
+        } else {
+            line.to_owned()
+        }
+    }));
 }
 
 #[cfg(test)]
@@ -10745,5 +10782,49 @@ mod scheduler_event_tests {
         assert_eq!(replayed_text, inline_prompt.text);
         assert_eq!(replayed_images.len(), 1);
         assert_eq!(replayed_images[0].line, 0);
+    }
+
+    #[test]
+    fn output_of_handles_plain_tabs_json_unwrapping_and_line_cap() {
+        let content = vec![
+            wire::ToolCallContent::Content(Box::new(wire::Content::new(ContentBlock::Text(
+                wire::TextContent::new("plain\tline\nsecond"),
+            )))),
+            wire::ToolCallContent::Content(Box::new(wire::Content::new(ContentBlock::Text(
+                wire::TextContent::new("  \"unwrapped\\njson\""),
+            )))),
+            wire::ToolCallContent::Content(Box::new(wire::Content::new(ContentBlock::Text(
+                wire::TextContent::new(r#"{"ok":true}"#),
+            )))),
+        ];
+        assert_eq!(
+            output_of(Some(&content)),
+            vec![
+                "plain    line",
+                "second",
+                "unwrapped",
+                "json",
+                "{",
+                "  \"ok\": true",
+                "}",
+            ]
+        );
+
+        let oversized = vec![wire::ToolCallContent::Content(Box::new(
+            wire::Content::new(ContentBlock::Text(wire::TextContent::new(
+                "row\n".repeat(MAX_OUTPUT_LINES + 50),
+            ))),
+        ))];
+        assert_eq!(output_of(Some(&oversized)).len(), MAX_OUTPUT_LINES);
+
+        let raw = serde_json::json!({
+            "msg": "see data:image/png;base64,AAAA ok",
+            "nested": "{\"flag\":true}",
+            "plain": "no-json-here"
+        });
+        let lines = raw_output_lines(&raw).join("\n");
+        assert!(lines.contains("see [Image] ok"), "{lines}");
+        assert!(lines.contains("\"flag\": true"), "{lines}");
+        assert!(lines.contains("no-json-here"), "{lines}");
     }
 }

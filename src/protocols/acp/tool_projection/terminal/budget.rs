@@ -38,15 +38,18 @@ impl Default for Budget {
 
 impl Budget {
     pub(in super::super) fn admit(&mut self, update: &mut Update, state: &mut State) -> bool {
-        let Some(patch) = update.patch.as_mut().and_then(Value::as_object_mut) else {
+        let Some(patch_arc) = update.patch.as_mut() else {
             return true;
         };
-        match patch.get("sessionUpdate").and_then(Value::as_str) {
+        let Some(patch_ref) = patch_arc.as_object() else {
+            return true;
+        };
+        match patch_ref.get("sessionUpdate").and_then(Value::as_str) {
             Some("terminal_output_chunk") => {
                 if state.incomplete {
                     return false;
                 }
-                let bytes = patch
+                let bytes = patch_ref
                     .get("data")
                     .and_then(Value::as_str)
                     .map_or(0, str::len);
@@ -57,6 +60,9 @@ impl Budget {
                     state.incomplete = true;
                     // Replace the first omitted chunk with one small, explicit
                     // notice; suppress the rest without dropping the exit.
+                    let Some(patch) = std::sync::Arc::make_mut(patch_arc).as_object_mut() else {
+                        return true;
+                    };
                     *patch = Map::from_iter([
                         ("sessionUpdate".into(), Value::from("terminal_update")),
                         (
@@ -74,6 +80,9 @@ impl Budget {
                 }
             }
             Some("terminal_update") => {
+                let Some(patch) = std::sync::Arc::make_mut(patch_arc).as_object_mut() else {
+                    return true;
+                };
                 // Child terminals can carry replacement output snapshots, not
                 // just chunks. Charge those against the same lifetime budget.
                 if let Some(bytes) = patch

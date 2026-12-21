@@ -720,7 +720,11 @@ fn trim_and_emit(
     } else {
         Vec::new()
     };
-    let row = Line::from(std::mem::take(spans));
+    let mut row_spans = std::mem::take(spans);
+    if row_spans.capacity() > row_spans.len().saturating_mul(2).max(4) {
+        row_spans.shrink_to_fit();
+    }
+    let row = Line::from(row_spans);
     *emitted_rows += 1;
     emit(row, hits, separator);
     trailing
@@ -843,20 +847,14 @@ fn leading_whitespace_width_iter<'a>(texts: impl Iterator<Item = &'a str>) -> us
 /// Continuation indent: the line's own leading whitespace, plus the width of a
 /// leading gutter span such as `› ` or `✓ ` so wrapped text stays aligned.
 fn hanging_indent_line(line: &LinkedLine) -> usize {
-    let (leading, first, content_indent) = match &line.spans {
+    let (leading, first) = match &line.spans {
         LineSpans::Plain(spans) => (
             leading_whitespace_width_iter(spans.iter().map(|s| s.content.as_ref())),
             spans.first().map(|s| s.content.as_ref()),
-            spans.get(1..).map_or(0, |rest| {
-                leading_whitespace_width_iter(rest.iter().map(|s| s.content.as_ref()))
-            }),
         ),
         LineSpans::Linked(spans) => (
             leading_whitespace_width_iter(spans.iter().map(|s| s.span.content.as_ref())),
             spans.first().map(|s| s.span.content.as_ref()),
-            spans.get(1..).map_or(0, |rest| {
-                leading_whitespace_width_iter(rest.iter().map(|s| s.span.content.as_ref()))
-            }),
         ),
     };
     let gutter_text = match line.leading_gutter {
@@ -871,7 +869,14 @@ fn hanging_indent_line(line: &LinkedLine) -> usize {
     let extra = if gutter_text.trim().is_empty() {
         0
     } else {
-        content_indent
+        match &line.spans {
+            LineSpans::Plain(spans) => spans.get(1..).map_or(0, |rest| {
+                leading_whitespace_width_iter(rest.iter().map(|s| s.content.as_ref()))
+            }),
+            LineSpans::Linked(spans) => spans.get(1..).map_or(0, |rest| {
+                leading_whitespace_width_iter(rest.iter().map(|s| s.span.content.as_ref()))
+            }),
+        }
     };
     leading.max(gutter + extra)
 }

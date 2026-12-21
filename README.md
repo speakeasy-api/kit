@@ -408,7 +408,19 @@ Click a code block to copy its contents. Use `^y` to copy the last response as M
 
 Any ACP-compatible client can use Kit. Use `kit acp` for stdio. Use `kit serve --remote-acp` for HTTP/SSE or WebSocket connections at `/acp`. V2-only clients can use `/acp/v2`. Kit also supports A2A v1 on the same listener. Kit can call other A2A agents with `a2a({ url, prompt })`. See [Getting started and configuration](docs/user/getting-started-and-configuration.md#acp-and-a2a-server-commands).
 
-<!-- PLACEHOLDER: screenshot docs/media/acp-editor.png — Kit running as an external agent inside an ACP-capable editor (e.g. Zed: add {"agent_servers": {"Kit": {"command": "kit", "args": ["acp", "--root", "."]}}} to settings.json). Show a prompt with a compose tool card rendered by the editor. -->
+#### Run Kit in Paseo
+
+Install Kit on the machine running the Paseo daemon. Run the following steps as the daemon user:
+
+1. If Kit isn’t configured yet, run `kit init`.
+2. If you’re not signed in, run `kit auth login openai` or use another provider from [Quick start](#quick-start).
+3. Install [Kit for Paseo](https://paseo.sh/plugins/speakeasy-api/kit-paseo) from the marketplace:
+
+```sh
+paseo plugin add speakeasy-api/kit-paseo
+```
+
+Select **Kit** in a new Paseo conversation. You can answer `ask_user` questions directly in chat. [Watch the demo and check setup](https://kitagent.dev/integrations/paseo/).
 
 ## Configuration
 

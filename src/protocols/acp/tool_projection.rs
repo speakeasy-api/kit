@@ -40,15 +40,13 @@ const MAX_PATH: usize = 4096;
 pub(crate) struct Update {
     session: String,
     call: String,
-    start: Option<Value>,
-    patch: Option<Value>,
+    start: Option<Arc<Value>>,
+    patch: Option<Arc<Value>>,
     ok: bool,
 }
 
 fn subscribers(session: &str) -> usize {
-    routes()
-        .senders(session)
-        .map_or(0, |(v1, v2)| v1.receiver_count() + v2.receiver_count())
+    routes().subscriber_count(session)
 }
 
 // Registration counts are changed only under the registry lock. Publication
@@ -94,6 +92,18 @@ impl Routes {
         self.lock()
             .get(session)
             .map(|route| (route.buses.v1.clone(), route.buses.v2.clone()))
+    }
+
+    fn subscriber_count(&self, session: &str) -> usize {
+        self.lock().get(session).map_or(0, |route| {
+            route.buses.v1.receiver_count() + route.buses.v2.receiver_count()
+        })
+    }
+
+    fn v2_subscriber_count(&self, session: &str) -> usize {
+        self.lock()
+            .get(session)
+            .map_or(0, |route| route.buses.v2.receiver_count())
     }
 }
 
@@ -150,10 +160,16 @@ impl Buses {
 
 fn publish(update: Update) {
     if let Some((v1, v2)) = routes().senders(&update.session) {
-        if !update.v2_only() {
+        let send_v1 = !update.v2_only() && v1.receiver_count() > 0;
+        let send_v2 = v2.receiver_count() > 0;
+        if send_v1 && send_v2 {
             let _ = v1.send(update.clone());
+            let _ = v2.send(update);
+        } else if send_v1 {
+            let _ = v1.send(update);
+        } else if send_v2 {
+            let _ = v2.send(update);
         }
-        let _ = v2.send(update);
     }
 }
 
@@ -215,18 +231,23 @@ impl Invocation {
                 start.insert("locations".into(), locations);
             }
         }
-        let update = Update {
-            session: request.session_id.0.clone(),
-            call: request.call_id.0.clone(),
-            start: Some(Value::Object(start)),
+        let session = request.session_id.0.clone();
+        let call = request.call_id.0.clone();
+        let terminal = Update {
+            session: session.clone(),
+            call: call.clone(),
+            start: None,
             patch: None,
             ok: false,
         };
-        publish(update.clone());
-        Some(Self(Update {
-            start: None,
-            ..update
-        }))
+        publish(Update {
+            session,
+            call,
+            start: Some(Arc::new(Value::Object(start))),
+            patch: None,
+            ok: false,
+        });
+        Some(Self(terminal))
     }
 
     pub(crate) fn finish(mut self, ok: bool) {
@@ -236,7 +257,13 @@ impl Invocation {
 
 impl Drop for Invocation {
     fn drop(&mut self) {
-        publish(self.0.clone());
+        publish(Update {
+            session: std::mem::take(&mut self.0.session),
+            call: std::mem::take(&mut self.0.call),
+            start: self.0.start.take(),
+            patch: self.0.patch.take(),
+            ok: self.0.ok,
+        });
     }
 }
 
@@ -256,10 +283,10 @@ pub(crate) fn location(request: &ToolRequest, path: &Path, line: u32) {
         session: request.session_id.0.clone(),
         call: request.call_id.0.clone(),
         start: None,
-        patch: Some(Value::Object(Map::from_iter([
+        patch: Some(Arc::new(Value::Object(Map::from_iter([
             ("toolCallId".into(), Value::from(request.call_id.0.clone())),
             ("locations".into(), locations),
-        ]))),
+        ])))),
         ok: false,
     });
 }
@@ -313,10 +340,10 @@ pub(crate) fn diff(request: &ToolRequest, path: &Path, old: Option<&str>, new: O
         session: request.session_id.0.clone(),
         call: request.call_id.0.clone(),
         start: None,
-        patch: Some(Value::Object(Map::from_iter([
+        patch: Some(Arc::new(Value::Object(Map::from_iter([
             ("toolCallId".into(), Value::from(request.call_id.0.clone())),
             ("content".into(), Value::Array(vec![content])),
-        ]))),
+        ])))),
         ok: false,
     });
 }
@@ -365,19 +392,31 @@ fn location_value(path: &Path, line: Option<u32>) -> Option<Value> {
 }
 
 impl Update {
+    #[cfg(test)]
     fn value(&self) -> Value {
         self.start
-            .clone()
-            .or_else(|| self.patch.clone())
-            .unwrap_or_else(|| {
-                Value::Object(Map::from_iter([
-                    ("toolCallId".into(), Value::from(self.call.clone())),
-                    (
-                        "status".into(),
-                        Value::from(if self.ok { "completed" } else { "failed" }),
-                    ),
-                ]))
-            })
+            .as_deref()
+            .or(self.patch.as_deref())
+            .cloned()
+            .unwrap_or_else(|| self.terminal_value())
+    }
+
+    fn terminal_value(&self) -> Value {
+        Value::Object(Map::from_iter([
+            ("toolCallId".into(), Value::from(self.call.clone())),
+            (
+                "status".into(),
+                Value::from(if self.ok { "completed" } else { "failed" }),
+            ),
+        ]))
+    }
+
+    fn deserialize_payload<T: serde::de::DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
+        if let Some(value) = self.start.as_deref().or(self.patch.as_deref()) {
+            T::deserialize(value)
+        } else {
+            serde_json::from_value(self.terminal_value())
+        }
     }
 
     pub(crate) fn v2_only(&self) -> bool {
@@ -388,17 +427,19 @@ impl Update {
 
     pub(crate) fn v1(&self) -> Result<agentkit_acp::SessionUpdate, serde_json::Error> {
         if self.start.is_some() {
-            serde_json::from_value(self.value()).map(agentkit_acp::SessionUpdate::ToolCall)
+            self.deserialize_payload()
+                .map(agentkit_acp::SessionUpdate::ToolCall)
         } else {
-            serde_json::from_value(self.value()).map(agentkit_acp::SessionUpdate::ToolCallUpdate)
+            self.deserialize_payload()
+                .map(agentkit_acp::SessionUpdate::ToolCallUpdate)
         }
     }
 
     pub(crate) fn v2(&self) -> Result<agentkit_acp::v2::wire::SessionUpdate, serde_json::Error> {
         if self.v2_only() {
-            serde_json::from_value(self.value())
+            self.deserialize_payload()
         } else {
-            serde_json::from_value(self.value())
+            self.deserialize_payload()
                 .map(agentkit_acp::v2::wire::SessionUpdate::ToolCallUpdate)
         }
     }
@@ -630,7 +671,7 @@ fn forward_event(
                         session: session.into(),
                         call: call.clone(),
                         start: None,
-                        patch: Some(Value::Object(patch)),
+                        patch: Some(Arc::new(Value::Object(patch))),
                         ok: false,
                     }) {
                         return Err(delivery_error());
