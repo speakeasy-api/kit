@@ -1252,6 +1252,18 @@ fn quote_bounded_for_summary_checked(
     let (tail_rel_start, tail_used) =
         encoded_suffix_start(&value[head_end..], effective_tail_budget);
     let tail_start = head_end + tail_rel_start;
+    let (head_end, head_used) = if head_numerator > 0 {
+        let leftover = content_budget.saturating_sub(head_used.saturating_add(tail_used));
+        if leftover > 0 && head_end < tail_start {
+            let (extra_end, extra_used) =
+                encoded_prefix_end(&value[head_end..tail_start], leftover);
+            (head_end + extra_end, head_used + extra_used)
+        } else {
+            (head_end, head_used)
+        }
+    } else {
+        (head_end, head_used)
+    };
     let has_source = head_end > 0 || tail_start < value.len();
     let mut out = String::with_capacity(2 + head_used + marker_len + tail_used);
     out.push('"');
@@ -6227,5 +6239,21 @@ mod tests {
         assert!(rendered.starts_with("[Tool] [ToolResult id=\"call_fast\"] \""));
         assert!(rendered.contains("item truncated for compaction budget"));
         assert!(!rendered.contains('<') && !rendered.contains('>'));
+
+        // Unused bytes left by a multi-byte tail escape are reclaimed by the head.
+        let summary = format!("{}{}", "a".repeat(200), ">".repeat(200));
+        let reasoning_item = Item::new(
+            ItemKind::Assistant,
+            vec![Part::Reasoning(agentkit_core::ReasoningPart {
+                summary: Some(summary),
+                data: None,
+                redacted: false,
+                metadata: MetadataMap::new(),
+            })],
+        );
+        let bounded =
+            render_item_within_budget(&reasoning_item, 160, "\n[omitted]\n", 1, 2).unwrap();
+        assert!(bounded.starts_with(&format!("[Assistant] [Reasoning] \"{}", "a".repeat(61))));
+        assert!(bounded.len() <= 160);
     }
 }

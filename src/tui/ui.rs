@@ -1786,7 +1786,8 @@ fn draw_line_truncated(
     {
         return;
     }
-    let mut remaining = buf.area.right().saturating_sub(x).min(max_width);
+    let row_width = buf.area.right().saturating_sub(x).min(max_width);
+    let mut remaining = row_width;
     let mut col = x;
     for span in spans {
         if remaining == 0 {
@@ -1794,7 +1795,14 @@ fn draw_line_truncated(
         }
         let style = line_style.patch(span.style);
         let text = span.content.as_ref();
-        if text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+        // Inspect at most `remaining + 1` bytes so huge single-line diagnostics
+        // stay O(visible columns); checking the extra byte ensures the last
+        // visible ASCII char is not followed by a combining mark.
+        let probe_len = text.len().min(usize::from(remaining).saturating_add(1));
+        if text.as_bytes()[..probe_len]
+            .iter()
+            .all(|byte| (0x20..=0x7e).contains(byte))
+        {
             let take = text.len().min(usize::from(remaining));
             for offset in 0..take {
                 buf[(col, y)]
@@ -1817,6 +1825,9 @@ fn draw_line_truncated(
                 continue;
             }
             if width > remaining {
+                if width > row_width {
+                    continue;
+                }
                 return;
             }
             buf[(col, y)].set_symbol(symbol).set_style(style);
@@ -3801,7 +3812,9 @@ fn collapse_whitespace_truncated(text: &str, max_width: usize) -> String {
         if !first {
             collapsed.push(' ');
             width += 1;
-            if width > max_width {
+            if width > max_width
+                && (collapsed.is_ascii() || UnicodeWidthStr::width(collapsed.as_str()) > max_width)
+            {
                 break;
             }
         }
@@ -3809,7 +3822,9 @@ fn collapse_whitespace_truncated(text: &str, max_width: usize) -> String {
         for grapheme in UnicodeSegmentation::graphemes(word, true) {
             collapsed.push_str(grapheme);
             width += UnicodeWidthStr::width(grapheme);
-            if width > max_width {
+            if width > max_width
+                && (collapsed.is_ascii() || UnicodeWidthStr::width(collapsed.as_str()) > max_width)
+            {
                 return truncate_to_width(&collapsed, max_width);
             }
         }
@@ -9845,6 +9860,7 @@ mod tests {
                 "  alpha   beta\t\ngamma   ",
                 "abcde   f",
                 "ab\u{0301}  界  🚀 tail",
+                "لاx🚀y",
             ] {
                 let normalized = sample.split_whitespace().collect::<Vec<_>>().join(" ");
                 for width in 1..=16 {
@@ -9855,6 +9871,22 @@ mod tests {
                     );
                 }
             }
+
+            let mut app = App::new(
+                std::path::PathBuf::from("/tmp/kit-narrow-log"),
+                "anthropic".into(),
+                "claude-sonnet-4".into(),
+                String::new(),
+            );
+            app.logs.push("🚀error".into());
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(3, 3)).unwrap();
+            terminal
+                .draw(|frame| {
+                    super::super::draw_logs(frame, &app, ratatui::layout::Rect::new(0, 0, 3, 3))
+                })
+                .unwrap();
+            assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "e");
         }
     }
 }
