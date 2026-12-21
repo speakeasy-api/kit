@@ -5,6 +5,10 @@ edition = "2024"
 rust-version = "1.99.0"
 publish = false
 
+[lib]
+# Internal application library crate (publish = false) with no doc-tests.
+doctest = false
+
 [features]
 default = ["tui"]
 # The terminal client and its opt-in voice session. Headless (container) builds
@@ -144,3 +148,13 @@ todo = "deny"
 unimplemented = "deny"
 disallowed_methods = "deny"
 disallowed_macros = "deny"
+
+[profile.dev]
+# Keep file and line numbers in kit backtraces without full DWARF bloat.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Dependencies are compiled once and cached; stripping their debuginfo cuts
+# link times, binary sizes, and cache footprints without losing file and line
+# numbers in kit backtraces.
+debug = 0
