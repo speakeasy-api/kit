@@ -192,12 +192,15 @@ impl Client {
                     tracing::warn!("ignoring an MCP event with invalid routing annotations");
                     continue;
                 }
-                bytes += event.to_string().len();
-                if bytes > MAX_CATALOG_BYTES {
+                let Some(event_bytes) = crate::compose_output::value_json_bytes_within(
+                    &event,
+                    MAX_CATALOG_BYTES - bytes,
+                ) else {
                     return Err(Failure::Stop(
                         "MCP event catalog exceeds the size limit".into(),
                     ));
-                }
+                };
+                bytes += event_bytes;
                 if let Some(names) = &mut remaining {
                     names.remove(name);
                 }
@@ -263,7 +266,9 @@ impl Client {
                             "events/poll exceeded the requested maximum count".into(),
                         ));
                     }
-                    if value.to_string().len() <= MAX_BATCH_BYTES {
+                    if crate::compose_output::value_json_bytes_within(&value, MAX_BATCH_BYTES)
+                        .is_some()
+                    {
                         break value;
                     }
                     count
