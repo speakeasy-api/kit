@@ -687,6 +687,9 @@ async fn discovery_recovers_after_local_and_tree_capacity_return() {
             .to_string()
             .contains("delegation tree")
     );
+    tokio::time::resume();
+    // Let the full-tree scan finish before returning the slot.
+    drop(manager.tree_slots.discovery_scan.lock().await);
     drop(slots.pop().unwrap());
     let permit = pending.await.unwrap();
     assert!(tree_slot(root.path()).unwrap().is_none());
@@ -700,6 +703,100 @@ async fn discovery_recovers_after_local_and_tree_capacity_return() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn discovery_rejects_capacity_returned_after_deadline() {
+    use futures_util::FutureExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(root.path(), vec![]);
+    let directory = root.path().join("slots");
+    manager.tree_slots.path.set(directory.clone()).unwrap();
+    let local = manager
+        .capacity
+        .try_acquire_many(MAX_LIVE_SUBAGENTS as u32)
+        .unwrap();
+    let cancellation = TurnCancellation::default();
+    let pending = manager.discovery_permit(oneshot::channel().0, &cancellation);
+    tokio::pin!(pending);
+    assert!(pending.as_mut().now_or_never().is_none());
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    drop(local);
+    let error = pending.await.unwrap_err();
+    assert!(error.to_string().contains("live subagent session limit"));
+    assert!(!directory.exists());
+    assert!(manager.reserve().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_scan_queue_respects_cancellation_and_deadline() {
+    use futures_util::FutureExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(root.path(), vec![]);
+    let directory = root.path().join("slots");
+    manager.tree_slots.path.set(directory.clone()).unwrap();
+    let busy = manager.tree_slots.discovery_scan.lock().await;
+    for interrupt in [true, false] {
+        let controller = agentkit_core::CancellationController::new();
+        let cancellation = controller.handle().checkpoint();
+        let pending = manager.discovery_permit(oneshot::channel().0, &cancellation);
+        tokio::pin!(pending);
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
+        if interrupt {
+            controller.interrupt();
+            assert!(matches!(pending.await, Err(ChildError::Cancelled)));
+        } else {
+            tokio::time::advance(std::time::Duration::from_secs(11)).await;
+            assert!(
+                pending
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("delegation tree")
+            );
+        }
+    }
+    drop(busy);
+    assert!(!directory.exists());
+    assert!(manager.reserve().is_ok());
+}
+
+#[test]
+fn discovery_discards_late_blocking_scan_result() {
+    use futures_util::FutureExt;
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let root = tempfile::tempdir().unwrap();
+        let manager = manager_with_generic_harness(root.path(), vec![]);
+        manager.tree_slots.path.set(root.path().to_owned()).unwrap();
+        // Keep the scan queued until the caller has given up.
+        let (unblock, blocked) = oneshot::channel::<()>();
+        let worker = tokio::task::spawn_blocking(move || blocked.blocking_recv());
+        let cancellation = TurnCancellation::default();
+        let pending = manager.discovery_permit(oneshot::channel().0, &cancellation);
+        tokio::pin!(pending);
+        assert!(pending.as_mut().now_or_never().is_none());
+        assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
+        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        assert!(pending.await.is_err());
+        unblock.send(()).unwrap();
+        worker.await.unwrap().unwrap();
+        // A barrier on the same blocking pool also waits for result cleanup.
+        tokio::task::spawn_blocking(|| ()).await.unwrap();
+        assert!(manager.tree_slots.discovery_scan.try_lock().is_ok());
+        assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
+        let slot = std::fs::File::open(root.path().join("slot-0")).unwrap();
+        slot.try_lock().unwrap();
+    });
+}
+
+#[tokio::test]
 async fn discovery_capacity_wait_is_interruptible_and_io_errors_are_immediate() {
     use futures_util::FutureExt;
 
@@ -722,8 +819,7 @@ async fn discovery_capacity_wait_is_interruptible_and_io_errors_are_immediate() 
     std::fs::create_dir(root.path().join("slot-0")).unwrap();
     let error = manager
         .discovery_permit(oneshot::channel().0, &TurnCancellation::default())
-        .now_or_never()
-        .unwrap()
+        .await
         .unwrap_err();
     assert!(error.to_string().contains("could not open subagent slot"));
     assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);

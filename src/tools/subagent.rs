@@ -56,6 +56,7 @@ struct Reservation {
 struct TreeSlotDirectory {
     path: std::sync::OnceLock<PathBuf>,
     initialized: std::sync::OnceLock<()>,
+    discovery_scan: Arc<AsyncMutex<()>>,
 }
 
 type TreeSlots = Arc<TreeSlotDirectory>;
@@ -1782,26 +1783,52 @@ impl Subagents {
         self.acquire_permit()
     }
 
+    fn try_local(&self) -> Result<OwnedSemaphorePermit, SlotError> {
+        Arc::clone(&self.capacity)
+            .try_acquire_owned()
+            .map_err(|error| match error {
+                TryAcquireError::NoPermits => SlotError::LocalFull,
+                TryAcquireError::Closed => SlotError::Failed(ChildError::Cancelled),
+            })
+    }
+
     fn acquire_permit(&self) -> Result<Permit, ChildError> {
+        let local = self.try_local()?;
+        let slot = tree_slot(tree_slot_directory(&self.tree_slots)?)?.ok_or(SlotError::TreeFull)?;
         Ok(Permit {
-            reservation: Arc::new(self.try_reservation()?),
+            reservation: Arc::new(Reservation {
+                _local: local,
+                _slot: slot,
+                _release: None,
+            }),
         })
     }
 
-    fn try_reservation(&self) -> Result<Reservation, SlotError> {
-        let local =
-            Arc::clone(&self.capacity)
-                .try_acquire_owned()
-                .map_err(|error| match error {
-                    TryAcquireError::NoPermits => SlotError::LocalFull,
-                    TryAcquireError::Closed => SlotError::Failed(ChildError::Cancelled),
-                })?;
-        let slot = tree_slot_directory(&self.tree_slots)
-            .and_then(|directory| tree_slot(directory))
-            .map_err(SlotError::Failed)?
-            .ok_or(SlotError::TreeFull)?;
+    async fn discovery_reservation(&self) -> Result<Reservation, SlotError> {
+        if self.capacity.is_closed() {
+            return Err(SlotError::Failed(ChildError::Cancelled));
+        }
+        if self.capacity.available_permits() == 0 {
+            return Err(SlotError::LocalFull);
+        }
+        // Serialize scans per tree, including detached scans after cancellation.
+        // Only claim local capacity once the blocking work has finished.
+        let slots = Arc::clone(&self.tree_slots);
+        let scan = Arc::clone(&slots.discovery_scan).lock_owned().await;
+        let slot = tokio::task::spawn_blocking(move || {
+            let _scan = scan;
+            tree_slot(tree_slot_directory(&slots)?)
+        })
+        .await
+        .map_err(|error| {
+            SlotError::Failed(ChildError::Failed(format!(
+                "subagent slot scan failed: {error}"
+            )))
+        })?
+        .map_err(SlotError::Failed)?
+        .ok_or(SlotError::TreeFull)?;
         Ok(Reservation {
-            _local: local,
+            _local: self.try_local()?,
             _slot: slot,
             _release: None,
         })
@@ -1815,15 +1842,28 @@ impl Subagents {
         use tokio::time::{Duration, Instant, timeout_at};
 
         // Allow a previous child's five-second close and process exit. Tree
-        // locks have no cross-process notification; never hold a local permit
-        // while polling, and bound the whole wait even if the bottleneck shifts.
+        // locks have no cross-process notification; bound the whole wait even
+        // if the bottleneck shifts between local capacity and tree slots.
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
+            let scan = timeout_at(deadline, self.discovery_reservation());
+            let attempt = match select(
+                std::pin::pin!(cancellation.cancelled()),
+                std::pin::pin!(scan),
+            )
+            .await
+            {
+                Either::Left(_) => return Err(ChildError::Cancelled),
+                Either::Right((result, _)) => result,
+            };
             if cancellation.is_cancelled() {
                 return Err(ChildError::Cancelled);
             }
-            match self.try_reservation() {
+            let full = match attempt.map_err(|_| SlotError::TreeFull)? {
                 Ok(reservation) => {
+                    if Instant::now() >= deadline {
+                        return Err(SlotError::TreeFull.into());
+                    }
                     return Ok(Permit {
                         reservation: Arc::new(Reservation {
                             _release: Some(release),
@@ -1832,12 +1872,14 @@ impl Subagents {
                     });
                 }
                 Err(SlotError::Failed(error)) => return Err(error),
-                Err(full) if Instant::now() >= deadline => return Err(full.into()),
-                Err(_) => {}
-            }
+                Err(full) => full,
+            };
             let retry_at = deadline.min(Instant::now() + Duration::from_millis(100));
             if timeout_at(retry_at, cancellation.cancelled()).await.is_ok() {
                 return Err(ChildError::Cancelled);
+            }
+            if Instant::now() >= deadline {
+                return Err(full.into());
             }
         }
     }
