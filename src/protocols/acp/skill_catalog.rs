@@ -1,8 +1,7 @@
 use std::collections::BTreeMap;
 
 use agentkit_core::Item;
-use agentkit_tool_skills::{Skill, SkillRegistry};
-use futures_util::FutureExt as _;
+use agentkit_tool_skills::Skill;
 use serde::Serialize;
 
 // Local TUI commands and the built-in compactor always take precedence.
@@ -69,47 +68,56 @@ pub(super) async fn poll_commands(
     std::future::pending::<()>().await;
 }
 
-/// Resolve only the leading user text, never embedded or quoted slash commands.
-/// Unknown/removed skills stay ordinary prompts, matching other unknown commands.
-pub(super) fn expand_items(skills: &[Skill], items: &mut [Item]) {
-    let Some(item) = items
-        .iter_mut()
-        .find(|item| item.kind == agentkit_core::ItemKind::User)
-    else {
-        return;
-    };
-    let Some(agentkit_core::Part::Text(text)) = item.parts.first_mut() else {
-        return;
-    };
-    let Some(command) = text.text.trim_start().strip_prefix('/') else {
-        return;
-    };
+pub(super) fn slash_command(text: &str) -> Option<(&str, &str)> {
+    let command = text.trim_start().strip_prefix('/')?;
     let end = command.find(char::is_whitespace).unwrap_or(command.len());
     let name = &command[..end];
-    if !command_name(name) {
-        return;
+    command_name(name).then(|| (name, command[end..].trim()))
+}
+
+pub(super) async fn input_skills(
+    runtime: &crate::runtime::Runtime,
+    slash: bool,
+) -> Result<crate::runtime::CurrentSkills, String> {
+    if slash {
+        runtime.current_skills().await
+    } else {
+        runtime.prompt_skills().await
     }
+}
+
+/// Resolve only the leading user text, never embedded or quoted slash commands.
+fn leading_text(items: &mut [Item]) -> Option<&mut agentkit_core::TextPart> {
+    let item = items
+        .iter_mut()
+        .find(|item| item.kind == agentkit_core::ItemKind::User)?;
+    let agentkit_core::Part::Text(text) = item.parts.first_mut()? else {
+        return None;
+    };
+    Some(text)
+}
+
+pub(super) async fn prepare_items(
+    runtime: &crate::runtime::Runtime,
+    items: &mut [Item],
+) -> Result<crate::runtime::CurrentSkills, String> {
+    let slash = leading_text(items).is_some_and(|text| slash_command(&text.text).is_some());
+    let current = input_skills(runtime, slash).await?;
+    expand_items(&current.skills, items);
+    Ok(current)
+}
+
+/// Unknown/removed skills stay ordinary prompts, matching other unknown commands.
+pub(super) fn expand_items(skills: &[Skill], items: &mut [Item]) {
+    let Some(text) = leading_text(items) else {
+        return;
+    };
+    let Some((name, args)) = slash_command(&text.text) else {
+        return;
+    };
     let Some(skill) = skills.iter().find(|skill| skill.name == name) else {
         return;
     };
-    // The published catalog selects the directory, not the body. ACP v2 can
-    // receive more prompts right up to the claim and cannot await after it.
-    // Exact-directory discovery parses synchronously in agentkit; if it ever
-    // yields or the skill disappeared, leave the command unexpanded.
-    let Some(registry) = SkillRegistry::from_skill_dirs(vec![skill.base_dir.clone()])
-        .discover_skills()
-        .now_or_never()
-    else {
-        return;
-    };
-    let Some(skill) = registry
-        .skills()
-        .into_iter()
-        .find(|skill| skill.name == name)
-    else {
-        return;
-    };
-    let args = command[end..].trim();
     let mut expanded = format!(
         "skill: {}\ndir: {}\n\n{}",
         skill.name,
@@ -649,18 +657,7 @@ mod tests {
     #[test]
     fn slash_commands_filter_collisions_and_expand_current_instructions() {
         let mut current = skill("review", "Current instructions");
-        let root = tempfile::tempdir().unwrap();
-        current.base_dir = root.path().join("review");
-        current.location = current.base_dir.join("SKILL.md");
-        std::fs::create_dir(&current.base_dir).unwrap();
-        std::fs::write(
-            &current.location,
-            "---\nname: review\ndescription: Review code\n---\nCurrent instructions",
-        )
-        .unwrap();
-        let guide = current.base_dir.join("guide.md");
-        std::fs::write(&guide, "Guide").unwrap();
-        let directory = current.base_dir.display().to_string();
+        current.resources.push(current.base_dir.join("guide.md"));
         let skills = vec![
             skill("compact", "wrong"),
             skill("new", "wrong"),
@@ -681,10 +678,7 @@ mod tests {
         };
         assert_eq!(
             text.text,
-            format!(
-                "skill: review\ndir: {directory}\n\nCurrent instructions\n\nresources:\n  - {}\n\n\nUser arguments:\nfocus on tests",
-                guide.display()
-            )
+            "skill: review\ndir: /skills/review\n\nCurrent instructions\n\nresources:\n  - /skills/review/guide.md\n\n\nUser arguments:\nfocus on tests"
         );
         for input in [
             "/removed args",
@@ -726,20 +720,33 @@ mod tests {
         let runtime = crate::runtime::Runtime::new(root.path(), "gpt-5.4").unwrap();
         let mut catalog = runtime.subscribe_catalog().await;
         drop(catalog.wait_for(Option::is_some).await.unwrap());
-        let snapshot = runtime.prompt_skills().await.unwrap();
-        let activate = || {
-            let mut items = [Item::text(ItemKind::User, "/live args")];
-            expand_items(&snapshot.skills, &mut items);
-            let Part::Text(text) = &items[0].parts[0] else {
-                panic!("text")
-            };
-            text.text.clone()
-        };
-        assert!(activate().contains("old body"));
+        assert!(activate(&runtime, "/live args").await.contains("old body"));
         write_skill(root.path(), "Original", "new body");
-        assert!(activate().contains("new body"));
+        assert!(activate(&runtime, "/live args").await.contains("new body"));
         std::fs::remove_dir_all(root.path().join(".agents/skills/live")).unwrap();
-        assert_eq!(activate(), "/live args");
+        assert_eq!(activate(&runtime, "/live args").await, "/live args");
+    }
+
+    async fn activate(runtime: &crate::runtime::Runtime, input: &str) -> String {
+        let mut items = [Item::text(ItemKind::User, input)];
+        prepare_items(runtime, &mut items).await.unwrap();
+        leading_text(&mut items).unwrap().text.clone()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn slash_activation_rejects_replaced_skill_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "Original", "old body");
+        write_skill(outside.path(), "Replacement", "outside body");
+        let runtime = crate::runtime::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let mut catalog = runtime.subscribe_catalog().await;
+        drop(catalog.wait_for(Option::is_some).await.unwrap());
+        let path = root.path().join(".agents/skills/live");
+        std::fs::remove_dir_all(&path).unwrap();
+        std::os::unix::fs::symlink(outside.path().join(".agents/skills/live"), path).unwrap();
+        assert_eq!(activate(&runtime, "/live").await, "/live");
     }
 
     #[tokio::test(start_paused = true)]

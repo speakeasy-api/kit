@@ -1,3 +1,4 @@
+mod admission;
 pub(crate) mod identity;
 
 use std::{
@@ -9,13 +10,13 @@ use std::{
     },
 };
 
+use admission::{Delivery, PromptAdmission, PromptWait};
 use agent_client_protocol::{Client, ConnectTo, Handled, v2::ConnectionTo as V2ConnectionTo};
 use agentkit_acp::{
     AcpRuntimeError,
     v2::{
         AcpIntegration, AcpSessionBinding, AcpSessionHandle, AcpSessionUpdateSink,
-        delivery::{PendingPrompt, PendingPromptResponse},
-        wire,
+        delivery::PendingPrompt, wire,
     },
 };
 use agentkit_core::{
@@ -681,7 +682,7 @@ enum Command {
 }
 
 struct SessionHandle {
-    prompt_keys: Arc<identity::PromptKeys>,
+    prompt_keys: Arc<PromptAdmission>,
     cwd: PathBuf,
     mcp: crate::tools::mcp::McpRuntime,
     activity: SessionActivity,
@@ -1430,10 +1431,10 @@ impl Server {
         let (tx, rx) = mpsc::channel(8);
         let busy = Arc::new(AtomicBool::new(false));
         let voice_state = crate::runtime::voice_state::VoiceState::default();
-        let prompt_keys = Arc::new(identity::PromptKeys::restore(
+        let prompt_keys = Arc::new(PromptAdmission::new(identity::PromptKeys::restore(
             &session_id,
             &canonical_transcript,
-        ));
+        )));
         let actor = SessionActor {
             prompt_keys: Arc::clone(&prompt_keys),
             subagents: Some(driver.subagents.clone()),
@@ -1613,12 +1614,11 @@ impl Server {
         })
     }
 
-    fn enqueue_prompt(
+    async fn enqueue_prompt(
         &self,
         request: wire::PromptRequest,
         cancellation: agent_client_protocol::RequestCancellation,
-    ) -> Result<Either<wire::PromptResponse, PendingPromptResponse>, agent_client_protocol::Error>
-    {
+    ) -> Result<Either<wire::PromptResponse, PromptWait>, agent_client_protocol::Error> {
         let (pending, prompt_keys) = {
             let sessions = self
                 .sessions
@@ -1635,11 +1635,11 @@ impl Server {
             )
         };
         let key = request.idempotency_key.clone();
-        let recorded = || key.as_ref().and_then(|key| prompt_keys.get(key));
+        let recorded = || key.as_ref().and_then(|key| prompt_keys.committed.get(key));
         if let Some(id) = recorded() {
             return Ok(Either::Left(wire::PromptResponse::new(id)));
         }
-        let admission = pending.enqueue(request, cancellation);
+        let admission = prompt_keys.enqueue(&pending, request, cancellation).await;
         // The actor records a committed key before completing its claim. A
         // retry that raced completion either joined that live claim or sees
         // the committed ID here, even if the now-unneeded enqueue was rejected.
@@ -1961,7 +1961,7 @@ impl Server {
 }
 
 struct SessionActor<S: ModelSession> {
-    prompt_keys: Arc<identity::PromptKeys>,
+    prompt_keys: Arc<PromptAdmission>,
     subagents: Option<crate::tools::subagent::Subagents>,
     voice_monitor: crate::runtime::voice_state::VoiceMonitor,
     session_id: wire::SessionId,
@@ -2452,7 +2452,7 @@ struct TurnOptions<'a, 'p> {
 }
 
 struct PromptPreparation<'a> {
-    prompt_keys: &'a identity::PromptKeys,
+    prompt_keys: &'a PromptAdmission,
     runtime: &'a Arc<Runtime>,
     skill_catalog: &'a mut skill_catalog::SkillCatalogMonitor,
     voice_monitor: &'a mut crate::runtime::voice_state::VoiceMonitor,
@@ -2485,30 +2485,43 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
         if let Some((tasks, jobs)) = structured {
             super::settle_background_jobs(tasks, jobs).await?;
         }
-        let current = preparation
-            .runtime
-            .prompt_skills()
-            .await
-            .map_err(AcpRuntimeError::Loop)?;
-        integration.begin_prompt(session_id)?;
-        Ok::<_, AcpRuntimeError>(current)
+        Ok::<_, AcpRuntimeError>(())
     };
-    let prepared = match select(
+    let acquire = async {
+        if let Err(error) = prepare.await {
+            return Ok((
+                handle.claim_pending_prompt_turn(cancellation.generation()),
+                Err(error),
+            ));
+        }
+        let (batch, current) = preparation
+            .prompt_keys
+            .claim(
+                preparation.runtime,
+                handle,
+                cancellation.generation(),
+                Delivery::NextTurn,
+            )
+            .await?;
+        Ok::<_, AcpRuntimeError>((batch, current.map_err(AcpRuntimeError::Loop)))
+    };
+    let (batch, prepared) = match select(
         std::pin::pin!(cancellation.cancelled()),
-        std::pin::pin!(prepare),
+        std::pin::pin!(acquire),
     )
     .await
     {
         Either::Left(((), _)) => return Ok(()),
-        Either::Right((result, _)) => result,
+        Either::Right((result, _)) => result?,
     };
-    let batch = unrecorded_prompts(
-        preparation.prompt_keys,
-        handle.claim_pending_prompt_turn(cancellation.generation()),
-    );
+    let batch = unrecorded_prompts(preparation.prompt_keys, batch);
     if batch.is_empty() {
         return Ok(());
     }
+    let prepared = prepared.and_then(|current| {
+        integration.begin_prompt(session_id)?;
+        Ok(current)
+    });
     let current = match prepared {
         Ok(current) => current,
         Err(error) => {
@@ -2563,10 +2576,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
     .await
 }
 
-fn unrecorded_prompts(
-    keys: &identity::PromptKeys,
-    batch: Vec<PendingPrompt>,
-) -> Vec<PendingPrompt> {
+fn unrecorded_prompts(keys: &PromptAdmission, batch: Vec<PendingPrompt>) -> Vec<PendingPrompt> {
     batch
         .into_iter()
         .filter_map(|prompt| {
@@ -2574,7 +2584,7 @@ fn unrecorded_prompts(
                 .request()
                 .idempotency_key
                 .as_ref()
-                .and_then(|key| keys.get(key))
+                .and_then(|key| keys.committed.get(key))
             else {
                 return Some(prompt);
             };
@@ -2622,7 +2632,10 @@ fn insert_prompts<S: ModelSession>(
     }
     for (prompt, id) in &inserted {
         if let Some(key) = &prompt.request().idempotency_key {
-            preparation.prompt_keys.record(key.clone(), id.clone());
+            preparation
+                .prompt_keys
+                .committed
+                .record(key.clone(), id.clone());
         }
     }
     Ok(inserted)
@@ -2658,21 +2671,22 @@ async fn insert_steers<S: ModelSession>(
     if !pending.has_steers() {
         return Ok(false);
     }
-    let current = match select(
+    let acquire = preparation.prompt_keys.claim(
+        preparation.runtime,
+        context.handle,
+        cancellation.generation(),
+        Delivery::Steers,
+    );
+    let (batch, current) = match select(
         std::pin::pin!(cancellation.cancelled()),
-        std::pin::pin!(preparation.runtime.prompt_skills()),
+        std::pin::pin!(acquire),
     )
     .await
     {
         Either::Left(((), _)) => return Ok(false),
-        Either::Right((current, _)) => current,
+        Either::Right((result, _)) => result?,
     };
-    let batch = unrecorded_prompts(
-        preparation.prompt_keys,
-        context
-            .handle
-            .claim_pending_steers(cancellation.generation()),
-    );
+    let batch = unrecorded_prompts(preparation.prompt_keys, batch);
     if batch.is_empty() {
         return Ok(false);
     }
@@ -4464,7 +4478,10 @@ pub(crate) fn component(
                     let span = crate::telemetry::incoming::span(request.meta.as_ref());
 
                     // Enqueue in receive order, before spawning any work.
-                    let pending = match state.enqueue_prompt(request, responder.cancellation()) {
+                    let pending = match state
+                        .enqueue_prompt(request, responder.cancellation())
+                        .await
+                    {
                         Ok(Either::Left(response)) => return responder.respond(response),
                         Ok(Either::Right(pending)) => pending,
                         Err(error) => return responder.respond_with_error(error),
@@ -6449,7 +6466,7 @@ mod tests {
                     let state = Arc::clone(&state);
                     async move |request: wire::PromptRequest, responder, cx| {
                         let Either::Right(wait) =
-                            state.enqueue_prompt(request, responder.cancellation())?
+                            state.enqueue_prompt(request, responder.cancellation()).await?
                         else {
                             panic!("first prompt must wait for insertion");
                         };
@@ -6477,7 +6494,7 @@ mod tests {
                 let (driver, _) = test_driver(TestOutcome::Content, "structured-stop").await;
                 let (commands, rx) = mpsc::channel(1);
                 let busy = Arc::new(AtomicBool::new(false));
-                let prompt_keys = Arc::new(identity::PromptKeys::default());
+                let prompt_keys = Arc::new(PromptAdmission::default());
                 let background_stop = Arc::new(Notify::new());
                 let voice_state = crate::runtime::voice_state::VoiceState::default();
                 let voice_monitor = voice_state.monitor(&[]);
@@ -6632,6 +6649,7 @@ mod tests {
             .unwrap();
         let background_jobs = BackgroundJobs::default();
         let pending = handle.pending_prompts();
+        let keys = Arc::new(PromptAdmission::default());
         let (client_io, agent_io) = agent_client_protocol::Channel::duplex();
         let agent = agent_client_protocol::Agent
             .v2()
@@ -6667,8 +6685,11 @@ mod tests {
             .on_receive_request(
                 {
                     let pending = pending.clone();
+                    let keys = Arc::clone(&keys);
                     async move |request: wire::PromptRequest, responder, cx| {
-                        let wait = pending.enqueue(request, responder.cancellation())?;
+                        let wait = keys
+                            .enqueue(&pending, request, responder.cancellation())
+                            .await?;
                         cx.spawn(async move { responder.respond_with_result(wait.wait().await) })?;
                         Ok(())
                     }
@@ -6680,7 +6701,7 @@ mod tests {
         let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
         let mut skills = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
         let mut voice = crate::runtime::voice_state::VoiceState::default().monitor(&[]);
-        let keys = identity::PromptKeys::default();
+
         let mut preparation = PromptPreparation {
             prompt_keys: &keys,
             runtime: &runtime,
@@ -6806,12 +6827,28 @@ mod tests {
             3,
             json!({
                 "sessionId": session_id, "delivery": "steer",
-                "prompt": [{"type": "text", "text": "steer before synthesis"}],
+                "prompt": [{"type": "text", "text": "/review before synthesis"}],
             }),
         );
         timeout(Duration::from_secs(1), pending.ready())
             .await
             .unwrap();
+        // A slash steer arriving after a cached inventory was selected must
+        // remain cancellable until the actor acquires a fresh inventory.
+        for delivery in [Delivery::NextTurn, Delivery::Steers] {
+            assert!(
+                keys.try_claim(
+                    &handle,
+                    handle.cancellation_handle().checkpoint().generation(),
+                    delivery,
+                    false
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+        }
+        assert!(pending.has_steers());
         release.notify_one();
         timeout(Duration::from_secs(1), &mut prompt)
             .await
@@ -7223,7 +7260,7 @@ mod tests {
             &mut driver,
             &mut SessionCursorTracker::default(),
             Some(PromptPreparation {
-                prompt_keys: &identity::PromptKeys::default(),
+                prompt_keys: &PromptAdmission::default(),
                 runtime: &runtime,
                 skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
                 voice_monitor: &mut crate::runtime::voice_state::VoiceState::default().monitor(&[]),

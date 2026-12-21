@@ -3325,13 +3325,11 @@ async fn drive_runtime_prompt<S: ModelSession>(
     if structured_completion {
         let _ = settle_background_jobs(tasks, background_jobs).await?;
     }
-    let current = runtime
-        .prompt_skills()
+    let mut items = integration.input_port().prompt_to_items(&request)?;
+    let current = skill_catalog::prepare_items(runtime, &mut items)
         .await
         .map_err(AcpRuntimeError::Loop)?;
     background_jobs.begin_turn();
-    let mut items = integration.input_port().prompt_to_items(&request)?;
-    skill_catalog::expand_items(&current.skills, &mut items);
     skill_catalog
         .submit(&current.skills, items, |items| {
             voice_monitor.submit(items, |items| driver.submit_input(items))
@@ -7717,6 +7715,21 @@ pub(super) mod tests {
         assert_eq!(response, FinishReason::Completed);
         assert_eq!(notification_items_seen.load(Ordering::SeqCst), 1);
         drain.abort();
+
+        // Once polling is live, ordinary input uses the published copy. A
+        // slash invocation must instead see removal at the path source.
+        let _catalog = runtime.subscribe_catalog().await;
+        let mut items = [Item::text(ItemKind::User, "/live-skill")];
+        skill_catalog::prepare_items(&runtime, &mut items)
+            .await
+            .unwrap();
+        assert!(matches!(&items[0].parts[0], Part::Text(text) if text.text.contains("body")));
+        std::fs::remove_dir_all(&skill).unwrap();
+        let mut items = [Item::text(ItemKind::User, "/live-skill")];
+        skill_catalog::prepare_items(&runtime, &mut items)
+            .await
+            .unwrap();
+        assert!(matches!(&items[0].parts[0], Part::Text(text) if text.text == "/live-skill"));
     }
 
     #[tokio::test]
