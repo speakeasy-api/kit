@@ -133,7 +133,7 @@ fn negotiated(response: Value) -> Result<Initialized, Error> {
     struct Selected {
         protocol_version: ProtocolVersion,
     }
-    let selected: Selected = serde_json::from_value(response.clone())?;
+    let selected = <Selected as Deserialize>::deserialize(&response)?;
     match selected.protocol_version {
         ProtocolVersion::V1 => {
             let initialized: v1::InitializeResponse = serde_json::from_value(response)?;
@@ -601,7 +601,7 @@ pub(super) fn foreground(params: &Value) -> Result<Option<Foreground>, Error> {
     if params["update"]["sessionUpdate"] != "state_update" {
         return Ok(None);
     }
-    let notification: v2::UpdateSessionNotification = serde_json::from_value(params.clone())?;
+    let notification = <v2::UpdateSessionNotification as Deserialize>::deserialize(params)?;
     Ok(match notification.update {
         v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(idle)) => {
             Some(Foreground::Idle(idle.stop_reason))

@@ -2628,7 +2628,7 @@ impl Tool for CloseTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let (id, background_call) = serde_json::from_value::<CloseInput>(request.input.clone())
+        let (id, background_call) = <CloseInput as serde::Deserialize>::deserialize(&request.input)
             .map_err(|error| ToolError::InvalidInput(error.to_string()))?
             .target();
         if !(self.cancel_background)(&id, background_call) {
@@ -2658,7 +2658,7 @@ impl Tool for SubagentTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: Input = serde_json::from_value(request.input.clone())
+        let input = <Input as serde::Deserialize>::deserialize(&request.input)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let contract = input.output_schema.map(OutputContract::new).transpose()?;
         let parent_event = crate::ahp::tool_event(&request);
@@ -2694,7 +2694,7 @@ impl Tool for PromptTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: Continuation = serde_json::from_value(request.input.clone())
+        let input = <Continuation as serde::Deserialize>::deserialize(&request.input)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let contract = input.output_schema.map(OutputContract::new).transpose()?;
         result(
@@ -2721,7 +2721,7 @@ impl Tool for ForkTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: ForkInput = serde_json::from_value(request.input.clone())
+        let input = <ForkInput as serde::Deserialize>::deserialize(&request.input)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let contract = input.output_schema.map(OutputContract::new).transpose()?;
         let outcome = match input.subagent {

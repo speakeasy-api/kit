@@ -80,7 +80,7 @@ fn patches(request: &ToolRequest, items: &[Value], truncated: bool) -> Vec<Value
                 // (for example delete) and a patch. Do not replace it with the
                 // legacy snapshot's inferred operation in the v2 projection.
                 let native =
-                    serde_json::from_value::<agentkit_acp::v2::wire::Diff>((*entry).clone())
+                    <agentkit_acp::v2::wire::Diff as serde::Deserialize>::deserialize(*entry)
                         .ok()
                         .filter(|diff| !diff.changes.is_empty())
                         .and_then(|diff| serde_json::to_value(diff).ok());
@@ -134,7 +134,7 @@ fn patches(request: &ToolRequest, items: &[Value], truncated: bool) -> Vec<Value
         }
         // Validate terminal wire fields; do not forward arbitrary child events.
         let Ok(update) =
-            serde_json::from_value::<agentkit_acp::v2::wire::SessionUpdate>(item.clone())
+            <agentkit_acp::v2::wire::SessionUpdate as serde::Deserialize>::deserialize(item)
         else {
             continue;
         };
@@ -229,8 +229,8 @@ fn patches(request: &ToolRequest, items: &[Value], truncated: bool) -> Vec<Value
 }
 
 fn legacy_diff(entry: &Value) -> Option<Value> {
-    let diff: agent_client_protocol::v1::schema::Diff =
-        serde_json::from_value(entry.clone()).ok()?;
+    let diff =
+        <agent_client_protocol::v1::schema::Diff as serde::Deserialize>::deserialize(entry).ok()?;
     super::diff_content(&diff.path, diff.old_text.as_deref(), Some(&diff.new_text))
 }
 
