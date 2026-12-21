@@ -21,6 +21,7 @@ struct Model {
     release: Arc<Notify>,
     turn: usize,
     answers: [&'static str; 2],
+    fail_foreground: bool,
     follow_up: crate::modes::FollowUp,
 }
 struct Turn(VecDeque<ModelTurnEvent>);
@@ -37,7 +38,7 @@ impl ModelSession for Model {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
-        request: TurnRequest,
+        mut request: TurnRequest,
         _: Option<TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         self.turn += 1;
@@ -67,6 +68,16 @@ impl ModelSession for Model {
                     }
                 }
                 assert!(self.tasks.list_running().await.is_empty());
+                if self.fail_foreground {
+                    crate::ExecutionModes {
+                        persistent: true,
+                        ..Default::default()
+                    }
+                    .apply(&mut request);
+                    return Err(LoopError::Provider(
+                        "protocol error: interrupted stream".into(),
+                    ));
+                }
                 (
                     vec![Item::text(ItemKind::Assistant, self.answers[0])],
                     FinishReason::Completed,
@@ -156,11 +167,21 @@ impl Tool for Gate {
 #[tokio::test]
 async fn last_completion_queued_during_final_turn_is_not_lost() {
     assert_eq!(
-        detached_reply(["", "resumed final answer"], crate::modes::FollowUp::Off).await,
+        detached_reply(
+            ["", "resumed final answer"],
+            crate::modes::FollowUp::Off,
+            false
+        )
+        .await,
         "resumed final answer"
     );
     assert_eq!(
-        detached_reply(["foreground answer", ""], crate::modes::FollowUp::Off).await,
+        detached_reply(
+            ["foreground answer", ""],
+            crate::modes::FollowUp::Off,
+            false
+        )
+        .await,
         "foreground answer"
     );
 }
@@ -170,14 +191,27 @@ async fn persistent_worker_receives_queued_result_before_discovery() {
     assert_eq!(
         detached_reply(
             ["waiting", "processed result"],
-            crate::modes::FollowUp::Persistent
+            crate::modes::FollowUp::Persistent,
+            false
         )
         .await,
         "processed result"
     );
 }
 
-async fn detached_reply(answers: [&'static str; 2], follow_up: crate::modes::FollowUp) -> String {
+#[tokio::test]
+async fn persistent_headless_protocol_error_consumes_queued_result() {
+    assert_eq!(
+        detached_reply(["", "recovered"], crate::modes::FollowUp::Persistent, true).await,
+        "recovered"
+    );
+}
+
+async fn detached_reply(
+    answers: [&'static str; 2],
+    follow_up: crate::modes::FollowUp,
+    fail_foreground: bool,
+) -> String {
     let manager = AsyncTaskManager::new()
         .routing(|_: &ToolRequest| RoutingDecision::ForegroundThenDetachAfter(Duration::ZERO));
     let tasks = manager.handle();
@@ -199,6 +233,7 @@ async fn detached_reply(answers: [&'static str; 2], follow_up: crate::modes::Fol
             release,
             turn: 0,
             answers,
+            fail_foreground,
             follow_up,
         })
         .add_tool_source(tools)

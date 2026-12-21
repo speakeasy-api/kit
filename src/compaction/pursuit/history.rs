@@ -19,13 +19,26 @@ fn budget_bytes(context_window: usize) -> usize {
 }
 
 pub(in crate::compaction) fn load(items: &[Item], context_window: usize) -> History {
-    // The marker is committed before discovery starts. Replay it even if the
-    // preceding discovery was cancelled before it could save a checkpoint.
+    // Discovery is append-only. Count every settled round since the last
+    // compaction, but only normalize the suffix that could fit the brief.
+    let budget = budget_bytes(context_window);
     let mut pending = Vec::new();
+    let mut pending_bytes = 0;
+    let mut total = 0usize;
     let mut history = History::default();
     for item in items.iter().rev() {
-        if let Some(line) = crate::modes::pending_handoff(item) {
-            pending.push(line);
+        if let Some(outcome) = crate::modes::pending_handoff(item) {
+            total += 1;
+            if pending_bytes < budget {
+                let line = outcome.split_whitespace().collect::<Vec<_>>().join(" ");
+                let line = if line.is_empty() {
+                    "(no outcome reported)".into()
+                } else {
+                    truncate_head_tail_bytes(&line, LINE_BYTES, "…", 3, 4)
+                };
+                pending_bytes += line.len() + 1;
+                pending.push(line);
+            }
         }
         if let Some(snapshot) = item.metadata.get(HISTORY)
             && let Ok(saved) = History::deserialize(snapshot)
@@ -38,17 +51,8 @@ pub(in crate::compaction) fn load(items: &[Item], context_window: usize) -> Hist
             break;
         }
     }
-    for outcome in pending.into_iter().rev() {
-        let line = outcome.split_whitespace().collect::<Vec<_>>().join(" ");
-        history.lines.push(if line.is_empty() {
-            "(no outcome reported)".into()
-        } else {
-            truncate_head_tail_bytes(&line, LINE_BYTES, "…", 3, 4)
-        });
-        history.total = history.total.saturating_add(1);
-    }
-
-    let budget = budget_bytes(context_window);
+    history.total = history.total.saturating_add(total);
+    history.lines.extend(pending.into_iter().rev());
     let size = history.lines.iter().map(String::len).sum::<usize>()
         + history.lines.len().saturating_sub(1);
     if history.total == history.lines.len() && size <= budget {
@@ -170,6 +174,21 @@ mod tests {
         assert!(text.len() <= 80);
         assert!(text.starts_with("[20 rounds total; earlier outcomes omitted]"));
         assert!(text.ends_with("worker 19\nworker 20"));
+    }
+
+    #[test]
+    fn append_only_run_counts_all_rounds_and_pins_only_the_suffix() {
+        let items = (1..=10_000)
+            .map(|i| outcome(&format!("completed {i}")))
+            .collect::<Vec<_>>();
+        let history = load(&items, 4096);
+        let text = history.render();
+        assert!(text.starts_with("[10000 rounds total; earlier outcomes omitted]"));
+        assert!(text.ends_with("completed 9999\ncompleted 10000"));
+        assert!(text.len() <= budget_bytes(4096));
+        let mut summary = Item::text(ItemKind::User, "checkpoint");
+        history.save(&mut summary);
+        assert_eq!(load(&[summary], 4096).render(), text);
     }
 
     #[test]

@@ -1,5 +1,4 @@
 use std::{
-    collections::VecDeque,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -1242,13 +1241,14 @@ impl ModelSession for SelectableSession {
         request
             .transcript
             .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
+        crate::compaction::pursuit::project(&mut request.transcript);
         let mut modes = self.active.execution_modes;
         modes.persistent &= crate::compaction::pursuit::eligible();
         let follow_up = modes.apply(&mut request);
         expose_background_call_ids(&mut request);
         let inner = self.inner.begin_turn(request, cancellation).await?;
         Ok(SelectableTurn {
-            output: WorkerOutput::new(self.selection.clone(), follow_up),
+            follow_up,
             inner,
             model: self.active.model.id(),
         })
@@ -1265,115 +1265,14 @@ impl ModelSession for SelectableSession {
 
 /// Records which model produced each usage, since the selection can later change.
 pub struct SelectableTurn {
-    output: WorkerOutput,
+    follow_up: crate::modes::FollowUp,
     inner: KitTurn,
     model: String,
-}
-
-/// A worker can emit an update before a tool call, or a final handoff.
-/// Hold only text deltas until we know which it is. Finished still contains
-/// the complete unmodified items for the transcript and discovery agent.
-struct WorkerOutput {
-    selection: Arc<Mutex<SessionSelection>>,
-    buffer_text: bool,
-    text_parts: Vec<PartId>,
-    pending: VecDeque<ModelTurnEvent>,
-    ready: VecDeque<ModelTurnEvent>,
-}
-
-impl WorkerOutput {
-    fn new(selection: Arc<Mutex<SessionSelection>>, follow_up: crate::modes::FollowUp) -> Self {
-        Self {
-            selection,
-            buffer_text: follow_up == crate::modes::FollowUp::Persistent,
-            text_parts: Vec::new(),
-            pending: VecDeque::new(),
-            ready: VecDeque::new(),
-        }
-    }
-
-    fn push(&mut self, event: ModelTurnEvent, media: Option<&PartId>) -> Result<(), LoopError> {
-        match &event {
-            ModelTurnEvent::Finished(result) => {
-                // A toggle changes the decision at this boundary without
-                // cancelling the in-flight inference or changing its model.
-                let mut modes = self
-                    .selection
-                    .lock()
-                    .map_err(|_| {
-                        LoopError::InvalidState("session selection lock is poisoned".into())
-                    })?
-                    .execution_modes;
-                modes.persistent &= crate::compaction::pursuit::eligible();
-                if modes.persistent
-                    && result.finish_reason == agentkit_core::FinishReason::Completed
-                {
-                    self.pending.clear();
-                } else {
-                    self.ready.append(&mut self.pending);
-                }
-                let mut event = Some(event);
-                modes.follow_up().stamp(&mut event);
-                self.ready.extend(event);
-                return Ok(());
-            }
-            ModelTurnEvent::ResponseAttemptSuperseded => {
-                self.pending.clear();
-                self.text_parts.clear();
-            }
-            ModelTurnEvent::ToolCall(_)
-            | ModelTurnEvent::Delta(
-                Delta::BeginPart {
-                    kind: PartKind::ToolCall,
-                    ..
-                }
-                | Delta::CommitPart {
-                    part: Part::ToolCall(_),
-                },
-            ) => {
-                self.ready.append(&mut self.pending);
-            }
-            ModelTurnEvent::Delta(delta) if self.buffer_text => {
-                let text = match delta {
-                    Delta::BeginPart {
-                        kind: PartKind::Text,
-                        part_id,
-                    } => {
-                        // OpenRouter renders media as text labels. Let those
-                        // labels through; they are not handoff prose.
-                        if media == Some(part_id) {
-                            self.ready.push_back(event);
-                            return Ok(());
-                        }
-                        self.text_parts.push(part_id.clone());
-                        true
-                    }
-                    Delta::AppendText { part_id, .. }
-                    | Delta::AppendBytes { part_id, .. }
-                    | Delta::ReplaceStructured { part_id, .. }
-                    | Delta::SetMetadata { part_id, .. } => self.text_parts.contains(part_id),
-                    Delta::CommitPart {
-                        part: Part::Text(_),
-                    } => true,
-                    _ => false,
-                };
-                if text {
-                    self.pending.push_back(event);
-                    return Ok(());
-                }
-            }
-            _ => {}
-        }
-        self.ready.push_back(event);
-        Ok(())
-    }
 }
 
 #[async_trait]
 impl ModelTurn for SelectableTurn {
     fn on_cancelled(&mut self) {
-        self.output.pending.clear();
-        self.output.ready.clear();
         self.inner.on_cancelled();
     }
 
@@ -1381,26 +1280,16 @@ impl ModelTurn for SelectableTurn {
         &mut self,
         cancellation: Option<TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        loop {
-            if cancellation
-                .as_ref()
-                .is_some_and(TurnCancellation::is_cancelled)
-            {
-                return Err(LoopError::Cancelled);
-            }
-            if !self.output.ready.is_empty() {
-                break;
-            }
-            let Some(event) = self.inner.next_event(cancellation.clone()).await? else {
-                return Ok(None);
-            };
-            let media = match &self.inner {
-                KitTurn::OpenRouter(turn) | KitTurn::Speakeasy(turn) => turn.media_part.as_ref(),
-                _ => None,
-            };
-            self.output.push(event, media)?;
+        if cancellation
+            .as_ref()
+            .is_some_and(TurnCancellation::is_cancelled)
+        {
+            return Err(LoopError::Cancelled);
         }
-        let mut event = self.output.ready.pop_front();
+        // Stream the answer. The assignment owns its completion stamp even
+        // if scheduling is disabled during inference.
+        let mut event = self.inner.next_event(cancellation).await?;
+        self.follow_up.stamp(&mut event);
         stamp_usage_model(&mut event, &self.model);
         Ok(event)
     }
@@ -4500,111 +4389,6 @@ mod tests {
     }
 
     #[test]
-    fn persistent_worker_uses_live_mode_at_completion_and_preserves_items() {
-        let adapter = SelectableAdapter::new(ProviderKind::OpenRouter, "test/model").unwrap();
-        let on = crate::ExecutionModes {
-            persistent: true,
-            ..Default::default()
-        };
-        let off = crate::ExecutionModes::default();
-        let handoff = ModelTurnResult {
-            model: None,
-            response_id: None,
-            finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::Assistant, "unverified")],
-            usage: None,
-            metadata: MetadataMap::new(),
-        };
-        for (start, end) in [(on, on), (on, off), (off, on), (off, off)] {
-            adapter.select_execution_modes(start).unwrap();
-            let mut output = super::WorkerOutput::new(adapter.selection.clone(), start.follow_up());
-            let text = ModelTurnEvent::Delta(Delta::CommitPart {
-                part: Part::text("unverified"),
-            });
-            output.push(text.clone(), None).unwrap();
-            if start.persistent {
-                assert!(output.ready.is_empty());
-            } else {
-                assert_eq!(output.ready.pop_front(), Some(text.clone()));
-            }
-            adapter.select_execution_modes(end).unwrap();
-            output
-                .push(ModelTurnEvent::Finished(handoff.clone()), None)
-                .unwrap();
-            if start.persistent && !end.persistent {
-                assert_eq!(output.ready.pop_front(), Some(text));
-            }
-            let Some(ModelTurnEvent::Finished(result)) = output.ready.pop_front() else {
-                panic!("expected an intact worker completion")
-            };
-            assert_eq!(result.output_items, handoff.output_items);
-            assert_eq!(
-                result.metadata.contains_key("kit.persistent"),
-                end.persistent
-            );
-        }
-    }
-
-    #[test]
-    fn persistent_worker_discards_superseded_text_and_releases_tool_progress() {
-        let adapter = SelectableAdapter::new(ProviderKind::OpenRouter, "test/model").unwrap();
-        let mut output = super::WorkerOutput::new(
-            adapter.selection.clone(),
-            crate::modes::FollowUp::Persistent,
-        );
-        output
-            .push(
-                ModelTurnEvent::Delta(Delta::CommitPart {
-                    part: Part::text("obsolete"),
-                }),
-                None,
-            )
-            .unwrap();
-        output
-            .push(ModelTurnEvent::ResponseAttemptSuperseded, None)
-            .unwrap();
-        assert_eq!(
-            output.ready.pop_front(),
-            Some(ModelTurnEvent::ResponseAttemptSuperseded)
-        );
-        let part_id = PartId::new("text");
-        let update = [
-            ModelTurnEvent::Delta(Delta::BeginPart {
-                kind: PartKind::Text,
-                part_id: part_id.clone(),
-            }),
-            ModelTurnEvent::Delta(Delta::AppendText {
-                part_id,
-                chunk: "progress".into(),
-            }),
-        ];
-        for event in &update {
-            output.push(event.clone(), None).unwrap();
-        }
-        assert!(output.ready.is_empty());
-        let media_id = PartId::new("media");
-        let media = ModelTurnEvent::Delta(Delta::BeginPart {
-            kind: PartKind::Text,
-            part_id: media_id.clone(),
-        });
-        output.push(media.clone(), Some(&media_id)).unwrap();
-        let label = ModelTurnEvent::Delta(Delta::AppendText {
-            part_id: media_id,
-            chunk: "[Image #1]".into(),
-        });
-        output.push(label.clone(), None).unwrap();
-        assert_eq!(output.ready.pop_front(), Some(media));
-        assert_eq!(output.ready.pop_front(), Some(label));
-        let call = ModelTurnEvent::ToolCall(agentkit_core::ToolCallPart::new(
-            "tool",
-            "compose",
-            json!({}),
-        ));
-        output.push(call.clone(), None).unwrap();
-        assert_eq!(output.ready, [update[0].clone(), update[1].clone(), call]);
-    }
-
-    #[test]
     fn compaction_snapshot_rejects_poisoned_selection() {
         let adapter = SelectableAdapter::new_with_credentials_effort_and_openrouter_key(
             ProviderKind::OpenRouter,
@@ -4624,25 +4408,6 @@ mod tests {
         assert!(adapter.select_execution_modes(Default::default()).is_err());
         assert!(adapter.compaction_snapshot().is_err());
         assert!(adapter.selection_revision().is_err());
-        let mut output = super::WorkerOutput::new(
-            adapter.selection.clone(),
-            crate::modes::FollowUp::Persistent,
-        );
-        assert!(matches!(
-            output.push(
-                ModelTurnEvent::Finished(ModelTurnResult {
-                    model: None,
-                    response_id: None,
-                    finish_reason: FinishReason::Completed,
-                    output_items: vec![],
-                    usage: None,
-                    metadata: MetadataMap::new(),
-                }),
-                None
-            ),
-            Err(LoopError::InvalidState(_))
-        ));
-        assert!(output.ready.is_empty());
     }
 
     #[test]

@@ -214,6 +214,14 @@ use crate::{
     session,
 };
 
+/// Discovery shares the owning tree's budget, never its lifecycle registry.
+#[derive(Clone)]
+pub(crate) struct DiscoveryConfig {
+    pub(crate) child: ChildConfig,
+    tree_slots: TreeSlots,
+    capacity: Arc<Semaphore>,
+}
+
 #[derive(Clone)]
 pub struct Subagents {
     config: ChildConfig,
@@ -545,15 +553,33 @@ impl Subagents {
         Ok(root)
     }
 
+    pub(crate) fn discovery_config(&self, owner_session: &str) -> DiscoveryConfig {
+        DiscoveryConfig {
+            child: ChildConfig {
+                prompt_cache_key: Some(format!("discovery-{owner_session}")),
+                ..self.child_config()
+            },
+            tree_slots: self.tree_slots.clone(),
+            capacity: self.capacity.clone(),
+        }
+    }
+
     pub(crate) async fn run_discovery(
-        config: ChildConfig,
+        config: DiscoveryConfig,
         prompt: String,
         depth: usize,
         cancellation: TurnCancellation,
     ) -> Result<String, ChildError> {
+        if cancellation.is_cancelled() {
+            return Err(ChildError::Cancelled);
+        }
         // A private manager lets us retire even a failed first turn without
         // closing the parent's other children or deleting the child transcript.
-        let manager = Self::new(config);
+        let manager = Self {
+            tree_slots: config.tree_slots,
+            capacity: config.capacity,
+            ..Self::new(config.child)
+        };
         let result = manager
             .create(
                 ChildPrompt::Text(prompt),
@@ -746,6 +772,11 @@ impl Subagents {
         {
             Ok(output) => output,
             Err(error) => return Err(self.retain_failed_turn(&id, &state, &child, error).await),
+        };
+        let output = if discovery {
+            output.terminal_message()
+        } else {
+            output
         };
         let (output, updates) = turn_output(output, contract);
         let mut locked = state.lock().await;

@@ -79,6 +79,10 @@ fn initialize_params(version: Version) -> Result<Value, Error> {
                 .subagents(v1::SubagentCapabilities::default())
                 .session(
                     v1::ClientSessionCapabilities::new()
+                        .config_options(
+                            v1::SessionConfigOptionsCapabilities::new()
+                                .boolean(v1::BooleanConfigOptionCapabilities::new()),
+                        )
                         .compaction(v1::CompactionCapabilities::default())
                         .notices(v1::NoticeCapabilities::default()),
                 ),
@@ -372,6 +376,11 @@ mod tests {
 
     #[test]
     fn handshake_identifies_kit_without_advertising_services() {
+        let legacy = initialize_params(Version::V1).unwrap();
+        assert_eq!(
+            legacy["clientCapabilities"]["session"]["configOptions"]["boolean"],
+            json!({})
+        );
         let params = initialize_params(Version::V2).unwrap();
         assert_eq!(params["protocolVersion"], 2);
         assert_eq!(params["clientInfo"], params["info"]);

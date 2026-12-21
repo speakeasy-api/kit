@@ -191,6 +191,7 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let skills = runtime.current_skills().await.unwrap();
     let actor = tokio::spawn(session_actor(SessionActor {
+        boolean_config: true,
         output: PromptOutput::new(client),
         subagents: None,
         voice_monitor: crate::runtime::voice_state::VoiceState::default().monitor(&[]),

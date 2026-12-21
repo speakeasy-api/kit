@@ -3022,6 +3022,7 @@ impl CompactionStrategy for SummarizeForContinuation {
                 .enumerate()
                 .filter_map(|(i, item)| (Some(i) != retained).then_some(item)),
         );
+        let attachments = pursuit::latest_attachments(&summarized);
         let work_history =
             pursuit::history::load(&summarized, pursuit::history_window(&request.transcript));
         let mut summary = backend
@@ -3033,6 +3034,7 @@ impl CompactionStrategy for SummarizeForContinuation {
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
             pursuit::pin(item, direction);
+            pursuit::pin_attachments(item, attachments);
             work_history.save(item);
         }
         for (index, item) in summary.items.iter_mut().enumerate() {
@@ -3201,6 +3203,37 @@ impl Drop for CompactionLifecycle<'_, '_> {
 }
 
 impl AutomaticCompactor {
+    // A discovery ends this step with one assistant item. Appending preserves
+    // all replay identities, including on an immediate yield. Only provider
+    // requests discard earlier workers; discovery is not a compaction.
+    async fn append_decision(
+        &self,
+        cursor: &mut TranscriptCursor<'_>,
+        ctx: &LoopCtx<'_>,
+    ) -> Result<(), LoopError> {
+        use agentkit_loop::{TranscriptEvent, TranscriptObserver};
+        let discovery = self
+            .pursuit
+            .as_ref()
+            .ok_or_else(|| LoopError::InvalidState("persistent discovery is unavailable".into()))?;
+        if let Some(preparation) = &self.preparation {
+            preparation.cancel(false);
+        }
+        let item = discovery.run(cursor, ctx).await?;
+        let event = TranscriptEvent {
+            session_id: ctx.session_id,
+            item: &item,
+        };
+        if let Some(observer) = &self.persistence {
+            observer.on_transcript_event(event.clone());
+        }
+        if let Some(mirror) = &self.mirror {
+            mirror.on_transcript_event(event);
+        }
+        cursor.push(item);
+        Ok(())
+    }
+
     async fn mutate_inner(
         &self,
         cursor: &mut TranscriptCursor<'_>,
@@ -3223,12 +3256,14 @@ impl AutomaticCompactor {
             }
             _ => handoff.is_some(),
         };
+        if discover && ctx.recovery.is_none() {
+            return self.append_decision(cursor, &ctx).await;
+        }
         let reason = ctx
             .recovery
             .map(|recovery| {
                 CompactionReason::Custom(format!("context-length-rejected:{}", recovery.attempt))
             })
-            .or_else(|| discover.then(|| CompactionReason::Custom("persistent-discovery".into())))
             .or_else(|| self.inner.should_compact(cursor.as_slice(), ctx.point));
         let Some(reason) = reason else {
             if let Some(preparation) = &self.preparation {
@@ -3258,7 +3293,7 @@ impl AutomaticCompactor {
         let preparation_wait_started = Instant::now();
         let mut sanitized_auto = None;
         let prepared = if let Some(preparation) = &self.preparation {
-            if discover || matches!(reason, CompactionReason::Manual) {
+            if matches!(reason, CompactionReason::Manual) {
                 preparation.cancel(false);
                 None
             } else {
@@ -3290,13 +3325,6 @@ impl AutomaticCompactor {
         let used_prepared = prepared.is_some();
         let result = if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
             Err(CompactionError::Cancelled)
-        } else if discover {
-            // The worker already committed this cycle. A mode change affects
-            // the next completion, never an in-flight discovery or assignment.
-            let discovery = self.pursuit.as_ref().ok_or_else(|| {
-                LoopError::InvalidState("persistent discovery is unavailable".into())
-            })?;
-            discovery.run(cursor.as_slice(), &ctx).await
         } else if let Some(prepared) = prepared {
             Ok(prepared)
         } else {
@@ -3383,8 +3411,20 @@ impl AutomaticCompactor {
                         .join("\n");
                     metadata.insert("summary".into(), text.into());
                 }
+                let follow_up = matches!(reason, CompactionReason::Manual)
+                    && cursor
+                        .last()
+                        .and_then(manual_message)
+                        .is_some_and(|(_, suffix)| !suffix.is_empty());
                 **cursor = compacted;
                 lifecycle.finish(true, timed(metadata));
+                if follow_up
+                    && let Some(discovery) = &self.pursuit
+                    && let Some(item) = cursor.last()
+                    && discovery.starts_round(item)?
+                {
+                    return self.append_decision(cursor, &ctx).await;
+                }
                 Ok(())
             }
             Err(error) => {

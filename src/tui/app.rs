@@ -1040,6 +1040,7 @@ pub struct App {
     pub model_switch: Option<ModelSwitch>,
     next_model_switch: u64,
     pub reasoning_effort: String,
+    pub select_modes: std::collections::BTreeSet<&'static str>,
     pub execution_modes: std::collections::BTreeMap<&'static str, bool>,
     pub effort_choices: Vec<EffortChoice>,
     pub effort_dialog: Option<EffortDialog>,
@@ -1528,6 +1529,7 @@ impl App {
             model_switch: None,
             next_model_switch: 0,
             reasoning_effort: "default".into(),
+            select_modes: Default::default(),
             execution_modes: Default::default(),
             effort_choices: Vec::new(),
             effort_dialog: None,
@@ -5826,10 +5828,11 @@ impl App {
                     }
                     return Action::Voice(control);
                 }
-                let live_toggle = matches!(
-                    parse(self.editor.text(), !self.auth_methods.is_empty()),
-                    Parsed::ExecutionMode("persistent", _)
-                );
+                let live_toggle = !self.select_modes.contains("persistent")
+                    && matches!(
+                        parse(self.editor.text(), !self.auth_methods.is_empty()),
+                        Parsed::ExecutionMode("persistent", _)
+                    );
                 let delivery = if self.working() && !live_toggle {
                     if self.phase != Phase::Working {
                         self.toast("the agent is waiting for required input");
@@ -11863,6 +11866,20 @@ mod tests {
             Action::None
         ));
         assert_eq!(app.editor.text(), "/ultra off");
+    }
+
+    #[test]
+    fn legacy_persistent_select_waits_for_idle() {
+        let mut app = app();
+        app.phase = Phase::Working;
+        app.execution_modes.insert("persistent", true);
+        app.select_modes.insert("persistent");
+        app.editor.insert_str("/persistent off");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "/persistent off");
     }
 
     #[test]

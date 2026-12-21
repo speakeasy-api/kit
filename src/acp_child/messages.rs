@@ -84,11 +84,29 @@ impl Messages {
         self.retained_bytes
     }
 
-    pub(super) fn finish(&mut self) -> String {
+    /// Append the ordinary transcript and retain the terminal message boundary
+    /// without storing a second copy of the answer.
+    pub(super) fn finish_into(&mut self, text: &mut String) -> Option<usize> {
         self.retained_bytes = 0;
         let mut entries: Vec<_> = std::mem::take(&mut self.entries).into_values().collect();
         entries.sort_by_key(|(position, _)| *position);
-        entries.into_iter().map(|(_, text)| text).collect()
+        let mut terminal = None;
+        for (_, message) in entries {
+            terminal = Some(text.len());
+            text.push_str(&message);
+        }
+        terminal
+    }
+}
+
+#[cfg(test)]
+mod test_support {
+    impl super::Messages {
+        pub(in crate::acp_child) fn finish(&mut self) -> String {
+            let mut text = String::new();
+            self.finish_into(&mut text);
+            text
+        }
     }
 }
 

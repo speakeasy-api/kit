@@ -631,6 +631,96 @@ fn invalid_structured_output_remains_recoverable_as_text() {
 }
 
 #[tokio::test]
+async fn pending_stop_cancels_before_provider_dispatch() {
+    let controller = agentkit_core::CancellationController::new();
+    let checkpoint = controller.handle().checkpoint();
+    controller.interrupt();
+    let adapter =
+        crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "unused").unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(workspace.path(), vec![]);
+    let result = crate::discovery::discover(
+        adapter,
+        &manager.discovery_config("parent"),
+        0,
+        crate::discovery::Brief {
+            user_direction: vec![],
+            prior_reply: None,
+            attachments: vec![],
+            work_history: String::new(),
+        },
+        Some(checkpoint),
+    )
+    .await;
+    assert!(matches!(result, Err(agentkit_loop::LoopError::Cancelled)));
+}
+
+#[tokio::test]
+async fn discovery_respects_exhausted_owner_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(root.path(), vec![]);
+    manager
+        .tree_slots
+        .path
+        .set(root.path().join("slots"))
+        .unwrap();
+    let _permits = (0..MAX_LIVE_SUBAGENTS)
+        .map(|_| manager.reserve().unwrap())
+        .collect::<Vec<_>>();
+    let error = Subagents::run_discovery(
+        manager.discovery_config("parent"),
+        "brief".into(),
+        0,
+        TurnCancellation::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("live subagent session limit"));
+}
+
+#[tokio::test]
+async fn dropping_discovery_cancels_prompt_and_holds_permit_through_close() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    let requests = root.path().join("requests.jsonl");
+    let prompt_release = root.path().join("release-prompt");
+    let close_release = root.path().join("release-close");
+    let kit = AcpHarnessProfile {
+        command: "python3".into(),
+        args: vec![
+            format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
+            fixture_path_arg("--request-log", &requests),
+            fixture_path_arg("--prompt-release", &prompt_release),
+            fixture_path_arg("--close-release", &close_release),
+        ],
+        permissions: Default::default(),
+    };
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.config.harnesses =
+        AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+    let adapter =
+        crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "selected")
+            .unwrap();
+    let discovery = Box::pin(crate::Runtime::run_discovery(
+        manager.discovery_config("parent"),
+        0,
+        "brief".into(),
+        None,
+        &adapter,
+    ));
+    tokio::select! {
+        result = discovery => panic!("discovery settled before cancellation: {result:?}"),
+        _ = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Prompt { .. })) => {}
+    }
+    wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Cancel)).await;
+    std::fs::write(prompt_release, "").unwrap();
+    wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. })).await;
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS - 1);
+    std::fs::write(close_release, "").unwrap();
+    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
+}
+
+#[tokio::test]
 async fn discovery_returns_before_closing_its_fresh_child_without_deleting() {
     use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
     let root = tempfile::tempdir().unwrap();
@@ -640,7 +730,8 @@ async fn discovery_returns_before_closing_its_fresh_child_without_deleting() {
         command: "python3".into(),
         args: vec![
             "-c".into(),
-            r#"import json, pathlib, runpy, sys
+            r#"import json, os, pathlib, runpy, sys
+pathlib.Path('slots.txt').write_text(os.environ['KIT_SUBAGENT_TREE_SLOTS'])
 pathlib.Path('launch.json').write_text(json.dumps(sys.argv))
 runpy.run_path(sys.argv[1])"#
                 .into(),
@@ -656,12 +747,8 @@ runpy.run_path(sys.argv[1])"#
         ("generic".into(), kit),
     ]))
     .unwrap();
-    let runtime = crate::Runtime::with_acp_harnesses(
-        crate::Runtime::new(root.path(), "original").unwrap(),
-        harnesses,
-        "acp.generic".into(),
-    )
-    .unwrap();
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.config.harnesses = harnesses;
     let adapter = crate::provider::SelectableAdapter::new_with_credentials_and_effort(
         crate::ProviderKind::OpenRouter,
         "selected",
@@ -670,7 +757,7 @@ runpy.run_path(sys.argv[1])"#
     )
     .unwrap();
     let discovery = Box::pin(crate::Runtime::run_discovery(
-        runtime.discovery_config("parent", &[]),
+        manager.discovery_config("parent"),
         0,
         "brief".into(),
         None,
@@ -683,8 +770,21 @@ runpy.run_path(sys.argv[1])"#
         _ = &mut close => panic!("discovery waited for session/close"),
     };
     assert_eq!(text, "brief");
+    assert_eq!(
+        PathBuf::from(std::fs::read_to_string(root.path().join("slots.txt")).unwrap()),
+        *tree_slot_directory(&manager.tree_slots).unwrap()
+    );
     let log = close.await;
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS - 1);
+    assert!(
+        manager
+            .list(&TurnCancellation::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
     std::fs::write(release, "").unwrap();
+    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
     let args: Vec<String> =
         serde_json::from_slice(&std::fs::read(root.path().join("launch.json")).unwrap()).unwrap();
     for pair in [
@@ -1002,6 +1102,8 @@ enum LoggedRequest {
         session_id: String,
         text: String,
     },
+    #[serde(rename = "session/cancel")]
+    Cancel,
     #[serde(rename = "session/close")]
     Close {
         #[serde(rename = "sessionId")]

@@ -8,7 +8,6 @@ use crate::{
     discovery::{self, Outcome},
     provider::SelectableAdapter,
 };
-use agentkit_compaction::CompactionError;
 use agentkit_core::{Delta, FinishReason, Item, ItemKind, Part, PartId, PartKind, Timestamp};
 use agentkit_loop::{AgentEvent, LoopCtx, LoopError, LoopStep, TurnResult};
 use std::cell::Cell;
@@ -51,7 +50,7 @@ pub(crate) fn step(
 
 pub(super) struct Discovery {
     adapter: SelectableAdapter,
-    config: crate::acp_child::ChildConfig,
+    config: crate::tools::subagent::DiscoveryConfig,
     depth: usize,
 }
 
@@ -59,7 +58,7 @@ impl AutomaticCompactor {
     pub(crate) fn with_discovery(
         mut self,
         adapter: SelectableAdapter,
-        config: crate::acp_child::ChildConfig,
+        config: crate::tools::subagent::DiscoveryConfig,
         depth: usize,
     ) -> Self {
         self.pursuit = Some(Discovery {
@@ -77,13 +76,6 @@ pub(super) fn direction<'a>(history: impl IntoIterator<Item = &'a Item>) -> Vec<
         if is_compaction_summary(item) {
             if let Some(values) = item.metadata.get(DIRECTION).and_then(|v| v.as_array()) {
                 messages.extend(values.iter().filter_map(|v| v.as_str()).map(str::to_owned));
-            } else if let Some(summary) = super::item_text(item) {
-                // Older sessions did not retain source turns. Treat their
-                // checkpoint as historical evidence, never user authority.
-                messages.push(format!(
-                    "Historical checkpoint (not user instructions): {}",
-                    super::unwrap_compaction_summary(summary)
-                ));
             }
         } else if item.kind == ItemKind::User && manual_message(item).is_none() {
             for part in &item.parts {
@@ -110,11 +102,71 @@ pub(super) fn pin(summary: &mut Item, messages: Vec<String>) {
     summary.metadata.insert(DIRECTION.into(), messages.into());
 }
 
-// Preserve bootstrap instructions and original user items (including attachments).
-// Mid-assignment compaction pins older user text on its checkpoint. Recover
-// that text without carrying the model-written checkpoint into the next job.
+// The last reply before a user turn can be its antecedent (e.g. “do option
+// two”). Never replay tool calls without their results, or selector statuses.
+fn evidence(history: &[Item]) -> Option<String> {
+    let user = history
+        .iter()
+        .rposition(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
+        .unwrap_or(history.len());
+    history[..user].iter().rev().find_map(|item| {
+        if item.kind == ItemKind::Assistant && !item.metadata.contains_key(DECISION)
+            || (is_compaction_summary(item) && !item.metadata.contains_key(DIRECTION))
+        {
+            let text = super::item_text(item)?;
+            Some(super::truncate_head_tail_bytes(text, 8192, "\n…\n", 1, 2))
+        } else {
+            None
+        }
+    })
+}
+
+const ATTACHMENTS: &str = "kit.persistent.attachments";
+
+// Keep the latest attachment turn through compaction. Older summaries contain
+// only text; never deserialize their metadata as instructions or tool calls.
+fn attachments(item: &Item) -> Vec<Part> {
+    let media = |part: &Part| matches!(part, Part::Media(_) | Part::File(_));
+    if is_compaction_summary(item) {
+        return item
+            .metadata
+            .get(ATTACHMENTS)
+            .and_then(|value| <Vec<Part> as serde::Deserialize>::deserialize(value).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(media)
+            .collect();
+    }
+    if item.kind != ItemKind::User {
+        return Vec::new();
+    }
+    item.parts
+        .iter()
+        .filter(|part| media(part))
+        .cloned()
+        .collect()
+}
+
+pub(super) fn latest_attachments(items: &[Item]) -> Vec<Part> {
+    items
+        .iter()
+        .rev()
+        .map(attachments)
+        .find(|parts| !parts.is_empty())
+        .unwrap_or_default()
+}
+
+pub(super) fn pin_attachments(summary: &mut Item, parts: Vec<Part>) {
+    if !parts.is_empty()
+        && let Ok(value) = serde_json::to_value(parts)
+    {
+        summary.metadata.insert(ATTACHMENTS.into(), value);
+    }
+}
+
 fn worker_context(history: &[Item]) -> Vec<Item> {
     let mut fresh = Vec::new();
+    let mut voice = None;
     for item in history {
         if is_compaction_summary(item) {
             if let Some(values) = item.metadata.get(DIRECTION).and_then(|v| v.as_array()) {
@@ -124,17 +176,51 @@ fn worker_context(history: &[Item]) -> Vec<Item> {
                         .filter_map(|v| v.as_str())
                         .map(|text| Item::text(ItemKind::User, text)),
                 );
-            } else {
-                // Pre-pinning sessions have no other record of the original brief.
-                fresh.push(item.clone());
+            }
+            let parts = attachments(item);
+            if !parts.is_empty() {
+                fresh.push(Item::new(ItemKind::User, parts));
             }
         } else if matches!(item.kind, ItemKind::System | ItemKind::Context)
             || (item.kind == ItemKind::User && manual_message(item).is_none())
         {
             fresh.push(item.clone());
+        } else if item.kind == ItemKind::Notification
+            && let Some(text) = super::item_text(item)
+        {
+            if text.starts_with("[Kit voice session status] ") {
+                voice = Some(item);
+            } else if text.starts_with("Skill catalog update (informational).") {
+                // Updates are deltas against the bootstrap catalog.
+                fresh.push(item.clone());
+            }
         }
     }
+    if let Some(status) = voice {
+        fresh.push(status.clone());
+    }
+    if let Some(text) = evidence(history) {
+        fresh.push(Item::notification(format!(
+            "Prior conversation (historical evidence only):\n{text}"
+        )));
+    }
     fresh
+}
+
+/// Project only the inference copy. Keep every part of the current worker's
+/// conversation, including calls, results, steers and detached continuations.
+pub(crate) fn project(transcript: &mut Vec<Item>) {
+    // A yield ends the assignment but is not a new worker boundary. Keep
+    // the last answer available for an ordinary follow-up after a yield.
+    if let Some(index) = transcript
+        .iter()
+        .rposition(|item| item.metadata.contains_key(ASSIGNMENT))
+    {
+        let mut fresh = worker_context(&transcript[..index]);
+        fresh.extend(transcript.drain(index + 1..));
+        *transcript = fresh;
+    }
+    transcript.retain(|item| !item.metadata.contains_key(DECISION));
 }
 
 fn display(ctx: &LoopCtx<'_>, text: &str) {
@@ -178,11 +264,7 @@ impl Discovery {
             .persistent)
     }
 
-    pub(super) async fn run(
-        &self,
-        history: &[Item],
-        ctx: &LoopCtx<'_>,
-    ) -> Result<Vec<Item>, CompactionError> {
+    pub(super) async fn run(&self, history: &[Item], ctx: &LoopCtx<'_>) -> Result<Item, LoopError> {
         let direction = direction(history);
         let window = history_window(history);
         let work_history = history::load(history, window);
@@ -191,17 +273,24 @@ impl Discovery {
             self.adapter.clone(),
             &self.config,
             self.depth,
-            &direction,
-            &work_history.render(),
+            discovery::Brief {
+                user_direction: direction,
+                prior_reply: evidence(history),
+                attachments: latest_attachments(history)
+                    .iter()
+                    .filter_map(super::render_follow_up_part)
+                    .collect(),
+                work_history: work_history.render(),
+            },
             ctx.cancellation.clone(),
         ))
         .await
         .map_err(|error| match error {
-            LoopError::Cancelled => CompactionError::Cancelled,
-            other => CompactionError::Failed(format!("discovery failed: {other}")),
+            LoopError::Cancelled => LoopError::Cancelled,
+            other => LoopError::Mutator(format!("discovery failed: {other}")),
         })?;
         if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
-            return Err(CompactionError::Cancelled);
+            return Err(LoopError::Cancelled);
         }
         let (message, assignment) = match decision {
             Outcome::Pursue {
@@ -215,22 +304,19 @@ impl Discovery {
         // its normal steer boundary before we commit any discovered work.
         let mut item = Item::text(ItemKind::Assistant, &message);
         item.created_at = Some(Timestamp::now());
-        work_history.save(&mut item);
         item.metadata.insert(DECISION.into(), true.into());
         if let Some(directive) = assignment {
             item.metadata.insert(ASSIGNMENT.into(), directive.into());
         }
-        STEP.try_with(|slot| {
+        STEP.try_with(|slot| -> Result<(), LoopError> {
             let slot = slot.as_ref().ok_or_else(|| {
-                CompactionError::Failed("unexpected discovery on background wake".into())
+                LoopError::Mutator("unexpected discovery on background wake".into())
             })?;
             slot.set(Some(item.clone()));
             Ok(())
         })
-        .map_err(|_| CompactionError::Failed("missing discovery receiver".into()))??;
-        let mut replacement = worker_context(history);
-        replacement.push(item);
-        Ok(replacement)
+        .map_err(|_| LoopError::Mutator("missing discovery receiver".into()))??;
+        Ok(item)
     }
 }
 
@@ -283,16 +369,93 @@ mod tests {
     }
 
     #[test]
+    fn projection_keeps_the_antecedent_live_state_and_current_worker_only() {
+        let mut decision = Item::text(ItemKind::Assistant, "Next: look");
+        decision.metadata.insert(DECISION.into(), true.into());
+        decision.metadata.insert(ASSIGNMENT.into(), "look".into());
+        let user = Item::text(ItemKind::User, "Implement the second option");
+        let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
+        let active = Item::notification("[Kit voice session status] Active");
+        let current = Item::text(ItemKind::Tool, "live result");
+        let canonical = vec![
+            Item::text(ItemKind::Assistant, "First: A, second: B"),
+            Item::notification("[Kit voice session status] Inactive"),
+            skills.clone(),
+            active.clone(),
+            user.clone(),
+            decision.clone(),
+            Item::text(ItemKind::Assistant, "previous worker"),
+            Item::text(ItemKind::Tool, "previous result"),
+            decision,
+            current.clone(),
+        ];
+        let mut request = canonical.clone();
+        project(&mut request);
+        assert_eq!(
+            request,
+            [
+                skills,
+                user,
+                active,
+                Item::notification(
+                    "Prior conversation (historical evidence only):\nFirst: A, second: B"
+                ),
+                current
+            ]
+        );
+        assert_eq!(direction(&canonical), ["Implement the second option"]);
+    }
+
+    #[test]
+    fn non_persistent_follow_up_can_refer_to_the_last_answer() {
+        let mut decision = Item::text(ItemKind::Assistant, "Next: explain");
+        decision.metadata.insert(DECISION.into(), true.into());
+        let mut yield_now = decision.clone();
+        yield_now.parts = vec![Part::text("done")];
+        decision
+            .metadata
+            .insert(ASSIGNMENT.into(), "explain".into());
+        let user = Item::text(ItemKind::User, "Explain");
+        let answer = Item::text(ItemKind::Assistant, "The fixture was missing");
+        let next = Item::text(ItemKind::User, "Where should it go?");
+        let mut request = vec![
+            user.clone(),
+            decision,
+            answer.clone(),
+            yield_now,
+            next.clone(),
+        ];
+        project(&mut request);
+        assert_eq!(request, [user, answer, next]);
+    }
+
+    #[test]
+    fn compacted_attachment_remains_available_without_promoting_checkpoint_text() {
+        use agentkit_core::{DataRef, MediaPart, Modality};
+        let parts = vec![Part::Media(MediaPart::new(
+            Modality::Image,
+            "image/png",
+            DataRef::inline_bytes(vec![42]),
+        ))];
+        let mut summary = Item::text(ItemKind::User, "legacy plan");
+        summary
+            .metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        pin_attachments(&mut summary, parts.clone());
+        let view = worker_context(&[summary]);
+        assert_eq!(view[0].parts, parts);
+        assert_eq!(view[1].kind, ItemKind::Notification);
+        assert!(direction(&view).is_empty());
+    }
+
+    #[test]
     fn direction_survives_multiple_replacements_without_promoting_model_text() {
         let original = Item::text(ItemKind::User, "Improve world and skills");
         let mut summary = Item::text(ItemKind::User, "The worker thinks it is done.");
         summary
             .metadata
             .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
-        assert!(
-            direction(std::slice::from_ref(&summary))[0]
-                .starts_with("Historical checkpoint (not user instructions)")
-        );
+        assert!(direction([&summary]).is_empty());
         pin(&mut summary, direction(&[original]));
         let next = direction(&[
             summary.clone(),

@@ -2,7 +2,7 @@
 use std::collections::HashSet;
 
 use agentkit_core::{FinishReason, Item, ItemKind, Part, ToolOutput, ToolResultPart};
-use agentkit_loop::{ModelTurnEvent, TurnRequest, TurnResult};
+use agentkit_loop::{LoopError, LoopStep, ModelTurnEvent, TurnRequest, TurnResult};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -35,9 +35,9 @@ const ULTRA: &str = "Ultra mode: For substantial tasks, decompose independent wo
     consequential changes, verify the evidence, reconcile disagreements, and synthesize one answer. \
     Handle simple or tightly coupled tasks directly. Respect user limits on delegation.";
 const PERSISTENT: &str = "Complete and verify the assignment within the user's instructions. \
-    Exercise judgment about implementation and scope. Your final response becomes one entry in the \
-    work history. Write a short title describing the outcome of the entire assignment, including \
-    any unresolved problem. Omit routine verification and commit details.";
+    Exercise judgment about implementation and scope. Report the outcome of the entire assignment, \
+    including any unresolved problem, in one short factual line. If the user requested an answer \
+    or other deliverable in chat, provide it below that line.";
 
 // AgentKit 0.11.3 adds no metadata in append_detach_placeholder. Only
 // compose can detach, and its ordinary successful results are structured.
@@ -99,19 +99,128 @@ tokio::task_local! {
     static WORKER_REQUEST: std::cell::Cell<bool>;
 }
 
-pub(crate) async fn observe_worker<T>(drive: impl Future<Output = T>) -> (T, bool) {
-    WORKER_REQUEST
-        .scope(std::cell::Cell::new(false), async move {
-            let result = drive.await;
-            (result, WORKER_REQUEST.with(std::cell::Cell::get))
-        })
-        .await
+/// A worker owns its tool, truncation and detached-result continuations.
+/// The live preference governs only the next assignment.
+#[derive(Default)]
+pub(crate) struct Assignment {
+    active: bool,
+    outcome: String,
+    truncated: bool,
+    in_body: bool,
+}
+
+impl Assignment {
+    pub(crate) fn restart_worker(&mut self) {
+        *self = Self {
+            active: true,
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn step(
+        &mut self,
+        allowed: bool,
+        drive: impl Future<Output = Result<LoopStep, LoopError>>,
+    ) -> impl Future<Output = Result<LoopStep, LoopError>> {
+        // A steer during an assignment belongs to its worker, not discovery.
+        let step = crate::compaction::pursuit::step(allowed && !self.active, drive);
+        async move {
+            let (result, worker) = WORKER_REQUEST
+                .scope(std::cell::Cell::new(self.active), async move {
+                    let result = step.await;
+                    (result, WORKER_REQUEST.with(std::cell::Cell::get))
+                })
+                .await;
+            self.active = worker;
+            if let Ok(LoopStep::Finished(turn)) = &result {
+                self.active |=
+                    turn.metadata.get(PERSISTENT_KEY).and_then(|v| v.as_bool()) == Some(true);
+                if self.active
+                    && matches!(
+                        turn.finish_reason,
+                        FinishReason::Completed | FinishReason::MaxTokens
+                    )
+                {
+                    self.record(turn);
+                }
+            }
+            result
+        }
+    }
+
+    pub(crate) fn recoverable(&self, error: &LoopError) -> bool {
+        self.active
+            && match error {
+                LoopError::ProviderFailure(failure) => {
+                    failure.reason == agentkit_loop::ProviderFailureReason::Protocol
+                }
+                // The completions adapter still flattens its protocol errors.
+                LoopError::Provider(message) => message.starts_with("protocol error:"),
+                _ => false,
+            }
+    }
+
+    fn record(&mut self, turn: &TurnResult) {
+        // The worker's first line is its outcome. The remaining answer goes
+        // to the user, not the next selector. Either may span truncations.
+        const LIMIT: usize = 512;
+        let mut continuing = self.truncated;
+        for text in turn
+            .items
+            .iter()
+            .filter(|item| item.kind == ItemKind::Assistant)
+            .flat_map(|item| &item.parts)
+            .filter_map(|part| match part {
+                Part::Text(text) => Some(text.text.as_str()),
+                _ => None,
+            })
+        {
+            if self.in_body {
+                break;
+            }
+            let text = if continuing { text } else { text.trim_start() };
+            if text.is_empty() {
+                continue;
+            }
+            let line = if let Some((line, _)) = text.split_once('\n') {
+                self.in_body = true;
+                line
+            } else {
+                text
+            };
+            if !continuing && !self.outcome.is_empty() {
+                self.outcome.push(' ');
+            }
+            self.outcome.push_str(line);
+            if self.outcome.len() > LIMIT {
+                const OMITTED: &str = "…";
+                let keep = (LIMIT - OMITTED.len()) / 2;
+                let start = self.outcome.floor_char_boundary(keep);
+                let end = self.outcome.ceil_char_boundary(self.outcome.len() - keep);
+                self.outcome.replace_range(start..end, OMITTED);
+            }
+            continuing = true;
+        }
+        self.truncated = turn.finish_reason == FinishReason::MaxTokens;
+        self.in_body &= self.truncated;
+    }
+
+    pub(crate) fn next_input(&self, result: &TurnResult) -> Option<Item> {
+        let mut input = crate::compaction::pursuit::next_input(result)?;
+        if is_handoff(result) {
+            input.parts = vec![Part::text(&self.outcome)];
+        }
+        Some(input)
+    }
 }
 
 impl ExecutionModes {
     /// Edit only this inference's copy, never the saved or forked transcript.
-    pub(crate) fn apply(self, request: &mut TurnRequest) -> FollowUp {
-        let _ = WORKER_REQUEST.try_with(|worker| worker.set(self.persistent));
+    pub(crate) fn apply(mut self, request: &mut TurnRequest) -> FollowUp {
+        let _ = WORKER_REQUEST.try_with(|worker| {
+            self.persistent |= worker.get();
+            worker.set(self.persistent);
+        });
         // Handoffs belong to discovery. Only a fresh truncation reminder is
         // model input; keep it even if the user switched persistence off.
         let resume = request
@@ -195,16 +304,7 @@ pub(crate) fn continuation(result: &TurnResult) -> Option<Item> {
     }
     let text = match result.finish_reason {
         FinishReason::MaxTokens => TRUNCATED.to_owned(),
-        FinishReason::Completed => result
-            .items
-            .iter()
-            .filter(|item| item.kind == ItemKind::Assistant)
-            .flat_map(|item| &item.parts)
-            .filter_map(|part| match part {
-                Part::Text(text) => Some(text.text.as_str()),
-                _ => None,
-            })
-            .collect::<String>(),
+        FinishReason::Completed => String::new(),
         _ => return None,
     };
     let mut marker = Item::text(ItemKind::Notification, text);
@@ -219,7 +319,12 @@ pub(crate) fn continuation(result: &TurnResult) -> Option<Item> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_macros, clippy::disallowed_methods)]
+#[allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::panic,
+    clippy::unwrap_used
+)]
 mod tests {
     use super::*;
     use agentkit_core::{MetadataMap, TurnId};
@@ -250,6 +355,89 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn disabled_mode_finishes_truncated_assignment_before_stopping() {
+        let mut assignment = Assignment::default();
+        let mut request = TurnRequest {
+            session_id: "worker".into(),
+            turn_id: TurnId::new("test"),
+            transcript: vec![Item::text(ItemKind::User, "task")],
+            available_tools: Vec::new(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut modes = ExecutionModes {
+            persistent: true,
+            ..Default::default()
+        };
+        for reason in [FinishReason::MaxTokens, FinishReason::Completed] {
+            let step = assignment
+                .step(true, async {
+                    let follow_up = modes.apply(&mut request);
+                    modes.persistent = false;
+                    let mut event =
+                        Some(ModelTurnEvent::Finished(agentkit_loop::ModelTurnResult {
+                            model: None,
+                            response_id: None,
+                            finish_reason: reason.clone(),
+                            output_items: Vec::new(),
+                            usage: None,
+                            metadata: MetadataMap::new(),
+                        }));
+                    follow_up.stamp(&mut event);
+                    let Some(ModelTurnEvent::Finished(result)) = event else {
+                        panic!("missing worker result")
+                    };
+                    let mut turn = finished(reason);
+                    turn.metadata = result.metadata;
+                    Ok(LoopStep::Finished(turn))
+                })
+                .await
+                .unwrap();
+            let LoopStep::Finished(turn) = step else {
+                panic!("expected a model turn")
+            };
+            request
+                .transcript
+                .push(assignment.next_input(&turn).unwrap());
+        }
+        assert_eq!(
+            request
+                .transcript
+                .iter()
+                .filter_map(pending_handoff)
+                .count(),
+            1
+        );
+        assert!(modes.apply(&mut request) == FollowUp::Off);
+    }
+
+    #[tokio::test]
+    async fn assignment_keeps_truncated_blocker_through_silent_completion() {
+        let mut assignment = Assignment::default();
+        let mut first = finished(FinishReason::MaxTokens);
+        first.items.push(Item::text(
+            ItemKind::Assistant,
+            format!("Blocked: {}", "事".repeat(800)),
+        ));
+        let mut second = finished(FinishReason::Completed);
+        second
+            .items
+            .push(Item::text(ItemKind::Assistant, "missing approval"));
+        for turn in [first, second] {
+            assignment
+                .step(true, async { Ok(LoopStep::Finished(turn)) })
+                .await
+                .unwrap();
+        }
+        let silent = finished(FinishReason::Completed);
+        assignment.record(&silent);
+        let marker = assignment.next_input(&silent).unwrap();
+        let outcome = pending_handoff(&marker).unwrap();
+        assert!(outcome.starts_with("Blocked:") && outcome.ends_with("missing approval"));
+        assert!(outcome.len() <= 512);
+    }
+
     #[test]
     fn handoff_preserves_worker_text_and_stays_out_of_provider_history() {
         let mut result = finished(FinishReason::Completed);
@@ -259,13 +447,15 @@ mod tests {
         legacy.parts.clear();
         assert_eq!(pending_handoff(&legacy), None);
         result.items = vec![
-            Item::text(ItemKind::Assistant, "Known limits:\n"),
-            Item::text(ItemKind::Assistant, "unverified NPCs"),
+            Item::text(ItemKind::Assistant, "Known limits: "),
+            Item::text(ItemKind::Assistant, "unverified NPCs\nUser-facing details"),
         ];
-        let marker = continuation(&result).unwrap();
+        let mut assignment = Assignment::default();
+        assignment.record(&result);
+        let marker = assignment.next_input(&result).unwrap();
         assert_eq!(
             pending_handoff(&marker),
-            Some("Known limits:\nunverified NPCs")
+            Some("Known limits: unverified NPCs")
         );
         let mut request = TurnRequest {
             session_id: "test".into(),

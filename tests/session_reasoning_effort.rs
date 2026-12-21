@@ -69,6 +69,7 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
             bodies
         });
         let mut session_id = None;
+        let compact_first = initial_effort == "default";
         for (effort, persistent) in [(initial_effort, true), ("low", true), ("low", false)] {
             let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kit"));
             command
@@ -90,7 +91,11 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                     "--root",
                 ])
                 .arg(home.path())
-                .arg("hello")
+                .arg(if compact_first && session_id.is_none() {
+                    "/compact hello"
+                } else {
+                    "hello"
+                })
                 .stdin(Stdio::null())
                 .kill_on_drop(true);
             if let Some(id) = &session_id {
@@ -112,9 +117,17 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
             );
             let answer = String::from_utf8_lossy(&output.stdout);
             if persistent {
-                assert!(!answer.contains("labels fixed"), "{answer}");
+                assert_eq!(
+                    answer.contains("labels fixed"),
+                    session_id.is_none(),
+                    "{answer}"
+                );
                 assert!(answer.contains("All label bounds checked"), "{answer}");
-                assert!(!answer.contains("Blocked by clipping"), "{answer}");
+                assert_eq!(
+                    answer.contains("Blocked by clipping\non compact devices"),
+                    session_id.is_none(),
+                    "{answer}"
+                );
             } else {
                 assert!(answer.contains("hello"), "{answer}");
             }
@@ -134,6 +147,15 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                     match first["item"]["metadata"]["dev.kit.session.origin"].as_str() {
                         Some("top_level") => {
                             assert!(session_id.is_none());
+                            assert!(
+                                records.contains("labels fixed")
+                                    && records.contains("Blocked by clipping")
+                            );
+                            // Only explicit compaction may replace the transcript.
+                            assert_eq!(
+                                records.matches("\"replacement\":").count(),
+                                usize::from(compact_first)
+                            );
                             session_id =
                                 Some(path.file_stem().unwrap().to_str().unwrap().to_owned());
                         }
@@ -164,10 +186,8 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
             assert!(!body["tools"].to_string().contains("\"yield\""));
             if discovering {
                 assert!(messages.contains("user_direction") && messages.contains("hello"));
-                assert_eq!(
-                    messages.contains("Blocked by clipping on compact devices"),
-                    index >= 2
-                );
+                assert_eq!(messages.contains("Blocked by clipping"), index >= 2);
+                assert!(!messages.contains("on compact devices"));
                 assert_eq!(messages.contains("labels fixed"), index >= 4);
                 assert!(!messages.contains("Inspect and correct label bounds"));
                 let tools = body["tools"].to_string();

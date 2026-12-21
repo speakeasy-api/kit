@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -670,14 +670,29 @@ enum Command {
     },
     SetConfig {
         request: Box<wire::SetSessionConfigOptionRequest>,
-        reply: oneshot::Sender<
-            Result<wire::SetSessionConfigOptionResponse, agent_client_protocol::Error>,
-        >,
+        reply: super::ConfigReply<wire::SetSessionConfigOptionResponse>,
         cancellation: TurnCancellation,
     },
     Close {
         reply: oneshot::Sender<Result<super::SessionCloseReport, AcpRuntimeError>>,
     },
+}
+
+// A configuration request stays active from admission until its wire reply
+// has been queued. Dropping a request or its actor releases the same claim.
+struct PendingConfig(Arc<AtomicUsize>);
+
+impl PendingConfig {
+    fn begin(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for PendingConfig {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct SessionHandle {
@@ -690,6 +705,7 @@ struct SessionHandle {
     token: u64,
     commands: mpsc::Sender<Command>,
     persistence: mpsc::Sender<super::PersistenceChange<wire::SetSessionConfigOptionResponse>>,
+    pending_config: Arc<AtomicUsize>,
     integration: AcpSessionHandle,
     busy: Arc<AtomicBool>,
     background_jobs: BackgroundJobs,
@@ -1390,8 +1406,13 @@ impl Server {
             .execution_modes()
             .map_err(AcpRuntimeError::Loop)?;
         let catalog = driver.adapter.model_catalog(&current).await;
-        let config_options =
-            v2_config_options_for(&driver.adapter, &current, reasoning, modes, &catalog);
+        let config_options = v2_config_options_for(
+            driver.adapter.reasoning_efforts(),
+            &current,
+            reasoning,
+            modes,
+            &catalog,
+        );
         let model_fallback = driver.model_fallback.clone();
         let restored_context = super::usage::restored_context(
             &driver.canonical_transcript,
@@ -1585,6 +1606,7 @@ impl Server {
                     token,
                     commands: tx,
                     persistence,
+                    pending_config: Arc::default(),
                     integration: handle,
                     busy,
                     background_jobs,
@@ -1695,11 +1717,12 @@ impl Server {
         Ok((commands, busy, handle))
     }
 
-    async fn set_config(
+    fn dispatch_config(
         &self,
         request: wire::SetSessionConfigOptionRequest,
-    ) -> Result<wire::SetSessionConfigOptionResponse, agent_client_protocol::Error> {
-        let (sender, persistence, cancellation) = {
+        reply: super::ConfigReply<wire::SetSessionConfigOptionResponse>,
+    ) -> impl Future<Output = ()> + Send + 'static {
+        let admitted = (|| {
             // Publication holds this lock across registry registration and commit.
             // A poisoned map cannot establish that the session lifecycle is consistent.
             let sessions = self
@@ -1711,30 +1734,52 @@ impl Server {
                     request.session_id.to_string(),
                 ))
             })?;
-            (
+            Ok((
                 session.commands.clone(),
                 session.persistence.clone(),
                 session.integration.cancellation_handle().checkpoint(),
-            )
-        };
-        if request.config_id.to_string() == super::PERSISTENT_CONFIG_ID {
-            let enabled = super::mode_enabled(request.value.as_bool())?;
-            return super::request_persistence(persistence, enabled)
-                .await
-                .map_err(sdk_error);
+                PendingConfig::begin(&session.pending_config),
+            ))
+        })();
+        async move {
+            let (sender, persistence, cancellation, pending) = match admitted {
+                Ok(admitted) => admitted,
+                Err(error) => return reply(Err(error)),
+            };
+            let reply: super::ConfigReply<_> = Box::new(move |result| {
+                reply(result);
+                drop(pending);
+            });
+            let prepared = async {
+                if request.config_id.to_string() == super::PERSISTENT_CONFIG_ID {
+                    let enabled = super::mode_enabled(request.value.as_bool())?;
+                    let permit = persistence
+                        .reserve_owned()
+                        .await
+                        .map_err(|_| sdk_error(AcpRuntimeError::ClientClosed))?;
+                    return Ok(Either::Left((permit, enabled)));
+                }
+                let permit = sender
+                    .reserve_owned()
+                    .await
+                    .map_err(|_| sdk_error(AcpRuntimeError::ClientClosed))?;
+                Ok(Either::Right((permit, request, cancellation)))
+            }
+            .await;
+            match prepared {
+                Ok(Either::Left((permit, enabled))) => {
+                    permit.send(super::PersistenceChange { enabled, reply });
+                }
+                Ok(Either::Right((permit, request, cancellation))) => {
+                    permit.send(Command::SetConfig {
+                        request: Box::new(request),
+                        reply,
+                        cancellation,
+                    });
+                }
+                Err(error) => reply(Err(error)),
+            }
         }
-        let (reply, response) = oneshot::channel();
-        sender
-            .send(Command::SetConfig {
-                request: Box::new(request),
-                reply,
-                cancellation,
-            })
-            .await
-            .map_err(|_| sdk_error(AcpRuntimeError::ClientClosed))?;
-        response
-            .await
-            .map_err(|_| sdk_error(AcpRuntimeError::ClientClosed))?
     }
 
     fn cancel(&self, notification: wire::CancelSessionNotification) -> Result<(), AcpRuntimeError> {
@@ -1918,7 +1963,7 @@ impl Server {
             .transpose()
             .map_err(|e| AcpRuntimeError::Loop(e.to_string()))?
             .unwrap_or(0);
-        let foreground_active = before.1
+        let mut foreground_active = before.1
             || busy.load(Ordering::Acquire)
             || commands.capacity() != commands.max_capacity()
             || pending.ready().now_or_never().is_some()
@@ -1929,14 +1974,15 @@ impl Server {
                 "session changed during status read; retry".into(),
             ));
         }
-        if !self
-            .sessions
-            .lock()
-            .map_err(|_| AcpRuntimeError::ClientClosed)?
-            .get(&id)
-            .is_some_and(|session| session.token == token)
         {
-            return Err(AcpRuntimeError::SessionNotFound(request.session_id));
+            let sessions = self
+                .sessions
+                .lock()
+                .map_err(|_| AcpRuntimeError::ClientClosed)?;
+            let Some(session) = sessions.get(&id).filter(|session| session.token == token) else {
+                return Err(AcpRuntimeError::SessionNotFound(request.session_id));
+            };
+            foreground_active |= session.pending_config.load(Ordering::Acquire) != 0;
         }
         // The observation precedes any later request; it neither reserves the
         // session nor prevents future autonomous work. No work is started here.
@@ -1998,8 +2044,74 @@ struct SessionActor<S: ModelSession> {
 }
 
 async fn session_actor<S: ModelSession + Send + 'static>(
+    mut actor: SessionActor<S>,
+    admitted_generation: TurnCancellation,
+) {
+    // Model discovery can require I/O after login. Keep it off the live
+    // preference commit path and publish snapshots in actor commit order.
+    let (publications, mut pending) = mpsc::channel::<ConfigPublication>(8);
+    let adapter = actor.adapter.clone();
+    let sink = actor.sink.clone();
+    let session_id = actor.session_id.clone();
+    let mut catalog: Arc<[crate::provider::ModelGroup]> = std::mem::take(&mut actor.catalog).into();
+    let publish = async move {
+        while let Some(publication) = pending.recv().await {
+            // Preflight runs behind earlier notifications and validates against
+            // exactly the catalog they advertised, even after a live login.
+            if !catalog_matches_providers(&catalog, &adapter.catalog_providers()) {
+                let current = match &publication {
+                    ConfigPublication::Catalog { current, .. } => current,
+                    ConfigPublication::Update { snapshot, .. } => &snapshot.current,
+                };
+                catalog = adapter.model_catalog(current).await.into();
+            }
+            let (snapshot, reply) = match publication {
+                ConfigPublication::Catalog { reply, .. } => {
+                    let _ = reply.send(Arc::clone(&catalog));
+                    continue;
+                }
+                ConfigPublication::Update { snapshot, reply } => (snapshot, reply),
+            };
+            let options = v2_config_options_for(
+                snapshot.efforts,
+                &snapshot.current,
+                snapshot.reasoning,
+                snapshot.modes,
+                &catalog,
+            );
+            if let Err(error) = sink.update(wire::UpdateSessionNotification::new(
+                session_id.clone(),
+                wire::SessionUpdate::ConfigOptionUpdate(wire::ConfigOptionUpdate::new(
+                    options.clone(),
+                )),
+            )) {
+                tracing::debug!(%error, "failed to queue ACP v2 config options update");
+            }
+            reply(Ok(wire::SetSessionConfigOptionResponse::new(options)));
+        }
+    };
+    futures_util::future::join(
+        run_session_actor(actor, admitted_generation, publications),
+        publish,
+    )
+    .await;
+}
+
+enum ConfigPublication {
+    Catalog {
+        current: crate::provider::ModelSelection,
+        reply: oneshot::Sender<Arc<[crate::provider::ModelGroup]>>,
+    },
+    Update {
+        snapshot: ConfigSnapshot,
+        reply: super::ConfigReply<wire::SetSessionConfigOptionResponse>,
+    },
+}
+
+async fn run_session_actor<S: ModelSession + Send + 'static>(
     actor: SessionActor<S>,
     mut admitted_generation: TurnCancellation,
+    publications: mpsc::Sender<ConfigPublication>,
 ) {
     let SessionActor {
         prompt_keys,
@@ -2020,7 +2132,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
         background_stop,
         mut skill_catalog,
         adapter,
-        mut catalog,
+        catalog: _,
         mut cursors,
         mut commands,
         mut persistence,
@@ -2032,29 +2144,25 @@ async fn session_actor<S: ModelSession + Send + 'static>(
     let structured_completion = background_stop.is_some();
     let mut prefer_task = false;
     let mut mcp_blocked = false;
-    let publish_config = |response: &wire::SetSessionConfigOptionResponse| {
-        // Notifications describe committed state, independent of
-        // whether the original request is still awaiting a reply.
-        if let Err(error) = sink.update(wire::UpdateSessionNotification::new(
-            session_id.clone(),
-            wire::SessionUpdate::ConfigOptionUpdate(wire::ConfigOptionUpdate::new(
-                response.config_options.clone(),
-            )),
-        )) {
-            tracing::debug!(%error, "failed to queue ACP v2 config options update");
-        }
-    };
     loop {
-        let set_persistence = |enabled| {
-            let response = set_v2_config(&adapter, &catalog, || {
-                adapter.update_execution_modes(crate::ExecutionModeOverrides {
-                    persistent: Some(enabled),
-                    ..Default::default()
-                })
-            })?;
-            publish_config(&response);
-            Ok(response)
-        };
+        let set_persistence =
+            |super::PersistenceChange { enabled, reply }: super::PersistenceChange<_>| {
+                // Backpressure must reject before mutating the preference.
+                let Ok(permit) = publications.try_reserve() else {
+                    reply(Err(model_switch::error("configuration updates pending")));
+                    return;
+                };
+                let result = set_v2_config(&adapter, || {
+                    adapter.update_execution_modes(crate::ExecutionModeOverrides {
+                        persistent: Some(enabled),
+                        ..Default::default()
+                    })
+                });
+                match result {
+                    Ok(snapshot) => permit.send(ConfigPublication::Update { snapshot, reply }),
+                    Err(error) => reply(Err(sdk_error(error))),
+                }
+            };
         // Administrative commands (notably close) take precedence over another
         // turn. Prompt admission itself is synchronous in the receive handler.
         // A selected batch can race Stop before its signal is queued. Once that
@@ -2125,6 +2233,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                     activity: &activity,
                 },
                 PromptPreparation {
+                    adapter: Some(&adapter),
                     prompt_keys: &prompt_keys,
                     runtime: &runtime,
                     skill_catalog: &mut skill_catalog,
@@ -2163,15 +2272,17 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                         if cancellation.is_cancelled() {
                             return Err(model_switch::error("model change cancelled"));
                         }
-                        // A terminal login since the session opened changes which
-                        // providers resolve credentials; rebuild the catalog so the
-                        // client's post-login refresh advertises their models.
-                        if !catalog_matches_providers(&catalog, &adapter.catalog_providers()) {
-                            let current = adapter
-                                .selection()
-                                .map_err(|error| model_switch::error(&error))?;
-                            catalog = adapter.model_catalog(&current).await;
-                        }
+                        let current = adapter
+                            .selection()
+                            .map_err(|error| model_switch::error(&error))?;
+                        let (tx, rx) = oneshot::channel();
+                        publications
+                            .send(ConfigPublication::Catalog { current, reply: tx })
+                            .await
+                            .map_err(|_| sdk_error(AcpRuntimeError::ClientClosed))?;
+                        let catalog = rx
+                            .await
+                            .map_err(|_| sdk_error(AcpRuntimeError::ClientClosed))?;
                         let (target, commit) = super::preflight_config(
                             &adapter,
                             &catalog,
@@ -2229,19 +2340,17 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                         if cancellation.is_cancelled() {
                             return Err(model_switch::error("model change cancelled"));
                         }
-                        set_v2_config(&adapter, &catalog, commit).map_err(sdk_error)
+                        let snapshot = set_v2_config(&adapter, commit).map_err(sdk_error)?;
+                        Ok((snapshot, catalog))
                     }
                     .instrument(span)
                     .await;
-                    if let Ok(response) = &result {
-                        publish_config(response);
-                    }
-                    if result.is_ok()
+                    if let Ok((_, catalog)) = &result
                         && model_change
                         && let Ok(selection) = adapter.selection()
                         && let Some((used, size)) = super::usage::restored_context(
                             &driver.snapshot().transcript,
-                            &catalog,
+                            catalog,
                             &selection,
                             false,
                         )
@@ -2252,7 +2361,14 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                     {
                         tracing::debug!(%error, "failed to queue ACP v2 usage update");
                     }
-                    let _ = reply.send(result);
+                    match result {
+                        Ok((snapshot, _)) => {
+                            let _ = publications
+                                .send(ConfigPublication::Update { snapshot, reply })
+                                .await;
+                        }
+                        Err(error) => reply(Err(error)),
+                    }
                 }
                 Some(Command::Fork {
                     cursor_id,
@@ -2376,6 +2492,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                 &mut driver,
                                 &mut cursors,
                                 Some(PromptPreparation {
+                                    adapter: Some(&adapter),
                                     prompt_keys: &prompt_keys,
                                     runtime: &runtime,
                                     skill_catalog: &mut skill_catalog,
@@ -2429,6 +2546,7 @@ async fn session_actor<S: ModelSession + Send + 'static>(
                                 &mut driver,
                                 &mut cursors,
                                 Some(PromptPreparation {
+                                    adapter: Some(&adapter),
                                     prompt_keys: &prompt_keys,
                                     runtime: &runtime,
                                     skill_catalog: &mut skill_catalog,
@@ -2494,6 +2612,7 @@ struct TurnOptions<'a, 'p> {
 }
 
 struct PromptPreparation<'a> {
+    adapter: Option<&'a SelectableAdapter>,
     prompt_keys: &'a identity::PromptKeys,
     runtime: &'a Arc<Runtime>,
     skill_catalog: &'a mut skill_catalog::SkillCatalogMonitor,
@@ -2572,6 +2691,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
             &mut preparation,
             driver,
             batch,
+            None,
             &current.skills,
             &cancellation,
         )?;
@@ -2631,10 +2751,13 @@ fn insert_prompts<S: ModelSession>(
     preparation: &mut PromptPreparation<'_>,
     driver: &mut LoopDriver<S>,
     batch: Vec<PendingPrompt>,
+    outcome: Option<Item>,
     skills: &[agentkit_tool_skills::Skill],
     cancellation: &TurnCancellation,
 ) -> Result<Vec<(PendingPrompt, wire::MessageId)>, AcpRuntimeError> {
-    let mut input = Vec::new();
+    // Record the settled worker in the same commit as the steer. Only the
+    // trailing user input can drive the next request.
+    let mut input = Vec::from_iter(outcome);
     let mut inserted = Vec::with_capacity(batch.len());
     for mut prompt in batch {
         let mut items = prompt.take_items();
@@ -2694,6 +2817,7 @@ async fn insert_steers<S: ModelSession>(
     context: &TurnContext<'_, impl AcpSessionUpdateSink>,
     preparation: &mut PromptPreparation<'_>,
     driver: &mut LoopDriver<S>,
+    outcome: Option<Item>,
     cancellation: &TurnCancellation,
 ) -> Result<bool, AcpRuntimeError> {
     let pending = context.handle.pending_prompts();
@@ -2736,6 +2860,7 @@ async fn insert_steers<S: ModelSession>(
         preparation,
         driver,
         batch,
+        outcome,
         &current.skills,
         cancellation,
     )?;
@@ -2790,6 +2915,8 @@ where
 {
     let cancellation = &options.cancellation;
     let mut background_continuation_owed = false;
+    let mut progress = super::PromptSteps::default();
+    let adapter = options.delivery.as_deref().and_then(|p| p.adapter);
     let mut following_up = false;
     loop {
         if cancellation.is_cancelled() {
@@ -2803,11 +2930,36 @@ where
                 .delivery
                 .as_deref()
                 .map(|p| (p.tasks, p.background_jobs)),
+            &mut progress,
         )
         .await;
         if cancellation.is_cancelled() {
             return Ok(FinishReason::Cancelled);
         }
+        let step = match step {
+            Ok(None) => {
+                // The worker has finished, but the next poll might consume a
+                // detached result. Apply a queued correction before that poll.
+                if let Some(preparation) = options.delivery.as_deref_mut()
+                    && let Some(result) = &progress.pending
+                    && insert_steers(
+                        context,
+                        preparation,
+                        driver,
+                        progress.assignment.next_input(result),
+                        cancellation,
+                    )
+                    .await?
+                {
+                    progress.pending = None;
+                    progress.assignment.restart_worker();
+                    following_up = false;
+                }
+                continue;
+            }
+            Ok(Some(step)) => Ok(step),
+            Err(error) => Err(error),
+        };
         let (terminal, model_boundary) = match &step {
             Err(LoopError::Cancelled) => return Ok(FinishReason::Cancelled),
             Err(error) if following_up => {
@@ -2837,7 +2989,7 @@ where
             }
             Ok(LoopStep::Interrupt(LoopInterrupt::AfterToolResult(_))) => {
                 if let Some(preparation) = options.delivery.as_deref_mut()
-                    && insert_steers(context, preparation, driver, cancellation).await?
+                    && insert_steers(context, preparation, driver, None, cancellation).await?
                 {
                     following_up = false;
                 }
@@ -2870,7 +3022,20 @@ where
         // idle update, even when settled background work also needs a
         // continuation. Cancelled/failed work never takes this path.
         let steered = if model_boundary && let Some(preparation) = options.delivery.as_deref_mut() {
-            insert_steers(context, preparation, driver, cancellation).await?
+            let outcome = match &step {
+                Ok(LoopStep::Finished(result)) if crate::modes::is_handoff(result) => {
+                    progress.assignment.next_input(result)
+                }
+                _ => None,
+            };
+            let inserted =
+                insert_steers(context, preparation, driver, outcome, cancellation).await?;
+            if inserted
+                && matches!(&step, Ok(LoopStep::Finished(result)) if crate::modes::is_handoff(result))
+            {
+                progress.assignment.restart_worker();
+            }
+            inserted
         } else {
             false
         };
@@ -2895,6 +3060,9 @@ where
             if cancellation.is_cancelled() {
                 return Ok(FinishReason::Cancelled);
             }
+            if !super::persistent_enabled(adapter)? {
+                return Ok(FinishReason::Completed);
+            }
             for content in decision.parts.iter().filter_map(replay_content) {
                 context.sink.update(wire::UpdateSessionNotification::new(
                     context.session_id.clone(),
@@ -2908,8 +3076,16 @@ where
         if options.allow_follow_up
             && !cancellation.is_cancelled()
             && let Ok(LoopStep::Finished(result)) = &step
-            && let Some(reminder) = crate::compaction::pursuit::next_input(result)
+            && let Some(reminder) = progress.assignment.next_input(result)
         {
+            if crate::modes::is_handoff(result) {
+                if !super::persistent_enabled(adapter)? {
+                    super::record_outcome(driver, reminder)
+                        .map_err(|error| map_loop_error(context.session_id, &error))?;
+                    return Ok(FinishReason::Completed);
+                }
+                progress.assignment = Default::default();
+            }
             following_up |= terminal == FinishReason::Completed;
             if let Err(error) = driver.commit_input(vec![reminder], cancellation.clone()) {
                 if following_up
@@ -3107,7 +3283,7 @@ fn error_stop_reason() -> wire::StopReason {
 }
 
 fn v2_config_options_for(
-    adapter: &SelectableAdapter,
+    efforts: Vec<crate::provider::ReasoningEffort>,
     current: &crate::provider::ModelSelection,
     reasoning: Option<crate::provider::ReasoningEffort>,
     modes: crate::ExecutionModes,
@@ -3137,7 +3313,7 @@ fn v2_config_options_for(
             wire::SessionConfigSelectGroup::new(group.provider.as_str(), name, options)
         })
         .collect::<Vec<_>>();
-    let effort_options = super::effort_choices(adapter.reasoning_efforts(), reasoning)
+    let effort_options = super::effort_choices(efforts, reasoning)
         .map(|(value, name)| wire::SessionConfigSelectOption::new(value, name))
         .collect();
     vec![
@@ -3175,23 +3351,25 @@ fn catalog_matches_providers(
         .eq(providers.iter().copied())
 }
 
+#[derive(Debug)]
+struct ConfigSnapshot {
+    efforts: Vec<crate::provider::ReasoningEffort>,
+    current: crate::provider::ModelSelection,
+    reasoning: Option<crate::provider::ReasoningEffort>,
+    modes: crate::ExecutionModes,
+}
+
 fn set_v2_config(
     adapter: &SelectableAdapter,
-    catalog: &[crate::provider::ModelGroup],
     commit: impl FnOnce() -> Result<(), String>,
-) -> Result<wire::SetSessionConfigOptionResponse, AcpRuntimeError> {
+) -> Result<ConfigSnapshot, AcpRuntimeError> {
     commit().map_err(AcpRuntimeError::Loop)?;
-    let current = adapter.selection().map_err(AcpRuntimeError::Loop)?;
-    let reasoning = adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?;
-    Ok(wire::SetSessionConfigOptionResponse::new(
-        v2_config_options_for(
-            adapter,
-            &current,
-            reasoning,
-            adapter.execution_modes().map_err(AcpRuntimeError::Loop)?,
-            catalog,
-        ),
-    ))
+    Ok(ConfigSnapshot {
+        efforts: adapter.reasoning_efforts(),
+        current: adapter.selection().map_err(AcpRuntimeError::Loop)?,
+        reasoning: adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?,
+        modes: adapter.execution_modes().map_err(AcpRuntimeError::Loop)?,
+    })
 }
 
 fn catalog_session_info(entry: &crate::session::CatalogEntry, cwd: &Path) -> wire::SessionInfo {
@@ -4559,13 +4737,21 @@ pub(crate) fn component(
                 async move |request: wire::SetSessionConfigOptionRequest, responder, cx| {
                     let span = crate::telemetry::incoming::span(request.meta.as_ref());
 
-                    let state = Arc::clone(&state);
-                    cx.spawn(
-                            async move {
-                                responder.respond_with_result(state.set_config(request).await)
+                    let dispatch = state.dispatch_config(
+                        request,
+                        Box::new(move |result| {
+                            if let Err(error) = responder.respond_with_result(result) {
+                                tracing::debug!(%error, "failed to queue ACP config response");
                             }
-                            .instrument(span),
-                        )?;
+                        }),
+                    );
+                    cx.spawn(
+                        async move {
+                            dispatch.await;
+                            Ok(())
+                        }
+                        .instrument(span),
+                    )?;
                     Ok(())
                 }
             },
@@ -4811,6 +4997,23 @@ mod tests {
                 _ => unreachable!("only terminal methods are advertised"),
             })
             .collect()
+    }
+
+    impl Server {
+        async fn set_config(
+            &self,
+            request: wire::SetSessionConfigOptionRequest,
+        ) -> Result<wire::SetSessionConfigOptionResponse, agent_client_protocol::Error> {
+            let (reply, response) = oneshot::channel();
+            self.dispatch_config(
+                request,
+                Box::new(move |result| {
+                    let _ = reply.send(result);
+                }),
+            )
+            .await;
+            response.await.unwrap()
+        }
     }
 
     #[tokio::test]
@@ -6090,7 +6293,17 @@ mod tests {
 
     #[tokio::test]
     async fn committed_config_updates_match_responses_in_both_protocols() {
-        for version in [1, 2] {
+        for (version, boolean) in [(1, false), (1, true), (2, true)] {
+            let on = if boolean {
+                serde_json::json!(true)
+            } else {
+                serde_json::json!("on")
+            };
+            let off = if boolean {
+                serde_json::json!(false)
+            } else {
+                serde_json::json!("off")
+            };
             let root = tempfile::tempdir().unwrap();
             let credentials = crate::credentials::CredentialStorage::Memory;
             crate::provider::store_openrouter_test_credentials(&credentials);
@@ -6115,7 +6328,7 @@ mod tests {
                         .unwrap();
                 }
             });
-            let initialize = if version == 1 {
+            let mut initialize = if version == 1 {
                 serde_json::to_value(agentkit_acp::InitializeRequest::new(
                     wire::ProtocolVersion::V1,
                 ))
@@ -6127,6 +6340,10 @@ mod tests {
                 ))
                 .unwrap()
             };
+            if version == 1 && boolean {
+                initialize["clientCapabilities"]["session"]["configOptions"]["boolean"] =
+                    serde_json::json!({});
+            }
             send_wire(&client, "initialize", 1, initialize);
             assert_eq!(receive_wire(&mut client, "initialize").await["id"], 1);
             let new_session = if version == 1 {
@@ -6145,9 +6362,9 @@ mod tests {
             // session actor. No provider generation request is necessary.
             for index in [2, 3] {
                 let option = &created["result"]["configOptions"][index];
-                assert_eq!(option["type"], "boolean");
-                assert_eq!(option["currentValue"], false);
-                assert!(option.get("options").is_none());
+                assert_eq!(option["type"], if boolean { "boolean" } else { "select" });
+                assert_eq!(option["currentValue"], off);
+                assert_eq!(option.get("options").is_none(), boolean);
             }
             for (offset, config, value, valid) in [
                 (0, "reasoning_effort", serde_json::json!("high"), true),
@@ -6160,13 +6377,31 @@ mod tests {
                     false,
                 ),
                 (4, "model", serde_json::json!("openrouter:test-model"), true),
-                (5, "ultra", serde_json::json!(true), true),
-                (6, "persistent", serde_json::json!(true), true),
-                (7, "ultra", serde_json::json!("on"), false),
+                (5, "ultra", on.clone(), true),
+                (6, "persistent", on.clone(), true),
+                (
+                    7,
+                    "ultra",
+                    if boolean {
+                        serde_json::json!("on")
+                    } else {
+                        serde_json::json!(true)
+                    },
+                    false,
+                ),
                 (8, "reasoning_effort", serde_json::json!("default"), true),
-                (9, "ultra", serde_json::json!(false), true),
-                (10, "persistent", serde_json::json!(false), true),
-                (11, "persistent", serde_json::json!("off"), false),
+                (9, "ultra", off.clone(), true),
+                (10, "persistent", off.clone(), true),
+                (
+                    11,
+                    "persistent",
+                    if boolean {
+                        serde_json::json!("off")
+                    } else {
+                        serde_json::json!(false)
+                    },
+                    false,
+                ),
             ] {
                 let id = 3 + offset;
                 let mut request =
@@ -6183,6 +6418,9 @@ mod tests {
                     let frame = receive_wire(&mut client, "config response/update").await;
                     if frame["id"] == id {
                         assert_eq!(frame.get("result").is_some(), valid, "{frame}");
+                        if !valid {
+                            assert_eq!(frame["error"]["code"], -32602, "{frame}");
+                        }
                         response = Some(frame);
                     } else if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
                         assert!(valid, "rejected config emitted an update: {frame}");
@@ -6201,17 +6439,48 @@ mod tests {
                         .find(|option| option[key] == config)
                         .unwrap();
                     assert_eq!(selected["currentValue"], value);
-                    if config == "persistent" && value == true {
+                    if config == "persistent" && value == on {
                         assert_eq!(options[1]["currentValue"], "high");
                     }
                     if config == "reasoning_effort" && value == "default" {
                         assert_eq!(options[2][key], "ultra");
-                        assert_eq!(options[2]["currentValue"], true);
+                        assert_eq!(options[2]["currentValue"], on);
                         assert_eq!(options[3][key], "persistent");
-                        assert_eq!(options[3]["currentValue"], true);
+                        assert_eq!(options[3]["currentValue"], on);
                     }
                 }
             }
+            // Pipeline opposite toggles without awaiting either reply. A later
+            // update must never overtake the previous snapshot's response.
+            for (id, value) in [(16, &on), (17, &off)] {
+                let mut request = serde_json::json!({"sessionId":session_id, "configId":"persistent", "value":value});
+                if boolean {
+                    request["type"] = "boolean".into();
+                }
+                send_wire(&client, "session/set_config_option", id, request);
+            }
+            let mut replies = Vec::new();
+            let mut pending_update = None;
+            while replies.len() < 2 {
+                let frame = receive_wire(&mut client, "pipelined config").await;
+                if frame["params"]["update"]["sessionUpdate"] == "config_option_update" {
+                    assert!(
+                        pending_update.is_none(),
+                        "update overtook an earlier reply: {frame}"
+                    );
+                    pending_update = Some(frame["params"]["update"]["configOptions"].clone());
+                } else if let Some(id) = frame["id"].as_i64() {
+                    assert_eq!(
+                        pending_update
+                            .take()
+                            .unwrap_or_else(|| panic!("v{version}, boolean={boolean}: {frame}")),
+                        frame["result"]["configOptions"]
+                    );
+                    replies.push(id);
+                }
+            }
+            replies.sort_unstable();
+            assert_eq!(replies, [16, 17]);
             send_wire(
                 &client,
                 "session/close",
@@ -6562,6 +6831,7 @@ mod tests {
                         token: 1,
                         commands,
                         persistence,
+                        pending_config: Arc::default(),
                         integration: handle.clone(),
                         busy: busy.clone(),
                         background_jobs: jobs.clone(),
@@ -6591,9 +6861,18 @@ mod tests {
                         background_jobs: jobs,
                         background_stop: Some(background_stop),
                         skill_catalog: skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
-                        adapter: SelectableAdapter::new(ProviderKind::OpenAiSubscription, "gpt-5.4")
-                            .unwrap(),
-                        catalog: Vec::new(),
+                        // Simulate a session opened before logout. A live toggle
+                        // must not re-advertise models from that credential set.
+                        adapter: SelectableAdapter::new_with_credentials_and_effort(
+                            ProviderKind::OpenAiSubscription, "gpt-5.4",
+                            crate::credentials::CredentialStorage::Filesystem(root.path().to_owned()),
+                            None,
+                        ).unwrap(),
+                        catalog: vec![crate::provider::ModelGroup {
+                            provider: ProviderKind::OpenAiSubscription,
+                            models: vec!["logged-out-model".into()],
+                            context_windows: Default::default(),
+                        }],
                         cursors: SessionCursorTracker::default(),
                         commands: rx,
                         persistence: persistence_rx,
@@ -6638,7 +6917,9 @@ mod tests {
                     let response = timeout(Duration::from_secs(3), state.set_config(
                         wire::SetSessionConfigOptionRequest::new(id.clone(), "persistent", value),
                     )).await.expect("persistence toggle waited for prompt completion").unwrap();
-                    assert_eq!(serde_json::to_value(response).unwrap()["configOptions"][3]["currentValue"], value);
+                    let response = serde_json::to_value(response).unwrap();
+                    assert_eq!(response["configOptions"][3]["currentValue"], value);
+                    assert!(!response["configOptions"][0].to_string().contains("logged-out-model"));
                     assert!(busy.load(Ordering::Acquire));
                     assert_eq!(tasks.list_running().await.len(), 1);
                 }
@@ -6763,6 +7044,7 @@ mod tests {
         let mut voice = crate::runtime::voice_state::VoiceState::default().monitor(&[]);
         let keys = identity::PromptKeys::default();
         let mut preparation = PromptPreparation {
+            adapter: None,
             prompt_keys: &keys,
             runtime: &runtime,
             skill_catalog: &mut skills,
@@ -7274,6 +7556,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabled_persistence_records_completed_worker_without_driving_another_turn() {
+        let integration = AcpIntegration::default();
+        let recording = RecordingSink::default();
+        let sink = ResponseReplacementSink::new(recording.clone());
+        let session_id = wire::SessionId::new("disabled-worker");
+        let activity = native_activity(session_id.clone(), sink.clone());
+        let handle = bind_test_session(&integration, &session_id, recording);
+        let (mut driver, turns) = test_driver(
+            TestOutcome::PersistentThenError { truncated: false },
+            "disabled-worker",
+        )
+        .await;
+        driver
+            .submit_input(vec![Item::text(ItemKind::User, "assignment")])
+            .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let adapter = SelectableAdapter::new(ProviderKind::OpenRouter, "test/model").unwrap();
+        let tasks = AsyncTaskManager::new();
+        let reason = drive_prompt(
+            &TurnContext {
+                session_id: &session_id,
+                integration: &integration,
+                handle: &handle,
+                sink: &sink,
+                activity: &activity,
+            },
+            &mut driver,
+            TurnOptions {
+                allow_follow_up: true,
+                cancellation: handle.cancellation_handle().checkpoint(),
+                structured: None,
+                delivery: Some(&mut PromptPreparation {
+                    adapter: Some(&adapter),
+                    prompt_keys: &identity::PromptKeys::default(),
+                    runtime: &runtime,
+                    skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
+                    voice_monitor: &mut crate::runtime::voice_state::VoiceState::default()
+                        .monitor(&[]),
+                    tasks: &tasks.handle(),
+                    background_jobs: &BackgroundJobs::default(),
+                    structured_completion: false,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason, FinishReason::Completed);
+        assert_eq!(
+            driver
+                .snapshot()
+                .transcript
+                .iter()
+                .filter_map(crate::modes::pending_handoff)
+                .collect::<Vec<_>>(),
+            ["autonomous content"]
+        );
+        assert!(matches!(
+            driver.next().await.unwrap(),
+            LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_))
+        ));
+        assert_eq!(turns.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
     async fn autonomous_wake_with_steer_delivery_does_not_start_persistent_passes() {
         let integration = AcpIntegration::default();
         let recording = RecordingSink::default();
@@ -7304,6 +7651,7 @@ mod tests {
             &mut driver,
             &mut SessionCursorTracker::default(),
             Some(PromptPreparation {
+                adapter: None,
                 prompt_keys: &identity::PromptKeys::default(),
                 runtime: &runtime,
                 skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
@@ -7828,6 +8176,7 @@ mod tests {
             ))
             .unwrap();
         let (commands, mut received) = mpsc::channel(1);
+        let (persistence, mut changes) = mpsc::channel(1);
         let busy = Arc::new(AtomicBool::new(false));
         let jobs = BackgroundJobs::default();
         server.sessions.lock().unwrap().insert(
@@ -7841,7 +8190,8 @@ mod tests {
                 voice_state: Default::default(),
                 token: 1,
                 commands,
-                persistence: mpsc::channel(1).0,
+                persistence,
+                pending_config: Arc::default(),
                 integration,
                 busy: busy.clone(),
                 background_jobs: jobs.clone(),
@@ -7852,6 +8202,18 @@ mod tests {
         let request = || super::super::SessionStatusRequest {
             session_id: id.to_string(),
         };
+        assert!(server.session_status(request()).await.unwrap().settled);
+        let config = || wire::SetSessionConfigOptionRequest::new(id.clone(), "persistent", true);
+        let dispatch = server.dispatch_config(config(), Box::new(|_| {}));
+        assert!(!server.session_status(request()).await.unwrap().settled);
+        drop(dispatch);
+        assert!(server.session_status(request()).await.unwrap().settled);
+        server.dispatch_config(config(), Box::new(|_| {})).await;
+        assert!(!server.session_status(request()).await.unwrap().settled);
+        let change = changes.try_recv().unwrap();
+        // The mailbox is empty now, but the committed snapshot still needs a reply.
+        assert!(!server.session_status(request()).await.unwrap().settled);
+        (change.reply)(Ok(wire::SetSessionConfigOptionResponse::new(Vec::new())));
         assert!(server.session_status(request()).await.unwrap().settled);
         busy.store(true, Ordering::Release);
         let status = server.session_status(request()).await.unwrap();
@@ -7923,6 +8285,7 @@ mod tests {
                 token: 1,
                 commands,
                 persistence: mpsc::channel(1).0,
+                pending_config: Arc::default(),
                 integration,
                 busy: busy.clone(),
                 background_jobs: BackgroundJobs::default(),
@@ -7997,6 +8360,7 @@ mod tests {
                 token: 1,
                 commands,
                 persistence,
+                pending_config: Arc::default(),
                 integration,
                 busy: Arc::new(AtomicBool::new(false)),
                 background_jobs: BackgroundJobs::default(),
@@ -8170,6 +8534,7 @@ mod tests {
                     token,
                     commands,
                     persistence: mpsc::channel(1).0,
+                    pending_config: Arc::default(),
                     integration,
                     busy: Arc::new(AtomicBool::new(false)),
                     background_jobs: BackgroundJobs::default(),
@@ -8447,6 +8812,7 @@ mod tests {
                         token,
                         commands,
                         persistence: mpsc::channel(1).0,
+                        pending_config: Arc::default(),
                         background_jobs,
                         background_stop: None,
                         tasks,
@@ -8624,6 +8990,7 @@ mod tests {
                         token,
                         commands,
                         persistence: mpsc::channel(1).0,
+                        pending_config: Arc::default(),
                         integration,
                         busy: Arc::new(AtomicBool::new(false)),
                         background_jobs: BackgroundJobs::default(),
@@ -11256,8 +11623,8 @@ for line in sys.stdin:
             )
             .await
             .unwrap();
-            let result = compacted
-                .and_then(|()| set_v2_config(&selection, &catalog, commit).map_err(sdk_error));
+            let result =
+                compacted.and_then(|()| set_v2_config(&selection, commit).map_err(sdk_error));
             assert_eq!(result.is_ok(), mode == "success", "{mode}: {result:?}");
             assert_eq!(
                 selection.selection().unwrap().model,
@@ -11291,7 +11658,7 @@ for line in sys.stdin:
 
         let adapter = SelectableAdapter::new(current.provider, &current.model).unwrap();
         let options = v2_config_options_for(
-            &adapter,
+            adapter.reasoning_efforts(),
             &current,
             Some(crate::provider::ReasoningEffort::High),
             crate::ExecutionModes::default(),

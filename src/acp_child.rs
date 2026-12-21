@@ -913,6 +913,7 @@ pub(crate) struct ChildOutput {
     pub updates_truncated: bool,
     update_bytes: usize,
     messages: messages::Messages,
+    terminal_start: usize,
 }
 
 impl ChildOutput {
@@ -921,7 +922,15 @@ impl ChildOutput {
     }
 
     fn finish_messages(&mut self) {
-        self.text.push_str(&self.messages.finish());
+        if let Some(start) = self.messages.finish_into(&mut self.text) {
+            self.terminal_start = start;
+        }
+    }
+
+    pub(crate) fn terminal_message(mut self) -> Self {
+        self.text.drain(..self.terminal_start);
+        self.terminal_start = 0;
+        self
     }
 
     fn config_snapshot(&mut self, options: Vec<SessionConfigOption>) {
@@ -1018,6 +1027,11 @@ impl ChildOutput {
     }
 
     fn record(&mut self, update: SessionUpdate) {
+        // Legacy chunks have no message IDs. A tool call separates progress
+        // from the assistant's next response.
+        if matches!(update, SessionUpdate::ToolCall(_)) {
+            self.terminal_start = self.text.len();
+        }
         if let SessionUpdate::AgentMessageChunk(chunk) = &update
             && let ContentBlock::Text(text) = &chunk.content
         {
@@ -3965,6 +3979,40 @@ for line in sys.stdin:
                     .any(|r| r["method"] == "session/close" && r["sessionId"] == "base")
             );
         }
+    }
+
+    #[test]
+    fn legacy_terminal_message_starts_after_last_tool_call() {
+        let mut output = ChildOutput::default();
+        for value in [
+            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"Checking…"}}),
+            json!({"sessionUpdate":"tool_call", "toolCallId":"call", "title":"Check"}),
+            json!({"sessionUpdate":"agent_message_chunk", "content":{"type":"text", "text":"done"}}),
+        ] {
+            output.record(update(value));
+        }
+        output.finish_messages();
+        assert_eq!(output.text, "Checking…done");
+        assert_eq!(output.terminal_message().text, "done");
+    }
+
+    #[test]
+    fn terminal_message_excludes_progress_and_keeps_decision_chunks_together() {
+        use serde_json::json;
+        let mut output = ChildOutput::default();
+        for (id, text) in [
+            ("progress", "Checking tests…"),
+            ("answer", r#"{"kind":"yield","#),
+            ("answer", r#""reason":"done"}"#),
+        ] {
+            let update = json!({"sessionUpdate":"agent_message_chunk", "messageId":id,
+                "content":{"type":"text", "text":text}});
+            output.record_message(messages::parse(&update).unwrap().unwrap());
+        }
+        output.finish_messages();
+        let decision = r#"{"kind":"yield","reason":"done"}"#;
+        assert_eq!(output.text, format!("Checking tests…{decision}"));
+        assert_eq!(output.terminal_message().text, decision);
     }
 
     #[test]

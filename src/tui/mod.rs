@@ -1625,6 +1625,11 @@ fn execution_mode_state(options: &[SessionConfigOption], id: &str) -> Option<boo
         .find(|option| option.config_id.to_string() == id)?;
     match &option.kind {
         SessionConfigKind::Boolean(toggle) => Some(toggle.current_value),
+        SessionConfigKind::Select(select) => match select.current_value.to_string().as_str() {
+            "on" => Some(true),
+            "off" => Some(false),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -1662,6 +1667,14 @@ async fn refresh_session_after_auth(
     Ok(options)
 }
 
+fn execution_mode_value(app: &App, id: &str, enabled: bool) -> wire::SessionConfigOptionValue {
+    if app.select_modes.contains(id) {
+        (if enabled { "on" } else { "off" }).into()
+    } else {
+        enabled.into()
+    }
+}
+
 async fn select_execution_mode(
     app: &mut App,
     connection: &agent_client_protocol::v2::ConnectionTo<agent_client_protocol::Agent>,
@@ -1676,7 +1689,7 @@ async fn select_execution_mode(
         .send_request(SetSessionConfigOptionRequest::new(
             session_id.clone(),
             id,
-            enabled,
+            execution_mode_value(app, id, enabled),
         ))
         .block_task()
         .await;
@@ -1717,6 +1730,12 @@ fn refresh_config_state(app: &mut App, options: Option<&[SessionConfigOption]>) 
     app.execution_modes = ["ultra", "persistent"]
         .into_iter()
         .filter_map(|id| execution_mode_state(options?, id).map(|enabled| (id, enabled)))
+        .collect();
+    app.select_modes = app
+        .execution_modes
+        .keys()
+        .copied()
+        .filter(|id| current_config_value(options.unwrap_or_default(), id).is_some())
         .collect();
     if let Some((current, choices)) = effort_state(options) {
         app.set_effort(current, choices);
@@ -5681,7 +5700,7 @@ mod tests {
         attachments_from_paste, authentication_required, client_capabilities,
         clipboard_image_attachment, clipboard_paste_key, command, credential_storage_for_launch,
         current_model_choice, detach_from_controlling_terminal, durable_session_id, effort_state,
-        error_detail, handle, keyboard_enhancement_flags, message_of, osc52,
+        error_detail, execution_mode_value, handle, keyboard_enhancement_flags, message_of, osc52,
         previous_session_for_resume, prompt_blocks, readable, refresh_config_state,
         refresh_session_after_auth, save_defaults_to, send_background_completion,
         terminal_auth_command, transition_route, translate, translate_for_session,
@@ -9450,7 +9469,33 @@ a = [still text]
             app.execution_modes,
             [("ultra", true), ("persistent", false)].into()
         );
+        let legacy = SessionConfigOption::select(
+            "persistent",
+            "Persistent",
+            "off",
+            vec![
+                SessionConfigSelectOption::new("on", "On"),
+                SessionConfigSelectOption::new("off", "Off"),
+            ],
+        );
+        refresh_config_state(&mut app, Some(&[legacy, toggle("ultra", true)]));
+        assert!(!app.execution_modes["persistent"]);
+        assert_eq!(
+            execution_mode_value(&app, "persistent", true)
+                .as_id()
+                .unwrap()
+                .to_string(),
+            "on"
+        );
+        assert_eq!(
+            execution_mode_value(&app, "ultra", false).as_bool(),
+            Some(false)
+        );
         refresh_config_state(&mut app, Some(&[toggle("persistent", true)]));
+        assert_eq!(
+            execution_mode_value(&app, "persistent", false).as_bool(),
+            Some(false)
+        );
         assert_eq!(app.execution_modes, [("persistent", true)].into());
         refresh_config_state(&mut app, None);
         assert!(app.execution_modes.is_empty());
