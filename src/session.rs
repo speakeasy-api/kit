@@ -4032,12 +4032,24 @@ fn catalog_for_workspace_with(
         Unreadable,
         Miss(String, Option<CatalogFingerprint>, bool),
     }
+    let check_global = !index.global_present.is_empty();
+    let check_legacy = !index.legacy_present.is_empty();
+    let check_metadata = !index.metadata_present.is_empty();
     let check_cached = |idx: usize, id: &String| -> CachedLookup {
-        let lower_transcript = format!("{id}.jsonl").to_ascii_lowercase();
-        let lower_metadata = format!("{id}.metadata.json").to_ascii_lowercase();
-        let has_global = index.global_present.contains(&lower_transcript);
-        let has_legacy = index.legacy_present.contains(&lower_transcript);
-        let has_display_name = index.metadata_present.contains(&lower_metadata);
+        let lower_transcript =
+            (check_global || check_legacy).then(|| format!("{id}.jsonl").to_ascii_lowercase());
+        let has_global = check_global
+            && lower_transcript
+                .as_deref()
+                .is_some_and(|name| index.global_present.contains(name));
+        let has_legacy = check_legacy
+            && lower_transcript
+                .as_deref()
+                .is_some_and(|name| index.legacy_present.contains(name));
+        let has_display_name = check_metadata
+            && index
+                .metadata_present
+                .contains(&format!("{id}.metadata.json").to_ascii_lowercase());
         let fingerprint = (|| -> Option<CatalogFingerprint> {
             let mut candidates = [None, None, None];
             candidates[0] = scoped_fingerprints.get(idx).cloned().flatten()?;
@@ -4107,7 +4119,17 @@ fn catalog_for_workspace_with(
     let mut entries = Vec::with_capacity(index.ids.len());
     let mut misses: Vec<(String, Option<CatalogFingerprint>, bool)> = Vec::new();
     let mut index_updates: Vec<(String, WorkspaceCatalogRecord)> = Vec::new();
-    if index.ids.len() >= 32 {
+    // Skip spawning OS worker threads when every session can be satisfied
+    // from the in-memory workspace catalog index without per-file I/O.
+    let all_in_memory = had_workspace_index
+        && !check_global
+        && !check_legacy
+        && !check_metadata
+        && index
+            .ids
+            .iter()
+            .all(|id| workspace_entries.contains_key(id));
+    if index.ids.len() >= 32 && !all_in_memory {
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(8)
