@@ -9,7 +9,7 @@ use agentkit_core::{
     DataRef, FinishReason, Item, ItemKind, MetadataMap, Part, SessionId, Timestamp, ToolOutput,
 };
 use agentkit_loop::{
-    Agent, AgentEvent, LoopCtx, LoopError, LoopInterrupt, LoopMutator, LoopStep, ModelAdapter,
+    AgentEvent, LoopCtx, LoopError, LoopInterrupt, LoopMutator, LoopStep, ModelAdapter,
     MutationPoint, SessionConfig, TelemetryConfig, TranscriptCursor,
 };
 use async_trait::async_trait;
@@ -2697,10 +2697,11 @@ where
             instructions.push_str(&format!("\nKeep the checkpoint within {budget} bytes; preserve directives and unresolved work first."));
         }
         let mut prompt = build_summary_prompt(&request)?;
-        // One original proposal, then at most three geometrically smaller
-        // requests. The enclosing recovery pass supplies its absolute deadline.
+        // One output retry shares the context recovery attempt cap and deadline.
+        // Only a context rejection warrants discarding more of the history.
         let mut deadline = None;
-        let mut attempt = 0;
+        let mut retries_left = 3;
+        let mut retried_output = false;
         let summary = loop {
             // Each summary Agent creates a fresh cancellation checkpoint. Do
             // not let a new generation hide cancellation between attempts.
@@ -2712,7 +2713,8 @@ where
             }
             let proposed = prompt.clone();
             let run = async {
-                let mut builder = Agent::builder()
+                let mut builder = crate::request_budget::RequestBudget::current()
+                    .agent()
                     .model(self.adapter.clone())
                     .input(vec![
                         Item::text(ItemKind::System, instructions.clone()),
@@ -2724,7 +2726,11 @@ where
                 }
                 let mut driver = builder
                     .build()?
-                    .start(SessionConfig::new(self.session_id.clone()).without_cache())
+                    .start(
+                        SessionConfig::new(self.session_id.clone())
+                            .without_cache()
+                            .with_response_attempt_supersession(),
+                    )
                     .await?;
                 loop {
                     match driver.next().await? {
@@ -2732,7 +2738,7 @@ where
                             if result.finish_reason == FinishReason::Cancelled {
                                 return Err(LoopError::Cancelled);
                             }
-                            return Ok(result
+                            let summary = result
                                 .items
                                 .iter()
                                 .flat_map(|item| &item.parts)
@@ -2741,7 +2747,8 @@ where
                                     _ => None,
                                 })
                                 .collect::<Vec<_>>()
-                                .join(""));
+                                .join("");
+                            return Ok((result.finish_reason, summary));
                         }
                         LoopStep::Interrupt(LoopInterrupt::AfterToolResult(_)) => continue,
                         LoopStep::Interrupt(_) => {
@@ -2759,34 +2766,54 @@ where
             } else {
                 run.await
             };
-            match outcome {
-                Ok(summary) => break summary,
-                Err(LoopError::Cancelled) => return Err(CompactionError::Cancelled),
-                Err(error) if error.is_context_length_exceeded() && attempt < 3 => {
-                    deadline.get_or_insert_with(|| {
-                        tokio::time::Instant::now()
-                            + std::time::Duration::from_secs(
-                                crate::request_budget::RequestBudget::current().seconds(),
-                            )
-                    });
-                    attempt += 1;
-                    let smaller = smaller_summary_prompt(&request, prompt.len() / 2)?;
-                    if smaller.len() >= prompt.len() {
-                        return Err(CompactionError::Failed(
-                            "compaction recovery made no progress".into(),
-                        ));
+            if cancellation
+                .as_ref()
+                .is_some_and(|value| value.is_cancelled())
+            {
+                return Err(CompactionError::Cancelled);
+            }
+            let shrink_prompt = match outcome {
+                Ok((reason, summary)) => {
+                    let failure = if reason == FinishReason::MaxTokens {
+                        "compaction summary was truncated"
+                    } else if unwrap_compaction_summary(&summary).trim().is_empty() {
+                        "compaction summary is empty"
+                    } else {
+                        break summary;
+                    };
+                    if retried_output
+                        || retries_left == 0
+                        || !matches!(reason, FinishReason::Completed | FinishReason::MaxTokens)
+                    {
+                        return Err(CompactionError::Failed(failure.into()));
                     }
-                    prompt = smaller;
+                    retried_output = true;
+                    instructions.push_str(
+                        "\nThe previous checkpoint was empty or truncated. Return a shorter, complete checkpoint. Prioritize directives and unresolved work.",
+                    );
+                    false
                 }
+                Err(LoopError::Cancelled) => return Err(CompactionError::Cancelled),
+                Err(error) if error.is_context_length_exceeded() && retries_left > 0 => true,
                 Err(error) => return Err(CompactionError::Failed(error.to_string())),
+            };
+            retries_left -= 1;
+            deadline.get_or_insert_with(|| {
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_secs(
+                        crate::request_budget::RequestBudget::current().seconds(),
+                    )
+            });
+            if shrink_prompt {
+                let smaller = smaller_summary_prompt(&request, prompt.len() / 2)?;
+                if smaller.len() >= prompt.len() {
+                    return Err(CompactionError::Failed(
+                        "compaction recovery made no progress".into(),
+                    ));
+                }
+                prompt = smaller;
             }
         };
-        if cancellation
-            .as_ref()
-            .is_some_and(|value| value.is_cancelled())
-        {
-            return Err(CompactionError::Cancelled);
-        }
         let installed = self.installed(&request, summary, false);
         let result = if let Some(deadline) = deadline {
             tokio::time::timeout_at(deadline, installed)
@@ -3509,6 +3536,7 @@ fn configured_reason(transcript: &[Item], policy: &CompactionConfig) -> Option<C
 )]
 mod tests {
     use agentkit_core::{TokenUsage, ToolCallPart, ToolResultPart, Usage};
+    use agentkit_loop::Agent;
     use serde_json::json;
 
     use super::*;
@@ -3553,6 +3581,8 @@ mod tests {
         requests: std::sync::mpsc::Sender<String>,
         context_error: bool,
         accept_below: usize,
+        invalid_output: Option<(FinishReason, &'static str)>,
+        recover_on_retry: bool,
     }
 
     struct SummaryTurn(Option<agentkit_loop::ModelTurnEvent>);
@@ -3560,7 +3590,10 @@ mod tests {
     #[async_trait]
     impl ModelAdapter for RejectingSummary {
         type Session = Self;
-        async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
+        async fn start_session(&self, config: SessionConfig) -> Result<Self, LoopError> {
+            if config.session_id.to_string() == "summary-recovery" {
+                assert!(config.consumer_capabilities.response_attempt_supersession);
+            }
             Ok(self.clone())
         }
     }
@@ -3582,10 +3615,20 @@ mod tests {
                 .join("");
             self.requests.send(prompt.clone()).unwrap();
             if prompt.len() <= self.accept_below {
+                let retry = request.transcript.iter().any(|item| {
+                    item.kind == ItemKind::System
+                        && item_text(item)
+                            .is_some_and(|text| text.contains("shorter, complete checkpoint"))
+                });
+                let (finish_reason, text) = self
+                    .invalid_output
+                    .clone()
+                    .filter(|_| !(retry && self.recover_on_retry))
+                    .unwrap_or((FinishReason::Completed, "checkpoint"));
                 return Ok(SummaryTurn(Some(agentkit_loop::ModelTurnEvent::Finished(
                     agentkit_loop::ModelTurnResult {
-                        finish_reason: FinishReason::Completed,
-                        output_items: vec![Item::text(ItemKind::Assistant, "checkpoint")],
+                        finish_reason,
+                        output_items: vec![Item::text(ItemKind::Assistant, text)],
                         usage: None,
                         metadata: MetadataMap::new(),
                         model: None,
@@ -3648,6 +3691,8 @@ mod tests {
                     requests,
                     context_error,
                     accept_below,
+                    invalid_output: None,
+                    recover_on_retry: false,
                 },
                 telemetry: TelemetryConfig::default(),
                 session_id: "summary-recovery".into(),
@@ -3694,6 +3739,35 @@ mod tests {
                     .is_err()
             );
             assert_eq!(requests.try_iter().count(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_summary_gets_one_shorter_output_retry_without_losing_history() {
+        for invalid in [
+            (FinishReason::Completed, "  "),
+            (FinishReason::MaxTokens, "partial"),
+        ] {
+            for recover in [true, false] {
+                let (mut backend, requests) = rejecting_backend(true, usize::MAX);
+                backend.adapter.invalid_output = Some(invalid.clone());
+                backend.adapter.recover_on_retry = recover;
+                let request = recovery_summary_request();
+                let original = build_summary_prompt(&request).unwrap();
+                let result = backend.summarize(request, None).await;
+                assert_eq!(
+                    requests.try_iter().collect::<Vec<_>>(),
+                    [original.clone(), original]
+                );
+                if recover {
+                    assert_eq!(
+                        item_text(&result.unwrap().items[0]).map(unwrap_compaction_summary),
+                        Some("checkpoint")
+                    );
+                } else {
+                    assert!(matches!(result, Err(CompactionError::Failed(_))));
+                }
+            }
         }
     }
 
