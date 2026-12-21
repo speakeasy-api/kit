@@ -73,7 +73,7 @@ jobs:
           shared-key: linux-test-v2
       - name: Ensure Linux build prerequisites
         run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
-      - run: scripts/isolated-home.sh cargo nextest run --locked -p kit-tui -p kit --no-fail-fast
+      - run: scripts/isolated-home.sh cargo nextest run --locked --workspace --exclude kit-core --no-fail-fast
 
   # The container images build without the tui feature.
   test-headless:
@@ -141,15 +141,39 @@ jobs:
           shared-key: macos-desktop-ci-opt0-v1
       - name: Check generated Xcode project drift
         run: mise run macos:check
+      - name: Fingerprint Xcode toolchain
+        id: xcode
+        shell: bash
+        run: |
+          xcode_build=$(xcodebuild -version | awk '/Build version/ {print $3}')
+          sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)
+          echo "toolchain=${xcode_build}-${sdk_build}" >> "$GITHUB_OUTPUT"
       - name: Cache Xcode DerivedData
         uses: actions/cache@v4
         with:
           path: |
-            ${{ runner.temp }}/macos-derived/ci-test
-            ${{ runner.temp }}/macos-derived/ci-archive
-          key: macos-xcode-derived-v1-${{ hashFiles('macos/ACP/**', 'macos/Config/**', 'macos/KitDesktop/**', 'macos/KitDesktop.xcodeproj/**', 'macos/KitDesktopTests/**', 'macos/project.yml', 'Cargo.toml') }}
+            ${{ runner.temp }}/macos-derived
+          key: macos-xcode-derived-v2-${{ steps.xcode.outputs.toolchain }}-${{ hashFiles('macos/ACP/**', 'macos/Config/**', 'macos/KitDesktop/**', 'macos/KitDesktop.xcodeproj/**', 'macos/KitDesktopTests/**', 'macos/project.yml', 'Cargo.toml') }}
           restore-keys: |
-            macos-xcode-derived-v1-
+            macos-xcode-derived-v2-${{ steps.xcode.outputs.toolchain }}-
+      - name: Restore cached macOS source timestamps for unchanged files
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          state = Path(os.environ["RUNNER_TEMP"]) / "macos-derived" / "input-mtimes.json"
+          if not state.is_file():
+              raise SystemExit(0)
+          recorded = json.loads(state.read_text())
+          for rel, (digest, mtime_ns) in recorded.items():
+              path = Path(rel)
+              if not path.is_file():
+                  continue
+              if hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                  os.utime(path, ns=(mtime_ns, mtime_ns))
+          PY
       - name: Build shared Kit helper
         shell: bash
         env:
@@ -210,8 +234,41 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
 
-          # Keep cached DerivedData compact by dropping per-run Xcode test logs.
-          rm -rf "$test_derived/Logs" "$archive_derived/Logs"
+          # Record input hashes and mtimes so fresh checkouts can reuse cached
+          # Swift compilation outputs when file contents are unchanged.
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          roots = [
+              Path("macos/ACP"),
+              Path("macos/Config"),
+              Path("macos/KitDesktop"),
+              Path("macos/KitDesktop.xcodeproj"),
+              Path("macos/KitDesktopTests"),
+              Path("macos/project.yml"),
+          ]
+          recorded = {}
+          for root in roots:
+              files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+              for path in files:
+                  st = path.stat()
+                  recorded[path.as_posix()] = [
+                      hashlib.sha256(path.read_bytes()).hexdigest(),
+                      st.st_mtime_ns,
+                  ]
+          out = Path(os.environ["RUNNER_TEMP"]) / "macos-derived" / "input-mtimes.json"
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(json.dumps(recorded, sort_keys=True))
+          PY
+
+          # Keep cached DerivedData compact by dropping per-run logs and the
+          # disposable Rust helper binary (always overwritten before tests/archive).
+          rm -rf \
+            "$test_derived/Logs" \
+            "$archive_derived/Logs" \
+            "$test_derived/Build/Products/Debug/Kit.app/Contents/Helpers/kit" \
+            "$archive_derived/Build/Intermediates.noindex/ArchiveIntermediates/KitDesktop/InstallationBuildProductsLocation/Applications/Kit.app/Contents/Helpers/kit"
 
   test:
     if: always()
