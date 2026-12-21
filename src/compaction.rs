@@ -139,19 +139,72 @@ fn truncate_chars(value: &str, limit: usize) -> Option<String> {
     Some(format!("{}\n[truncated]", &value[..cutoff]))
 }
 
+const TRUNCATED_MARKER: &str = "\n[truncated]";
+
 fn truncate_bytes(value: &str, limit: usize) -> Option<String> {
     if value.len() <= limit {
         return None;
     }
-    const MARKER: &str = "\n[truncated]";
-    if limit <= MARKER.len() {
-        return Some(MARKER[..limit].to_string());
+    if limit <= TRUNCATED_MARKER.len() {
+        return Some(TRUNCATED_MARKER[..limit].to_string());
     }
-    let mut cutoff = limit - MARKER.len();
+    let mut cutoff = limit - TRUNCATED_MARKER.len();
     while !value.is_char_boundary(cutoff) {
         cutoff -= 1;
     }
-    Some(format!("{}{}", &value[..cutoff], MARKER))
+    Some(format!("{}{}", &value[..cutoff], TRUNCATED_MARKER))
+}
+
+struct BoundedPrefixWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl std::io::Write for BoundedPrefixWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= remaining {
+            self.buf.extend_from_slice(data);
+            return Ok(data.len());
+        }
+        self.buf.extend_from_slice(&data[..remaining]);
+        self.exceeded = true;
+        Err(std::io::Error::other("compaction output limit exceeded"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Serializes `output` up to `limit` bytes, returning `Some(truncated)` only
+/// when the JSON representation exceeds `limit`. Avoids formatting megabytes
+/// of trailing JSON when only a short prefix will be retained.
+fn truncate_tool_output_json(output: &ToolOutput, limit: usize) -> Option<String> {
+    let mut writer = BoundedPrefixWriter {
+        buf: Vec::with_capacity(limit.min(8 * 1024)),
+        limit,
+        exceeded: false,
+    };
+    match serde_json::to_writer(&mut writer, output) {
+        Ok(()) => None,
+        Err(_) if writer.exceeded => {
+            if limit <= TRUNCATED_MARKER.len() {
+                return Some(TRUNCATED_MARKER[..limit].to_string());
+            }
+            let cutoff = limit - TRUNCATED_MARKER.len();
+            writer.buf.truncate(cutoff);
+            let valid_len = match std::str::from_utf8(&writer.buf) {
+                Ok(_) => writer.buf.len(),
+                Err(error) => error.valid_up_to(),
+            };
+            writer.buf.truncate(valid_len);
+            writer.buf.extend_from_slice(TRUNCATED_MARKER.as_bytes());
+            String::from_utf8(writer.buf).ok()
+        }
+        Err(_) => truncate_bytes("[unserializable tool output]", limit),
+    }
 }
 
 fn compact_tool_output(output: ToolOutput, limit: usize) -> ToolOutput {
@@ -160,16 +213,29 @@ fn compact_tool_output(output: ToolOutput, limit: usize) -> ToolOutput {
             .map(ToolOutput::Text)
             .unwrap_or(ToolOutput::Text(text));
     }
-    let projected = summary_tool_output(output);
-    let rendered = match &projected {
-        ToolOutput::Text(text) => text.clone(),
-        other => {
-            serde_json::to_string(other).unwrap_or_else(|_| "[unserializable tool output]".into())
+    if let ToolOutput::Structured(value) = output {
+        // `ToolOutput::Structured(v)` serializes as `{"Structured":<v>}`.
+        const WRAPPER_BYTES: usize = "{\"Structured\":}".len();
+        if limit >= WRAPPER_BYTES
+            && crate::compose_output::value_json_bytes_within(&value, limit - WRAPPER_BYTES)
+                .is_some()
+        {
+            return ToolOutput::Structured(value);
         }
-    };
-    truncate_bytes(&rendered, limit)
-        .map(ToolOutput::Text)
-        .unwrap_or(projected)
+        let projected = ToolOutput::Structured(value);
+        return truncate_tool_output_json(&projected, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(projected);
+    }
+    let projected = summary_tool_output(output);
+    match projected {
+        ToolOutput::Text(text) => truncate_bytes(&text, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(ToolOutput::Text(text)),
+        other => truncate_tool_output_json(&other, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(other),
+    }
 }
 
 fn compact_conversation_tool_outputs(items: &mut [Item]) {
@@ -5453,5 +5519,29 @@ mod tests {
             rendered.contains("final decision"),
             "expected source-balanced fallback to keep final decision: {rendered}"
         );
+    }
+
+    #[test]
+    fn compact_tool_output_matches_full_json_truncation_across_utf8_and_limits() {
+        let samples = [
+            ToolOutput::Structured(serde_json::json!({
+                "text": "café 界 🚀 \"quoted\"\n\\tail",
+                "ok": true,
+            })),
+            ToolOutput::Parts(vec![
+                Part::text("hello café 界 🚀"),
+                Part::structured(serde_json::json!({"nested": [1, 2, "日本語"]})),
+            ]),
+        ];
+        for sample in samples {
+            let full = serde_json::to_string(&sample).unwrap();
+            for limit in (0..=full.len() + 2).collect::<Vec<_>>() {
+                let actual = compact_tool_output(sample.clone(), limit);
+                let expected = truncate_bytes(&full, limit)
+                    .map(ToolOutput::Text)
+                    .unwrap_or_else(|| sample.clone());
+                assert_eq!(actual, expected, "mismatch at limit={limit} full={full}");
+            }
+        }
     }
 }
