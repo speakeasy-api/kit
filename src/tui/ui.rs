@@ -5,6 +5,7 @@ use std::{ops::Range, sync::Arc};
 use agent_client_protocol::v2::schema::{ToolCallStatus, ToolKind};
 use ratatui::{
     Frame,
+    buffer::{Buffer, CellWidth},
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -1408,9 +1409,15 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
     spans.push(Span::raw(spaces(gap)));
     extend_joined(&mut spans, right, " ▏ ");
     let metadata = Rect { height: 1, ..area };
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme::bar()),
-        metadata,
+    let buf = frame.buffer_mut();
+    buf.set_style(metadata, theme::bar());
+    draw_line_truncated(
+        buf,
+        metadata.x,
+        metadata.y,
+        theme::bar(),
+        &spans,
+        metadata.width,
     );
 
     if area.height > 1 {
@@ -1581,10 +1588,12 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                         });
                     }
                     if inner.width > 0 {
-                        frame.buffer_mut().set_line(
+                        draw_line_truncated(
+                            frame.buffer_mut(),
                             inner.x,
                             inner.y + vis_row as u16,
-                            &row.0,
+                            row.0.style,
+                            &row.0.spans,
                             inner.width,
                         );
                     }
@@ -1643,9 +1652,14 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                 });
             }
             if inner.width > 0 {
-                frame
-                    .buffer_mut()
-                    .set_line(inner.x, inner.y + vis_row as u16, &row.0, inner.width);
+                draw_line_truncated(
+                    frame.buffer_mut(),
+                    inner.x,
+                    inner.y + vis_row as u16,
+                    row.0.style,
+                    &row.0.spans,
+                    inner.width,
+                );
             }
             vis_row += 1;
             row_calls.push(row.1.0.clone());
@@ -1653,16 +1667,17 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             row_links.push(row.2.clone());
         }
     }
-    if !user_rules.is_empty() {
-        let rule = repeat_bar_symbol(
-            ratatui::symbols::border::ROUNDED.horizontal_bottom,
-            inner.width as usize,
-        );
+    if !user_rules.is_empty() && inner.width > 0 {
+        let symbol = ratatui::symbols::border::ROUNDED.horizontal_bottom;
+        let buf = frame.buffer_mut();
+        let style = theme::accent();
         for row in user_rules {
-            frame.render_widget(
-                Span::styled(rule.as_ref(), theme::accent()),
-                Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
-            );
+            let y = inner.y + row as u16;
+            if y < buf.area.bottom() {
+                for x in inner.x..inner.right().min(buf.area.right()) {
+                    buf[(x, y)].set_symbol(symbol).set_style(style);
+                }
+            }
         }
     }
     if let Some(row_widths) = row_widths.as_deref() {
@@ -1752,20 +1767,72 @@ fn draw_selection(
     }
 }
 
-fn repeat_bar_symbol(symbol: &str, count: usize) -> std::borrow::Cow<'static, str> {
-    const HEAVY_BARS: &str = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
-    const UPPER_BARS: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
-    const LIGHT_BARS: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
-    let bytes = count.saturating_mul(symbol.len());
-    match symbol {
-        "━" if bytes <= HEAVY_BARS.len() => std::borrow::Cow::Borrowed(&HEAVY_BARS[..bytes]),
-        "▔" if bytes <= UPPER_BARS.len() => std::borrow::Cow::Borrowed(&UPPER_BARS[..bytes]),
-        "─" if bytes <= LIGHT_BARS.len() => std::borrow::Cow::Borrowed(&LIGHT_BARS[..bytes]),
-        _ => std::borrow::Cow::Owned(symbol.repeat(count)),
+/// Renders `spans` onto a single row, truncating cleanly at `max_width` across
+/// span boundaries so a wide grapheme that does not fit stops the whole row.
+/// Printable ASCII spans bypass grapheme segmentation and cell-width lookups.
+fn draw_line_truncated(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    line_style: Style,
+    spans: &[Span<'_>],
+    max_width: u16,
+) {
+    if max_width == 0
+        || y < buf.area.top()
+        || y >= buf.area.bottom()
+        || x < buf.area.left()
+        || x >= buf.area.right()
+    {
+        return;
+    }
+    let mut remaining = buf.area.right().saturating_sub(x).min(max_width);
+    let mut col = x;
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let style = line_style.patch(span.style);
+        let text = span.content.as_ref();
+        if text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+            let take = text.len().min(usize::from(remaining));
+            for offset in 0..take {
+                buf[(col, y)]
+                    .set_symbol(&text[offset..offset + 1])
+                    .set_style(style);
+                col += 1;
+            }
+            remaining -= take as u16;
+            if take < text.len() {
+                return;
+            }
+            continue;
+        }
+        for symbol in UnicodeSegmentation::graphemes(text, true) {
+            if symbol.contains(char::is_control) {
+                continue;
+            }
+            let width = symbol.cell_width();
+            if width == 0 {
+                continue;
+            }
+            if width > remaining {
+                return;
+            }
+            buf[(col, y)].set_symbol(symbol).set_style(style);
+            let next_col = col + width;
+            col += 1;
+            while col < next_col {
+                buf[(col, y)].reset();
+                col += 1;
+            }
+            remaining -= width;
+        }
     }
 }
 
-fn draw_rainbow_line(buf: &mut ratatui::buffer::Buffer, area: Rect, symbol: &str) {
+fn draw_rainbow_line(buf: &mut Buffer, area: Rect, symbol: &str) {
+    let area = area.intersection(buf.area);
     if area.is_empty() {
         return;
     }
@@ -1777,15 +1844,13 @@ fn draw_rainbow_line(buf: &mut ratatui::buffer::Buffer, area: Rect, symbol: &str
         let end = (index + 1) * width / colors.len();
         let len = end - start;
         if len > 0 {
-            let segment = repeat_bar_symbol(symbol, len);
-            let pos = buf.set_stringn(
-                x,
-                area.y,
-                segment.as_ref(),
-                len,
-                Style::default().fg(*color),
-            );
-            x = pos.0;
+            let style = Style::default().fg(*color);
+            for offset in 0..len as u16 {
+                buf[(x + offset, area.y)]
+                    .set_symbol(symbol)
+                    .set_style(style);
+            }
+            x += len as u16;
         }
     }
 }
@@ -1800,12 +1865,8 @@ fn rainbow_line(width: usize, symbol: &str) -> Line<'static> {
             .filter_map(|(index, color)| {
                 let start = index * width / colors.len();
                 let end = (index + 1) * width / colors.len();
-                (end > start).then(|| {
-                    Span::styled(
-                        repeat_bar_symbol(symbol, end - start),
-                        Style::default().fg(*color),
-                    )
-                })
+                (end > start)
+                    .then(|| Span::styled(symbol.repeat(end - start), Style::default().fg(*color)))
             })
             .collect::<Vec<_>>(),
     )
@@ -4523,7 +4584,9 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .max(1);
     left.push(Span::styled(spaces(gap), theme::dim()));
     left.push(Span::styled(hints, theme::dim()));
-    frame.render_widget(Paragraph::new(Line::from(left)).style(theme::bar()), area);
+    let buf = frame.buffer_mut();
+    buf.set_style(area, theme::bar());
+    draw_line_truncated(buf, area.x, area.y, theme::bar(), &left, area.width);
 }
 
 fn percent(used: u64, size: u64) -> String {
@@ -9641,6 +9704,65 @@ mod tests {
                     assert_eq!(direct, via_line, "symbol={symbol} width={width}");
                 }
             }
+        }
+
+        #[test]
+        fn draw_line_truncated_stops_row_on_overflowing_wide_grapheme() {
+            let spans = [
+                Span::styled("ab界", theme::text()),
+                Span::styled("X", theme::accent()),
+            ];
+            let area = ratatui::layout::Rect::new(0, 0, 5, 1);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            super::super::draw_line_truncated(&mut buf, 0, 0, Style::default(), &spans, 3);
+            assert_eq!(buf[(0, 0)].symbol(), "a");
+            assert_eq!(buf[(1, 0)].symbol(), "b");
+            // Column 2 stays empty: `界` (width 2) did not fit, so `"X"` must not spill in.
+            assert_eq!(buf[(2, 0)].symbol(), " ");
+            assert_eq!(buf[(3, 0)].symbol(), " ");
+
+            let mut wide = ratatui::buffer::Buffer::empty(area);
+            super::super::draw_line_truncated(&mut wide, 0, 0, Style::default(), &spans, 5);
+            assert_eq!(wide[(0, 0)].symbol(), "a");
+            assert_eq!(wide[(1, 0)].symbol(), "b");
+            assert_eq!(wide[(2, 0)].symbol(), "界");
+            assert_eq!(wide[(4, 0)].symbol(), "X");
+        }
+
+        #[test]
+        fn halfwidth_kana_wrapping_keeps_link_hitbox_aligned_with_rendered_label() {
+            let mut app = App::new(
+                std::path::PathBuf::from("/tmp/kit-kana-wrap"),
+                "anthropic".into(),
+                "claude-sonnet-4".into(),
+                String::new(),
+            );
+            let url = "https://example.com/kana";
+            app.apply(Update::test_text(format!(
+                "123456789012345\u{ff76}\u{ff9e}\u{ff76}\u{ff9e}界[1]({url})"
+            )));
+            let mut images = super::super::ImageRuntime::disabled();
+            // Width 23 => text_area 22 => inner transcript width 20.
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(23, 12)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut app, &mut images))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let (row_offset, hit) = app
+                .row_links
+                .iter()
+                .enumerate()
+                .find_map(|(row, links)| {
+                    links
+                        .iter()
+                        .find(|hit| hit.url == url)
+                        .map(|hit| (row, hit.clone()))
+                })
+                .expect("link remains clickable after wrapping");
+            let x = (app.transcript_left + hit.start) as u16;
+            let y = (app.transcript_top + row_offset) as u16;
+            assert_eq!(buffer[(x, y)].symbol(), "1");
         }
     }
 }

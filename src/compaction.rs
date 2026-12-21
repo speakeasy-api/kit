@@ -139,19 +139,589 @@ fn truncate_chars(value: &str, limit: usize) -> Option<String> {
     Some(format!("{}\n[truncated]", &value[..cutoff]))
 }
 
+const TRUNCATED_MARKER: &str = "\n[truncated]";
+
 fn truncate_bytes(value: &str, limit: usize) -> Option<String> {
     if value.len() <= limit {
         return None;
     }
-    const MARKER: &str = "\n[truncated]";
-    if limit <= MARKER.len() {
-        return Some(MARKER[..limit].to_string());
+    if limit <= TRUNCATED_MARKER.len() {
+        return Some(TRUNCATED_MARKER[..limit].to_string());
     }
-    let mut cutoff = limit - MARKER.len();
+    let mut cutoff = limit - TRUNCATED_MARKER.len();
     while !value.is_char_boundary(cutoff) {
         cutoff -= 1;
     }
-    Some(format!("{}{}", &value[..cutoff], MARKER))
+    Some(format!("{}{}", &value[..cutoff], TRUNCATED_MARKER))
+}
+
+struct BoundedPrefixWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedPrefixWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(8 * 1024)),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> bool {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= remaining {
+            self.buf.extend_from_slice(data);
+            return true;
+        }
+        self.buf.extend_from_slice(&data[..remaining]);
+        self.exceeded = true;
+        false
+    }
+
+    fn finish_truncated(mut self) -> Option<String> {
+        if self.limit <= TRUNCATED_MARKER.len() {
+            return Some(TRUNCATED_MARKER[..self.limit].to_string());
+        }
+        let cutoff = self.limit - TRUNCATED_MARKER.len();
+        self.buf.truncate(cutoff);
+        let valid_len = match std::str::from_utf8(&self.buf) {
+            Ok(_) => self.buf.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        self.buf.truncate(valid_len);
+        self.buf.extend_from_slice(TRUNCATED_MARKER.as_bytes());
+        String::from_utf8(self.buf).ok()
+    }
+}
+
+impl std::io::Write for BoundedPrefixWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.write_bytes(data) {
+            Ok(data.len())
+        } else {
+            Err(std::io::Error::other("compaction output limit exceeded"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Emits a JSON-escaped string while scanning only up to the writer's remaining
+/// byte budget, avoiding multi-megabyte scans on long unescaped strings.
+fn write_bounded_json_str(writer: &mut BoundedPrefixWriter, value: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if !writer.write_bytes(b"\"") {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let remaining = writer.limit.saturating_sub(writer.buf.len());
+        if remaining == 0 {
+            writer.exceeded = true;
+            return false;
+        }
+        // Only scan enough bytes to fill the remaining budget plus one byte so
+        // an oversized unescaped run stops in O(limit) work.
+        let scan_end = index
+            .saturating_add(remaining)
+            .saturating_add(1)
+            .min(bytes.len());
+        let mut run_end = index;
+        while run_end < scan_end {
+            let byte = bytes[run_end];
+            if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                break;
+            }
+            run_end += 1;
+        }
+        if run_end > index && !writer.write_bytes(&bytes[index..run_end]) {
+            return false;
+        }
+        index = run_end;
+        if index < scan_end {
+            let byte = bytes[index];
+            let escaped: &[u8] = match byte {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x08 => b"\\b",
+                0x0c => b"\\f",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                _ => {
+                    let seq = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(byte >> 4) as usize],
+                        HEX[(byte & 0x0f) as usize],
+                    ];
+                    if !writer.write_bytes(&seq) {
+                        return false;
+                    }
+                    index += 1;
+                    continue;
+                }
+            };
+            if !writer.write_bytes(escaped) {
+                return false;
+            }
+            index += 1;
+        }
+    }
+    writer.write_bytes(b"\"")
+}
+
+const SERDE_JSON_NUMBER_TOKEN: &str = "$serde_json::private::Number";
+const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// Compact `serde::Serializer` that stops scanning and writing as soon as
+/// `BoundedPrefixWriter` reaches `limit`, including inside multi-megabyte
+/// unescaped string runs across both `ToolOutput::Structured` and `ToolOutput::Parts`.
+struct BoundedJsonSerializer<'a> {
+    writer: &'a mut BoundedPrefixWriter,
+    raw_fragment: bool,
+}
+
+#[derive(Debug)]
+struct BoundedSerError(String);
+
+impl std::fmt::Display for BoundedSerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BoundedSerError {}
+
+impl serde::ser::Error for BoundedSerError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+impl BoundedJsonSerializer<'_> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), BoundedSerError> {
+        if self.writer.write_bytes(bytes) {
+            Ok(())
+        } else {
+            Err(BoundedSerError(String::new()))
+        }
+    }
+
+    fn write_str_json(&mut self, value: &str) -> Result<(), BoundedSerError> {
+        if write_bounded_json_str(self.writer, value) {
+            Ok(())
+        } else {
+            Err(BoundedSerError(String::new()))
+        }
+    }
+
+    fn write_via_serde_json<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), BoundedSerError> {
+        serde_json::to_writer(&mut *self.writer, value)
+            .map_err(|error| BoundedSerError(error.to_string()))
+    }
+}
+
+struct BoundedSeq<'a, 'b> {
+    ser: &'a mut BoundedJsonSerializer<'b>,
+    first: bool,
+    close: &'static [u8],
+}
+
+impl serde::ser::SerializeSeq for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if !self.first {
+            self.ser.write_bytes(b",")?;
+        }
+        self.first = false;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.ser.write_bytes(self.close)
+    }
+}
+
+impl serde::ser::SerializeTuple for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+struct BoundedMap<'a, 'b> {
+    ser: &'a mut BoundedJsonSerializer<'b>,
+    first: bool,
+    close: &'static [u8],
+    raw_token: Option<&'static str>,
+}
+
+impl serde::ser::SerializeMap for BoundedMap<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+        if !self.first {
+            self.ser.write_bytes(b",")?;
+        }
+        self.first = false;
+        key.serialize(&mut *self.ser)
+    }
+
+    fn serialize_value<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        self.ser.write_bytes(b":")?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.ser.write_bytes(self.close)
+    }
+}
+
+impl serde::ser::SerializeStruct for BoundedMap<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if let Some(token) = self.raw_token {
+            if key != token {
+                return Err(BoundedSerError(format!(
+                    "unexpected serde_json token field {key}"
+                )));
+            }
+            self.ser.raw_fragment = true;
+            let result = value.serialize(&mut *self.ser);
+            self.ser.raw_fragment = false;
+            return result;
+        }
+        if !self.first {
+            self.ser.write_bytes(b",")?;
+        }
+        self.first = false;
+        self.ser.write_str_json(key)?;
+        self.ser.write_bytes(b":")?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.ser.write_bytes(self.close)
+    }
+}
+
+impl serde::ser::SerializeStructVariant for BoundedMap<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeStruct::serialize_field(self, key, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeStruct::end(self)
+    }
+}
+
+impl<'a, 'b> serde::Serializer for &'a mut BoundedJsonSerializer<'b> {
+    type Ok = ();
+    type Error = BoundedSerError;
+    type SerializeSeq = BoundedSeq<'a, 'b>;
+    type SerializeTuple = BoundedSeq<'a, 'b>;
+    type SerializeTupleStruct = BoundedSeq<'a, 'b>;
+    type SerializeTupleVariant = BoundedSeq<'a, 'b>;
+    type SerializeMap = BoundedMap<'a, 'b>;
+    type SerializeStruct = BoundedMap<'a, 'b>;
+    type SerializeStructVariant = BoundedMap<'a, 'b>;
+
+    fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(if v { b"true" } else { b"false" })
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.write_str_json(v.encode_utf8(&mut buf))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+        if self.raw_fragment {
+            self.write_bytes(v.as_bytes())
+        } else {
+            self.write_str_json(v)
+        }
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = self.serialize_seq(Some(v.len()))?;
+        for byte in v {
+            seq.serialize_element(byte)?;
+        }
+        seq.end()
+    }
+
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"null")
+    }
+
+    fn serialize_some<T: ?Sized + serde::Serialize>(
+        self,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"null")
+    }
+
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"null")
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        self.write_str_json(variant)
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"{")?;
+        self.write_str_json(variant)?;
+        self.write_bytes(b":")?;
+        value.serialize(&mut *self)?;
+        self.write_bytes(b"}")
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        self.write_bytes(b"[")?;
+        Ok(BoundedSeq {
+            ser: self,
+            first: true,
+            close: b"]",
+        })
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        self.write_bytes(b"{")?;
+        self.write_str_json(variant)?;
+        self.write_bytes(b":[")?;
+        Ok(BoundedSeq {
+            ser: self,
+            first: true,
+            close: b"]}",
+        })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        self.write_bytes(b"{")?;
+        Ok(BoundedMap {
+            ser: self,
+            first: true,
+            close: b"}",
+            raw_token: None,
+        })
+    }
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        if matches!(name, SERDE_JSON_NUMBER_TOKEN | SERDE_JSON_RAW_VALUE_TOKEN) {
+            return Ok(BoundedMap {
+                ser: self,
+                first: true,
+                close: b"",
+                raw_token: Some(name),
+            });
+        }
+        self.serialize_map(Some(len))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        self.write_bytes(b"{")?;
+        self.write_str_json(variant)?;
+        self.write_bytes(b":{")?;
+        Ok(BoundedMap {
+            ser: self,
+            first: true,
+            close: b"}}",
+            raw_token: None,
+        })
+    }
+}
+
+/// Serializes `output` up to `limit` bytes, returning `Some(truncated)` only
+/// when the JSON representation exceeds `limit`. Avoids formatting or scanning
+/// megabytes of trailing JSON when only a short prefix will be retained.
+fn truncate_tool_output_json(output: &ToolOutput, limit: usize) -> Option<String> {
+    let mut writer = BoundedPrefixWriter::new(limit);
+    let mut serializer = BoundedJsonSerializer {
+        writer: &mut writer,
+        raw_fragment: false,
+    };
+    match serde::Serialize::serialize(output, &mut serializer) {
+        Ok(()) => None,
+        Err(_) if writer.exceeded => writer.finish_truncated(),
+        Err(_) => truncate_bytes("[unserializable tool output]", limit),
+    }
 }
 
 fn compact_tool_output(output: ToolOutput, limit: usize) -> ToolOutput {
@@ -160,16 +730,29 @@ fn compact_tool_output(output: ToolOutput, limit: usize) -> ToolOutput {
             .map(ToolOutput::Text)
             .unwrap_or(ToolOutput::Text(text));
     }
-    let projected = summary_tool_output(output);
-    let rendered = match &projected {
-        ToolOutput::Text(text) => text.clone(),
-        other => {
-            serde_json::to_string(other).unwrap_or_else(|_| "[unserializable tool output]".into())
+    if let ToolOutput::Structured(value) = output {
+        // `ToolOutput::Structured(v)` serializes as `{"Structured":<v>}`.
+        const WRAPPER_BYTES: usize = "{\"Structured\":}".len();
+        if limit >= WRAPPER_BYTES
+            && crate::compose_output::value_json_bytes_within(&value, limit - WRAPPER_BYTES)
+                .is_some()
+        {
+            return ToolOutput::Structured(value);
         }
-    };
-    truncate_bytes(&rendered, limit)
-        .map(ToolOutput::Text)
-        .unwrap_or(projected)
+        let projected = ToolOutput::Structured(value);
+        return truncate_tool_output_json(&projected, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(projected);
+    }
+    let projected = summary_tool_output(output);
+    match projected {
+        ToolOutput::Text(text) => truncate_bytes(&text, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(ToolOutput::Text(text)),
+        other => truncate_tool_output_json(&other, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(other),
+    }
 }
 
 fn compact_conversation_tool_outputs(items: &mut [Item]) {
@@ -5453,5 +6036,52 @@ mod tests {
             rendered.contains("final decision"),
             "expected source-balanced fallback to keep final decision: {rendered}"
         );
+    }
+
+    #[test]
+    fn compact_tool_output_matches_full_json_truncation_across_utf8_and_limits() {
+        let all_controls: String = (0u8..0x20).map(char::from).collect();
+        let samples = [
+            ToolOutput::Structured(serde_json::json!({
+                "text": format!("café 界 🚀 \"quoted\"\n\\{all_controls}tail"),
+                "ok": true,
+                "n": [null, false, -42, 3.5],
+            })),
+            ToolOutput::Parts(vec![
+                Part::text("hello café 界 🚀"),
+                Part::structured(serde_json::json!({"nested": [1, 2, "日本語"]})),
+            ]),
+        ];
+        for sample in samples {
+            let full = serde_json::to_string(&sample).unwrap();
+            for limit in (0..=full.len() + 2).collect::<Vec<_>>() {
+                let actual = compact_tool_output(sample.clone(), limit);
+                let expected = truncate_bytes(&full, limit)
+                    .map(ToolOutput::Text)
+                    .unwrap_or_else(|| sample.clone());
+                assert_eq!(actual, expected, "mismatch at limit={limit} full={full}");
+            }
+        }
+        // Large unescaped payloads (e.g. base64) stop at the historical cap
+        // for both structured and multipart outputs.
+        let huge_structured = ToolOutput::Structured(serde_json::json!({
+            "blob": "A".repeat(4 * 1024 * 1024),
+        }));
+        let truncated = compact_tool_output(huge_structured, HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        let ToolOutput::Text(text) = truncated else {
+            panic!("expected truncated text");
+        };
+        assert_eq!(text.len(), HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        assert!(text.starts_with("{\"Structured\":{\"blob\":\"AAAA"));
+        assert!(text.ends_with(TRUNCATED_MARKER));
+
+        let huge_parts = ToolOutput::Parts(vec![Part::text("B".repeat(4 * 1024 * 1024))]);
+        let truncated_parts = compact_tool_output(huge_parts, HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        let ToolOutput::Text(parts_text) = truncated_parts else {
+            panic!("expected truncated multipart text");
+        };
+        assert_eq!(parts_text.len(), HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        assert!(parts_text.starts_with("{\"Parts\":["));
+        assert!(parts_text.ends_with(TRUNCATED_MARKER));
     }
 }
