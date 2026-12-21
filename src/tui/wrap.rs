@@ -131,6 +131,17 @@ pub fn wrap_linked_tagged_owned<T: Clone>(
     wrap_linked_tagged_owned_measured(lines, width, 0).0
 }
 
+/// Returns a `Cow<'static, str>` of `count` ASCII spaces without heap
+/// allocation for common indentation and padding widths.
+pub(super) fn spaces(count: usize) -> std::borrow::Cow<'static, str> {
+    const SPACES: &str = "                                ";
+    if count <= SPACES.len() {
+        std::borrow::Cow::Borrowed(&SPACES[..count])
+    } else {
+        std::borrow::Cow::Owned(" ".repeat(count))
+    }
+}
+
 /// Owned counterpart to [`wrap_linked_tagged_measured`].
 pub fn wrap_linked_tagged_owned_measured<T: Clone>(
     lines: impl IntoIterator<Item = (LinkedLine, T)>,
@@ -155,19 +166,15 @@ pub fn wrap_linked_tagged_owned_measured<T: Clone>(
             wrapped.push((line, tag, hits, String::new()));
             continue;
         }
-        let rows = wrap_linked_line_with_width(&line, line_width, width);
-        let mut rows_iter = rows.into_iter().peekable();
-        let mut tag = Some(tag);
-        while let Some((row, separator)) = rows_iter.next() {
-            let (line, hits) = linked_flush(row);
-            let Some(row_tag) = (if rows_iter.peek().is_none() {
-                tag.take()
-            } else {
-                tag.clone()
-            }) else {
-                continue;
-            };
-            wrapped.push((line, row_tag, hits, separator));
+        let mut pending: Option<(Line<'static>, Vec<LinkHit>, String)> = None;
+        wrap_linked_line_with_width(&line, line_width, width, |row, hits, separator| {
+            if let Some((prev_line, prev_hits, prev_sep)) = pending.replace((row, hits, separator))
+            {
+                wrapped.push((prev_line, tag.clone(), prev_hits, prev_sep));
+            }
+        });
+        if let Some((last_line, last_hits, last_sep)) = pending {
+            wrapped.push((last_line, tag, last_hits, last_sep));
         }
     }
     (wrapped, max_line_width, prefix_max_line_width)
@@ -197,12 +204,207 @@ pub fn wrap_linked_tagged_measured<T: Clone>(
             wrapped.push((line, tag.clone(), hits, String::new()));
             continue;
         }
-        for (row, separator) in wrap_linked_line_with_width(line, line_width, width) {
-            let (line, hits) = linked_flush(row);
-            wrapped.push((line, tag.clone(), hits, separator));
-        }
+        wrap_linked_line_with_width(line, line_width, width, |row, hits, separator| {
+            wrapped.push((row, tag.clone(), hits, separator));
+        });
     }
     (wrapped, max_line_width, prefix_max_line_width)
+}
+
+struct WrapState<F> {
+    width: usize,
+    indent: usize,
+    preserve_gutter: bool,
+    emitted_rows: usize,
+    spans: Vec<LinkedSpan>,
+    separator: String,
+    used: usize,
+    emit: F,
+}
+
+impl<F: FnMut(Line<'static>, Vec<LinkHit>, String)> WrapState<F> {
+    fn emit_row(&mut self) {
+        let before = std::mem::take(&mut self.separator);
+        let trailing = trim_linked_and_emit(
+            &mut self.emitted_rows,
+            &mut self.spans,
+            before,
+            self.preserve_gutter,
+            &mut self.emit,
+        );
+        self.separator.push_str(&trailing);
+    }
+
+    fn push_indent(&mut self) {
+        if self.indent > 0 {
+            self.spans.push(LinkedSpan {
+                span: Span::raw(spaces(self.indent)),
+                url: None,
+                image_end: false,
+            });
+            self.used = self.indent;
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &str, style: Style, url: Option<&str>, is_gutter: bool) {
+        push_linked_chunk(
+            &mut self.spans,
+            chunk,
+            style,
+            url,
+            is_gutter,
+            self.preserve_gutter && self.emitted_rows == 0,
+        );
+    }
+
+    fn process_chunk(
+        &mut self,
+        chunk: &str,
+        blank: bool,
+        style: Style,
+        url: Option<&str>,
+        is_gutter: bool,
+    ) {
+        let chunk_width = display_width(chunk);
+        if blank && self.spans.is_empty() && self.emitted_rows > 0 {
+            self.separator.push_str(chunk);
+            return;
+        }
+        if self.used + chunk_width > self.width && self.used > self.indent {
+            self.emit_row();
+            self.used = 0;
+            if blank {
+                self.separator.push_str(chunk);
+                return;
+            }
+            self.push_indent();
+        }
+        if self.spans.is_empty() && self.emitted_rows > 0 && !blank {
+            self.push_indent();
+        }
+        if self.used + chunk_width <= self.width {
+            self.used += chunk_width;
+            self.push_chunk(chunk, style, url, is_gutter);
+            return;
+        }
+        let mut run = String::new();
+        for grapheme in chunk.graphemes(true) {
+            let grapheme_width = display_width(grapheme);
+            if self.used + grapheme_width > self.width
+                && (!run.is_empty() || !self.spans.is_empty())
+            {
+                if !run.is_empty() {
+                    let piece = std::mem::take(&mut run);
+                    push_linked_owned(
+                        &mut self.spans,
+                        piece,
+                        style,
+                        url,
+                        is_gutter,
+                        self.preserve_gutter && self.emitted_rows == 0,
+                    );
+                }
+                self.emit_row();
+                self.used = 0;
+                self.push_indent();
+            }
+            self.used += grapheme_width;
+            run.push_str(grapheme);
+        }
+        if !run.is_empty() {
+            push_linked_owned(
+                &mut self.spans,
+                run,
+                style,
+                url,
+                is_gutter,
+                self.preserve_gutter && self.emitted_rows == 0,
+            );
+        }
+    }
+
+    fn process_ascii_span(&mut self, text: &str, style: Style, url: Option<&str>) {
+        // Every byte is 1-column wide, whitespace is strictly `b' '`, and
+        // adjacent slices always coalesce. Accumulate contiguous chunks
+        // that fit on the current row and flush once per wrap or span end.
+        let bytes = text.as_bytes();
+        let mut pos = 0;
+        let mut run: Option<(usize, usize)> = None;
+        while pos < bytes.len() {
+            let blank = bytes[pos] == b' ';
+            let chunk_start = pos;
+            pos += 1;
+            while pos < bytes.len() && (bytes[pos] == b' ') == blank {
+                pos += 1;
+            }
+            let chunk_len = pos - chunk_start;
+            if blank && run.is_none() && self.spans.is_empty() && self.emitted_rows > 0 {
+                self.separator.push_str(&text[chunk_start..pos]);
+                continue;
+            }
+            if self.used + chunk_len > self.width && self.used > self.indent {
+                if let Some((rs, re)) = run.take() {
+                    self.push_chunk(&text[rs..re], style, url, false);
+                }
+                self.emit_row();
+                self.used = 0;
+                if blank {
+                    self.separator.push_str(&text[chunk_start..pos]);
+                    continue;
+                }
+                self.push_indent();
+            }
+            if run.is_none() && self.spans.is_empty() && self.emitted_rows > 0 && !blank {
+                self.push_indent();
+            }
+            if self.used + chunk_len <= self.width {
+                self.used += chunk_len;
+                match &mut run {
+                    Some((_, end)) => *end = pos,
+                    None => run = Some((chunk_start, pos)),
+                }
+                continue;
+            }
+            if let Some((rs, re)) = run.take() {
+                self.push_chunk(&text[rs..re], style, url, false);
+            }
+            let mut offset = chunk_start;
+            while offset < pos {
+                let avail = self.width.saturating_sub(self.used);
+                if avail == 0 && !self.spans.is_empty() {
+                    self.emit_row();
+                    self.used = 0;
+                    self.push_indent();
+                    continue;
+                }
+                let take = avail.max(1).min(pos - offset);
+                self.push_chunk(&text[offset..offset + take], style, url, false);
+                self.used += take;
+                offset += take;
+                if offset < pos {
+                    self.emit_row();
+                    self.used = 0;
+                    self.push_indent();
+                }
+            }
+        }
+        if let Some((rs, re)) = run {
+            self.push_chunk(&text[rs..re], style, url, false);
+        }
+    }
+
+    fn finish(mut self) {
+        if !self.spans.is_empty() {
+            let separator = std::mem::take(&mut self.separator);
+            trim_linked_and_emit(
+                &mut self.emitted_rows,
+                &mut self.spans,
+                separator,
+                self.preserve_gutter,
+                &mut self.emit,
+            );
+        }
+    }
 }
 
 /// Takes the pending spans as a line, without the trailing space that the
@@ -211,122 +413,43 @@ fn wrap_linked_line_with_width(
     line: &LinkedLine,
     line_width: usize,
     width: usize,
-) -> Vec<(Vec<LinkedSpan>, String)> {
+    mut emit: impl FnMut(Line<'static>, Vec<LinkHit>, String),
+) {
     if line_width <= width {
-        return vec![(line.spans.clone(), String::new())];
+        let (row, hits) = linked_flush_ref(&line.spans);
+        emit(row, hits, String::new());
+        return;
     }
     let indent = hanging_indent_linked(&line.spans, line.leading_gutter).min(width / 2);
     let preserve_gutter = line.leading_gutter == Some(true);
-    let mut lines = Vec::new();
-    let mut spans: Vec<LinkedSpan> = Vec::new();
-    let mut separator = String::new();
-    let mut used = 0;
-
-    let mut process_chunk =
-        |chunk: &str, blank: bool, style: Style, url: Option<&str>, is_gutter: bool| {
-            let chunk_width = display_width(chunk);
-            if blank && spans.is_empty() && !lines.is_empty() {
-                separator.push_str(chunk);
-                return;
-            }
-            if used + chunk_width > width && used > indent {
-                let before = std::mem::take(&mut separator);
-                let trailing =
-                    trim_linked_and_push(&mut lines, &mut spans, before, preserve_gutter);
-                separator.push_str(&trailing);
-                used = 0;
-                if blank {
-                    separator.push_str(chunk);
-                    return;
-                }
-                if indent > 0 {
-                    spans.push(LinkedSpan {
-                        span: Span::raw(" ".repeat(indent)),
-                        url: None,
-                        image_end: false,
-                    });
-                    used = indent;
-                }
-            }
-            if spans.is_empty() && !lines.is_empty() && !blank && indent > 0 {
-                spans.push(LinkedSpan {
-                    span: Span::raw(" ".repeat(indent)),
-                    url: None,
-                    image_end: false,
-                });
-                used = indent;
-            }
-            if used + chunk_width <= width {
-                used += chunk_width;
-                push_linked_chunk(
-                    &mut spans,
-                    chunk,
-                    style,
-                    url,
-                    is_gutter,
-                    preserve_gutter && lines.is_empty(),
-                );
-                return;
-            }
-            let mut run = String::new();
-            for grapheme in chunk.graphemes(true) {
-                let grapheme_width = display_width(grapheme);
-                if used + grapheme_width > width && (!run.is_empty() || !spans.is_empty()) {
-                    if !run.is_empty() {
-                        let piece = std::mem::take(&mut run);
-                        push_linked_owned(
-                            &mut spans,
-                            piece,
-                            style,
-                            url,
-                            is_gutter,
-                            preserve_gutter && lines.is_empty(),
-                        );
-                    }
-                    let before = std::mem::take(&mut separator);
-                    let trailing =
-                        trim_linked_and_push(&mut lines, &mut spans, before, preserve_gutter);
-                    separator.push_str(&trailing);
-                    used = indent;
-                    if indent > 0 {
-                        spans.push(LinkedSpan {
-                            span: Span::raw(" ".repeat(indent)),
-                            url: None,
-                            image_end: false,
-                        });
-                    }
-                }
-                used += grapheme_width;
-                run.push_str(grapheme);
-            }
-            if !run.is_empty() {
-                push_linked_owned(
-                    &mut spans,
-                    run,
-                    style,
-                    url,
-                    is_gutter,
-                    preserve_gutter && lines.is_empty(),
-                );
-            }
-        };
+    let mut state = WrapState {
+        width,
+        indent,
+        preserve_gutter,
+        emitted_rows: 0,
+        spans: Vec::new(),
+        separator: String::new(),
+        used: 0,
+        emit,
+    };
 
     for (index, linked) in line.spans.iter().enumerate() {
         let style = linked.span.style;
         let url = linked.url.as_deref();
+        let text = linked.span.content.as_ref();
         if index == 0 && preserve_gutter {
-            let text = linked.span.content.as_ref();
-            process_chunk(text, text.trim().is_empty(), style, url, true);
+            state.process_chunk(text, text.trim().is_empty(), style, url, true);
             continue;
         }
-        for_each_str_chunk(linked.span.content.as_ref(), |chunk, blank| {
-            process_chunk(chunk, blank, style, url, false);
+        if text.bytes().all(is_printable_ascii) {
+            state.process_ascii_span(text, style, url);
+            continue;
+        }
+        for_each_str_chunk(text, |chunk, blank| {
+            state.process_chunk(chunk, blank, style, url, false);
         });
     }
-    if !spans.is_empty() {
-        trim_linked_and_push(&mut lines, &mut spans, separator, preserve_gutter);
-    }
-    lines
+    state.finish();
 }
 
 fn is_printable_ascii(byte: u8) -> bool {
@@ -405,31 +528,34 @@ fn push_linked_owned(
     }
 }
 
-fn trim_linked_and_push(
-    lines: &mut Vec<(Vec<LinkedSpan>, String)>,
+fn trim_linked_and_emit(
+    emitted_rows: &mut usize,
     spans: &mut Vec<LinkedSpan>,
     separator: String,
     preserve_gutter: bool,
+    emit: &mut impl FnMut(Line<'static>, Vec<LinkHit>, String),
 ) -> String {
-    let mut trailing = Vec::new();
+    let mut extra_trailing = Vec::new();
     while let Some(span) = spans.pop_if(|span| span.span.content.trim().is_empty()) {
-        trailing.push(span.span.content.into_owned());
+        extra_trailing.push(span.span.content.into_owned());
     }
-    let protect_gutter = preserve_gutter && lines.is_empty() && spans.len() == 1;
+    let mut trailing = String::new();
+    let protect_gutter = preserve_gutter && *emitted_rows == 0 && spans.len() == 1;
     if !protect_gutter && let Some(last) = spans.last_mut() {
         let trimmed_len = last.span.content.trim_end().len();
         if trimmed_len < last.span.content.len() {
-            trailing.push(last.span.content[trimmed_len..].to_owned());
+            trailing.push_str(&last.span.content[trimmed_len..]);
             last.span.content.to_mut().truncate(trimmed_len);
         }
     }
-    trailing.reverse();
-    lines.push((std::mem::take(spans), separator));
-    if trailing.len() == 1 {
-        trailing.pop().unwrap_or_default()
-    } else {
-        trailing.concat()
+    for piece in extra_trailing.into_iter().rev() {
+        trailing.push_str(&piece);
     }
+    let hits = linked_hits(spans);
+    let row = Line::from(spans.drain(..).map(|span| span.span).collect::<Vec<_>>());
+    *emitted_rows += 1;
+    emit(row, hits, separator);
+    trailing
 }
 
 fn linked_hits(spans: &[LinkedSpan]) -> Vec<LinkHit> {
@@ -804,6 +930,37 @@ mod tests {
             let borrowed = wrap_linked_tagged_measured(&input, width, 2);
             let owned = wrap_linked_tagged_owned_measured(input.clone(), width, 2);
             assert_eq!(borrowed, owned, "mismatch at width {width}");
+        }
+    }
+
+    #[test]
+    fn ascii_fast_path_preserves_multi_space_separators_and_oversized_tokens() {
+        let line = LinkedLine::plain(Line::from(vec![
+            Span::raw("• "),
+            Span::raw("  alpha   superlongtoken  beta"),
+        ]))
+        .with_leading_gutter();
+        for width in [1, 4, 7, 10, 14] {
+            let indent = " ".repeat(4usize.min(width / 2));
+            let rows = wrap_linked_tagged(&[(line.clone(), ())], width);
+            let mut rebuilt = String::new();
+            for (index, (row, (), _, sep)) in rows.iter().enumerate() {
+                assert!(row.width() <= width.max(2), "row overflow at width {width}");
+                let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
+                if index > 0 {
+                    rebuilt.push_str(sep);
+                    let trimmed = text
+                        .strip_prefix(&indent)
+                        .expect("continuation row keeps hanging indent");
+                    rebuilt.push_str(trimmed);
+                } else {
+                    rebuilt.push_str(&text);
+                }
+            }
+            assert_eq!(
+                rebuilt, "•   alpha   superlongtoken  beta",
+                "round-trip mismatch at width {width}"
+            );
         }
     }
 }

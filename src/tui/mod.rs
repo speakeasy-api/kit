@@ -5303,6 +5303,9 @@ fn agent_part_of(content: ContentBlock) -> Option<AgentPart> {
 }
 
 fn plain_image_labels(text: &str) -> Vec<(usize, String)> {
+    if !text.contains("[Image #") {
+        return Vec::new();
+    }
     let mut labels = Vec::new();
     for (line_index, line) in text.split('\n').enumerate() {
         let mut search_from = 0;
