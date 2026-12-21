@@ -12,30 +12,66 @@ pub(crate) fn model_json_string_bytes(value: &Value) -> usize {
     2usize.saturating_add(value_json_bytes_inner(value, true, usize::MAX).unwrap_or(usize::MAX))
 }
 
-fn json_string_bytes(text: &str, double_escape: bool) -> usize {
-    let bytes = text.as_bytes();
-    if double_escape {
-        let mut total = 4usize.saturating_add(bytes.len());
-        for &byte in bytes {
-            total = total.saturating_add(match byte {
-                b'"' | b'\\' => 3,
-                0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 2,
-                0x00..=0x1F => 6,
-                _ => 0,
-            });
-        }
-        total
-    } else {
-        let mut total = 2usize.saturating_add(bytes.len());
-        for &byte in bytes {
-            total = total.saturating_add(match byte {
-                b'"' | b'\\' | 0x08 | 0x0C | b'\n' | b'\r' | b'\t' => 1,
-                0x00..=0x1F => 5,
-                _ => 0,
-            });
-        }
-        total
+pub(crate) fn value_json_bytes_within(value: &Value, budget: usize) -> Option<usize> {
+    value_json_bytes_inner(value, false, budget)
+}
+
+const SINGLE_EXTRA: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        table[i] = 5;
+        i += 1;
     }
+    table[b'"' as usize] = 1;
+    table[b'\\' as usize] = 1;
+    table[0x08] = 1;
+    table[0x0C] = 1;
+    table[b'\n' as usize] = 1;
+    table[b'\r' as usize] = 1;
+    table[b'\t' as usize] = 1;
+    table
+};
+
+const DOUBLE_EXTRA: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut i = 0usize;
+    while i < 0x20 {
+        table[i] = 6;
+        i += 1;
+    }
+    table[b'"' as usize] = 3;
+    table[b'\\' as usize] = 3;
+    table[0x08] = 2;
+    table[0x0C] = 2;
+    table[b'\n' as usize] = 2;
+    table[b'\r' as usize] = 2;
+    table[b'\t' as usize] = 2;
+    table
+};
+
+fn json_string_bytes_within(text: &str, double_escape: bool, remaining: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let (base, table) = if double_escape {
+        (4usize, &DOUBLE_EXTRA)
+    } else {
+        (2usize, &SINGLE_EXTRA)
+    };
+    let mut total = base.saturating_add(bytes.len());
+    if total > remaining {
+        return None;
+    }
+    for chunk in bytes.chunks(256) {
+        let mut extra = 0usize;
+        for &byte in chunk {
+            extra += usize::from(table[byte as usize]);
+        }
+        total = total.saturating_add(extra);
+        if total > remaining {
+            return None;
+        }
+    }
+    Some(total)
 }
 
 fn json_number_bytes(number: &serde_json::Number) -> usize {
@@ -69,7 +105,14 @@ fn value_json_bytes_inner(value: &Value, double_escape: bool, budget: usize) -> 
             Value::Bool(true) => 4,
             Value::Bool(false) => 5,
             Value::Number(number) => json_number_bytes(number),
-            Value::String(text) => json_string_bytes(text, double_escape),
+            Value::String(text) => {
+                let remaining = budget - *total;
+                let Some(added) = json_string_bytes_within(text, double_escape, remaining) else {
+                    return false;
+                };
+                *total += added;
+                return true;
+            }
             Value::Array(items) => {
                 let overhead = 2usize.saturating_add(items.len().saturating_sub(1));
                 *total = total.saturating_add(overhead);
@@ -93,8 +136,13 @@ fn value_json_bytes_inner(value: &Value, double_escape: bool, budget: usize) -> 
                     return false;
                 }
                 for (key, entry) in entries {
-                    *total = total.saturating_add(json_string_bytes(key, double_escape));
-                    if *total > budget || !visit(entry, double_escape, budget, total) {
+                    let remaining = budget - *total;
+                    let Some(key_bytes) = json_string_bytes_within(key, double_escape, remaining)
+                    else {
+                        return false;
+                    };
+                    *total += key_bytes;
+                    if !visit(entry, double_escape, budget, total) {
                         return false;
                     }
                 }
@@ -566,5 +614,28 @@ mod tests {
         };
         assert_eq!(spilled["original_bytes"], MAX_MODEL_OUTPUT_BYTES + 1);
         assert!(spilled["artifact"].is_string());
+    }
+
+    #[test]
+    fn value_json_bytes_within_stops_on_escaped_budget_overflow() {
+        // 1365 NUL bytes encode to 2 + 1365 * 6 = 8192 bytes (exact budget).
+        let exact = json!("\u{0000}".repeat(1365));
+        assert_eq!(exact.to_string().len(), MAX_MODEL_OUTPUT_BYTES);
+        assert_eq!(
+            super::value_json_bytes_within(&exact, MAX_MODEL_OUTPUT_BYTES),
+            Some(MAX_MODEL_OUTPUT_BYTES)
+        );
+        // One more NUL byte crosses the budget via escaping even though raw len << 8192.
+        let over = json!("\u{0000}".repeat(1366));
+        assert_eq!(
+            super::value_json_bytes_within(&over, MAX_MODEL_OUTPUT_BYTES),
+            None
+        );
+        // Oversized raw string exceeds budget immediately.
+        let huge = json!({ "stdout": "a".repeat(MAX_MODEL_OUTPUT_BYTES * 4) });
+        assert_eq!(
+            super::value_json_bytes_within(&huge, MAX_MODEL_OUTPUT_BYTES),
+            None
+        );
     }
 }

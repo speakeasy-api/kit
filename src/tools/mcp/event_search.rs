@@ -66,26 +66,27 @@ fn project(query: &PreparedQuery, server: &str, mut entry: Value) -> Option<(usi
         description.unwrap_or_default()
     ));
     let name_hits = query
-        .0
         .tokens
         .iter()
-        .filter(|term| {
+        .filter(|(term, _)| {
             event_name
-                .tokens
-                .iter()
-                .any(|token| token.starts_with(*term))
+                .tokens()
+                .any(|token| token.starts_with(term.as_str()))
         })
         .count();
     let context_hits = query
-        .0
         .tokens
         .iter()
-        .filter(|term| context.tokens.iter().any(|token| token.starts_with(*term)))
+        .filter(|(term, _)| {
+            context
+                .tokens()
+                .any(|token| token.starts_with(term.as_str()))
+        })
         .count();
-    if name_hits == 0 && context_hits < query.0.tokens.len() {
+    if name_hits == 0 && context_hits < query.tokens.len() {
         return None;
     }
-    let score = usize::from(event_name.normalized == query.0.normalized) * 1000
+    let score = usize::from(event_name.normalized == query.normalized) * 1000
         + name_hits * 10
         + context_hits;
     let mut result = object([("server", server.into()), ("name", name.into())]);
@@ -120,9 +121,9 @@ impl Matches {
         // empty array and the longer boolean spelling before admitting entries.
         response["events"] = Value::Array(Vec::new());
         response["events_truncated"] = Value::Bool(false);
-        let Some(mut remaining) = serde_json::to_vec(&response)
-            .ok()
-            .and_then(|encoded| SEARCH_RESULT_BYTE_CAP.checked_sub(encoded.len()))
+        let Some(mut remaining) =
+            crate::compose_output::value_json_bytes_within(&response, SEARCH_RESULT_BYTE_CAP)
+                .map(|encoded_len| SEARCH_RESULT_BYTE_CAP - encoded_len)
         else {
             if let Some(object) = response.as_object_mut() {
                 object.remove("events");
@@ -136,12 +137,13 @@ impl Matches {
             if events.len() == SEARCH_RESULT_LIMIT {
                 break;
             }
-            if let Ok(encoded) = serde_json::to_vec(&event) {
-                let cost = encoded.len() + usize::from(!events.is_empty());
-                if cost <= remaining {
-                    remaining -= cost;
-                    events.push(event);
-                }
+            let comma = usize::from(!events.is_empty());
+            if let Some(limit) = remaining.checked_sub(comma)
+                && let Some(encoded_len) =
+                    crate::compose_output::value_json_bytes_within(&event, limit)
+            {
+                remaining -= encoded_len + comma;
+                events.push(event);
             }
         }
         response["events_truncated"] = Value::Bool(self.incomplete || events.len() < total);
