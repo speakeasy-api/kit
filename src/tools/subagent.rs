@@ -416,6 +416,8 @@ fn turn_output(
 
 #[derive(Default)]
 struct CreateOptions {
+    /// Runtime discovery owns its brief and cache lineage, without inheriting a transcript.
+    discovery: bool,
     name: Option<String>,
     harness: Option<String>,
     model: Option<String>,
@@ -543,6 +545,45 @@ impl Subagents {
         Ok(root)
     }
 
+    pub(crate) async fn run_discovery(
+        config: ChildConfig,
+        prompt: String,
+        depth: usize,
+        cancellation: TurnCancellation,
+    ) -> Result<String, ChildError> {
+        // A private manager lets us retire even a failed first turn without
+        // closing the parent's other children or deleting the child transcript.
+        let manager = Self::new(config);
+        let result = manager
+            .create(
+                ChildPrompt::Text(prompt),
+                CreateOptions {
+                    discovery: true,
+                    name: Some("Discovery".into()),
+                    harness: Some(crate::acp_child::BUILTIN_HARNESS.into()),
+                    ..Default::default()
+                },
+                depth,
+                cancellation.clone(),
+                None,
+            )
+            .await;
+        // The turn is settled. Retire the private child off the critical path;
+        // shutdown owns its process and permit even if session/close stalls.
+        tokio::spawn(async move {
+            if let Err(error) = manager.shutdown().await {
+                tracing::warn!(%error, "discovery subagent cleanup failed");
+            }
+        });
+        if cancellation.is_cancelled() {
+            return Err(ChildError::Cancelled);
+        }
+        match result?.output {
+            Value::String(text) => Ok(text),
+            _ => Err(ChildError::Failed("expected discovery text".into())),
+        }
+    }
+
     async fn create(
         &self,
         prompt: ChildPrompt,
@@ -554,6 +595,7 @@ impl Subagents {
         let permit = self.reserve()?;
         let id = session::new_id();
         let CreateOptions {
+            discovery,
             name,
             harness,
             model,
@@ -562,8 +604,7 @@ impl Subagents {
             parent_event,
         } = options;
         let root = self.resolve_root(cwd)?;
-        let cache_key = inherit
-            .is_some()
+        let cache_key = (discovery || inherit.is_some())
             .then(|| self.config.prompt_cache_key.clone())
             .flatten();
         let harness = if inherit.is_some() {
@@ -611,7 +652,7 @@ impl Subagents {
                 cache_key: cache_key.clone(),
             },
         )?;
-        let prompt = match (kit, inherit.is_some()) {
+        let prompt = match (kit && !discovery, inherit.is_some()) {
             (false, _) => prompt,
             (true, false) => framed(prompt, DELEGATION_FRAME),
             (true, true) => framed(prompt, INHERITED_FRAME),
@@ -2668,6 +2709,7 @@ impl Tool for SubagentTool {
                 .create(
                     input.prompt,
                     CreateOptions {
+                        discovery: false,
                         name: input.name,
                         harness: input.harness,
                         model: input.model,
@@ -2743,6 +2785,7 @@ impl Tool for ForkTool {
                     .create(
                         input.prompt,
                         CreateOptions {
+                            discovery: false,
                             name: input.name,
                             harness: None,
                             model: None,

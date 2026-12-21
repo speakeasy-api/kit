@@ -630,6 +630,88 @@ fn invalid_structured_output_remains_recoverable_as_text() {
     );
 }
 
+#[tokio::test]
+async fn discovery_returns_before_closing_its_fresh_child_without_deleting() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    let requests = root.path().join("requests.jsonl");
+    let release = root.path().join("release-close");
+    let kit = AcpHarnessProfile {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"import json, pathlib, runpy, sys
+pathlib.Path('launch.json').write_text(json.dumps(sys.argv))
+runpy.run_path(sys.argv[1])"#
+                .into(),
+            format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
+            fixture_path_arg("--request-log", &requests),
+            fixture_path_arg("--close-release", &release),
+            "--delete".into(),
+        ],
+        permissions: Default::default(),
+    };
+    let harnesses = AcpHarnesses::new(std::collections::BTreeMap::from([
+        ("kit".into(), kit.clone()),
+        ("generic".into(), kit),
+    ]))
+    .unwrap();
+    let runtime = crate::Runtime::with_acp_harnesses(
+        crate::Runtime::new(root.path(), "original").unwrap(),
+        harnesses,
+        "acp.generic".into(),
+    )
+    .unwrap();
+    let adapter = crate::provider::SelectableAdapter::new_with_credentials_and_effort(
+        crate::ProviderKind::OpenRouter,
+        "selected",
+        Default::default(),
+        Some(crate::ReasoningEffort::High),
+    )
+    .unwrap();
+    let discovery = Box::pin(crate::Runtime::run_discovery(
+        runtime.discovery_config("parent", &[]),
+        0,
+        "brief".into(),
+        None,
+        &adapter,
+    ));
+    let close = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. }));
+    tokio::pin!(close);
+    let text = tokio::select! {
+        result = discovery => result.unwrap(),
+        _ = &mut close => panic!("discovery waited for session/close"),
+    };
+    assert_eq!(text, "brief");
+    let log = close.await;
+    std::fs::write(release, "").unwrap();
+    let args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(root.path().join("launch.json")).unwrap()).unwrap();
+    for pair in [
+        ["--model", "selected"],
+        ["--provider", "openrouter"],
+        ["--reasoning-effort", "high"],
+        ["--subagent-depth", "1"],
+    ] {
+        assert!(args.windows(2).any(|window| window == pair));
+    }
+    assert!(args.iter().any(|arg| arg == "--session-id"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg == "--resume" || arg == "--persistent")
+    );
+    assert!(
+        log.iter()
+            .any(|request| matches!(request, LoggedRequest::New { .. }))
+    );
+    assert!(
+        !std::fs::read_to_string(&requests)
+            .unwrap()
+            .contains("session/delete")
+    );
+}
+
 fn manager_with_generic_harness(root: &Path, args: Vec<String>) -> Subagents {
     let fixture = format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR"));
     let harnesses = crate::acp_child::AcpHarnesses::new(std::collections::BTreeMap::from([(

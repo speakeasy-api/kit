@@ -16,7 +16,7 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
         let url = format!("http://{}/stream", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             let mut bodies = Vec::new();
-            for index in 0..5 {
+            for index in 0..7 {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 4096];
@@ -46,12 +46,16 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                     }
                 }
                 let content = match index {
-                    0 => "hello; known limitation: clipping",
-                    1 => {
+                    0 => {
+                        r#"{"kind":"pursue","title":"Review UI","rationale":"Check the layout","directive":"Measure labels"}"#
+                    }
+                    1 => "Blocked by clipping\non compact devices",
+
+                    2 => {
                         r#"{"kind":"pursue","title":"Fix clipping","rationale":"The label is cut off","directive":"Inspect and correct label bounds"}"#
                     }
-                    2 => "hello; labels fixed",
-                    3 => {
+                    3 => "labels fixed",
+                    4 | 5 => {
                         r#"{"kind":"yield","reason":"All label bounds checked; no further work in scope."}"#
                     }
                     _ => "hello",
@@ -65,7 +69,7 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
             bodies
         });
         let mut session_id = None;
-        for effort in [initial_effort, "low"] {
+        for (effort, persistent) in [(initial_effort, true), ("low", true), ("low", false)] {
             let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kit"));
             command
                 .env_clear()
@@ -90,7 +94,10 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                 .stdin(Stdio::null())
                 .kill_on_drop(true);
             if let Some(id) = &session_id {
-                command.arg("--resume").arg(id).arg("--persistent=false");
+                command.arg("--resume").arg(id);
+                if !persistent {
+                    command.arg("--persistent=false");
+                }
             } else {
                 command.args(["--ultra", "--persistent"]);
             }
@@ -104,10 +111,10 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                 String::from_utf8_lossy(&output.stderr)
             );
             let answer = String::from_utf8_lossy(&output.stdout);
-            if session_id.is_none() {
+            if persistent {
                 assert!(!answer.contains("labels fixed"), "{answer}");
                 assert!(answer.contains("All label bounds checked"), "{answer}");
-                assert!(!answer.contains("known limitation"), "{answer}");
+                assert!(!answer.contains("Blocked by clipping"), "{answer}");
             } else {
                 assert!(answer.contains("hello"), "{answer}");
             }
@@ -118,16 +125,27 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                     .filter_map(Result::ok)
                     .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "jsonl"))
                     .collect();
-                assert_eq!(transcripts.len(), 1);
-                session_id = Some(
-                    transcripts[0]
-                        .path()
-                        .file_stem()
-                        .unwrap()
-                        .to_str()
-                        .unwrap()
-                        .to_owned(),
-                );
+                let mut children = 0;
+                for entry in transcripts {
+                    let path = entry.path();
+                    let records = std::fs::read_to_string(&path).unwrap();
+                    let first: serde_json::Value =
+                        serde_json::from_str(records.lines().next().unwrap()).unwrap();
+                    match first["item"]["metadata"]["dev.kit.session.origin"].as_str() {
+                        Some("top_level") => {
+                            assert!(session_id.is_none());
+                            session_id =
+                                Some(path.file_stem().unwrap().to_str().unwrap().to_owned());
+                        }
+                        Some("subagent") => {
+                            children += 1;
+                            assert!(records.contains("work_history"));
+                        }
+                        other => panic!("unexpected session origin: {other:?}"),
+                    }
+                }
+                assert!(session_id.is_some());
+                assert_eq!(children, 3);
             }
         }
         let bodies = tokio::time::timeout(Duration::from_secs(10), server)
@@ -136,24 +154,33 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
             .unwrap();
         for (index, body) in bodies.into_iter().enumerate() {
             let messages = body["messages"].to_string();
-            let discovering = matches!(index, 1 | 3);
+            let discovering = matches!(index, 0 | 2 | 4 | 5);
             assert_eq!(messages.contains("Ultra mode:"), !discovering);
-            assert_eq!(messages.contains("concise handoff"), matches!(index, 0 | 2));
-            assert_eq!(messages.contains("latest_handoff"), discovering);
+            assert_eq!(
+                messages.contains("outcome of the entire assignment"),
+                matches!(index, 1 | 3)
+            );
+            assert_eq!(messages.contains("work_history"), discovering);
             assert!(!body["tools"].to_string().contains("\"yield\""));
             if discovering {
                 assert!(messages.contains("user_direction") && messages.contains("hello"));
-                assert_eq!(messages.contains("known limitation: clipping"), index == 1);
-                assert_eq!(messages.contains("labels fixed"), index == 3);
+                assert_eq!(
+                    messages.contains("Blocked by clipping on compact devices"),
+                    index >= 2
+                );
+                assert_eq!(messages.contains("labels fixed"), index >= 4);
                 assert!(!messages.contains("Inspect and correct label bounds"));
                 let tools = body["tools"].to_string();
                 assert!(tools.contains("compose") && tools.contains("shell"));
                 assert!(!tools.contains("\"name\":\"inspect\""));
                 assert!(messages.contains("Make no changes."));
             }
-            if index == 2 {
+            if index == 1 {
+                assert!(messages.contains("Measure labels"));
+            }
+            if index == 3 {
                 assert!(messages.contains("hello"));
-                assert!(!messages.contains("known limitation: clipping"));
+                assert!(!messages.contains("Blocked by clipping"));
                 assert!(messages.contains("Inspect and correct label bounds"));
             }
             let expected = if initial_effort == "default" {

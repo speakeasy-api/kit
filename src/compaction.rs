@@ -2243,6 +2243,8 @@ impl CompactionStrategy for SummarizeForContinuation {
                 .enumerate()
                 .filter_map(|(i, item)| (Some(i) != retained).then_some(item)),
         );
+        let work_history =
+            pursuit::history::load(&summarized, pursuit::history_window(&request.transcript));
         let mut summary = backend
             .summarize(
                 SummaryRequest::new(summarized, request.reason).with_metadata(summary_metadata),
@@ -2252,6 +2254,7 @@ impl CompactionStrategy for SummarizeForContinuation {
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
             pursuit::pin(item, direction);
+            work_history.save(item);
         }
         for (index, item) in summary.items.iter_mut().enumerate() {
             if item.created_at.is_none() {
@@ -2433,12 +2436,20 @@ impl AutomaticCompactor {
             return Err(LoopError::Cancelled);
         }
         let handoff = cursor.last().and_then(crate::modes::pending_handoff);
+        // A fresh user prompt starts with discovery. Tool continuations, idle
+        // background wakes and truncation reminders stay with their worker.
+        let discover = match (&self.pursuit, cursor.last()) {
+            (Some(discovery), Some(item)) if ctx.point == MutationPoint::AfterTurnEnded => {
+                handoff.is_some() || discovery.starts_round(item)?
+            }
+            _ => handoff.is_some(),
+        };
         let reason = ctx
             .recovery
             .map(|recovery| {
                 CompactionReason::Custom(format!("context-length-rejected:{}", recovery.attempt))
             })
-            .or_else(|| handoff.map(|_| CompactionReason::Custom("persistent-discovery".into())))
+            .or_else(|| discover.then(|| CompactionReason::Custom("persistent-discovery".into())))
             .or_else(|| self.inner.should_compact(cursor.as_slice(), ctx.point));
         let Some(reason) = reason else {
             if let Some(preparation) = &self.preparation {
@@ -2468,7 +2479,7 @@ impl AutomaticCompactor {
         let preparation_wait_started = Instant::now();
         let mut sanitized_auto = None;
         let prepared = if let Some(preparation) = &self.preparation {
-            if handoff.is_some() || matches!(reason, CompactionReason::Manual) {
+            if discover || matches!(reason, CompactionReason::Manual) {
                 preparation.cancel(false);
                 None
             } else {
@@ -2500,14 +2511,13 @@ impl AutomaticCompactor {
         let used_prepared = prepared.is_some();
         let result = if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
             Err(CompactionError::Cancelled)
-        } else if let Some(handoff) = handoff {
+        } else if discover {
             // The worker already committed this cycle. A mode change affects
             // the next completion, never an in-flight discovery or assignment.
             let discovery = self.pursuit.as_ref().ok_or_else(|| {
                 LoopError::InvalidState("persistent discovery is unavailable".into())
             })?;
-            let history = &cursor[..cursor.len() - 1];
-            discovery.run(history, handoff, &ctx).await
+            discovery.run(cursor.as_slice(), &ctx).await
         } else if let Some(prepared) = prepared {
             Ok(prepared)
         } else {

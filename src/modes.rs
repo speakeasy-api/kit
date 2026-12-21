@@ -34,7 +34,10 @@ const ULTRA: &str = "Ultra mode: For substantial tasks, decompose independent wo
     disjoint write ownership. Work on the critical path yourself. Use an independent reviewer for \
     consequential changes, verify the evidence, reconcile disagreements, and synthesize one answer. \
     Handle simple or tightly coupled tasks directly. Respect user limits on delegation.";
-const PERSISTENT: &str = "Work independently within the user's instructions. Your final response is a concise handoff to another agent, not shown to the user. Be terse.";
+const PERSISTENT: &str = "Complete and verify the assignment within the user's instructions. \
+    Exercise judgment about implementation and scope. Your final response becomes one entry in the \
+    work history. Write a short title describing the outcome of the entire assignment, including \
+    any unresolved problem. Omit routine verification and commit details.";
 
 // AgentKit 0.11.3 adds no metadata in append_detach_placeholder. Only
 // compose can detach, and its ordinary successful results are structured.
@@ -278,7 +281,7 @@ mod tests {
         };
         modes.apply(&mut request);
         let text = serde_json::to_string(&request.transcript).unwrap();
-        assert!(text.contains("Ultra mode") && text.contains("concise handoff"));
+        assert!(text.contains("Ultra mode") && text.contains("outcome of the entire assignment"));
         assert!(!text.contains("unverified NPCs"));
         assert!(!request.transcript.iter().any(is_marker));
         assert!(request.available_tools.is_empty());

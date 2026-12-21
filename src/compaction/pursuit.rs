@@ -1,6 +1,8 @@
 //! A committed handoff owns one discovery, even if the user switches the mode
 //! off while it runs. Rebuild the next worker context only after discovery
 //! succeeds, without summarizing the previous assignment.
+pub(super) mod history;
+
 use super::{AutomaticCompactor, is_compaction_summary, manual_message};
 use crate::{
     discovery::{self, Outcome},
@@ -9,7 +11,7 @@ use crate::{
 use agentkit_compaction::CompactionError;
 use agentkit_core::{Delta, FinishReason, Item, ItemKind, Part, PartId, PartKind, Timestamp};
 use agentkit_loop::{AgentEvent, LoopCtx, LoopError, LoopStep, TurnResult};
-use std::{cell::Cell, sync::Arc};
+use std::cell::Cell;
 
 // Keep the initial direction and the latest corrections when the full source
 // history would itself exhaust the fresh model context.
@@ -49,16 +51,22 @@ pub(crate) fn step(
 
 pub(super) struct Discovery {
     adapter: SelectableAdapter,
-    runtime: Arc<crate::runtime::Runtime>,
+    config: crate::acp_child::ChildConfig,
+    depth: usize,
 }
 
 impl AutomaticCompactor {
     pub(crate) fn with_discovery(
         mut self,
         adapter: SelectableAdapter,
-        runtime: Arc<crate::runtime::Runtime>,
+        config: crate::acp_child::ChildConfig,
+        depth: usize,
     ) -> Self {
-        self.pursuit = Some(Discovery { adapter, runtime });
+        self.pursuit = Some(Discovery {
+            adapter,
+            config,
+            depth,
+        });
         self
     }
 }
@@ -148,20 +156,43 @@ fn display(ctx: &LoopCtx<'_>, text: &str) {
     }
 }
 
+pub(super) fn history_window(items: &[Item]) -> usize {
+    super::context_window(items)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(128_000)
+}
+
 impl Discovery {
+    pub(super) fn starts_round(&self, item: &Item) -> Result<bool, LoopError> {
+        if item.kind != ItemKind::User
+            || manual_message(item).is_some()
+            || is_compaction_summary(item)
+            || !STEP.try_with(Option::is_some).unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .adapter
+            .execution_modes()
+            .map_err(LoopError::InvalidState)?
+            .persistent)
+    }
+
     pub(super) async fn run(
         &self,
         history: &[Item],
-        handoff: &str,
         ctx: &LoopCtx<'_>,
     ) -> Result<Vec<Item>, CompactionError> {
         let direction = direction(history);
+        let window = history_window(history);
+        let work_history = history::load(history, window);
         display(ctx, "Finding the next improvement…\n\n");
         let decision = Box::pin(discovery::discover(
             self.adapter.clone(),
-            &self.runtime,
+            &self.config,
+            self.depth,
             &direction,
-            handoff,
+            &work_history.render(),
             ctx.cancellation.clone(),
         ))
         .await
@@ -184,6 +215,7 @@ impl Discovery {
         // its normal steer boundary before we commit any discovered work.
         let mut item = Item::text(ItemKind::Assistant, &message);
         item.created_at = Some(Timestamp::now());
+        work_history.save(&mut item);
         item.metadata.insert(DECISION.into(), true.into());
         if let Some(directive) = assignment {
             item.metadata.insert(ASSIGNMENT.into(), directive.into());

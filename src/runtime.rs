@@ -1254,6 +1254,7 @@ impl Runtime {
         adapter: SelectableAdapter,
         persistence: Option<crate::session::SessionObserver>,
         owner_session: String,
+        additional_directories: &[PathBuf],
         activity: Option<crate::protocols::acp::activity::SessionActivity>,
     ) -> Result<crate::compaction::AutomaticCompactor, String> {
         let prepare = self.base_depth == 0 && persistence.is_some();
@@ -1276,7 +1277,11 @@ impl Runtime {
             self.hooks.clone(),
             self.compaction,
         )?
-        .with_discovery(adapter.clone(), Arc::clone(self));
+        .with_discovery(
+            adapter.clone(),
+            self.discovery_config(&owner_session, additional_directories),
+            self.base_depth(),
+        );
         if !prepare {
             return Ok(compactor);
         }
@@ -2524,6 +2529,7 @@ impl Runtime {
                     adapter.clone().with_repair_inherited_effort(false),
                     Some(opened.observer.clone()),
                     session_id.clone(),
+                    &[],
                     None,
                 )
                 .await
@@ -2729,24 +2735,7 @@ impl Runtime {
         } else {
             self.adapter.clone()
         };
-        self.run_transient(
-            prompt,
-            depth,
-            cancellation.map(|handle| handle.checkpoint()),
-            adapter,
-            None,
-        )
-        .await
-    }
-
-    pub(crate) async fn run_transient(
-        self: &Arc<Self>,
-        prompt: String,
-        depth: usize,
-        cancellation: Option<agentkit_core::TurnCancellation>,
-        adapter: SelectableAdapter,
-        instructions: Option<&str>,
-    ) -> Result<String, LoopError> {
+        let cancellation = cancellation.map(|handle| handle.checkpoint());
         if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(LoopError::Cancelled);
         }
@@ -2763,17 +2752,14 @@ impl Runtime {
             self.mcp.refresh().await.map_err(LoopError::InvalidState)?;
         }
         let session = format!("run-{}", NEXT_SESSION.fetch_add(1, Ordering::Relaxed));
-        let mut transcript = self
+        let transcript = self
             .initial_transcript(depth)
             .await
             .map_err(LoopError::InvalidState)?;
-        if let Some(instructions) = instructions {
-            transcript.push(Item::text(ItemKind::System, instructions));
-        }
         let skills = self.fresh_skills();
         let recorded = crate::session::TransientTranscript::new(transcript.clone());
         let compactor = self
-            .compactor(adapter.clone(), None, session.clone(), None)
+            .compactor(adapter.clone(), None, session.clone(), &[], None)
             .await
             .map_err(LoopError::InvalidState)?
             .mirroring(recorded.clone());
@@ -2849,6 +2835,54 @@ impl Runtime {
                 .await;
         }
         result
+    }
+
+    pub(crate) fn discovery_config(
+        &self,
+        owner_session: &str,
+        additional_directories: &[PathBuf],
+    ) -> ChildConfig {
+        ChildConfig {
+            additional_directories: additional_directories.to_vec(),
+            prompt_cache_key: Some(format!("discovery-{owner_session}")),
+            ..self.subagents.child_config()
+        }
+    }
+
+    pub(crate) async fn run_discovery(
+        config: ChildConfig,
+        depth: usize,
+        prompt: String,
+        cancellation: Option<agentkit_core::TurnCancellation>,
+        adapter: &SelectableAdapter,
+    ) -> Result<String, LoopError> {
+        if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(LoopError::Cancelled);
+        }
+        if crate::resilient_fs::shutdown_token().is_cancelled() {
+            return Err(LoopError::InvalidState(
+                "storage shutdown in progress".into(),
+            ));
+        }
+        let controller = CancellationController::new();
+        let cancelled = controller.handle().checkpoint();
+        let _shutdown_bridge = StorageCancellationBridge::from_checkpoint(controller, cancellation);
+        let selection = adapter.selection().map_err(LoopError::InvalidState)?;
+        let config = ChildConfig {
+            provider: selection.provider,
+            model: selection.model,
+            reasoning_effort: adapter
+                .reasoning_effort()
+                .map_err(LoopError::InvalidState)?,
+            ..config
+        };
+        Subagents::run_discovery(config, prompt, depth, cancelled)
+            .await
+            .map_err(|error| match error {
+                crate::acp_child::ChildError::Cancelled
+                | crate::acp_child::ChildError::TerminalCancelled => LoopError::Cancelled,
+                other => LoopError::Provider(other.to_string()),
+            })
     }
 
     pub(crate) fn claim_session(self: &Arc<Self>) -> Result<SessionClaim, AcpRuntimeError> {
@@ -3192,6 +3226,7 @@ impl Runtime {
                 adapter.clone().with_repair_inherited_effort(false),
                 Some(opened.observer.clone()),
                 session_id.clone(),
+                &additional_directories,
                 Some(context.activity.clone()),
             )
             .await
@@ -3316,7 +3351,7 @@ impl Runtime {
         format!(
             concat!(
                 "You are a coding agent using Kit version {} as your harness, working in {}. This is your cwd and project context, not a filesystem boundary. ",
-                "Make minimal changes, inspect before editing, and run the smallest useful check. ",
+                "Inspect before editing. Keep changes focused and verify them appropriately. ",
                 "Treat unfamiliar files or edits as user work, and never run destructive commands (such as `git reset --hard` or `git checkout --`) unless explicitly requested. ",
                 "Think in systems and solve problems with comprehensive Runlet programs rather than iterating over many small turns: combine independent reads, searches, edits, and checks into one program, process and filter intermediate results inside the program, and return only the minimal output needed in context. ",
                 "Keep tool output lean: use targeted paths, ranges, filters, and bounded `head`/`tail` output. Do not dump whole trees, generated files, long successful build logs, credential files, or environment contents.\n\n"
