@@ -119,8 +119,12 @@ pub(crate) fn is_compaction_summary(item: &Item) -> bool {
         == Some(true)
 }
 
+fn summary_body(summary: &str) -> &str {
+    unwrap_compaction_summary(summary.trim()).trim()
+}
+
 fn format_compaction_summary(summary: &str) -> String {
-    let body = unwrap_compaction_summary(summary).trim();
+    let body = summary_body(summary);
     format!("{COMPACTION_SUMMARY_OPEN}{body}{COMPACTION_SUMMARY_CLOSE}")
 }
 
@@ -2794,9 +2798,7 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
                 Ok((reason, summary)) => {
                     let needs_retry = match reason {
                         FinishReason::MaxTokens => true,
-                        FinishReason::Completed => {
-                            unwrap_compaction_summary(&summary).trim().is_empty()
-                        }
+                        FinishReason::Completed => summary_body(&summary).is_empty(),
                         _ => false,
                     };
                     if !needs_retry || retried_output || retries_left == 0 {
@@ -2834,7 +2836,8 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
     ) -> Result<SummaryResult, CompactionError> {
         // A hook can repair a truncated draft, but merely echoing it cannot
         // turn an incomplete checkpoint into a usable one.
-        let truncated = (model_finish == Some(FinishReason::MaxTokens)).then(|| summary.clone());
+        let truncated = (model_finish == Some(FinishReason::MaxTokens))
+            .then(|| summary_body(&summary).to_owned());
         let summary = match &self.hooks {
             Some(hooks) => {
                 hooks
@@ -2848,12 +2851,13 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
             }
             None => summary,
         };
-        if truncated.as_ref() == Some(&summary) {
+        let body = summary_body(&summary);
+        if truncated.as_deref() == Some(body) {
             return Err(CompactionError::Failed(
                 "compaction summary was truncated".into(),
             ));
         }
-        if unwrap_compaction_summary(&summary).trim().is_empty() {
+        if body.is_empty() {
             return Err(CompactionError::Failed(
                 "compaction summary is empty".into(),
             ));
@@ -3777,7 +3781,9 @@ mod tests {
             (FinishReason::Completed, ""),
             (FinishReason::MaxTokens, "partial"),
         ] {
-            for replacement in ["repaired checkpoint", " ", invalid.1] {
+            let padded = format!("  {}\n", invalid.1);
+            let wrapped = format_compaction_summary(invalid.1);
+            for replacement in ["repaired checkpoint", " ", invalid.1, &padded, &wrapped] {
                 let (mut backend, requests) = rejecting_backend(true, usize::MAX);
                 backend.adapter.invalid_output = Some(invalid.clone());
                 let (hooks, hook_backend) = hooks(vec![intercept(&["context.compact.after"])]);
