@@ -286,19 +286,23 @@ impl Stream {
         else {
             return;
         };
-        let mut mutated = false;
         if key == crate::events::SUBAGENT_ACTIVITY_META {
-            mutated = meta.remove(key).is_some();
+            // Removing the transient activity delta only shrinks the retained
+            // node, so the cached size remains a valid conservative upper bound
+            // without rescanning the snapshot under the lock.
+            meta.remove(key);
         } else if key == crate::events::SUBAGENT_USAGE_META
             && let Some(cost) = cost
             && let Some(usage) = meta.get_mut(key).and_then(Value::as_object_mut)
             && !usage.contains_key("cost")
         {
+            let cost_bytes = crate::compose_output::value_json_bytes_within(&cost, FRAME_BYTES)
+                .unwrap_or(FRAME_BYTES);
             usage.insert("cost".into(), cost);
-            mutated = true;
-        }
-        if mutated {
-            state.nodes[position].2 = frame_bytes(&state.nodes[position].1).unwrap_or(FRAME_BYTES);
+            state.nodes[position].2 = state.nodes[position]
+                .2
+                .saturating_add(cost_bytes)
+                .saturating_add(",\"cost\":".len());
         }
     }
 
@@ -1876,5 +1880,36 @@ mod tests {
         let (_, retained) = replay.try_recv().unwrap();
         assert!(retained["_meta"].get("kit/big_a").is_some());
         assert!(retained["_meta"].get("kit/big_b").is_none());
+
+        // Transient activity removal and preserved usage cost keep replay accurate.
+        stream.meta(
+            "child-0",
+            1,
+            crate::events::SUBAGENT_USAGE_META,
+            json!({"used": 100, "size": 1000, "cost": {"amount": 0.05, "currency": "USD"}}),
+        );
+        stream.meta(
+            "child-0",
+            1,
+            crate::events::SUBAGENT_ACTIVITY_META,
+            json!({"kind": "tool", "title": "transient"}),
+        );
+        stream.meta(
+            "child-0",
+            1,
+            crate::events::SUBAGENT_USAGE_META,
+            json!({"used": 200, "size": 1000}),
+        );
+        let mut replay = stream.subscribe("parent".into(), false);
+        let (_, retained) = replay.try_recv().unwrap();
+        assert!(
+            retained["_meta"]
+                .get(crate::events::SUBAGENT_ACTIVITY_META)
+                .is_none()
+        );
+        assert_eq!(
+            retained["_meta"][crate::events::SUBAGENT_USAGE_META]["cost"]["amount"],
+            json!(0.05)
+        );
     }
 }
