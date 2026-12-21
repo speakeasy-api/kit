@@ -1438,6 +1438,10 @@ async fn close_during_create_or_fork_prompt_cannot_publish_idle() {
         .close(&starting[0].id, &TurnCancellation::default())
         .await
         .unwrap();
+    assert_eq!(
+        create_scenario.manager.capacity.available_permits(),
+        MAX_LIVE_SUBAGENTS - 1
+    );
     MockAcpScenario::release(&create_scenario.new_release);
     assert!(create.await.unwrap().is_err());
     assert!(
@@ -2446,6 +2450,15 @@ async fn shutdown_propagates_child_close_failure() {
 
 #[tokio::test]
 async fn shutdown_without_optional_close_releases_the_sole_owner() {
+    check_sole_owner_exit(true).await;
+}
+
+#[tokio::test]
+async fn close_without_optional_close_releases_the_sole_owner() {
+    check_sole_owner_exit(false).await;
+}
+
+async fn check_sole_owner_exit(shutdown: bool) {
     let root = tempfile::tempdir().unwrap();
     let mut config = manager_with_generic_harness(root.path(), Vec::new()).child_config();
     // A real ACP subprocess that advertises no optional session capabilities.
@@ -2488,7 +2501,16 @@ for line in sys.stdin:
         .unwrap();
     let state = manager.lookup(&handle).unwrap();
     let mut closed = state.lock().await.child.as_ref().unwrap().closed_signal();
-    manager.shutdown().await.unwrap();
+    if shutdown {
+        manager.shutdown().await.unwrap();
+    } else {
+        manager
+            .close(&handle.id, &TurnCancellation::default())
+            .await
+            .unwrap();
+        let available = manager.capacity.available_permits();
+        assert!(available == MAX_LIVE_SUBAGENTS - 1 || *closed.borrow());
+    }
     assert!(state.lock().await.child.is_none());
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !*closed.borrow() {

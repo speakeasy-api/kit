@@ -1283,14 +1283,18 @@ impl ChildSession {
         self.capabilities.session_capabilities.fork.is_some()
     }
 
-    /// Release a session without deleting persistent history.
+    pub fn supports_session_close(&self) -> bool {
+        self.capabilities.session_capabilities.close.is_some()
+    }
+
+    /// Release a session without requesting history deletion.
     pub async fn close(&self) -> Result<(), ChildError> {
         self.close_with_cleanup().await.map(|_| ())
     }
 
     /// An inner error means snapshot cleanup failed after the session closed.
     pub(crate) async fn close_with_cleanup(&self) -> Result<Option<ChildError>, ChildError> {
-        if self.capabilities.session_capabilities.close.is_none() {
+        if !self.supports_session_close() {
             if self.tx.strong_count() != 1 {
                 return Err(ChildError::Failed(
                     "ACP harness does not support closing one session while sibling sessions share its process".into(),

@@ -1556,16 +1556,26 @@ impl Subagents {
         self.persist_state(&locked, session::ChildLifecycle::Closed)?;
         locked.status = SubagentStatus::Removed;
         locked.forking = None;
-        let child = locked.child.take();
-        let permit = locked.permit.take();
+        // A pending startup still owns its permit until it settles.
+        let installed = locked
+            .child
+            .take()
+            .map(|child| (child, locked.permit.take()));
         let event = locked.transition(id.to_string());
         drop(locked);
         self.remove_if_same(id, &state);
         // Once removed, cleanup must outlive a cancelled close caller.
-        let cleanup = child.map(|child| {
+        let cleanup = installed.map(|(child, permit)| {
             tokio::spawn(async move {
                 match child.close_with_cleanup().await {
-                    Ok(None) => Ok(()),
+                    Ok(None) => {
+                        // Without an acknowledged close, dropping the last sender
+                        // starts process shutdown but does not wait for exit.
+                        if !child.supports_session_close() {
+                            Self::watch_permit_until_process_exit(permit, &child);
+                        }
+                        Ok(())
+                    }
                     Ok(Some(error)) => Err(error),
                     Err(error) => {
                         if !child_error_is_terminal(&error, &child) {
@@ -2455,7 +2465,7 @@ impl CloseTool {
             cancel_background: Arc::new(cancel_background),
             spec: ToolSpec::new(
                 ToolName::new("close"),
-                "Close an active subagent by its complete handle or `{ id }`, or cancel a background tool call with `{ call_id }`. Closed subagent handles become unusable and their capacity is released. Closing preserves the subagent transcript. Closed handles are not restored on restart.",
+                "Close an active subagent by its complete handle or `{ id }`, or cancel a background tool call with `{ call_id }`. Closed subagent handles become unusable and their capacity is released. Kit does not request transcript deletion. Transcript availability depends on the harness and its persistence settings. Closed handles are not restored on restart.",
                 Value::Object(Map::from_iter([("oneOf".into(), Value::Array(vec![value_schema(), id_schema(), call_id_schema()]))])),
             )
             .with_output_schema(id_schema())
