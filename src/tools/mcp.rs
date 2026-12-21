@@ -4787,7 +4787,18 @@ struct PreparedText {
 
 impl PreparedText {
     fn new(value: &str) -> Self {
-        let mut normalized = String::with_capacity(value.len());
+        let mut normalized = String::new();
+        Self::fill_into(&mut normalized, value);
+        Self { normalized }
+    }
+
+    fn fill(&mut self, value: &str) {
+        Self::fill_into(&mut self.normalized, value);
+    }
+
+    fn fill_into(normalized: &mut String, value: &str) {
+        normalized.clear();
+        normalized.reserve(value.len());
         let mut need_space = false;
         if value.is_ascii() {
             for &byte in value.as_bytes() {
@@ -4814,7 +4825,6 @@ impl PreparedText {
                 }
             }
         }
-        Self { normalized }
     }
 
     fn tokens(&self) -> impl Iterator<Item = &str> {
@@ -4856,13 +4866,20 @@ impl PreparedDoc {
             description: PreparedText::new(description),
         }
     }
+
+    fn fill(&mut self, name: &str, description: &str) {
+        self.name.fill(name);
+        self.description.fill(description);
+    }
 }
 
+#[cfg(test)]
 struct PreparedSpec<'a> {
     spec: &'a ToolSpec,
     doc: PreparedDoc,
 }
 
+#[cfg(test)]
 impl<'a> PreparedSpec<'a> {
     fn new(spec: &'a ToolSpec) -> Self {
         let doc = PreparedDoc::new(&spec.name.0, &spec.description);
@@ -4871,20 +4888,26 @@ impl<'a> PreparedSpec<'a> {
 }
 
 fn regular_term_score(term: &str, char_len: usize, doc: &PreparedDoc) -> u32 {
+    if doc.name.normalized.contains(term) {
+        let mut best = 0;
+        for token in doc.name.tokens() {
+            if token == term {
+                return 200;
+            }
+            if best < 140 && char_len >= 2 && token.starts_with(term) {
+                best = 140;
+            } else if best < 100 && char_len >= 3 && token.contains(term) {
+                best = 100;
+            }
+        }
+        if best > 0 {
+            return best;
+        }
+    }
+    if !doc.description.normalized.contains(term) {
+        return 0;
+    }
     let mut best = 0;
-    for token in doc.name.tokens() {
-        if token == term {
-            return 200;
-        }
-        if best < 140 && char_len >= 2 && token.starts_with(term) {
-            best = 140;
-        } else if best < 100 && char_len >= 3 && token.contains(term) {
-            best = 100;
-        }
-    }
-    if best > 0 {
-        return best;
-    }
     for token in doc.description.tokens() {
         if token == term {
             return 30;
@@ -4992,9 +5015,18 @@ struct ScoredDoc {
     name_matched: bool,
 }
 
-fn score_doc(query: &PreparedQuery, doc: &PreparedDoc, fuzzy: &[bool]) -> Option<ScoredDoc> {
+fn finalize_scored_doc(
+    query: &PreparedQuery,
+    doc: &PreparedDoc,
+    mut score: u32,
+    matched: u32,
+    name_token_hit: bool,
+) -> Option<ScoredDoc> {
+    if matched == 0 {
+        return None;
+    }
     let name_contains_query = doc.name.normalized.contains(&query.normalized);
-    let mut score = if query.normalized == doc.name.normalized {
+    score += if query.normalized == doc.name.normalized {
         1_000
     } else if name_contains_query {
         300
@@ -5003,6 +5035,20 @@ fn score_doc(query: &PreparedQuery, doc: &PreparedDoc, fuzzy: &[bool]) -> Option
     } else {
         0
     };
+    let full_coverage = matched as usize == query.tokens.len();
+    score += 10 * matched.saturating_sub(1);
+    if full_coverage {
+        score += 20;
+    }
+    Some(ScoredDoc {
+        score,
+        full_coverage,
+        name_matched: name_contains_query || name_token_hit,
+    })
+}
+
+fn score_doc(query: &PreparedQuery, doc: &PreparedDoc, fuzzy: &[bool]) -> Option<ScoredDoc> {
+    let mut score = 0_u32;
     let mut matched = 0_u32;
     let mut name_token_hit = false;
     for (index, (term, char_len)) in query.tokens.iter().enumerate() {
@@ -5020,28 +5066,42 @@ fn score_doc(query: &PreparedQuery, doc: &PreparedDoc, fuzzy: &[bool]) -> Option
             score += term_score;
         }
     }
-    if matched == 0 {
-        return None;
+    finalize_scored_doc(query, doc, score, matched, name_token_hit)
+}
+
+fn score_doc_regular(
+    query: &PreparedQuery,
+    doc: &PreparedDoc,
+    any_regular_hit: &mut [bool],
+) -> Option<ScoredDoc> {
+    let mut score = 0_u32;
+    let mut matched = 0_u32;
+    let mut name_token_hit = false;
+    for (index, (term, char_len)) in query.tokens.iter().enumerate() {
+        let regular = regular_term_score(term, *char_len, doc);
+        if regular > 0 {
+            any_regular_hit[index] = true;
+            if regular >= 100 {
+                name_token_hit = true;
+            }
+            matched += 1;
+            score += regular;
+        }
     }
-    let full_coverage = matched as usize == query.tokens.len();
-    score += 10 * matched.saturating_sub(1);
-    if full_coverage {
-        score += 20;
-    }
-    Some(ScoredDoc {
-        score,
-        full_coverage,
-        name_matched: name_contains_query || name_token_hit,
-    })
+    finalize_scored_doc(query, doc, score, matched, name_token_hit)
+}
+
+fn passes_search_gates(scored: ScoredDoc) -> Option<u32> {
+    (scored.score >= SEARCH_MIN_SCORE && (scored.full_coverage || scored.name_matched))
+        .then_some(scored.score)
 }
 
 /// Scores a spec against the query with the high-precision gates applied:
 /// the ranked score must reach `SEARCH_MIN_SCORE`, and the spec must either
 /// match every query term or match the query in its name.
+#[cfg(test)]
 fn matched_score(query: &PreparedQuery, spec: &PreparedSpec<'_>, fuzzy: &[bool]) -> Option<u32> {
-    let scored = score_doc(query, &spec.doc, fuzzy)?;
-    (scored.score >= SEARCH_MIN_SCORE && (scored.full_coverage || scored.name_matched))
-        .then_some(scored.score)
+    passes_search_gates(score_doc(query, &spec.doc, fuzzy)?)
 }
 
 fn bounded_server_text(value: &str) -> &str {
@@ -5138,36 +5198,43 @@ fn render_search_scoped(
         }
     }
 
-    let catalog = available
-        .iter()
-        .flat_map(|(name, specs)| {
-            specs
-                .iter()
-                .map(move |spec| (name.as_str(), PreparedSpec::new(spec)))
-        })
-        .collect::<Vec<_>>();
-    let fuzzy = query
+    let mut doc = PreparedDoc::new("", "");
+    let mut any_regular_hit = vec![false; query.tokens.len()];
+    let mut candidates: Vec<(&str, &ToolSpec, u32)> = Vec::new();
+    for (server, specs) in available {
+        for spec in specs {
+            doc.fill(&spec.name.0, &spec.description);
+            if let Some(score) =
+                score_doc_regular(query, &doc, &mut any_regular_hit).and_then(passes_search_gates)
+            {
+                candidates.push((server.as_str(), spec, score));
+            }
+        }
+    }
+    let need_fuzzy = query
         .tokens
         .iter()
-        .map(|(term, char_len)| {
-            !catalog
-                .iter()
-                .any(|(_, spec)| regular_term_score(term, *char_len, &spec.doc) > 0)
-        })
-        .collect::<Vec<_>>();
-    let mut candidates = catalog
-        .iter()
-        .filter_map(|(server, spec)| {
-            matched_score(query, spec, &fuzzy).map(|score| (*server, spec, score))
-        })
-        .collect::<Vec<_>>();
+        .enumerate()
+        .any(|(index, (_, char_len))| *char_len >= 5 && !any_regular_hit[index]);
+    if need_fuzzy {
+        let fuzzy = any_regular_hit.iter().map(|hit| !hit).collect::<Vec<_>>();
+        candidates.clear();
+        for (server, specs) in available {
+            for spec in specs {
+                doc.fill(&spec.name.0, &spec.description);
+                if let Some(score) = score_doc(query, &doc, &fuzzy).and_then(passes_search_gates) {
+                    candidates.push((server.as_str(), spec, score));
+                }
+            }
+        }
+    }
     if let Some(top) = candidates.iter().map(|(_, _, score)| *score).max() {
         candidates.retain(|(_, _, score)| score * 3 >= top);
     }
     candidates.sort_by(|(_, left, left_score), (_, right, right_score)| {
         right_score
             .cmp(left_score)
-            .then_with(|| left.spec.name.0.cmp(&right.spec.name.0))
+            .then_with(|| left.name.0.cmp(&right.name.0))
     });
 
     let mut matched = BTreeMap::<&str, usize>::new();
@@ -5178,18 +5245,22 @@ fn render_search_scoped(
     // a strong name match, so a description-only hit cannot surface
     // unrelated auth/error servers. Strong groups are appended after the
     // returned-tool groups, ordered by score then name.
-    let mut strong_servers = records
-        .iter()
-        .filter(|(_, record)| !matches!(record.status, ServerStatus::Connected))
-        .filter_map(|(name, record)| {
-            let doc = PreparedDoc::new(name, &record.description);
-            match score_doc(query, &doc, &[]) {
-                Some(scored) if scored.name_matched => Some((name.as_str(), scored.score)),
-                None if doc.name.normalized.contains(&query.normalized) => Some((name.as_str(), 0)),
-                _ => None,
+    let mut strong_servers = Vec::new();
+    for (name, record) in records {
+        if matches!(record.status, ServerStatus::Connected) {
+            continue;
+        }
+        doc.fill(name, &record.description);
+        match score_doc(query, &doc, &[]) {
+            Some(scored) if scored.name_matched => {
+                strong_servers.push((name.as_str(), scored.score))
             }
-        })
-        .collect::<Vec<_>>();
+            None if doc.name.normalized.contains(&query.normalized) => {
+                strong_servers.push((name.as_str(), 0));
+            }
+            _ => {}
+        }
+    }
     strong_servers.sort_by(|(left, left_score), (right, right_score)| {
         right_score.cmp(left_score).then_with(|| left.cmp(right))
     });
@@ -5234,7 +5305,7 @@ fn render_search_scoped(
     let entries = returned
         .iter()
         .map(|(server, spec, _)| {
-            schema::search_entry(scope, server, &records[*server].fingerprint, spec.spec)
+            schema::search_entry(scope, server, &records[*server].fingerprint, spec)
         })
         .collect::<Result<Vec<_>, _>>()?;
     loop {
@@ -10929,5 +11000,37 @@ for line in sys.stdin:
         );
         assert_eq!(results["servers"][1]["name"], "linear");
         assert_eq!(results["servers"][1]["status"], "error");
+    }
+
+    #[test]
+    fn streaming_render_search_handles_unicode_regular_and_fuzzy_fallback() {
+        let mut records = BTreeMap::new();
+        records.insert("docs".into(), connected_oauth_record());
+        let mut available = BTreeMap::new();
+        available.insert(
+            "docs".into(),
+            vec![
+                spec("café_search", "Search Über documentation entries"),
+                spec("snapshot_restore", "Restore a workspace snapshot"),
+            ],
+        );
+
+        let unicode_query = PreparedQuery::new("CAFÉ über").unwrap();
+        let unicode_res = super::render_search(&unicode_query, &records, &available).unwrap();
+        assert_eq!(unicode_res["total_matched"], 1);
+        assert_eq!(unicode_res["servers"][0]["tools"][0]["name"], "café_search");
+
+        let fuzzy_query = PreparedQuery::new("snapshott restorr").unwrap();
+        let fuzzy_res = super::render_search(&fuzzy_query, &records, &available).unwrap();
+        assert_eq!(fuzzy_res["total_matched"], 1);
+        assert_eq!(
+            fuzzy_res["servers"][0]["tools"][0]["name"],
+            "snapshot_restore"
+        );
+
+        // Short (<5 char) unmatched tokens cannot match via fuzzy fallback.
+        let short_miss = PreparedQuery::new("zzx").unwrap();
+        let short_res = super::render_search(&short_miss, &records, &available).unwrap();
+        assert_eq!(short_res["total_matched"], 0);
     }
 }

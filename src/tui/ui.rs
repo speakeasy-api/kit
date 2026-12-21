@@ -1834,7 +1834,7 @@ fn draw_line_truncated(
             let next_col = col + width;
             col += 1;
             while col < next_col {
-                buf[(col, y)].reset();
+                buf[(col, y)].set_symbol(" ").set_style(style);
                 col += 1;
             }
             remaining -= width;
@@ -9830,6 +9830,21 @@ mod tests {
             assert_eq!(wide[(1, 0)].symbol(), "b");
             assert_eq!(wide[(2, 0)].symbol(), "界");
             assert_eq!(wide[(4, 0)].symbol(), "X");
+        }
+
+        #[test]
+        fn draw_line_truncated_preserves_surface_bg_on_wide_continuation_cell() {
+            let area = ratatui::layout::Rect::new(0, 0, 5, 1);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            buf.set_style(area, theme::composer());
+            let spans = [Span::styled("a😀b", theme::text())];
+            super::super::draw_line_truncated(&mut buf, 0, 0, Style::default(), &spans, 5);
+            assert_eq!(buf[(0, 0)].symbol(), "a");
+            assert_eq!(buf[(1, 0)].symbol(), "😀");
+            assert_eq!(buf[(2, 0)].symbol(), " ");
+            assert_eq!(buf[(3, 0)].symbol(), "b");
+            assert_eq!(buf[(1, 0)].bg, theme::composer().bg.unwrap());
+            assert_eq!(buf[(2, 0)].bg, theme::composer().bg.unwrap());
         }
 
         #[test]
