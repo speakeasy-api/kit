@@ -284,7 +284,7 @@ fn merge(snapshot: &[Item], mut compacted: Vec<Item>, live: &[Item]) -> Option<V
         item.parts
             .retain(|part| !matches!(part, Part::Reasoning(_)));
         item.usage = None;
-        if !item.parts.is_empty() {
+        if !item.parts.is_empty() || crate::modes::is_marker(&item) {
             compacted.push(item);
         }
     }
@@ -352,6 +352,21 @@ mod tests {
         assert_eq!(result.len(), 3);
         assert_eq!(result[2], live[2]);
         assert!(result.iter().all(|item| item.usage.is_none()));
+    }
+
+    #[test]
+    fn merge_preserves_legacy_metadata_only_reminder_but_not_other_empty_items() {
+        let snapshot = vec![response(145_000)];
+        let mut live = snapshot.clone();
+        let mut reminder = Item::new(ItemKind::Notification, vec![]);
+        reminder.metadata.insert(
+            "kit.persistent.reminder".into(),
+            serde_json::json!({"review":true}),
+        );
+        live.push(Item::new(ItemKind::Notification, vec![]));
+        live.push(reminder.clone());
+        let result = merge(&snapshot, vec![response(1)], &live).unwrap();
+        assert_eq!(&result[1..], &[reminder]);
     }
 
     #[tokio::test]

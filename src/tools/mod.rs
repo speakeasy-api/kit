@@ -3,6 +3,7 @@ mod artifact;
 pub(crate) mod ask_user;
 mod docs;
 mod edit;
+pub(crate) mod inspection;
 pub(crate) mod mcp;
 mod observed;
 mod read_file;

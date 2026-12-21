@@ -9391,14 +9391,8 @@ mod tests {
             );
             let (children, _, _) = app.child_window(0);
             assert_eq!(children.len(), 6);
-            for index in 1..app.blocks.len() {
-                assert!(
-                    app.transcript_cache[index]
-                        .as_ref()
-                        .unwrap()
-                        .rows
-                        .is_empty()
-                );
+            for entry in &app.transcript_cache[1..app.blocks.len()] {
+                assert!(entry.as_ref().unwrap().rows.is_empty());
             }
         }
 

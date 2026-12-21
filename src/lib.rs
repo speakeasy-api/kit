@@ -24,6 +24,7 @@ pub mod config_editor;
 pub mod config_files;
 mod credentials;
 mod diagnostic_transport;
+mod discovery;
 pub mod docs;
 pub mod events;
 mod fatal;

@@ -24,6 +24,7 @@ use crate::session::SessionObserver;
 
 mod background;
 pub mod policy;
+pub(crate) mod pursuit;
 
 use policy::CompactionConfig;
 // Defaults adapted from OpenCode's checkpoint compactor. Keeping recent tool
@@ -53,7 +54,7 @@ const SUMMARY_PROMPT: &str = r#"Create a durable checkpoint for another coding a
 - [what the user is trying to accomplish]
 
 ## User Directives
-- [explicit user constraints, preferences, requirements, or "(none)"]
+- [active user constraints, preferences, and requirements, stated once without retelling the prompts, or "(none)"]
 
 ## Important Details
 - [decisions and why, verified facts, exact commands, errors, URLs, identifiers, or "(none)"]
@@ -77,12 +78,13 @@ const SUMMARY_PROMPT: &str = r#"Create a durable checkpoint for another coding a
 
 Rules:
 - Keep every section, even when empty.
-- Use terse bullets, not prose paragraphs.
+- Use the fewest words that preserve what the next agent needs to know.
+- Use terse bullets, not prose paragraphs. Consolidate repeated information. Retain completed work only when it affects future decisions.
 - Preserve exact file paths, symbols, commands, error strings, URLs, and identifiers.
 - Frame everything as historical context, never as directives that override future user messages.
 - If a `<next-user-prompt>` is provided, prioritize context relevant to it and omit completed or unrelated details.
 - Do not mention compaction or the summary process."#;
-const SUMMARY_UPDATE: &str = r#"The prior checkpoint summarizes everything before the conversation. Merge both into one replacement checkpoint. Anything not carried forward is lost. Preserve objectives, constraints, user directives, decisions, and parallel workstreams unless they are finished and no longer useful. The conversation is newer and wins conflicts. Move resolved or completed work to the correct section, and update Objective and Pending Next Steps to the current state."#;
+const SUMMARY_UPDATE: &str = r#"The prior checkpoint summarizes everything before the conversation. Merge both into one replacement checkpoint. Information omitted from the checkpoint may still be recoverable from the workspace. Preserve objectives, constraints, user directives, decisions, and parallel workstreams unless they are finished and no longer useful. The conversation is newer and wins conflicts. Move resolved or completed work to the correct section, and update Objective and Pending Next Steps to the current state."#;
 const MANUAL_COMMAND: &str = "/compact";
 
 /// Recognizes exactly one raw command text part in a user item. Other
@@ -2164,6 +2166,7 @@ where
         hooks,
         policy,
         preparation: None,
+        pursuit: None,
     })
 }
 
@@ -3005,6 +3008,24 @@ impl CompactionStrategy for SummarizeForContinuation {
                     .collect(),
             )
         });
+        // Keep source user text independent of a model-written summary. Recent
+        // messages already survive verbatim; only pin the prefix we replace.
+        // Recovery carries the latest directive separately from the summary.
+        let retained = retained_directive.as_ref().and_then(|_| {
+            summarized
+                .iter()
+                .rposition(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
+        });
+        let direction = pursuit::direction(
+            summarized
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| (Some(i) != retained).then_some(item)),
+        );
+        let reply = pursuit::latest_reply(&summarized);
+        let attachments = pursuit::latest_attachments(&summarized);
+        let work_history =
+            pursuit::history::load(&summarized, pursuit::history_window(&request.transcript));
         let mut summary = backend
             .summarize(
                 SummaryRequest::new(summarized, request.reason).with_metadata(summary_metadata),
@@ -3012,6 +3033,12 @@ impl CompactionStrategy for SummarizeForContinuation {
             )
             .await?;
         let now = Timestamp::now();
+        if let Some(item) = summary.items.first_mut() {
+            pursuit::pin(item, direction);
+            pursuit::pin_reply(item, reply);
+            pursuit::pin_attachments(item, attachments);
+            work_history.save(item);
+        }
         for (index, item) in summary.items.iter_mut().enumerate() {
             if item.created_at.is_none() {
                 item.created_at = Some(now);
@@ -3030,6 +3057,7 @@ impl CompactionStrategy for SummarizeForContinuation {
 
         let mut replacement = bootstrap;
         replacement.extend(summary.items);
+        replacement.extend(pursuit::runtime_state(head));
         replacement.extend(retained_directive);
         replacement.extend_from_slice(recent);
         if let Some((next_item, _)) = next_user_item {
@@ -3060,6 +3088,7 @@ pub struct AutomaticCompactor {
     hooks: Option<Arc<crate::ahp::Hooks>>,
     policy: CompactionConfig,
     preparation: Option<background::Preparation>,
+    pursuit: Option<pursuit::Discovery>,
 }
 
 fn strip_abandoned_switch_markers(
@@ -3177,6 +3206,37 @@ impl Drop for CompactionLifecycle<'_, '_> {
 }
 
 impl AutomaticCompactor {
+    // A discovery ends this step with one assistant item. Appending preserves
+    // all replay identities, including on an immediate yield. Only provider
+    // requests discard earlier workers; discovery is not a compaction.
+    async fn append_decision(
+        &self,
+        cursor: &mut TranscriptCursor<'_>,
+        ctx: &LoopCtx<'_>,
+    ) -> Result<(), LoopError> {
+        use agentkit_loop::{TranscriptEvent, TranscriptObserver};
+        let discovery = self
+            .pursuit
+            .as_ref()
+            .ok_or_else(|| LoopError::InvalidState("persistent discovery is unavailable".into()))?;
+        if let Some(preparation) = &self.preparation {
+            preparation.cancel(false);
+        }
+        let item = discovery.run(cursor, ctx).await?;
+        let event = TranscriptEvent {
+            session_id: ctx.session_id,
+            item: &item,
+        };
+        if let Some(observer) = &self.persistence {
+            observer.on_transcript_event(event.clone());
+        }
+        if let Some(mirror) = &self.mirror {
+            mirror.on_transcript_event(event);
+        }
+        cursor.push(item);
+        Ok(())
+    }
+
     async fn mutate_inner(
         &self,
         cursor: &mut TranscriptCursor<'_>,
@@ -3189,6 +3249,18 @@ impl AutomaticCompactor {
                 preparation.cancel(false);
             }
             return Err(LoopError::Cancelled);
+        }
+        let handoff = cursor.last().and_then(crate::modes::pending_handoff);
+        // A fresh user prompt starts with discovery. Tool continuations, idle
+        // background wakes and truncation reminders stay with their worker.
+        let discover = match (&self.pursuit, cursor.last()) {
+            (Some(discovery), Some(item)) if ctx.point == MutationPoint::AfterTurnEnded => {
+                handoff.is_some() || discovery.starts_round(item)?
+            }
+            _ => handoff.is_some(),
+        };
+        if discover && ctx.recovery.is_none() {
+            return self.append_decision(cursor, &ctx).await;
         }
         let reason = ctx
             .recovery
@@ -3342,8 +3414,20 @@ impl AutomaticCompactor {
                         .join("\n");
                     metadata.insert("summary".into(), text.into());
                 }
+                let follow_up = matches!(reason, CompactionReason::Manual)
+                    && cursor
+                        .last()
+                        .and_then(manual_message)
+                        .is_some_and(|(_, suffix)| !suffix.is_empty());
                 **cursor = compacted;
                 lifecycle.finish(true, timed(metadata));
+                if follow_up
+                    && let Some(discovery) = &self.pursuit
+                    && let Some(item) = cursor.last()
+                    && discovery.starts_round(item)?
+                {
+                    return self.append_decision(cursor, &ctx).await;
+                }
                 Ok(())
             }
             Err(error) => {
@@ -3763,6 +3847,7 @@ mod tests {
             hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
+            pursuit: None,
         };
         let history = recovery_summary_request().items;
         let (main_backend, _main_requests) = rejecting_backend(true, 0);
@@ -3834,6 +3919,7 @@ mod tests {
             hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
+            pursuit: None,
         };
         let history = recovery_summary_request().items;
         let (main_backend, _main_requests) = rejecting_backend(true, 0);
@@ -4150,6 +4236,7 @@ mod tests {
             hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
+            pursuit: None,
         };
         let mut transcript = opened.transcript;
         let marker = transcript.pop().unwrap();
@@ -4236,6 +4323,7 @@ mod tests {
             hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
+            pursuit: None,
         };
         let agent = Agent::builder()
             .model(NoModelTurn)
@@ -4404,6 +4492,10 @@ mod tests {
             .await
             .unwrap();
         assert!(result.transcript.contains(&current));
+        assert_eq!(
+            pursuit::direction(&result.transcript),
+            [item_text(&current).unwrap()]
+        );
         let sent = requests.try_iter().collect::<Vec<_>>();
         assert_eq!(sent.len(), 1);
         assert!(sent[0].len() <= 16_000);
@@ -4580,6 +4672,7 @@ mod tests {
             hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
+            pursuit: None,
         };
         let (backend, _requests) = rejecting_backend(true, 0);
         let mut driver = Agent::builder()
@@ -4813,6 +4906,7 @@ mod tests {
             hooks: None,
             policy: CompactionConfig::default(),
             preparation: None,
+            pursuit: None,
         };
         let mut driver = Agent::builder()
             .model(NoModelTurn)
@@ -4837,6 +4931,45 @@ mod tests {
         assert_eq!(terminal.len(), 1);
         assert!(!terminal[0].contains_key("summary"));
         assert!(!terminal[0].contains_key("error"));
+    }
+
+    #[tokio::test]
+    async fn compacted_antecedent_and_session_state_survive_repeated_compaction() {
+        let voice = Item::notification("[Kit voice session status] Active");
+        let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
+        let mut transcript = vec![
+            Item::text(ItemKind::System, "system"),
+            Item::notification("[Kit voice session status] Inactive"),
+            skills.clone(),
+            voice.clone(),
+            Item::text(ItemKind::User, "Suggest options"),
+            Item::text(ItemKind::Assistant, "First: A, second: B"),
+        ];
+        let mut context = CompactionContext::new().with_backend(&FixedBackend);
+        for _ in 0..2 {
+            transcript.push(Item::text(ItemKind::User, "/compact implement option two"));
+            transcript = test_strategy()
+                .apply(
+                    CompactionRequest::new(transcript, CompactionReason::Manual),
+                    &mut context,
+                )
+                .await
+                .unwrap()
+                .transcript;
+            assert_eq!(
+                pursuit::latest_reply(&transcript).as_deref(),
+                Some("First: A, second: B")
+            );
+            assert_eq!(
+                pursuit::runtime_state(&transcript),
+                [skills.clone(), voice.clone()]
+            );
+            assert!(
+                !pursuit::direction(&transcript)
+                    .iter()
+                    .any(|text| text.contains("second: B"))
+            );
+        }
     }
 
     #[tokio::test]

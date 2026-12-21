@@ -1040,6 +1040,7 @@ pub struct App {
     pub model_switch: Option<ModelSwitch>,
     next_model_switch: u64,
     pub reasoning_effort: String,
+    pub select_modes: std::collections::BTreeSet<&'static str>,
     pub execution_modes: std::collections::BTreeMap<&'static str, bool>,
     pub effort_choices: Vec<EffortChoice>,
     pub effort_dialog: Option<EffortDialog>,
@@ -1528,6 +1529,7 @@ impl App {
             model_switch: None,
             next_model_switch: 0,
             reasoning_effort: "default".into(),
+            select_modes: Default::default(),
             execution_modes: Default::default(),
             effort_choices: Vec::new(),
             effort_dialog: None,
@@ -5826,7 +5828,12 @@ impl App {
                     }
                     return Action::Voice(control);
                 }
-                let delivery = if self.working() {
+                let live_toggle = !self.select_modes.contains("persistent")
+                    && matches!(
+                        parse(self.editor.text(), !self.auth_methods.is_empty()),
+                        Parsed::ExecutionMode("persistent", _)
+                    );
+                let delivery = if self.working() && !live_toggle {
                     if self.phase != Phase::Working {
                         self.toast("the agent is waiting for required input");
                         return Action::None;
@@ -11833,6 +11840,46 @@ mod tests {
             ));
             assert_eq!(app.editor.text(), "/pursue this goal");
         }
+    }
+
+    #[test]
+    fn persistent_toggle_during_work_is_a_config_change_not_a_steer_or_cancel() {
+        for (input, current) in [("/persistent off", true), ("/persistent", false)] {
+            let mut app = app();
+            app.phase = Phase::Working;
+            app.execution_modes.insert("persistent", current);
+            app.editor.insert_str(input);
+            assert!(matches!(
+                app.handle_key(press(KeyCode::Enter)),
+                Action::SelectExecutionMode { id: "persistent", enabled } if enabled != current
+            ));
+            assert!(app.editor.is_empty());
+            assert!(app.phase == Phase::Working);
+            assert_eq!(app.execution_modes["persistent"], current);
+        }
+        let mut app = app();
+        app.phase = Phase::Working;
+        app.execution_modes.insert("ultra", true);
+        app.editor.insert_str("/ultra off");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "/ultra off");
+    }
+
+    #[test]
+    fn legacy_persistent_select_waits_for_idle() {
+        let mut app = app();
+        app.phase = Phase::Working;
+        app.execution_modes.insert("persistent", true);
+        app.select_modes.insert("persistent");
+        app.editor.insert_str("/persistent off");
+        assert!(matches!(
+            app.handle_key(press(KeyCode::Enter)),
+            Action::None
+        ));
+        assert_eq!(app.editor.text(), "/persistent off");
     }
 
     #[test]

@@ -995,6 +995,7 @@ impl Runtime {
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         });
@@ -1254,10 +1255,11 @@ impl Runtime {
     }
 
     async fn compactor(
-        &self,
+        self: &Arc<Self>,
         adapter: SelectableAdapter,
         persistence: Option<crate::session::SessionObserver>,
         owner_session: String,
+        subagents: &Subagents,
         activity: Option<crate::protocols::acp::activity::SessionActivity>,
     ) -> Result<crate::compaction::AutomaticCompactor, String> {
         let prepare = self.base_depth == 0 && persistence.is_some();
@@ -1279,7 +1281,12 @@ impl Runtime {
             owner_session.clone(),
             self.hooks.clone(),
             self.compaction,
-        )?;
+        )?
+        .with_discovery(
+            adapter.clone(),
+            subagents.discovery_config(&owner_session),
+            self.base_depth(),
+        );
         if !prepare {
             return Ok(compactor);
         }
@@ -1712,6 +1719,7 @@ impl Runtime {
             parent_id: previous.parent_id,
             parent_name: previous.parent_name,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         });
@@ -2383,6 +2391,14 @@ impl Runtime {
         if let Some(hooks) = &self.hooks {
             children = crate::ahp::hooked_tools(children, hooks);
         }
+        self.compose_from_registry(children, background_jobs)
+    }
+
+    fn compose_from_registry(
+        &self,
+        children: agentkit_tools_core::ToolRegistry,
+        background_jobs: BackgroundJobs,
+    ) -> ComposeOnly {
         let hidden_tools = children.clone();
         // Compose rebuilds its schema on each builder call. Attach the live
         // source last so only the final configuration enumerates child tools.
@@ -2541,22 +2557,6 @@ impl Runtime {
             let saved_reasoning_effort = opened.reasoning_effort;
             let pending_creation = (!request.resume).then(|| opened.observer.clone());
             let skills = self.fresh_skills();
-            let compactor = self
-                .compactor(
-                    adapter.clone().with_repair_inherited_effort(false),
-                    Some(opened.observer.clone()),
-                    session_id.clone(),
-                    None,
-                )
-                .await
-                .map_err(|error| {
-                    record_runtime_failure(
-                        &session_id,
-                        crate::fatal::Surface::Prompt,
-                        "compactor_build",
-                        error,
-                    )
-                })?;
             let subagents = self
                 .subagents
                 .fresh()
@@ -2567,6 +2567,23 @@ impl Runtime {
                         &session_id,
                         crate::fatal::Surface::Prompt,
                         "subagent_restore",
+                        error,
+                    )
+                })?;
+            let compactor = self
+                .compactor(
+                    adapter.clone().with_repair_inherited_effort(false),
+                    Some(opened.observer.clone()),
+                    session_id.clone(),
+                    &subagents,
+                    None,
+                )
+                .await
+                .map_err(|error| {
+                    record_runtime_failure(
+                        &session_id,
+                        crate::fatal::Surface::Prompt,
+                        "compactor_build",
                         error,
                     )
                 })?;
@@ -2743,6 +2760,18 @@ impl Runtime {
         depth: usize,
         cancellation: Option<CancellationHandle>,
     ) -> Result<String, LoopError> {
+        let adapter = if depth > 0 || self.base_depth > 0 {
+            self.adapter
+                .compaction_snapshot()
+                .map_err(LoopError::InvalidState)?
+                .0
+        } else {
+            self.adapter.clone()
+        };
+        let cancellation = cancellation.map(|handle| handle.checkpoint());
+        if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(LoopError::Cancelled);
+        }
         if crate::resilient_fs::shutdown_token().is_cancelled() {
             return Err(LoopError::InvalidState(
                 "storage shutdown in progress".into(),
@@ -2750,7 +2779,8 @@ impl Runtime {
         }
         let controller = CancellationController::new();
         let cancelled = controller.handle().checkpoint();
-        let _shutdown_bridge = StorageCancellationBridge::new(controller.clone(), cancellation);
+        let _shutdown_bridge =
+            StorageCancellationBridge::from_checkpoint(controller.clone(), cancellation);
         if self.plugin_runtime.is_some() {
             self.mcp.refresh().await.map_err(LoopError::InvalidState)?;
         }
@@ -2761,24 +2791,16 @@ impl Runtime {
             .map_err(LoopError::InvalidState)?;
         let skills = self.fresh_skills();
         let recorded = crate::session::TransientTranscript::new(transcript.clone());
-        let adapter = if depth > 0 || self.base_depth > 0 {
-            self.adapter
-                .compaction_snapshot()
-                .map_err(LoopError::InvalidState)?
-                .0
-        } else {
-            self.adapter.clone()
-        };
-        let compactor = self
-            .compactor(self.adapter.clone(), None, session.clone(), None)
-            .await
-            .map_err(LoopError::InvalidState)?
-            .mirroring(recorded.clone());
         let subagents = self
             .subagents
             .fresh()
             .with_transient_parent(recorded.clone())
             .with_prompt_cache_key(crate::tools::subagent::prompt_cache_key(&session));
+        let compactor = self
+            .compactor(adapter.clone(), None, session.clone(), &subagents, None)
+            .await
+            .map_err(LoopError::InvalidState)?
+            .mirroring(recorded.clone());
         let task_manager = background_task_manager();
         let tasks = task_manager.handle();
         let background_jobs = BackgroundJobs::default();
@@ -2846,6 +2868,53 @@ impl Runtime {
                 .await;
         }
         result
+    }
+
+    pub(crate) async fn run_discovery(
+        mut config: crate::tools::subagent::DiscoveryConfig,
+        depth: usize,
+        prompt: String,
+        cancellation: Option<agentkit_core::TurnCancellation>,
+        adapter: &SelectableAdapter,
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<()>), LoopError> {
+        if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(LoopError::Cancelled);
+        }
+        if crate::resilient_fs::shutdown_token().is_cancelled() {
+            return Err(LoopError::InvalidState(
+                "storage shutdown in progress".into(),
+            ));
+        }
+        let controller = CancellationController::new();
+        let cancelled = controller.handle().checkpoint();
+        let _shutdown_bridge =
+            StorageCancellationBridge::from_checkpoint(controller.clone(), cancellation);
+        let selection = adapter.selection().map_err(LoopError::InvalidState)?;
+        config.child = ChildConfig {
+            provider: selection.provider,
+            model: selection.model,
+            reasoning_effort: adapter
+                .reasoning_effort()
+                .map_err(LoopError::InvalidState)?,
+            ..config.child
+        };
+        // An outer cancellation race can drop this future before the bridge runs.
+        // Signal the child synchronously but leave creation and teardown owned.
+        struct InterruptOnDrop(CancellationController);
+        impl Drop for InterruptOnDrop {
+            fn drop(&mut self) {
+                self.0.interrupt();
+            }
+        }
+        let _interrupt = InterruptOnDrop(controller);
+        tokio::spawn(Subagents::run_discovery(config, prompt, depth, cancelled))
+            .await
+            .map_err(|error| LoopError::InvalidState(format!("discovery task failed: {error}")))?
+            .map_err(|error| match error {
+                crate::acp_child::ChildError::Cancelled
+                | crate::acp_child::ChildError::TerminalCancelled => LoopError::Cancelled,
+                other => LoopError::Provider(other.to_string()),
+            })
     }
 
     pub(crate) fn claim_session(self: &Arc<Self>) -> Result<SessionClaim, AcpRuntimeError> {
@@ -3184,21 +3253,22 @@ impl Runtime {
         let current_skills = self.current_skills().await.map_err(AcpRuntimeError::Loop)?;
         let skills = self.fresh_skills();
         let skill_catalog = current_skills.skills;
-        let compactor = self
-            .compactor(
-                adapter.clone().with_repair_inherited_effort(false),
-                Some(opened.observer.clone()),
-                session_id.clone(),
-                Some(context.activity.clone()),
-            )
-            .await
-            .map_err(AcpRuntimeError::Loop)?;
         let prompt_cache_key = crate::tools::subagent::prompt_cache_key(&session_id);
         let subagents = self
             .subagents
             .fresh_for_workspace(additional_directories, parent_context)
             .with_prompt_cache_key(prompt_cache_key.clone())
             .with_observer(opened.observer.clone(), opened.children)
+            .map_err(AcpRuntimeError::Loop)?;
+        let compactor = self
+            .compactor(
+                adapter.clone().with_repair_inherited_effort(false),
+                Some(opened.observer.clone()),
+                session_id.clone(),
+                &subagents,
+                Some(context.activity.clone()),
+            )
+            .await
             .map_err(AcpRuntimeError::Loop)?;
         let task_manager = background_task_manager();
         let tasks = task_manager.handle();
@@ -3235,15 +3305,25 @@ impl Runtime {
                 },
             })
             .telemetry(self.agentkit_telemetry())
-            .add_tool_source(self.compose_with_jobs_and_mcp(
+            .task_manager(task_manager);
+        if std::env::var_os(crate::acp_child::INSPECTION_ONLY_ENV).is_some() {
+            // One allowlist backs the advertised catalog and actual Runlet dispatch.
+            builder = builder.add_tool_source(self.compose_from_registry(
+                crate::tools::inspection::registry(&self.root),
+                background_jobs.clone(),
+            ));
+        } else {
+            builder = builder.add_tool_source(self.compose_with_jobs_and_mcp(
                 self.base_depth,
                 subagents.clone(),
                 background_jobs.clone(),
                 skills,
                 mcp.clone(),
                 !self.skill_poll_interval().is_zero(),
-            ))
-            .task_manager(task_manager);
+            ));
+            // User interaction remains foreground-only, outside backgroundable compose.
+            builder = builder.add_tool_source(self.user_question_tools(context.ask_user));
+        }
         if let Some(hooks) = &self.hooks {
             builder = builder.observer(crate::ahp::TurnHook(Arc::clone(hooks)));
             builder = builder.prompt_hook(crate::ahp::PromptHook::new(
@@ -3252,8 +3332,6 @@ impl Runtime {
                 crate::ahp::PromptRecord::Session(opened.observer.clone()),
             ));
         }
-        // User interaction remains foreground-only, outside backgroundable compose.
-        builder = builder.add_tool_source(self.user_question_tools(context.ask_user));
         let session_incarnation = opened.session_incarnation.clone();
         let driver = builder
             .mutator(compactor)
@@ -3314,7 +3392,7 @@ impl Runtime {
         format!(
             concat!(
                 "You are a coding agent using Kit version {} as your harness, working in {}. This is your cwd and project context, not a filesystem boundary. ",
-                "Make minimal changes, inspect before editing, and run the smallest useful check. ",
+                "Inspect before editing. Keep changes focused and verify them appropriately. ",
                 "Treat unfamiliar files or edits as user work, and never run destructive commands (such as `git reset --hard` or `git checkout --`) unless explicitly requested. ",
                 "Think in systems and solve problems with comprehensive Runlet programs rather than iterating over many small turns: combine independent reads, searches, edits, and checks into one program, process and filter intermediate results inside the program, and return only the minimal output needed in context. ",
                 "Keep tool output lean: use targeted paths, ranges, filters, and bounded `head`/`tail` output. Do not dump whole trees, generated files, long successful build logs, credential files, or environment contents.\n\n"
@@ -5077,9 +5155,11 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
     turn_events: Option<(&crate::ahp::Hooks, &str)>,
 ) -> Result<String, LoopError> {
     let mut output = String::new();
-    let mut following_up = false;
-    let mut separator = None;
-    let mut completed_len = None;
+    let mut answer_start = 0;
+    let mut truncated = false;
+    let mut handoff = None;
+    let mut assignment = crate::modes::Assignment::default();
+    let mut protocol_error = None;
     loop {
         // Read running state BEFORE probing the loop: completion publishes its
         // loop update atomically with clearing running. The probe therefore
@@ -5088,27 +5168,48 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             Some(tasks) => !tasks.list_running().await.is_empty(),
             None => false,
         };
-        let step = match (driver.next().await, completed_len) {
-            (Err(error @ (LoopError::Provider(_) | LoopError::ProviderFailure(_))), Some(len))
-                if following_up =>
+        let step = match assignment.step(true, driver.next()).await {
+            Err(error)
+                if tasks.is_some()
+                    && protocol_error.is_none()
+                    && assignment.recoverable(&error) =>
             {
-                tracing::warn!(error = %crate::fatal::render_loop_error(&error), "follow-up failed; returning completed answer");
-                output.truncate(len);
+                // Probe for detached work without ever replaying the user's input.
+                protocol_error = Some(error);
+                continue;
+            }
+            Err(LoopError::Mutator(message))
+                if !output.is_empty() && message.starts_with("discovery failed:") =>
+            {
+                output.push_str("\n\nPersistent ");
+                output.push_str(&message);
                 return Ok(output);
             }
-            (step, _) => step?,
+            step => step?,
         };
         match step {
             LoopStep::Finished(result) => {
+                protocol_error = None;
                 if result.finish_reason == FinishReason::Cancelled {
                     return Err(LoopError::Cancelled);
                 }
-                if result.finish_reason == FinishReason::Error
-                    && following_up
-                    && let Some(len) = completed_len
-                {
-                    tracing::warn!("follow-up failed; returning completed answer");
-                    output.truncate(len);
+                if result.finish_reason == FinishReason::Error {
+                    return Err(LoopError::Provider("model turn failed".into()));
+                }
+                if let Some(decision) = crate::compaction::pursuit::decision(&result) {
+                    if let Some(input) = crate::compaction::pursuit::assignment(decision) {
+                        answer_start = output.len();
+                        driver.submit_input(vec![input])?;
+                        continue;
+                    }
+                    if !output.is_empty() {
+                        output.push_str("\n\n");
+                    }
+                    for part in &decision.parts {
+                        if let Part::Text(text) = part {
+                            output.push_str(&text.text);
+                        }
+                    }
                     return Ok(output);
                 }
                 let text = result
@@ -5119,33 +5220,29 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
                         Part::Text(text) => Some(text.text.as_str()),
                         _ => None,
                     })
-                    .collect::<Vec<_>>()
-                    .join("");
-                if let Some(join) = separator {
-                    if !text.is_empty() {
-                        output.push_str(join);
-                        output.push_str(&text);
+                    .collect::<String>();
+                if !text.is_empty() {
+                    // Keep earlier assignments and preserve a foreground answer
+                    // when its detached continuation has nothing more to say.
+                    if !truncated {
+                        output.truncate(answer_start);
                     }
-                } else if !text.is_empty() {
-                    // A detached result can be handled silently after the
-                    // foreground turn already supplied the caller's answer.
-                    output = text;
+                    if answer_start > 0 && output.len() == answer_start {
+                        output.push_str("\n\n");
+                    }
+                    output.push_str(&text);
                 }
-                if result.finish_reason == FinishReason::Completed && !running {
-                    // A truncated follow-up may itself need a retry. Never
-                    // include its partial output in the fallback answer.
-                    completed_len = Some(output.len());
-                }
-                if !running && let Some(reminder) = crate::modes::continuation(&result) {
-                    following_up |= result.finish_reason == FinishReason::Completed;
-                    separator = Some(
-                        if result.finish_reason == FinishReason::Completed && !output.is_empty() {
-                            "\n\n"
-                        } else {
-                            ""
-                        },
-                    );
-                    driver.submit_input(vec![reminder])?;
+                truncated = result.finish_reason == FinishReason::MaxTokens;
+                handoff = assignment.next_input(&result);
+                // Probe until quiet before discovery. Truncation stays within
+                // the current assignment even while detached work is running.
+                if (tasks.is_none() || truncated)
+                    && let Some(input) = handoff.take()
+                {
+                    if !truncated {
+                        assignment = Default::default();
+                    }
+                    driver.submit_input(vec![input])?;
                     continue;
                 }
                 if tasks.is_none() {
@@ -5154,6 +5251,14 @@ async fn drive_with_tasks<S: agentkit_loop::ModelSession>(
             }
             LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_)) if tasks.is_some() => {
                 if !running {
+                    if let Some(error) = protocol_error {
+                        return Err(error);
+                    }
+                    if let Some(marker) = handoff.take() {
+                        assignment = Default::default();
+                        driver.submit_input(vec![marker])?;
+                        continue;
+                    }
                     return Ok(output);
                 }
                 if let Some((hooks, session)) = turn_events {
@@ -5185,8 +5290,14 @@ impl StorageCancellationBridge {
         controller: CancellationController,
         external: Option<CancellationHandle>,
     ) -> Self {
+        Self::from_checkpoint(controller, external.map(|handle| handle.checkpoint()))
+    }
+
+    fn from_checkpoint(
+        controller: CancellationController,
+        external: Option<agentkit_core::TurnCancellation>,
+    ) -> Self {
         let shutdown = crate::resilient_fs::shutdown_token().child_token();
-        let external = external.map(|handle| handle.checkpoint());
         Self(tokio::spawn(async move {
             {
                 // Both handlers are identical and this race runs only once:

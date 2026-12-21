@@ -293,7 +293,7 @@ pub(crate) struct GeminiThinkingCache {
     list: std::collections::HashMap<String, bool>,
 }
 
-/// A per-session adapter whose selection is read only when a new model turn begins.
+/// A per-session adapter. Read model settings at dispatch, and persistence again at completion.
 #[derive(Clone)]
 pub struct SelectableAdapter {
     session_observer: Option<crate::session::SessionObserver>,
@@ -1241,12 +1241,14 @@ impl ModelSession for SelectableSession {
         request
             .transcript
             .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
-        let follow_up = self.active.execution_modes.apply(&mut request);
+        crate::compaction::pursuit::project(&mut request.transcript);
+        let mut modes = self.active.execution_modes;
+        modes.persistent &= crate::compaction::pursuit::eligible();
+        let follow_up = modes.apply(&mut request);
         expose_background_call_ids(&mut request);
         let inner = self.inner.begin_turn(request, cancellation).await?;
         Ok(SelectableTurn {
             follow_up,
-            tool_parts: Vec::new(),
             inner,
             model: self.active.model.id(),
         })
@@ -1264,7 +1266,6 @@ impl ModelSession for SelectableSession {
 /// Records which model produced each usage, since the selection can later change.
 pub struct SelectableTurn {
     follow_up: crate::modes::FollowUp,
-    tool_parts: Vec<agentkit_core::PartId>,
     inner: KitTurn,
     model: String,
 }
@@ -1279,38 +1280,15 @@ impl ModelTurn for SelectableTurn {
         &mut self,
         cancellation: Option<TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        use agentkit_core::{Delta, PartKind};
-        let mut event = loop {
-            let event = self.inner.next_event(cancellation.clone()).await?;
-            if self.follow_up == crate::modes::FollowUp::Persistent {
-                // Some providers stream raw arguments before naming the tool.
-                // Forward complete real calls, but keep yield reasons private.
-                match &event {
-                    Some(ModelTurnEvent::Delta(Delta::BeginPart {
-                        part_id,
-                        kind: PartKind::ToolCall,
-                    })) => {
-                        self.tool_parts.push(part_id.clone());
-                        continue;
-                    }
-                    Some(ModelTurnEvent::Delta(
-                        Delta::AppendText { part_id, .. }
-                        | Delta::AppendBytes { part_id, .. }
-                        | Delta::ReplaceStructured { part_id, .. }
-                        | Delta::SetMetadata { part_id, .. },
-                    )) if self.tool_parts.contains(part_id) => continue,
-                    Some(
-                        ModelTurnEvent::ToolCall(call)
-                        | ModelTurnEvent::Delta(Delta::CommitPart {
-                            part: agentkit_core::Part::ToolCall(call),
-                        }),
-                    ) if call.name == "yield" => continue,
-                    Some(ModelTurnEvent::ResponseAttemptSuperseded) => self.tool_parts.clear(),
-                    _ => {}
-                }
-            }
-            break event;
-        };
+        if cancellation
+            .as_ref()
+            .is_some_and(TurnCancellation::is_cancelled)
+        {
+            return Err(LoopError::Cancelled);
+        }
+        // Stream the answer. The assignment owns its completion stamp even
+        // if scheduling is disabled during inference.
+        let mut event = self.inner.next_event(cancellation).await?;
         self.follow_up.stamp(&mut event);
         stamp_usage_model(&mut event, &self.model);
         Ok(event)

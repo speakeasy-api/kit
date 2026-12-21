@@ -413,6 +413,7 @@ fn manager_with_disconnected_session(
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -488,6 +489,7 @@ async fn close_does_not_block_listings_or_allow_stale_reuse() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -630,6 +632,271 @@ fn invalid_structured_output_remains_recoverable_as_text() {
     );
 }
 
+#[tokio::test]
+async fn pending_stop_cancels_before_provider_dispatch() {
+    let controller = agentkit_core::CancellationController::new();
+    let checkpoint = controller.handle().checkpoint();
+    controller.interrupt();
+    let adapter =
+        crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "unused").unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(workspace.path(), vec![]);
+    let result = crate::discovery::discover(
+        adapter,
+        &manager.discovery_config("parent"),
+        0,
+        crate::discovery::Brief {
+            user_direction: vec![],
+            prior_reply: None,
+            attachments: vec![],
+            work_history: String::new(),
+        },
+        Some(checkpoint),
+    )
+    .await;
+    assert!(matches!(result, Err(agentkit_loop::LoopError::Cancelled)));
+}
+
+#[tokio::test]
+async fn discovery_respects_exhausted_owner_capacity() {
+    let root = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(root.path(), vec![]);
+    manager
+        .tree_slots
+        .path
+        .set(root.path().join("slots"))
+        .unwrap();
+    let _permits = (0..MAX_LIVE_SUBAGENTS)
+        .map(|_| manager.reserve().unwrap())
+        .collect::<Vec<_>>();
+    let error = Subagents::run_discovery(
+        manager.discovery_config("parent"),
+        "brief".into(),
+        0,
+        TurnCancellation::default(),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.to_string().contains("live subagent session limit"));
+}
+
+#[tokio::test]
+async fn discovery_retry_waits_cancellably_for_the_last_slot() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    for interrupt in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let requests = root.path().join("requests.jsonl");
+        let release = root.path().join("release-close");
+        // The fixture echoes its prompt. Only the second process echoes a
+        // valid decision; the first must be allowed to close before it starts.
+        let kit = AcpHarnessProfile {
+            command: "python3".into(),
+            args: vec![
+                "-c".into(),
+                r#"import json, pathlib, runpy, sys
+if pathlib.Path('release-close').exists():
+    sys.argv.insert(2, '--close-release=release-second')
+    def reply(line):
+        request = json.loads(line)
+        if request.get('method') == 'session/prompt':
+            request['params']['prompt'] = [{'type':'text', 'text':'{"kind":"yield","reason":"done"}'}]
+        return json.dumps(request)
+    sys.stdin = map(reply, sys.stdin)
+runpy.run_path(sys.argv[1])"#.into(),
+                format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
+                fixture_path_arg("--request-log", &requests),
+                fixture_path_arg("--close-release", &release),
+            ],
+            permissions: Default::default(),
+        };
+        let mut manager = manager_with_generic_harness(root.path(), vec![]);
+        manager.config.harnesses =
+            AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+        manager
+            .tree_slots
+            .path
+            .set(root.path().join("slots"))
+            .unwrap();
+        let _permits = (1..MAX_LIVE_SUBAGENTS)
+            .map(|_| manager.reserve().unwrap())
+            .collect::<Vec<_>>();
+        let controller = agentkit_core::CancellationController::new();
+        let config = manager.discovery_config("parent");
+        let discovery = crate::discovery::discover(
+            crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "selected")
+                .unwrap(),
+            &config,
+            0,
+            crate::discovery::Brief {
+                user_direction: vec![],
+                prior_reply: None,
+                attachments: vec![],
+                work_history: String::new(),
+            },
+            Some(controller.handle().checkpoint()),
+        );
+        tokio::pin!(discovery);
+        tokio::select! {
+            result = &mut discovery => panic!("discovery settled before slot release: {result:?}"),
+            _ = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. })) => {}
+        }
+        assert_eq!(manager.capacity.available_permits(), 0);
+        if interrupt {
+            controller.interrupt();
+            assert!(matches!(
+                discovery.await,
+                Err(agentkit_loop::LoopError::Cancelled)
+            ));
+            assert_eq!(manager.capacity.available_permits(), 0);
+            std::fs::write(release, "").unwrap();
+        } else {
+            std::fs::write(release, "").unwrap();
+            assert!(matches!(
+                discovery.await.unwrap(),
+                crate::discovery::Outcome::Yield { .. }
+            ));
+            // A valid result must not wait for its own close.
+            assert_eq!(manager.capacity.available_permits(), 0);
+            std::fs::write(root.path().join("release-second"), "").unwrap();
+        }
+        wait_for_available_permits(&manager, 1).await;
+    }
+}
+
+#[tokio::test]
+async fn dropping_discovery_cancels_prompt_and_holds_permit_through_close() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    let requests = root.path().join("requests.jsonl");
+    let prompt_release = root.path().join("release-prompt");
+    let close_release = root.path().join("release-close");
+    let kit = AcpHarnessProfile {
+        command: "python3".into(),
+        args: vec![
+            format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
+            fixture_path_arg("--request-log", &requests),
+            fixture_path_arg("--prompt-release", &prompt_release),
+            fixture_path_arg("--close-release", &close_release),
+        ],
+        permissions: Default::default(),
+    };
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.config.harnesses =
+        AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+    let adapter =
+        crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "selected")
+            .unwrap();
+    let discovery = Box::pin(crate::Runtime::run_discovery(
+        manager.discovery_config("parent"),
+        0,
+        "brief".into(),
+        None,
+        &adapter,
+    ));
+    tokio::select! {
+        result = discovery => panic!("discovery settled before cancellation: {result:?}"),
+        _ = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Prompt { .. })) => {}
+    }
+    wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Cancel)).await;
+    std::fs::write(prompt_release, "").unwrap();
+    wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. })).await;
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS - 1);
+    std::fs::write(close_release, "").unwrap();
+    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
+}
+
+#[tokio::test]
+async fn discovery_returns_before_closing_its_fresh_child_without_deleting() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    let requests = root.path().join("requests.jsonl");
+    let release = root.path().join("release-close");
+    let kit = AcpHarnessProfile {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"import json, os, pathlib, runpy, sys
+pathlib.Path('slots.txt').write_text(os.environ['KIT_SUBAGENT_TREE_SLOTS'])
+pathlib.Path('launch.json').write_text(json.dumps(sys.argv))
+runpy.run_path(sys.argv[1])"#
+                .into(),
+            format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
+            fixture_path_arg("--request-log", &requests),
+            fixture_path_arg("--close-release", &release),
+            "--delete".into(),
+        ],
+        permissions: Default::default(),
+    };
+    let harnesses = AcpHarnesses::new(std::collections::BTreeMap::from([
+        ("kit".into(), kit.clone()),
+        ("generic".into(), kit),
+    ]))
+    .unwrap();
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.config.harnesses = harnesses;
+    let adapter = crate::provider::SelectableAdapter::new_with_credentials_and_effort(
+        crate::ProviderKind::OpenRouter,
+        "selected",
+        Default::default(),
+        Some(crate::ReasoningEffort::High),
+    )
+    .unwrap();
+    let discovery = Box::pin(crate::Runtime::run_discovery(
+        manager.discovery_config("parent"),
+        0,
+        "brief".into(),
+        None,
+        &adapter,
+    ));
+    let close = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. }));
+    tokio::pin!(close);
+    let (text, _) = tokio::select! {
+        result = discovery => result.unwrap(),
+        _ = &mut close => panic!("discovery waited for session/close"),
+    };
+    assert_eq!(text, "brief");
+    assert_eq!(
+        PathBuf::from(std::fs::read_to_string(root.path().join("slots.txt")).unwrap()),
+        *tree_slot_directory(&manager.tree_slots).unwrap()
+    );
+    let log = close.await;
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS - 1);
+    assert!(
+        manager
+            .list(&TurnCancellation::default())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    std::fs::write(release, "").unwrap();
+    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
+    let args: Vec<String> =
+        serde_json::from_slice(&std::fs::read(root.path().join("launch.json")).unwrap()).unwrap();
+    for pair in [
+        ["--model", "selected"],
+        ["--provider", "openrouter"],
+        ["--reasoning-effort", "high"],
+        ["--subagent-depth", "1"],
+    ] {
+        assert!(args.windows(2).any(|window| window == pair));
+    }
+    assert!(args.iter().any(|arg| arg == "--session-id"));
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg == "--resume" || arg == "--persistent")
+    );
+    assert!(
+        log.iter()
+            .any(|request| matches!(request, LoggedRequest::New { .. }))
+    );
+    assert!(
+        !std::fs::read_to_string(&requests)
+            .unwrap()
+            .contains("session/delete")
+    );
+}
+
 fn manager_with_generic_harness(root: &Path, args: Vec<String>) -> Subagents {
     let fixture = format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR"));
     let harnesses = crate::acp_child::AcpHarnesses::new(std::collections::BTreeMap::from([(
@@ -659,6 +926,7 @@ fn manager_with_generic_harness(root: &Path, args: Vec<String>) -> Subagents {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     })
@@ -920,6 +1188,8 @@ enum LoggedRequest {
         session_id: String,
         text: String,
     },
+    #[serde(rename = "session/cancel")]
+    Cancel,
     #[serde(rename = "session/close")]
     Close {
         #[serde(rename = "sessionId")]
@@ -1818,6 +2088,7 @@ async fn reusable_prompt_failure_remains_failed_idle_and_can_be_retried() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -1918,6 +2189,7 @@ async fn listing_includes_named_starting_and_idle_subagents() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -2071,6 +2343,7 @@ async fn generic_harness_without_native_fork_returns_unsupported() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });

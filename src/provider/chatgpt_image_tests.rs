@@ -92,8 +92,7 @@ async fn authenticated_continuation_replays_parallel_results_with_fallback_image
         Http::new(ContinuationHttp { requests: sender }),
     );
     let mut session = OpenAiSubscriptionSession {
-        inner: adapter
-            .start_session(SessionConfig::new("image-replay"))
+        inner: ResponsesSession::start(adapter.clone(), SessionConfig::new("image-replay"))
             .await
             .unwrap(),
         pending_hint: None,
@@ -163,10 +162,10 @@ async fn authenticated_continuation_replays_parallel_results_with_fallback_image
     for turn_id in ["continuation", "replay"] {
         // A fresh provider session proves replay does not depend on hidden
         // per-session request state or a persisted synthetic user turn.
-        session.inner = adapter
-            .start_session(SessionConfig::new("image-replay"))
-            .await
-            .unwrap();
+        session.inner =
+            ResponsesSession::start(adapter.clone(), SessionConfig::new("image-replay"))
+                .await
+                .unwrap();
         let mut request = canonical.clone();
         request.turn_id = TurnId::new(turn_id);
         collect_output(&mut session, request).await;

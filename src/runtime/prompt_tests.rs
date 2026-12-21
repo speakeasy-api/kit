@@ -21,6 +21,8 @@ struct Model {
     release: Arc<Notify>,
     turn: usize,
     answers: [&'static str; 2],
+    fail_foreground: bool,
+    follow_up: crate::modes::FollowUp,
 }
 struct Turn(VecDeque<ModelTurnEvent>);
 
@@ -36,7 +38,7 @@ impl ModelSession for Model {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
-        request: TurnRequest,
+        mut request: TurnRequest,
         _: Option<TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         self.turn += 1;
@@ -66,6 +68,16 @@ impl ModelSession for Model {
                     }
                 }
                 assert!(self.tasks.list_running().await.is_empty());
+                if self.fail_foreground {
+                    crate::ExecutionModes {
+                        persistent: true,
+                        ..Default::default()
+                    }
+                    .apply(&mut request);
+                    return Err(LoopError::Provider(
+                        "protocol error: interrupted stream".into(),
+                    ));
+                }
                 (
                     vec![Item::text(ItemKind::Assistant, self.answers[0])],
                     FinishReason::Completed,
@@ -73,6 +85,7 @@ impl ModelSession for Model {
                 )
             }
             3 => {
+                assert!(!request.transcript.iter().any(crate::modes::is_marker));
                 assert!(
                     serde_json::to_string(&request.transcript)
                         .unwrap()
@@ -100,7 +113,7 @@ impl ModelSession for Model {
                 chunk: self.answers[self.turn - 2].into(),
             }));
         }
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        let mut finished = Some(ModelTurnEvent::Finished(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason: reason,
@@ -108,6 +121,10 @@ impl ModelSession for Model {
             usage: None,
             metadata: MetadataMap::new(),
         }));
+        if self.turn == 2 {
+            self.follow_up.stamp(&mut finished);
+        }
+        events.extend(finished);
         Ok(Turn(events))
     }
 }
@@ -150,16 +167,51 @@ impl Tool for Gate {
 #[tokio::test]
 async fn last_completion_queued_during_final_turn_is_not_lost() {
     assert_eq!(
-        detached_reply(["", "resumed final answer"]).await,
+        detached_reply(
+            ["", "resumed final answer"],
+            crate::modes::FollowUp::Off,
+            false
+        )
+        .await,
         "resumed final answer"
     );
     assert_eq!(
-        detached_reply(["foreground answer", ""]).await,
+        detached_reply(
+            ["foreground answer", ""],
+            crate::modes::FollowUp::Off,
+            false
+        )
+        .await,
         "foreground answer"
     );
 }
 
-async fn detached_reply(answers: [&'static str; 2]) -> String {
+#[tokio::test]
+async fn persistent_worker_receives_queued_result_before_discovery() {
+    assert_eq!(
+        detached_reply(
+            ["waiting", "processed result"],
+            crate::modes::FollowUp::Persistent,
+            false
+        )
+        .await,
+        "processed result"
+    );
+}
+
+#[tokio::test]
+async fn persistent_headless_protocol_error_consumes_queued_result() {
+    assert_eq!(
+        detached_reply(["", "recovered"], crate::modes::FollowUp::Persistent, true).await,
+        "recovered"
+    );
+}
+
+async fn detached_reply(
+    answers: [&'static str; 2],
+    follow_up: crate::modes::FollowUp,
+    fail_foreground: bool,
+) -> String {
     let manager = AsyncTaskManager::new()
         .routing(|_: &ToolRequest| RoutingDecision::ForegroundThenDetachAfter(Duration::ZERO));
     let tasks = manager.handle();
@@ -181,6 +233,8 @@ async fn detached_reply(answers: [&'static str; 2]) -> String {
             release,
             turn: 0,
             answers,
+            fail_foreground,
+            follow_up,
         })
         .add_tool_source(tools)
         .task_manager(manager)
@@ -388,28 +442,19 @@ async fn failing_follow_up(
 }
 
 #[tokio::test]
-async fn persistent_preserves_only_completed_answers_on_verification_failure() {
+async fn persistent_failure_is_not_a_successful_completion() {
     use FinishReason::{Completed, MaxTokens};
-    assert_eq!(
-        failing_follow_up("", vec![Completed], false).await.unwrap(),
-        ""
-    );
     for responses in [
         vec![Completed],
+        vec![MaxTokens],
         vec![Completed, MaxTokens],
         vec![Completed, FinishReason::Error],
     ] {
-        assert_eq!(
-            failing_follow_up("Updated the file.", responses, false)
-                .await
-                .unwrap(),
-            "Updated the file."
-        );
+        assert!(matches!(
+            failing_follow_up("Updated the file.", responses, false).await,
+            Err(LoopError::Provider(_))
+        ));
     }
-    assert!(matches!(
-        failing_follow_up("", vec![MaxTokens], false).await,
-        Err(LoopError::Provider(_))
-    ));
     assert!(matches!(
         failing_follow_up("", vec![Completed], true).await,
         Err(LoopError::Cancelled)
@@ -449,19 +494,11 @@ impl ModelSession for TruncatingModel {
             usage: None,
             metadata: MetadataMap::new(),
         }));
-        if let Some(ModelTurnEvent::Finished(result)) = &mut event
-            && result.finish_reason == FinishReason::Completed
-        {
-            result.output_items[0]
-                .parts
-                .push(Part::ToolCall(agentkit_core::ToolCallPart::new(
-                    "end",
-                    "yield",
-                    serde_json::json!({"reason":"Done"}),
-                )));
-            result.finish_reason = FinishReason::ToolCall;
+        // Only the first inference runs with persistence on. The user
+        // disables it before the truncated response finishes.
+        if request.transcript.last().unwrap().kind == ItemKind::User {
+            self.0.apply(&mut request).stamp(&mut event);
         }
-        self.0.apply(&mut request).stamp(&mut event);
         Ok(Turn(event.into_iter().collect()))
     }
 }

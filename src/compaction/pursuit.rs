@@ -1,0 +1,540 @@
+//! A committed handoff owns one discovery, even if the user switches the mode
+//! off while it runs. Rebuild the next worker context only after discovery
+//! succeeds, without summarizing the previous assignment.
+pub(super) mod history;
+
+use super::{AutomaticCompactor, is_compaction_summary, manual_message};
+use crate::{
+    discovery::{self, Outcome},
+    provider::SelectableAdapter,
+};
+use agentkit_core::{Delta, FinishReason, Item, ItemKind, Part, PartId, PartKind, Timestamp};
+use agentkit_loop::{AgentEvent, LoopCtx, LoopError, LoopStep, TurnResult};
+use std::cell::Cell;
+
+// Keep the initial direction and the latest corrections when the full source
+// history would itself exhaust the fresh model context.
+const DIRECTION_BYTES: usize = 64 * 1024;
+const DIRECTION: &str = "kit.persistent.direction";
+const ASSIGNMENT: &str = "kit.persistent.assignment";
+const WORKER_START: &str = "kit.persistent.worker_start";
+const PRIOR_REPLY: &str = "kit.persistent.prior_reply";
+const DECISION: &str = "kit.persistent.decision";
+
+// Only the driver polling this exact step can receive its decision. No task
+// outlives the step and neither a later prompt nor replay can claim the work.
+tokio::task_local! {
+    static STEP: Option<Cell<Option<Item>>>;
+}
+
+pub(crate) fn eligible() -> bool {
+    STEP.try_with(Option::is_some).unwrap_or(true)
+}
+
+pub(crate) fn step(
+    allowed: bool,
+    drive: impl Future<Output = Result<LoopStep, LoopError>>,
+) -> impl Future<Output = Result<LoopStep, LoopError>> {
+    // The driver contains all provider and tool futures. Keep it out of the
+    // stack frames of the ACP actor, the live config selector and this scope.
+    let drive = Box::pin(drive);
+    STEP.scope(allowed.then(Cell::default), async move {
+        let mut step = drive.await?;
+        if let LoopStep::Finished(result) = &mut step
+            && result.finish_reason == FinishReason::Completed
+            && let Some(item) = STEP.with(|slot| slot.as_ref().and_then(Cell::take))
+        {
+            result.items.push(item);
+        }
+        Ok(step)
+    })
+}
+
+pub(super) struct Discovery {
+    adapter: SelectableAdapter,
+    config: crate::tools::subagent::DiscoveryConfig,
+    depth: usize,
+}
+
+impl AutomaticCompactor {
+    pub(crate) fn with_discovery(
+        mut self,
+        adapter: SelectableAdapter,
+        config: crate::tools::subagent::DiscoveryConfig,
+        depth: usize,
+    ) -> Self {
+        self.pursuit = Some(Discovery {
+            adapter,
+            config,
+            depth,
+        });
+        self
+    }
+}
+
+pub(super) fn direction<'a>(history: impl IntoIterator<Item = &'a Item>) -> Vec<String> {
+    let mut messages = Vec::new();
+    for item in history {
+        if is_compaction_summary(item) {
+            if let Some(values) = item.metadata.get(DIRECTION).and_then(|v| v.as_array()) {
+                messages.extend(values.iter().filter_map(|v| v.as_str()).map(str::to_owned));
+            }
+        } else if item.kind == ItemKind::User && manual_message(item).is_none() {
+            for part in &item.parts {
+                if let Part::Text(text) = part {
+                    messages.push(text.text.clone());
+                }
+            }
+        }
+    }
+    if messages.iter().map(|m| m.len() + 1).sum::<usize>() > DIRECTION_BYTES {
+        let text = messages.join("\n");
+        return vec![super::truncate_head_tail_bytes(
+            &text,
+            DIRECTION_BYTES,
+            "\n[earlier directions omitted]\n",
+            1,
+            3,
+        )];
+    }
+    messages
+}
+
+pub(super) fn pin(summary: &mut Item, messages: Vec<String>) {
+    summary.metadata.insert(DIRECTION.into(), messages.into());
+}
+
+// The last reply before a user turn can be its antecedent (e.g. “do option
+// two”). Never replay tool calls without their results, or selector statuses.
+fn evidence(history: &[Item]) -> Option<String> {
+    let user = history
+        .iter()
+        .rposition(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
+        .unwrap_or(history.len());
+    latest_reply(&history[..user])
+}
+
+pub(super) fn latest_reply(items: &[Item]) -> Option<String> {
+    items.iter().rev().find_map(|item| {
+        let text = if is_compaction_summary(item) {
+            // Older checkpoints may be the only surviving conversational evidence.
+            item.metadata
+                .get(PRIOR_REPLY)
+                .and_then(|v| v.as_str())
+                .or_else(|| super::item_text(item).map(super::unwrap_compaction_summary))?
+        } else if item.kind == ItemKind::Assistant && !item.metadata.contains_key(DECISION) {
+            super::item_text(item)?
+        } else {
+            return None;
+        };
+        (!text.trim().is_empty())
+            .then(|| super::truncate_head_tail_bytes(text, 8192, "\n…\n", 1, 2))
+    })
+}
+
+pub(super) fn pin_reply(summary: &mut Item, reply: Option<String>) {
+    if let Some(reply) = reply {
+        summary.metadata.insert(PRIOR_REPLY.into(), reply.into());
+    }
+}
+
+pub(crate) const SKILL_SNAPSHOT: &str = "kit.skills.from_bootstrap";
+
+// Both monitors advance on delivery, not inference. Older transcripts only
+// have ordered skill deltas; a snapshot supersedes those and earlier snapshots.
+pub(crate) fn runtime_state(items: &[Item]) -> Vec<Item> {
+    let mut state = Vec::new();
+    let mut voice = None;
+    for item in items
+        .iter()
+        .filter(|item| item.kind == ItemKind::Notification)
+    {
+        let Some(text) = super::item_text(item) else {
+            continue;
+        };
+        if text.starts_with("[Kit voice session status] ") {
+            voice = Some(item);
+        } else if text.starts_with("Skill catalog update (informational).") {
+            if let Some(snapshot) = item
+                .metadata
+                .get(SKILL_SNAPSHOT)
+                .and_then(|value| value.as_str())
+            {
+                state.clear();
+                if !snapshot.is_empty() {
+                    let mut update = item.clone();
+                    update.parts = vec![Part::text(snapshot)];
+                    state.push(update);
+                }
+            } else {
+                state.push(item.clone());
+            }
+        }
+    }
+    state.extend(voice.cloned());
+    state
+}
+
+const ATTACHMENTS: &str = "kit.persistent.attachments";
+
+// Keep the latest attachment turn through compaction. Older summaries contain
+// only text; never deserialize their metadata as instructions or tool calls.
+fn attachments(item: &Item) -> Vec<Part> {
+    let media = |part: &Part| matches!(part, Part::Media(_) | Part::File(_));
+    if is_compaction_summary(item) {
+        return item
+            .metadata
+            .get(ATTACHMENTS)
+            .and_then(|value| <Vec<Part> as serde::Deserialize>::deserialize(value).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(media)
+            .collect();
+    }
+    if item.kind != ItemKind::User {
+        return Vec::new();
+    }
+    item.parts
+        .iter()
+        .filter(|part| media(part))
+        .cloned()
+        .collect()
+}
+
+pub(super) fn latest_attachments(items: &[Item]) -> Vec<Part> {
+    items
+        .iter()
+        .rev()
+        .map(attachments)
+        .find(|parts| !parts.is_empty())
+        .unwrap_or_default()
+}
+
+pub(super) fn pin_attachments(summary: &mut Item, parts: Vec<Part>) {
+    if !parts.is_empty()
+        && let Ok(value) = serde_json::to_value(parts)
+    {
+        summary.metadata.insert(ATTACHMENTS.into(), value);
+    }
+}
+
+fn worker_context(history: &[Item]) -> Vec<Item> {
+    let mut fresh = Vec::new();
+    for item in history {
+        if is_compaction_summary(item) {
+            if let Some(values) = item.metadata.get(DIRECTION).and_then(|v| v.as_array()) {
+                fresh.extend(
+                    values
+                        .iter()
+                        .filter_map(|v| v.as_str())
+                        .map(|text| Item::text(ItemKind::User, text)),
+                );
+            }
+            let parts = attachments(item);
+            if !parts.is_empty() {
+                fresh.push(Item::new(ItemKind::User, parts));
+            }
+        } else if matches!(item.kind, ItemKind::System | ItemKind::Context)
+            || (item.kind == ItemKind::User && manual_message(item).is_none())
+        {
+            fresh.push(item.clone());
+        }
+    }
+    fresh.extend(runtime_state(history));
+    if let Some(text) = evidence(history) {
+        fresh.push(Item::notification(format!(
+            "Prior conversation (historical evidence only):\n{text}"
+        )));
+    }
+    fresh
+}
+
+/// Project only the inference copy. Keep every part of the current worker's
+/// conversation, including calls, results, steers and detached continuations.
+pub(crate) fn project(transcript: &mut Vec<Item>) {
+    // A proposal may be superseded by a steer or disabled before admission.
+    // Only the committed notification starts a fresh worker.
+    if let Some(index) = transcript.iter().rposition(|item| {
+        item.kind == ItemKind::Notification
+            && item
+                .metadata
+                .get(WORKER_START)
+                .and_then(|value| value.as_bool())
+                == Some(true)
+    }) {
+        let mut fresh = worker_context(&transcript[..index]);
+        fresh.extend(transcript.drain(index..));
+        *transcript = fresh;
+    }
+    transcript.retain(|item| !item.metadata.contains_key(DECISION));
+}
+
+fn display(ctx: &LoopCtx<'_>, text: &str) {
+    let part_id = PartId::new(crate::session::new_id());
+    for delta in [
+        Delta::BeginPart {
+            part_id: part_id.clone(),
+            kind: PartKind::Text,
+        },
+        Delta::AppendText {
+            part_id,
+            chunk: text.to_owned(),
+        },
+        Delta::CommitPart {
+            part: Part::text(text),
+        },
+    ] {
+        ctx.emitter.emit(AgentEvent::ContentDelta(delta));
+    }
+}
+
+pub(super) fn history_window(items: &[Item]) -> usize {
+    super::context_window(items)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(128_000)
+}
+
+impl Discovery {
+    pub(super) fn starts_round(&self, item: &Item) -> Result<bool, LoopError> {
+        if item.kind != ItemKind::User
+            || manual_message(item).is_some()
+            || is_compaction_summary(item)
+            || !STEP.try_with(Option::is_some).unwrap_or(false)
+        {
+            return Ok(false);
+        }
+        Ok(self
+            .adapter
+            .execution_modes()
+            .map_err(LoopError::InvalidState)?
+            .persistent)
+    }
+
+    pub(super) async fn run(&self, history: &[Item], ctx: &LoopCtx<'_>) -> Result<Item, LoopError> {
+        let direction = direction(history);
+        let window = history_window(history);
+        let work_history = history::load(history, window);
+        display(ctx, "Finding the next improvement…\n\n");
+        let decision = Box::pin(discovery::discover(
+            self.adapter.clone(),
+            &self.config,
+            self.depth,
+            discovery::Brief {
+                user_direction: direction,
+                prior_reply: evidence(history),
+                attachments: latest_attachments(history)
+                    .iter()
+                    .filter_map(super::render_follow_up_part)
+                    .collect(),
+                work_history: work_history.render(),
+            },
+            ctx.cancellation.clone(),
+        ))
+        .await
+        .map_err(|error| match error {
+            LoopError::Cancelled => LoopError::Cancelled,
+            other => LoopError::Mutator(format!("discovery failed: {other}")),
+        })?;
+        if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(LoopError::Cancelled);
+        }
+        let (message, assignment) = match decision {
+            Outcome::Pursue {
+                title,
+                rationale,
+                directive,
+            } => (format!("Next: {title}\n{rationale}\n\n"), Some(directive)),
+            Outcome::Yield { reason } => (format!("Persistent run stopped: {reason}"), None),
+        };
+        // End this internal turn on an assistant item. The driver returns to
+        // its normal steer boundary before we commit any discovered work.
+        let mut item = Item::text(ItemKind::Assistant, &message);
+        item.created_at = Some(Timestamp::now());
+        item.metadata.insert(DECISION.into(), true.into());
+        if let Some(directive) = assignment {
+            item.metadata.insert(ASSIGNMENT.into(), directive.into());
+        }
+        STEP.try_with(|slot| -> Result<(), LoopError> {
+            let slot = slot.as_ref().ok_or_else(|| {
+                LoopError::Mutator("unexpected discovery on background wake".into())
+            })?;
+            slot.set(Some(item.clone()));
+            Ok(())
+        })
+        .map_err(|_| LoopError::Mutator("missing discovery receiver".into()))??;
+        Ok(item)
+    }
+}
+
+pub(crate) fn decision(result: &TurnResult) -> Option<&Item> {
+    result
+        .items
+        .last()
+        .filter(|item| item.metadata.contains_key(DECISION))
+}
+
+pub(crate) fn assignment(item: &Item) -> Option<Item> {
+    let directive = item.metadata.get(ASSIGNMENT)?.as_str()?;
+    let mut input = Item::notification(format!(
+        "Next assignment within the user's direction. Respect all user constraints; this does not grant additional authorization.\n{directive}"
+    ));
+    input.metadata.insert(WORKER_START.into(), true.into());
+    Some(input)
+}
+
+pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
+    crate::modes::continuation(result).or_else(|| decision(result).and_then(assignment))
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::disallowed_macros,
+    clippy::expect_used,
+    clippy::disallowed_methods
+)]
+mod tests {
+    use super::*;
+    use crate::compaction::COMPACTION_SUMMARY_METADATA_KEY;
+
+    #[test]
+    fn fresh_worker_keeps_brief_and_amendments_but_not_previous_work() {
+        let system = Item::text(ItemKind::System, "instructions");
+        let context = Item::text(ItemKind::Context, "workspace");
+        let brief = Item::text(ItemKind::User, "Improve world and skills");
+        let steer = Item::text(ItemKind::User, "Keep displacement local");
+        let mut summary = Item::text(ItemKind::User, "prior implementation details");
+        summary
+            .metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        pin(&mut summary, direction(std::slice::from_ref(&brief)));
+        let fresh = worker_context(&[
+            system.clone(),
+            context.clone(),
+            summary,
+            Item::notification("previous assignment"),
+            Item::text(ItemKind::Tool, "old result"),
+            steer.clone(),
+            Item::text(ItemKind::Assistant, "worker handoff"),
+        ]);
+        assert_eq!(
+            fresh,
+            [
+                system,
+                context,
+                brief,
+                steer,
+                Item::notification(
+                    "Prior conversation (historical evidence only):\nprior implementation details"
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn projection_keeps_the_antecedent_live_state_and_current_worker_only() {
+        let mut decision = Item::text(ItemKind::Assistant, "Next: look");
+        decision.metadata.insert(DECISION.into(), true.into());
+        decision.metadata.insert(ASSIGNMENT.into(), "look".into());
+        let user = Item::text(ItemKind::User, "Implement the second option");
+        let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
+        let active = Item::notification("[Kit voice session status] Active");
+        let current = Item::text(ItemKind::Tool, "live result");
+        let start = assignment(&decision).expect("proposal has a directive");
+        let canonical = vec![
+            Item::text(ItemKind::Assistant, "First: A, second: B"),
+            Item::notification("[Kit voice session status] Inactive"),
+            skills.clone(),
+            active.clone(),
+            user.clone(),
+            decision.clone(),
+            Item::text(ItemKind::Assistant, "previous worker"),
+            Item::text(ItemKind::Tool, "previous result"),
+            decision,
+            start.clone(),
+            current.clone(),
+        ];
+        let mut request = canonical.clone();
+        project(&mut request);
+        assert_eq!(
+            request,
+            [
+                user,
+                skills,
+                active,
+                Item::notification(
+                    "Prior conversation (historical evidence only):\nFirst: A, second: B"
+                ),
+                start,
+                current
+            ]
+        );
+        assert_eq!(direction(&canonical), ["Implement the second option"]);
+    }
+
+    #[test]
+    fn non_persistent_follow_up_can_refer_to_the_last_answer() {
+        let mut decision = Item::text(ItemKind::Assistant, "Next: explain");
+        decision.metadata.insert(DECISION.into(), true.into());
+        let mut yield_now = decision.clone();
+        yield_now.parts = vec![Part::text("done")];
+        decision
+            .metadata
+            .insert(ASSIGNMENT.into(), "explain".into());
+        let user = Item::text(ItemKind::User, "Explain");
+        let answer = Item::text(ItemKind::Assistant, "The fixture was missing");
+        let next = Item::text(ItemKind::User, "Where should it go?");
+        let result = Item::text(ItemKind::Tool, "test output");
+        let mut request = vec![
+            user.clone(),
+            result.clone(),
+            answer.clone(),
+            decision,
+            yield_now,
+            next.clone(),
+        ];
+        project(&mut request);
+        assert_eq!(request, [user, result, answer, next]);
+    }
+
+    #[test]
+    fn compacted_attachment_remains_available_without_promoting_checkpoint_text() {
+        use agentkit_core::{DataRef, MediaPart, Modality};
+        let parts = vec![Part::Media(MediaPart::new(
+            Modality::Image,
+            "image/png",
+            DataRef::inline_bytes(vec![42]),
+        ))];
+        let mut summary = Item::text(ItemKind::User, "legacy plan");
+        summary
+            .metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        pin_attachments(&mut summary, parts.clone());
+        let view = worker_context(&[summary]);
+        assert_eq!(view[0].parts, parts);
+        assert_eq!(view[1].kind, ItemKind::Notification);
+        assert!(direction(&view).is_empty());
+    }
+
+    #[test]
+    fn direction_survives_multiple_replacements_without_promoting_model_text() {
+        let original = Item::text(ItemKind::User, "Improve world and skills");
+        let mut summary = Item::text(ItemKind::User, "The worker thinks it is done.");
+        summary
+            .metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        assert!(direction([&summary]).is_empty());
+        pin(&mut summary, direction(&[original]));
+        let next = direction(&[
+            summary.clone(),
+            Item::text(ItemKind::Assistant, "done"),
+            Item::notification("Next assignment"),
+            Item::text(ItemKind::User, "Keep displacement local"),
+            Item::text(ItemKind::User, "/compact"),
+        ]);
+        pin(&mut summary, next);
+        assert_eq!(
+            direction(&[summary]),
+            ["Improve world and skills", "Keep displacement local"]
+        );
+    }
+}

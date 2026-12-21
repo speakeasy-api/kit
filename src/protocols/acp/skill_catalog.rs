@@ -164,14 +164,17 @@ struct FingerprintFrontmatter<'a> {
 }
 
 pub(super) struct SkillCatalogMonitor {
+    bootstrap: Catalog,
     baseline: Catalog,
     mcp: Option<crate::tools::mcp::McpRuntime>,
 }
 
 impl SkillCatalogMonitor {
     pub(super) fn new(skills: &[Skill]) -> serde_json::Result<Self> {
+        let baseline = catalog(skills)?;
         Ok(Self {
-            baseline: catalog(skills)?,
+            bootstrap: baseline.clone(),
+            baseline,
             mcp: None,
         })
     }
@@ -182,6 +185,7 @@ impl SkillCatalogMonitor {
                 .into_iter()
                 .map(|remote| (remote.selector(), remote.skill.fingerprint)),
         );
+        self.bootstrap.clone_from(&self.baseline);
         self.mcp = Some(mcp);
         self
     }
@@ -210,8 +214,17 @@ impl SkillCatalogMonitor {
                     descriptions.insert(remote.selector(), mcp_description(&remote));
                 }
             }
-            if let Some(notification) = notification(&self.baseline, &current, &descriptions) {
-                user_items.insert(0, Item::notification(notification));
+            if let Some(delta) = notification(&self.baseline, &current, &descriptions) {
+                // A fresh worker sees the bootstrap catalog, not the sequence
+                // of prior deltas. Store one bounded update relative to it.
+                let snapshot =
+                    notification(&self.bootstrap, &current, &descriptions).unwrap_or_default();
+                let mut item = Item::notification(delta);
+                item.metadata.insert(
+                    crate::compaction::pursuit::SKILL_SNAPSHOT.into(),
+                    snapshot.into(),
+                );
+                user_items.insert(0, item);
             }
         }
         submit(user_items).map_err(SubmitError::Submit)?;
@@ -934,6 +947,32 @@ mod tests {
                 },
             )
             .unwrap();
+    }
+
+    #[test]
+    fn fresh_worker_sees_one_cumulative_catalog_update_until_bootstrap_is_restored() {
+        let mut monitor = SkillCatalogMonitor::new(&[]).unwrap();
+        let mut items = Vec::new();
+        let skills = [skill("first", "a"), skill("second", "b")];
+        for current in [&skills[..1], &skills[..]] {
+            monitor
+                .submit(current, vec![], |batch| {
+                    items.extend(batch);
+                    Ok::<_, ()>(())
+                })
+                .unwrap();
+        }
+        let state = crate::compaction::pursuit::runtime_state(&items);
+        assert_eq!(state.len(), 1);
+        let message = notification_text(&state).unwrap();
+        assert!(message.contains("first") && message.contains("second"));
+        monitor
+            .submit(&[], vec![], |batch| {
+                items.extend(batch);
+                Ok::<_, ()>(())
+            })
+            .unwrap();
+        assert!(crate::compaction::pursuit::runtime_state(&items).is_empty());
     }
 
     #[test]

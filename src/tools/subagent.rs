@@ -45,6 +45,9 @@ pub(crate) struct Permit {
 struct Reservation {
     _local: OwnedSemaphorePermit,
     _slot: std::fs::File,
+    // Drop last: a discovery retry needs both the local permit and the tree
+    // slot back, even when a failed close hands ownership to the exit watcher.
+    _release: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Debug, Default)]
@@ -213,6 +216,14 @@ use crate::{
     events::{self, GenerationOutcome, SubagentStatus},
     session,
 };
+
+/// Discovery shares the owning tree's budget, never its lifecycle registry.
+#[derive(Clone)]
+pub(crate) struct DiscoveryConfig {
+    pub(crate) child: ChildConfig,
+    tree_slots: TreeSlots,
+    capacity: Arc<Semaphore>,
+}
 
 #[derive(Clone)]
 pub struct Subagents {
@@ -416,6 +427,8 @@ fn turn_output(
 
 #[derive(Default)]
 struct CreateOptions {
+    /// Runtime discovery owns its brief and cache lineage, without inheriting a transcript.
+    discovery: Option<Permit>,
     name: Option<String>,
     harness: Option<String>,
     model: Option<String>,
@@ -543,6 +556,66 @@ impl Subagents {
         Ok(root)
     }
 
+    pub(crate) fn discovery_config(&self, owner_session: &str) -> DiscoveryConfig {
+        DiscoveryConfig {
+            child: ChildConfig {
+                inspection_only: true,
+                prompt_cache_key: Some(format!("discovery-{owner_session}")),
+                ..self.child_config()
+            },
+            tree_slots: self.tree_slots.clone(),
+            capacity: self.capacity.clone(),
+        }
+    }
+
+    pub(crate) async fn run_discovery(
+        config: DiscoveryConfig,
+        prompt: String,
+        depth: usize,
+        cancellation: TurnCancellation,
+    ) -> Result<(String, oneshot::Receiver<()>), ChildError> {
+        if cancellation.is_cancelled() {
+            return Err(ChildError::Cancelled);
+        }
+        // A private manager lets us retire even a failed first turn without
+        // closing the parent's other children or deleting the child transcript.
+        let manager = Self {
+            tree_slots: config.tree_slots,
+            capacity: config.capacity,
+            ..Self::new(config.child)
+        };
+        let (release, released) = oneshot::channel();
+        let permit = manager.acquire_permit_with_release(Some(release))?;
+        let result = manager
+            .create(
+                ChildPrompt::Text(prompt),
+                CreateOptions {
+                    discovery: Some(permit),
+                    name: Some("Discovery".into()),
+                    harness: Some(crate::acp_child::BUILTIN_HARNESS.into()),
+                    ..Default::default()
+                },
+                depth,
+                cancellation.clone(),
+                None,
+            )
+            .await;
+        // The turn is settled. Retire the private child off the critical path;
+        // shutdown owns its process and permit even if session/close stalls.
+        tokio::spawn(async move {
+            if let Err(error) = manager.shutdown().await {
+                tracing::warn!(%error, "discovery subagent cleanup failed");
+            }
+        });
+        if cancellation.is_cancelled() {
+            return Err(ChildError::Cancelled);
+        }
+        match result?.output {
+            Value::String(text) => Ok((text, released)),
+            _ => Err(ChildError::Failed("expected discovery text".into())),
+        }
+    }
+
     async fn create(
         &self,
         prompt: ChildPrompt,
@@ -551,9 +624,9 @@ impl Subagents {
         cancellation: TurnCancellation,
         contract: Option<&OutputContract>,
     ) -> Result<SubagentValue, ChildError> {
-        let permit = self.reserve()?;
         let id = session::new_id();
         let CreateOptions {
+            discovery,
             name,
             harness,
             model,
@@ -561,9 +634,12 @@ impl Subagents {
             inherit,
             parent_event,
         } = options;
+        let (permit, discovery) = match discovery {
+            Some(permit) => (permit, true),
+            None => (self.reserve()?, false),
+        };
         let root = self.resolve_root(cwd)?;
-        let cache_key = inherit
-            .is_some()
+        let cache_key = (discovery || inherit.is_some())
             .then(|| self.config.prompt_cache_key.clone())
             .flatten();
         let harness = if inherit.is_some() {
@@ -611,7 +687,7 @@ impl Subagents {
                 cache_key: cache_key.clone(),
             },
         )?;
-        let prompt = match (kit, inherit.is_some()) {
+        let prompt = match (kit && !discovery, inherit.is_some()) {
             (false, _) => prompt,
             (true, false) => framed(prompt, DELEGATION_FRAME),
             (true, true) => framed(prompt, INHERITED_FRAME),
@@ -705,6 +781,11 @@ impl Subagents {
         {
             Ok(output) => output,
             Err(error) => return Err(self.retain_failed_turn(&id, &state, &child, error).await),
+        };
+        let output = if discovery {
+            output.terminal_message()
+        } else {
+            output
         };
         let (output, updates) = turn_output(output, contract);
         let mut locked = state.lock().await;
@@ -1676,6 +1757,13 @@ impl Subagents {
     }
 
     fn acquire_permit(&self) -> Result<Permit, ChildError> {
+        self.acquire_permit_with_release(None)
+    }
+
+    fn acquire_permit_with_release(
+        &self,
+        release: Option<oneshot::Sender<()>>,
+    ) -> Result<Permit, ChildError> {
         let local = Arc::clone(&self.capacity)
             .try_acquire_owned()
             .map_err(|_| {
@@ -1687,6 +1775,7 @@ impl Subagents {
             reservation: Arc::new(Reservation {
                 _local: local,
                 _slot: tree_slot(tree_slot_directory(&self.tree_slots)?)?,
+                _release: release,
             }),
         })
     }
@@ -2652,6 +2741,7 @@ impl Tool for SubagentTool {
                 .create(
                     input.prompt,
                     CreateOptions {
+                        discovery: None,
                         name: input.name,
                         harness: input.harness,
                         model: input.model,
@@ -2727,6 +2817,7 @@ impl Tool for ForkTool {
                     .create(
                         input.prompt,
                         CreateOptions {
+                            discovery: None,
                             name: input.name,
                             harness: None,
                             model: None,
@@ -2788,6 +2879,7 @@ mod steer_tests {
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         });

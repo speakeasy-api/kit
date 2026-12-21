@@ -12,6 +12,7 @@
 use super::*;
 use crate::provider::adapter::{KitTurn, ReasoningEffort};
 use agentkit_core::{Delta, Item, SessionId, TurnId};
+use agentkit_loop::{ProviderFailureReason as Failure, ProviderRetryEvent as Retry};
 use serde_json::json;
 use std::{
     io::{Read, Write},
@@ -58,6 +59,14 @@ async fn session(endpoint: &str) -> OpenAiSubscriptionSession {
 }
 
 async fn session_with_retries(endpoint: &str, max_retries: usize) -> OpenAiSubscriptionSession {
+    configured_session(endpoint, max_retries, SessionConfig::new("session")).await
+}
+
+async fn configured_session(
+    endpoint: &str,
+    max_retries: usize,
+    session: SessionConfig,
+) -> OpenAiSubscriptionSession {
     // Exercise Kit's real transport selection and request policy; override only
     // the destination, dummy authentication, and bounded test timeouts.
     let authentication = Authentication::bearer("loopback-only");
@@ -84,10 +93,7 @@ async fn session_with_retries(endpoint: &str, max_retries: usize) -> OpenAiSubsc
     );
     let adapter = OpenAIResponsesAdapter::new(config).unwrap();
     OpenAiSubscriptionSession {
-        inner: adapter
-            .start_session(SessionConfig::new("session"))
-            .await
-            .unwrap(),
+        inner: ResponsesSession::start(adapter, session).await.unwrap(),
         pending_hint: None,
         context_window: super::tests::context_window(Some(200_000)),
         authentication_binding,
@@ -170,7 +176,7 @@ fn response(id: &str, text: &str) -> Vec<Value> {
 
 // Streamed done items are authoritative even when the completion envelope has
 // an empty output array, as in the released provider's real WebSocket fixtures.
-fn tool_success(socket: &mut Socket, id: &str) {
+fn tool_events(id: &str) -> Vec<Value> {
     let mut events = response(id, "first answer");
     let terminal = events.pop().unwrap();
     events.extend([
@@ -186,7 +192,11 @@ fn tool_success(socket: &mut Socket, id: &str) {
         json!({"type":"response.output_item.done","output_index":2,"item":{"id":"call-item","type":"function_call","status":"completed","call_id":"call-1","name":"lookup","arguments":"{ \"q\" : 1 }"}}),
         terminal,
     ]);
-    for event in events {
+    events
+}
+
+fn tool_success(socket: &mut Socket, id: &str) {
+    for event in tool_events(id) {
         socket
             .send(Message::Text(event.to_string().into()))
             .unwrap();
@@ -472,6 +482,358 @@ async fn subscription_auto_reuses_websocket_with_authoritative_finished_output_a
     let mut third = begin_request(&mut session, request).await;
     finished(&mut third, "third", "second answer").await;
     peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_only_with_consent() {
+    for (partial, replace, succeeds) in [
+        (false, false, true),
+        (true, true, true),
+        (true, false, false),
+        (false, false, false),
+    ] {
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = tungstenite::accept(accept(&listener)).unwrap();
+            receive(&mut first, false);
+            if partial {
+                let mut events = tool_events("broken");
+                events.pop();
+                for event in events {
+                    first.send(Message::Text(event.to_string().into())).unwrap();
+                }
+            }
+            first.send(Message::Text("invalid-json".into())).unwrap();
+            if !partial || replace {
+                let mut fresh = tungstenite::accept(accept(&listener)).unwrap();
+                receive(&mut fresh, false);
+                if succeeds {
+                    success(&mut fresh, "fresh", "fresh answer");
+                } else {
+                    fresh.send(Message::Text("invalid-json".into())).unwrap();
+                }
+            }
+        });
+        let mut config = SessionConfig::new("session");
+        if replace {
+            config = config.with_response_attempt_supersession();
+        }
+        let mut session = configured_session(&endpoint, 0, config).await;
+        let (tx, events) = std::sync::mpsc::channel();
+        session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
+        let mut turn = begin(&mut session, false).await;
+        if partial || !succeeds {
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    match turn.next_event(None).await {
+                        Ok(Some(ModelTurnEvent::Delta(_) | ModelTurnEvent::ToolCall(_)))
+                            if partial =>
+                        {
+                            continue;
+                        }
+                        Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded)) if replace => break,
+                        Err(LoopError::ProviderFailure(failure)) if !succeeds => {
+                            assert_eq!(
+                                failure.reason,
+                                agentkit_loop::ProviderFailureReason::Protocol
+                            );
+                            assert_eq!(failure.accounting.attempts, if partial { 1 } else { 2 });
+                            break;
+                        }
+                        other => panic!("unexpected stream outcome: {other:?}"),
+                    }
+                }
+            })
+            .await
+            .unwrap();
+        }
+        if succeeds {
+            finished(&mut turn, "fresh", "fresh answer").await;
+        }
+        let delay = if !partial || replace {
+            let Retry::Scheduled(progress) = events.try_recv().unwrap() else {
+                panic!("expected schedule")
+            };
+            assert_eq!(progress.accounting.attempts, 1);
+            progress.next_delay
+        } else {
+            Duration::ZERO
+        };
+        let accounting = match events.try_recv().unwrap() {
+            Retry::Succeeded { accounting, .. } if succeeds => accounting,
+            Retry::Stopped(failure) if !succeeds => failure.accounting,
+            other => panic!("unexpected observation: {other:?}"),
+        };
+        assert_eq!(accounting.attempts, if partial && !replace { 1 } else { 2 });
+        assert_eq!(accounting.completed_backoff, delay);
+        assert!(events.try_recv().is_err());
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn subscription_cancellation_during_protocol_backoff_stops_replay() {
+    let (endpoint, peer) = server(|listener| {
+        let mut socket = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut socket, false);
+        socket.send(Message::Text("invalid-json".into())).unwrap();
+    });
+    let mut session = session(&endpoint).await;
+    let controller = agentkit_core::CancellationController::new();
+    let cancellation = controller.handle().checkpoint();
+    let (tx, events) = std::sync::mpsc::channel();
+    session.set_retry_observer(Some(Arc::new(move |event| {
+        tx.send(event).unwrap();
+        if matches!(event, agentkit_loop::ProviderRetryEvent::Scheduled(_)) {
+            controller.interrupt();
+        }
+    })));
+    let mut turn = begin(&mut session, false).await;
+    assert!(matches!(
+        turn.next_event(Some(cancellation)).await,
+        Err(LoopError::Cancelled)
+    ));
+    assert!(matches!(events.try_recv(), Ok(Retry::Scheduled(_))));
+    let Retry::Stopped(failure) = events.try_recv().unwrap() else {
+        panic!("expected cancellation")
+    };
+    assert_eq!(failure.reason, Failure::Cancelled);
+    assert_eq!(failure.accounting.attempts, 1);
+    assert_eq!(failure.accounting.completed_backoff, Duration::ZERO);
+    assert!(events.try_recv().is_err());
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+#[allow(clippy::result_large_err)] // tungstenite's handshake callback error type.
+async fn subscription_protocol_replay_preserves_routing_and_tool_continuation() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = tungstenite::accept_hdr(
+            accept(&listener),
+            |_: &tungstenite::handshake::server::Request,
+             mut response: tungstenite::handshake::server::Response| {
+                response
+                    .headers_mut()
+                    .insert("x-codex-turn-state", "route-1".parse().unwrap());
+                Ok(response)
+            },
+        )
+        .unwrap();
+        receive(&mut first, false);
+        first.send(Message::Text("invalid-json".into())).unwrap();
+        let mut recovered = tungstenite::accept(accept(&listener)).unwrap();
+        let wire = receive_wire(&mut recovered);
+        assert_eq!(wire["client_metadata"]["x-codex-turn-state"], "route-1");
+        tool_success(&mut recovered, "fresh");
+        let wire = receive_wire(&mut recovered);
+        assert_eq!(wire["previous_response_id"], "fresh");
+        assert_eq!(wire["input"][0]["output"], "found");
+        success(&mut recovered, "continued", "second answer");
+    });
+    let mut session = session(&endpoint).await;
+    let mut request = request(false);
+    let mut turn = begin_request(&mut session, request.clone()).await;
+    request
+        .transcript
+        .extend(finished(&mut turn, "fresh", "first answer").await);
+    append_tool_result(&mut request);
+    let mut next = begin_request(&mut session, request).await;
+    finished(&mut next, "continued", "second answer").await;
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_protocol_supersession_precedes_reopen_and_releases_on_cancel() {
+    let (endpoint, peer) = server(|listener| {
+        let mut first = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut first, false);
+        let mut events = tool_events("broken");
+        events.pop();
+        for event in events {
+            first.send(Message::Text(event.to_string().into())).unwrap();
+        }
+        first.send(Message::Text("invalid-json".into())).unwrap();
+        let mut next = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut next, true);
+        success(&mut next, "next", "second answer");
+    });
+    let mut session = configured_session(
+        &endpoint,
+        0,
+        SessionConfig::new("session").with_response_attempt_supersession(),
+    )
+    .await;
+    let mut turn = begin(&mut session, false).await;
+    while !matches!(
+        turn.next_event(None).await.unwrap().unwrap(),
+        ModelTurnEvent::ResponseAttemptSuperseded
+    ) {}
+    assert!(session.begin_turn(request(true), None).await.is_err());
+    turn.on_cancelled();
+    let mut next = begin(&mut session, true).await;
+    finished(&mut next, "next", "second answer").await;
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_protocol_observer_unwind_releases_session() {
+    use futures_util::FutureExt as _;
+    let (endpoint, peer) = server(|listener| {
+        let mut first = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut first, false);
+        first.send(Message::Text("invalid-json".into())).unwrap();
+        let mut next = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut next, true);
+        success(&mut next, "next", "second answer");
+    });
+    let mut session = session(&endpoint).await;
+    session.set_retry_observer(Some(Arc::new(|event| {
+        if matches!(event, Retry::Scheduled(_)) {
+            panic!("observer stopped")
+        }
+    })));
+    let mut turn = begin(&mut session, false).await;
+    let result = std::panic::AssertUnwindSafe(async move { turn.next_event(None).await })
+        .catch_unwind()
+        .await;
+    assert!(result.is_err());
+    session.set_retry_observer(None);
+    let mut next = begin(&mut session, true).await;
+    finished(&mut next, "next", "second answer").await;
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_protocol_replay_respects_original_budget() {
+    let (endpoint, peer) = server(|listener| {
+        let mut socket = tungstenite::accept(accept(&listener)).unwrap();
+        receive(&mut socket, false);
+        socket.send(Message::Text("invalid-json".into())).unwrap();
+    });
+    let mut session = session(&endpoint).await;
+    session.inner.budget = Duration::ZERO;
+    let mut turn = begin(&mut session, false).await;
+    assert!(
+        matches!(turn.next_event(None).await, Err(LoopError::ProviderFailure(failure)) if failure.reason == Failure::RetryBudget && failure.accounting.attempts == 1)
+    );
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_dropped_protocol_reopen_keeps_the_send_and_backoff() {
+    for cancel in [false, true] {
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = tungstenite::accept(accept(&listener)).unwrap();
+            receive(&mut first, false);
+            first.send(Message::Text("invalid-json".into())).unwrap();
+            let socket = accept(&listener);
+            // The replacement upgrade request is already on the wire, but
+            // begin_turn cannot finish until we permit the handshake.
+            assert_eq!(socket.peek(&mut [0]).unwrap(), 1);
+            started.send(()).unwrap();
+            released.recv_timeout(WAIT).unwrap();
+            if !cancel {
+                let mut replacement = tungstenite::accept(socket).unwrap();
+                receive(&mut replacement, false);
+                success(&mut replacement, "recovered", "fresh answer");
+            }
+        });
+        let mut session = session(&endpoint).await;
+        let (tx, events) = std::sync::mpsc::channel();
+        session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
+        let mut turn = begin(&mut session, false).await;
+        tokio::select! {
+            result = turn.next_event(None) => panic!("unexpected completion: {result:?}"),
+            result = pending => result.unwrap(),
+        }
+        let Retry::Scheduled(progress) = events.try_recv().unwrap() else {
+            panic!("expected schedule")
+        };
+        if cancel {
+            turn.on_cancelled();
+            release.send(()).unwrap();
+        } else {
+            release.send(()).unwrap();
+            finished(&mut turn, "recovered", "fresh answer").await;
+        }
+        let accounting = match events.try_recv().unwrap() {
+            Retry::Stopped(failure) if cancel && failure.reason == Failure::Cancelled => {
+                failure.accounting
+            }
+            Retry::Succeeded { accounting, .. } if !cancel => accounting,
+            event => panic!("unexpected terminal observation: {event:?}"),
+        };
+        assert_eq!(accounting.attempts, 2);
+        assert_eq!(accounting.completed_backoff, progress.next_delay);
+        assert!(events.try_recv().is_err());
+        peer.join().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn subscription_protocol_deadline_wins_ready_handshake_and_stream() {
+    for streaming in [false, true] {
+        let (started, pending) = tokio::sync::oneshot::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        let (ready, readable) = tokio::sync::oneshot::channel();
+        let (endpoint, peer) = server(move |listener| {
+            let mut first = tungstenite::accept(accept(&listener)).unwrap();
+            receive(&mut first, false);
+            first.send(Message::Text("invalid-json".into())).unwrap();
+            let socket = accept(&listener);
+            if streaming {
+                let mut replacement = tungstenite::accept(socket).unwrap();
+                receive(&mut replacement, false);
+                started.send(()).unwrap();
+                released.recv_timeout(WAIT).unwrap();
+                success(&mut replacement, "late", "too late");
+                ready.send(()).unwrap();
+            } else {
+                assert_eq!(socket.peek(&mut [0]).unwrap(), 1);
+                started.send(()).unwrap();
+                released.recv_timeout(WAIT).unwrap();
+                let mut replacement = tungstenite::accept(socket).unwrap();
+                ready.send(()).unwrap();
+                assert!(
+                    matches!(replacement.read(), Err(_) | Ok(Message::Close(_))),
+                    "sent response.create after expiry"
+                );
+            }
+        });
+        let mut session = session(&endpoint).await;
+        let budget = session.inner.budget;
+        let (tx, events) = std::sync::mpsc::channel();
+        session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
+        let mut turn = begin(&mut session, false).await;
+        // Suspend the same next_event future and make the peer's response
+        // readable before resuming it with an expired logical deadline.
+        let mut next = turn.next_event(None);
+        tokio::select! {
+            result = &mut next => panic!("unexpected completion: {result:?}"),
+            result = pending => result.unwrap(),
+        }
+        release.send(()).unwrap();
+        readable.await.unwrap();
+        tokio::time::pause();
+        tokio::time::advance(budget).await;
+        let result = next.await;
+        tokio::time::resume();
+        let Err(LoopError::ProviderFailure(failure)) = result else {
+            panic!("expected budget failure")
+        };
+        assert_eq!(failure.reason, Failure::RetryBudget);
+        assert_eq!(failure.accounting.attempts, 2);
+        let Retry::Scheduled(progress) = events.try_recv().unwrap() else {
+            panic!("expected schedule")
+        };
+        assert_eq!(failure.accounting.completed_backoff, progress.next_delay);
+        assert!(matches!(events.try_recv(), Ok(Retry::Stopped(stopped)) if stopped == *failure));
+        assert!(events.try_recv().is_err());
+        tokio::task::spawn_blocking(move || peer.join().unwrap())
+            .await
+            .unwrap();
+    }
 }
 
 #[tokio::test]
