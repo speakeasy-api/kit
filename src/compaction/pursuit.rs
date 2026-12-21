@@ -18,6 +18,7 @@ const DIRECTION_BYTES: usize = 64 * 1024;
 const DIRECTION: &str = "kit.persistent.direction";
 const ASSIGNMENT: &str = "kit.persistent.assignment";
 const WORKER_START: &str = "kit.persistent.worker_start";
+const UNFINISHED_WORKER: &str = "kit.persistent.unfinished_worker";
 const PRIOR_REPLY: &str = "kit.persistent.prior_reply";
 const DECISION: &str = "kit.persistent.decision";
 
@@ -249,19 +250,72 @@ fn worker_context(history: &[Item]) -> Vec<Item> {
     fresh
 }
 
+fn worker_start(history: &[Item], index: usize) -> bool {
+    let item = &history[index];
+    if item.kind != ItemKind::Notification {
+        return false;
+    }
+    if let Some(marker) = item.metadata.get(WORKER_START) {
+        return marker.as_bool() == Some(true);
+    }
+    // Before explicit start markers, only the exact notification following
+    // the proposal proves that the driver committed its assignment.
+    history[..index]
+        .last()
+        .filter(|prior| prior.metadata.contains_key(DECISION))
+        .and_then(assignment)
+        .is_some_and(|expected| expected.parts == item.parts)
+}
+
+/// A new driver has no in-memory Assignment after a restart. Only a committed
+/// worker can be resumed; a discovery proposal or yield is not a worker reply.
+pub(super) fn unfinished_worker(history: &[Item]) -> bool {
+    let mut saw_reply = false;
+    for (index, item) in history.iter().enumerate().rev() {
+        if worker_start(history, index) {
+            return true;
+        }
+        if is_compaction_summary(item) {
+            return item
+                .metadata
+                .get(UNFINISHED_WORKER)
+                .and_then(|v| v.as_bool())
+                == Some(true);
+        }
+        if item.metadata.contains_key(DECISION) || crate::modes::pending_handoff(item).is_some() {
+            return false;
+        }
+        if item.kind == ItemKind::Assistant && !saw_reply {
+            if item.finish_reason == Some(FinishReason::Completed)
+                && !crate::transcript::is_interrupted_assistant(item)
+            {
+                return false;
+            }
+            // An earlier assistant response may have completed before a
+            // detached result restarted this worker.
+            saw_reply = true;
+        }
+    }
+    false
+}
+
+pub(super) fn pin_unfinished_worker(summary: &mut Item, unfinished: bool) {
+    if unfinished {
+        summary
+            .metadata
+            .insert(UNFINISHED_WORKER.into(), true.into());
+    }
+}
+
 /// Project only the inference copy. Keep every part of the current worker's
 /// conversation, including calls, results, steers and detached continuations.
 pub(crate) fn project(transcript: &mut Vec<Item>) {
     // A proposal may be superseded by a steer or disabled before admission.
     // Only the committed notification starts a fresh worker.
-    if let Some(index) = transcript.iter().rposition(|item| {
-        item.kind == ItemKind::Notification
-            && item
-                .metadata
-                .get(WORKER_START)
-                .and_then(|value| value.as_bool())
-                == Some(true)
-    }) {
+    if let Some(index) = (0..transcript.len())
+        .rev()
+        .find(|&i| worker_start(transcript, i))
+    {
         let mut fresh = worker_context(&transcript[..index]);
         fresh.extend(transcript.drain(index..));
         *transcript = fresh;
@@ -295,7 +349,10 @@ pub(super) fn history_window(items: &[Item]) -> usize {
 }
 
 impl Discovery {
-    pub(super) fn starts_round(&self, item: &Item) -> Result<bool, LoopError> {
+    pub(super) fn starts_round(&self, history: &[Item]) -> Result<bool, LoopError> {
+        let Some((item, prior)) = history.split_last() else {
+            return Ok(false);
+        };
         if item.kind != ItemKind::User
             || manual_message(item).is_some()
             || is_compaction_summary(item)
@@ -307,7 +364,8 @@ impl Discovery {
             .adapter
             .execution_modes()
             .map_err(LoopError::InvalidState)?
-            .persistent)
+            .persistent
+            && !unfinished_worker(prior))
     }
 
     pub(super) async fn run(&self, history: &[Item], ctx: &LoopCtx<'_>) -> Result<Item, LoopError> {
@@ -395,6 +453,67 @@ pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
 mod tests {
     use super::*;
     use crate::compaction::COMPACTION_SUMMARY_METADATA_KEY;
+
+    #[test]
+    fn legacy_worker_requires_the_exact_committed_assignment() {
+        let mut proposal = Item::text(ItemKind::Assistant, "Next: measure labels");
+        proposal.metadata.insert(DECISION.into(), true.into());
+        proposal
+            .metadata
+            .insert(ASSIGNMENT.into(), "Measure labels".into());
+        let mut start = assignment(&proposal).expect("assignment");
+        start.metadata.remove(WORKER_START);
+        let mut history = vec![proposal, Item::notification("unrelated")];
+        assert!(!unfinished_worker(&history));
+        history[1] = start;
+        assert!(unfinished_worker(&history));
+        history[1]
+            .metadata
+            .insert(WORKER_START.into(), false.into());
+        assert!(!unfinished_worker(&history));
+    }
+
+    #[test]
+    fn resume_uses_the_committed_worker_until_its_reply_completes() {
+        let mut proposal = Item::text(ItemKind::Assistant, "Next: measure labels");
+        proposal.metadata.insert(DECISION.into(), true.into());
+        proposal
+            .metadata
+            .insert(ASSIGNMENT.into(), "Measure labels".into());
+        let mut history = vec![
+            Item::text(ItemKind::User, "Improve layout"),
+            proposal.clone(),
+        ];
+        assert!(!unfinished_worker(&history));
+        history.push(assignment(&proposal).expect("assignment"));
+        assert!(unfinished_worker(&history)); // Closed before the first response.
+
+        let mut reply = Item::text(ItemKind::Assistant, "Measuring");
+        reply.finish_reason = Some(FinishReason::ToolCall);
+        history.push(reply.clone());
+        history.push(Item::text(ItemKind::Tool, "Width: 42"));
+        assert!(unfinished_worker(&history));
+        history.push(Item::text(ItemKind::User, "Use the compact layout"));
+        for reason in [
+            None,
+            Some(FinishReason::Cancelled),
+            Some(FinishReason::MaxTokens),
+        ] {
+            reply.finish_reason = reason;
+            history.push(reply.clone());
+            assert!(unfinished_worker(&history));
+        }
+        reply.finish_reason = Some(FinishReason::Completed);
+        let mut interrupted = reply.clone();
+        interrupted
+            .metadata
+            .insert("agentkit.interrupted".into(), true.into());
+        history.push(interrupted);
+        assert!(unfinished_worker(&history));
+        history.push(reply);
+        history.push(Item::notification("session update"));
+        assert!(!unfinished_worker(&history));
+    }
 
     #[test]
     fn fresh_worker_keeps_brief_and_amendments_but_not_previous_work() {

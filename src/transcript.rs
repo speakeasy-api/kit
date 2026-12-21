@@ -153,7 +153,7 @@ fn is_repaired_tool_result(result: &ToolResultPart) -> bool {
         == Some(true)
 }
 
-fn is_interrupted_assistant(item: &Item) -> bool {
+pub(crate) fn is_interrupted_assistant(item: &Item) -> bool {
     item.metadata
         .get(INTERRUPTED_METADATA_KEY)
         .and_then(Value::as_bool)
