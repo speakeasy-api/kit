@@ -1724,10 +1724,12 @@ impl Config {
                 ));
             }
         };
+        let mut explicit_poll_interval = false;
         let mut missing_subagent_harness = false;
         let parsed = toml::from_str::<toml::Table>(&contents)
             .map_err(|error| format!("could not parse TOML: {error}"))
             .map(|config| {
+                explicit_poll_interval = config.contains_key("skill_poll_interval_seconds");
                 missing_subagent_harness = config
                     .get("subagent")
                     .and_then(toml::Value::as_table)
@@ -1760,6 +1762,12 @@ impl Config {
                 path.display(),
                 kit::BUILTIN_HARNESS,
             );
+        }
+        // The polling-era migration materializes five seconds. Preserve explicit
+        // intervals (including zero), but let native watchers use the runtime
+        // reconciliation default when the original file omitted the key.
+        if !explicit_poll_interval {
+            config.skill_poll_interval_seconds = None;
         }
         config.config_dir = config_dir;
         config.config_path = Some(config_path);
@@ -2678,10 +2686,13 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 execution_modes.overrides(),
             )?;
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
-            let runtime = kit::Runtime::with_skill_poll_interval(
-                runtime,
-                std::time::Duration::from_secs(config.skill_poll_interval_seconds.unwrap_or(5)),
-            )?;
+            let runtime = match config.skill_poll_interval_seconds {
+                Some(seconds) => kit::Runtime::with_skill_poll_interval(
+                    runtime,
+                    std::time::Duration::from_secs(seconds),
+                )?,
+                None => runtime,
+            };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
@@ -2814,10 +2825,13 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 runtime
             };
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
-            let runtime = kit::Runtime::with_skill_poll_interval(
-                runtime,
-                std::time::Duration::from_secs(config.skill_poll_interval_seconds.unwrap_or(5)),
-            )?;
+            let runtime = match config.skill_poll_interval_seconds {
+                Some(seconds) => kit::Runtime::with_skill_poll_interval(
+                    runtime,
+                    std::time::Duration::from_secs(seconds),
+                )?,
+                None => runtime,
+            };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
@@ -2907,10 +2921,13 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 execution_modes.overrides(),
             )?;
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
-            let runtime = kit::Runtime::with_skill_poll_interval(
-                runtime,
-                std::time::Duration::from_secs(config.skill_poll_interval_seconds.unwrap_or(5)),
-            )?;
+            let runtime = match config.skill_poll_interval_seconds {
+                Some(seconds) => kit::Runtime::with_skill_poll_interval(
+                    runtime,
+                    std::time::Duration::from_secs(seconds),
+                )?,
+                None => runtime,
+            };
             let runtime = kit::Runtime::with_eval(runtime, config.experimental.eval)?;
             let runtime = kit::Runtime::with_ask_user(runtime, config.ask_user.unwrap_or(true))?;
             let runtime = kit::Runtime::with_hooks(runtime)?;
@@ -3471,10 +3488,7 @@ mod tests {
 
     #[test]
     fn config_skill_poll_interval_defaults_and_strict_integer() {
-        assert_eq!(
-            Config::default().skill_poll_interval_seconds.unwrap_or(5),
-            5
-        );
+        assert_eq!(Config::default().skill_poll_interval_seconds, None);
         for (text, expected) in [
             ("", 5),
             ("skill_poll_interval_seconds = 5", 5),
@@ -3487,11 +3501,8 @@ mod tests {
             let path = directory.path().join("config.toml");
             fs::write(&path, text).unwrap();
             assert_eq!(
-                Config::load(&path)
-                    .unwrap()
-                    .skill_poll_interval_seconds
-                    .unwrap_or(5),
-                expected
+                Config::load(&path).unwrap().skill_poll_interval_seconds,
+                config.skill_poll_interval_seconds
             );
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             let migrated = super::migrate_config(toml::from_str(text).unwrap());
@@ -3537,11 +3548,8 @@ mod tests {
         }
         kit::config_editor::unset(&path, "skill_poll_interval_seconds").unwrap();
         assert_eq!(
-            Config::load(&path)
-                .unwrap()
-                .skill_poll_interval_seconds
-                .unwrap_or(5),
-            5
+            Config::load(&path).unwrap().skill_poll_interval_seconds,
+            None
         );
         let updated = fs::read_to_string(&path).unwrap();
         assert!(!updated.contains("skill_poll_interval_seconds"));

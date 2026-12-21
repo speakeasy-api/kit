@@ -337,6 +337,24 @@ impl PluginRuntime {
         }
     }
 
+    pub(crate) fn watch_paths(&self) -> (PathBuf, Vec<PathBuf>) {
+        let fingerprint = self.published().source_fingerprint;
+        let trees = fingerprint
+            .and_then(|fp| fp.config_cache)
+            .into_iter()
+            .flat_map(|(_, configs)| {
+                configs
+                    .values()
+                    .filter_map(|config| match config {
+                        PluginConfig::Path { path } => Some(self.inner.runtime_root.join(path)),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        (self.inner.config_path.clone(), trees)
+    }
+
     pub fn snapshot(&self) -> Arc<ResolvedPlugins> {
         match self.inner.published.read() {
             Ok(published) => published.resolved.clone(),

@@ -2560,6 +2560,18 @@ impl McpRuntime {
         self.reload_config().await
     }
 
+    pub(crate) async fn config_watch_paths(&self) -> Vec<PathBuf> {
+        self.inner
+            .reload
+            .lock()
+            .await
+            .sources
+            .iter()
+            .filter(|s| s.source.session_bytes.is_none())
+            .map(|s| s.source.path.clone())
+            .collect()
+    }
+
     pub(crate) async fn refresh_for_skill_poll(&self) -> Result<(), String> {
         self.reload_config_with_policy(None, false, login::Reload::ConfigOnly)
             .await

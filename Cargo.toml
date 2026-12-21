@@ -77,6 +77,7 @@ jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
 jsonschema = { version = "=0.59.0", default-features = false, features = ["idna"] }
 neo_frizbee = "=0.13.3"
+notify = { version = "=8.2.2", default-features = false, features = ["macos_fsevent"] }
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.32.0", default-features = false, features = ["grpc-tonic", "http-proto", "http-json", "reqwest-client", "tls-webpki-roots", "trace"] }
 opentelemetry_sdk = { version = "=0.32.1", default-features = false, features = ["experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio", "trace"] }
