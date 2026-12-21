@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use agentkit_tool_skills::Skill;
+use futures_util::future::{Either, select};
 use tokio::sync::{Notify, watch};
 
 use super::{CurrentSkills, Runtime};
@@ -155,13 +156,15 @@ async fn refresh_loop(runtime: Weak<Runtime>, wake: Arc<Notify>, interval: Durat
         if due {
             remote = tokio::time::Instant::now();
         }
-        let result = tokio::select! {
-            () = active.catalog.published.closed() => continue,
-            result = active.background_skills(due) => result.map(drop),
-        };
-        match result {
-            Ok(()) => previous_error = None,
-            Err(error) => {
+        match select(
+            std::pin::pin!(active.catalog.published.closed()),
+            std::pin::pin!(active.background_skills(due)),
+        )
+        .await
+        {
+            Either::Left(_) => continue,
+            Either::Right((Ok(_), _)) => previous_error = None,
+            Either::Right((Err(error), _)) => {
                 if previous_error.as_ref() != Some(&error) {
                     tracing::warn!(%error, "could not refresh capability catalog; retaining previous inventory");
                     previous_error = Some(error);
@@ -169,10 +172,11 @@ async fn refresh_loop(runtime: Weak<Runtime>, wake: Arc<Notify>, interval: Durat
             }
         }
         drop(active);
-        tokio::select! {
-            () = tokio::time::sleep(interval) => {},
-            () = wake.notified() => {},
-        }
+        let _ = select(
+            std::pin::pin!(tokio::time::sleep(interval)),
+            std::pin::pin!(wake.notified()),
+        )
+        .await;
     }
 }
 
