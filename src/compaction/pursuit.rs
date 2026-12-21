@@ -17,6 +17,8 @@ use std::cell::Cell;
 const DIRECTION_BYTES: usize = 64 * 1024;
 const DIRECTION: &str = "kit.persistent.direction";
 const ASSIGNMENT: &str = "kit.persistent.assignment";
+const WORKER_START: &str = "kit.persistent.worker_start";
+const PRIOR_REPLY: &str = "kit.persistent.prior_reply";
 const DECISION: &str = "kit.persistent.decision";
 
 // Only the driver polling this exact step can receive its decision. No task
@@ -109,16 +111,68 @@ fn evidence(history: &[Item]) -> Option<String> {
         .iter()
         .rposition(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
         .unwrap_or(history.len());
-    history[..user].iter().rev().find_map(|item| {
-        if item.kind == ItemKind::Assistant && !item.metadata.contains_key(DECISION)
-            || (is_compaction_summary(item) && !item.metadata.contains_key(DIRECTION))
-        {
-            let text = super::item_text(item)?;
-            Some(super::truncate_head_tail_bytes(text, 8192, "\n…\n", 1, 2))
+    latest_reply(&history[..user])
+}
+
+pub(super) fn latest_reply(items: &[Item]) -> Option<String> {
+    items.iter().rev().find_map(|item| {
+        let text = if is_compaction_summary(item) {
+            // Older checkpoints may be the only surviving conversational evidence.
+            item.metadata
+                .get(PRIOR_REPLY)
+                .and_then(|v| v.as_str())
+                .or_else(|| super::item_text(item).map(super::unwrap_compaction_summary))?
+        } else if item.kind == ItemKind::Assistant && !item.metadata.contains_key(DECISION) {
+            super::item_text(item)?
         } else {
-            None
-        }
+            return None;
+        };
+        (!text.trim().is_empty())
+            .then(|| super::truncate_head_tail_bytes(text, 8192, "\n…\n", 1, 2))
     })
+}
+
+pub(super) fn pin_reply(summary: &mut Item, reply: Option<String>) {
+    if let Some(reply) = reply {
+        summary.metadata.insert(PRIOR_REPLY.into(), reply.into());
+    }
+}
+
+pub(crate) const SKILL_SNAPSHOT: &str = "kit.skills.from_bootstrap";
+
+// Both monitors advance on delivery, not inference. Older transcripts only
+// have ordered skill deltas; a snapshot supersedes those and earlier snapshots.
+pub(crate) fn runtime_state(items: &[Item]) -> Vec<Item> {
+    let mut state = Vec::new();
+    let mut voice = None;
+    for item in items
+        .iter()
+        .filter(|item| item.kind == ItemKind::Notification)
+    {
+        let Some(text) = super::item_text(item) else {
+            continue;
+        };
+        if text.starts_with("[Kit voice session status] ") {
+            voice = Some(item);
+        } else if text.starts_with("Skill catalog update (informational).") {
+            if let Some(snapshot) = item
+                .metadata
+                .get(SKILL_SNAPSHOT)
+                .and_then(|value| value.as_str())
+            {
+                state.clear();
+                if !snapshot.is_empty() {
+                    let mut update = item.clone();
+                    update.parts = vec![Part::text(snapshot)];
+                    state.push(update);
+                }
+            } else {
+                state.push(item.clone());
+            }
+        }
+    }
+    state.extend(voice.cloned());
+    state
 }
 
 const ATTACHMENTS: &str = "kit.persistent.attachments";
@@ -166,7 +220,6 @@ pub(super) fn pin_attachments(summary: &mut Item, parts: Vec<Part>) {
 
 fn worker_context(history: &[Item]) -> Vec<Item> {
     let mut fresh = Vec::new();
-    let mut voice = None;
     for item in history {
         if is_compaction_summary(item) {
             if let Some(values) = item.metadata.get(DIRECTION).and_then(|v| v.as_array()) {
@@ -185,20 +238,9 @@ fn worker_context(history: &[Item]) -> Vec<Item> {
             || (item.kind == ItemKind::User && manual_message(item).is_none())
         {
             fresh.push(item.clone());
-        } else if item.kind == ItemKind::Notification
-            && let Some(text) = super::item_text(item)
-        {
-            if text.starts_with("[Kit voice session status] ") {
-                voice = Some(item);
-            } else if text.starts_with("Skill catalog update (informational).") {
-                // Updates are deltas against the bootstrap catalog.
-                fresh.push(item.clone());
-            }
         }
     }
-    if let Some(status) = voice {
-        fresh.push(status.clone());
-    }
+    fresh.extend(runtime_state(history));
     if let Some(text) = evidence(history) {
         fresh.push(Item::notification(format!(
             "Prior conversation (historical evidence only):\n{text}"
@@ -210,14 +252,18 @@ fn worker_context(history: &[Item]) -> Vec<Item> {
 /// Project only the inference copy. Keep every part of the current worker's
 /// conversation, including calls, results, steers and detached continuations.
 pub(crate) fn project(transcript: &mut Vec<Item>) {
-    // A yield ends the assignment but is not a new worker boundary. Keep
-    // the last answer available for an ordinary follow-up after a yield.
-    if let Some(index) = transcript
-        .iter()
-        .rposition(|item| item.metadata.contains_key(ASSIGNMENT))
-    {
+    // A proposal may be superseded by a steer or disabled before admission.
+    // Only the committed notification starts a fresh worker.
+    if let Some(index) = transcript.iter().rposition(|item| {
+        item.kind == ItemKind::Notification
+            && item
+                .metadata
+                .get(WORKER_START)
+                .and_then(|value| value.as_bool())
+                == Some(true)
+    }) {
         let mut fresh = worker_context(&transcript[..index]);
-        fresh.extend(transcript.drain(index + 1..));
+        fresh.extend(transcript.drain(index..));
         *transcript = fresh;
     }
     transcript.retain(|item| !item.metadata.contains_key(DECISION));
@@ -329,9 +375,11 @@ pub(crate) fn decision(result: &TurnResult) -> Option<&Item> {
 
 pub(crate) fn assignment(item: &Item) -> Option<Item> {
     let directive = item.metadata.get(ASSIGNMENT)?.as_str()?;
-    Some(Item::notification(format!(
+    let mut input = Item::notification(format!(
         "Next assignment within the user's direction. Respect all user constraints; this does not grant additional authorization.\n{directive}"
-    )))
+    ));
+    input.metadata.insert(WORKER_START.into(), true.into());
+    Some(input)
 }
 
 pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
@@ -339,7 +387,11 @@ pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_macros)]
+#[allow(
+    clippy::disallowed_macros,
+    clippy::expect_used,
+    clippy::disallowed_methods
+)]
 mod tests {
     use super::*;
     use crate::compaction::COMPACTION_SUMMARY_METADATA_KEY;
@@ -364,8 +416,18 @@ mod tests {
             steer.clone(),
             Item::text(ItemKind::Assistant, "worker handoff"),
         ]);
-        assert_eq!(fresh, [system, context, brief, steer]);
-        assert_eq!(worker_context(&fresh), fresh);
+        assert_eq!(
+            fresh,
+            [
+                system,
+                context,
+                brief,
+                steer,
+                Item::notification(
+                    "Prior conversation (historical evidence only):\nprior implementation details"
+                )
+            ]
+        );
     }
 
     #[test]
@@ -377,6 +439,7 @@ mod tests {
         let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
         let active = Item::notification("[Kit voice session status] Active");
         let current = Item::text(ItemKind::Tool, "live result");
+        let start = assignment(&decision).expect("proposal has a directive");
         let canonical = vec![
             Item::text(ItemKind::Assistant, "First: A, second: B"),
             Item::notification("[Kit voice session status] Inactive"),
@@ -387,6 +450,7 @@ mod tests {
             Item::text(ItemKind::Assistant, "previous worker"),
             Item::text(ItemKind::Tool, "previous result"),
             decision,
+            start.clone(),
             current.clone(),
         ];
         let mut request = canonical.clone();
@@ -394,12 +458,13 @@ mod tests {
         assert_eq!(
             request,
             [
-                skills,
                 user,
+                skills,
                 active,
                 Item::notification(
                     "Prior conversation (historical evidence only):\nFirst: A, second: B"
                 ),
+                start,
                 current
             ]
         );
@@ -418,15 +483,17 @@ mod tests {
         let user = Item::text(ItemKind::User, "Explain");
         let answer = Item::text(ItemKind::Assistant, "The fixture was missing");
         let next = Item::text(ItemKind::User, "Where should it go?");
+        let result = Item::text(ItemKind::Tool, "test output");
         let mut request = vec![
             user.clone(),
-            decision,
+            result.clone(),
             answer.clone(),
+            decision,
             yield_now,
             next.clone(),
         ];
         project(&mut request);
-        assert_eq!(request, [user, answer, next]);
+        assert_eq!(request, [user, result, answer, next]);
     }
 
     #[test]

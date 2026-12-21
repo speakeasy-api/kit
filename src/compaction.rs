@@ -3022,6 +3022,7 @@ impl CompactionStrategy for SummarizeForContinuation {
                 .enumerate()
                 .filter_map(|(i, item)| (Some(i) != retained).then_some(item)),
         );
+        let reply = pursuit::latest_reply(&summarized);
         let attachments = pursuit::latest_attachments(&summarized);
         let work_history =
             pursuit::history::load(&summarized, pursuit::history_window(&request.transcript));
@@ -3034,6 +3035,7 @@ impl CompactionStrategy for SummarizeForContinuation {
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
             pursuit::pin(item, direction);
+            pursuit::pin_reply(item, reply);
             pursuit::pin_attachments(item, attachments);
             work_history.save(item);
         }
@@ -3055,6 +3057,7 @@ impl CompactionStrategy for SummarizeForContinuation {
 
         let mut replacement = bootstrap;
         replacement.extend(summary.items);
+        replacement.extend(pursuit::runtime_state(head));
         replacement.extend(retained_directive);
         replacement.extend_from_slice(recent);
         if let Some((next_item, _)) = next_user_item {
@@ -4928,6 +4931,45 @@ mod tests {
         assert_eq!(terminal.len(), 1);
         assert!(!terminal[0].contains_key("summary"));
         assert!(!terminal[0].contains_key("error"));
+    }
+
+    #[tokio::test]
+    async fn compacted_antecedent_and_session_state_survive_repeated_compaction() {
+        let voice = Item::notification("[Kit voice session status] Active");
+        let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
+        let mut transcript = vec![
+            Item::text(ItemKind::System, "system"),
+            Item::notification("[Kit voice session status] Inactive"),
+            skills.clone(),
+            voice.clone(),
+            Item::text(ItemKind::User, "Suggest options"),
+            Item::text(ItemKind::Assistant, "First: A, second: B"),
+        ];
+        let mut context = CompactionContext::new().with_backend(&FixedBackend);
+        for _ in 0..2 {
+            transcript.push(Item::text(ItemKind::User, "/compact implement option two"));
+            transcript = test_strategy()
+                .apply(
+                    CompactionRequest::new(transcript, CompactionReason::Manual),
+                    &mut context,
+                )
+                .await
+                .unwrap()
+                .transcript;
+            assert_eq!(
+                pursuit::latest_reply(&transcript).as_deref(),
+                Some("First: A, second: B")
+            );
+            assert_eq!(
+                pursuit::runtime_state(&transcript),
+                [skills.clone(), voice.clone()]
+            );
+            assert!(
+                !pursuit::direction(&transcript)
+                    .iter()
+                    .any(|text| text.contains("second: B"))
+            );
+        }
     }
 
     #[tokio::test]
