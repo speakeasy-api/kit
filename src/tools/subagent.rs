@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 #[cfg(test)]
 use serde_json::json;
 use serde_json::{Map, Value};
-use tokio::sync::{Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::{
+    Mutex as AsyncMutex, Notify, OwnedSemaphorePermit, Semaphore, TryAcquireError, oneshot,
+};
 use tracing::Instrument as _;
 
 const MAX_LIVE_SUBAGENTS: usize = 120;
@@ -79,7 +81,7 @@ fn tree_slot_directory(slots: &TreeSlots) -> Result<&PathBuf, ChildError> {
 }
 
 /// Holds one of the tree-wide slots until dropped or the process exits.
-fn tree_slot(directory: &Path) -> Result<std::fs::File, ChildError> {
+fn tree_slot(directory: &Path) -> Result<Option<std::fs::File>, ChildError> {
     for slot in 0..MAX_TREE_SUBAGENTS {
         let file = std::fs::OpenOptions::new()
             .create(true)
@@ -89,13 +91,37 @@ fn tree_slot(directory: &Path) -> Result<std::fs::File, ChildError> {
             .map_err(|error| {
                 ChildError::Failed(format!("could not open subagent slot: {error}"))
             })?;
-        if file.try_lock().is_ok() {
-            return Ok(file);
+        match file.try_lock() {
+            Ok(()) => return Ok(Some(file)),
+            Err(std::fs::TryLockError::WouldBlock) => continue,
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(ChildError::Failed(format!(
+                    "could not lock subagent slot: {error}"
+                )));
+            }
         }
     }
-    Err(ChildError::Failed(format!(
-        "subagent limit for this delegation tree ({MAX_TREE_SUBAGENTS}) reached"
-    )))
+    Ok(None)
+}
+
+enum SlotError {
+    LocalFull,
+    TreeFull,
+    Failed(ChildError),
+}
+
+impl From<SlotError> for ChildError {
+    fn from(error: SlotError) -> Self {
+        match error {
+            SlotError::LocalFull => Self::Failed(format!(
+                "live subagent session limit ({MAX_LIVE_SUBAGENTS}) reached"
+            )),
+            SlotError::TreeFull => Self::Failed(format!(
+                "subagent limit for this delegation tree ({MAX_TREE_SUBAGENTS}) reached"
+            )),
+            SlotError::Failed(error) => error,
+        }
+    }
 }
 
 const DELEGATION_FRAME: &str = "You are a subagent working concurrently with the agent that started you. Do only the assignment below and stay within the files it gives you, because others may be editing the rest. Your final message is returned to the parent.";
@@ -585,7 +611,7 @@ impl Subagents {
             ..Self::new(config.child)
         };
         let (release, released) = oneshot::channel();
-        let permit = manager.acquire_permit_with_release(Some(release))?;
+        let permit = manager.discovery_permit(release, &cancellation).await?;
         let result = manager
             .create(
                 ChildPrompt::Text(prompt),
@@ -1757,27 +1783,63 @@ impl Subagents {
     }
 
     fn acquire_permit(&self) -> Result<Permit, ChildError> {
-        self.acquire_permit_with_release(None)
+        Ok(Permit {
+            reservation: Arc::new(self.try_reservation()?),
+        })
     }
 
-    fn acquire_permit_with_release(
-        &self,
-        release: Option<oneshot::Sender<()>>,
-    ) -> Result<Permit, ChildError> {
-        let local = Arc::clone(&self.capacity)
-            .try_acquire_owned()
-            .map_err(|_| {
-                ChildError::Failed(format!(
-                    "live subagent session limit ({MAX_LIVE_SUBAGENTS}) reached"
-                ))
-            })?;
-        Ok(Permit {
-            reservation: Arc::new(Reservation {
-                _local: local,
-                _slot: tree_slot(tree_slot_directory(&self.tree_slots)?)?,
-                _release: release,
-            }),
+    fn try_reservation(&self) -> Result<Reservation, SlotError> {
+        let local =
+            Arc::clone(&self.capacity)
+                .try_acquire_owned()
+                .map_err(|error| match error {
+                    TryAcquireError::NoPermits => SlotError::LocalFull,
+                    TryAcquireError::Closed => SlotError::Failed(ChildError::Cancelled),
+                })?;
+        let slot = tree_slot_directory(&self.tree_slots)
+            .and_then(|directory| tree_slot(directory))
+            .map_err(SlotError::Failed)?
+            .ok_or(SlotError::TreeFull)?;
+        Ok(Reservation {
+            _local: local,
+            _slot: slot,
+            _release: None,
         })
+    }
+
+    async fn discovery_permit(
+        &self,
+        release: oneshot::Sender<()>,
+        cancellation: &TurnCancellation,
+    ) -> Result<Permit, ChildError> {
+        use tokio::time::{Duration, Instant, sleep_until};
+
+        // Allow a previous child's five-second close and process exit. Tree
+        // locks have no cross-process notification; never hold a local permit
+        // while polling, and bound the whole wait even if the bottleneck shifts.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if cancellation.is_cancelled() {
+                return Err(ChildError::Cancelled);
+            }
+            match self.try_reservation() {
+                Ok(reservation) => {
+                    return Ok(Permit {
+                        reservation: Arc::new(Reservation {
+                            _release: Some(release),
+                            ..reservation
+                        }),
+                    });
+                }
+                Err(SlotError::Failed(error)) => return Err(error),
+                Err(full) if Instant::now() >= deadline => return Err(full.into()),
+                Err(_) => {}
+            }
+            tokio::select! {
+                _ = cancellation.cancelled() => return Err(ChildError::Cancelled),
+                _ = sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))) => {}
+            }
+        }
     }
 
     async fn handoff_fork_success(

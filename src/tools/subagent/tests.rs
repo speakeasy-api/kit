@@ -41,7 +41,7 @@ fn tree_slot_directory_is_shared_across_concurrent_callers() {
             let expected = &directory;
             scope.spawn(move || {
                 assert_eq!(tree_slot_directory(&slots).unwrap(), expected);
-                let _permit = tree_slot(expected).unwrap();
+                let _permit = tree_slot(expected).unwrap().unwrap();
             });
         }
     });
@@ -657,7 +657,82 @@ async fn pending_stop_cancels_before_provider_dispatch() {
     assert!(matches!(result, Err(agentkit_loop::LoopError::Cancelled)));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
+async fn discovery_recovers_after_local_and_tree_capacity_return() {
+    use futures_util::FutureExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.tree_slots.path.set(root.path().to_owned()).unwrap();
+    let local = manager
+        .capacity
+        .try_acquire_many(MAX_LIVE_SUBAGENTS as u32)
+        .unwrap();
+    let mut slots = (0..MAX_TREE_SUBAGENTS)
+        .map(|_| tree_slot(root.path()).unwrap().unwrap())
+        .collect::<Vec<_>>();
+    let cancellation = TurnCancellation::default();
+    let (release, mut released) = oneshot::channel();
+    let pending = manager.discovery_permit(release, &cancellation);
+    tokio::pin!(pending);
+    assert!(pending.as_mut().now_or_never().is_none());
+    drop(local);
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert!(pending.as_mut().now_or_never().is_none());
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
+    assert!(
+        manager
+            .reserve()
+            .unwrap_err()
+            .to_string()
+            .contains("delegation tree")
+    );
+    drop(slots.pop().unwrap());
+    let permit = pending.await.unwrap();
+    assert!(tree_slot(root.path()).unwrap().is_none());
+    assert!(matches!(
+        released.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    drop(permit);
+    assert!(released.await.is_err());
+    assert!(manager.reserve().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_capacity_wait_is_interruptible_and_io_errors_are_immediate() {
+    use futures_util::FutureExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.tree_slots.path.set(root.path().to_owned()).unwrap();
+    let local = manager
+        .capacity
+        .try_acquire_many(MAX_LIVE_SUBAGENTS as u32)
+        .unwrap();
+    let controller = agentkit_core::CancellationController::new();
+    let cancellation = controller.handle().checkpoint();
+    let pending = manager.discovery_permit(oneshot::channel().0, &cancellation);
+    tokio::pin!(pending);
+    assert!(pending.as_mut().now_or_never().is_none());
+    controller.interrupt();
+    assert!(matches!(
+        pending.now_or_never(),
+        Some(Err(ChildError::Cancelled))
+    ));
+    drop(local);
+
+    std::fs::create_dir(root.path().join("slot-0")).unwrap();
+    let error = manager
+        .discovery_permit(oneshot::channel().0, &TurnCancellation::default())
+        .now_or_never()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("could not open subagent slot"));
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
+}
+
+#[tokio::test(start_paused = true)]
 async fn discovery_respects_exhausted_owner_capacity() {
     let root = tempfile::tempdir().unwrap();
     let manager = manager_with_generic_harness(root.path(), vec![]);
