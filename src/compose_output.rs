@@ -16,6 +16,15 @@ pub(crate) fn value_json_bytes_within(value: &Value, budget: usize) -> Option<us
     value_json_bytes_inner(value, false, budget)
 }
 
+pub(crate) fn map_json_bytes_within(entries: &Map<String, Value>, budget: usize) -> Option<usize> {
+    let mut total = 0;
+    object_json_bytes_visit(entries, false, budget, &mut total).then_some(total)
+}
+
+pub(crate) fn string_json_bytes_within(text: &str, budget: usize) -> Option<usize> {
+    json_string_bytes_within(text, false, budget)
+}
+
 const SINGLE_EXTRA: [u8; 256] = {
     let mut table = [0u8; 256];
     let mut i = 0usize;
@@ -98,63 +107,76 @@ fn json_number_bytes(number: &serde_json::Number) -> usize {
     counter.0
 }
 
-fn value_json_bytes_inner(value: &Value, double_escape: bool, budget: usize) -> Option<usize> {
-    fn visit(value: &Value, double_escape: bool, budget: usize, total: &mut usize) -> bool {
-        let added = match value {
-            Value::Null => 4,
-            Value::Bool(true) => 4,
-            Value::Bool(false) => 5,
-            Value::Number(number) => json_number_bytes(number),
-            Value::String(text) => {
-                let remaining = budget - *total;
-                let Some(added) = json_string_bytes_within(text, double_escape, remaining) else {
-                    return false;
-                };
-                *total += added;
-                return true;
-            }
-            Value::Array(items) => {
-                let overhead = 2usize.saturating_add(items.len().saturating_sub(1));
-                *total = total.saturating_add(overhead);
-                if *total > budget {
-                    return false;
-                }
-                for item in items {
-                    if !visit(item, double_escape, budget, total) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            Value::Object(entries) => {
-                // `{}` + `,` between entries + `:` after each key.
-                let overhead = 2usize
-                    .saturating_add(entries.len().saturating_sub(1))
-                    .saturating_add(entries.len());
-                *total = total.saturating_add(overhead);
-                if *total > budget {
-                    return false;
-                }
-                for (key, entry) in entries {
-                    let remaining = budget - *total;
-                    let Some(key_bytes) = json_string_bytes_within(key, double_escape, remaining)
-                    else {
-                        return false;
-                    };
-                    *total += key_bytes;
-                    if !visit(entry, double_escape, budget, total) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-        };
-        *total = total.saturating_add(added);
-        *total <= budget
+fn object_json_bytes_visit(
+    entries: &Map<String, Value>,
+    double_escape: bool,
+    budget: usize,
+    total: &mut usize,
+) -> bool {
+    // `{}` + `,` between entries + `:` after each key.
+    let overhead = 2usize
+        .saturating_add(entries.len().saturating_sub(1))
+        .saturating_add(entries.len());
+    *total = total.saturating_add(overhead);
+    if *total > budget {
+        return false;
     }
+    for (key, entry) in entries {
+        let remaining = budget - *total;
+        let Some(key_bytes) = json_string_bytes_within(key, double_escape, remaining) else {
+            return false;
+        };
+        *total += key_bytes;
+        if !value_json_bytes_visit(entry, double_escape, budget, total) {
+            return false;
+        }
+    }
+    true
+}
 
+fn value_json_bytes_visit(
+    value: &Value,
+    double_escape: bool,
+    budget: usize,
+    total: &mut usize,
+) -> bool {
+    let added = match value {
+        Value::Null => 4,
+        Value::Bool(true) => 4,
+        Value::Bool(false) => 5,
+        Value::Number(number) => json_number_bytes(number),
+        Value::String(text) => {
+            let remaining = budget - *total;
+            let Some(added) = json_string_bytes_within(text, double_escape, remaining) else {
+                return false;
+            };
+            *total += added;
+            return true;
+        }
+        Value::Array(items) => {
+            let overhead = 2usize.saturating_add(items.len().saturating_sub(1));
+            *total = total.saturating_add(overhead);
+            if *total > budget {
+                return false;
+            }
+            for item in items {
+                if !value_json_bytes_visit(item, double_escape, budget, total) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        Value::Object(entries) => {
+            return object_json_bytes_visit(entries, double_escape, budget, total);
+        }
+    };
+    *total = total.saturating_add(added);
+    *total <= budget
+}
+
+fn value_json_bytes_inner(value: &Value, double_escape: bool, budget: usize) -> Option<usize> {
     let mut total = 0;
-    visit(value, double_escape, budget, &mut total).then_some(total)
+    value_json_bytes_visit(value, double_escape, budget, &mut total).then_some(total)
 }
 
 fn fits_json_budget<T: serde::Serialize>(value: &T, budget: usize) -> Result<bool, ToolError> {

@@ -836,21 +836,8 @@ struct CommittedOwner {
     recovery_id: Option<String>,
     recovery_attempt: Option<u64>,
 }
-struct ByteCount(usize);
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(crate) fn json_byte_len(value: &Value) -> usize {
-    let mut counter = ByteCount(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
+    crate::compose_output::value_json_bytes_within(value, usize::MAX).unwrap_or(usize::MAX)
 }
 
 struct Attachment {
@@ -1630,7 +1617,7 @@ impl Actor {
                     return Err(Failure::bad("invalid ACP message"));
                 }
                 if let Some(session) = message["params"].get("sessionId")
-                    && session != &Value::String(self.id.clone())
+                    && session.as_str() != Some(self.id.as_str())
                 {
                     return Err(Failure::bad("ACP session does not match gateway session"));
                 }
