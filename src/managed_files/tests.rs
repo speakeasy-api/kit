@@ -691,3 +691,25 @@ fn collect_selected_files_preserves_plain_results_and_cancels_on_file_marker() {
     let error = collect_selected_files(&malformed_file, Some(&cancellation)).unwrap_err();
     assert_eq!(error, "managed file operation cancelled");
 }
+
+#[test]
+fn collect_selected_files_enforces_escaped_pointer_budget_on_scalars() {
+    // Each segment is `/a~b/...` where `~` and `/` expand to 2 bytes in RFC 6901.
+    let key = "~/".repeat(64); // 128 raw bytes (<= MAX_HEADER_BYTES), 256 escaped bytes -> 257 with leading '/'
+    // 7 nested levels = 7 * 257 = 1799 bytes; leaf key of 124 '~' -> 1 + 248 = 249 bytes -> total 2048 bytes (exact limit).
+    let exact_leaf_key = "~".repeat(124);
+    let mut exact = json!({ exact_leaf_key: 1 });
+    for _ in 0..7 {
+        exact = json!({ key.clone(): exact });
+    }
+    assert!(collect_selected_files(&exact, None).unwrap().is_empty());
+
+    // One more byte (124 '~' + 'a' -> 1 + 249 = 250 -> total 2049 bytes) must exceed the 2048-byte pointer budget.
+    let over_leaf_key = format!("{}a", "~".repeat(124));
+    let mut over = json!({ over_leaf_key: 1 });
+    for _ in 0..7 {
+        over = json!({ key.clone(): over });
+    }
+    let error = collect_selected_files(&over, None).unwrap_err();
+    assert!(error.contains("traversal budget"), "{error}");
+}

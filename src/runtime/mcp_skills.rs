@@ -107,10 +107,9 @@ fn inventory_page(
         );
         let next = offset.saturating_add(entries.len() + 1);
         let cursor = page_cursor(next, total, fingerprint.as_str());
-        let candidate_bytes = row_bytes + model_json_string_bytes(entry.to_string()) - 2
-            + usize::from(!entries.is_empty());
-        let envelope_bytes =
-            model_json_string_bytes(page_result(Vec::new(), truncated, cursor).to_string());
+        let candidate_bytes =
+            row_bytes + model_json_string_bytes(&entry) - 2 + usize::from(!entries.is_empty());
+        let envelope_bytes = model_json_string_bytes(&page_result(Vec::new(), truncated, cursor));
         if candidate_bytes + envelope_bytes > MAX_MODEL_OUTPUT_BYTES {
             if entries.is_empty() {
                 return Err(ToolError::Unavailable(
@@ -141,7 +140,7 @@ fn page_cursor(next: usize, total: usize, fingerprint: &str) -> Value {
 pub(crate) fn max_selector_row_bytes() -> usize {
     // `usize::MAX - 1` and `usize::MAX` have the same decimal width.
     let cursor = page_cursor(usize::MAX - 1, usize::MAX, &"0".repeat(64));
-    let envelope = model_json_string_bytes(page_result(Vec::new(), false, cursor).to_string());
+    let envelope = model_json_string_bytes(&page_result(Vec::new(), false, cursor));
     MAX_MODEL_OUTPUT_BYTES - envelope + 2
 }
 
@@ -350,7 +349,7 @@ mod tests {
             })
             .collect::<Vec<_>>();
         let first = inventory_page(inventory.clone(), false, None).unwrap();
-        assert!(model_json_string_bytes(first.to_string()) <= MAX_MODEL_OUTPUT_BYTES);
+        assert!(model_json_string_bytes(&first) <= MAX_MODEL_OUTPUT_BYTES);
         assert_eq!(first["skills"].as_array().unwrap().len(), 1);
         let cursor = first["next"]
             .as_str()
@@ -364,7 +363,7 @@ mod tests {
     #[test]
     fn skill_inventory_reserves_the_widest_continuation_envelope() {
         let cursor = page_cursor(usize::MAX - 1, usize::MAX, &"0".repeat(64));
-        let envelope = model_json_string_bytes(page_result(Vec::new(), false, cursor).to_string());
+        let envelope = model_json_string_bytes(&page_result(Vec::new(), false, cursor));
         assert_eq!(
             max_selector_row_bytes() - 2 + envelope,
             MAX_MODEL_OUTPUT_BYTES
