@@ -11,6 +11,9 @@ use agentkit_acp::{
     },
 };
 
+use futures_util::future::{Either, select};
+use tokio::sync::Notify;
+
 use super::{identity, skill_catalog};
 use crate::runtime::{CurrentSkills, Runtime};
 
@@ -19,6 +22,7 @@ pub(super) struct PromptAdmission {
     pub(super) committed: identity::PromptKeys,
     pending: Mutex<Vec<Candidate>>,
     admission: tokio::sync::Mutex<()>,
+    withdrawal: Arc<Notify>,
 }
 
 #[derive(Clone, Copy)]
@@ -32,7 +36,7 @@ pub(super) enum Delivery {
 // even if its own text differs and the original waiter disconnects.
 struct Candidate {
     key: Option<wire::IdempotencyKey>,
-    live: Weak<()>,
+    live: Weak<Waiters>,
     slash: bool,
     slash_steer: bool,
 }
@@ -47,10 +51,20 @@ impl Candidate {
     }
 }
 
+// Retries share one lifetime. The SDK withdraws or detaches the request
+// before the final waiter wakes the single admission actor.
+struct Waiters(Arc<Notify>);
+
+impl Drop for Waiters {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
+
 // Detach from the SDK queue before releasing the candidate on drop.
 pub(super) struct PromptWait {
     response: PendingPromptResponse,
-    candidate: Arc<()>,
+    candidate: Arc<Waiters>,
 }
 
 impl PromptWait {
@@ -80,7 +94,7 @@ impl PromptAdmission {
         matches!(first, Some(wire::ContentBlock::Text(text)) if skill_catalog::slash_command(&text.text).is_some())
     }
 
-    fn register(&self, request: &wire::PromptRequest) -> Result<Arc<()>, AcpRuntimeError> {
+    fn register(&self, request: &wire::PromptRequest) -> Result<Arc<Waiters>, AcpRuntimeError> {
         let slash = Self::is_slash(request);
         let slash_steer = slash && request.delivery == Some(wire::PromptDelivery::Steer);
         let mut pending = self
@@ -98,7 +112,7 @@ impl PromptAdmission {
             existing.slash_steer |= slash_steer;
             return Ok(live);
         }
-        let live = Arc::new(());
+        let live = Arc::new(Waiters(self.withdrawal.clone()));
         pending.push(Candidate {
             key: request.idempotency_key.clone(),
             live: Arc::downgrade(&live),
@@ -133,6 +147,15 @@ impl PromptAdmission {
         Ok(pending.iter().any(|entry| entry.eligible(delivery)))
     }
 
+    async fn withdrawn(&self, delivery: Delivery) -> Result<(), AcpRuntimeError> {
+        // notify_one retains a permit across the check-to-wait gap. Recheck
+        // eligibility after unrelated requests finish without restarting I/O.
+        while self.needs_refresh(delivery)? {
+            self.withdrawal.notified().await;
+        }
+        Ok(())
+    }
+
     pub(super) async fn claim(
         &self,
         runtime: &Runtime,
@@ -142,7 +165,23 @@ impl PromptAdmission {
     ) -> Result<(Vec<PendingPrompt>, Result<CurrentSkills, String>), AcpRuntimeError> {
         let mut force = self.needs_refresh(delivery)?;
         loop {
-            let current = skill_catalog::input_skills(runtime, force).await;
+            let current = if force {
+                match select(
+                    std::pin::pin!(self.withdrawn(delivery)),
+                    std::pin::pin!(runtime.current_skills()),
+                )
+                .await
+                {
+                    Either::Left((result, _)) => {
+                        result?;
+                        force = false;
+                        continue;
+                    }
+                    Either::Right((current, _)) => current,
+                }
+            } else {
+                runtime.prompt_skills().await
+            };
             // A cancelled slash or a later queued command must not make an
             // unrelated ordinary prompt depend on a rejected config candidate.
             let fallback = if force && current.is_err() {
@@ -198,6 +237,29 @@ impl PromptAdmission {
 )]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_last_slash_steer_wakes_discovery() {
+        let admission = PromptAdmission::default();
+        let mut request = wire::PromptRequest::new(
+            wire::SessionId::new("test"),
+            vec![wire::ContentBlock::Text(wire::TextContent::new(
+                "/review".to_string(),
+            ))],
+        );
+        request.delivery = Some(wire::PromptDelivery::Steer);
+        let first = admission.register(&request).unwrap();
+        let second = admission.register(&request).unwrap();
+        let mut withdrawal = std::pin::pin!(admission.withdrawn(Delivery::Steers));
+        assert!(futures_util::poll!(&mut withdrawal).is_pending());
+        drop(first);
+        assert!(futures_util::poll!(&mut withdrawal).is_pending());
+        drop(second);
+        assert!(matches!(
+            futures_util::poll!(&mut withdrawal),
+            std::task::Poll::Ready(Ok(()))
+        ));
+    }
 
     #[test]
     fn queued_slash_survives_retry_but_not_last_waiter_drop() {
