@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 
 use agentkit_core::Item;
-use agentkit_tool_skills::Skill;
+use agentkit_tool_skills::{Skill, SkillRegistry};
+use futures_util::FutureExt as _;
 use serde::Serialize;
 
 // Local TUI commands and the built-in compactor always take precedence.
@@ -46,45 +47,26 @@ pub(super) async fn poll_commands(
     runtime: std::sync::Arc<crate::runtime::Runtime>,
     mut publish: impl FnMut(Vec<(String, String)>),
 ) {
+    let mut catalog = runtime.subscribe_catalog().await;
     let mut previous = None;
-    let mut previous_skills: Option<std::sync::Weak<[Skill]>> = None;
     loop {
-        let interval = runtime.skill_poll_interval();
-        match runtime.polled_skills().await {
-            Ok(skills) => {
-                if previous_skills
-                    .as_ref()
-                    .and_then(std::sync::Weak::upgrade)
-                    .is_none_or(|prev| !std::sync::Arc::ptr_eq(&prev, &skills))
-                {
-                    let current = commands(&skills);
-                    if previous.as_ref() != Some(&current) {
-                        publish(current.clone());
-                        previous = Some(current);
-                    }
-                    previous_skills = if interval.is_zero() {
-                        None
-                    } else {
-                        Some(std::sync::Arc::downgrade(&skills))
-                    };
-                }
-            }
-            Err(error) => {
-                tracing::warn!(%error, "could not refresh skill commands");
-                if previous.is_none() {
-                    let fallback = commands(&[]);
-                    publish(fallback.clone());
-                    previous = Some(fallback);
-                }
+        // Release the watch read guard before calling into the session sink.
+        let snapshot = catalog.borrow_and_update().clone();
+        if let Some(skills) = snapshot {
+            let current = commands(&skills);
+            if previous.as_ref() != Some(&current) {
+                publish(current.clone());
+                previous = Some(current);
             }
         }
-        if interval.is_zero() {
-            previous = None;
-            previous_skills = None;
-            std::future::pending::<()>().await;
+        // Explicit refreshes can still publish when polling is disabled.
+        if runtime.skill_poll_interval().is_zero() || catalog.changed().await.is_err() {
+            break;
         }
-        tokio::time::sleep(interval).await;
     }
+    // This future races the session actor. A stopped worker (including
+    // one-shot initialization) must not terminate the session.
+    std::future::pending::<()>().await;
 }
 
 /// Resolve only the leading user text, never embedded or quoted slash commands.
@@ -108,6 +90,23 @@ pub(super) fn expand_items(skills: &[Skill], items: &mut [Item]) {
         return;
     }
     let Some(skill) = skills.iter().find(|skill| skill.name == name) else {
+        return;
+    };
+    // The published catalog selects the directory, not the body. ACP v2 can
+    // receive more prompts right up to the claim and cannot await after it.
+    // Exact-directory discovery parses synchronously in agentkit; if it ever
+    // yields or the skill disappeared, leave the command unexpanded.
+    let Some(registry) = SkillRegistry::from_skill_dirs(vec![skill.base_dir.clone()])
+        .discover_skills()
+        .now_or_never()
+    else {
+        return;
+    };
+    let Some(skill) = registry
+        .skills()
+        .into_iter()
+        .find(|skill| skill.name == name)
+    else {
         return;
     };
     let args = command[end..].trim();
@@ -650,7 +649,18 @@ mod tests {
     #[test]
     fn slash_commands_filter_collisions_and_expand_current_instructions() {
         let mut current = skill("review", "Current instructions");
-        current.resources.push(current.base_dir.join("guide.md"));
+        let root = tempfile::tempdir().unwrap();
+        current.base_dir = root.path().join("review");
+        current.location = current.base_dir.join("SKILL.md");
+        std::fs::create_dir(&current.base_dir).unwrap();
+        std::fs::write(
+            &current.location,
+            "---\nname: review\ndescription: Review code\n---\nCurrent instructions",
+        )
+        .unwrap();
+        let guide = current.base_dir.join("guide.md");
+        std::fs::write(&guide, "Guide").unwrap();
+        let directory = current.base_dir.display().to_string();
         let skills = vec![
             skill("compact", "wrong"),
             skill("new", "wrong"),
@@ -671,7 +681,10 @@ mod tests {
         };
         assert_eq!(
             text.text,
-            "skill: review\ndir: /skills/review\n\nCurrent instructions\n\nresources:\n  - /skills/review/guide.md\n\n\nUser arguments:\nfocus on tests"
+            format!(
+                "skill: review\ndir: {directory}\n\nCurrent instructions\n\nresources:\n  - {}\n\n\nUser arguments:\nfocus on tests",
+                guide.display()
+            )
         );
         for input in [
             "/removed args",
@@ -707,6 +720,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn slash_activation_rechecks_the_matched_skill_between_publications() {
+        let root = tempfile::tempdir().unwrap();
+        write_skill(root.path(), "Original", "old body");
+        let runtime = crate::runtime::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let mut catalog = runtime.subscribe_catalog().await;
+        drop(catalog.wait_for(Option::is_some).await.unwrap());
+        let snapshot = runtime.prompt_skills().await.unwrap();
+        let activate = || {
+            let mut items = [Item::text(ItemKind::User, "/live args")];
+            expand_items(&snapshot.skills, &mut items);
+            let Part::Text(text) = &items[0].parts[0] else {
+                panic!("text")
+            };
+            text.text.clone()
+        };
+        assert!(activate().contains("old body"));
+        write_skill(root.path(), "Original", "new body");
+        assert!(activate().contains("new body"));
+        std::fs::remove_dir_all(root.path().join(".agents/skills/live")).unwrap();
+        assert_eq!(activate(), "/live args");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn polling_replaces_catalog_after_add_edit_remove_and_stops_on_drop() {
         let root = tempfile::tempdir().unwrap();
         let runtime = crate::runtime::Runtime::new(root.path(), "gpt-5.4").unwrap();
@@ -716,6 +752,9 @@ mod tests {
         }));
         assert_eq!(receive.recv().await.unwrap(), commands(&[]));
         write_skill(root.path(), "First description", "first body");
+        let before_tick = runtime.prompt_skills().await.unwrap();
+        assert_eq!(commands(&before_tick.skills), commands(&[]));
+        drop(before_tick);
         tokio::time::advance(std::time::Duration::from_secs(5)).await;
         let added = receive.recv().await.unwrap();
         assert!(added.contains(&("live".into(), "First description".into())));
@@ -723,7 +762,7 @@ mod tests {
         tokio::time::advance(std::time::Duration::from_secs(5)).await;
         let edited = receive.recv().await.unwrap();
         assert!(edited.contains(&("live".into(), "Second description".into())));
-        let current = runtime.current_skills().await.unwrap();
+        let current = runtime.prompt_skills().await.unwrap();
         let mut items = vec![Item::text(ItemKind::User, "/live")];
         expand_items(&current.skills, &mut items);
         let Part::Text(text) = &items[0].parts[0] else {
@@ -750,7 +789,7 @@ mod tests {
         )
         .unwrap();
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
-        let task = tokio::spawn(poll_commands(runtime, move |commands| {
+        let task = tokio::spawn(poll_commands(runtime.clone(), move |commands| {
             send.send(commands).unwrap();
         }));
         assert!(
@@ -763,6 +802,13 @@ mod tests {
         );
         write_skill(root.path(), "Changed description", "body");
         tokio::time::advance(std::time::Duration::from_secs(60)).await;
+        assert!(matches!(
+            receive.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+        ));
+        let forced = runtime.current_skills().await.unwrap();
+        assert!(commands(&forced.skills).contains(&("live".into(), "Changed description".into())));
+        tokio::task::yield_now().await;
         assert!(matches!(
             receive.try_recv(),
             Err(tokio::sync::mpsc::error::TryRecvError::Empty)
@@ -805,13 +851,10 @@ mod tests {
         .await
         .unwrap();
         std::fs::write(&mcp_config, "invalid JSON").unwrap();
-        assert!(
-            runtime
-                .polled_skills()
-                .await
-                .unwrap_err()
-                .contains("invalid MCP config")
-        );
+        assert!(matches!(
+            runtime.prompt_skills().await,
+            Err(error) if error.contains("invalid MCP config")
+        ));
         let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
         let task = tokio::spawn(poll_commands(runtime, move |commands| {
             send.send(commands).unwrap();

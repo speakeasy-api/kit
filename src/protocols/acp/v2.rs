@@ -1521,7 +1521,7 @@ impl Server {
                 let polling = std::pin::pin!(skill_catalog::poll_commands(runtime, |commands| {
                     let _ = sink.update(available_commands_update(session_id.clone(), commands));
                 }));
-                // Dropping the losing future stops polling with its session.
+                // Dropping the losing future unsubscribes this session from the catalog.
                 let _ = select(actor, select(polling, info)).await;
             }
         });
@@ -2478,7 +2478,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
     let structured = preparation
         .structured_completion
         .then_some((preparation.tasks, preparation.background_jobs));
-    // Retain cancellation up to insertion: no claim crosses skill discovery,
+    // Retain cancellation up to insertion: no claim crosses catalog acquisition,
     // a prior turn's background settlement, or any other await.
     let prepare = async {
         activity.check_prompt_admission()?;
@@ -2487,7 +2487,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
         }
         let current = preparation
             .runtime
-            .current_skills()
+            .prompt_skills()
             .await
             .map_err(AcpRuntimeError::Loop)?;
         integration.begin_prompt(session_id)?;
@@ -2660,7 +2660,7 @@ async fn insert_steers<S: ModelSession>(
     }
     let current = match select(
         std::pin::pin!(cancellation.cancelled()),
-        std::pin::pin!(preparation.runtime.current_skills()),
+        std::pin::pin!(preparation.runtime.prompt_skills()),
     )
     .await
     {

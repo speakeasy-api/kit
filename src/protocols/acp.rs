@@ -2243,7 +2243,7 @@ impl Server {
                     let _ = connection
                         .send_notification(available_commands_update(session_id.clone(), commands));
                 }));
-                // Dropping the losing future stops polling with its session.
+                // Dropping the losing future unsubscribes this session from the catalog.
                 let _ = select(actor, select(polling, info)).await;
             }
         });
@@ -3326,7 +3326,7 @@ async fn drive_runtime_prompt<S: ModelSession>(
         let _ = settle_background_jobs(tasks, background_jobs).await?;
     }
     let current = runtime
-        .current_skills()
+        .prompt_skills()
         .await
         .map_err(AcpRuntimeError::Loop)?;
     background_jobs.begin_turn();
@@ -7599,7 +7599,7 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn live_prompt_boundary_refreshes_plugin_skill_catalog() {
+    async fn prompt_without_coordinator_refreshes_plugin_skill_catalog() {
         let root = tempfile::tempdir().unwrap();
         let config = root.path().join("config.toml");
         std::fs::write(&config, "").unwrap();

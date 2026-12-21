@@ -48,7 +48,9 @@ use crate::{
     },
 };
 
+mod catalog;
 pub(crate) mod mcp_skills;
+mod published_skill;
 
 #[cfg(test)]
 #[allow(
@@ -892,6 +894,7 @@ pub struct Runtime {
     dynamic_skill_tool: Option<Arc<dyn Tool>>,
     skills: Arc<SkillRegistry>,
     skill_poll_interval: Duration,
+    catalog: catalog::Catalog,
     skill_scan: tokio::sync::Mutex<SkillScanCache>,
     skill_package_roots: Vec<PathBuf>,
     skill_directories: Vec<PathBuf>,
@@ -1021,6 +1024,7 @@ impl Runtime {
             dynamic_skill_tool: None,
             skills,
             skill_poll_interval: Duration::from_secs(5),
+            catalog: catalog::Catalog::default(),
             skill_scan: tokio::sync::Mutex::new(SkillScanCache::default()),
             skill_package_roots: Vec::new(),
             skill_directories: Vec::new(),
@@ -1860,6 +1864,7 @@ impl Runtime {
             dynamic_skill_tool,
             skills,
             skill_poll_interval: self.skill_poll_interval,
+            catalog: catalog::Catalog::default(),
             skill_scan: tokio::sync::Mutex::new(SkillScanCache::default()),
             skill_package_roots,
             skill_directories,
@@ -2003,19 +2008,25 @@ impl Runtime {
     // committed only after a successful scan; cancellation leaves the previous
     // snapshot intact. No caller acquires this gate while holding a plugin lease.
     pub(crate) async fn polled_skills(&self) -> Result<Arc<[Skill]>, String> {
+        self.background_skills(false).await
+    }
+
+    async fn background_skills(&self, remote: bool) -> Result<Arc<[Skill]>, String> {
         let mut cache = self.skill_scan.lock().await;
-        if let Some((scanned, skills)) = &cache.polled
+        if !remote
+            && let Some((scanned, skills)) = &cache.polled
             && (self.skill_poll_interval.is_zero() || scanned.elapsed() < self.skill_poll_interval)
         {
             return Ok(Arc::clone(skills));
         }
         let cached_local = cache.local_snapshot.clone();
         let (current, next_local, next_merged) = self
-            .scan_skills(false, false, cached_local, cache.merged.as_ref())
+            .scan_skills(remote, false, cached_local, cache.merged.as_ref())
             .await?;
         cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
         cache.merged = next_merged;
+        self.catalog.publish(&current);
         Ok(current.skills)
     }
 
@@ -2028,6 +2039,7 @@ impl Runtime {
         cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
         cache.merged = next_merged;
+        self.catalog.publish(&current);
         Ok(current)
     }
 
@@ -2183,11 +2195,20 @@ impl Runtime {
             }
             Ok::<(), String>(())
         };
-        let ((), (local_skills, next_local)) = futures_util::future::try_join(
+        // A rejected MCP/plugin candidate must not freeze unrelated local edits.
+        // Explicit scans and initial setup still report configuration errors.
+        let (reload, local) = futures_util::future::join(
             refresh,
             self.discover_local_skills(cached_local, !refresh_remote),
         )
-        .await?;
+        .await;
+        if let Err(error) = reload {
+            if pin_generation || self.catalog.reader().borrow().is_none() {
+                return Err(error);
+            }
+            tracing::debug!(%error, "retaining the previous plugin generation");
+        }
+        let (local_skills, next_local) = local?;
         // Always take a read lease around plugin snapshot selection so polling
         // cannot observe an outgoing generation while a publication holds the
         // writer; only `current_skills` keeps the lease alive across return.
@@ -2199,7 +2220,7 @@ impl Runtime {
             }
             None => (None, None),
         };
-        let (skills, next_merged) = match (local_skills, snapshot) {
+        let (skills, next_merged) = match (local_skills, snapshot.clone()) {
             (LocalSkills::Cached(local), Some(snapshot)) if !snapshot.skills.is_empty() => {
                 if let Some(cached) = cached_merged
                     && cached
@@ -2260,6 +2281,7 @@ impl Runtime {
         Ok((
             CurrentSkills {
                 skills,
+                resolved: snapshot,
                 _generation: generation,
                 _plugin_runtime: if pin_generation {
                     self.plugin_runtime.clone()
@@ -2288,7 +2310,14 @@ impl Runtime {
         background_jobs: BackgroundJobs,
         skills: Arc<SkillRegistry>,
     ) -> ComposeOnly {
-        self.compose_with_jobs_and_mcp(depth, subagents, background_jobs, skills, self.mcp.clone())
+        self.compose_with_jobs_and_mcp(
+            depth,
+            subagents,
+            background_jobs,
+            skills,
+            self.mcp.clone(),
+            false,
+        )
     }
 
     fn compose_with_jobs_and_mcp(
@@ -2298,6 +2327,7 @@ impl Runtime {
         background_jobs: BackgroundJobs,
         skills: Arc<SkillRegistry>,
         mcp: crate::tools::mcp::McpRuntime,
+        live_catalog: bool,
     ) -> ComposeOnly {
         let mut children = agentkit_tools_core::ToolRegistry::new()
             .with(Observed::new(ArtifactTool::new(crate::artifacts::base(
@@ -2353,6 +2383,16 @@ impl Runtime {
                         self.skill_directories.clone(),
                     )) as Arc<dyn Tool>
                 })
+        });
+        let local = local.map(|inner| {
+            if live_catalog {
+                Arc::new(published_skill::PublishedSkillTool::new(
+                    inner,
+                    self.catalog.reader(),
+                )) as Arc<dyn Tool>
+            } else {
+                inner
+            }
         });
         children.register(observe_shared(Arc::new(
             mcp_skills::InventorySkillTool::new(local, mcp),
@@ -3218,6 +3258,7 @@ impl Runtime {
                 background_jobs.clone(),
                 skills,
                 mcp.clone(),
+                !self.skill_poll_interval().is_zero(),
             ))
             .task_manager(task_manager);
         if let Some(hooks) = &self.hooks {
@@ -3303,6 +3344,7 @@ impl Runtime {
 
 pub(crate) struct CurrentSkills {
     pub(crate) skills: Arc<[Skill]>,
+    resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
     _generation: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     _plugin_runtime: Option<crate::plugins::PluginRuntime>,
 }
