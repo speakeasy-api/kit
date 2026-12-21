@@ -21,7 +21,7 @@ jobs:
         with:
           shared-key: linux-lint-v2
       - name: Ensure Linux build prerequisites
-        run: command -v cc cmake pkg-config >/dev/null || mise run setup:linux
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: mise run test:scripts
       - run: mise run lint
 
@@ -37,7 +37,7 @@ jobs:
         with:
           shared-key: linux-test-v2
       - name: Ensure Linux build prerequisites
-        run: command -v cc cmake pkg-config >/dev/null || mise run setup:linux
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: scripts/isolated-home.sh cargo nextest run --locked --no-fail-fast
 
   # The container images build without the tui feature.
@@ -53,7 +53,7 @@ jobs:
         with:
           shared-key: linux-headless-v2
       - name: Ensure Linux build prerequisites
-        run: command -v cc cmake pkg-config >/dev/null || mise run setup:linux
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: scripts/isolated-home.sh cargo nextest run --locked --no-default-features --no-fail-fast
 
   # Build and smoke-check production-linked full and headless Linux binaries in parallel with tests.
@@ -66,7 +66,7 @@ jobs:
         with:
           shared-key: linux-build-v2
       - name: Ensure Linux build prerequisites
-        run: command -v cc cmake pkg-config >/dev/null || mise run setup:linux
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: mise run build
       - name: Check the full binary
         run: target/debug/kit --version

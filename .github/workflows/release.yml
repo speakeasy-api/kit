@@ -212,7 +212,18 @@ jobs:
         with:
           shared-key: release-linux-${{ matrix.arch }}
       - name: Ensure Linux build prerequisites
-        run: command -v cc cmake pkg-config >/dev/null || mise run setup:linux
+        shell: bash
+        run: |
+          if grep -q 'cubeb-sys' Cargo.toml; then
+            # Older unpublished release candidates still build cubeb and need
+            # audio headers (and ARM64 shim removal before libasound2-dev).
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              sudo apt-get remove -y liboss4-salsa-asound2
+            fi
+            mise run setup:linux
+          else
+            (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
+          fi
       - name: Build and package
         shell: bash
         run: |
