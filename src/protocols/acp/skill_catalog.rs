@@ -186,35 +186,66 @@ impl SkillCatalogMonitor {
         submit: impl FnOnce(Vec<Item>) -> Result<(), E>,
     ) -> Result<(), SubmitError<E>> {
         let mut current = catalog(skills).map_err(SubmitError::Catalog)?;
-        let mut descriptions = skills
-            .iter()
-            .map(|skill| (skill.name.clone(), skill.description.clone()))
-            .collect::<BTreeMap<_, _>>();
-        if let Some(mcp) = &self.mcp {
-            merge_mcp_inventory(&mut current, &mut descriptions, mcp.skill_inventory());
+        let remote_inventory = self.mcp.as_ref().map(|mcp| mcp.skill_inventory());
+        if let Some(inventory) = &remote_inventory {
+            for remote in inventory {
+                current.insert(remote.selector(), remote.skill.fingerprint);
+            }
         }
-        if let Some(notification) = notification(&self.baseline, &current, &descriptions) {
-            user_items.insert(0, Item::notification(notification));
+        let changed = self.baseline != current;
+        if changed {
+            let mut descriptions = skills
+                .iter()
+                .map(|skill| (skill.name.clone(), skill.description.clone()))
+                .collect::<BTreeMap<_, _>>();
+            if let Some(inventory) = remote_inventory {
+                for remote in inventory {
+                    descriptions.insert(remote.selector(), mcp_description(&remote));
+                }
+            }
+            if let Some(notification) = notification(&self.baseline, &current, &descriptions) {
+                user_items.insert(0, Item::notification(notification));
+            }
         }
         submit(user_items).map_err(SubmitError::Submit)?;
-        self.baseline = current;
+        if changed {
+            self.baseline = current;
+        }
         Ok(())
     }
 }
 
 fn catalog(skills: &[Skill]) -> serde_json::Result<Catalog> {
+    let mut scratch = Vec::new();
+    let mut resources = Vec::new();
     skills
         .iter()
-        .map(|skill| Ok((skill.name.clone(), fingerprint(skill)?)))
+        .map(|skill| {
+            Ok((
+                skill.name.clone(),
+                fingerprint_with(skill, &mut scratch, &mut resources)?,
+            ))
+        })
         .collect()
 }
 
+#[cfg(test)]
 fn fingerprint(skill: &Skill) -> serde_json::Result<blake3::Hash> {
-    let mut resources = skill
-        .resources
-        .iter()
-        .map(|path| path.strip_prefix(&skill.base_dir).unwrap_or(path))
-        .collect::<Vec<_>>();
+    fingerprint_with(skill, &mut Vec::new(), &mut Vec::new())
+}
+
+fn fingerprint_with<'a>(
+    skill: &'a Skill,
+    scratch: &mut Vec<u8>,
+    resources: &mut Vec<&'a std::path::Path>,
+) -> serde_json::Result<blake3::Hash> {
+    resources.clear();
+    resources.extend(
+        skill
+            .resources
+            .iter()
+            .map(|path| path.strip_prefix(&skill.base_dir).unwrap_or(path)),
+    );
     resources.sort();
     let semantic = Fingerprint {
         description: &skill.description,
@@ -226,9 +257,11 @@ fn fingerprint(skill: &Skill) -> serde_json::Result<blake3::Hash> {
             allowed_tools: skill.frontmatter.allowed_tools.as_deref(),
         },
     };
+    scratch.clear();
+    serde_json::to_writer(&mut *scratch, &semantic)?;
     let mut fingerprint = blake3::Hasher::new();
-    fingerprint.update(&serde_json::to_vec(&semantic)?);
-    for resource in resources {
+    fingerprint.update(scratch);
+    for resource in resources.iter() {
         let path = resource.as_os_str().as_encoded_bytes();
         fingerprint.update(&(path.len() as u64).to_le_bytes());
         fingerprint.update(path);
@@ -236,6 +269,14 @@ fn fingerprint(skill: &Skill) -> serde_json::Result<blake3::Hash> {
     Ok(fingerprint.finalize())
 }
 
+fn mcp_description(remote: &crate::tools::mcp::RemoteSkill) -> String {
+    format!(
+        "MCP skill from {} (untrusted metadata only): {} — {}",
+        remote.server, remote.skill.name, remote.skill.description
+    )
+}
+
+#[cfg(test)]
 fn merge_mcp_inventory(
     catalog: &mut Catalog,
     descriptions: &mut BTreeMap<String, String>,
@@ -244,13 +285,7 @@ fn merge_mcp_inventory(
     for remote in inventory {
         let selector = remote.selector();
         catalog.insert(selector.clone(), remote.skill.fingerprint);
-        descriptions.insert(
-            selector,
-            format!(
-                "MCP skill from {} (untrusted metadata only): {} — {}",
-                remote.server, remote.skill.name, remote.skill.description
-            ),
-        );
+        descriptions.insert(selector, mcp_description(&remote));
     }
 }
 
