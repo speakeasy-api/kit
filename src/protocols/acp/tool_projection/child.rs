@@ -32,10 +32,13 @@ pub(crate) fn publish(request: &ToolRequest, items: &[Value], truncated: bool) {
 fn patches(request: &ToolRequest, items: &[Value], truncated: bool) -> Vec<Value> {
     // Defend this boundary as well as ChildOutput's shared capture budget.
     if items.len() > MAX_ITEMS
-        || items.iter().fold(0usize, |bytes, item| {
-            bytes
-                .saturating_add(serde_json::to_vec(item).map_or(MAX_BYTES + 1, |value| value.len()))
-        }) > MAX_BYTES
+        || items
+            .iter()
+            .try_fold(0usize, |bytes, item| {
+                crate::compose_output::value_json_bytes_within(item, MAX_BYTES - bytes)
+                    .map(|len| bytes + len)
+            })
+            .is_none()
     {
         return Vec::new();
     }

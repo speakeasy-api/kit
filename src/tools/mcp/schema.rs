@@ -100,7 +100,7 @@ pub(super) fn search_entry(
     let mut entry = Value::Object(Map::new());
     scope.text(&mut entry, "name", &spec.name.0)?;
     scope.text(&mut entry, "description", &spec.description)?;
-    if spec.input_schema.to_string().len() <= INLINE_BYTES
+    if crate::compose_output::value_json_bytes_within(&spec.input_schema, INLINE_BYTES).is_some()
         && !has_long_description(&spec.input_schema)
     {
         entry["input_schema"] = spec.input_schema.clone();
@@ -242,7 +242,7 @@ impl Tool for ToolSchema {
         request: ToolRequest,
         _: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: SchemaInput = serde_json::from_value(request.input.clone())
+        let input: SchemaInput = <SchemaInput as serde::Deserialize>::deserialize(&request.input)
             .map_err(|error| ToolError::InvalidInput(error.to_string()))?;
         if !(1..=32).contains(&input.limit) {
             return Err(ToolError::InvalidInput(
@@ -349,38 +349,66 @@ fn walk(scope: &DiscoveryScope, schema: &Value, input: &SchemaInput) -> Result<V
         ("children_incomplete", false.into()),
     ]);
     scope.text(&mut output, "pointer", &input.pointer)?;
-    let entries: Box<dyn Iterator<Item = (String, &Value)> + '_> = match node {
-        Value::Object(values) => Box::new(
-            values
-                .iter()
-                .skip(input.offset)
-                .take(input.limit)
-                .map(|(key, value)| (key.replace('~', "~0").replace('/', "~1"), value)),
-        ),
-        Value::Array(values) => Box::new(
-            values
+    let mut used = crate::compose_output::value_json_bytes_within(&output, SEARCH_RESULT_BYTE_CAP)
+        .unwrap_or(SEARCH_RESULT_BYTE_CAP + 1);
+    let mut children = Vec::new();
+    let mut child_pointer = String::with_capacity(input.pointer.len() + 32);
+    child_pointer.push_str(&input.pointer);
+    child_pointer.push('/');
+    let prefix_len = child_pointer.len();
+    let mut append_child = |child_ptr: &str, value: &Value| -> Result<bool, ToolError> {
+        let child = summary(scope, value, child_ptr)?;
+        // Reserve envelope/continuation room. Each single summary is bounded;
+        // escaped UTF-8 and artifact paths count toward the actual JSON budget.
+        let Some(remaining) = SEARCH_RESULT_BYTE_CAP.checked_sub(used.saturating_add(256)) else {
+            return Ok(false);
+        };
+        let Some(child_bytes) = crate::compose_output::value_json_bytes_within(&child, remaining)
+        else {
+            return Ok(false);
+        };
+        used += child_bytes + 1;
+        children.push(child);
+        Ok(true)
+    };
+    match node {
+        Value::Object(values) => {
+            for (key, value) in values.iter().skip(input.offset).take(input.limit) {
+                if key.contains(['~', '/']) {
+                    for ch in key.chars() {
+                        match ch {
+                            '~' => child_pointer.push_str("~0"),
+                            '/' => child_pointer.push_str("~1"),
+                            _ => child_pointer.push(ch),
+                        }
+                    }
+                } else {
+                    child_pointer.push_str(key);
+                }
+                let kept = append_child(&child_pointer, value)?;
+                child_pointer.truncate(prefix_len);
+                if !kept {
+                    break;
+                }
+            }
+        }
+        Value::Array(values) => {
+            for (index, value) in values
                 .iter()
                 .enumerate()
                 .skip(input.offset)
                 .take(input.limit)
-                .map(|(index, value)| (index.to_string(), value)),
-        ),
-        _ => Box::new(std::iter::empty()),
-    };
-    let mut children = Vec::new();
-    for (key, value) in entries {
-        let child = summary(scope, value, &format!("{}/{key}", input.pointer))?;
-        // Reserve envelope/continuation room. Each single summary is bounded;
-        // escaped UTF-8 and artifact paths count toward the actual JSON budget.
-        let used = output.to_string().len()
-            + children
-                .iter()
-                .map(|v: &Value| v.to_string().len() + 1)
-                .sum::<usize>();
-        if used + child.to_string().len() + 256 > SEARCH_RESULT_BYTE_CAP {
-            break;
+            {
+                use std::fmt::Write as _;
+                let _ = write!(child_pointer, "{index}");
+                let kept = append_child(&child_pointer, value)?;
+                child_pointer.truncate(prefix_len);
+                if !kept {
+                    break;
+                }
+            }
         }
-        children.push(child);
+        _ => {}
     }
     let next = input.offset + children.len();
     let children_incomplete = input.offset != 0 || next < total;
@@ -399,7 +427,7 @@ fn walk(scope: &DiscoveryScope, schema: &Value, input: &SchemaInput) -> Result<V
         }
         output["next_offset"] = next.into();
     }
-    if output.to_string().len() > SEARCH_RESULT_BYTE_CAP {
+    if crate::compose_output::value_json_bytes_within(&output, SEARCH_RESULT_BYTE_CAP).is_none() {
         return Err(ToolError::ExecutionFailed(
             "schema response exceeds byte cap".into(),
         ));
@@ -524,5 +552,38 @@ mod tests {
         .unwrap();
         assert_eq!(result["children"][0]["value"], "#/ref");
         assert_eq!(result["incomplete"], false);
+    }
+
+    #[test]
+    fn schema_walk_escapes_child_pointers_and_respects_budget_incrementally() {
+        let scope = DiscoveryScope::testing();
+        let mut props = Map::new();
+        for i in 0..32 {
+            props.insert(
+                format!("a~b/c_{i:02}"),
+                json!({
+                    "type": "string",
+                    "description": "\\".repeat(PREVIEW_BYTES),
+                }),
+            );
+        }
+        let schema = Value::Object(props);
+        let result = walk(
+            &scope,
+            &schema,
+            &SchemaInput {
+                schema_ref: "schema_v1_test".into(),
+                pointer: String::new(),
+                offset: 0,
+                limit: 32,
+            },
+        )
+        .unwrap();
+        let children = result["children"].as_array().unwrap();
+        assert!(!children.is_empty() && children.len() < 32);
+        assert_eq!(children[0]["pointer"], "/a~0b~1c_00");
+        assert_eq!(result["next_offset"], children.len());
+        assert_eq!(result["children_incomplete"], true);
+        assert!(serde_json::to_vec(&result).unwrap().len() <= SEARCH_RESULT_BYTE_CAP);
     }
 }
