@@ -117,7 +117,7 @@ jobs:
             # Notes and the announcement both run the candidate CLI. Reject
             # pre-federation candidates before building or publishing them.
             if ! git grep -qF 'pub token_command: Vec<String>,' \
-                "$release_sha" -- src/workload_auth.rs; then
+                "$release_sha" -- src/workload_auth.rs crates/kit-core/src/workload_auth.rs; then
               echo "::error::$current_tag predates Kit workload token commands. Rerun the failed publishing jobs from the original release workflow run for $source_sha."
               exit 1
             fi
@@ -137,22 +137,36 @@ jobs:
             fi
 
             CURRENT_VERSION=$cargo_version NEXT_VERSION=$version python3 <<'PY'
+          import json
           import os
           import re
+          import subprocess
           from pathlib import Path
 
           current = re.escape(os.environ["CURRENT_VERSION"])
           replacement = os.environ["NEXT_VERSION"]
 
-          def update(path, pattern):
+          def update(path, pattern, expected_count=1):
               source = Path(path).read_text()
               changed, count = re.subn(pattern, lambda match: match.group(1) + replacement + match.group(2), source)
-              if count != 1:
-                  raise SystemExit(f"expected one version entry in {path}, found {count}")
+              if count != expected_count:
+                  raise SystemExit(f"expected {expected_count} version entries in {path}, found {count}")
               Path(path).write_text(changed)
 
-          update("Cargo.toml", rf'(?ms)(^\[package\].*?^version = "){current}(")')
-          update("Cargo.lock", rf'(?m)(^\[\[package\]\]\nname = "kit"\nversion = "){current}(")')
+          update("Cargo.toml", rf'(?ms)(^\[(?:workspace\.)?package\].*?^version = "){current}(")')
+          metadata = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          workspace_names = sorted(pkg["name"] for pkg in metadata["packages"])
+          names_pattern = "|".join(re.escape(name) for name in workspace_names)
+          update(
+              "Cargo.lock",
+              rf'(?m)(^\[\[package\]\]\nname = "(?:{names_pattern})"\nversion = "){current}(")',
+              expected_count=len(workspace_names),
+          )
           PY
             cargo metadata --locked --no-deps --format-version 1 >/dev/null
             git diff --check

@@ -44,13 +44,13 @@ run = "cargo fmt"
 description = "Format check and Clippy with warnings denied"
 run = [
     "cargo fmt --check",
-    "cargo clippy --locked --all-targets --all-features -- -D warnings",
+    "cargo clippy --locked --workspace --all-targets --all-features -- -D warnings",
     "cargo clippy --locked --all-targets --no-default-features -- -D warnings",
 ]
 
 [tasks.test]
 description = "Rust tests; arguments pass through, e.g. mise run test -- --test cli or mise run test -- --test runtime some_case"
-run = "scripts/isolated-home.sh cargo test --locked"
+run = "scripts/cargo-test.sh"
 
 [tasks."test:headless"]
 description = "Rust tests without the tui feature; arguments pass through like test"

@@ -1,0 +1,92 @@
+[package]
+name = "kit-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+doctest = false
+
+[dependencies]
+a2a-protocol-client.workspace = true
+a2a-protocol-server.workspace = true
+a2a-protocol-types.workspace = true
+agenthooksprotocol.workspace = true
+agent-client-protocol.workspace = true
+agent-client-protocol-schema.workspace = true
+agent-client-protocol-http.workspace = true
+agentkit-acp.workspace = true
+agentkit-adapter-completions.workspace = true
+agentkit-core.workspace = true
+agentkit-compaction.workspace = true
+agentkit-loop.workspace = true
+agentkit-mcp.workspace = true
+agentkit-http.workspace = true
+agentkit-plugins.workspace = true
+agentkit-provider-anthropic.workspace = true
+agentkit-provider-gemini.workspace = true
+agentkit-provider-openai.workspace = true
+agentkit-provider-openrouter.workspace = true
+agentkit-task-manager.workspace = true
+agentkit-tool-compose.workspace = true
+agentkit-tool-skills.workspace = true
+agentkit-tools-core.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+clap.workspace = true
+flate2.workspace = true
+ignore.workspace = true
+futures-util.workspace = true
+getrandom.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+image.workspace = true
+jsonwebtoken.workspace = true
+keyring.workspace = true
+jsonschema.workspace = true
+neo_frizbee.workspace = true
+notify.workspace = true
+opentelemetry.workspace = true
+opentelemetry-otlp.workspace = true
+opentelemetry_sdk.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+rpassword.workspace = true
+runlet.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+toml.workspace = true
+toml_edit.workspace = true
+tower.workspace = true
+tracing.workspace = true
+tracing-opentelemetry.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+zip.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[dev-dependencies]
+tokio-rustls.workspace = true
+tokio-tungstenite.workspace = true
+jsonwebtoken = { workspace = true, features = ["use_pem"] }
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true
