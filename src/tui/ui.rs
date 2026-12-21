@@ -1464,6 +1464,18 @@ fn draw_body(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime, ar
     }
 }
 
+fn borrow_line<'a>(line: &'a Line<'_>) -> Line<'a> {
+    Line {
+        style: line.style,
+        alignment: line.alignment,
+        spans: line
+            .spans
+            .iter()
+            .map(|span| Span::styled(span.content.as_ref(), span.style))
+            .collect(),
+    }
+}
+
 fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime, area: Rect) {
     let [text_area, bar_area] =
         Layout::horizontal([Constraint::Min(1), Constraint::Length(1)]).areas(area);
@@ -1486,7 +1498,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     let width = inner.width.max(1) as usize;
     app.viewport = inner.height as usize;
     refresh_transcript_cache_with_images(app, images, width);
-    let working_rows = if app.working() {
+    let working_rows: Vec<CachedTranscriptRow> = if app.working() {
         wrap_linked_tagged_owned(
             [(LinkedLine::plain(working_line(app)), (None, None, None))],
             width,
@@ -1516,76 +1528,66 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     app.row_calls.reserve(height);
     app.row_code.reserve(height);
     app.row_links.reserve(height);
+    let mut visible: Vec<Line<'_>> = Vec::with_capacity(height);
     let end = offset.saturating_add(height);
     let selection_range = app.selection.map(|selection| selection.ordered());
     let mut row_widths = selection_range.map(|_| Vec::with_capacity(height));
     let mut user_rules = Vec::new();
     let mut visible_images: Vec<(usize, usize, Option<String>, i16)> = Vec::new();
+    let blocks = &app.blocks;
+    let prefixes = &app.transcript_prefixes;
+    let cache = &app.transcript_cache;
     let row_calls = &mut app.row_calls;
     let row_code = &mut app.row_code;
     let row_links = &mut app.row_links;
-    let mut emit_row = |frame: &mut Frame<'_>,
-                        row: Option<&crate::tui::app::CachedTranscriptRow>,
-                        code: Option<CodeHit>| {
-        let vis_row = row_links.len();
-        if let Some(row) = row {
-            if vis_row < height {
-                frame.render_widget(
-                    &row.0,
-                    Rect::new(inner.x, inner.y + vis_row as u16, inner.width, 1),
-                );
-            }
-            if let (Some((sel_start, sel_end)), Some(widths)) =
-                (selection_range, row_widths.as_mut())
-            {
-                let line_index = offset + vis_row;
-                widths.push(if line_index >= sel_start.0 && line_index <= sel_end.0 {
-                    row.0.width()
-                } else {
-                    0
-                });
-            }
-            row_calls.push(row.1.0.clone());
-            row_code.push(code);
-            row_links.push(row.2.clone());
-        } else {
-            if let Some(widths) = row_widths.as_mut() {
-                widths.push(0);
-            }
-            row_calls.push(None);
-            row_code.push(None);
-            row_links.push(Vec::new());
-        }
-    };
-    if offset < transcript_rows && !app.blocks.is_empty() {
-        let mut block_index = app
-            .transcript_prefixes
+    if offset < transcript_rows && !blocks.is_empty() {
+        let mut block_index = prefixes
             .partition_point(|prefix| *prefix <= offset)
             .saturating_sub(1)
-            .min(app.blocks.len() - 1);
-        while block_index < app.blocks.len() {
-            let span_start = app.transcript_prefixes[block_index];
+            .min(blocks.len() - 1);
+        while block_index < blocks.len() {
+            let span_start = prefixes[block_index];
             if span_start >= end {
                 break;
             }
-            if app.transcript_prefixes[block_index + 1] == span_start {
+            if prefixes[block_index + 1] == span_start {
                 block_index += 1;
                 continue;
             }
             let separator_rows = usize::from(span_start > 0);
             if separator_rows > 0 && offset <= span_start && span_start < end {
-                emit_row(frame, None, None);
+                visible.push(Line::default());
+                if let Some(widths) = row_widths.as_mut() {
+                    widths.push(0);
+                }
+                row_calls.push(None);
+                row_code.push(None);
+                row_links.push(Vec::new());
             }
             let content_start = span_start + separator_rows;
-            if let Some(block) = &app.transcript_cache[block_index] {
+            if let Some(block) = &cache[block_index] {
                 let first_row = offset.saturating_sub(content_start);
                 for (row_index, row) in block.rows.iter().enumerate().skip(first_row) {
                     let absolute = content_start + row_index;
                     if absolute >= end {
                         break;
                     }
-                    emit_row(frame, Some(row), block.resolved_code_hit(row_index));
-                    if matches!(app.blocks[block_index], Block::User(_))
+                    let vis_row = visible.len();
+                    if let (Some((sel_start, sel_end)), Some(widths)) =
+                        (selection_range, row_widths.as_mut())
+                    {
+                        let line_index = offset + vis_row;
+                        widths.push(if line_index >= sel_start.0 && line_index <= sel_end.0 {
+                            row.0.width()
+                        } else {
+                            0
+                        });
+                    }
+                    visible.push(borrow_line(&row.0));
+                    row_calls.push(row.1.0.clone());
+                    row_code.push(block.resolved_code_hit(row_index));
+                    row_links.push(row.2.clone());
+                    if matches!(blocks[block_index], Block::User(_))
                         && row_index + 1 == block.rows.len()
                     {
                         user_rules.push(absolute - offset);
@@ -1611,7 +1613,13 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     if !working_rows.is_empty() && transcript_rows < end {
         let separator_row = transcript_rows;
         if offset <= separator_row && separator_row < end {
-            emit_row(frame, None, None);
+            visible.push(Line::default());
+            if let Some(widths) = row_widths.as_mut() {
+                widths.push(0);
+            }
+            row_calls.push(None);
+            row_code.push(None);
+            row_links.push(Vec::new());
         }
         let content_start = separator_row + 1;
         let first_row = offset.saturating_sub(content_start);
@@ -1619,9 +1627,24 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             if content_start + row_index >= end {
                 break;
             }
-            emit_row(frame, Some(row), row.1.1.clone());
+            let vis_row = visible.len();
+            if let (Some((sel_start, sel_end)), Some(widths)) =
+                (selection_range, row_widths.as_mut())
+            {
+                let line_index = offset + vis_row;
+                widths.push(if line_index >= sel_start.0 && line_index <= sel_end.0 {
+                    row.0.width()
+                } else {
+                    0
+                });
+            }
+            visible.push(borrow_line(&row.0));
+            row_calls.push(row.1.0.clone());
+            row_code.push(row.1.1.clone());
+            row_links.push(row.2.clone());
         }
     }
+    frame.render_widget(Paragraph::new(visible), inner);
     if !user_rules.is_empty() {
         let rule = ratatui::symbols::border::ROUNDED
             .horizontal_bottom
@@ -9477,6 +9500,37 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn styled_arabic_ligature_preserves_both_graphemes_across_span_boundary() {
+            use ratatui::{Terminal, backend::TestBackend};
+            use std::path::PathBuf;
+
+            let mut app = App::new(
+                PathBuf::from("/workspace"),
+                "anthropic".into(),
+                "claude".into(),
+                String::new(),
+            );
+            app.session_setup = None;
+            app.apply(Update::AgentMessage {
+                id: "arabic-1".into(),
+                text: "**لا** next".into(),
+                append: false,
+            });
+            let mut images = ImageRuntime::disabled();
+            let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut app, &mut images))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let y = app.transcript_top as u16;
+            let x = app.transcript_left as u16;
+            assert_eq!(buffer[(x, y)].symbol(), "ل");
+            assert_eq!(buffer[(x + 1, y)].symbol(), "ا");
+            assert_eq!(buffer[(x + 2, y)].symbol(), " ");
+            assert_eq!(buffer[(x + 3, y)].symbol(), "n");
         }
     }
 }
