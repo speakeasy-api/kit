@@ -5553,6 +5553,27 @@ for line in sys.stdin:
         .expect("cancellation must target the in-flight request");
     }
 
+    async fn wait_for_request(log: &std::path::Path, method: &str) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let entries: Vec<Value> = std::fs::read_to_string(log)
+                    .unwrap_or_default()
+                    .lines()
+                    .filter_map(|line| serde_json::from_str(line).ok())
+                    .collect();
+                if entries.iter().any(|entry| {
+                    entry["method"] == method
+                        && (method != "session/close" || entry["sessionId"] == "base")
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("expected request did not reach the mock ACP child");
+    }
+
     async fn assert_fork_retains_serialization_until_remote_settlement(cancel: bool) {
         let root = tempfile::tempdir().unwrap();
         let release = root.path().join("release-fork");
@@ -5609,14 +5630,23 @@ for line in sys.stdin:
         let cancellation = controller.handle().checkpoint();
         let child = base.clone();
         let fork = tokio::spawn(async move { child.fork(None, None, &cancellation).await });
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        if cancel {
+        wait_for_request(&log, "session/fork").await;
+        let outcome = if cancel {
             controller.interrupt();
-        }
-        let outcome = tokio::time::timeout(HANDSHAKE + Duration::from_secs(5), fork)
-            .await
-            .unwrap()
-            .unwrap();
+            tokio::time::timeout(Duration::from_secs(5), fork)
+                .await
+                .unwrap()
+                .unwrap()
+        } else {
+            tokio::time::pause();
+            tokio::time::advance(HANDSHAKE + Duration::from_millis(100)).await;
+            let outcome = tokio::time::timeout(Duration::from_secs(5), fork)
+                .await
+                .unwrap()
+                .unwrap();
+            tokio::time::resume();
+            outcome
+        };
         if cancel {
             assert!(matches!(outcome, Err(ChildError::Cancelled)));
         } else {
@@ -5643,18 +5673,30 @@ for line in sys.stdin:
                 .text,
             "source survives cancellation"
         );
-        assert!(base.close().await.is_err());
+        let close_child = base.clone();
+        let close = tokio::spawn(async move { close_child.close().await });
+        wait_for_request(&log, "session/close").await;
+        tokio::time::pause();
+        tokio::time::advance(CANCEL_SETTLE + Duration::from_millis(100)).await;
+        let close_outcome = tokio::time::timeout(Duration::from_secs(5), close)
+            .await
+            .unwrap()
+            .unwrap();
+        tokio::time::resume();
+        assert!(close_outcome.is_err());
         assert_request_cancelled(&log, "session/close").await;
         std::fs::write(close_release, b"ready").unwrap();
         base.close().await.unwrap();
     }
 
     #[tokio::test]
-    async fn cancelled_or_timed_out_fork_retains_serialization_until_remote_settlement() {
-        tokio::join!(
-            assert_fork_retains_serialization_until_remote_settlement(true),
-            assert_fork_retains_serialization_until_remote_settlement(false),
-        );
+    async fn cancelled_fork_retains_serialization_until_remote_settlement() {
+        assert_fork_retains_serialization_until_remote_settlement(true).await;
+    }
+
+    #[tokio::test]
+    async fn timed_out_fork_retains_serialization_until_remote_settlement() {
+        assert_fork_retains_serialization_until_remote_settlement(false).await;
     }
 
     fn config_options_fixture() -> Vec<SessionConfigOption> {
