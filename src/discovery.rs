@@ -2,6 +2,7 @@
 
 use agentkit_core::TurnCancellation;
 use agentkit_loop::LoopError;
+use futures_util::future::{Either, select};
 use serde::Deserialize;
 
 use crate::{provider::SelectableAdapter, runtime::Runtime};
@@ -68,7 +69,7 @@ pub(crate) async fn discover(
         "",
         "\nReturn only the requested JSON with all fields and nonempty strings.",
     ] {
-        let text = Box::pin(Runtime::run_discovery(
+        let (text, released) = Box::pin(Runtime::run_discovery(
             config.clone(),
             depth,
             format!("{INSTRUCTIONS}\n\n{brief}{suffix}"),
@@ -78,6 +79,18 @@ pub(crate) async fn discover(
         .await?;
         if let Some(outcome) = Outcome::parse(&text) {
             return Ok(outcome);
+        }
+        if suffix.is_empty() {
+            // Only a retry depends on teardown. Dropping this receiver never
+            // cancels cleanup, including when the owning turn is interrupted.
+            let stop = cancellation.clone().unwrap_or_default();
+            let shutdown = crate::resilient_fs::shutdown_token();
+            let cancelled = std::pin::pin!(stop.cancelled());
+            let shutting_down = std::pin::pin!(shutdown.cancelled());
+            let interrupted = select(cancelled, shutting_down);
+            if let Either::Left(_) = select(interrupted, released).await {
+                return Err(LoopError::Cancelled);
+            }
         }
     }
     Err(LoopError::Provider(

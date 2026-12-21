@@ -413,6 +413,7 @@ fn manager_with_disconnected_session(
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -488,6 +489,7 @@ async fn close_does_not_block_listings_or_allow_stale_reuse() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -679,6 +681,89 @@ async fn discovery_respects_exhausted_owner_capacity() {
 }
 
 #[tokio::test]
+async fn discovery_retry_waits_cancellably_for_the_last_slot() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    for interrupt in [false, true] {
+        let root = tempfile::tempdir().unwrap();
+        let requests = root.path().join("requests.jsonl");
+        let release = root.path().join("release-close");
+        // The fixture echoes its prompt. Only the second process echoes a
+        // valid decision; the first must be allowed to close before it starts.
+        let kit = AcpHarnessProfile {
+            command: "python3".into(),
+            args: vec![
+                "-c".into(),
+                r#"import json, pathlib, runpy, sys
+if pathlib.Path('release-close').exists():
+    sys.argv.insert(2, '--close-release=release-second')
+    def reply(line):
+        request = json.loads(line)
+        if request.get('method') == 'session/prompt':
+            request['params']['prompt'] = [{'type':'text', 'text':'{"kind":"yield","reason":"done"}'}]
+        return json.dumps(request)
+    sys.stdin = map(reply, sys.stdin)
+runpy.run_path(sys.argv[1])"#.into(),
+                format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
+                fixture_path_arg("--request-log", &requests),
+                fixture_path_arg("--close-release", &release),
+            ],
+            permissions: Default::default(),
+        };
+        let mut manager = manager_with_generic_harness(root.path(), vec![]);
+        manager.config.harnesses =
+            AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+        manager
+            .tree_slots
+            .path
+            .set(root.path().join("slots"))
+            .unwrap();
+        let _permits = (1..MAX_LIVE_SUBAGENTS)
+            .map(|_| manager.reserve().unwrap())
+            .collect::<Vec<_>>();
+        let controller = agentkit_core::CancellationController::new();
+        let config = manager.discovery_config("parent");
+        let discovery = crate::discovery::discover(
+            crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "selected")
+                .unwrap(),
+            &config,
+            0,
+            crate::discovery::Brief {
+                user_direction: vec![],
+                prior_reply: None,
+                attachments: vec![],
+                work_history: String::new(),
+            },
+            Some(controller.handle().checkpoint()),
+        );
+        tokio::pin!(discovery);
+        tokio::select! {
+            result = &mut discovery => panic!("discovery settled before slot release: {result:?}"),
+            _ = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. })) => {}
+        }
+        assert_eq!(manager.capacity.available_permits(), 0);
+        if interrupt {
+            controller.interrupt();
+            assert!(matches!(
+                discovery.await,
+                Err(agentkit_loop::LoopError::Cancelled)
+            ));
+            assert_eq!(manager.capacity.available_permits(), 0);
+            std::fs::write(release, "").unwrap();
+        } else {
+            std::fs::write(release, "").unwrap();
+            assert!(matches!(
+                discovery.await.unwrap(),
+                crate::discovery::Outcome::Yield { .. }
+            ));
+            // A valid result must not wait for its own close.
+            assert_eq!(manager.capacity.available_permits(), 0);
+            std::fs::write(root.path().join("release-second"), "").unwrap();
+        }
+        wait_for_available_permits(&manager, 1).await;
+    }
+}
+
+#[tokio::test]
 async fn dropping_discovery_cancels_prompt_and_holds_permit_through_close() {
     use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
     let root = tempfile::tempdir().unwrap();
@@ -765,7 +850,7 @@ runpy.run_path(sys.argv[1])"#
     ));
     let close = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. }));
     tokio::pin!(close);
-    let text = tokio::select! {
+    let (text, _) = tokio::select! {
         result = discovery => result.unwrap(),
         _ = &mut close => panic!("discovery waited for session/close"),
     };
@@ -841,6 +926,7 @@ fn manager_with_generic_harness(root: &Path, args: Vec<String>) -> Subagents {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     })
@@ -2002,6 +2088,7 @@ async fn reusable_prompt_failure_remains_failed_idle_and_can_be_retried() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -2102,6 +2189,7 @@ async fn listing_includes_named_starting_and_idle_subagents() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });
@@ -2255,6 +2343,7 @@ async fn generic_harness_without_native_fork_returns_unsupported() {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     });

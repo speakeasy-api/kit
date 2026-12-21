@@ -74,6 +74,7 @@ fn config(root: &std::path::Path, mode: &str) -> ChildConfig {
         parent_id: None,
         parent_name: None,
         tree_slots: None,
+        inspection_only: false,
         prompt_cache_key: None,
         ahp_parent_event: None,
     }

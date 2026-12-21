@@ -995,6 +995,7 @@ impl Runtime {
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         });
@@ -1718,6 +1719,7 @@ impl Runtime {
             parent_id: previous.parent_id,
             parent_name: previous.parent_name,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         });
@@ -2384,6 +2386,14 @@ impl Runtime {
         if let Some(hooks) = &self.hooks {
             children = crate::ahp::hooked_tools(children, hooks);
         }
+        self.compose_from_registry(children, background_jobs)
+    }
+
+    fn compose_from_registry(
+        &self,
+        children: agentkit_tools_core::ToolRegistry,
+        background_jobs: BackgroundJobs,
+    ) -> ComposeOnly {
         let hidden_tools = children.clone();
         // Compose rebuilds its schema on each builder call. Attach the live
         // source last so only the final configuration enumerates child tools.
@@ -2861,7 +2871,7 @@ impl Runtime {
         prompt: String,
         cancellation: Option<agentkit_core::TurnCancellation>,
         adapter: &SelectableAdapter,
-    ) -> Result<String, LoopError> {
+    ) -> Result<(String, tokio::sync::oneshot::Receiver<()>), LoopError> {
         if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(LoopError::Cancelled);
         }
@@ -3290,15 +3300,25 @@ impl Runtime {
                 },
             })
             .telemetry(self.agentkit_telemetry())
-            .add_tool_source(self.compose_with_jobs_and_mcp(
+            .task_manager(task_manager);
+        if std::env::var_os(crate::acp_child::INSPECTION_ONLY_ENV).is_some() {
+            // One allowlist backs the advertised catalog and actual Runlet dispatch.
+            builder = builder.add_tool_source(self.compose_from_registry(
+                crate::tools::inspection::registry(&self.root),
+                background_jobs.clone(),
+            ));
+        } else {
+            builder = builder.add_tool_source(self.compose_with_jobs_and_mcp(
                 self.base_depth,
                 subagents.clone(),
                 background_jobs.clone(),
                 skills,
                 mcp.clone(),
                 !self.skill_poll_interval().is_zero(),
-            ))
-            .task_manager(task_manager);
+            ));
+            // User interaction remains foreground-only, outside backgroundable compose.
+            builder = builder.add_tool_source(self.user_question_tools(context.ask_user));
+        }
         if let Some(hooks) = &self.hooks {
             builder = builder.observer(crate::ahp::TurnHook(Arc::clone(hooks)));
             builder = builder.prompt_hook(crate::ahp::PromptHook::new(
@@ -3307,8 +3327,6 @@ impl Runtime {
                 crate::ahp::PromptRecord::Session(opened.observer.clone()),
             ));
         }
-        // User interaction remains foreground-only, outside backgroundable compose.
-        builder = builder.add_tool_source(self.user_question_tools(context.ask_user));
         let session_incarnation = opened.session_incarnation.clone();
         let driver = builder
             .mutator(compactor)

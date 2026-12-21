@@ -14,6 +14,8 @@ use std::{
 
 use agent_client_protocol::{ByteStreams, UntypedMessage};
 
+pub(crate) const INSPECTION_ONLY_ENV: &str = "KIT_INTERNAL_INSPECTION_ONLY";
+
 mod capture;
 mod messages;
 #[cfg(test)]
@@ -335,14 +337,19 @@ impl AcpHarnesses {
         if resume {
             command.arg("--resume");
         }
-        if config.legacy_mcp_config {
+        let inspection_only = config.inspection_only;
+        if inspection_only {
+            command
+                .env(INSPECTION_ONLY_ENV, "1")
+                .arg("--internal-no-mcp-config");
+        } else if config.legacy_mcp_config {
             command.arg("--internal-mcp-legacy");
         } else if let Some(path) = &config.configured_mcp_config {
             command.arg("--internal-mcp-config").arg(path);
         } else if config.configured_mcp_config_inherited {
             command.arg("--internal-no-mcp-config");
         }
-        if let Some(path) = &config.mcp_config {
+        if !inspection_only && let Some(path) = &config.mcp_config {
             command.arg("--mcp-config").arg(path);
         }
         config.credential_storage.append_cli_args(&mut command);
@@ -449,6 +456,8 @@ pub(crate) struct ChildConfig {
     pub parent_name: Option<String>,
     /// Slot directory bounding live subagents across the whole delegation tree.
     pub tree_slots: Option<PathBuf>,
+    /// Limit discovery children to read-only workspace tools regardless of cache lineage.
+    pub inspection_only: bool,
     /// Prompt cache key shared by every session in one delegation tree.
     pub prompt_cache_key: Option<String>,
     /// The parent's `tool.before` event that started this child, passed to a
@@ -2849,6 +2858,7 @@ mod tests {
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -2994,6 +3004,7 @@ mod tests {
                 parent_id: None,
                 parent_name: None,
                 tree_slots: None,
+                inspection_only: false,
                 prompt_cache_key: None,
                 ahp_parent_event: None,
             };
@@ -3375,6 +3386,7 @@ for line in sys.stdin:
                 parent_id: None,
                 parent_name: None,
                 tree_slots: None,
+                inspection_only: false,
                 prompt_cache_key: None,
                 ahp_parent_event: None,
             };
@@ -3464,6 +3476,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -3531,6 +3544,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -3593,6 +3607,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -3650,6 +3665,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -3787,6 +3803,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -3858,6 +3875,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -3927,6 +3945,7 @@ for line in sys.stdin:
                 parent_id: None,
                 parent_name: None,
                 tree_slots: None,
+                inspection_only: false,
                 prompt_cache_key: None,
                 ahp_parent_event: None,
             };
@@ -4104,6 +4123,7 @@ for line in sys.stdin:
                 parent_id: None,
                 parent_name: None,
                 tree_slots: None,
+                inspection_only: false,
                 prompt_cache_key: None,
                 ahp_parent_event: None,
             };
@@ -4904,6 +4924,7 @@ for line in sys.stdin:
                 parent_id: None,
                 parent_name: None,
                 tree_slots: None,
+                inspection_only: false,
                 prompt_cache_key: None,
                 ahp_parent_event: None,
             };
@@ -5005,6 +5026,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -5276,6 +5298,7 @@ for line in sys.stdin:
             parent_id: None,
             parent_name: None,
             tree_slots: None,
+            inspection_only: false,
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
@@ -5409,6 +5432,7 @@ for line in sys.stdin:
                     parent_id: None,
                     parent_name: None,
                     tree_slots: None,
+                    inspection_only: false,
                     prompt_cache_key: None,
                     ahp_parent_event: None,
                 },
@@ -5553,6 +5577,7 @@ for line in sys.stdin:
                 parent_id: None,
                 parent_name: None,
                 tree_slots: None,
+                inspection_only: false,
                 prompt_cache_key: None,
                 ahp_parent_event: None,
             };
@@ -5808,6 +5833,7 @@ for line in sys.stdin:
                 parent_id: parent_id.map(str::to_owned),
                 parent_name: parent_name.map(str::to_owned),
                 tree_slots: None,
+                inspection_only: false,
                 prompt_cache_key: None,
                 ahp_parent_event: None,
             }

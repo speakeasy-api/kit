@@ -190,9 +190,22 @@ async fn cli_resume_restores_effort_instead_of_changed_process_default() {
                 assert!(!messages.contains("on compact devices"));
                 assert_eq!(messages.contains("labels fixed"), index >= 4);
                 assert!(!messages.contains("Inspect and correct label bounds"));
-                let tools = body["tools"].to_string();
-                assert!(tools.contains("compose") && tools.contains("shell"));
-                assert!(!tools.contains("\"name\":\"inspect\""));
+                let tools = body["tools"].as_array().unwrap();
+                assert_eq!(tools.len(), 1);
+                let compose = &tools[0]["function"];
+                assert_eq!(compose["name"], "compose");
+                let mut children: Vec<_> = compose["description"]
+                    .as_str()
+                    .unwrap()
+                    .lines()
+                    .filter_map(|line| {
+                        line.strip_prefix("- `")
+                            .and_then(|entry| entry.split_once("`: "))
+                    })
+                    .map(|(name, _)| name)
+                    .collect();
+                children.sort_unstable();
+                assert_eq!(children, ["inspect", "read_file"]);
                 assert!(messages.contains("Make no changes."));
             }
             if index == 1 {
