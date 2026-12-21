@@ -145,9 +145,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            macos/.build/ci-test
-            macos/.build/ci-archive
-          key: macos-xcode-derived-v1-${{ hashFiles('macos/**', 'Cargo.toml') }}
+            ${{ runner.temp }}/macos-derived/ci-test
+            ${{ runner.temp }}/macos-derived/ci-archive
+          key: macos-xcode-derived-v1-${{ hashFiles('macos/ACP/**', 'macos/Config/**', 'macos/KitDesktop/**', 'macos/KitDesktop.xcodeproj/**', 'macos/KitDesktopTests/**', 'macos/project.yml', 'Cargo.toml') }}
           restore-keys: |
             macos-xcode-derived-v1-
       - name: Build shared Kit helper
@@ -167,8 +167,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test_derived="${GITHUB_WORKSPACE}/macos/.build/ci-test"
-          archive_derived="${GITHUB_WORKSPACE}/macos/.build/ci-archive"
+          test_derived="${RUNNER_TEMP}/macos-derived/ci-test"
+          archive_derived="${RUNNER_TEMP}/macos-derived/ci-archive"
           archive_path="${RUNNER_TEMP}/Kit.xcarchive"
           helper_src="${GITHUB_WORKSPACE}/target/aarch64-apple-darwin/release/kit"
 
