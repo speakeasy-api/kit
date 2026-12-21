@@ -4328,14 +4328,16 @@ fn draw_start_prompt_frame(frame: &mut Frame<'_>, area: Rect) -> Rect {
     {
         let corner = Style::default().fg(color).bg(Color::Reset);
         let y = area.y + area.height - 1;
-        frame.render_widget(
-            Paragraph::new(Span::styled("▜", corner)),
-            Rect::new(area.x, y, 1, 1),
-        );
-        frame.render_widget(
-            Paragraph::new(Span::styled("▛", corner)),
-            Rect::new(area.x + area.width - 1, y, 1, 1),
-        );
+        let buf = frame.buffer_mut();
+        if y < buf.area.bottom() {
+            if area.x < buf.area.right() {
+                buf[(area.x, y)].set_symbol("▜").set_style(corner);
+            }
+            let right_x = area.x + area.width - 1;
+            if right_x < buf.area.right() {
+                buf[(right_x, y)].set_symbol("▛").set_style(corner);
+            }
+        }
     }
     let inner = Rect {
         x: area.x + 1,
@@ -4357,10 +4359,14 @@ fn draw_prompt_editor(
 ) -> PromptViewport {
     let [gutter, field] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(area);
-    frame.render_widget(
-        Paragraph::new(Span::styled("›", theme::bold(theme::accent_color()))),
-        gutter,
-    );
+    if !gutter.is_empty() {
+        let buf = frame.buffer_mut();
+        if gutter.x < buf.area.right() && gutter.y < buf.area.bottom() {
+            buf[(gutter.x, gutter.y)]
+                .set_symbol("›")
+                .set_style(theme::bold(theme::accent_color()));
+        }
+    }
 
     let height = field.height as usize;
     let field_width = field.width as usize;
@@ -4374,26 +4380,46 @@ fn draw_prompt_editor(
     // Keep the cursor's row on screen when the prompt is taller than the box.
     let first = cursor_row.saturating_sub(height.saturating_sub(1));
     let visible_end = first.saturating_add(height).min(ranges.len());
-    let lines: Vec<Line<'_>> = if app.editor.text().is_empty() {
-        vec![Line::from(Span::styled(
-            if app.phase == Phase::Working && app.can_steer {
-                "steer kit…"
-            } else if app.phase == Phase::Working && app.can_queue {
-                "queue a prompt…"
-            } else {
-                "message kit…"
-            },
-            placeholder_style,
-        ))]
-    } else {
-        prompt_lines_for_ranges(
-            &ranges[first..visible_end],
-            app.editor.text(),
-            &app.available_commands,
-            !app.auth_methods.is_empty(),
-        )
-    };
-    frame.render_widget(Paragraph::new(lines), field);
+    if !field.is_empty() {
+        let buf = frame.buffer_mut();
+        if app.editor.text().is_empty() {
+            let placeholder = [Span::styled(
+                if app.phase == Phase::Working && app.can_steer {
+                    "steer kit…"
+                } else if app.phase == Phase::Working && app.can_queue {
+                    "queue a prompt…"
+                } else {
+                    "message kit…"
+                },
+                placeholder_style,
+            )];
+            draw_line_truncated(
+                buf,
+                field.x,
+                field.y,
+                Style::default(),
+                &placeholder,
+                field.width,
+            );
+        } else {
+            let lines = prompt_lines_for_ranges(
+                &ranges[first..visible_end],
+                app.editor.text(),
+                &app.available_commands,
+                !app.auth_methods.is_empty(),
+            );
+            for (row, line) in lines.iter().enumerate().take(height) {
+                draw_line_truncated(
+                    buf,
+                    field.x,
+                    field.y + row as u16,
+                    line.style,
+                    &line.spans,
+                    field.width,
+                );
+            }
+        }
+    }
     if !app.queue_focused && !app.agents_keyboard_focus {
         frame.set_cursor_position(Position::new(
             field.x

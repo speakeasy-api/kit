@@ -4032,24 +4032,30 @@ fn catalog_for_workspace_with(
         Unreadable,
         Miss(String, Option<CatalogFingerprint>, bool),
     }
+    fn lookup_id(id: &str) -> Cow<'_, str> {
+        if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(id.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(id)
+        }
+    }
     let check_global = !index.global_present.is_empty();
     let check_legacy = !index.legacy_present.is_empty();
     let check_metadata = !index.metadata_present.is_empty();
     let check_cached = |idx: usize, id: &String| -> CachedLookup {
-        let lower_transcript =
-            (check_global || check_legacy).then(|| format!("{id}.jsonl").to_ascii_lowercase());
+        let lower_id = (check_global || check_legacy || check_metadata).then(|| lookup_id(id));
         let has_global = check_global
-            && lower_transcript
+            && lower_id
                 .as_deref()
-                .is_some_and(|name| index.global_present.contains(name));
+                .is_some_and(|key| index.global_present.contains(key));
         let has_legacy = check_legacy
-            && lower_transcript
+            && lower_id
                 .as_deref()
-                .is_some_and(|name| index.legacy_present.contains(name));
+                .is_some_and(|key| index.legacy_present.contains(key));
         let has_display_name = check_metadata
-            && index
-                .metadata_present
-                .contains(&format!("{id}.metadata.json").to_ascii_lowercase());
+            && lower_id
+                .as_deref()
+                .is_some_and(|key| index.metadata_present.contains(key));
         let fingerprint = (|| -> Option<CatalogFingerprint> {
             let mut candidates = [None, None, None];
             candidates[0] = scoped_fingerprints.get(idx).cloned().flatten()?;
@@ -4119,33 +4125,61 @@ fn catalog_for_workspace_with(
     let mut entries = Vec::with_capacity(index.ids.len());
     let mut misses: Vec<(String, Option<CatalogFingerprint>, bool)> = Vec::new();
     let mut index_updates: Vec<(String, WorkspaceCatalogRecord)> = Vec::new();
-    // Skip spawning OS worker threads when every session can be satisfied
-    // from the in-memory workspace catalog index without per-file I/O.
-    let all_in_memory = had_workspace_index
-        && !check_global
-        && !check_legacy
-        && !check_metadata
-        && index
-            .ids
-            .iter()
-            .all(|id| workspace_entries.contains_key(id));
-    if index.ids.len() >= 32 && !all_in_memory {
+    // Resolve pure in-memory workspace index hits inline first so populated
+    // catalogs only spawn worker threads when >= 32 sessions need per-file I/O.
+    let mut pending_io: Vec<(usize, &String)> = Vec::new();
+    for (idx, id) in index.ids.iter().enumerate() {
+        let lower_id = (check_global || check_legacy || check_metadata).then(|| lookup_id(id));
+        let needs_extra_io = (check_global
+            && lower_id
+                .as_deref()
+                .is_some_and(|key| index.global_present.contains(key)))
+            || (check_legacy
+                && lower_id
+                    .as_deref()
+                    .is_some_and(|key| index.legacy_present.contains(key)))
+            || (check_metadata
+                && lower_id
+                    .as_deref()
+                    .is_some_and(|key| index.metadata_present.contains(key)));
+        if !needs_extra_io
+            && let Some(scoped_fp) = scoped_fingerprints.get(idx).and_then(|fp| fp.as_ref())
+            && let Some(record) = workspace_entries.get(id)
+            && record.fingerprint.candidates[0] == *scoped_fp
+            && record.fingerprint.candidates[1].is_none()
+            && record.fingerprint.candidates[2].is_none()
+        {
+            match &record.outcome {
+                WorkspaceCatalogOutcome::Entry(cached)
+                    if valid_cached_catalog_entry(cached, id) =>
+                {
+                    if !cached.is_subagent {
+                        entries.push(cached.clone());
+                    }
+                    continue;
+                }
+                WorkspaceCatalogOutcome::Unreadable => continue,
+                WorkspaceCatalogOutcome::Entry(_) => {}
+            }
+        }
+        pending_io.push((idx, id));
+    }
+    if pending_io.len() >= 32 {
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(8)
-            .min(index.ids.len());
-        let chunk_size = index.ids.len().div_ceil(workers);
+            .min(pending_io.len());
+        let chunk_size = pending_io.len().div_ceil(workers);
         std::thread::scope(|scope| -> Result<(), String> {
             let mut handles = Vec::with_capacity(workers);
-            for (chunk_idx, chunk) in index.ids.chunks(chunk_size).enumerate() {
-                let start = chunk_idx * chunk_size;
+            for chunk in pending_io.chunks(chunk_size) {
                 let check = &check_cached;
                 match std::thread::Builder::new().spawn_scoped(scope, move || {
                     let mut hits = Vec::new();
                     let mut chunk_misses = Vec::new();
                     let mut chunk_updates = Vec::new();
-                    for (offset, id) in chunk.iter().enumerate() {
-                        match check(start + offset, id) {
+                    for &(idx, id) in chunk {
+                        match check(idx, id) {
                             CachedLookup::Hit(entry, update) => {
                                 hits.push(entry);
                                 if let Some(update) = update {
@@ -4167,8 +4201,8 @@ fn catalog_for_workspace_with(
                 }) {
                     Ok(handle) => handles.push(handle),
                     Err(_) => {
-                        for (offset, id) in chunk.iter().enumerate() {
-                            match check(start + offset, id) {
+                        for &(idx, id) in chunk {
+                            match check(idx, id) {
                                 CachedLookup::Hit(entry, update) => {
                                     entries.push(entry);
                                     if let Some(update) = update {
@@ -4198,7 +4232,7 @@ fn catalog_for_workspace_with(
             Ok(())
         })?;
     } else {
-        for (idx, id) in index.ids.iter().enumerate() {
+        for (idx, id) in pending_io {
             match check_cached(idx, id) {
                 CachedLookup::Hit(entry, update) => {
                     entries.push(entry);
@@ -4792,8 +4826,10 @@ fn discover_workspace_index(
 ) -> Result<WorkspaceSessionIndex, String> {
     let scoped_directory = workspace_storage_directory(global_directory, root);
     let legacy_directory = workspace_directory(root);
-    let (scoped_ids, metadata_present) = list_dir_index_with(filesystem, &scoped_directory)?;
-    let (global_candidates, global_present) = list_dir_index_with(filesystem, global_directory)?;
+    let (scoped_ids, metadata_present) =
+        list_dir_index_with(filesystem, &scoped_directory, ".metadata.json")?;
+    let (global_candidates, global_present) =
+        list_dir_index_with(filesystem, global_directory, ".jsonl")?;
     let mut matched_global = Vec::new();
     let mut uncached_global = Vec::new();
     let mut global_binding_updates: Vec<(String, CachedWorkspaceBinding)> = Vec::new();
@@ -4950,7 +4986,8 @@ fn discover_workspace_index(
             }
         }
     }
-    let (legacy_list, legacy_present) = list_dir_index_with(filesystem, &legacy_directory)?;
+    let (legacy_list, legacy_present) =
+        list_dir_index_with(filesystem, &legacy_directory, ".jsonl")?;
     let mut ids = scoped_ids;
     ids.extend(matched_global);
     // Its location scopes this pre-global-layout directory to the workspace.
@@ -4982,6 +5019,7 @@ fn cached_workspace_binding_hit_with_fp(
 fn list_dir_index_with(
     filesystem: &Fs,
     directory: &Path,
+    present_suffix: &str,
 ) -> Result<(Vec<String>, std::collections::HashSet<String>), String> {
     let entries = match filesystem.read_dir(directory) {
         Ok(entries) => entries,
@@ -5005,7 +5043,13 @@ fn list_dir_index_with(
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        present.insert(name.to_ascii_lowercase());
+        if let Some(prefix_len) = name.len().checked_sub(present_suffix.len())
+            && prefix_len > 0
+            && name.is_char_boundary(prefix_len)
+            && name[prefix_len..].eq_ignore_ascii_case(present_suffix)
+        {
+            present.insert(name[..prefix_len].to_ascii_lowercase());
+        }
         if let Some(id) = name.strip_suffix(".jsonl")
             && validate_id(id).is_ok()
             && entry
@@ -12531,5 +12575,44 @@ mod tests {
             Some(Cow::Borrowed("/tmp/proj"))
         ));
         assert!(matches!(borrowed.model, Some(Cow::Borrowed("gpt-5"))));
+    }
+
+    #[test]
+    fn warm_catalog_suffix_filter_tracks_metadata_and_mixed_case_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let global = dir.path().join("global");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        let fs = crate::resilient_fs::global();
+        let canonical = fs.canonicalize(&workspace).unwrap();
+        let scoped_dir = workspace_storage_directory(&global, &canonical);
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+        for id in ["sess-plain", "Sess-Upper"] {
+            let item = serde_json::to_string(&Item::text(ItemKind::User, id)).unwrap();
+            let line = format!(
+                "{{\"schema_version\":3,\"session_id\":\"{id}\",\"generation\":1,\"workspace_root\":{},\"item\":{item}}}\n",
+                serde_json::to_string(&canonical).unwrap()
+            );
+            std::fs::write(scoped_dir.join(format!("{id}.jsonl")), line).unwrap();
+        }
+        std::fs::write(
+            scoped_dir.join("Sess-Upper.metadata.json"),
+            r#"{"display_name":"Custom Upper"}"#,
+        )
+        .unwrap();
+
+        let (ids, metadata_ids) = list_dir_index_with(fs, &scoped_dir, ".metadata.json").unwrap();
+        assert_eq!(ids, vec!["Sess-Upper", "sess-plain"]);
+        assert_eq!(metadata_ids.len(), 1);
+        assert!(metadata_ids.contains("sess-upper"));
+
+        // First call builds the workspace index; second hits the inline warm path.
+        let _ = catalog_for_workspace_with(fs, &workspace, &global, true).unwrap();
+        let warm = catalog_for_workspace_with(fs, &workspace, &global, true).unwrap();
+        let upper = warm.iter().find(|e| e.id == "Sess-Upper").unwrap();
+        assert_eq!(upper.title.as_deref(), Some("Custom Upper"));
+        let plain = warm.iter().find(|e| e.id == "sess-plain").unwrap();
+        assert_eq!(plain.title.as_deref(), Some("sess-plain"));
     }
 }
