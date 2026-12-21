@@ -1943,7 +1943,8 @@ impl App {
             if let Some(total) = totals.get_mut(&cost.currency) {
                 *total += cost.amount;
             } else {
-                totals.insert(cost.currency.clone(), cost.amount);
+                // Add to +0.0 so a lone -0.0 still renders as positive zero.
+                totals.insert(cost.currency.clone(), 0.0 + cost.amount);
             }
         }
         totals

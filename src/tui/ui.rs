@@ -3476,10 +3476,12 @@ fn working_line(app: &App) -> Line<'static> {
 }
 
 fn truncate_to_width(text: &str, width: usize) -> String {
-    if text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
-        if text.len() <= width {
+    let is_printable_ascii = |byte: &u8| (0x20..=0x7e).contains(byte);
+    if text.len() <= width {
+        if text.as_bytes().iter().all(is_printable_ascii) {
             return text.to_owned();
         }
+    } else if text.as_bytes()[..width + 1].iter().all(is_printable_ascii) {
         if width == 0 {
             return String::new();
         }
@@ -9540,6 +9542,34 @@ mod tests {
             assert_eq!(buffer[(x + 1, y)].symbol(), "ا");
             assert_eq!(buffer[(x + 2, y)].symbol(), " ");
             assert_eq!(buffer[(x + 3, y)].symbol(), "n");
+        }
+
+        #[test]
+        fn subagent_cost_totals_normalize_negative_zero_to_positive_zero() {
+            let mut app = super::panel_app(1);
+            app.apply(Update::Runtime(
+                crate::events::RuntimeEvent::SubagentUsage {
+                    id: "agent-0".into(),
+                    used: 1,
+                    size: 2,
+                    cost: agent_client_protocol::schema::MaybeUndefined::Value(
+                        agent_client_protocol::v2::schema::Cost::new(-0.0, "USD"),
+                    ),
+                },
+            ));
+            assert_eq!(
+                app.subagent_cost_totals()["USD"].to_bits(),
+                0.0_f64.to_bits()
+            );
+        }
+
+        #[test]
+        fn truncate_to_width_ascii_prefix_probe_respects_combining_marks() {
+            assert_eq!(truncate_to_width("ab\u{0301}", 2), "ab\u{0301}");
+            assert_eq!(truncate_to_width("abc\u{0301}", 2), "a…");
+            assert_eq!(truncate_to_width("abcdef🚀", 4), "abc…");
+            assert_eq!(truncate_to_width("abc", 0), "");
+            assert_eq!(truncate_to_width("\u{200b}", 0), "\u{200b}");
         }
     }
 }
