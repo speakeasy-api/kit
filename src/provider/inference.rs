@@ -1,6 +1,10 @@
 //! Instance-scoped inference authentication without ambient credential fallback.
 use agentkit_http::{Authentication, AuthenticationAttempt, AuthenticationProvider, HttpError};
+use agentkit_loop::{
+    LoopError, ProviderClassification, ProviderFailure, ProviderFailureReason, UpstreamErrorKind,
+};
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use serde::Deserialize;
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -113,8 +117,9 @@ impl AuthenticationProvider for WorkloadAuthentication {
             ));
         }
         let token = self.0.acquisition().await.map_err(|error| {
-            let _ = REQUEST
-                .try_with(|state| state.borrow_mut().authentication_error = Some(error.clone()));
+            let _ = REQUEST.try_with(|state| {
+                state.borrow_mut().failure = Some(LoopError::Provider(error.clone()))
+            });
             HttpError::Other(error)
         })?;
         let _ = REQUEST.try_with(|state| {
@@ -321,11 +326,45 @@ pub(crate) struct Transport(pub reqwest::Client);
 impl agentkit_http::HttpClient for Transport {
     async fn execute(
         &self,
-        request: agentkit_http::HttpRequest,
+        mut request: agentkit_http::HttpRequest,
     ) -> Result<agentkit_http::HttpResponse, HttpError> {
+        // AgentKit caches the first attempt, even across stream reopens. On
+        // subsequent sends consult the session cache again, without acquiring
+        // an uncached grant twice on the first send.
+        let retry = REQUEST
+            .try_with(|state| {
+                let mut state = state.borrow_mut();
+                if !state.sent {
+                    state.sent = true;
+                    return None;
+                }
+                state
+                    .acquisition
+                    .as_ref()
+                    .map(|(session, _)| session.clone())
+            })
+            .ok()
+            .flatten();
+        if let Some(session) = retry {
+            let attempt = WorkloadAuthentication(session).authenticate(None).await?;
+            request.headers.extend(attempt.headers().clone());
+        }
         let response = agentkit_http::HttpClient::execute(&self.0, request)
             .await
-            .map_err(|_| HttpError::Other("workload inference transport failed".into()))?;
+            .map_err(|error| {
+                let message = "workload inference transport failed";
+                if error.is_retryable_transport() {
+                    HttpError::Request(message.into())
+                } else {
+                    HttpError::Other(message.into())
+                }
+            })?;
+        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return rate_limit(response).await;
+        }
+        if agentkit_http::is_retryable_status(response.status()) {
+            return Ok(response);
+        }
         if matches!(response.status().as_u16(), 401 | 403) {
             let rejected = REQUEST
                 .try_with(|state| state.borrow().acquisition.clone())
@@ -345,47 +384,145 @@ impl agentkit_http::HttpClient for Transport {
     }
 }
 
-// Authentication and transport run in the same begin-turn future. Task-scoped
-// state preserves the exact acquisition and trusted local error without a token
-// lookup, cross-session mutable state, or exposing credentials in request headers.
+// AgentKit only checks 429 bodies under unbounded resilience. Apply the same
+// limits under either policy and pass only allowlisted fields back for its
+// transient vs. unclassified throttle accounting.
+async fn rate_limit(
+    response: agentkit_http::HttpResponse,
+) -> Result<agentkit_http::HttpResponse, HttpError> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    let url = response.url().to_owned();
+    let read = async move {
+        let mut body = response.bytes_stream();
+        let mut bytes = Vec::new();
+        while let Some(chunk) = body.next().await {
+            let chunk = chunk.ok()?;
+            if bytes.len().saturating_add(chunk.len()) > 64 * 1024 {
+                return None;
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+    };
+    let value = tokio::time::timeout(std::time::Duration::from_secs(2), read)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let outer = classify_rate_limit(&value);
+    let raw = value.pointer("/error/metadata/raw");
+    let nested = raw
+        .and_then(|v| v.as_str())
+        .and_then(|s| serde_json::from_str(s).ok());
+    let inner = nested.as_ref().or(raw).map(classify_rate_limit);
+    for upstream in [Some(outer), inner].into_iter().flatten() {
+        if [upstream.code, upstream.error_type]
+            .into_iter()
+            .any(permanent)
+        {
+            let reason = ProviderFailureReason::HttpStatus;
+            let failure = ProviderFailure {
+                route: Default::default(),
+                reason,
+                last_attempt_reason: Some(reason),
+                upstream,
+                accounting: Default::default(),
+            };
+            let _ = REQUEST.try_with(|state| {
+                state.borrow_mut().failure = Some(LoopError::ProviderFailure(Box::new(failure)))
+            });
+            return Err(HttpError::Other(
+                "workload inference refused (HTTP 429)".into(),
+            ));
+        }
+    }
+    let source = inner.unwrap_or(outer);
+    let body = serde_json::to_vec(&std::collections::BTreeMap::from([
+        ("code", source.code),
+        ("type", source.error_type),
+    ]))
+    .map_err(|_| HttpError::Other("could not encode workload throttling response".into()))?;
+    Ok(agentkit_http::HttpResponse::new(
+        status,
+        headers,
+        url,
+        Box::pin(futures_util::stream::once(async move { Ok(body.into()) })),
+    ))
+}
+
+fn classify_rate_limit(value: &serde_json::Value) -> ProviderClassification {
+    let error = value.get("error").unwrap_or(value);
+    let kind = |field: &str| match error.get(field) {
+        Some(value) if value == "invalid_key" => UpstreamErrorKind::InvalidApiKey,
+        Some(value @ serde_json::Value::String(_)) => {
+            serde_json::from_value(value.clone()).unwrap_or_default()
+        }
+        _ => UpstreamErrorKind::Unknown,
+    };
+    ProviderClassification {
+        code: kind("code"),
+        error_type: kind("type"),
+        http_status: Some(429),
+    }
+}
+
+fn permanent(kind: UpstreamErrorKind) -> bool {
+    use UpstreamErrorKind as Kind;
+    !matches!(
+        kind,
+        Kind::Unknown
+            | Kind::RateLimitExceeded
+            | Kind::RateLimitError
+            | Kind::TemporarilyUnavailable
+            | Kind::ServerIsOverloaded
+            | Kind::ServiceUnavailableError
+            | Kind::ServerError
+    )
+}
+
+// Keep the actual acquisition in scope across begin_turn and next_event so a
+// refusal invalidates only the grant used by the most recent send.
 #[derive(Default)]
-struct RequestState {
+pub(super) struct RequestState {
     acquisition: Option<(
         Arc<crate::workload_auth::Session>,
         crate::workload_auth::Acquisition,
     )>,
-    authentication_error: Option<String>,
+    sent: bool,
+    failure: Option<LoopError>,
 }
 tokio::task_local! {
     static REQUEST: std::cell::RefCell<RequestState>;
 }
 
-pub(crate) async fn request<T>(
-    future: impl std::future::Future<Output = Result<T, agentkit_loop::LoopError>>,
-) -> Result<T, agentkit_loop::LoopError> {
-    REQUEST
-        .scope(Default::default(), async {
-            future.await.map_err(|error| {
-                match REQUEST.with(|state| state.borrow_mut().authentication_error.take()) {
-                    Some(message) => agentkit_loop::LoopError::Provider(message),
-                    None => redact_response_error(error),
-                }
+impl RequestState {
+    pub(super) async fn run<T>(
+        &mut self,
+        future: impl std::future::Future<Output = Result<T, agentkit_loop::LoopError>>,
+    ) -> Result<T, agentkit_loop::LoopError> {
+        let state = Self {
+            acquisition: self.acquisition.clone(),
+            sent: self.sent,
+            failure: None,
+        };
+        REQUEST
+            .scope(state.into(), async {
+                let result = future.await;
+                *self = REQUEST.with(|state| state.take());
+                result.map_err(|error| {
+                    self.failure
+                        .take()
+                        .unwrap_or_else(|| redact_response_error(error))
+                })
             })
-        })
-        .await
-}
-
-pub(crate) fn resilience(
-    budget: crate::request_budget::RequestBudget,
-) -> agentkit_http::ResilienceConfig {
-    let mut config = budget.resilience();
-    config.max_retries = 0;
-    config
+            .await
+    }
 }
 
 // HTTP-200 error frames and malformed nonstream responses can echo credentials.
 // Typed failures are already sanitized upstream; raw provider errors are not.
-pub(crate) fn redact_response_error(error: agentkit_loop::LoopError) -> agentkit_loop::LoopError {
+fn redact_response_error(error: agentkit_loop::LoopError) -> agentkit_loop::LoopError {
     match error {
         agentkit_loop::LoopError::Provider(_) => {
             agentkit_loop::LoopError::Provider("workload inference response failed".into())

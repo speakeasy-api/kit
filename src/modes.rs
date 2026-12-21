@@ -117,10 +117,10 @@ impl Assignment {
         };
     }
 
-    pub(crate) fn step(
-        &mut self,
+    pub(crate) fn step<'a>(
+        &'a mut self,
         allowed: bool,
-        drive: impl Future<Output = Result<LoopStep, LoopError>>,
+        drive: impl Future<Output = Result<LoopStep, LoopError>> + Send + 'a,
     ) -> impl Future<Output = Result<LoopStep, LoopError>> {
         // A steer during an assignment belongs to its worker, not discovery.
         let step = crate::compaction::pursuit::step(allowed && !self.active, drive);

@@ -136,6 +136,9 @@ pub(crate) struct Turn<T> {
     pending: VecDeque<ModelTurnEvent>,
 }
 struct Identity {
+    // ACP can retract messages, but not pending tool cards. Publish calls only
+    // when Finished confirms this attempt, before the loop executes them.
+    tools: Vec<agentkit_core::ToolCallPart>,
     agent: String,
     thoughts: Vec<String>,
     parts: HashMap<PartId, String>,
@@ -147,6 +150,7 @@ struct Identity {
 impl Identity {
     fn new() -> Self {
         Self {
+            tools: Vec::new(),
             agent: format!("kit-agent-{}", crate::session::new_id()),
             thoughts: Vec::new(),
             parts: HashMap::new(),
@@ -259,9 +263,14 @@ impl<T: ModelTurn> ModelTurn for Turn<T> {
         if let Some(event) = self.pending.pop_front() {
             return Ok(Some(event));
         }
-        let mut event = self.inner.next_event(cancellation).await?;
         let Some(identity) = &mut self.identity else {
-            return Ok(event);
+            return self.inner.next_event(cancellation).await;
+        };
+        let mut event = loop {
+            match self.inner.next_event(cancellation.clone()).await? {
+                Some(ModelTurnEvent::ToolCall(call)) => identity.tools.push(call),
+                event => break event,
+            }
         };
         match &mut event {
             Some(ModelTurnEvent::ResponseAttemptSuperseded) => *identity = Identity::new(),
@@ -325,6 +334,12 @@ impl<T: ModelTurn> ModelTurn for Turn<T> {
                             identity.stamp(part, &mut thought);
                         }
                     }
+                }
+                if !identity.tools.is_empty() {
+                    self.pending
+                        .extend(identity.tools.drain(..).map(ModelTurnEvent::ToolCall));
+                    self.pending.extend(event);
+                    return Ok(self.pending.pop_front());
                 }
             }
             _ => {}

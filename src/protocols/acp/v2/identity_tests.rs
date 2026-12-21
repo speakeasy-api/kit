@@ -1,3 +1,39 @@
+#[tokio::test]
+async fn confirmed_tool_call_still_precedes_finished() {
+    let model = identity::Adapter {
+        enabled: true,
+        inner: TestAdapter {
+            outcome: TestOutcome::ToolThenContent,
+            turns: Arc::default(),
+            interrupt: None,
+        },
+    };
+    let mut session = model
+        .start_session(SessionConfig::new("tools").with_response_attempt_supersession())
+        .await
+        .unwrap();
+    let mut turn = session
+        .begin_turn(
+            TurnRequest {
+                session_id: SessionId::new("tools"),
+                turn_id: agentkit_core::TurnId::new("turn"),
+                transcript: vec![],
+                available_tools: vec![],
+                cache: None,
+                metadata: MetadataMap::new(),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(turn.next_event(None).await.unwrap(), Some(ModelTurnEvent::ToolCall(call)) if call.id.to_string() == "boundary-call")
+    );
+    assert!(
+        matches!(turn.next_event(None).await.unwrap(), Some(ModelTurnEvent::Finished(result)) if result.finish_reason == FinishReason::ToolCall)
+    );
+}
+
 struct Model(bool, bool);
 struct Session(bool, bool);
 struct Turn(VecDeque<ModelTurnEvent>, bool);
@@ -20,6 +56,11 @@ impl ModelSession for Session {
         let mut parts = Vec::new();
         for attempt in 0..=usize::from(self.0) {
             if attempt > 0 {
+                events.push_back(ModelTurnEvent::ToolCall(agentkit_core::ToolCallPart::new(
+                    "discarded",
+                    "compose",
+                    json!({"script": "return 1"}),
+                )));
                 events.push_back(ModelTurnEvent::ResponseAttemptSuperseded);
                 parts.clear();
             }
@@ -165,6 +206,9 @@ async fn cold_restore_preserves_live_user_agent_and_separate_thought_ids() {
         let mut live_ids = Vec::new();
         for notification in recording.updates.lock().unwrap().iter() {
             let (id, clear) = match &notification.update {
+                wire::SessionUpdate::ToolCallUpdate(_) => {
+                    panic!("discarded attempt published a tool")
+                }
                 wire::SessionUpdate::UserMessage(m) => (&m.message_id, false),
                 wire::SessionUpdate::AgentMessageChunk(m) => (&m.message_id, false),
                 wire::SessionUpdate::AgentThoughtChunk(m) => (&m.message_id, false),

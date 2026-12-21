@@ -291,14 +291,16 @@ impl AcpHarnesses {
         persisted: Option<(&str, bool)>,
         depth: usize,
     ) -> Result<Command, String> {
-        let mut command = if let Some(profile) = self.profiles.get("kit") {
+        let budget = crate::request_budget::RequestBudget::current();
+        let (mut command, budget_arg) = if let Some(profile) = self.profiles.get("kit") {
             let mut command = Command::new(&profile.command);
             command.args(&profile.args);
-            command
+            // Older configured binaries reject "unbounded" before the ACP handshake.
+            (command, budget.seconds().to_string())
         } else {
             let mut command = Command::new(std::env::current_exe().map_err(|e| e.to_string())?);
             command.args(["acp", "--protocol-version", "2"]);
-            command
+            (command, budget.cli_value())
         };
         let (id, resume) = persisted.ok_or("Kit harness requires a persistent session")?;
         command
@@ -316,11 +318,7 @@ impl AcpHarnesses {
                     .map_or("auto", crate::ReasoningEffort::as_str),
             )
             .arg("--request-budget-seconds")
-            .arg(
-                crate::request_budget::RequestBudget::current()
-                    .seconds()
-                    .to_string(),
-            )
+            .arg(budget_arg)
             .arg("--session-id")
             .arg(id)
             .arg("--subagent-depth")
@@ -413,11 +411,7 @@ pub(crate) fn serve_command(
                 .map_or("auto", crate::ReasoningEffort::as_str),
         )
         .arg("--request-budget-seconds")
-        .arg(
-            crate::request_budget::RequestBudget::current()
-                .seconds()
-                .to_string(),
-        )
+        .arg(crate::request_budget::RequestBudget::current().cli_value())
         .arg("--session-id")
         .arg(session_id);
     if let Some(value) = execution_modes.ultra {
@@ -2834,10 +2828,6 @@ mod tests {
             assert!(status.success());
             return;
         }
-        crate::request_budget::RequestBudget::try_from(300)
-            .unwrap()
-            .initialize()
-            .unwrap();
         let root = tempfile::tempdir().unwrap();
         let harnesses = AcpHarnesses::default();
         let config = ChildConfig {
@@ -2862,6 +2852,32 @@ mod tests {
             prompt_cache_key: None,
             ahp_parent_event: None,
         };
+        let configured = AcpHarnesses::new(BTreeMap::from([(
+            "kit".into(),
+            AcpHarnessProfile {
+                command: "older-kit".into(),
+                args: vec!["acp".into()],
+                permissions: AcpPermissionPolicy::Deny,
+            },
+        )]))
+        .unwrap();
+        let check_budget = |profile: &AcpHarnesses, expected: &str| {
+            for resume in [false, true] {
+                let command = profile
+                    .kit_command(&config, Some(("session", resume)), 1)
+                    .unwrap();
+                let mut args = command.as_std().get_args();
+                assert!(args.any(|arg| arg == "--request-budget-seconds"));
+                assert_eq!(args.next(), Some(std::ffi::OsStr::new(expected)));
+            }
+        };
+        check_budget(&harnesses, "unbounded");
+        check_budget(&configured, "60");
+        crate::request_budget::RequestBudget::try_from(300)
+            .unwrap()
+            .initialize()
+            .unwrap();
+        check_budget(&configured, "300");
         for resume in [false, true] {
             let command = harnesses
                 .kit_command(&config, Some(("session", resume)), 1)

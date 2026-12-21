@@ -70,7 +70,7 @@ impl ResponsesSession {
             .map_err(|error| tracker.finish(error, None))?;
         Ok(ResponsesTurn {
             inner,
-            deadline: tracker.started + self.budget,
+            deadline: tracker.started.checked_add(self.budget),
             tracker,
             replay: Some(Replay {
                 live,
@@ -169,7 +169,10 @@ enum Pending {
 
 // timeout_at polls the operation first. Check the clock on every wake, even
 // when the socket is ready and the timer driver hasn't fired yet.
-async fn before_deadline<F: Future>(deadline: Instant, operation: F) -> Option<F::Output> {
+async fn before_deadline<F: Future>(deadline: Option<Instant>, operation: F) -> Option<F::Output> {
+    let Some(deadline) = deadline else {
+        return Some(operation.await);
+    };
     let timer = sleep_until(deadline);
     tokio::pin!(timer, operation);
     std::future::poll_fn(|cx| {
@@ -184,7 +187,7 @@ async fn before_deadline<F: Future>(deadline: Instant, operation: F) -> Option<F
 pub(super) struct ResponsesTurn {
     inner: UpstreamOpenAIResponsesTurn,
     tracker: Arc<Attempt>,
-    deadline: Instant,
+    deadline: Option<Instant>,
     replay: Option<Replay>,
     pending: Option<Pending>,
     emitted: bool,
@@ -232,7 +235,7 @@ impl ResponsesTurn {
             if let Either::Left(_) = select(&mut interrupted, pin!(sleep_until(until))).await {
                 return Err(self.interrupt(Reason::Cancelled));
             }
-            if Instant::now() >= self.deadline {
+            if self.deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err(self.interrupt(Reason::RetryBudget));
             }
             let Some(Replay {
@@ -317,7 +320,7 @@ impl ResponsesTurn {
                     };
                     let delay = subscription_resilience().retry_delay(0, None);
                     let until = Instant::now() + delay;
-                    if until >= self.deadline {
+                    if self.deadline.is_some_and(|end| until >= end) {
                         return Err(self.stop(error, Some(Reason::RetryBudget)));
                     }
                     self.pending = Some(Pending::Backoff { until, delay });

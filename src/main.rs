@@ -287,7 +287,7 @@ impl Cli {
                 .long("request-budget-seconds")
                 .global(true)
                 .value_parser(clap::value_parser!(kit::request_budget::RequestBudget))
-                .help("Total provider logical-request budget in seconds (1-3600; default 60)"),
+                .help("Total inference budget in seconds (1-3600 or unbounded; default unbounded)"),
         );
         let command = TelemetryArgs::augment_command(command);
         let command = OpenRouterArgs::augment_command(command);

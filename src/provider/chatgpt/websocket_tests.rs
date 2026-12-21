@@ -802,7 +802,8 @@ async fn subscription_protocol_deadline_wins_ready_handshake_and_stream() {
             }
         });
         let mut session = session(&endpoint).await;
-        let budget = session.inner.budget;
+        let budget = Duration::from_secs(60);
+        session.inner.budget = budget;
         let (tx, events) = std::sync::mpsc::channel();
         session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
         let mut turn = begin(&mut session, false).await;
@@ -1103,21 +1104,84 @@ async fn subscription_retries_uncorrelated_overload_on_fresh_socket() {
     }
 }
 
+fn http_answer(id: &str) -> String {
+    response(id, "HTTP answer")
+        .into_iter()
+        .map(|event| {
+            format!(
+                "event: {}\ndata: {event}\n\n",
+                event["type"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn subscription_http_404_retry_is_bounded() {
+    for recover in [true, false] {
+        let (endpoint, peer) = server(move |listener| {
+            if recover {
+                http(&listener, "426 Upgrade Required", "");
+            }
+            let (headers, first) = http(&listener, "404 Not Found", "");
+            assert!(headers.starts_with("POST "));
+            let (_, replay) = if recover {
+                let body = http_answer("retried");
+                http(&listener, "200 OK", &body)
+            } else {
+                http(&listener, "404 Not Found", "")
+            };
+            assert_eq!(first, replay);
+        });
+        let mut config = subscription_responses_config(
+            &endpoint,
+            "gpt-5.4".into(),
+            Authentication::bearer("loopback-only"),
+            subscription_resilience(),
+            Some(ReasoningEffort::High),
+        );
+        if !recover {
+            config = config.with_transport(OpenAIResponsesTransport::Http);
+        }
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let adapter = OpenAIResponsesAdapter::with_client(
+            config,
+            agentkit_http::Http::new(ChatGptRetryHintsClient(client)),
+        );
+        let mut session = adapter
+            .start_session(SessionConfig::new("session"))
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(WAIT, session.begin_turn(request(false), None))
+            .await
+            .unwrap();
+        if recover {
+            let mut turn = result.unwrap();
+            loop {
+                match turn.next_event(None).await.unwrap() {
+                    Some(ModelTurnEvent::Finished(_)) => break,
+                    Some(_) => {}
+                    None => panic!("missing completion after 404"),
+                }
+            }
+        } else {
+            let error = result.err().expect("persistent 404 should fail");
+            assert_eq!(
+                error.provider_failure().unwrap().upstream.http_status,
+                Some(404)
+            );
+        }
+        peer.join().unwrap();
+    }
+}
+
 #[tokio::test]
 async fn subscription_auto_426_fallback_stays_http_for_future_turns() {
     let (endpoint, peer) = server(|listener| {
         let (headers, _) = http(&listener, "426 Upgrade Required", "");
         assert!(headers.starts_with("GET /backend-api/codex/responses "));
         for second in [false, true] {
-            let body = response("fallback", "HTTP answer")
-                .into_iter()
-                .map(|event| {
-                    format!(
-                        "event: {}\ndata: {event}\n\n",
-                        event["type"].as_str().unwrap()
-                    )
-                })
-                .collect::<String>();
+            let body = http_answer("fallback");
             let (headers, wire) = http(&listener, "200 OK", &body);
             assert!(
                 headers.starts_with("POST /backend-api/codex/responses "),

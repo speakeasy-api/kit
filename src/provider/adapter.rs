@@ -1870,14 +1870,11 @@ impl KitAdapter {
             }
             Self::Speakeasy(adapter) => {
                 let mut provider = adapter.provider.clone();
-                let resilience = if provider.federation {
-                    super::inference::resilience(crate::request_budget::RequestBudget::current())
-                } else {
+                if !provider.federation {
                     provider.chat_id = Some(gram_chat_id(&config.session_id.to_string()));
-                    crate::request_budget::RequestBudget::current().resilience()
-                };
+                }
                 let inner = CompletionsAdapter::with_client(provider, adapter.client.clone())
-                    .with_resilience(resilience);
+                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
                 inner.start_session(config).await.map(|inner| {
                     KitSession::Speakeasy(SpeakeasyKitSession {
                         inner,
@@ -2241,7 +2238,7 @@ impl ModelSession for KitSession {
                     context_window: session.context_window,
                     media_part: None,
                     next_media: 0,
-                    federation: false,
+                    federation: None,
                 })
                 .map(KitTurn::OpenRouter),
             Self::Anthropic(session, context_window) => {
@@ -2261,8 +2258,11 @@ impl ModelSession for KitSession {
             }
             Self::Speakeasy(session) => {
                 let future = session.inner.begin_turn(request, cancellation);
-                let result = if session.federation {
-                    super::inference::request(future).await
+                let mut federation = session
+                    .federation
+                    .then(super::inference::RequestState::default);
+                let result = if let Some(state) = &mut federation {
+                    state.run(future).await
                 } else {
                     future.await
                 };
@@ -2272,7 +2272,7 @@ impl ModelSession for KitSession {
                         context_window: session.context_window,
                         media_part: None,
                         next_media: 0,
-                        federation: session.federation,
+                        federation,
                     })
                 })
             }
@@ -2313,7 +2313,7 @@ pub struct OpenRouterKitTurn {
     context_window: Option<u64>,
     media_part: Option<PartId>,
     next_media: usize,
-    federation: bool,
+    federation: Option<super::inference::RequestState>,
 }
 
 #[async_trait]
@@ -2348,22 +2348,36 @@ impl ModelTurn for KitTurn {
                 Ok(event)
             }
             Self::OpenRouter(turn) | Self::Speakeasy(turn) => {
-                let mut event = turn.inner.next_event(cancellation).await.map_err(|error| {
-                    if turn.federation {
-                        super::inference::redact_response_error(error)
-                    } else {
-                        error
-                    }
-                })?;
-                if let Some(ModelTurnEvent::Delta(delta)) = &mut event {
-                    rewrite_openrouter_media(delta, &mut turn.media_part, &mut turn.next_media);
-                }
+                let future = turn.inner.next_event(cancellation);
+                let mut event = if let Some(state) = &mut turn.federation {
+                    state.run(future).await?
+                } else {
+                    future.await?
+                };
+                rewrite_openrouter_event(&mut event, &mut turn.media_part, &mut turn.next_media);
                 if let Some(context_window) = turn.context_window {
                     stamp_context_window(&mut event, context_window, "openrouter.context_length");
                 }
                 Ok(event)
             }
         }
+    }
+}
+
+fn rewrite_openrouter_event(
+    event: &mut Option<ModelTurnEvent>,
+    media_part: &mut Option<PartId>,
+    next_media: &mut usize,
+) {
+    match event {
+        Some(ModelTurnEvent::ResponseAttemptSuperseded) => {
+            *media_part = None;
+            *next_media = 0;
+        }
+        Some(ModelTurnEvent::Delta(delta)) => {
+            rewrite_openrouter_media(delta, media_part, next_media)
+        }
+        _ => {}
     }
 }
 
@@ -4078,7 +4092,8 @@ mod tests {
         SelectableSession, SessionSelection, SpeakeasyKitAdapter, SpeakeasyProvider,
         apply_model_system_prompt, apply_openrouter_reasoning_effort, catalog_models_url,
         expose_background_call_ids, gram_chat_id, models_url, needs_openai_system_prompt_addendum,
-        openai_models, openrouter_config_from_env, rewrite_openrouter_media, stamp_context_window,
+        openai_models, openrouter_config_from_env, rewrite_openrouter_event,
+        rewrite_openrouter_media, stamp_context_window,
     };
 
     #[test]
@@ -4522,6 +4537,40 @@ mod tests {
             commit,
             Delta::AppendText { part_id: id, chunk }
                 if id == part_id && chunk == "[Image #1](https://example.com/image.png)"
+        ));
+    }
+
+    #[test]
+    fn superseded_attempt_discards_pending_media_id_and_restarts_numbering() {
+        let mut active = None;
+        let mut next = 0;
+        let mut rewrite = |event| {
+            let mut event = Some(event);
+            rewrite_openrouter_event(&mut event, &mut active, &mut next);
+            event.unwrap()
+        };
+        let image = || {
+            ModelTurnEvent::Delta(Delta::CommitPart {
+                part: Part::Media(MediaPart::new(
+                    Modality::Image,
+                    "image/png",
+                    DataRef::Uri("data:image/png;base64,c2VjcmV0".into()),
+                )),
+            })
+        };
+        rewrite(image());
+        rewrite(ModelTurnEvent::Delta(Delta::BeginPart {
+            part_id: PartId::new("abandoned-image"),
+            kind: PartKind::Media,
+        }));
+        assert!(matches!(
+            rewrite(ModelTurnEvent::ResponseAttemptSuperseded),
+            ModelTurnEvent::ResponseAttemptSuperseded
+        ));
+        assert!(matches!(
+            rewrite(image()),
+            ModelTurnEvent::Delta(Delta::AppendText { part_id, chunk })
+                if part_id == PartId::new("media-1") && chunk == "[Image #1]"
         ));
     }
 

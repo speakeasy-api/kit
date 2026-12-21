@@ -383,14 +383,7 @@ impl SubscriptionModelCatalog {
 }
 
 fn subscription_resilience() -> ResilienceConfig {
-    ResilienceConfig {
-        max_retries: usize::MAX,
-        retry_budget: Duration::from_secs(24 * 60 * 60),
-        attempt_timeout: Some(Duration::from_secs(10 * 60)),
-        stream_idle_timeout: Some(Duration::from_secs(5 * 60)),
-        initial_backoff: Duration::from_secs(1),
-        max_backoff: Duration::from_secs(60),
-    }
+    crate::request_budget::RequestBudget::current().subscription_resilience()
 }
 
 #[derive(Clone, Debug)]
@@ -1734,6 +1727,23 @@ struct ChatGptRetryHintsClient(reqwest::Client);
 #[async_trait]
 impl HttpClient for ChatGptRetryHintsClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        // The private Responses adapter already retries 404s under a finite
+        // budget. Under the unbounded policy allow one replay inside the
+        // adapter's cancellable attempt, preserving the body and idempotency key.
+        let policy = subscription_resilience();
+        if policy.is_unbounded() {
+            let response = HttpClient::execute(&self.0, request.clone()).await?;
+            if response.status() != agentkit_http::StatusCode::NOT_FOUND {
+                return normalize_server_delay(response);
+            }
+            let delay = policy.retry_delay(0, Some(response.headers()));
+            // A longer server wait could turn a terminal 404 into a retryable timeout.
+            if delay > policy.max_backoff {
+                return normalize_server_delay(response);
+            }
+            drop(response);
+            tokio::time::sleep(delay).await;
+        }
         HttpClient::execute(&self.0, request)
             .await
             .and_then(normalize_server_delay)
@@ -2933,10 +2943,10 @@ mod tests {
     }
 
     #[test]
-    fn subscription_defaults_match_existing_policy() {
+    fn subscription_uses_unbounded_inference_policy() {
         let config = subscription_resilience();
         assert_eq!(config.max_retries, usize::MAX);
-        assert_eq!(config.retry_budget, Duration::from_secs(24 * 60 * 60));
+        assert!(config.is_unbounded());
         assert_eq!(config.attempt_timeout, Some(Duration::from_secs(10 * 60)));
         assert_eq!(
             config.stream_idle_timeout,

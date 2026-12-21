@@ -67,7 +67,7 @@ impl Request {
 
 struct Server {
     origin: String,
-    replies: mpsc::UnboundedSender<Reply>,
+    replies: mpsc::UnboundedSender<(Duration, Reply)>,
     requests: mpsc::UnboundedReceiver<Request>,
     task: JoinHandle<()>,
 }
@@ -91,7 +91,7 @@ impl Server {
         let acceptor = TlsAcceptor::from(Arc::new(config));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("https://{}", listener.local_addr().unwrap());
-        let (replies, mut responses) = mpsc::unbounded_channel::<Reply>();
+        let (replies, mut responses) = mpsc::unbounded_channel::<(Duration, Reply)>();
         let (records, requests) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             loop {
@@ -135,7 +135,12 @@ impl Server {
                 records.send(request).unwrap();
                 // An unexpected retry receives a refusal, so a broken client fails
                 // promptly rather than hanging while waiting for a scripted reply.
-                let reply = responses.try_recv().unwrap_or_else(|_| Reply::status(500));
+                let (delay, reply) = responses
+                    .try_recv()
+                    .unwrap_or_else(|_| (Duration::ZERO, Reply::status(400)));
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
                 let response = format!(
                     "HTTP/1.1 {} Test\r\nContent-Type: {}\r\nLocation: /redirect-target\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                     reply.status,
@@ -155,7 +160,7 @@ impl Server {
         }
     }
     fn enqueue(&self, reply: Reply) {
-        self.replies.send(reply).unwrap();
+        self.replies.send((Duration::ZERO, reply)).unwrap();
     }
     fn discovery(&self) {
         self.enqueue(Reply::json(serde_json::json!({
@@ -249,9 +254,13 @@ fn completion(streaming: bool) -> Reply {
 }
 
 async fn run_turn(adapter: &KitAdapter) -> Result<Vec<ModelTurnEvent>, LoopError> {
-    let mut session = adapter
+    let session = adapter
         .start_session(SessionConfig::new("federation-contract"))
         .await?;
+    run_session(session).await
+}
+
+async fn run_session(mut session: KitSession) -> Result<Vec<ModelTurnEvent>, LoopError> {
     let mut turn = session
         .begin_turn(
             TurnRequest {
@@ -370,7 +379,7 @@ async fn federation_completion_stream_and_nonstream_use_exchanged_bearer_only() 
 #[tokio::test]
 async fn federation_refusals_are_redacted_and_never_replayed() {
     for streaming in [false, true] {
-        for status in [401, 429, 503] {
+        for status in [400, 401, 402, 403] {
             let mut server = Server::start().await;
             let (_dir, path) = source();
             let adapter = server.adapter(
@@ -732,36 +741,182 @@ async fn federation_missing_assertion_fails_without_legacy_credentials() {
     assert!(!error.contains("login"));
 }
 
-#[test]
-fn federation_preserves_configured_deadlines_without_retries() {
-    for seconds in [1, 600] {
-        let budget = crate::request_budget::RequestBudget::try_from(seconds).unwrap();
-        let mut expected = budget.resilience();
-        expected.max_retries = 0;
-        assert_eq!(crate::provider::inference::resilience(budget), expected);
+#[tokio::test]
+async fn workload_quota_refusal_stops_without_leaking_the_error_body() {
+    let mut server = Server::start().await;
+    let (_dir, path) = source();
+    let adapter = server.adapter(
+        path,
+        "https://inference.example/resource",
+        ProviderKind::OpenRouter,
+        true,
+    );
+    server.exchange("access-secret", 3600);
+    server.enqueue(Reply {
+        status: 429,
+        ..Reply::json(
+            serde_json::json!({"error":{"code":"insufficient_quota","message":"access-secret"}}),
+        )
+    });
+    let error = run_turn(&adapter).await.unwrap_err();
+    assert_eq!(
+        error.provider_failure().unwrap().upstream.code,
+        agentkit_loop::UpstreamErrorKind::InsufficientQuota
+    );
+    assert!(!format!("{error:?}").contains("access-secret"));
+    assert_eq!(server.drain().len(), 3);
+}
+
+#[tokio::test]
+async fn workload_finite_budget_stops_on_direct_and_nested_quota_refusals() {
+    for nested in [false, true] {
+        let mut server = Server::start().await;
+        let (_dir, path) = source();
+        let KitAdapter::Speakeasy(adapter) = server.adapter(
+            path,
+            "https://inference.example/resource",
+            ProviderKind::OpenRouter,
+            true,
+        ) else {
+            panic!("expected a workload adapter")
+        };
+        let budget = crate::request_budget::RequestBudget::try_from(60).unwrap();
+        let inner = CompletionsAdapter::with_client(adapter.provider, adapter.client)
+            .with_resilience(budget.resilience())
+            .start_session(SessionConfig::new("federation-contract"))
+            .await
+            .unwrap();
+        let session = KitSession::Speakeasy(SpeakeasyKitSession {
+            inner,
+            context_window: None,
+            federation: true,
+        });
+        server.exchange("access-secret", 3600);
+        let quota =
+            serde_json::json!({"error":{"code":"insufficient_quota", "message":"access-secret"}});
+        let body = if nested {
+            serde_json::json!({"error":{"code":429, "metadata":{"raw":quota.to_string()}}})
+        } else {
+            quota
+        };
+        server.enqueue(Reply {
+            status: 429,
+            ..Reply::json(body)
+        });
+        let error = run_session(session).await.unwrap_err();
+        let upstream = error.provider_failure().unwrap().upstream;
+        assert_eq!(upstream.http_status, Some(429));
+        assert_eq!(
+            upstream.code,
+            agentkit_loop::UpstreamErrorKind::InsufficientQuota
+        );
+        assert!(!format!("{error:?}").contains("access-secret"));
+        assert_eq!(server.drain().len(), 3);
+    }
+}
+
+#[tokio::test]
+async fn federation_refreshes_expired_grants_before_retry_and_stream_reopen() {
+    for streaming in [false, true] {
+        let mut server = Server::start().await;
+        let (_dir, path) = source();
+        let adapter = server.adapter(
+            path,
+            "https://inference.example/resource",
+            ProviderKind::OpenRouter,
+            streaming,
+        );
+        server.exchange("short-lived", 1);
+        let interrupted = if streaming {
+            Reply {
+                status: 200,
+                content_type: "text/event-stream",
+                body: String::new(),
+            }
+        } else {
+            Reply::status(503)
+        };
+        // The cache uses the issuer's wall clock. Hold the first response
+        // until its grant has expired, irrespective of retry jitter.
+        server
+            .replies
+            .send((Duration::from_secs(1), interrupted))
+            .unwrap();
+        server.exchange("fresh-grant", 3600);
+        server.enqueue(Reply::status(503));
+        server.enqueue(completion(streaming));
+        run_turn(&adapter).await.unwrap();
+        let requests = server.drain();
+        assert_eq!(requests.len(), 7);
+        assert_inference(&requests[2], "short-lived", streaming);
+        for request in &requests[5..] {
+            assert_inference(request, "fresh-grant", streaming);
+            assert!(!request.headers.contains("short-lived"));
+            assert_eq!(request.body, requests[2].body);
+        }
+    }
+}
+
+#[tokio::test]
+async fn federation_retries_transient_status_with_the_same_grant_and_body() {
+    for (name, streaming, status) in [
+        (ProviderKind::OpenRouter, true, 429),
+        (ProviderKind::Speakeasy, false, 503),
+    ] {
+        let mut server = Server::start().await;
+        let (_dir, path) = source();
+        let adapter = server.adapter(path, "https://inference.example/resource", name, streaming);
+        server.exchange("access-secret", 3600);
+        server.enqueue(Reply::status(status));
+        server.enqueue(completion(streaming));
+        let events = run_turn(&adapter).await.unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, ModelTurnEvent::Finished(_)))
+        );
+        let requests = server.drain();
+        assert_eq!(requests.len(), 4);
+        assert_inference(&requests[2], "access-secret", streaming);
+        assert_inference(&requests[3], "access-secret", streaming);
+        assert_eq!(requests[2].body, requests[3].body);
     }
 }
 
 #[tokio::test]
 async fn federation_refusal_invalidates_only_for_a_new_turn() {
-    for status in [401, 403] {
+    for (status, streaming) in [(401, false), (403, false), (401, true)] {
         let mut server = Server::start().await;
         let (_dir, path) = source();
         let adapter = server.adapter(
             path.clone(),
             "https://inference.example/resource",
             ProviderKind::Speakeasy,
-            false,
+            streaming,
         );
         server.exchange("refused-secret", 3600);
+        if streaming {
+            // A stream ending before output reopens during next_event, after begin_turn.
+            server.enqueue(Reply {
+                status: 200,
+                content_type: "text/event-stream",
+                body: String::new(),
+            });
+        }
         server.enqueue(Reply::status(status));
         assert!(run_turn(&adapter).await.is_err());
         let requests = server.drain();
-        assert_eq!(requests.len(), 3, "refused completion must not replay");
-        assert_inference(&requests[2], "refused-secret", false);
+        assert_eq!(
+            requests.len(),
+            if streaming { 4 } else { 3 },
+            "refused completion must not replay"
+        );
+        for request in &requests[2..] {
+            assert_inference(request, "refused-secret", streaming);
+        }
         std::fs::write(path, "rotated.payload.signature").unwrap();
         server.exchange("renewed-secret", 3600);
-        server.enqueue(completion(false));
+        server.enqueue(completion(streaming));
         run_turn(&adapter).await.unwrap();
         let requests = server.drain();
         assert_eq!(
@@ -773,7 +928,7 @@ async fn federation_refusal_invalidates_only_for_a_new_turn() {
             requests[1].form()["subject_token"],
             "rotated.payload.signature"
         );
-        assert_inference(&requests[2], "renewed-secret", false);
+        assert_inference(&requests[2], "renewed-secret", streaming);
     }
 }
 

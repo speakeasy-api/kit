@@ -562,18 +562,26 @@ The value must be a non-negative integer number of seconds. Set it to `0` to dis
 
 ### Provider request budget
 
-`kit prompt --request-budget-seconds 300 "..."` gives each logical provider
-request a total 300-second budget, including retries, backoff, and streamed
-response reads. The global CLI option overrides `request_budget_seconds = 300`
-in `~/.kit/config.toml`. Accepted values are integer seconds
-from 1 through 3600; omission preserves the 60-second default. Stream idle
-and attempt timeouts remain 30 seconds.
-This applies to the resilient OpenRouter and Speakeasy completions paths, not
-the OpenAI subscription transport. It does not extend an external container
-or task deadline.
+By default, Kit retries transient inference failures without a time limit.
+You can cancel the request. After a disconnect, the CLI and ACP v2 can replace
+partial model output in the same turn. Legacy ACP v1 stops if it has already
+published visible output because it cannot retract that output. A replacement
+request can incur additional provider charges. Permanent errors such as rejected
+credentials still stop the request.
 
-Native Kit ACP children and the TUI server inherit this request budget for new
-and resumed sessions; their local TOML cannot override it.
+Use `kit prompt --request-budget-seconds 300 "..."` to limit each provider
+request to 300 seconds including retries, backoff, and streamed response reads.
+Set `request_budget_seconds = 300` in `~/.kit/config.toml` for a persistent
+limit (1–3600 seconds). The CLI takes precedence; `--request-budget-seconds unbounded`
+overrides a configured limit. External task deadlines still apply.
+
+The TUI server and built-in Kit ACP children inherit this choice. If you specify
+a Kit executable in `[acp.kit]`, the child inherits numeric limits. When the
+parent is unbounded, Kit passes a 60-second limit to that child because older
+Kit versions accept only numeric limits.
+
+Without a configured limit, background compaction and context recovery keep
+their own 60-second budgets.
 
 ### Experimental evaluations
 

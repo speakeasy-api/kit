@@ -1,16 +1,16 @@
 //! Process-wide provider request budget, resolved once before starting runtimes.
 use std::{sync::OnceLock, time::Duration};
 
-/// Total logical-request budget in seconds (1–3600), including streamed bodies.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+/// Optional total inference budget, including streamed bodies and retries.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(try_from = "u64")]
-pub struct RequestBudget(u64);
+pub struct RequestBudget(Option<u64>);
 
 impl TryFrom<u64> for RequestBudget {
     type Error = String;
     fn try_from(seconds: u64) -> Result<Self, Self::Error> {
         if (1..=3600).contains(&seconds) {
-            Ok(Self(seconds))
+            Ok(Self(Some(seconds)))
         } else {
             Err("request budget must be between 1 and 3600 seconds".into())
         }
@@ -20,21 +20,35 @@ impl TryFrom<u64> for RequestBudget {
 impl std::str::FromStr for RequestBudget {
     type Err = String;
     fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value == "unbounded" {
+            return Ok(Self::default());
+        }
         value.parse::<u64>().map_err(|e| e.to_string())?.try_into()
-    }
-}
-
-impl Default for RequestBudget {
-    fn default() -> Self {
-        Self(60)
     }
 }
 
 static BUDGET: OnceLock<RequestBudget> = OnceLock::new();
 
 impl RequestBudget {
+    /// Context recovery and speculative compaction always have a finite deadline.
     pub fn seconds(self) -> u64 {
+        self.0.unwrap_or(60)
+    }
+
+    pub(crate) fn cli_value(self) -> String {
         self.0
+            .map_or_else(|| "unbounded".to_owned(), |seconds| seconds.to_string())
+    }
+
+    /// A generation retry starts a new adapter request. Never restart an explicit
+    /// logical request budget after a provider has returned an error.
+    pub(crate) fn agent<M: agentkit_loop::ModelAdapter>(self) -> agentkit_loop::AgentBuilder<M> {
+        let builder = agentkit_loop::Agent::builder();
+        if self.0.is_none() {
+            builder.inference_recovery(agentkit_loop::InferenceRecoveryPolicy::unbounded())
+        } else {
+            builder
+        }
     }
 
     /// Set once at process startup, before creating any provider or child.
@@ -52,8 +66,20 @@ impl RequestBudget {
 
     pub(crate) fn resilience(self) -> agentkit_http::ResilienceConfig {
         agentkit_http::ResilienceConfig {
-            retry_budget: Duration::from_secs(self.0),
-            ..Default::default()
+            retry_budget: self.0.map(Duration::from_secs).unwrap_or(Duration::MAX),
+            // Keep standard API attempts and idle reads short enough to retry
+            // within a one-minute request budget.
+            ..agentkit_http::ResilienceConfig::default()
+        }
+    }
+
+    pub(crate) fn subscription_resilience(self) -> agentkit_http::ResilienceConfig {
+        agentkit_http::ResilienceConfig {
+            attempt_timeout: Some(Duration::from_secs(600)),
+            stream_idle_timeout: Some(Duration::from_secs(300)),
+            initial_backoff: Duration::from_secs(1),
+            max_backoff: Duration::from_secs(60),
+            ..self.resilience()
         }
     }
 }
@@ -65,8 +91,29 @@ mod tests {
 
     #[test]
     fn request_budget_changes_only_total_budget() {
-        let default = agentkit_http::ResilienceConfig::default();
-        assert_eq!(RequestBudget::default().resilience(), default);
+        let budget = RequestBudget::default();
+        let default = budget.resilience();
+        assert!(default.is_unbounded());
+        for budget in [budget, RequestBudget::try_from(60).unwrap()] {
+            let api = budget.resilience();
+            let subscription = budget.subscription_resilience();
+            assert_eq!(api.retry_budget, subscription.retry_budget);
+            assert_eq!(api.attempt_timeout, Some(Duration::from_secs(30)));
+            assert_eq!(api.stream_idle_timeout, Some(Duration::from_secs(30)));
+            assert_eq!(subscription.attempt_timeout, Some(Duration::from_secs(600)));
+            assert_eq!(
+                subscription.stream_idle_timeout,
+                Some(Duration::from_secs(300))
+            );
+        }
+        assert_eq!(budget.cli_value().parse::<RequestBudget>().unwrap(), budget);
+        assert_eq!(budget.seconds(), 60);
+        assert!(
+            !RequestBudget::try_from(60)
+                .unwrap()
+                .resilience()
+                .is_unbounded()
+        );
         let mut expected = default;
         expected.retry_budget = Duration::from_secs(300);
         assert_eq!(RequestBudget::try_from(300).unwrap().resilience(), expected);
