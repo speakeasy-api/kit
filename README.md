@@ -141,7 +141,7 @@ mise install                   # Rust 1.99 with rustfmt and clippy; Python and X
 mise run setup:linux           # Debian/Ubuntu only: C/C++, CMake, pkg-config (sudo)
 mise run install               # cargo install into ~/.cargo/bin
 mise run dev -- tui --root .   # cargo run; arguments pass through
-mise run test -- --test cli    # cargo test; arguments select a suite or a test name
+mise run test -- --test cli    # workspace by default; explicit Cargo flags pass through (direct: cargo test --workspace or -p kit-core / -p kit-tui)
 mise run check                 # lint, Rust tests, and script tests, as CI runs them
 mise run build:release         # target/release/kit
 mise run sign                  # macOS only: sign before using the Keychain credential store

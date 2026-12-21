@@ -24,7 +24,8 @@ WORKDIR /src
 ARG TARGETARCH
 ARG CARGO_ARGS
 
-COPY Cargo.toml Cargo.lock build.rs install.sh ./
+COPY Cargo.toml Cargo.lock install.sh ./
+COPY crates ./crates
 COPY src ./src
 COPY docs/user ./docs/user
 COPY docs/reference ./docs/reference
@@ -54,7 +55,8 @@ WORKDIR /src
 ARG TARGETARCH
 ARG CARGO_ARGS
 
-COPY Cargo.toml Cargo.lock build.rs install.sh ./
+COPY Cargo.toml Cargo.lock install.sh ./
+COPY crates ./crates
 COPY src ./src
 COPY docs/user ./docs/user
 COPY docs/reference ./docs/reference

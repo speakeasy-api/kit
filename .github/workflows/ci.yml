@@ -38,7 +38,7 @@ jobs:
           shared-key: linux-test-v2
       - name: Ensure Linux build prerequisites
         run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
-      - run: scripts/isolated-home.sh cargo nextest run --locked --no-fail-fast
+      - run: scripts/isolated-home.sh cargo nextest run --locked --workspace --no-fail-fast
 
   # The container images build without the tui feature.
   test-headless:

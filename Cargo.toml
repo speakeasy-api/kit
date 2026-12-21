@@ -1,33 +1,18 @@
-[package]
-name = "kit"
+[workspace]
+resolver = "3"
+members = [".", "crates/kit-core", "crates/kit-tui"]
+default-members = ["."]
+
+[workspace.package]
 version = "0.3.10"
 edition = "2024"
 rust-version = "1.99.0"
 publish = false
 
-[lib]
-# Internal application library crate (publish = false) with no doc-tests.
-doctest = false
+[workspace.dependencies]
+kit-core = { path = "crates/kit-core" }
+kit-tui = { path = "crates/kit-tui" }
 
-[features]
-default = ["tui"]
-# The terminal client. Headless (container) builds use --no-default-features
-# and drop the terminal dependency tree.
-tui = [
-    "dep:arboard",
-    "dep:crossterm",
-    "dep:ratatui",
-    "dep:ratatui-image",
-    "dep:shlex",
-    "dep:syntect",
-    "dep:two-face",
-    "dep:unicode-segmentation",
-    "dep:unicode-width",
-]
-
-[dependencies]
-syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-fancy"], optional = true }
-two-face = { version = "=0.5.2", default-features = false, features = ["syntect-fancy"], optional = true }
 a2a-protocol-client = { version = "=0.14.1", default-features = false, features = ["tls-rustls"] }
 a2a-protocol-server = { version = "=0.14.1", default-features = false }
 a2a-protocol-types = "=0.14.1"
@@ -51,14 +36,14 @@ agentkit-task-manager = "=0.10.7"
 agentkit-tool-compose = { version = "=0.11.0", default-features = false, features = ["runlet"] }
 agentkit-tool-skills = "=0.10.8"
 agentkit-tools-core = "=0.10.5"
-arboard = { version = "=3.6.1", default-features = false, features = ["image-data"], optional = true }
+arboard = { version = "=3.6.1", default-features = false, features = ["image-data"] }
 async-trait = "=0.1.92"
 axum = "=0.8.9"
 base64 = "=0.23.1"
 blake3 = "=1.8.7"
 bytes = "=1.12.1"
 clap = { version = "=4.6.7", features = ["derive"] }
-crossterm = { version = "=0.29.0", features = ["event-stream"], optional = true }
+crossterm = { version = "=0.29.0", features = ["event-stream"] }
 flate2 = "=1.1.10"
 ignore = "=0.4.33"
 futures-util = "=0.3.34"
@@ -69,58 +54,52 @@ image = { version = "=0.25.10", default-features = false, features = ["gif", "jp
 jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs"] }
 keyring = { version = "=4.2.0", default-features = false, features = ["v1"] }
 jsonschema = { version = "=0.59.0", default-features = false, features = ["idna"] }
+libc = "=0.2.189"
 neo_frizbee = "=0.13.3"
 notify = { version = "=8.2.2", default-features = false, features = ["macos_fsevent"] }
 opentelemetry = { version = "=0.32.0", default-features = false, features = ["trace"] }
 opentelemetry-otlp = { version = "=0.32.0", default-features = false, features = ["grpc-tonic", "http-proto", "http-json", "reqwest-client", "tls-webpki-roots", "trace"] }
 opentelemetry_sdk = { version = "=0.32.1", default-features = false, features = ["experimental_trace_batch_span_processor_with_async_runtime", "rt-tokio", "trace"] }
-ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"], optional = true }
-ratatui-image = { version = "=11.1.0", default-features = false, features = ["crossterm"], optional = true }
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+ratatui-image = { version = "=11.1.0", default-features = false, features = ["crossterm"] }
 reqwest = { version = "=0.13.5", default-features = false, features = ["blocking", "form", "gzip", "rustls", "stream"] }
 rmcp = { version = "=3.9.0", default-features = false, features = ["auth", "auth-client-credentials-jwt", "client"] }
 rpassword = "=7.5.4"
+runlet = "=0.7.1"
 serde = { version = "=1.0.230", features = ["derive"] }
 serde_json = "=1.0.154"
-shlex = { version = "=2.0.1", optional = true }
-runlet = "=0.7.1"
 sha2 = "=0.11.1"
+shlex = "=2.0.1"
 subtle = "=2.6.1"
+syntect = { version = "=5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
 tar = { version = "=0.4.46", default-features = false }
 tempfile = "=3.27.0"
+tokio = { version = "=1.53.3", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
+tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
+tokio-util = { version = "=0.7.20", features = ["compat"] }
 toml = "=1.1.8"
 toml_edit = { version = "=0.25.17", default-features = false, features = ["parse", "display"] }
-tokio = { version = "=1.53.3", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
-tokio-util = { version = "=0.7.20", features = ["compat"] }
 tower = { version = "=0.5.3", features = ["util"] }
 tracing = "=0.1.44"
 tracing-opentelemetry = { version = "=0.33.0", default-features = false }
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["registry", "std"] }
-unicode-segmentation = { version = "=1.13.3", optional = true }
-unicode-width = { version = "=0.2.2", optional = true }
+two-face = { version = "=0.5.2", default-features = false, features = ["syntect-fancy"] }
+unicode-segmentation = "=1.13.3"
+unicode-width = "=0.2.2"
 url = "=2.5.8"
 uuid = { version = "=1.28.0", features = ["v5"] }
-zip = { version = "=9.0.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
-zeroize = { version = "=1.9.1", features = ["derive"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = "=0.2.189"
-
-[target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-tokio-rustls = { version = "=0.26.4", default-features = false, features = ["aws_lc_rs", "tls12"] }
-tokio-tungstenite = { version = "=0.30.0", default-features = false, features = ["handshake"] }
-jsonwebtoken = { version = "=11.1.0", default-features = false, features = ["aws_lc_rs", "use_pem"] }
-tokio = { version = "=1.53.3", features = ["test-util"] }
+zeroize = { version = "=1.9.1", features = ["derive"] }
+zip = { version = "=9.0.3", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Deny also in test builds; only test-only scopes may relax ergonomics. Crate
 # roots additionally forbid these in production so local allows cannot evade it.
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
 panic = "deny"
@@ -129,6 +108,59 @@ todo = "deny"
 unimplemented = "deny"
 disallowed_methods = "deny"
 disallowed_macros = "deny"
+
+[package]
+name = "kit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+# Internal application library crate (publish = false) with no doc-tests.
+doctest = false
+
+[features]
+default = ["tui"]
+# The terminal client. Headless (container) builds use --no-default-features
+# and drop the terminal dependency tree.
+tui = ["dep:kit-tui"]
+
+[dependencies]
+kit-core.workspace = true
+kit-tui = { workspace = true, optional = true }
+agentkit-acp.workspace = true
+agentkit-core.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+toml.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+agent-client-protocol.workspace = true
+agent-client-protocol-http.workspace = true
+agentkit-loop.workspace = true
+agentkit-tools-core.workspace = true
+axum.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+image.workspace = true
+reqwest.workspace = true
+sha2.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+zip.workspace = true
+
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
+[lints]
+workspace = true
 
 [profile.dev]
 # Keep file and line numbers in kit backtraces without full DWARF bloat.
