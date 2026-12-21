@@ -39,6 +39,78 @@ fn typesafe_auth_environment_status_and_logout() {
     }
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn prompt_launches_stdio_mcp_only_on_discovery() {
+    use serde_json::{Value, json};
+
+    async fn inference(axum::Json(body): axum::Json<Value>) -> impl axum::response::IntoResponse {
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let (delta, reason) = if last["role"] == "user"
+            && last["content"].to_string().contains("RUN_MCP_DISCOVERY")
+        {
+            let args = json!({"script": "return tool_search({query: \"mcp\"})"});
+            (
+                json!({"role":"assistant", "tool_calls":[{
+                    "index":0, "id":"discover-mcp", "type":"function",
+                    "function":{"name":"compose", "arguments":args.to_string()}
+                }]}),
+                "tool_calls",
+            )
+        } else {
+            (json!({"role":"assistant", "content":"finished"}), "stop")
+        };
+        let chunk =
+            json!({"id":"local", "choices":[{"index":0, "delta":delta, "finish_reason":reason}]});
+        (
+            [("content-type", "text/event-stream")],
+            format!("data: {chunk}\n\ndata: [DONE]\n\n"),
+        )
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/stream", listener.local_addr().unwrap());
+    let provider = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            axum::Router::new().fallback(axum::routing::post(inference)),
+        )
+        .await
+        .unwrap();
+    });
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("launched");
+    // The command exits immediately: only the process launch matters here.
+    let config = json!({"mcpServers":{"fixture":{"command":"/usr/bin/touch", "args":[marker]}}});
+    fs::write(root.path().join(".mcp.json"), config.to_string()).unwrap();
+    for (prompt, launched) in [("hello", false), ("RUN_MCP_DISCOVERY", true)] {
+        let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_kit"))
+            .env_clear()
+            .env("HOME", root.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("OPENROUTER_API_KEY", "local-test-key")
+            .env("OPENROUTER_BASE_URL", &url)
+            .args([
+                "prompt",
+                "--provider",
+                "openrouter",
+                "--model",
+                "test/model",
+                "--credential-store",
+                "memory",
+                "--root",
+            ])
+            .arg(root.path())
+            .arg(prompt)
+            .output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(marker.exists(), launched, "{prompt}: {output:?}");
+    }
+    provider.abort();
+}
+
 fn write_session(home: &Path, root: &Path, id: &str) -> std::path::PathBuf {
     let root = root.canonicalize().unwrap();
     let identity = blake3::hash(root.as_os_str().as_encoded_bytes());

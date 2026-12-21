@@ -324,7 +324,9 @@ impl McpRuntime {
         }
         let admission = self.begin_admission(session, generation, server)?;
         self.reload_config().await.map_err(unavailable)?;
-        self.initialize_uninitialized().await.map_err(unavailable)?;
+        self.initialize_servers(&[server.to_owned()])
+            .await
+            .map_err(unavailable)?;
         let names = events
             .iter()
             .map(|event| event.name.as_str())

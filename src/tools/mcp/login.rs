@@ -23,6 +23,7 @@ impl PreparedServer {
 pub(super) enum Reload {
     ConfigOnly,
     Discover,
+    Search,
     Reset(String, AuthAction),
 }
 

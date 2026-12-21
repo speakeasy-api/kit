@@ -2241,6 +2241,64 @@ for line in sys.stdin:
         .await
         .unwrap();
     eventually(async || !runtime.skill_inventory().is_empty()).await;
-    std::fs::write(exit, []).unwrap();
+    std::fs::write(&exit, []).unwrap();
     eventually(async || runtime.skill_inventory().is_empty()).await;
+    // The original process exited. Restoring the peer must not require a
+    // configuration edit, nor should a periodic config poll launch a child.
+    std::fs::remove_file(&exit).unwrap();
+    runtime.refresh_for_skill_poll().await.unwrap();
+    assert!(runtime.skill_inventory().is_empty());
+    eventually(async || {
+        runtime.discovery_catalog(false).await.unwrap();
+        !runtime.skill_inventory().is_empty()
+    })
+    .await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failed_stdio_start_recovers_on_search_and_removal_cancels_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("mcp.json");
+    let ready = dir.path().join("ready");
+    let script = r#"
+import json, pathlib, sys
+if not pathlib.Path(sys.argv[1]).exists():
+    sys.exit(1)
+for line in sys.stdin:
+    req=json.loads(line)
+    if 'id' not in req:
+        continue
+    if req['method']=='server/discover':
+        print(json.dumps({'jsonrpc':'2.0','id':req['id'],'error':{'code':-32601,'message':'not found'}}),flush=True)
+        continue
+    if req['method']=='initialize':
+        result={'protocolVersion':'2025-11-25','capabilities':{'tools':{}},'serverInfo':{'name':'peer','version':'1'}}
+    else:
+        result={'tools':[{'name':'hello','description':'hello','inputSchema':{'type':'object'}}]}
+    print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
+"#;
+    std::fs::write(&path, json!({"mcpServers":{"peer":{"command":"/usr/bin/env","args":["python3","-u","-c",script,ready]}}}).to_string()).unwrap();
+    let runtime = super::connect(Some(&path), &[], false, CredentialStorage::Memory)
+        .await
+        .unwrap();
+    let first = runtime.discovery_catalog(false).await.unwrap();
+    assert!(matches!(
+        first.records["peer"].status,
+        ServerStatus::Error(_)
+    ));
+    std::fs::write(&ready, []).unwrap();
+    eventually(async || {
+        runtime
+            .discovery_catalog(false)
+            .await
+            .unwrap()
+            .tools
+            .contains_key("peer")
+    })
+    .await;
+    std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
+    let removed = runtime.discovery_catalog(false).await.unwrap();
+    assert!(removed.records.is_empty());
+    assert!(removed.tools.is_empty());
 }

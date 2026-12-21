@@ -230,7 +230,9 @@ impl McpRuntime {
         }
         let admission = self.begin_admission(&session, generation, &server)?;
         self.reload_config().await.map_err(unavailable)?;
-        self.initialize_uninitialized().await.map_err(unavailable)?;
+        self.initialize_servers(std::slice::from_ref(&server))
+            .await
+            .map_err(unavailable)?;
         let sender = {
             let mut workers = self.inner.subscriptions.workers.lock().await;
             if !workers.contains_key(&server) {
@@ -963,7 +965,7 @@ impl Tool for McpSubscriptionTool {
             Input::ListEvents { server } => {
                 self.runtime.reload_config().await.map_err(unavailable)?;
                 self.runtime
-                    .initialize_uninitialized()
+                    .initialize_servers(std::slice::from_ref(&server))
                     .await
                     .map_err(unavailable)?;
                 let events = self.runtime.list_events(&server).await?;
@@ -1006,12 +1008,9 @@ impl Tool for McpSubscriptionTool {
             Input::ListResources { ref server } | Input::ReadResource { ref server, .. } => {
                 let operation = tokio::time::timeout(DEFAULT_TOOL_TIMEOUT, async {
                     self.runtime.reload_config().await.map_err(unavailable)?;
-                    // As with reload, the publication owner must outlive a cancelled waiter.
-                    let runtime = self.runtime.clone();
-                    let name = server.clone();
-                    tokio::spawn(async move { runtime.initialize_servers(&[name]).await })
+                    self.runtime
+                        .initialize_servers(std::slice::from_ref(server))
                         .await
-                        .map_err(unavailable)?
                         .map_err(unavailable)?;
                     if let Input::ReadResource { uri, .. } = &input {
                         return self.read_resource(server, uri).await;

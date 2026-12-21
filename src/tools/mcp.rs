@@ -7,6 +7,7 @@ mod event_wire;
 mod events;
 mod login;
 mod machine;
+mod reconnect;
 mod refresh;
 #[cfg(test)]
 #[allow(
@@ -191,7 +192,7 @@ struct Inner {
     reload: Mutex<ReloadState>,
     reload_flight: Arc<Semaphore>,
     reload_epoch: AtomicU64,
-    initialization: Mutex<()>,
+    initialization: Arc<Mutex<()>>,
     auth_setup: Mutex<()>,
     operations: Mutex<BTreeMap<String, Weak<RwLock<()>>>>,
     event_routes: EventRoutes,
@@ -212,6 +213,7 @@ struct ServerRecord {
     subscription: Option<Value>,
     discovery_challenges: Option<admission::Challenges>,
     attempted_login: Option<credentials::Lease>,
+    stdio_attempt: Option<reconnect::Attempt>,
     status: ServerStatus,
 }
 
@@ -1411,6 +1413,7 @@ fn prepare_server(
                     subscription: None,
                     discovery_challenges: None,
                     attempted_login: None,
+                    stdio_attempt: None,
                     status: ServerStatus::Uninitialized,
                 },
             ))
@@ -1462,6 +1465,7 @@ fn prepare_server(
                     subscription: None,
                     discovery_challenges: None,
                     attempted_login: None,
+                    stdio_attempt: None,
                     status: ServerStatus::Uninitialized,
                 },
             ))
@@ -1759,6 +1763,7 @@ fn prepare_plugin_server(
             subscription: None,
             discovery_challenges: None,
             attempted_login: None,
+            stdio_attempt: None,
             status: ServerStatus::Uninitialized,
         },
     })
@@ -2270,7 +2275,7 @@ impl McpRuntime {
                 reload: Mutex::new(reload),
                 reload_flight: Arc::new(Semaphore::new(1)),
                 reload_epoch: AtomicU64::new(0),
-                initialization: Mutex::new(()),
+                initialization: Arc::new(Mutex::new(())),
                 auth_setup: Mutex::new(()),
                 operations: Mutex::new(BTreeMap::new()),
                 event_routes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -2860,8 +2865,11 @@ impl McpRuntime {
                     None
                 }
             } else {
-                if matches!(login, login::Reload::Discover) {
+                if matches!(login, login::Reload::Discover | login::Reload::Search) {
                     changed.extend(self.stale_logins(&prepared).await);
+                }
+                if matches!(login, login::Reload::Search) {
+                    self.retry_stdio(&mut prepared, &mut changed).await;
                 }
                 None
             };
@@ -3067,7 +3075,7 @@ impl McpRuntime {
         self.ensure_healthy()?;
         refresh::start(&self.inner);
         skills::start(&self.inner);
-        let _initialization = self.inner.initialization.lock().await;
+        let initialization = self.inner.initialization.clone().lock_owned().await;
         let records = {
             let servers = self.inner.servers.read().await;
             names
@@ -3083,6 +3091,22 @@ impl McpRuntime {
         if records.is_empty() {
             return Ok(());
         }
+        // Waiters can cancel before admission. Once admitted, keep the original
+        // registrations pinned until publication completes, even if discovery
+        // or a direct call times out. Never transfer dispatch to this task.
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _initialization = initialization;
+            runtime.initialize_admitted(records).await
+        })
+        .await
+        .map_err(|error| format!("MCP initialization task failed: {error}"))?
+    }
+
+    async fn initialize_admitted(
+        &self,
+        records: Vec<(String, ServerRecord)>,
+    ) -> Result<(), String> {
         let expected_owners = {
             let sessions = self.inner.oauth_sessions.lock().await;
             let mut owners = BTreeMap::new();
@@ -3245,6 +3269,10 @@ impl McpRuntime {
                             "MCP configuration changed during initialization".to_string()
                         })?;
                     current.attempted_login = attempted_logins.remove(&name);
+                    if current.url.is_none() {
+                        current.stdio_attempt =
+                            Some(reconnect::Attempt::next(current.stdio_attempt));
+                    }
                 }
                 let expected = expected_owners.get(&name).and_then(Option::as_ref);
                 self.commit_auth_state(
@@ -3290,7 +3318,7 @@ impl McpRuntime {
     // Read-only snapshot: preserve existing lock order (servers released before manager),
     // and never retain guards across rendering, artifact I/O, or an await.
     async fn discovery_catalog(&self, include_events: bool) -> Result<SearchCatalog, ToolError> {
-        self.reload_config_with_policy(None, true, login::Reload::Discover)
+        self.reload_config_with_policy(None, true, login::Reload::Search)
             .await
             .map_err(ToolError::Unavailable)?;
         self.initialize_uninitialized()
@@ -3299,11 +3327,26 @@ impl McpRuntime {
         let mut records = self.inner.servers.read().await.clone();
         let manager = self.inner.manager.lock().await;
         refresh::annotate(&self.inner, &manager, &mut records).await;
+        for (name, record) in &mut records {
+            if record.url.is_none()
+                && matches!(record.status, ServerStatus::Connected)
+                && manager
+                    .connected_server(&McpServerId::new(name))
+                    .is_none_or(|h| h.connection().is_transport_closed())
+            {
+                record.status = ServerStatus::Error(
+                    "stdio transport closed; retry tool_search after backoff".into(),
+                );
+            }
+        }
         let available = records
             .keys()
             .filter_map(|name| {
                 manager
                     .connected_server(&McpServerId::new(name))
+                    .filter(|handle| {
+                        records[name].url.is_some() || !handle.connection().is_transport_closed()
+                    })
                     .map(|handle| (name.clone(), handle.tool_registry().specs()))
             })
             .collect();
@@ -3357,9 +3400,6 @@ impl McpRuntime {
                 ("affected_servers".into(), Value::from(outcome.affected)),
             ])));
         }
-        self.initialize_uninitialized()
-            .await
-            .map_err(ToolError::Unavailable)?;
         let operation = self.operation_gate(name).await;
         let _operation = tokio::time::timeout(CONNECT_TIMEOUT, operation.write())
             .await
@@ -5639,6 +5679,7 @@ mod tests {
             subscription: None,
             discovery_challenges: None,
             attempted_login: None,
+            stdio_attempt: None,
             status: ServerStatus::Connected,
         }
     }
@@ -8041,6 +8082,7 @@ mod tests {
             subscription: None,
             discovery_challenges: None,
             attempted_login: None,
+            stdio_attempt: None,
             status,
         }
     }
@@ -9865,7 +9907,7 @@ for line in sys.stdin:
             server.args[3] = server.args[3].replace(
                 "if method == 'initialize':",
                 &format!(
-                    "if method == 'initialize':\n        import socket\n        signal = socket.create_connection(('127.0.0.1', {}))\n        sys.stdin.read()\n        sys.exit(0)",
+                    "if method == 'initialize':\n        import socket\n        signal = socket.create_connection(('127.0.0.1', {}))\n        signal.recv(1)",
                     listener.local_addr().unwrap().port()
                 ),
             );
@@ -9893,9 +9935,9 @@ for line in sys.stdin:
                 "turn",
             );
             let mut borrowed = context.borrowed();
-            let (outcome, ()) =
+            let (outcome, connection) =
                 tokio::join!(tool.invoke_outcome(request.clone(), &mut borrowed), async {
-                    let _connection =
+                    let connection =
                         tokio::time::timeout(Duration::from_secs(5), listener.accept())
                             .await
                             .unwrap()
@@ -9903,6 +9945,7 @@ for line in sys.stdin:
                     if cancel {
                         controller.interrupt();
                     }
+                    connection
                 });
             if cancel {
                 assert!(matches!(
@@ -9914,12 +9957,10 @@ for line in sys.stdin:
                     matches!(outcome, ToolExecutionOutcome::Failed(ToolError::ExecutionFailed(ref error)) if error.contains("timed out"))
                 );
             }
-            // Incomplete backend publication must fence subsequent real calls.
-            let context = scope.nested_context(MetadataMap::new());
-            assert!(matches!(
-                tool.invoke(request, &mut context.borrowed()).await,
-                Err(ToolError::Unavailable(_))
-            ));
+            // The cancelled waiter never dispatches. Release the real peer;
+            // the publication owner finishes and the runtime stays usable.
+            drop(connection);
+            assert_eq!(call_session_stdio(&runtime).await["value"], "blocked");
         }
     }
 
