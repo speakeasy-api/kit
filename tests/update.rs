@@ -5,7 +5,14 @@
     clippy::disallowed_macros
 )]
 
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
+
+fn stage_kit_binary(destination: &Path) {
+    let source = Path::new(env!("CARGO_BIN_EXE_kit"));
+    if fs::hard_link(source, destination).is_err() {
+        fs::copy(source, destination).unwrap();
+    }
+}
 
 #[test]
 fn cargo_dry_run_reads_provenance_without_running_tools_or_writing() {
@@ -13,7 +20,7 @@ fn cargo_dry_run_reads_provenance_without_running_tools_or_writing() {
     let bin = root.path().join("bin");
     fs::create_dir(&bin).unwrap();
     let kit = bin.join("kit");
-    fs::copy(env!("CARGO_BIN_EXE_kit"), &kit).unwrap();
+    stage_kit_binary(&kit);
     let metadata =
         "[v1]\n'kit 0.2.1 (git+https://example.invalid/kit?branch=stable#abc)' = ['kit']\n";
     fs::write(root.path().join(".crates.toml"), metadata).unwrap();
@@ -70,7 +77,7 @@ fn mise_dry_run_refuses_with_upgrade_guidance_and_no_writes() {
     let bin = data.join("installs/github-speakeasy-api-kit/0.2.1/bin");
     fs::create_dir_all(&bin).unwrap();
     let kit = bin.join("kit");
-    fs::copy(env!("CARGO_BIN_EXE_kit"), &kit).unwrap();
+    stage_kit_binary(&kit);
     let output = Command::new(&kit)
         .args(["update", "--dry-run"])
         .env("HOME", root.path().join("missing-home"))
