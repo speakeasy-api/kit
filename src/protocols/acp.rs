@@ -585,14 +585,6 @@ pub(crate) struct FileSearchResponse {
     pub matches: Vec<crate::file_search::FileMatch>,
 }
 
-/// Kit-private client-to-server status; never submits input or starts a turn.
-#[derive(Debug, Clone, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification)]
-#[notification(method = "kit/voice/state")]
-pub(crate) struct VoiceStateNotification {
-    pub session_id: agentkit_acp::SessionId,
-    pub active: bool,
-}
-
 /// Kit-private ACP notification that keeps the bundled TUI synchronized with
 /// turns started autonomously by background task results.
 #[derive(Debug, Clone, Serialize, Deserialize, agent_client_protocol::JsonRpcNotification)]
@@ -727,7 +719,6 @@ async fn with_persistence_changes<F: Future, R>(
 struct SessionHandle {
     cwd: PathBuf,
     subagents: Option<crate::tools::Subagents>,
-    voice_state: crate::runtime::voice_state::VoiceState,
     token: u64,
     commands: mpsc::Sender<Command>,
     persistence: mpsc::Sender<PersistenceChange<SetSessionConfigOptionResponse>>,
@@ -1697,19 +1688,6 @@ struct Server {
 }
 
 impl Server {
-    fn voice_state(&self, notification: VoiceStateNotification) -> Result<(), AcpRuntimeError> {
-        let id = notification.session_id;
-        let sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| AcpRuntimeError::ClientClosed)?;
-        let session = sessions
-            .get(&id)
-            .ok_or_else(|| AcpRuntimeError::SessionNotFound(id.to_string()))?;
-        session.voice_state.set_active(notification.active);
-        Ok(())
-    }
-
     fn new(runtime: Arc<Runtime>, integration: AcpIntegration, registry: SessionRegistry) -> Self {
         Self {
             subagent_updates: AtomicBool::new(false),
@@ -2199,19 +2177,16 @@ impl Server {
         let background_jobs = driver.background_jobs.clone();
         let tasks = driver.tasks.clone();
         let structured_completion = driver.structured_completion;
-        let canonical_transcript = driver.canonical_transcript;
         let skill_catalog = skill_catalog::SkillCatalogMonitor::new(&driver.skills)
             .map(|monitor| monitor.with_mcp(driver.mcp.clone()))
             .map_err(|error| record_acp_runtime_failure(&session_id, "skill_catalog", error))?;
         let (tx, rx) = mpsc::channel(8);
         let (persistence, persistence_rx) = mpsc::channel(8);
-        let voice_state = crate::runtime::voice_state::VoiceState::default();
         let metadata_observer = driver.adapter.session_observer();
         let actor = SessionActor {
             boolean_config,
             output,
             subagents: Some(driver.subagents.clone()),
-            voice_monitor: voice_state.monitor(&canonical_transcript),
             session_id: session_id.clone(),
             session_incarnation: driver.session_incarnation.clone(),
             runtime: Arc::clone(&runtime),
@@ -2325,7 +2300,6 @@ impl Server {
             SessionHandle {
                 cwd: runtime.root().to_path_buf(),
                 subagents: Some(driver.subagents),
-                voice_state,
                 token,
                 commands: tx,
                 persistence,
@@ -2353,7 +2327,7 @@ impl Server {
         Ok(AttachedSession {
             session_id,
             config_options,
-            canonical_transcript,
+            canonical_transcript: driver.canonical_transcript,
             activation,
             creation,
         })
@@ -2654,7 +2628,6 @@ struct SessionActor<S: ModelSession> {
     boolean_config: bool,
     output: PromptOutput,
     subagents: Option<crate::tools::subagent::Subagents>,
-    voice_monitor: crate::runtime::voice_state::VoiceMonitor,
     session_id: agentkit_acp::SessionId,
     session_incarnation: Option<String>,
     runtime: Arc<Runtime>,
@@ -2704,7 +2677,6 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
         boolean_config,
         output,
         subagents,
-        mut voice_monitor,
         session_id,
         session_incarnation,
         runtime,
@@ -2773,7 +2745,6 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                                 &runtime,
                                 &integration,
                                 &mut skill_catalog,
-                                &mut voice_monitor,
                                 &mut driver,
                                 request,
                                 &tasks,
@@ -3448,7 +3419,6 @@ async fn drive_runtime_prompt<S: ModelSession>(
     runtime: &Arc<Runtime>,
     integration: &AcpIntegration,
     skill_catalog: &mut skill_catalog::SkillCatalogMonitor,
-    voice_monitor: &mut crate::runtime::voice_state::VoiceMonitor,
     driver: &mut LoopDriver<S>,
     request: PromptRequest,
     tasks: &TaskManagerHandle,
@@ -3467,9 +3437,7 @@ async fn drive_runtime_prompt<S: ModelSession>(
         .map_err(AcpRuntimeError::Loop)?;
     background_jobs.begin_turn();
     skill_catalog
-        .submit(&current.skills, items, |items| {
-            voice_monitor.submit(items, |items| driver.submit_input(items))
-        })
+        .submit(&current.skills, items, |items| driver.submit_input(items))
         .map_err(|error| match error {
             skill_catalog::SubmitError::Catalog(error) => {
                 record_acp_runtime_failure(session_id, "skill_catalog", error)
@@ -4269,16 +4237,6 @@ fn component(
                 }
             },
             agent_client_protocol::on_receive_request!(),
-        )
-        .on_receive_notification(
-            {
-                let state = Arc::clone(&state);
-                async move |notification: VoiceStateNotification, _cx| {
-                    state.voice_state(notification).map_err(sdk_error)?;
-                    Ok(Handled::Yes)
-                }
-            },
-            agent_client_protocol::on_receive_notification!(),
         )
         .on_receive_notification(
             {
@@ -5085,7 +5043,6 @@ pub(super) mod tests {
         let session = SessionHandle {
             cwd: server.runtime.root().to_path_buf(),
             subagents: None,
-            voice_state: Default::default(),
             token,
             commands,
             persistence: mpsc::channel(1).0,
@@ -6219,7 +6176,6 @@ pub(super) mod tests {
                     SessionHandle {
                         cwd: server.runtime.root().to_path_buf(),
                         subagents: None,
-                        voice_state: Default::default(),
                         token,
                         commands,
                         persistence: mpsc::channel(1).0,
@@ -7680,7 +7636,6 @@ pub(super) mod tests {
             SessionHandle {
                 cwd: server.runtime.root().to_path_buf(),
                 subagents: None,
-                voice_state: Default::default(),
                 token: 1,
                 commands,
                 persistence,
@@ -7764,7 +7719,6 @@ pub(super) mod tests {
             SessionHandle {
                 cwd: server.runtime.root().to_path_buf(),
                 subagents: None,
-                voice_state: Default::default(),
                 token: 1,
                 commands,
                 persistence: mpsc::channel(1).0,
@@ -7919,7 +7873,6 @@ pub(super) mod tests {
         let tasks = task_manager.handle();
         let background_jobs = BackgroundJobs::default();
         let mut skill_catalog = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
-        let mut voice_monitor = crate::runtime::voice_state::VoiceState::default().monitor(&[]);
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
         let response = drive_runtime_prompt(
@@ -7927,7 +7880,6 @@ pub(super) mod tests {
             &runtime,
             &integration,
             &mut skill_catalog,
-            &mut voice_monitor,
             &mut driver,
             PromptRequest::new(
                 acp_session_id.clone(),
@@ -8046,13 +7998,11 @@ pub(super) mod tests {
             .unwrap();
         let task_manager = AsyncTaskManager::new();
         let tasks = task_manager.handle();
-        let mut voice_monitor = crate::runtime::voice_state::VoiceState::default().monitor(&[]);
         let response = drive_runtime_prompt(
             &acp_session_id,
             &runtime,
             &integration,
             &mut skill_catalog,
-            &mut voice_monitor,
             &mut driver,
             PromptRequest::new(
                 acp_session_id.clone(),
@@ -8284,7 +8234,6 @@ pub(super) mod tests {
             .unwrap();
         let background_jobs = BackgroundJobs::default();
         let mut skill_catalog = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
-        let mut voice_monitor = crate::runtime::voice_state::VoiceState::default().monitor(&[]);
         let request = PromptRequest::new(
             acp_session_id.clone(),
             vec![agentkit_acp::ContentBlock::Text(
@@ -8299,7 +8248,6 @@ pub(super) mod tests {
             &runtime,
             &integration,
             &mut skill_catalog,
-            &mut voice_monitor,
             &mut driver,
             request,
             &tasks,
@@ -8607,7 +8555,6 @@ pub(super) mod tests {
             boolean_config: true,
             output: PromptOutput::new(client),
             subagents: None,
-            voice_monitor: crate::runtime::voice_state::VoiceState::default().monitor(&[]),
             session_id: acp_session_id.clone(),
             session_incarnation: None,
             runtime,

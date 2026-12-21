@@ -59,9 +59,6 @@ pub mod transcript;
 #[cfg(feature = "tui")]
 pub mod tui;
 
-#[cfg(feature = "tui")]
-mod voice;
-
 pub use acp_child::{
     AcpHarnessProfile, AcpHarnesses, AcpPermissionPolicy, BUILTIN_HARNESS, SubagentHarnessPolicy,
 };

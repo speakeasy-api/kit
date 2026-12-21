@@ -111,7 +111,7 @@ impl App {
                         crate::tui::refresh_config_state(&mut candidate.app, Some(options));
                     }
                     // Historical state has no live observation timestamp and
-                    // never reaches voice or deferred-submit observers.
+                    // never reaches deferred-submit observers.
                     candidate.app.apply_at(update, None);
                 }
             }
@@ -155,7 +155,6 @@ impl App {
                     submitted_attachment,
                     clipboard_route_epoch,
                     auth_methods,
-                    voice_enabled,
                     can_fork,
                     can_steer,
                     can_queue,

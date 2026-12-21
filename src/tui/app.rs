@@ -62,11 +62,6 @@ pub enum Update {
         generation: u64,
         result: Result<(), String>,
     },
-    /// ACP receipt identifying the inserted user message.
-    VoicePromptAccepted {
-        id: String,
-        result: Result<String, String>,
-    },
     /// The actual dynamically allocated A2A listen address.
     A2aAddress(String),
     /// Result of listing sessions without blocking the terminal event loop.
@@ -526,7 +521,6 @@ pub enum Action {
         text: String,
     },
     OpenUserImage(UserImage),
-    Voice(String),
     Usage(Option<String>),
     None,
     Redraw,
@@ -1055,8 +1049,6 @@ pub struct App {
     session_catalog_pending: bool,
     pub auth_methods: Vec<AuthMethodTerminal>,
     pub available_commands: Vec<SlashCommand>,
-    /// Availability captured at TUI startup; config edits require a restart.
-    pub(super) voice_enabled: bool,
     pub command_completion_selected: usize,
     command_completion_query: Option<String>,
     command_completion_dismissed: Option<String>,
@@ -1544,7 +1536,6 @@ impl App {
             session_catalog_pending: false,
             auth_methods: Vec::new(),
             available_commands: Vec::new(),
-            voice_enabled: false,
             command_completion_selected: 0,
             command_completion_query: None,
             command_completion_dismissed: None,
@@ -1669,7 +1660,6 @@ impl App {
             self.editor.cursor(),
             &self.available_commands,
             !self.auth_methods.is_empty(),
-            self.voice_enabled,
         )
     }
 
@@ -1685,7 +1675,6 @@ impl App {
             self.editor.cursor(),
             &self.available_commands,
             !self.auth_methods.is_empty(),
-            self.voice_enabled,
         )
         .len();
         self.command_completion_selected = self
@@ -2725,7 +2714,6 @@ impl App {
                 result,
             } => self.child_steer_finished(&id, generation, result),
             Update::OpenUserImage(_) => {}
-            Update::VoicePromptAccepted { .. } => {}
             Update::A2aAddress(address) => self.a2a = address,
             Update::SessionCatalog(result) => {
                 self.session_catalog_pending = false;
@@ -5817,17 +5805,6 @@ impl App {
                     self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
                     return Action::Usage(provider);
                 }
-                if let Parsed::Voice { control } =
-                    parse(self.editor.text(), !self.auth_methods.is_empty())
-                {
-                    let control = control.unwrap_or("").to_owned();
-                    self.editor.submit();
-                    if !self.voice_enabled {
-                        self.note("voice is disabled; set experimental.voice = true in ~/.kit/config.toml and restart Kit");
-                        return Action::None;
-                    }
-                    return Action::Voice(control);
-                }
                 let live_toggle = !self.select_modes.contains("persistent")
                     && matches!(
                         parse(self.editor.text(), !self.auth_methods.is_empty()),
@@ -5887,7 +5864,6 @@ impl App {
                 self.clipboard_route_epoch = self.clipboard_route_epoch.wrapping_add(1);
                 return match parse(&input, !self.auth_methods.is_empty()) {
                     Parsed::Usage { provider } => Action::Usage(provider.map(str::to_owned)),
-                    Parsed::Voice { control } => Action::Voice(control.unwrap_or("").to_owned()),
                     Parsed::New { prompt } => Action::New {
                         prompt: prompt.map(str::to_string),
                         presentation: SessionPresentation::Welcome,
@@ -9303,35 +9279,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_availability_snapshot_survives_session_changes() {
-        for enabled in [false, true] {
-            let mut app = app();
-            app.voice_enabled = enabled;
-            app.start_session("first".into());
-            app.start_session("second".into());
-            app.paste("/voi");
-            assert_eq!(!app.command_completions().is_empty(), enabled);
-        }
-        // A fresh TUI defaults to disabled rather than inheriting availability.
-        assert!(!app().voice_enabled);
-    }
-
-    #[test]
-    fn disabled_voice_is_hidden_and_rejected_locally() {
-        let mut app = app();
-        app.paste("/voi");
-        assert!(app.command_completions().is_empty());
-        app.editor.clear();
-        app.paste("/voice on");
-        app.last_key = None;
-        assert!(matches!(
-            app.handle_key(press(KeyCode::Enter)),
-            Action::None
-        ));
-        assert!(app.editor.is_empty());
-    }
-
-    #[test]
     fn usage_remains_local_while_idle_or_working() {
         for provider in [None, Some("openrouter"), Some("unknown provider")] {
             for phase in [
@@ -9353,23 +9300,6 @@ mod tests {
                 );
                 assert!(app.editor.is_empty());
                 assert_eq!(std::mem::discriminant(&app.phase), expected_phase);
-            }
-        }
-    }
-
-    #[test]
-    fn voice_off_and_mute_remain_available_while_working() {
-        for control in ["off", "mute"] {
-            for phase in [Phase::Working, Phase::Blocked, Phase::Cancelling] {
-                let mut app = app();
-                app.voice_enabled = true;
-                app.phase = phase;
-                app.paste(&format!("/voice {control}"));
-                app.last_key = None;
-                assert!(
-                    matches!(app.handle_key(press(KeyCode::Enter)), Action::Voice(value) if value == control)
-                );
-                assert!(app.editor.is_empty());
             }
         }
     }

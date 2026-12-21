@@ -702,7 +702,6 @@ struct SessionHandle {
     mcp: crate::tools::mcp::McpRuntime,
     activity: SessionActivity,
     subagents: Option<crate::tools::Subagents>,
-    voice_state: crate::runtime::voice_state::VoiceState,
     token: u64,
     commands: mpsc::Sender<Command>,
     persistence: mpsc::Sender<super::PersistenceChange<wire::SetSessionConfigOptionResponse>>,
@@ -858,22 +857,6 @@ struct Server {
 }
 
 impl Server {
-    fn voice_state(
-        &self,
-        notification: super::VoiceStateNotification,
-    ) -> Result<(), AcpRuntimeError> {
-        let id = wire::SessionId::new(notification.session_id.to_string());
-        let sessions = self
-            .sessions
-            .lock()
-            .map_err(|_| AcpRuntimeError::ClientClosed)?;
-        let session = sessions
-            .get(&id)
-            .ok_or_else(|| AcpRuntimeError::SessionNotFound(id.to_string()))?;
-        session.voice_state.set_active(notification.active);
-        Ok(())
-    }
-
     fn new(runtime: Arc<Runtime>, registry: SessionRegistry) -> Self {
         Self {
             form_elicitation: AtomicBool::new(false),
@@ -1456,7 +1439,6 @@ impl Server {
         let (tx, rx) = mpsc::channel(8);
         let (persistence, persistence_rx) = mpsc::channel(8);
         let busy = Arc::new(AtomicBool::new(false));
-        let voice_state = crate::runtime::voice_state::VoiceState::default();
         let prompt_keys = Arc::new(PromptAdmission::new(identity::PromptKeys::restore(
             &session_id,
             &canonical_transcript,
@@ -1464,7 +1446,6 @@ impl Server {
         let actor = SessionActor {
             prompt_keys: Arc::clone(&prompt_keys),
             subagents: Some(driver.subagents.clone()),
-            voice_monitor: voice_state.monitor(&canonical_transcript),
             session_id: session_id.clone(),
             session_incarnation: driver.session_incarnation.clone(),
             runtime: Arc::clone(&runtime),
@@ -1609,7 +1590,6 @@ impl Server {
                     mcp,
                     activity,
                     subagents: Some(driver.subagents),
-                    voice_state,
                     token,
                     commands: tx,
                     persistence,
@@ -2026,7 +2006,6 @@ impl Server {
 struct SessionActor<S: ModelSession> {
     prompt_keys: Arc<PromptAdmission>,
     subagents: Option<crate::tools::subagent::Subagents>,
-    voice_monitor: crate::runtime::voice_state::VoiceMonitor,
     session_id: wire::SessionId,
     session_incarnation: Option<String>,
     runtime: Arc<Runtime>,
@@ -2122,7 +2101,6 @@ async fn run_session_actor<S: ModelSession + Send + 'static>(
     let SessionActor {
         prompt_keys,
         subagents,
-        mut voice_monitor,
         session_id,
         session_incarnation,
         runtime,
@@ -2243,7 +2221,6 @@ async fn run_session_actor<S: ModelSession + Send + 'static>(
                     prompt_keys: &prompt_keys,
                     runtime: &runtime,
                     skill_catalog: &mut skill_catalog,
-                    voice_monitor: &mut voice_monitor,
                     tasks: &tasks,
                     background_jobs: &background_jobs,
                     structured_completion,
@@ -2502,7 +2479,6 @@ async fn run_session_actor<S: ModelSession + Send + 'static>(
                                     prompt_keys: &prompt_keys,
                                     runtime: &runtime,
                                     skill_catalog: &mut skill_catalog,
-                                    voice_monitor: &mut voice_monitor,
                                     tasks: &tasks,
                                     background_jobs: &background_jobs,
                                     structured_completion,
@@ -2556,7 +2532,6 @@ async fn run_session_actor<S: ModelSession + Send + 'static>(
                                     prompt_keys: &prompt_keys,
                                     runtime: &runtime,
                                     skill_catalog: &mut skill_catalog,
-                                    voice_monitor: &mut voice_monitor,
                                     tasks: &tasks,
                                     background_jobs: &background_jobs,
                                     structured_completion,
@@ -2622,7 +2597,6 @@ struct PromptPreparation<'a> {
     prompt_keys: &'a PromptAdmission,
     runtime: &'a Arc<Runtime>,
     skill_catalog: &'a mut skill_catalog::SkillCatalogMonitor,
-    voice_monitor: &'a mut crate::runtime::voice_state::VoiceMonitor,
     tasks: &'a TaskManagerHandle,
     background_jobs: &'a BackgroundJobs,
     structured_completion: bool,
@@ -2785,9 +2759,7 @@ fn insert_prompts<S: ModelSession>(
     let result = preparation
         .skill_catalog
         .submit(skills, input, |items| {
-            preparation.voice_monitor.submit(items, |items| {
-                driver.commit_input(items, cancellation.clone())
-            })
+            driver.commit_input(items, cancellation.clone())
         })
         .map_err(|error| match error {
             skill_catalog::SubmitError::Catalog(error) => {
@@ -4876,16 +4848,6 @@ pub(crate) fn component(
         .on_receive_notification(
             {
                 let state = Arc::clone(&state);
-                async move |notification: super::VoiceStateNotification, _cx| {
-                    state.voice_state(notification).map_err(sdk_error)?;
-                    Ok(Handled::Yes)
-                }
-            },
-            agent_client_protocol::on_receive_notification!(),
-        )
-        .on_receive_notification(
-            {
-                let state = Arc::clone(&state);
                 async move |notification: wire::CancelSessionNotification, _cx| {
                     state.cancel(notification).map_err(sdk_error)?;
                     Ok(Handled::Yes)
@@ -6840,8 +6802,6 @@ mod tests {
                 let busy = Arc::new(AtomicBool::new(false));
                 let prompt_keys = Arc::new(PromptAdmission::default());
                 let background_stop = Arc::new(Notify::new());
-                let voice_state = crate::runtime::voice_state::VoiceState::default();
-                let voice_monitor = voice_state.monitor(&[]);
                 state.sessions.lock().unwrap().insert(
                     id.clone(),
                     SessionHandle {
@@ -6850,7 +6810,6 @@ mod tests {
                         mcp: mcp.clone(),
                         activity: activity.clone(),
                         subagents: None,
-                        voice_state,
                         token: 1,
                         commands,
                         persistence,
@@ -6866,7 +6825,6 @@ mod tests {
                     SessionActor {
                         prompt_keys,
                         subagents: None,
-                        voice_monitor,
                         session_id: id.clone(),
                         session_incarnation: None,
                         runtime,
@@ -7068,14 +7026,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
         let mut skills = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
-        let mut voice = crate::runtime::voice_state::VoiceState::default().monitor(&[]);
 
         let mut preparation = PromptPreparation {
             adapter: None,
             prompt_keys: &keys,
             runtime: &runtime,
             skill_catalog: &mut skills,
-            voice_monitor: &mut voice,
             tasks: &tasks,
             background_jobs: &background_jobs,
             structured_completion: true,
@@ -7636,8 +7592,6 @@ mod tests {
                     prompt_keys: &PromptAdmission::default(),
                     runtime: &runtime,
                     skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
-                    voice_monitor: &mut crate::runtime::voice_state::VoiceState::default()
-                        .monitor(&[]),
                     tasks: &tasks.handle(),
                     background_jobs: &BackgroundJobs::default(),
                     structured_completion: false,
@@ -7698,7 +7652,6 @@ mod tests {
                 prompt_keys: &PromptAdmission::default(),
                 runtime: &runtime,
                 skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
-                voice_monitor: &mut crate::runtime::voice_state::VoiceState::default().monitor(&[]),
                 tasks: &tasks.handle(),
                 background_jobs: &BackgroundJobs::default(),
                 structured_completion: false,
@@ -8230,7 +8183,6 @@ mod tests {
                 mcp: server.runtime.mcp_for_test().clone(),
                 activity: SessionActivity::new(|_| Ok(())),
                 subagents: None,
-                voice_state: Default::default(),
                 token: 1,
                 commands,
                 persistence,
@@ -8285,95 +8237,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_state_routes_only_to_attached_session_without_work() {
-        let root = tempfile::tempdir().unwrap();
-        let server = Server::new(
-            Runtime::new(root.path(), "gpt-5.4").unwrap(),
-            SessionRegistry::new(),
-        );
-        let id = wire::SessionId::new("voice-route");
-        let integration = server
-            .integration
-            .bind_session(AcpSessionBinding::new(
-                id.clone(),
-                SessionId::new("voice-route"),
-                RecordingSink::default(),
-            ))
-            .unwrap();
-        let state = crate::runtime::voice_state::VoiceState::default();
-        let mut monitor = state.monitor(&[]);
-        let turns = Arc::new(AtomicU64::new(0));
-        let mut driver = Agent::builder()
-            .model(TestAdapter {
-                outcome: TestOutcome::Content,
-                turns: turns.clone(),
-                interrupt: None,
-            })
-            .build()
-            .unwrap()
-            .start(SessionConfig::new("voice-route"))
-            .await
-            .unwrap();
-        let (commands, mut received) = mpsc::channel(1);
-        let busy = Arc::new(AtomicBool::new(false));
-        server.sessions.lock().unwrap().insert(
-            id.clone(),
-            SessionHandle {
-                prompt_keys: Arc::default(),
-                cwd: server.runtime.root().to_path_buf(),
-                mcp: server.runtime.mcp_for_test().clone(),
-                activity: SessionActivity::new(|_| Ok(())),
-                subagents: None,
-                voice_state: state,
-                token: 1,
-                commands,
-                persistence: mpsc::channel(1).0,
-                pending_config: Arc::default(),
-                integration,
-                busy: busy.clone(),
-                background_jobs: BackgroundJobs::default(),
-                background_stop: None,
-                tasks: AsyncTaskManager::new().handle(),
-            },
-        );
-        let update = |id: &str, active| super::super::VoiceStateNotification {
-            session_id: agentkit_acp::SessionId::new(id),
-            active,
-        };
-        server.voice_state(update("voice-route", true)).unwrap();
-        server.voice_state(update("voice-route", true)).unwrap();
-        assert!(matches!(
-            server.voice_state(update("missing", false)),
-            Err(AcpRuntimeError::SessionNotFound(_))
-        ));
-        assert!(!busy.load(Ordering::Acquire));
-        assert!(received.try_recv().is_err());
-        assert!(matches!(
-            driver.next().await.unwrap(),
-            LoopStep::Interrupt(LoopInterrupt::AwaitingInput(_))
-        ));
-        assert_eq!(turns.load(Ordering::Relaxed), 0);
-        monitor
-            .submit(vec![Item::text(ItemKind::User, "work")], |items| {
-                driver.submit_input(items)
-            })
-            .unwrap();
-        driver.next().await.unwrap();
-        assert!(driver.snapshot().transcript.iter().any(|item| item.kind == ItemKind::Notification
-            && matches!(item.parts.as_slice(), [Part::Text(text)] if text.text.contains("A voice session is active"))));
-        // Connection/session ownership removal resets even a surviving driver.
-        drop(server);
-        monitor
-            .submit(vec![Item::text(ItemKind::User, "continue")], |items| {
-                driver.submit_input(items)
-            })
-            .unwrap();
-        driver.next().await.unwrap();
-        assert!(driver.snapshot().transcript.iter().any(|item| item.kind == ItemKind::Notification
-            && matches!(item.parts.as_slice(), [Part::Text(text)] if text.text.contains("No voice session is active"))));
-    }
-
-    #[tokio::test]
     async fn set_config_rejects_poisoned_session_map_without_queueing_switch() {
         let root = tempfile::tempdir().unwrap();
         let server = Server::new(
@@ -8399,7 +8262,6 @@ mod tests {
                 mcp: server.runtime.mcp_for_test().clone(),
                 activity: SessionActivity::new(|_| Ok(())),
                 subagents: None,
-                voice_state: Default::default(),
                 token: 1,
                 commands,
                 persistence,
@@ -8573,7 +8435,6 @@ mod tests {
                     mcp: server.runtime.mcp_for_test().clone(),
                     activity: SessionActivity::new(|_| Ok(())),
                     subagents: None,
-                    voice_state: Default::default(),
                     token,
                     commands,
                     persistence: mpsc::channel(1).0,
@@ -8851,7 +8712,6 @@ mod tests {
                         integration,
                         busy: Arc::new(AtomicBool::new(false)),
                         subagents: None,
-                        voice_state: Default::default(),
                         token,
                         commands,
                         persistence: mpsc::channel(1).0,
@@ -9029,7 +8889,6 @@ mod tests {
                         mcp: publisher_server.runtime.mcp_for_test().clone(),
                         activity: SessionActivity::new(|_| Ok(())),
                         subagents: None,
-                        voice_state: Default::default(),
                         token,
                         commands,
                         persistence: mpsc::channel(1).0,

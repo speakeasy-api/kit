@@ -496,8 +496,6 @@ mod test_support {
 )]
 mod tests;
 
-pub(crate) mod voice_state;
-
 static NEXT_SESSION: AtomicU64 = AtomicU64::new(1);
 const MAX_BACKGROUND_AFTER_SECONDS: u64 = 86_400;
 const MAX_COMPOSE_RESULT_BYTES: usize = 64 * 1024 * 1024;

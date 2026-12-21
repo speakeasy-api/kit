@@ -194,7 +194,6 @@ async fn resource_subscription_wakes_idle_session_reads_and_unsubscribes() {
         boolean_config: true,
         output: PromptOutput::new(client),
         subagents: None,
-        voice_monitor: crate::runtime::voice_state::VoiceState::default().monitor(&[]),
         session_id: session_id.clone(),
         session_incarnation: None,
         runtime,

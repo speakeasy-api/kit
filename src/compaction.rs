@@ -5112,13 +5112,10 @@ mod tests {
 
     #[tokio::test]
     async fn compacted_antecedent_and_session_state_survive_repeated_compaction() {
-        let voice = Item::notification("[Kit voice session status] Active");
         let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
         let mut transcript = vec![
             Item::text(ItemKind::System, "system"),
-            Item::notification("[Kit voice session status] Inactive"),
             skills.clone(),
-            voice.clone(),
             Item::text(ItemKind::User, "Suggest options"),
             Item::text(ItemKind::Assistant, "First: A, second: B"),
         ];
@@ -5139,7 +5136,7 @@ mod tests {
             );
             assert_eq!(
                 pursuit::runtime_state(&transcript),
-                [skills.clone(), voice.clone()]
+                std::slice::from_ref(&skills)
             );
             assert!(
                 !pursuit::direction(&transcript)
