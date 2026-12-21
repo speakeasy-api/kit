@@ -13,42 +13,59 @@ concurrency:
 
 jobs:
   lint:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
-      - uses: Swatinem/rust-cache@v2
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
         with:
-          shared-key: linux-lint
-      - run: mise run setup:linux
+          shared-key: linux-lint-v2
+      - name: Install Linux build prerequisites on cache miss
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: mise run setup:linux
       - run: mise run test:scripts
       - run: mise run lint
 
   test-rust:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
         with:
-          shared-key: linux-test
-      - run: mise run setup:linux
-      - run: mise run test
-      - run: mise run build
+          tool: cargo-nextest@0.9.140
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test-v2
+      - name: Install Linux build prerequisites on cache miss
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: mise run setup:linux
+      - run: scripts/isolated-home.sh cargo nextest run --locked --no-fail-fast
+      - name: Verify production binary builds without dev-dependencies
+        run: cargo check --locked --bin kit
       - run: mise run test:linux-no-audio -- target/debug/kit
 
   # The container images build without the tui feature.
   test-headless:
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: blacksmith-8vcpu-ubuntu-2404
     steps:
       - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: taiki-e/install-action@v2
         with:
-          shared-key: linux-headless
-      - run: mise run setup:linux
-      - run: mise run test:headless
-      - run: mise run build:headless
+          tool: cargo-nextest@0.9.140
+      - id: rust-cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-headless-v2
+      - name: Install Linux build prerequisites on cache miss
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        run: mise run setup:linux
+      - run: scripts/isolated-home.sh cargo nextest run --locked --no-default-features --no-fail-fast
+      - name: Verify headless binary builds without dev-dependencies
+        run: cargo check --locked --bin kit --no-default-features
       - name: Check the headless binary
         run: |
           mise run check:linux-audio-linkage -- target/debug/kit
@@ -58,71 +75,69 @@ jobs:
             exit 1
           fi
 
-  macos-rust:
+  macos-desktop:
     runs-on: blacksmith-6vcpu-macos-15
     steps:
       - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: macos-rust
-      - name: Build shared Kit helper
-        shell: bash
-        run: |
-          mise run build:release -- --target aarch64-apple-darwin
-          tar -czf "$RUNNER_TEMP/kit.tar.gz" -C target/aarch64-apple-darwin/release kit
-      - uses: actions/upload-artifact@v4
-        with:
-          name: macos-kit-helper
-          compression-level: 0
-          path: ${{ runner.temp }}/kit.tar.gz
-          if-no-files-found: error
-          retention-days: 1
-
-  macos-desktop:
-    needs: macos-rust
-    runs-on: blacksmith-6vcpu-macos-15
-    steps:
-      - uses: useblacksmith/checkout@v1
-      - uses: jdx/mise-action@v4
+          shared-key: macos-desktop-ci-opt0-v1
       - name: Check generated Xcode project drift
         run: mise run macos:check
-      - uses: actions/download-artifact@v4
-        with:
-          name: macos-kit-helper
-          path: ${{ runner.temp }}/macos-kit-helper
-      - name: Install shared Kit helper
-        shell: bash
-        run: |
-          mkdir -p target/aarch64-apple-darwin/release target/debug
-          tar -xzf "$RUNNER_TEMP/macos-kit-helper/kit.tar.gz" -C target/aarch64-apple-darwin/release
-          test -x target/aarch64-apple-darwin/release/kit
-          # The lifecycle XCTest discovers a local development helper at this path.
-          ln -sf ../aarch64-apple-darwin/release/kit target/debug/kit
-      - name: Run Swift tests and real Kit lifecycle smoke
+      - name: Build shared Kit helper
         shell: bash
         env:
-          KIT_DERIVED_DATA: ${{ runner.temp }}/DesktopDerivedData
-          KIT_BINARY: ${{ github.workspace }}/target/aarch64-apple-darwin/release/kit
+          # PR CI validates Swift integration and app bundling, not release codegen.
+          # Published binaries in release.yml use the full release optimization profile.
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "256"
         run: |
-          stale="$KIT_DERIVED_DATA/Build/Products/Debug/Kit.app/Contents/Helpers/kit"
+          mise run build:release -- --target aarch64-apple-darwin
+          test -x target/aarch64-apple-darwin/release/kit
+          mkdir -p target/debug
+          # The lifecycle XCTest discovers a local development helper at this path.
+          ln -sf ../aarch64-apple-darwin/release/kit target/debug/kit
+      - name: Run Swift tests and validate Release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          test_derived="${RUNNER_TEMP}/DesktopDerivedData"
+          archive_derived="${RUNNER_TEMP}/ArchiveDerivedData"
+          archive_path="${RUNNER_TEMP}/Kit.xcarchive"
+          helper_src="${GITHUB_WORKSPACE}/target/aarch64-apple-darwin/release/kit"
+
+          stale="$test_derived/Build/Products/Debug/Kit.app/Contents/Helpers/kit"
           mkdir -p "$(dirname "$stale")"
           printf stale > "$stale"
           chmod +x "$stale"
-          # The helper was downloaded above; skip the debug cargo build the task normally depends on.
-          mise run --skip-deps macos:test
-          cmp target/aarch64-apple-darwin/release/kit "$stale"
-      - name: Validate Release archive and bundled helper
-        shell: bash
-        env:
-          KIT_ARCHIVE_PATH: ${{ runner.temp }}/Kit.xcarchive
-        run: |
-          mise run macos:archive
-          app="$KIT_ARCHIVE_PATH/Products/Applications/Kit.app"
+
+          (
+            KIT_DERIVED_DATA="$test_derived" \
+            KIT_BINARY="$helper_src" \
+            mise run --skip-deps macos:test
+            cmp "$helper_src" "$stale"
+          ) &
+          test_pid=$!
+
+          (
+            KIT_DERIVED_DATA="$archive_derived" \
+            KIT_ARCHIVE_PATH="$archive_path" \
+            mise run --skip-deps macos:archive
+          ) &
+          archive_pid=$!
+
+          test_rc=0
+          archive_rc=0
+          wait "$test_pid" || test_rc=$?
+          wait "$archive_pid" || archive_rc=$?
+          test "$test_rc" -eq 0 && test "$archive_rc" -eq 0
+
+          app="$archive_path/Products/Applications/Kit.app"
           helper="$app/Contents/Helpers/kit"
           test "$(lipo -archs "$app/Contents/MacOS/Kit")" = arm64
           test "$(lipo -archs "$helper")" = arm64
-          cmp target/aarch64-apple-darwin/release/kit "$helper"
+          cmp "$helper_src" "$helper"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = com.speakeasy.kit.desktop
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
