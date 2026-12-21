@@ -307,11 +307,12 @@ pub(crate) fn scan_fork_boundaries(
 
     // Pass 1: count entity identities across the transcript to reject ambiguous
     // anchors without letting a later duplicate tool ID taint an earlier prefix.
-    let mut user_id_counts: HashMap<&str, usize> = HashMap::new();
-    let mut prompt_group_counts: HashMap<&str, usize> = HashMap::new();
-    let mut agent_id_runs: HashMap<&str, usize> = HashMap::new();
-    let mut tool_call_id_counts: HashMap<&str, usize> = HashMap::new();
-    let mut tool_result_id_counts: HashMap<&str, usize> = HashMap::new();
+    let approx_turns = active.len() / 4;
+    let mut user_id_counts: HashMap<&str, u32> = HashMap::with_capacity(approx_turns);
+    let mut prompt_group_counts: HashMap<&str, u32> = HashMap::new();
+    let mut agent_id_runs: HashMap<&str, u32> = HashMap::with_capacity(approx_turns);
+    // (call_count, result_count) per tool call ID.
+    let mut tool_id_counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(approx_turns);
     let mut seen_agent_ids: HashSet<&str> = HashSet::new();
 
     let mut pos = 0;
@@ -367,7 +368,7 @@ pub(crate) fn scan_fork_boundaries(
                                 }
                             }
                             Part::ToolCall(call) if !call.id.0.is_empty() => {
-                                *tool_call_id_counts.entry(call.id.0.as_str()).or_default() += 1;
+                                tool_id_counts.entry(call.id.0.as_str()).or_default().0 += 1;
                             }
                             _ => {}
                         }
@@ -387,9 +388,10 @@ pub(crate) fn scan_fork_boundaries(
                     if let Part::ToolResult(result) = part
                         && !result.call_id.0.is_empty()
                     {
-                        *tool_result_id_counts
+                        tool_id_counts
                             .entry(result.call_id.0.as_str())
-                            .or_default() += 1;
+                            .or_default()
+                            .1 += 1;
                     }
                 }
                 pos += 1;
@@ -464,7 +466,7 @@ pub(crate) fn scan_fork_boundaries(
                         }
                     }
                     let contiguous_context = pos - group_start;
-                    let total_context = prompt_group_counts.get(id).copied().unwrap_or(0);
+                    let total_context = prompt_group_counts.get(id).copied().unwrap_or(0) as usize;
                     if contiguous_context == total_context && group_start > 0 {
                         visit(
                             ForkBoundarySource::BeforeUserMessage { id, item },
@@ -563,8 +565,7 @@ pub(crate) fn scan_fork_boundaries(
                     && !batch_had_synthetic_result
                     && !prefix_tainted
                     && let Some(anchor_id) = batch_last_displayed_call
-                    && tool_call_id_counts.get(anchor_id) == Some(&1)
-                    && tool_result_id_counts.get(anchor_id) == Some(&1)
+                    && tool_id_counts.get(anchor_id) == Some(&(1, 1))
                     && let Some(&(call_item_idx, call)) = batch_calls.get(anchor_id)
                 {
                     visit(
