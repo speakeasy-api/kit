@@ -51,9 +51,14 @@ and authenticates to Speakeasy with the job's GitHub OIDC token:
 | `release-notes` | `kit-release-notes` | None chosen; the job uses inference only. |
 | `announce-release` | `kit-release` | The shared Slack bot credential. |
 
-Both jobs run the composite action from the workflow commit with `kit-path`
-set to the newly built Linux CLI. This also works when resuming a release whose
-candidate predates the action. The action configures `github-oidc-token.sh` as
+Both jobs pin [Run Kit](https://github.com/speakeasy-api/kit-action) by commit,
+not the CLI. Each job downloads `kit-linux-x64` from the current workflow run,
+checks the executable’s version against the release candidate and passes its
+absolute path as `kit-path`. This skips release lookup and installation, even
+when resuming a release. Update both action pins together when changing the
+wrapper; keep `kit-path` so the smoke test exercises the build being shipped.
+
+The action configures `github-oidc-token.sh` as
 the workload `tokenCommand` for inference and, in the announcement, for the
 Slack MCP server. Kit runs the script for every exchange (inference, MCP,
 renewals and built-in subagents), so each exchange presents an unused GitHub
