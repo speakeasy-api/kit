@@ -133,7 +133,7 @@ pub(crate) struct ForkBoundary {
     pub(crate) occurrence_digest: String,
 }
 
-fn is_detach_placeholder(result: &ToolResultPart) -> bool {
+pub(crate) fn is_detach_placeholder(result: &ToolResultPart) -> bool {
     if result.is_error || !result.metadata.is_empty() {
         return false;
     }
@@ -153,7 +153,7 @@ fn is_repaired_tool_result(result: &ToolResultPart) -> bool {
         == Some(true)
 }
 
-fn is_interrupted_assistant(item: &Item) -> bool {
+pub(crate) fn is_interrupted_assistant(item: &Item) -> bool {
     item.metadata
         .get(INTERRUPTED_METADATA_KEY)
         .and_then(Value::as_bool)

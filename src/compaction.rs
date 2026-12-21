@@ -2920,6 +2920,7 @@ impl CompactionStrategy for SummarizeForContinuation {
         let retained_directive = latest_user
             .filter(|index| recovery_attempt(&request.reason) > 0 && *index < split)
             .map(|index| conversation[index].clone());
+        pursuit::mark_split_start(&mut conversation, split);
         let (head, recent) = conversation.split_at(split);
 
         if head.is_empty() {
@@ -3022,6 +3023,10 @@ impl CompactionStrategy for SummarizeForContinuation {
                 .enumerate()
                 .filter_map(|(i, item)| (Some(i) != retained).then_some(item)),
         );
+        let mut worker_metadata = MetadataMap::new();
+        if let Some(worker) = pursuit::worker(&summarized) {
+            worker.pin(&mut worker_metadata);
+        }
         let reply = pursuit::latest_reply(&summarized);
         let attachments = pursuit::latest_attachments(&summarized);
         let work_history =
@@ -3035,6 +3040,7 @@ impl CompactionStrategy for SummarizeForContinuation {
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
             pursuit::pin(item, direction);
+            item.metadata.extend(worker_metadata);
             pursuit::pin_reply(item, reply);
             pursuit::pin_attachments(item, attachments);
             work_history.save(item);
@@ -3251,11 +3257,11 @@ impl AutomaticCompactor {
             return Err(LoopError::Cancelled);
         }
         let handoff = cursor.last().and_then(crate::modes::pending_handoff);
-        // A fresh user prompt starts with discovery. Tool continuations, idle
-        // background wakes and truncation reminders stay with their worker.
-        let discover = match (&self.pursuit, cursor.last()) {
-            (Some(discovery), Some(item)) if ctx.point == MutationPoint::AfterTurnEnded => {
-                handoff.is_some() || discovery.starts_round(item)?
+        // A user message after an interruption continues the committed worker.
+        // Only a completed handoff or a fresh request needs discovery.
+        let discover = match &self.pursuit {
+            Some(discovery) if ctx.point == MutationPoint::AfterTurnEnded => {
+                handoff.is_some() || discovery.starts_round(cursor.as_slice())?
             }
             _ => handoff.is_some(),
         };
@@ -3423,8 +3429,7 @@ impl AutomaticCompactor {
                 lifecycle.finish(true, timed(metadata));
                 if follow_up
                     && let Some(discovery) = &self.pursuit
-                    && let Some(item) = cursor.last()
-                    && discovery.starts_round(item)?
+                    && discovery.starts_round(cursor.as_slice())?
                 {
                     return self.append_decision(cursor, &ctx).await;
                 }
@@ -4931,6 +4936,45 @@ mod tests {
         assert_eq!(terminal.len(), 1);
         assert!(!terminal[0].contains_key("summary"));
         assert!(!terminal[0].contains_key("error"));
+    }
+
+    #[tokio::test]
+    async fn compaction_preserves_an_interrupted_worker_until_completion() {
+        let mut decision = Item::text(ItemKind::Assistant, "Next: measure labels");
+        decision
+            .metadata
+            .insert("kit.persistent.assignment".into(), "Measure labels".into());
+        let mut transcript = vec![
+            Item::text(ItemKind::User, "Improve layout"),
+            pursuit::assignment(&decision).unwrap(),
+            Item::text(ItemKind::Assistant, "Measuring"),
+        ];
+        let mut context = CompactionContext::new().with_backend(&FixedBackend);
+        for unfinished in [true, true, false] {
+            if !unfinished {
+                let mut reply = Item::text(ItemKind::Assistant, "Measured");
+                reply.finish_reason = Some(agentkit_core::FinishReason::Completed);
+                transcript.push(reply);
+            }
+            transcript.push(Item::text(ItemKind::User, "/compact continue"));
+            transcript = test_strategy()
+                .apply(
+                    CompactionRequest::new(transcript, CompactionReason::Manual),
+                    &mut context,
+                )
+                .await
+                .unwrap()
+                .transcript;
+            assert_eq!(pursuit::unfinished_worker(&transcript), unfinished);
+            let mut projected = transcript.clone();
+            pursuit::project(&mut projected);
+            assert_eq!(
+                projected.iter().any(
+                    |item| item_text(item).is_some_and(|text| text.ends_with("Measure labels"))
+                ),
+                unfinished
+            );
+        }
     }
 
     #[tokio::test]

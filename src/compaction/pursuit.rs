@@ -10,7 +10,7 @@ use crate::{
 };
 use agentkit_core::{Delta, FinishReason, Item, ItemKind, Part, PartId, PartKind, Timestamp};
 use agentkit_loop::{AgentEvent, LoopCtx, LoopError, LoopStep, TurnResult};
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeSet};
 
 // Keep the initial direction and the latest corrections when the full source
 // history would itself exhaust the fresh model context.
@@ -18,6 +18,10 @@ const DIRECTION_BYTES: usize = 64 * 1024;
 const DIRECTION: &str = "kit.persistent.direction";
 const ASSIGNMENT: &str = "kit.persistent.assignment";
 const WORKER_START: &str = "kit.persistent.worker_start";
+const REOPEN: &str = "kit.persistent.reopen";
+const PENDING_CALLS: &str = "kit.persistent.pending_calls";
+const CHECKPOINT: &str = "kit.persistent.worker_assignment";
+const UNFINISHED_WORKER: &str = "kit.persistent.unfinished_worker";
 const PRIOR_REPLY: &str = "kit.persistent.prior_reply";
 const DECISION: &str = "kit.persistent.decision";
 
@@ -249,22 +253,154 @@ fn worker_context(history: &[Item]) -> Vec<Item> {
     fresh
 }
 
+fn worker_start(history: &[Item], index: usize) -> bool {
+    let item = &history[index];
+    if item.kind != ItemKind::Notification {
+        return false;
+    }
+    if let Some(marker) = item.metadata.get(WORKER_START) {
+        return marker.as_bool() == Some(true);
+    }
+    // Before explicit start markers, only the exact notification following
+    // the proposal proves that the driver committed its assignment.
+    history[..index]
+        .last()
+        .filter(|prior| prior.metadata.contains_key(DECISION))
+        .and_then(assignment)
+        .is_some_and(|expected| expected.parts == item.parts)
+}
+
+/// ACP commits the settled outcome together with a correction. Reopening
+/// keeps the same inference context, unlike a new worker start.
+pub(crate) fn reopen_for_steer(mut outcome: Item) -> Item {
+    outcome.metadata.insert(REOPEN.into(), true.into());
+    outcome
+}
+
+/// A legacy proposal may fall on the opposite side of the summary cut.
+pub(super) fn mark_split_start(items: &mut [Item], split: usize) {
+    if split > 0 && split < items.len() && worker_start(items, split) {
+        items[split]
+            .metadata
+            .insert(WORKER_START.into(), true.into());
+    }
+}
+
+pub(super) struct Worker<'a> {
+    instruction: &'a str,
+    open: bool,
+    pending: BTreeSet<&'a str>,
+}
+
+impl Worker<'_> {
+    pub(super) fn pin(&self, metadata: &mut agentkit_core::MetadataMap) {
+        metadata.insert(CHECKPOINT.into(), self.instruction.into());
+        metadata.insert(UNFINISHED_WORKER.into(), self.open.into());
+        if !self.pending.is_empty() {
+            metadata.insert(
+                PENDING_CALLS.into(),
+                self.pending.iter().copied().collect::<Vec<_>>().into(),
+            );
+        }
+    }
+}
+
+/// Replay only the last assignment. A completed reply closes admission to
+/// new calls, but results from calls it already owns can still reopen it.
+pub(super) fn worker(history: &[Item]) -> Option<Worker<'_>> {
+    let index = (0..history.len()).rev().find(|&i| {
+        let item = &history[i];
+        worker_start(history, i)
+            || is_compaction_summary(item)
+            || item.metadata.contains_key(DECISION)
+    })?;
+    let boundary = &history[index];
+    let mut worker = if is_compaction_summary(boundary) {
+        Worker {
+            instruction: boundary.metadata.get(CHECKPOINT)?.as_str()?,
+            open: boundary.metadata.get(UNFINISHED_WORKER)?.as_bool()?,
+            pending: boundary
+                .metadata
+                .get(PENDING_CALLS)
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str())
+                .collect(),
+        }
+    } else if boundary.metadata.contains_key(DECISION) {
+        return None;
+    } else {
+        Worker {
+            instruction: super::item_text(boundary)?,
+            open: true,
+            pending: BTreeSet::new(),
+        }
+    };
+    for item in &history[index + 1..] {
+        if crate::modes::pending_handoff(item).is_some() {
+            if item.metadata.get(REOPEN).and_then(|v| v.as_bool()) != Some(true) {
+                return None;
+            }
+            worker.open = true;
+        } else if crate::provider::is_detached_notification(item) {
+            for part in &item.parts {
+                if let Part::Structured(result) = part
+                    && let Some(id) = result.value.get("call_id").and_then(|id| id.as_str())
+                    && worker.pending.remove(id)
+                {
+                    worker.open = true;
+                }
+            }
+        } else if !worker.open {
+            if item.kind == ItemKind::User {
+                return None;
+            }
+        } else if item.kind == ItemKind::Assistant {
+            for part in &item.parts {
+                if let Part::ToolCall(call) = part {
+                    worker.pending.insert(call.id.0.as_str());
+                }
+            }
+            if item.finish_reason == Some(FinishReason::Completed)
+                && !crate::transcript::is_interrupted_assistant(item)
+            {
+                worker.open = false;
+            }
+        } else if item.kind == ItemKind::Tool {
+            for part in &item.parts {
+                if let Part::ToolResult(result) = part
+                    && !crate::transcript::is_detach_placeholder(result)
+                {
+                    worker.pending.remove(result.call_id.0.as_str());
+                }
+            }
+        }
+    }
+    Some(worker)
+}
+
+pub(super) fn unfinished_worker(history: &[Item]) -> bool {
+    worker(history).is_some_and(|worker| worker.open)
+}
+
 /// Project only the inference copy. Keep every part of the current worker's
 /// conversation, including calls, results, steers and detached continuations.
 pub(crate) fn project(transcript: &mut Vec<Item>) {
     // A proposal may be superseded by a steer or disabled before admission.
     // Only the committed notification starts a fresh worker.
-    if let Some(index) = transcript.iter().rposition(|item| {
-        item.kind == ItemKind::Notification
-            && item
-                .metadata
-                .get(WORKER_START)
-                .and_then(|value| value.as_bool())
-                == Some(true)
-    }) {
+    if let Some(index) = (0..transcript.len())
+        .rev()
+        .find(|&i| worker_start(transcript, i))
+    {
         let mut fresh = worker_context(&transcript[..index]);
         fresh.extend(transcript.drain(index..));
         *transcript = fresh;
+    } else if let Some(index) = transcript.iter().rposition(is_compaction_summary)
+        && let Some(worker) = worker(&transcript[index..]).filter(|worker| worker.open)
+    {
+        let instruction = Item::notification(worker.instruction);
+        transcript.insert(index + 1, instruction);
     }
     transcript.retain(|item| !item.metadata.contains_key(DECISION));
 }
@@ -295,7 +431,10 @@ pub(super) fn history_window(items: &[Item]) -> usize {
 }
 
 impl Discovery {
-    pub(super) fn starts_round(&self, item: &Item) -> Result<bool, LoopError> {
+    pub(super) fn starts_round(&self, history: &[Item]) -> Result<bool, LoopError> {
+        let Some((item, prior)) = history.split_last() else {
+            return Ok(false);
+        };
         if item.kind != ItemKind::User
             || manual_message(item).is_some()
             || is_compaction_summary(item)
@@ -307,7 +446,8 @@ impl Discovery {
             .adapter
             .execution_modes()
             .map_err(LoopError::InvalidState)?
-            .persistent)
+            .persistent
+            && !unfinished_worker(prior))
     }
 
     pub(super) async fn run(&self, history: &[Item], ctx: &LoopCtx<'_>) -> Result<Item, LoopError> {
@@ -395,6 +535,169 @@ pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
 mod tests {
     use super::*;
     use crate::compaction::COMPACTION_SUMMARY_METADATA_KEY;
+
+    #[test]
+    fn completed_worker_requires_an_explicit_reopen() {
+        let mut start = Item::notification("Measure the clipped labels");
+        start.metadata.insert(WORKER_START.into(), true.into());
+        let mut reply = Item::text(ItemKind::Assistant, "Measured");
+        reply.finish_reason = Some(FinishReason::Completed);
+        let completed = vec![start, reply.clone()];
+        let mut cancelled = completed.clone();
+        cancelled.push(Item::text(ItemKind::User, "New task"));
+        cancelled.push(Item::text(ItemKind::Assistant, "Interrupted"));
+        assert!(!unfinished_worker(&cancelled));
+
+        let mut steered = completed.clone();
+        let mut handoff = Item::notification("Measured");
+        handoff.metadata.insert(
+            "kit.persistent.reminder".into(),
+            serde_json::json!({"review":true}),
+        );
+        steered.push(reopen_for_steer(handoff));
+        steered.push(Item::text(ItemKind::User, "Use the compact viewport"));
+        let mut call = Item::text(ItemKind::Assistant, "Checking");
+        call.finish_reason = Some(FinishReason::ToolCall);
+        steered.push(call);
+        assert!(unfinished_worker(&steered));
+        steered.push(reply.clone());
+        assert!(!unfinished_worker(&steered));
+
+        let detached = |id: &str| {
+            [
+                Item::new(
+                    ItemKind::Assistant,
+                    vec![Part::ToolCall(agentkit_core::ToolCallPart::new(
+                        id,
+                        "compose",
+                        serde_json::json!({}),
+                    ))],
+                ),
+                Item::new(
+                    ItemKind::Tool,
+                    vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                        id,
+                        agentkit_core::ToolOutput::text(
+                            "Tool compose is now running in the background. The result will be delivered when it completes.",
+                        ),
+                    ))],
+                ),
+            ]
+        };
+        let result = Item::new(
+            ItemKind::Notification,
+            vec![
+                Part::text("Background tool results: 1 total, 0 failed, 0 with metadata."),
+                Part::structured(
+                    serde_json::json!({"call_id":"job","output":{"Text":"done"},"is_error":false,"metadata":{}}),
+                ),
+            ],
+        );
+        let mut unrelated = completed.clone();
+        unrelated.push(Item::new(
+            ItemKind::User,
+            vec![Part::structured(serde_json::json!({"request":"other"}))],
+        ));
+        unrelated.extend(detached("job"));
+        unrelated.push(reply.clone());
+        unrelated.push(result.clone());
+        assert!(!unfinished_worker(&unrelated));
+        let mut different = vec![completed[0].clone()];
+        different.extend(detached("other"));
+        different.push(reply.clone());
+        different.push(result.clone());
+        assert!(!unfinished_worker(&different));
+        let mut completed = vec![completed[0].clone()];
+        completed.extend(detached("job"));
+        completed.push(reply.clone());
+        let mut checkpoint = Item::text(ItemKind::User, "Summary");
+        checkpoint
+            .metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        worker(&completed)
+            .expect("worker")
+            .pin(&mut checkpoint.metadata);
+        for mut history in [completed, vec![checkpoint]] {
+            assert!(!unfinished_worker(&history));
+            history.push(result.clone());
+            assert!(unfinished_worker(&history));
+            let mut projected = history.clone();
+            project(&mut projected);
+            assert_eq!(
+                projected
+                    .iter()
+                    .filter(|i| super::super::item_text(i) == Some("Measure the clipped labels"))
+                    .count(),
+                1
+            );
+            history.push(reply.clone());
+            history.push(result.clone());
+            assert!(!unfinished_worker(&history));
+        }
+    }
+
+    #[test]
+    fn legacy_worker_requires_the_exact_committed_assignment() {
+        let mut proposal = Item::text(ItemKind::Assistant, "Next: measure labels");
+        proposal.metadata.insert(DECISION.into(), true.into());
+        proposal
+            .metadata
+            .insert(ASSIGNMENT.into(), "Measure labels".into());
+        let mut start = assignment(&proposal).expect("assignment");
+        start.metadata.remove(WORKER_START);
+        let mut history = vec![proposal, Item::notification("unrelated")];
+        assert!(!unfinished_worker(&history));
+        history[1] = start;
+        assert!(unfinished_worker(&history));
+        mark_split_start(&mut history, 1);
+        assert!(unfinished_worker(&history[1..]));
+        history[1]
+            .metadata
+            .insert(WORKER_START.into(), false.into());
+        assert!(!unfinished_worker(&history));
+    }
+
+    #[test]
+    fn resume_uses_the_committed_worker_until_its_reply_completes() {
+        let mut proposal = Item::text(ItemKind::Assistant, "Next: measure labels");
+        proposal.metadata.insert(DECISION.into(), true.into());
+        proposal
+            .metadata
+            .insert(ASSIGNMENT.into(), "Measure labels".into());
+        let mut history = vec![
+            Item::text(ItemKind::User, "Improve layout"),
+            proposal.clone(),
+        ];
+        assert!(!unfinished_worker(&history));
+        history.push(assignment(&proposal).expect("assignment"));
+        assert!(unfinished_worker(&history)); // Closed before the first response.
+
+        let mut reply = Item::text(ItemKind::Assistant, "Measuring");
+        reply.finish_reason = Some(FinishReason::ToolCall);
+        history.push(reply.clone());
+        history.push(Item::text(ItemKind::Tool, "Width: 42"));
+        assert!(unfinished_worker(&history));
+        history.push(Item::text(ItemKind::User, "Use the compact layout"));
+        for reason in [
+            None,
+            Some(FinishReason::Cancelled),
+            Some(FinishReason::MaxTokens),
+        ] {
+            reply.finish_reason = reason;
+            history.push(reply.clone());
+            assert!(unfinished_worker(&history));
+        }
+        reply.finish_reason = Some(FinishReason::Completed);
+        let mut interrupted = reply.clone();
+        interrupted
+            .metadata
+            .insert("agentkit.interrupted".into(), true.into());
+        history.push(interrupted);
+        assert!(unfinished_worker(&history));
+        history.push(reply);
+        history.push(Item::notification("session update"));
+        assert!(!unfinished_worker(&history));
+    }
 
     #[test]
     fn fresh_worker_keeps_brief_and_amendments_but_not_previous_work() {
