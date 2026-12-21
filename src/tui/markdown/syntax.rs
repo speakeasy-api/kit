@@ -1,9 +1,9 @@
 //! Scope-based code colors: terminal palette only, never a bundled RGB theme.
 
-use std::sync::OnceLock;
+use std::{borrow::Cow, collections::HashMap, sync::OnceLock};
 
 use ratatui::{style::Style, text::Span};
-use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxSet};
+use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 use super::super::theme;
 
@@ -15,6 +15,33 @@ const LINE_LIMIT: usize = 4096;
 fn syntaxes() -> &'static SyntaxSet {
     static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
     SYNTAXES.get_or_init(two_face::syntax::extra_newlines)
+}
+
+/// O(1) lowercase token -> syntax index matching `SyntaxSet::find_syntax_by_token`
+/// precedence (extension matches override name matches, later syntaxes override
+/// earlier ones) plus the explicit TypeScript/TSX aliases.
+fn syntax_index() -> &'static HashMap<String, &'static SyntaxReference> {
+    static INDEX: OnceLock<HashMap<String, &'static SyntaxReference>> = OnceLock::new();
+    INDEX.get_or_init(|| {
+        let set = syntaxes();
+        let mut map = HashMap::with_capacity(set.syntaxes().len() * 3);
+        for syntax in set.syntaxes() {
+            map.insert(syntax.name.to_ascii_lowercase(), syntax);
+        }
+        for syntax in set.syntaxes() {
+            for extension in &syntax.file_extensions {
+                map.insert(extension.to_ascii_lowercase(), syntax);
+            }
+        }
+        if let Some(ts) = set.find_syntax_by_name("TypeScript") {
+            map.insert("ts".to_owned(), ts);
+            map.insert("typescript".to_owned(), ts);
+        }
+        if let Some(tsx) = set.find_syntax_by_extension("tsx") {
+            map.insert("tsx".to_owned(), tsx);
+        }
+        map
+    })
 }
 
 pub(super) struct CodeSyntax {
@@ -45,20 +72,19 @@ impl CodeSyntax {
     }
 
     pub(super) fn new(info: &str) -> Self {
-        let token = info
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        if matches!(token.as_str(), "" | "text" | "txt" | "plain" | "plaintext") {
+        let raw = info.split_whitespace().next().unwrap_or("");
+        if raw.is_empty() {
             return Self::plain();
         }
-        let set = syntaxes();
-        let syntax = match token.as_str() {
-            "ts" | "typescript" => set.find_syntax_by_name("TypeScript"),
-            "tsx" => set.find_syntax_by_extension("tsx"),
-            _ => set.find_syntax_by_token(&token),
+        let token = if raw.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(raw.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(raw)
         };
+        if matches!(token.as_ref(), "text" | "txt" | "plain" | "plaintext") {
+            return Self::plain();
+        }
+        let syntax = syntax_index().get(token.as_ref()).copied();
         Self {
             parser: syntax.map(ParseState::new),
             scopes: ScopeStack::new(),
@@ -183,5 +209,46 @@ mod tests {
         let mut replenished = DOCUMENT_BUDGET;
         let later = syntax.line("const plain = 2;", &mut replenished);
         assert!(later.iter().all(|span| span.style == theme::code()));
+    }
+
+    #[test]
+    fn syntax_index_matches_syntect_token_lookup_precedence() {
+        let set = syntaxes();
+        let index = syntax_index();
+        let reference = |raw: &str| {
+            let token = raw.to_ascii_lowercase();
+            match token.as_str() {
+                "ts" | "typescript" => set.find_syntax_by_name("TypeScript"),
+                "tsx" => set.find_syntax_by_extension("tsx"),
+                _ => set.find_syntax_by_token(&token),
+            }
+        };
+        for syntax in set.syntaxes() {
+            for candidate in std::iter::once(syntax.name.as_str())
+                .chain(syntax.file_extensions.iter().map(String::as_str))
+            {
+                let key = candidate.to_ascii_lowercase();
+                assert_eq!(
+                    index.get(key.as_str()).map(|s| s.name.as_str()),
+                    reference(candidate).map(|s| s.name.as_str()),
+                    "mismatch for token {candidate:?}"
+                );
+            }
+        }
+        for plain in [
+            "",
+            "   ",
+            "text",
+            "TXT",
+            "plain",
+            "PlainText",
+            "unknown_xyz",
+        ] {
+            assert!(
+                CodeSyntax::new(plain).parser.is_none(),
+                "expected plain for {plain:?}"
+            );
+        }
+        assert!(CodeSyntax::new("RUST extra").parser.is_some());
     }
 }

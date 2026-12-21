@@ -1211,28 +1211,46 @@ fn cost_label(amount: f64, currency: &str) -> String {
 
 /// Ten-cell context gauge with the automatic compaction threshold marked.
 fn gauge_spans(used: u64, size: u64) -> Vec<Span<'static>> {
-    const CELLS: u64 = 10;
-    const COMPACT_AT: u64 = 8;
+    const CELLS: usize = 10;
+    const COMPACT_AT: usize = 8;
+    const FILLED: &str = "▰▰▰▰▰▰▰▰▰▰";
+    const EMPTY: &str = "▱▱▱▱▱▱▱▱▱▱";
+    const FILLED_BYTES: usize = "▰".len();
+    const EMPTY_BYTES: usize = "▱".len();
     let filled = used
-        .saturating_mul(CELLS)
+        .saturating_mul(CELLS as u64)
         .checked_div(size)
         .unwrap_or(0)
-        .min(CELLS);
+        .min(CELLS as u64) as usize;
     let fill = Style::default().fg(if filled >= COMPACT_AT {
         theme::warn_color()
     } else {
         theme::running_color()
     });
-    let mut spans = Vec::with_capacity(12);
-    for cell in 0..CELLS {
-        if cell == COMPACT_AT {
-            spans.push(Span::styled("┆", theme::faint()));
-        }
-        if cell < filled {
-            spans.push(Span::styled("▰", fill));
-        } else {
-            spans.push(Span::styled("▱", theme::faint()));
-        }
+    // Reserve room for the 3–4 gauge spans plus the caller's 3 usage text spans.
+    let mut spans = Vec::with_capacity(7);
+    let before_filled = filled.min(COMPACT_AT);
+    if before_filled > 0 {
+        spans.push(Span::styled(&FILLED[..before_filled * FILLED_BYTES], fill));
+    }
+    let before_empty = COMPACT_AT - before_filled;
+    if before_empty > 0 {
+        spans.push(Span::styled(
+            &EMPTY[..before_empty * EMPTY_BYTES],
+            theme::faint(),
+        ));
+    }
+    spans.push(Span::styled("┆", theme::faint()));
+    let after_filled = filled.saturating_sub(COMPACT_AT);
+    if after_filled > 0 {
+        spans.push(Span::styled(&FILLED[..after_filled * FILLED_BYTES], fill));
+    }
+    let after_empty = (CELLS - COMPACT_AT) - after_filled;
+    if after_empty > 0 {
+        spans.push(Span::styled(
+            &EMPTY[..after_empty * EMPTY_BYTES],
+            theme::faint(),
+        ));
     }
     spans
 }
@@ -1401,10 +1419,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
             height: 1,
             ..area
         };
-        frame.render_widget(
-            Paragraph::new(rainbow_line(area.width as usize, "━")),
-            rainbow,
-        );
+        draw_rainbow_line(frame.buffer_mut(), rainbow, "━");
     }
     session_area
 }
@@ -1456,18 +1471,6 @@ fn draw_body(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime, ar
         draw_agents(frame, app, agents);
     } else {
         app.set_agents_viewport(Rect::default(), 0);
-    }
-}
-
-fn borrow_line<'a>(line: &'a Line<'_>) -> Line<'a> {
-    Line {
-        style: line.style,
-        alignment: line.alignment,
-        spans: line
-            .spans
-            .iter()
-            .map(|span| Span::styled(span.content.as_ref(), span.style))
-            .collect(),
     }
 }
 
@@ -1523,7 +1526,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     app.row_calls.reserve(height);
     app.row_code.reserve(height);
     app.row_links.reserve(height);
-    let mut visible: Vec<Line<'_>> = Vec::with_capacity(height);
+    let mut vis_row = 0usize;
     let end = offset.saturating_add(height);
     let selection_range = app.selection.map(|selection| selection.ordered());
     let mut row_widths = selection_range.map(|_| Vec::with_capacity(height));
@@ -1551,7 +1554,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             }
             let separator_rows = usize::from(span_start > 0);
             if separator_rows > 0 && offset <= span_start && span_start < end {
-                visible.push(Line::default());
+                vis_row += 1;
                 if let Some(widths) = row_widths.as_mut() {
                     widths.push(0);
                 }
@@ -1567,7 +1570,6 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                     if absolute >= end {
                         break;
                     }
-                    let vis_row = visible.len();
                     if let (Some((sel_start, sel_end)), Some(widths)) =
                         (selection_range, row_widths.as_mut())
                     {
@@ -1578,7 +1580,15 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                             0
                         });
                     }
-                    visible.push(borrow_line(&row.0));
+                    if inner.width > 0 {
+                        frame.buffer_mut().set_line(
+                            inner.x,
+                            inner.y + vis_row as u16,
+                            &row.0,
+                            inner.width,
+                        );
+                    }
+                    vis_row += 1;
                     row_calls.push(row.1.0.clone());
                     row_code.push(block.resolved_code_hit(row_index));
                     row_links.push(row.2.clone());
@@ -1608,7 +1618,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     if !working_rows.is_empty() && transcript_rows < end {
         let separator_row = transcript_rows;
         if offset <= separator_row && separator_row < end {
-            visible.push(Line::default());
+            vis_row += 1;
             if let Some(widths) = row_widths.as_mut() {
                 widths.push(0);
             }
@@ -1622,7 +1632,6 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             if content_start + row_index >= end {
                 break;
             }
-            let vis_row = visible.len();
             if let (Some((sel_start, sel_end)), Some(widths)) =
                 (selection_range, row_widths.as_mut())
             {
@@ -1633,13 +1642,17 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
                     0
                 });
             }
-            visible.push(borrow_line(&row.0));
+            if inner.width > 0 {
+                frame
+                    .buffer_mut()
+                    .set_line(inner.x, inner.y + vis_row as u16, &row.0, inner.width);
+            }
+            vis_row += 1;
             row_calls.push(row.1.0.clone());
             row_code.push(row.1.1.clone());
             row_links.push(row.2.clone());
         }
     }
-    frame.render_widget(Paragraph::new(visible), inner);
     if !user_rules.is_empty() {
         let rule = repeat_bar_symbol(
             ratatui::symbols::border::ROUNDED.horizontal_bottom,
@@ -1740,9 +1753,9 @@ fn draw_selection(
 }
 
 fn repeat_bar_symbol(symbol: &str, count: usize) -> std::borrow::Cow<'static, str> {
-    const HEAVY_BARS: &str = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
-    const UPPER_BARS: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
-    const LIGHT_BARS: &str = "────────────────────────────────────────────────────────────────";
+    const HEAVY_BARS: &str = "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━";
+    const UPPER_BARS: &str = "▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔▔";
+    const LIGHT_BARS: &str = "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────";
     let bytes = count.saturating_mul(symbol.len());
     match symbol {
         "━" if bytes <= HEAVY_BARS.len() => std::borrow::Cow::Borrowed(&HEAVY_BARS[..bytes]),
@@ -1752,6 +1765,32 @@ fn repeat_bar_symbol(symbol: &str, count: usize) -> std::borrow::Cow<'static, st
     }
 }
 
+fn draw_rainbow_line(buf: &mut ratatui::buffer::Buffer, area: Rect, symbol: &str) {
+    if area.is_empty() {
+        return;
+    }
+    let width = area.width as usize;
+    let colors = theme::brand_rainbow();
+    let mut x = area.x;
+    for (index, color) in colors.iter().enumerate() {
+        let start = index * width / colors.len();
+        let end = (index + 1) * width / colors.len();
+        let len = end - start;
+        if len > 0 {
+            let segment = repeat_bar_symbol(symbol, len);
+            let pos = buf.set_stringn(
+                x,
+                area.y,
+                segment.as_ref(),
+                len,
+                Style::default().fg(*color),
+            );
+            x = pos.0;
+        }
+    }
+}
+
+#[cfg(test)]
 fn rainbow_line(width: usize, symbol: &str) -> Line<'static> {
     let colors = theme::brand_rainbow();
     Line::from(
@@ -2795,10 +2834,14 @@ fn transcript_block_rows(
                 start + 1,
                 start + children.len()
             );
+            let call_id = rows
+                .first()
+                .and_then(|row| row.1.0.clone())
+                .unwrap_or_else(|| Arc::<str>::from(call.id.as_str()));
             rows.extend(wrap_linked_tagged(
                 &[(
                     LinkedLine::plain(Line::from(Span::styled(label, theme::faint()))),
-                    (Some(Arc::<str>::from(call.id.as_str())), None, None),
+                    (Some(call_id), None, None),
                 )],
                 width,
             ));
@@ -2945,18 +2988,19 @@ fn single_transcript_block_rows(
         width,
     );
     let mut placements = Vec::new();
-    if let Block::Tool(call) = block
-        && call.expanded
-        && (!call.is_compose() || call.compose_view == ComposeView::Output)
+    if let Block::Tool(tool_call) = block
+        && tool_call.expanded
+        && (!tool_call.is_compose() || tool_call.compose_view == ComposeView::Output)
     {
-        for (source, image) in call.images.iter().enumerate() {
+        let call_id = call.unwrap_or_else(|| Arc::<str>::from(tool_call.id.as_str()));
+        for (source, image) in tool_call.images.iter().enumerate() {
             rows.extend(wrap_linked_tagged_owned(
                 [(
                     LinkedLine::plain(Line::from(Span::styled(
                         format!("   [Image: {}]", image.mime_type),
                         theme::dim(),
                     ))),
-                    (Some(Arc::<str>::from(call.id.as_str())), None, None),
+                    (Some(Arc::clone(&call_id)), None, None),
                 )],
                 width,
             ));
@@ -2964,7 +3008,6 @@ fn single_transcript_block_rows(
                 continue;
             }
             let row = rows.len();
-            let call_id = Arc::<str>::from(call.id.as_str());
             rows.extend((0..RESERVED_ROWS).map(|_| {
                 (
                     Line::default(),
@@ -4163,10 +4206,7 @@ fn draw_start_prompt_frame(frame: &mut Frame<'_>, area: Rect) -> Rect {
         height: area.height.saturating_sub(2),
     };
     let rainbow = Rect { height: 1, ..area };
-    frame.render_widget(
-        Paragraph::new(rainbow_line(area.width as usize, "▔")),
-        rainbow,
-    );
+    draw_rainbow_line(frame.buffer_mut(), rainbow, "▔");
     inner
 }
 
@@ -9574,6 +9614,33 @@ mod tests {
             assert_eq!(truncate_to_width("abcdef🚀", 4), "abc…");
             assert_eq!(truncate_to_width("abc", 0), "");
             assert_eq!(truncate_to_width("\u{200b}", 0), "\u{200b}");
+        }
+
+        #[test]
+        fn gauge_spans_and_draw_rainbow_line_match_expected_cells() {
+            for filled in 0..=10u64 {
+                let spans = super::super::gauge_spans(filled, 10);
+                let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                let mut expected = String::new();
+                for cell in 0..10u64 {
+                    if cell == 8 {
+                        expected.push('┆');
+                    }
+                    expected.push(if cell < filled { '▰' } else { '▱' });
+                }
+                assert_eq!(text, expected, "filled={filled}");
+            }
+            for symbol in ["━", "▔"] {
+                for width in [0u16, 1, 6, 80, 120, 160] {
+                    let area = ratatui::layout::Rect::new(0, 0, width, 1);
+                    let mut direct = ratatui::buffer::Buffer::empty(area);
+                    super::super::draw_rainbow_line(&mut direct, area, symbol);
+                    let mut via_line = ratatui::buffer::Buffer::empty(area);
+                    let line = super::super::rainbow_line(width as usize, symbol);
+                    via_line.set_line(0, 0, &line, width);
+                    assert_eq!(direct, via_line, "symbol={symbol} width={width}");
+                }
+            }
         }
     }
 }

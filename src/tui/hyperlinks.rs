@@ -374,6 +374,7 @@ fn prepare<R: AsRef<[LinkHit]>>(
             }
         }
     }
+    hits_buf.clear();
 }
 
 fn invalidate(buffer: &Buffer, old: &Links, new: &Links, forced: &mut Vec<(u16, u16, Cell)>) {
@@ -381,16 +382,28 @@ fn invalidate(buffer: &Buffer, old: &Links, new: &Links, forced: &mut Vec<(u16, 
     if old == new {
         return;
     }
-    let touched_rows: std::collections::BTreeSet<u16> = old
-        .runs
-        .iter()
-        .chain(&new.runs)
-        .map(|run| run.y)
-        .filter(|&y| y >= buffer.area.top() && y < buffer.area.bottom())
-        .collect();
+    let top = buffer.area.top();
+    let bottom = buffer.area.bottom();
+    let mut old_idx = old.runs.partition_point(|run| run.y < top);
+    let mut new_idx = new.runs.partition_point(|run| run.y < top);
     // Walk grapheme starts only on rows with old or new links, never the
-    // continuation cell or an image's Skip cell.
-    for y in touched_rows {
+    // continuation cell or an image's Skip cell. Both `runs` slices are sorted
+    // by `(y, start_x)`, so a two-pointer merge avoids allocating a row set.
+    while let Some(y) = match (
+        old.runs.get(old_idx).filter(|run| run.y < bottom),
+        new.runs.get(new_idx).filter(|run| run.y < bottom),
+    ) {
+        (Some(a), Some(b)) => Some(a.y.min(b.y)),
+        (Some(a), None) => Some(a.y),
+        (None, Some(b)) => Some(b.y),
+        (None, None) => None,
+    } {
+        while old.runs.get(old_idx).is_some_and(|run| run.y == y) {
+            old_idx += 1;
+        }
+        while new.runs.get(new_idx).is_some_and(|run| run.y == y) {
+            new_idx += 1;
+        }
         let mut x = buffer.area.left();
         while x < buffer.area.right() {
             let cell = &buffer[(x, y)];
