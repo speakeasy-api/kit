@@ -8,6 +8,10 @@ use futures_util::future::select;
 use tokio::sync::{Notify, watch};
 
 use super::{CurrentSkills, Runtime};
+mod events;
+#[cfg(test)]
+mod events_tests;
+use events::{Changes, Sources};
 
 type Inventory = Option<Arc<Snapshot>>;
 
@@ -192,20 +196,42 @@ async fn refresh_loop(runtime: Weak<Runtime>, wake: Arc<Notify>, interval: Durat
 
 async fn local_loop(active: &Runtime, interval: Duration) {
     let mut previous = None;
+    let mut changes = Changes::default();
+    let mut dirty = true;
     loop {
-        report(&mut previous, active.polled_skills().await.err());
-        tokio::time::sleep(interval).await;
+        changes
+            .arm(Sources {
+                trees: super::default_skill_roots(&active.root),
+                files: Vec::new(),
+            })
+            .await;
+        report(&mut previous, active.scan_local_catalog(dirty).await.err());
+        dirty = changes.wait(interval).await;
     }
 }
 
 async fn plugin_loop(active: &Runtime, interval: Duration) {
-    let Some(plugins) = &active.plugin_runtime else {
+    let plugins = active.plugin_runtime.as_ref();
+    let mut files = active.mcp.config_watch_paths().await;
+    if let Some(plugins) = plugins {
+        files.push(plugins.watch_paths().0);
+    }
+    if files.is_empty() {
         return;
-    };
+    }
     let mut remote = tokio::time::Instant::now();
     let mut previous = None;
+    let mut changes = Changes::default();
     loop {
-        tokio::time::sleep(interval).await;
+        let trees = plugins
+            .map(|plugins| plugins.watch_paths().1)
+            .unwrap_or_default();
+        changes
+            .arm(Sources {
+                trees: trees.clone(),
+                files: files.clone(),
+            })
+            .await;
         let result = if remote.elapsed() >= Duration::from_secs(60) {
             remote = tokio::time::Instant::now();
             active.mcp.refresh().await
@@ -213,14 +239,21 @@ async fn plugin_loop(active: &Runtime, interval: Duration) {
             active.mcp.refresh_for_skill_poll().await
         };
         report(&mut previous, result.err());
-        let _gate = active.skill_scan.lock().await;
-        let _lease = plugins.generation_lease().await;
-        let old = active.catalog.published.borrow().clone();
-        if let Some(old) = old {
-            let next = old.reconcile(Some(plugins));
-            if !Arc::ptr_eq(&next, &old) {
-                active.catalog.published.send_replace(Some(next));
+        if let Some(plugins) = plugins {
+            let _gate = active.skill_scan.lock().await;
+            let _lease = plugins.generation_lease().await;
+            let old = active.catalog.published.borrow().clone();
+            if let Some(old) = old {
+                let next = old.reconcile(Some(plugins));
+                if !Arc::ptr_eq(&next, &old) {
+                    active.catalog.published.send_replace(Some(next));
+                }
             }
+        }
+        // A changed plugin list needs a new watch and another pass to close
+        // the gap between reading the config and registering its source paths.
+        if plugins.is_none_or(|plugins| plugins.watch_paths().1 == trees) {
+            changes.wait(interval).await;
         }
     }
 }

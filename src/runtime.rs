@@ -1023,7 +1023,7 @@ impl Runtime {
             plugin_runtime: None,
             dynamic_skill_tool: None,
             skills,
-            skill_poll_interval: Duration::from_secs(5),
+            skill_poll_interval: Duration::from_secs(60),
             catalog: catalog::Catalog::default(),
             skill_scan: tokio::sync::Mutex::new(SkillScanCache::default()),
             skill_package_roots: Vec::new(),
@@ -2008,15 +2008,20 @@ impl Runtime {
     // committed only after a successful scan; cancellation leaves the previous
     // snapshot intact. No caller acquires this gate while holding a plugin lease.
     pub(crate) async fn polled_skills(&self) -> Result<Arc<[Skill]>, String> {
+        self.scan_local_catalog(false).await
+    }
+
+    async fn scan_local_catalog(&self, dirty: bool) -> Result<Arc<[Skill]>, String> {
         let mut cache = self.skill_scan.lock().await;
-        if let Some((scanned, skills)) = &cache.polled
+        if !dirty
+            && let Some((scanned, skills)) = &cache.polled
             && (self.skill_poll_interval.is_zero() || scanned.elapsed() < self.skill_poll_interval)
         {
             return Ok(Arc::clone(skills));
         }
         let cached_local = cache.local_snapshot.clone();
         let (current, next_local, next_merged) = self
-            .scan_skills(false, cached_local, cache.merged.as_ref())
+            .scan_skills(dirty, cached_local, cache.merged.as_ref())
             .await?;
         cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;

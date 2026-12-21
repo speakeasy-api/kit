@@ -357,7 +357,7 @@ model = "gpt-5.4"
 reasoning_effort = "medium" # choose a level listed by /effort
 a2a = "127.0.0.1:7331"
 capture_error_spans = false # optional local context in fatal error logs
-skill_poll_interval_seconds = 5 # 0 disables live skill catalog polling
+skill_poll_interval_seconds = 60 # 0 disables live catalog updates
 otel_endpoint = "http://localhost:4317"
 otel_protocol = "grpc" # grpc, http/protobuf, or http/json
 otel_capture_message_content = false
@@ -541,13 +541,15 @@ Kit retains up to 256 skill entries and 256 KiB of metadata per server. MCP skil
 
 In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/voice`, `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
 
-Kit checks for skill catalog changes every five seconds in live sessions, including additions and removals in local path plugins. Sessions sharing a runtime use the same background check. Ordinary prompts use the latest published catalog, so a recent edit may take one check to appear. Kit checks mutable Git revisions on the first poll after a minute has elapsed, and resolves newly configured Git sources when discovered. To change the polling interval, set `skill_poll_interval_seconds` in `~/.kit/config.toml`:
+Kit watches local skills, path plugins, and MCP configuration while a session is open. Sessions sharing a runtime share the watches. Kit groups rapid edits, then updates the catalog in the background. Ordinary prompts use the latest published catalog. Slash commands check the source before expansion.
+
+Kit also checks for missed events every 60 seconds by default. If a watch cannot start, Kit retries within five seconds. Mutable Git revisions are checked on the first refresh after a minute has elapsed. To change the periodic interval, set `skill_poll_interval_seconds` in `~/.kit/config.toml`:
 
 ```toml
-skill_poll_interval_seconds = 5
+skill_poll_interval_seconds = 60
 ```
 
-The value must be a non-negative integer number of seconds. Set it to `0` to disable polling after the initial skill catalog is sent; start or resume a session to refresh its command menu when polling is disabled. Skill invocation still reads current instructions. Polling applies only to live sessions, not one-shot prompts.
+The value must be a non-negative integer number of seconds. Set it to `0` to disable background updates after the initial skill catalog is sent; start or resume a session to refresh its command menu when polling is disabled. Skill invocation still reads current instructions. Polling applies only to live sessions, not one-shot prompts.
 
 ## Troubleshoot startup and configuration
 
