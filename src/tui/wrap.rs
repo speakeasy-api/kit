@@ -109,7 +109,49 @@ pub struct LinkHit {
     pub url: String,
 }
 
-pub type WrappedLinkedRow<T> = (Line<'static>, T, Vec<LinkHit>, String);
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowLinks(Option<std::sync::Arc<[LinkHit]>>);
+
+impl RowLinks {
+    pub fn from_vec(hits: Vec<LinkHit>) -> Self {
+        if hits.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(hits.into()))
+        }
+    }
+}
+
+impl std::ops::Deref for RowLinks {
+    type Target = [LinkHit];
+
+    fn deref(&self) -> &[LinkHit] {
+        self.0.as_deref().unwrap_or(&[])
+    }
+}
+
+impl AsRef<[LinkHit]> for RowLinks {
+    fn as_ref(&self) -> &[LinkHit] {
+        self
+    }
+}
+
+impl From<Vec<LinkHit>> for RowLinks {
+    fn from(hits: Vec<LinkHit>) -> Self {
+        Self::from_vec(hits)
+    }
+}
+
+impl<'a> IntoIterator for &'a RowLinks {
+    type Item = &'a LinkHit;
+    type IntoIter = std::slice::Iter<'a, LinkHit>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+pub type WrappedLinkedRow<T> = (Line<'static>, T, RowLinks, String);
 
 /// Wraps lines whose spans carry exact link identity, retaining that identity
 /// in the hit ranges for every display row produced. The final tuple field is
@@ -163,18 +205,23 @@ pub fn wrap_linked_tagged_owned_measured<T: Clone>(
         }
         if line_width <= width {
             let (line, hits) = linked_flush(line.spans);
-            wrapped.push((line, tag, hits, String::new()));
+            wrapped.push((line, tag, RowLinks::from_vec(hits), String::new()));
             continue;
         }
         let mut pending: Option<(Line<'static>, Vec<LinkHit>, String)> = None;
         wrap_linked_line_with_width(&line, line_width, width, |row, hits, separator| {
             if let Some((prev_line, prev_hits, prev_sep)) = pending.replace((row, hits, separator))
             {
-                wrapped.push((prev_line, tag.clone(), prev_hits, prev_sep));
+                wrapped.push((
+                    prev_line,
+                    tag.clone(),
+                    RowLinks::from_vec(prev_hits),
+                    prev_sep,
+                ));
             }
         });
         if let Some((last_line, last_hits, last_sep)) = pending {
-            wrapped.push((last_line, tag, last_hits, last_sep));
+            wrapped.push((last_line, tag, RowLinks::from_vec(last_hits), last_sep));
         }
     }
     (wrapped, max_line_width, prefix_max_line_width)
@@ -201,11 +248,11 @@ pub fn wrap_linked_tagged_measured<T: Clone>(
         }
         if line_width <= width {
             let (line, hits) = linked_flush_ref(&line.spans);
-            wrapped.push((line, tag.clone(), hits, String::new()));
+            wrapped.push((line, tag.clone(), RowLinks::from_vec(hits), String::new()));
             continue;
         }
         wrap_linked_line_with_width(line, line_width, width, |row, hits, separator| {
-            wrapped.push((row, tag.clone(), hits, separator));
+            wrapped.push((row, tag.clone(), RowLinks::from_vec(hits), separator));
         });
     }
     (wrapped, max_line_width, prefix_max_line_width)
@@ -671,7 +718,7 @@ fn hanging_indent_linked(spans: &[LinkedSpan], leading_gutter: Option<bool>) -> 
 mod tests {
     use ratatui::text::{Line, Span};
 
-    use super::{LinkedLine, wrap_linked_tagged};
+    use super::{LinkHit, LinkedLine, RowLinks, wrap_linked_tagged};
 
     fn wrap(lines: &[Line<'static>], width: usize) -> Vec<Line<'static>> {
         let linked = lines
@@ -962,5 +1009,21 @@ mod tests {
                 "round-trip mismatch at width {width}"
             );
         }
+    }
+
+    #[test]
+    fn row_links_shares_storage_on_clone_and_avoids_allocation_when_empty() {
+        let empty = RowLinks::from_vec(Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty, RowLinks::default());
+
+        let populated = RowLinks::from_vec(vec![LinkHit {
+            start: 1,
+            end: 5,
+            url: "https://example.com".into(),
+        }]);
+        let cloned = populated.clone();
+        assert_eq!(populated, cloned);
+        assert!(std::ptr::eq(populated.as_ptr(), cloned.as_ptr()));
     }
 }

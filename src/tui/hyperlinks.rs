@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use super::wrap::LinkHit;
+use super::wrap::{LinkHit, RowLinks};
 use crossterm::{
     cursor::{Hide, RestorePosition, SavePosition, Show},
     queue,
@@ -178,15 +178,15 @@ impl<W: Write> HyperlinkBackend<W> {
 }
 
 #[cfg(test)]
-pub struct FrameLinks {
-    pub rows: Vec<Vec<LinkHit>>,
+pub struct FrameLinks<R = Vec<LinkHit>> {
+    pub rows: Vec<R>,
     pub left: usize,
     pub top: usize,
     pub obscured: bool,
 }
 
-pub struct FrameLinksRef<'a> {
-    pub rows: &'a [Vec<LinkHit>],
+pub struct FrameLinksRef<'a, R = RowLinks> {
+    pub rows: &'a [R],
     pub left: usize,
     pub top: usize,
     pub obscured: bool,
@@ -195,9 +195,9 @@ pub struct FrameLinksRef<'a> {
 /// Enclose *all* terminal output, including autoresize and cursor updates.
 /// Cursor visibility requests are deferred until after Ratatui positions it.
 #[cfg(test)]
-pub fn draw<W: Write>(
+pub fn draw<W: Write, R: AsRef<[LinkHit]>>(
     terminal: &mut Terminal<HyperlinkBackend<W>>,
-    render: impl FnOnce(&mut Frame<'_>) -> FrameLinks,
+    render: impl FnOnce(&mut Frame<'_>) -> FrameLinks<R>,
 ) -> io::Result<()> {
     let mut rendered = None;
     draw_with(
@@ -223,11 +223,11 @@ pub fn draw<W: Write>(
 
 /// Enclose *all* terminal output while borrowing hyperlink rows directly from
 /// `state` after `render` finishes, avoiding a per-frame `Vec<Vec<LinkHit>>` clone.
-pub fn draw_with<W: Write, T>(
+pub fn draw_with<W: Write, T, R: AsRef<[LinkHit]>>(
     terminal: &mut Terminal<HyperlinkBackend<W>>,
     state: &mut T,
     render: impl FnOnce(&mut Frame<'_>, &mut T),
-    links: impl FnOnce(&T) -> FrameLinksRef<'_>,
+    links: impl FnOnce(&T) -> FrameLinksRef<'_, R>,
 ) -> io::Result<()> {
     let metadata = Rc::clone(&terminal.backend().metadata);
     let was_visible = terminal.backend().cursor_visible;
@@ -256,6 +256,9 @@ pub fn draw_with<W: Write, T>(
                 invalidate(frame.buffer_mut(), links, scratch_links, forced);
                 std::mem::swap(links, scratch_links);
                 std::mem::swap(spans, scratch_spans);
+                // Release previous frame's Rc<Link> handles while keeping capacities.
+                scratch_links.clear();
+                scratch_spans.clear();
             })
             .map(|_| ())
     });
@@ -265,9 +268,9 @@ pub fn draw_with<W: Write, T>(
     result.and(cleanup)
 }
 
-fn prepare(
+fn prepare<R: AsRef<[LinkHit]>>(
     buffer: &Buffer,
-    rows: &[Vec<LinkHit>],
+    rows: &[R],
     left: usize,
     top: usize,
     obscured: bool,
@@ -288,6 +291,7 @@ fn prepare(
     let area_left = usize::from(buffer.area.left());
     let area_right = usize::from(buffer.area.right());
     for (row, hits) in rows.iter().enumerate() {
+        let hits = hits.as_ref();
         let Some(y) = top.checked_add(row).and_then(|y| u16::try_from(y).ok()) else {
             continue;
         };
@@ -481,7 +485,12 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
         self.inner.set_cursor_position(p)
     }
     fn clear(&mut self) -> io::Result<()> {
-        self.metadata.borrow_mut().links.clear();
+        let mut metadata = self.metadata.borrow_mut();
+        metadata.links.clear();
+        metadata.scratch_links.clear();
+        metadata.spans.clear();
+        metadata.scratch_spans.clear();
+        metadata.hits_buf.clear();
         self.inner.clear()
     }
     fn clear_region(&mut self, kind: ClearType) -> io::Result<()> {
@@ -600,7 +609,7 @@ mod tests {
                         url: url.into(),
                     })
                     .into_iter()
-                    .collect(),
+                    .collect::<Vec<_>>(),
                 ],
                 left: 0,
                 top: 0,
@@ -1042,7 +1051,7 @@ mod tests {
             },
         )
         .unwrap();
-        let result = draw(&mut terminal, |_| {
+        let result = draw(&mut terminal, |_| -> FrameLinks {
             panic!("must not render after failed begin")
         });
         assert!(result.is_err());

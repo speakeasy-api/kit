@@ -41,7 +41,6 @@ use super::{
     command::{self, Command as SlashCommand, Parsed, known_token, parse},
     editor::Editor,
     markdown,
-    wrap::LinkHit,
 };
 
 mod focus;
@@ -197,12 +196,7 @@ pub struct CodeHit {
 /// A display row's tags: owning tool call, fenced-code content, the logical
 /// source line it was wrapped from, and source whitespace removed before this
 /// row. The latter lets copy distinguish word wraps from hard token wraps.
-pub(super) type CachedTranscriptRow = (
-    Line<'static>,
-    (Option<String>, Option<CodeHit>, Option<usize>),
-    Vec<LinkHit>,
-    String,
-);
+pub(super) type CachedTranscriptRow = (Line<'static>, TranscriptTag, super::wrap::RowLinks, String);
 
 /// A drag selection over the transcript, in absolute display-line coordinates
 /// so it stays anchored to content while the transcript scrolls. Both cells
@@ -811,7 +805,7 @@ pub(super) struct CachedTranscriptImage {
     pub destination: Option<String>,
 }
 
-pub(super) type TranscriptTag = (Option<String>, Option<CodeHit>, Option<usize>);
+pub(super) type TranscriptTag = (Option<std::sync::Arc<str>>, Option<CodeHit>, Option<usize>);
 pub(super) type TaggedTranscriptLine = (super::wrap::LinkedLine, TranscriptTag);
 /// Bounds retained unwrapped lines and aggregate heap allocations across all
 /// blocks in an `App` so long multi-week sessions keep resize acceleration
@@ -1155,8 +1149,8 @@ pub struct App {
     pub prompt_width: usize,
     /// Which tool call owns each visible transcript row, and where that area
     /// started, so a click can be mapped back to a card.
-    pub row_calls: Vec<Option<String>>,
-    pub row_links: Vec<Vec<LinkHit>>,
+    pub row_calls: Vec<Option<std::sync::Arc<str>>>,
+    pub row_links: Vec<super::wrap::RowLinks>,
     /// Exact fenced-code content owned by each visible transcript row.
     pub row_code: Vec<Option<CodeHit>>,
     pub transcript_top: usize,
@@ -6430,7 +6424,7 @@ impl App {
             return Action::Copy(code);
         }
         if let Some(Some(id)) = self.row_calls.get(offset).cloned() {
-            self.focus_call_by_id(id.clone());
+            self.focus_call_by_id(id.to_string());
             self.toggle_output(&id);
         }
         Action::None
@@ -6933,7 +6927,11 @@ mod tests {
         MAX_IMAGE_SOURCE_BYTES, MAX_RETAINED_IMAGE_SOURCE_BYTES, MessageRole, Phase,
         SessionPresentation, SubmittedPrompt, Update, UserImage, replace_image_uri_on_line,
     };
-    use crate::{events::RuntimeEvent, file_search::FileMatch, tui::wrap::LinkHit};
+    use crate::{
+        events::RuntimeEvent,
+        file_search::FileMatch,
+        tui::wrap::{LinkHit, RowLinks},
+    };
 
     fn press(code: KeyCode) -> KeyEvent {
         modified_press(code, KeyModifiers::NONE)
@@ -10015,11 +10013,14 @@ mod tests {
         let mut app = app();
         app.transcript_left = 4;
         app.scroll = 20;
-        app.row_links = vec![vec![LinkHit {
-            start: 2,
-            end: 8,
-            url: "https://example.com".into(),
-        }]];
+        app.row_links = vec![
+            vec![LinkHit {
+                start: 2,
+                end: 8,
+                url: "https://example.com".into(),
+            }]
+            .into(),
+        ];
 
         assert_eq!(
             app.clicked_link(7, 0).as_deref(),
@@ -10035,7 +10036,7 @@ mod tests {
         app.viewport = 2;
         app.transcript_width = 10;
         app.row_calls = vec![None, None];
-        app.row_links = vec![Vec::new(), Vec::new()];
+        app.row_links = vec![RowLinks::default(), RowLinks::default()];
 
         app.click(0, 1);
 
