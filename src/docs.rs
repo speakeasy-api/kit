@@ -85,13 +85,7 @@ impl<'a> SearchIndex<'a> {
     }
 
     pub fn search(&self, query: &str) -> Result<SearchResponse, SearchError> {
-        let query = query.trim();
-        if query.is_empty() {
-            return Err(SearchError::EmptyQuery);
-        }
-        if query.chars().count() > MAX_QUERY_CHARS {
-            return Err(SearchError::QueryTooLong);
-        }
+        let query = validate_query(query)?;
 
         let normalized = query.to_lowercase();
         let mut terms = tokenize(query)
@@ -161,7 +155,19 @@ impl<'a> SearchIndex<'a> {
     }
 }
 
+fn validate_query(query: &str) -> Result<&str, SearchError> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Err(SearchError::EmptyQuery);
+    }
+    if query.chars().count() > MAX_QUERY_CHARS {
+        return Err(SearchError::QueryTooLong);
+    }
+    Ok(query)
+}
+
 pub fn bundled_search(query: &str) -> Result<SearchResponse, SearchError> {
+    validate_query(query)?;
     static INDEX: OnceLock<SearchIndex<'static>> = OnceLock::new();
     let index = INDEX.get_or_init(|| {
         let documents = BUNDLED_DOCUMENTS

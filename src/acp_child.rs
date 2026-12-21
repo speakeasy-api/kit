@@ -1070,37 +1070,20 @@ impl ChildOutput {
             self.updates_truncated = true;
             return;
         }
-        let Some(bytes) = json_byte_len(&value) else {
+        let Some(bytes) = crate::compose_output::value_json_bytes_within(
+            &value,
+            MAX_CAPTURED_UPDATE_BYTES - self.update_bytes,
+        ) else {
             self.updates_truncated = true;
             return;
         };
-        if self.update_bytes + bytes > MAX_CAPTURED_UPDATE_BYTES {
-            self.updates_truncated = true;
-            return;
-        }
         self.update_bytes += bytes;
         self.updates.push(value);
     }
 }
 
-struct JsonByteCount(usize);
-
-impl std::io::Write for JsonByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.saturating_add(buf.len());
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 fn json_byte_len(value: &Value) -> Option<usize> {
-    let mut counter = JsonByteCount(0);
-    serde_json::to_writer(&mut counter, value)
-        .ok()
-        .map(|()| counter.0)
+    crate::compose_output::value_json_bytes_within(value, usize::MAX)
 }
 
 fn deduplicate_tool_output(update: &mut Value) {
