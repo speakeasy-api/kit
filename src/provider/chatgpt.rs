@@ -383,14 +383,7 @@ impl SubscriptionModelCatalog {
 }
 
 fn subscription_resilience() -> ResilienceConfig {
-    ResilienceConfig {
-        max_retries: usize::MAX,
-        retry_budget: Duration::from_secs(24 * 60 * 60),
-        attempt_timeout: Some(Duration::from_secs(10 * 60)),
-        stream_idle_timeout: Some(Duration::from_secs(5 * 60)),
-        initial_backoff: Duration::from_secs(1),
-        max_backoff: Duration::from_secs(60),
-    }
+    crate::request_budget::RequestBudget::current().resilience()
 }
 
 #[derive(Clone, Debug)]
@@ -2933,10 +2926,10 @@ mod tests {
     }
 
     #[test]
-    fn subscription_defaults_match_existing_policy() {
+    fn subscription_uses_unbounded_inference_policy() {
         let config = subscription_resilience();
         assert_eq!(config.max_retries, usize::MAX);
-        assert_eq!(config.retry_budget, Duration::from_secs(24 * 60 * 60));
+        assert!(config.is_unbounded());
         assert_eq!(config.attempt_timeout, Some(Duration::from_secs(10 * 60)));
         assert_eq!(
             config.stream_idle_timeout,

@@ -9,7 +9,7 @@
 use super::*;
 use agentkit_core::{Delta, PartId, PartKind, ToolCallPart, TurnCancellation};
 use agentkit_loop::{
-    ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult, TurnRequest,
+    Agent, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult, TurnRequest,
 };
 use agentkit_tools_core::{ToolAnnotations, ToolRegistry};
 use serde_json::json;
@@ -137,6 +137,70 @@ impl ModelTurn for Turn {
         Ok(self.0.pop_front())
     }
 }
+#[derive(Clone)]
+struct ReplacingModel;
+
+#[async_trait]
+impl ModelAdapter for ReplacingModel {
+    type Session = Self;
+    async fn start_session(&self, config: SessionConfig) -> Result<Self, LoopError> {
+        assert!(config.consumer_capabilities.response_attempt_supersession);
+        Ok(Self)
+    }
+}
+
+#[async_trait]
+impl ModelSession for ReplacingModel {
+    type Turn = Turn;
+    async fn begin_turn(
+        &mut self,
+        _: TurnRequest,
+        _: Option<TurnCancellation>,
+    ) -> Result<Turn, LoopError> {
+        Ok(Turn(VecDeque::from([
+            ModelTurnEvent::Delta(Delta::BeginPart {
+                part_id: PartId::new("old"),
+                kind: PartKind::Text,
+            }),
+            ModelTurnEvent::Delta(Delta::AppendText {
+                part_id: PartId::new("old"),
+                chunk: "discarded".into(),
+            }),
+            ModelTurnEvent::ToolCall(ToolCallPart::new("discarded", "gate", json!({}))),
+            ModelTurnEvent::ResponseAttemptSuperseded,
+            ModelTurnEvent::Finished(ModelTurnResult {
+                model: None,
+                response_id: None,
+                finish_reason: FinishReason::Completed,
+                output_items: vec![Item::text(ItemKind::Assistant, "replacement")],
+                usage: None,
+                metadata: MetadataMap::new(),
+            }),
+        ])))
+    }
+}
+
+#[tokio::test]
+async fn final_output_session_commits_only_the_replacement() {
+    let mut driver = Agent::builder()
+        .model(ReplacingModel)
+        .input(vec![Item::text(ItemKind::User, "task")])
+        .build()
+        .unwrap()
+        .start(final_output_session("replace"))
+        .await
+        .unwrap();
+    assert_eq!(
+        drive_with_tasks(&mut driver, None, None).await.unwrap(),
+        "replacement"
+    );
+    assert!(
+        !serde_json::to_string(&driver.snapshot().transcript)
+            .unwrap()
+            .contains("discarded")
+    );
+}
+
 struct Gate {
     spec: ToolSpec,
     release: Arc<Notify>,

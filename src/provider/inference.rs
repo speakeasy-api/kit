@@ -325,7 +325,19 @@ impl agentkit_http::HttpClient for Transport {
     ) -> Result<agentkit_http::HttpResponse, HttpError> {
         let response = agentkit_http::HttpClient::execute(&self.0, request)
             .await
-            .map_err(|_| HttpError::Other("workload inference transport failed".into()))?;
+            .map_err(|error| {
+                let message = "workload inference transport failed";
+                if error.is_retryable_transport() {
+                    HttpError::Request(message.into())
+                } else {
+                    HttpError::Other(message.into())
+                }
+            })?;
+        // AgentKit inspects bounded 429 bodies for permanent quota errors.
+        // RequestState redacts untyped failures before returning to the caller.
+        if agentkit_http::is_retryable_status(response.status()) {
+            return Ok(response);
+        }
         if matches!(response.status().as_u16(), 401 | 403) {
             let rejected = REQUEST
                 .try_with(|state| state.borrow().acquisition.clone())
@@ -345,11 +357,11 @@ impl agentkit_http::HttpClient for Transport {
     }
 }
 
-// Authentication and transport run in the same begin-turn future. Task-scoped
-// state preserves the exact acquisition and trusted local error without a token
-// lookup, cross-session mutable state, or exposing credentials in request headers.
+// AgentKit reuses the original authentication attempt when reopening a stream
+// after an interruption. Keep its acquisition in scope for both begin_turn and
+// next_event so a 401/403 invalidates only the token used for this turn.
 #[derive(Default)]
-struct RequestState {
+pub(super) struct RequestState {
     acquisition: Option<(
         Arc<crate::workload_auth::Session>,
         crate::workload_auth::Acquisition,
@@ -360,32 +372,31 @@ tokio::task_local! {
     static REQUEST: std::cell::RefCell<RequestState>;
 }
 
-pub(crate) async fn request<T>(
-    future: impl std::future::Future<Output = Result<T, agentkit_loop::LoopError>>,
-) -> Result<T, agentkit_loop::LoopError> {
-    REQUEST
-        .scope(Default::default(), async {
-            future.await.map_err(|error| {
-                match REQUEST.with(|state| state.borrow_mut().authentication_error.take()) {
+impl RequestState {
+    pub(super) async fn run<T>(
+        &mut self,
+        future: impl std::future::Future<Output = Result<T, agentkit_loop::LoopError>>,
+    ) -> Result<T, agentkit_loop::LoopError> {
+        let state = Self {
+            acquisition: self.acquisition.clone(),
+            authentication_error: None,
+        };
+        REQUEST
+            .scope(state.into(), async {
+                let result = future.await;
+                *self = REQUEST.with(|state| state.take());
+                result.map_err(|error| match self.authentication_error.take() {
                     Some(message) => agentkit_loop::LoopError::Provider(message),
                     None => redact_response_error(error),
-                }
+                })
             })
-        })
-        .await
-}
-
-pub(crate) fn resilience(
-    budget: crate::request_budget::RequestBudget,
-) -> agentkit_http::ResilienceConfig {
-    let mut config = budget.resilience();
-    config.max_retries = 0;
-    config
+            .await
+    }
 }
 
 // HTTP-200 error frames and malformed nonstream responses can echo credentials.
 // Typed failures are already sanitized upstream; raw provider errors are not.
-pub(crate) fn redact_response_error(error: agentkit_loop::LoopError) -> agentkit_loop::LoopError {
+fn redact_response_error(error: agentkit_loop::LoopError) -> agentkit_loop::LoopError {
     match error {
         agentkit_loop::LoopError::Provider(_) => {
             agentkit_loop::LoopError::Provider("workload inference response failed".into())

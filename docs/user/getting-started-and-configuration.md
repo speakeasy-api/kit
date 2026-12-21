@@ -562,18 +562,20 @@ The value must be a non-negative integer number of seconds. Set it to `0` to dis
 
 ### Provider request budget
 
-`kit prompt --request-budget-seconds 300 "..."` gives each logical provider
-request a total 300-second budget, including retries, backoff, and streamed
-response reads. The global CLI option overrides `request_budget_seconds = 300`
-in `~/.kit/config.toml`. Accepted values are integer seconds
-from 1 through 3600; omission preserves the 60-second default. Stream idle
-and attempt timeouts remain 30 seconds.
-This applies to the resilient OpenRouter and Speakeasy completions paths, not
-the OpenAI subscription transport. It does not extend an external container
-or task deadline.
+By default Kit retries transient inference failures until the request succeeds
+or you cancel it. A disconnect can replace partial model output in the same
+turn. A replacement request can incur additional provider charges. Permanent
+errors such as rejected credentials still stop the request.
 
-Native Kit ACP children and the TUI server inherit this request budget for new
-and resumed sessions; their local TOML cannot override it.
+Use `kit prompt --request-budget-seconds 300 "..."` to limit each provider
+request to 300 seconds including retries, backoff, and streamed response reads.
+Set `request_budget_seconds = 300` in `~/.kit/config.toml` for a persistent
+limit (1–3600 seconds). The CLI takes precedence; `--request-budget-seconds unbounded`
+overrides a configured limit. Native Kit ACP children and the TUI server inherit
+this choice. External task deadlines still apply.
+
+Without a configured limit, background compaction and context recovery keep
+their own 60-second budgets.
 
 ### Experimental evaluations
 

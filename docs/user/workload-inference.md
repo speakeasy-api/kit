@@ -121,9 +121,12 @@ Kit shares in-memory tokens across sessions for each configured provider, caches
 only until the returned `expires_in` minus a safety margin, and rereads the source
 file on renewal. An RFC 8693 response without `expires_in` is used once and not
 cached. A token may outlive its source assertion when the server permits it.
-Tokens and assertions are not saved in Kit's credential store. Workload requests
-are not automatically replayed on authentication refusal, throttling, or server
-errors; API-key retry behavior is unchanged. Select models explicitly: workload
+Tokens and assertions are not saved in Kit's credential store. Kit stops on
+workload authentication refusal. For throttling, transient server errors, and
+interrupted streams, Kit uses the same [inference retry budget](getting-started-and-configuration.md#provider-request-budget)
+as API-key requests. Each retry may incur provider charges.
+
+Select models explicitly: workload
 grants do not imply model-catalog access, and Kit does not discover a context limit
 through these grants. Other features with separate credentials (such as images or
 evaluation) are not authenticated by this configuration.

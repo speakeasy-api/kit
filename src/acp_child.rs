@@ -316,11 +316,7 @@ impl AcpHarnesses {
                     .map_or("auto", crate::ReasoningEffort::as_str),
             )
             .arg("--request-budget-seconds")
-            .arg(
-                crate::request_budget::RequestBudget::current()
-                    .seconds()
-                    .to_string(),
-            )
+            .arg(crate::request_budget::RequestBudget::current().cli_value())
             .arg("--session-id")
             .arg(id)
             .arg("--subagent-depth")
@@ -413,11 +409,7 @@ pub(crate) fn serve_command(
                 .map_or("auto", crate::ReasoningEffort::as_str),
         )
         .arg("--request-budget-seconds")
-        .arg(
-            crate::request_budget::RequestBudget::current()
-                .seconds()
-                .to_string(),
-        )
+        .arg(crate::request_budget::RequestBudget::current().cli_value())
         .arg("--session-id")
         .arg(session_id);
     if let Some(value) = execution_modes.ultra {

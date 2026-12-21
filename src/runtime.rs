@@ -16,7 +16,7 @@ use agentkit_core::{
     ToolOutput, ToolResultPart,
 };
 use agentkit_loop::{
-    Agent, ContextRecoveryPolicy, LoopDriver, LoopError, LoopInterrupt, LoopObserver, LoopStep,
+    ContextRecoveryPolicy, LoopDriver, LoopError, LoopInterrupt, LoopObserver, LoopStep,
     PromptCacheRequest, SessionConfig,
 };
 use agentkit_task_manager::{AsyncTaskManager, RoutingDecision, TaskManager, TaskManagerHandle};
@@ -2592,7 +2592,8 @@ impl Runtime {
             } else {
                 SessionStartInputTrigger::Startup
             };
-            let mut builder = Agent::builder()
+            let mut builder = crate::request_budget::RequestBudget::current()
+                .agent()
                 .context_recovery(ContextRecoveryPolicy {
                     max_attempts: 3,
                     budget: Duration::from_secs(
@@ -2635,15 +2636,7 @@ impl Runtime {
                         error.to_string(),
                     )
                 })?;
-            let driver = match agent
-                .start(
-                    SessionConfig::new(session_id.clone()).with_cache(
-                        PromptCacheRequest::automatic()
-                            .with_key(crate::tools::subagent::prompt_cache_key(&session_id)),
-                    ),
-                )
-                .await
-            {
+            let driver = match agent.start(final_output_session(&session_id)).await {
                 Ok(driver) => driver,
                 Err(error) => {
                     return Err(record_loop_failure(
@@ -2804,7 +2797,8 @@ impl Runtime {
         let task_manager = background_task_manager();
         let tasks = task_manager.handle();
         let background_jobs = BackgroundJobs::default();
-        let builder = Agent::builder()
+        let builder = crate::request_budget::RequestBudget::current()
+            .agent()
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
@@ -2845,12 +2839,7 @@ impl Runtime {
             .cancellation(controller.handle());
         let mut driver = builder
             .build()?
-            .start(
-                SessionConfig::new(session.clone()).with_cache(
-                    PromptCacheRequest::automatic()
-                        .with_key(crate::tools::subagent::prompt_cache_key(&session)),
-                ),
-            )
+            .start(final_output_session(&session))
             .await?;
         let result = drive(&mut driver, &tasks, &cancelled).await;
         background_jobs.cancel_all();
@@ -3286,7 +3275,8 @@ impl Runtime {
         } else {
             SessionStartInputTrigger::Startup
         };
-        let mut builder = Agent::builder()
+        let mut builder = crate::request_budget::RequestBudget::current()
+            .agent()
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
@@ -5034,6 +5024,16 @@ async fn refresh_workspace_context(
     transcript.push(context);
     transcript.extend(additions);
     Ok(true)
+}
+
+// CLI and transient runs publish only the loop's committed result.
+fn final_output_session(session_id: &str) -> SessionConfig {
+    SessionConfig::new(session_id)
+        .with_response_attempt_supersession()
+        .with_cache(
+            PromptCacheRequest::automatic()
+                .with_key(crate::tools::subagent::prompt_cache_key(session_id)),
+        )
 }
 
 async fn load_initial_transcript(root: &Path, system_prompt: String) -> Result<Vec<Item>, String> {

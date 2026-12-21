@@ -802,7 +802,8 @@ async fn subscription_protocol_deadline_wins_ready_handshake_and_stream() {
             }
         });
         let mut session = session(&endpoint).await;
-        let budget = session.inner.budget;
+        let budget = Duration::from_secs(60);
+        session.inner.budget = budget;
         let (tx, events) = std::sync::mpsc::channel();
         session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
         let mut turn = begin(&mut session, false).await;

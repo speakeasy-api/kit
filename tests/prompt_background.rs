@@ -15,6 +15,7 @@ async fn prompt_delivers_background_completion_before_exit() {
         (Some(serde_json::json!(true)), "success"),
         (Some(serde_json::json!(1)), "success"),
         (None, "success"),
+        (None, "disconnect"),
         (Some(serde_json::json!(true)), "failure"),
         (Some(serde_json::json!(true)), "race"),
     ];
@@ -33,7 +34,10 @@ async fn prompt_delivers_background_completion_before_exit() {
         let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let mut paused_tx = Some(paused_tx);
-            for turn in 0..if detached { 3 } else { 2 } {
+            let disconnect = scenario == "disconnect";
+            let mut original = None;
+            for attempt in 0_usize..if detached || disconnect { 3 } else { 2 } {
+                let turn = attempt.saturating_sub(usize::from(disconnect));
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut request = Vec::new();
                 let mut buffer = [0; 4096];
@@ -59,9 +63,25 @@ async fn prompt_delivers_background_completion_before_exit() {
                         }
                     }
                 };
+                if disconnect && attempt == 0 {
+                    original = Some(body);
+                    // End a valid SSE body after visible output, before a finish reason.
+                    stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"id\":\"cut\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"DISCARDED_PARTIAL\"}}]}\n\n").await.unwrap();
+                    continue;
+                }
+                if let Some(first) = original.take() {
+                    assert_eq!(body, first);
+                    assert!(!root.join("effects").exists());
+                }
+                assert!(!body.to_string().contains("DISCARDED_PARTIAL"));
                 let (delta, reason) = if turn == 0 {
                     let mut args = serde_json::json!({"script": "return shell({command: \"sleep 2; echo BACKGROUND_RESULT\", timeout_seconds: 5})"});
                     match scenario {
+                        "disconnect" => {
+                            args["script"] = serde_json::json!(
+                                r#"return shell({command: "echo once >> effects; echo BACKGROUND_RESULT"})"#
+                            );
+                        }
                         "failure" => {
                             args["script"] = serde_json::json!(
                                 "_ = shell({command: \"sleep 2\"})\nreturn fail(\"BACKGROUND_RESULT\", \"expected local failure\")"
@@ -171,6 +191,17 @@ async fn prompt_delivers_background_completion_before_exit() {
                 "{scenario} left the owned shell descendant alive"
             );
             continue;
+        }
+        if scenario == "disconnect" {
+            assert!(output.status.success(), "{stdout} {stderr}");
+            assert!(!stdout.contains("DISCARDED_PARTIAL"));
+            assert_eq!(
+                std::fs::read_to_string(home.path().join("effects"))
+                    .unwrap()
+                    .lines()
+                    .collect::<Vec<_>>(),
+                ["once"]
+            );
         }
         if !output.status.success() || !stdout.contains("RESUMED_FINAL_ANSWER") {
             server.abort();
