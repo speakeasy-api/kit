@@ -2307,8 +2307,10 @@ mod test_support {
         pub(crate) fn closure_probe_for_test() -> (Self, oneshot::Receiver<()>) {
             let (tx, mut rx) = mpsc::channel(1);
             let (closed_tx, closed_rx) = oneshot::channel();
+            let (exit, closed) = watch::channel(false);
             tokio::spawn(async move {
                 while rx.recv().await.is_some() {}
+                let _ = exit.send(true);
                 let _ = closed_tx.send(());
             });
             (
@@ -2317,7 +2319,7 @@ mod test_support {
                     session_id: "test".into(),
                     capabilities: agentkit_acp::AgentCapabilities::default(),
                     serial: Arc::default(),
-                    closed: watch::channel(false).1,
+                    closed,
                 },
                 closed_rx,
             )

@@ -1569,11 +1569,16 @@ impl Subagents {
             tokio::spawn(async move {
                 match child.close_with_cleanup().await {
                     Ok(None) => {
-                        // Without an acknowledged close, dropping the last sender
-                        // starts process shutdown but does not wait for exit.
                         if !child.supports_session_close() {
-                            Self::watch_permit_until_process_exit(permit, &child);
+                            // Drop the last sender to start shutdown. Keep the slot
+                            // until exit so callers can immediately reuse it.
+                            let mut closed = child.closed_signal();
+                            drop(child);
+                            closed.wait_for(|done| *done).await.map_err(|_| {
+                                ChildError::Failed("lost subagent exit signal".into())
+                            })?;
                         }
+                        drop(permit);
                         Ok(())
                     }
                     Ok(Some(error)) => Err(error),

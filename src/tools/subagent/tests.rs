@@ -2508,8 +2508,8 @@ for line in sys.stdin:
             .close(&handle.id, &TurnCancellation::default())
             .await
             .unwrap();
-        let available = manager.capacity.available_permits();
-        assert!(available == MAX_LIVE_SUBAGENTS - 1 || *closed.borrow());
+        assert!(*closed.borrow());
+        assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
     }
     assert!(state.lock().await.child.is_none());
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
