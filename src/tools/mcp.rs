@@ -2922,19 +2922,31 @@ impl McpRuntime {
             // Optional repair never holds up a required config/login change,
             // waits behind a running call, or restarts unrelated servers.
             let mut retry = None;
+            let mut initialization_guard = None;
             if changed.is_empty()
                 && let login::Reload::Search(query) = &login
                 && let Some((name, attempt)) = self.retry_stdio(&prepared, query).await
                 && let Ok(guard) = self.operation_gate(&name).await.try_write_owned()
+                && let Ok(initialization) = self.inner.initialization.clone().try_lock_owned()
                 && let Some(server) = prepared.get_mut(&name)
             {
                 operation_guards.push(guard);
+                initialization_guard = Some(initialization);
+                // Capture the fallback before mutating any registration. The
+                // committed replacement goes straight to its tracked owner.
+                let mut snapshot = self.read_catalog(true).await;
+                // Event listing needs the manager held by the retry. Report
+                // partial discovery instead of advertising a complete miss.
+                snapshot.events_incomplete = !snapshot.event_servers.is_empty();
+                snapshot.event_servers.clear();
+                if let Some(peer) = snapshot.records.get_mut(&name) {
+                    peer.status = ServerStatus::Error("stdio reconnect in progress".into());
+                }
+                let snapshot = Arc::new(snapshot);
                 server.record.stdio_attempt = Some(attempt);
-                retry = Some((name.clone(), server.record.clone()));
+                retry = Some((name.clone(), server.record.clone(), snapshot));
                 changed.insert(name);
-            }
-            let mut initialization_guard = None;
-            if !changed.is_empty() {
+            } else if !changed.is_empty() {
                 initialization_guard = Some(self.inner.initialization.clone().lock_owned().await);
             }
             // Admission revalidates under the same operation gate. Invalidate
@@ -3051,18 +3063,9 @@ impl McpRuntime {
                 transaction.complete();
             }
             drop(generation_writer);
-            if let Some((name, record)) = retry {
+            if let Some((name, record, snapshot)) = retry {
                 // The reload owner admits the retry before releasing the permit.
                 // A dropped caller cannot leave a retry for another search to start.
-                let mut snapshot = self.read_catalog(true).await;
-                // Event listing needs the manager held by the retry. Report
-                // partial discovery instead of advertising a complete miss.
-                snapshot.events_incomplete = !snapshot.event_servers.is_empty();
-                snapshot.event_servers.clear();
-                if let Some(peer) = snapshot.records.get_mut(&name) {
-                    peer.status = ServerStatus::Error("stdio reconnect in progress".into());
-                }
-                let snapshot = Arc::new(snapshot);
                 self.inner
                     .retry_catalog
                     .send_replace(Arc::downgrade(&snapshot));

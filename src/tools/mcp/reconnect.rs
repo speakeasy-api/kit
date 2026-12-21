@@ -37,6 +37,9 @@ impl McpRuntime {
         prepared: &PreparedServers,
         query: &str,
     ) -> Option<(String, Attempt)> {
+        if self.inner.retry_catalog.borrow().upgrade().is_some() {
+            return None;
+        }
         let name = if prepared.len() == 1 {
             prepared.keys().next()?
         } else {
@@ -47,12 +50,6 @@ impl McpRuntime {
         };
         let (attempt, failed) = {
             let servers = self.inner.servers.read().await;
-            if servers
-                .values()
-                .any(|s| matches!(s.status, ServerStatus::Uninitialized))
-            {
-                return None;
-            }
             let record = servers.get(name)?;
             let attempt = record.stdio_attempt?;
             if record.url.is_some() || attempt.at.elapsed() < attempt.delay {
@@ -69,8 +66,8 @@ impl McpRuntime {
             && self
                 .inner
                 .manager
-                .try_lock()
-                .ok()?
+                .lock()
+                .await
                 .connected_server(&McpServerId::new(name))
                 .is_some_and(|handle| !handle.connection().is_transport_closed())
         {

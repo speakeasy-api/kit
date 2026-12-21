@@ -2304,8 +2304,38 @@ for line in sys.stdin:
         first.records["peer"].status,
         ServerStatus::Error(_)
     ));
+    // First use may have been a named operation. A cold sibling must not
+    // suppress the first targeted search after the failed peer is repaired.
+    let lazy = connect_with_initialization(
+        Some(path.as_path()),
+        &[],
+        false,
+        CredentialStorage::Memory,
+        false,
+    )
+    .await
+    .unwrap();
+    lazy.initialize_servers(&["peer".to_owned()]).await.unwrap();
+    assert!(matches!(
+        lazy.inner.servers.read().await["healthy"].status,
+        ServerStatus::Uninitialized
+    ));
     std::fs::write(&ready, []).unwrap();
     tokio::time::sleep(Duration::from_millis(250)).await;
+    let (recovered, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(
+            lazy.discovery_catalog(false, login::Reload::Search("peer".into())),
+            async {
+                drop(listener.accept().await.unwrap());
+            }
+        )
+    })
+    .await
+    .unwrap();
+    let recovered = recovered.unwrap();
+    assert_eq!(recovered.tools["peer"].len(), 1);
+    assert_eq!(recovered.tools["healthy"].len(), 1);
+    drop(lazy);
     let walker = ToolSchema::new(runtime.clone(), dir.path().into());
     assert!(
         invoke_discovery(&walker, json!({"schema_ref":"invalid"}))
