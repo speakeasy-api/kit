@@ -1782,7 +1782,10 @@ async fn mcp_skill_inventory_does_not_publish_retired_or_failed_work() {
     let _ = release.send(());
     eventually(async || new.state.lock().await.skills.cursor_requests.len() == 1).await;
     assert!(skill_names(&runtime).is_empty());
-    let SearchCatalog { records, tools, .. } = runtime.discovery_catalog(false).await.unwrap();
+    let SearchCatalog { records, tools, .. } = runtime
+        .discovery_catalog(false, login::Reload::Discover)
+        .await
+        .unwrap();
     assert!(matches!(records["peer"].status, ServerStatus::Connected));
     assert_eq!(tools["peer"].len(), 1);
 }
@@ -2249,7 +2252,10 @@ for line in sys.stdin:
     runtime.refresh_for_skill_poll().await.unwrap();
     assert!(runtime.skill_inventory().is_empty());
     eventually(async || {
-        runtime.discovery_catalog(false).await.unwrap();
+        runtime
+            .discovery_catalog(false, login::Reload::Search("peer".into()))
+            .await
+            .unwrap();
         !runtime.skill_inventory().is_empty()
     })
     .await;
@@ -2257,14 +2263,22 @@ for line in sys.stdin:
 
 #[cfg(unix)]
 #[tokio::test]
-async fn failed_stdio_start_recovers_on_search_and_removal_cancels_retry() {
+async fn only_targeted_search_retries_an_available_failed_peer() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mcp.json");
     let ready = dir.path().join("ready");
+    let healthy = Peer::with_protocol(vec![tool("inspect", "string")], true).await;
+    healthy.state.lock().await.capabilities["extensions"] =
+        json!({"io.modelcontextprotocol/events":{}});
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
     let script = r#"
 import json, pathlib, sys
 if not pathlib.Path(sys.argv[1]).exists():
     sys.exit(1)
+import socket
+with socket.create_connection(('127.0.0.1',int(sys.argv[2]))) as gate:
+    gate.recv(1)
 for line in sys.stdin:
     req=json.loads(line)
     if 'id' not in req:
@@ -2278,19 +2292,59 @@ for line in sys.stdin:
         result={'tools':[{'name':'hello','description':'hello','inputSchema':{'type':'object'}}]}
     print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':result}),flush=True)
 "#;
-    std::fs::write(&path, json!({"mcpServers":{"peer":{"command":"/usr/bin/env","args":["python3","-u","-c",script,ready]}}}).to_string()).unwrap();
+    std::fs::write(&path, json!({"mcpServers":{"healthy":{"url":healthy.url},"peer":{"command":"/usr/bin/env","args":["python3","-u","-c",script,ready,port.to_string()]}}}).to_string()).unwrap();
     let runtime = super::connect(Some(&path), &[], false, CredentialStorage::Memory)
         .await
         .unwrap();
-    let first = runtime.discovery_catalog(false).await.unwrap();
+    let first = runtime
+        .discovery_catalog(false, login::Reload::Search("peer".into()))
+        .await
+        .unwrap();
     assert!(matches!(
         first.records["peer"].status,
         ServerStatus::Error(_)
     ));
     std::fs::write(&ready, []).unwrap();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let walker = ToolSchema::new(runtime.clone(), dir.path().into());
+    assert!(
+        invoke_discovery(&walker, json!({"schema_ref":"invalid"}))
+            .await
+            .is_err()
+    );
+    let snapshot = runtime
+        .discovery_catalog(false, login::Reload::Search("healthy".into()))
+        .await
+        .unwrap();
+    assert_eq!(snapshot.tools["healthy"].len(), 1);
+    assert!(!snapshot.tools.contains_key("peer"));
+    let busy = runtime.operation_gate("peer").await.read_owned().await;
+    let skipped = runtime
+        .discovery_catalog(false, login::Reload::Search("peer".into()))
+        .await
+        .unwrap();
+    assert_eq!(skipped.tools["healthy"].len(), 1);
+    assert!(!skipped.tools.contains_key("peer"));
+    drop(busy);
+    // Drop the initiating search while the real transport withholds its
+    // handshake. A healthy lookup must still finish before we release it.
+    let connection = {
+        let retry = runtime.search("peer");
+        tokio::select! {
+            result = retry => panic!("retry completed before handshake: {result:?}"),
+            accepted = listener.accept() => accepted.unwrap().0,
+        }
+    };
+    let during = tokio::time::timeout(Duration::from_secs(5), runtime.search("inspect"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(during["servers"][0]["name"], "healthy");
+    assert_eq!(during["events_truncated"], true);
+    drop(connection);
     eventually(async || {
         runtime
-            .discovery_catalog(false)
+            .discovery_catalog(false, login::Reload::Search("peer".into()))
             .await
             .unwrap()
             .tools
@@ -2298,7 +2352,10 @@ for line in sys.stdin:
     })
     .await;
     std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
-    let removed = runtime.discovery_catalog(false).await.unwrap();
+    let removed = runtime
+        .discovery_catalog(false, login::Reload::Search("peer".into()))
+        .await
+        .unwrap();
     assert!(removed.records.is_empty());
     assert!(removed.tools.is_empty());
 }

@@ -170,7 +170,7 @@ impl Tool for InventorySkillTool {
         let local = self.local.as_ref().and_then(|tool| tool.current_spec());
         let snapshot = self.mcp.skill_inventory_snapshot();
         let inventory = snapshot.skills;
-        if inventory.is_empty() && !snapshot.truncated {
+        if inventory.is_empty() && !snapshot.truncated && !self.mcp.has_skill_sources() {
             return local;
         }
         let mut spec = local.unwrap_or_else(|| self.spec.clone());
@@ -245,20 +245,38 @@ impl Tool for InventorySkillTool {
                 .ok_or_else(|| ToolError::InvalidInput("unknown local skill".into()))?;
             return local.invoke(request, context).await;
         };
-        let snapshot = self.mcp.skill_inventory_snapshot();
-        let output = if selector == "list" {
-            inventory_page(snapshot.skills, snapshot.truncated, None)?
-        } else if let Some(cursor) = selector.strip_prefix("list:") {
-            inventory_page(snapshot.skills, snapshot.truncated, Some(cursor))?
+        let output = if selector == "list" || selector.starts_with("list:") {
+            let snapshot = self
+                .mcp
+                .discover_skills(None)
+                .await
+                .map_err(ToolError::Unavailable)?;
+            inventory_page(
+                snapshot.skills,
+                snapshot.truncated,
+                selector.strip_prefix("list:"),
+            )?
         } else {
-            let inventory = snapshot.skills;
             let [server, uri]: [String; 2] = serde_json::from_str(selector)
                 .map_err(|_| ToolError::InvalidInput("invalid MCP skill selector".into()))?;
-            let remote = inventory
+            let snapshot = self
+                .mcp
+                .discover_skills(Some(&server))
+                .await
+                .map_err(ToolError::Unavailable)?;
+            let remote = snapshot
+                .skills
                 .into_iter()
                 .find(|remote| remote.server == server && remote.skill.uri == uri)
                 .ok_or_else(|| {
-                    ToolError::InvalidInput("MCP skill is not in the current inventory".into())
+                    if snapshot.truncated {
+                        ToolError::Unavailable(
+                            "MCP skill inventory is incomplete; retry the selector after discovery"
+                                .into(),
+                        )
+                    } else {
+                        ToolError::InvalidInput("MCP skill is not in the current inventory".into())
+                    }
                 })?;
             Value::Object(
                 [
@@ -293,6 +311,32 @@ impl Tool for InventorySkillTool {
 mod tests {
     use super::*;
     use crate::tools::mcp::SkillMetadata;
+
+    #[tokio::test]
+    async fn mcp_skill_tool_advertises_lookup_before_any_server_connects() {
+        use crate::tools::mcp::{CredentialStorage, connect_with_initialization};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers":{"remote":{"url":"https://example.com/mcp"}}}"#,
+        )
+        .unwrap();
+        let runtime =
+            connect_with_initialization(Some(&path), &[], false, CredentialStorage::Memory, false)
+                .await
+                .unwrap();
+        let tool = InventorySkillTool::new(None, runtime.clone());
+        assert!(
+            tool.current_spec()
+                .unwrap()
+                .description
+                .contains("mcp:list")
+        );
+        std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
+        runtime.refresh_for_skill_poll().await.unwrap();
+        assert!(tool.current_spec().is_none());
+    }
 
     #[test]
     fn skill_inventory_pages_return_exact_selectors_without_descriptions() {

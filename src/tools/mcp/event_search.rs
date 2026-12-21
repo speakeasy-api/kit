@@ -105,6 +105,13 @@ fn project(query: &PreparedQuery, server: &str, mut entry: Value) -> Option<(usi
 }
 
 impl Matches {
+    pub(super) fn incomplete() -> Self {
+        Self {
+            incomplete: true,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn append(mut self, mut response: Value) -> Value {
         if self.events.is_empty() && !self.incomplete {
             return response;

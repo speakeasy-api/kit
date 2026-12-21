@@ -325,7 +325,7 @@ Machine tokens are not persisted by `--credential-store`; each Kit process acqui
 
 ## Discover, authenticate, and call MCP tools
 
-To [discover remote skills](getting-started-and-configuration.md#discover-skills-from-an-mcp-server), ask the agent to run `tool_search({ query: "mcp" })` first. The skill inventory only shows metadata from servers Kit has connected to.
+To [discover remote skills](getting-started-and-configuration.md#discover-skills-from-an-mcp-server), ask the agent to call `skill({ name: "mcp:list" })`. This connects to all configured servers. If you have a saved selector, pass it as the skill name instead to connect only to that server. If discovery is still running, the list reports `truncated: true` or the selector reports an incomplete inventory. Retry the request after discovery finishes.
 
 Kit subscribes to catalog changes from connected servers and refreshes their tools in the background. Servers using MCP 2026-07-28 use acknowledged notification subscriptions; older servers retain their legacy notification path. A tool can be added, removed, or given a new input schema without restarting Kit or editing its configuration. Modern server entries include a `subscription` diagnostic with its state and, while active, the requested and acknowledged filters. A partial acknowledgment means only the accepted notifications will trigger updates.
 
@@ -476,7 +476,7 @@ Persistent stores restore OpenAI credentials when Kit starts and MCP OAuth crede
 - **`invalid MCP config ...`**: validate JSON syntax, the exact `mcpServers` spelling, field types, and field names such as `bearerToken`, `clientId`, `clientMetadataUrl`, and `dynamicRegistration`. Unknown fields are rejected.
 - **`MCP server names must not be empty`**, **`has an empty command`**, or **`has an empty URL`**: give every entry a non-blank name and its transport a non-blank `command` or `url`.
 - **Plugin server missing**: an SSE declaration, an unsupported `cwd`, a `./` command outside the plugin root, or a name already declared by a lexically earlier plugin alias leaves that server unavailable. Migrate SSE to `streamable-http` and fix or rename the declaration.
-- **A stdio server exited during a session**: Run `tool_search({ query: "mcp" })` again. Discovery retries exited servers and failed starts after a short delay. The delay starts at 250 ms and doubles up to 30 seconds for repeated attempts. Kit does not launch retries while idle. Kit does not replay a failed stdio tool call. Before repeating a call that changes data, check whether the original operation took effect.
+- **A stdio server exited during a session**: Search for the exact server name, for example `tool_search({ query: "issues" })`. Use `mcp:` before a punctuation-only name. With just one configured server, any search retries an exited server or a failed start after a short delay. The delay starts at 250 ms and doubles up to 30 seconds for repeated attempts. Kit does not launch retries while idle. Kit does not replay a failed stdio tool call. Before repeating a call that changes data, check whether the original operation took effect.
 - **MCP server status `error`**: Check the per-server diagnostic in `tool_search`. Run a failing stdio command directly to check that it exists and speaks MCP over stdio; for HTTP, check DNS, HTTPS, proxy/firewall access, authentication settings, headers, and the endpoint URL. The connection timeout is 20 seconds.
 
 ### OAuth and authentication errors
