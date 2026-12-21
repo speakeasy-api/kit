@@ -9728,5 +9728,41 @@ mod tests {
             assert_eq!(wide[(2, 0)].symbol(), "界");
             assert_eq!(wide[(4, 0)].symbol(), "X");
         }
+
+        #[test]
+        fn halfwidth_kana_wrapping_keeps_link_hitbox_aligned_with_rendered_label() {
+            let mut app = App::new(
+                std::path::PathBuf::from("/tmp/kit-kana-wrap"),
+                "anthropic".into(),
+                "claude-sonnet-4".into(),
+                String::new(),
+            );
+            let url = "https://example.com/kana";
+            app.apply(Update::test_text(format!(
+                "123456789012345\u{ff76}\u{ff9e}\u{ff76}\u{ff9e}界[1]({url})"
+            )));
+            let mut images = super::super::ImageRuntime::disabled();
+            // Width 23 => text_area 22 => inner transcript width 20.
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(23, 12)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut app, &mut images))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let (row_offset, hit) = app
+                .row_links
+                .iter()
+                .enumerate()
+                .find_map(|(row, links)| {
+                    links
+                        .iter()
+                        .find(|hit| hit.url == url)
+                        .map(|hit| (row, hit.clone()))
+                })
+                .expect("link remains clickable after wrapping");
+            let x = (app.transcript_left + hit.start) as u16;
+            let y = (app.transcript_top + row_offset) as u16;
+            assert_eq!(buffer[(x, y)].symbol(), "1");
+        }
     }
 }

@@ -6,11 +6,11 @@
 //! its own indent instead of resetting to column zero.
 
 use ratatui::{
+    buffer::CellWidth,
     style::Style,
     text::{Line, Span},
 };
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::UnicodeWidthStr;
 
 #[derive(Clone, Debug)]
 pub struct LinkedSpan {
@@ -519,7 +519,10 @@ fn display_width(text: &str) -> usize {
     if text.bytes().all(is_printable_ascii) {
         text.len()
     } else {
-        UnicodeWidthStr::width(text)
+        UnicodeSegmentation::graphemes(text, true)
+            .filter(|symbol| !symbol.contains(char::is_control))
+            .map(|symbol| usize::from(symbol.cell_width()))
+            .sum()
     }
 }
 
@@ -674,7 +677,7 @@ fn leading_whitespace_width(spans: &[LinkedSpan]) -> usize {
         let trimmed = text.trim_start();
         let ws_len = text.len() - trimmed.len();
         if ws_len > 0 {
-            width += UnicodeWidthStr::width(&text[..ws_len]);
+            width += display_width(&text[..ws_len]);
         }
         if !trimmed.is_empty() {
             break;
@@ -690,14 +693,14 @@ fn hanging_indent_linked(spans: &[LinkedSpan], leading_gutter: Option<bool>) -> 
     let gutter_span = match leading_gutter {
         Some(true) => spans.first(),
         Some(false) => None,
-        None => spans
-            .first()
-            .filter(|span| span.span.content.ends_with(' ') && span.span.content.width() <= 8),
+        None => spans.first().filter(|span| {
+            span.span.content.ends_with(' ') && display_width(span.span.content.as_ref()) <= 8
+        }),
     };
     let Some(gutter_span) = gutter_span else {
         return leading;
     };
-    let gutter = gutter_span.span.content.width();
+    let gutter = display_width(gutter_span.span.content.as_ref());
     let content_indent = if gutter_span.span.content.trim().is_empty() {
         0
     } else {
@@ -887,12 +890,14 @@ mod tests {
     }
 
     #[test]
-    fn ascii_display_width_matches_unicode_width_across_all_ascii_and_unicode() {
-        use unicode_width::UnicodeWidthStr;
+    fn display_width_matches_rendered_cell_width_across_ascii_control_and_unicode() {
+        use ratatui::buffer::CellWidth;
+        use unicode_segmentation::UnicodeSegmentation;
         for byte in 0u8..=0x7f {
             let bytes = [byte];
             let text = std::str::from_utf8(&bytes).unwrap();
-            assert_eq!(super::display_width(text), UnicodeWidthStr::width(text));
+            let expected = usize::from(!byte.is_ascii_control());
+            assert_eq!(super::display_width(text), expected, "byte={byte:#x}");
         }
         for sample in [
             "",
@@ -902,9 +907,16 @@ mod tests {
             "a\u{0301}",
             "❤️",
             "a\tb\nc",
+            "\u{ff76}\u{ff9e}",
+            "123456789012345\u{ff76}\u{ff9e}\u{ff76}\u{ff9e}界",
         ] {
-            assert_eq!(super::display_width(sample), UnicodeWidthStr::width(sample));
+            let expected: usize = UnicodeSegmentation::graphemes(sample, true)
+                .filter(|symbol| !symbol.contains(char::is_control))
+                .map(|symbol| usize::from(symbol.cell_width()))
+                .sum();
+            assert_eq!(super::display_width(sample), expected, "sample={sample:?}");
         }
+        assert_eq!(super::display_width("\u{ff76}\u{ff9e}"), 2);
     }
 
     #[test]

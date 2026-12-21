@@ -161,16 +161,49 @@ struct BoundedPrefixWriter {
     exceeded: bool,
 }
 
-impl std::io::Write for BoundedPrefixWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+impl BoundedPrefixWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(8 * 1024)),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> bool {
         let remaining = self.limit.saturating_sub(self.buf.len());
         if data.len() <= remaining {
             self.buf.extend_from_slice(data);
-            return Ok(data.len());
+            return true;
         }
         self.buf.extend_from_slice(&data[..remaining]);
         self.exceeded = true;
-        Err(std::io::Error::other("compaction output limit exceeded"))
+        false
+    }
+
+    fn finish_truncated(mut self) -> Option<String> {
+        if self.limit <= TRUNCATED_MARKER.len() {
+            return Some(TRUNCATED_MARKER[..self.limit].to_string());
+        }
+        let cutoff = self.limit - TRUNCATED_MARKER.len();
+        self.buf.truncate(cutoff);
+        let valid_len = match std::str::from_utf8(&self.buf) {
+            Ok(_) => self.buf.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        self.buf.truncate(valid_len);
+        self.buf.extend_from_slice(TRUNCATED_MARKER.as_bytes());
+        String::from_utf8(self.buf).ok()
+    }
+}
+
+impl std::io::Write for BoundedPrefixWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.write_bytes(data) {
+            Ok(data.len())
+        } else {
+            Err(std::io::Error::other("compaction output limit exceeded"))
+        }
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -178,31 +211,134 @@ impl std::io::Write for BoundedPrefixWriter {
     }
 }
 
+/// Emits a JSON-escaped string while scanning only up to the writer's remaining
+/// byte budget, avoiding multi-megabyte scans on long unescaped strings.
+fn write_bounded_json_str(writer: &mut BoundedPrefixWriter, value: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if !writer.write_bytes(b"\"") {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let remaining = writer.limit.saturating_sub(writer.buf.len());
+        if remaining == 0 {
+            writer.exceeded = true;
+            return false;
+        }
+        // Only scan enough bytes to fill the remaining budget plus one byte so
+        // an oversized unescaped run stops in O(limit) work.
+        let scan_end = index
+            .saturating_add(remaining)
+            .saturating_add(1)
+            .min(bytes.len());
+        let mut run_end = index;
+        while run_end < scan_end {
+            let byte = bytes[run_end];
+            if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                break;
+            }
+            run_end += 1;
+        }
+        if run_end > index && !writer.write_bytes(&bytes[index..run_end]) {
+            return false;
+        }
+        index = run_end;
+        if index < scan_end {
+            let byte = bytes[index];
+            let escaped: &[u8] = match byte {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x08 => b"\\b",
+                0x0c => b"\\f",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                _ => {
+                    let seq = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(byte >> 4) as usize],
+                        HEX[(byte & 0x0f) as usize],
+                    ];
+                    if !writer.write_bytes(&seq) {
+                        return false;
+                    }
+                    index += 1;
+                    continue;
+                }
+            };
+            if !writer.write_bytes(escaped) {
+                return false;
+            }
+            index += 1;
+        }
+    }
+    writer.write_bytes(b"\"")
+}
+
+fn write_bounded_json_value(writer: &mut BoundedPrefixWriter, value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => writer.write_bytes(b"null"),
+        serde_json::Value::Bool(true) => writer.write_bytes(b"true"),
+        serde_json::Value::Bool(false) => writer.write_bytes(b"false"),
+        serde_json::Value::Number(number) => serde_json::to_writer(&mut *writer, number).is_ok(),
+        serde_json::Value::String(text) => write_bounded_json_str(writer, text),
+        serde_json::Value::Array(items) => {
+            if !writer.write_bytes(b"[") {
+                return false;
+            }
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 && !writer.write_bytes(b",") {
+                    return false;
+                }
+                if !write_bounded_json_value(writer, item) {
+                    return false;
+                }
+            }
+            writer.write_bytes(b"]")
+        }
+        serde_json::Value::Object(entries) => {
+            if !writer.write_bytes(b"{") {
+                return false;
+            }
+            for (index, (key, val)) in entries.iter().enumerate() {
+                if index > 0 && !writer.write_bytes(b",") {
+                    return false;
+                }
+                if !write_bounded_json_str(writer, key)
+                    || !writer.write_bytes(b":")
+                    || !write_bounded_json_value(writer, val)
+                {
+                    return false;
+                }
+            }
+            writer.write_bytes(b"}")
+        }
+    }
+}
+
 /// Serializes `output` up to `limit` bytes, returning `Some(truncated)` only
 /// when the JSON representation exceeds `limit`. Avoids formatting megabytes
 /// of trailing JSON when only a short prefix will be retained.
 fn truncate_tool_output_json(output: &ToolOutput, limit: usize) -> Option<String> {
-    let mut writer = BoundedPrefixWriter {
-        buf: Vec::with_capacity(limit.min(8 * 1024)),
-        limit,
-        exceeded: false,
-    };
+    if let ToolOutput::Structured(value) = output {
+        let mut writer = BoundedPrefixWriter::new(limit);
+        let fits = writer.write_bytes(b"{\"Structured\":")
+            && write_bounded_json_value(&mut writer, value)
+            && writer.write_bytes(b"}");
+        return if fits {
+            None
+        } else {
+            writer.finish_truncated()
+        };
+    }
+    let mut writer = BoundedPrefixWriter::new(limit);
     match serde_json::to_writer(&mut writer, output) {
         Ok(()) => None,
-        Err(_) if writer.exceeded => {
-            if limit <= TRUNCATED_MARKER.len() {
-                return Some(TRUNCATED_MARKER[..limit].to_string());
-            }
-            let cutoff = limit - TRUNCATED_MARKER.len();
-            writer.buf.truncate(cutoff);
-            let valid_len = match std::str::from_utf8(&writer.buf) {
-                Ok(_) => writer.buf.len(),
-                Err(error) => error.valid_up_to(),
-            };
-            writer.buf.truncate(valid_len);
-            writer.buf.extend_from_slice(TRUNCATED_MARKER.as_bytes());
-            String::from_utf8(writer.buf).ok()
-        }
+        Err(_) if writer.exceeded => writer.finish_truncated(),
         Err(_) => truncate_bytes("[unserializable tool output]", limit),
     }
 }
@@ -5523,10 +5659,12 @@ mod tests {
 
     #[test]
     fn compact_tool_output_matches_full_json_truncation_across_utf8_and_limits() {
+        let all_controls: String = (0u8..0x20).map(char::from).collect();
         let samples = [
             ToolOutput::Structured(serde_json::json!({
-                "text": "café 界 🚀 \"quoted\"\n\\tail",
+                "text": format!("café 界 🚀 \"quoted\"\n\\{all_controls}tail"),
                 "ok": true,
+                "n": [null, false, -42, 3.5],
             })),
             ToolOutput::Parts(vec![
                 Part::text("hello café 界 🚀"),
@@ -5543,5 +5681,16 @@ mod tests {
                 assert_eq!(actual, expected, "mismatch at limit={limit} full={full}");
             }
         }
+        // Large unescaped payload (e.g. base64) stops at the historical cap.
+        let huge = ToolOutput::Structured(serde_json::json!({
+            "blob": "A".repeat(4 * 1024 * 1024),
+        }));
+        let truncated = compact_tool_output(huge, HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        let ToolOutput::Text(text) = truncated else {
+            panic!("expected truncated text");
+        };
+        assert_eq!(text.len(), HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        assert!(text.starts_with("{\"Structured\":{\"blob\":\"AAAA"));
+        assert!(text.ends_with(TRUNCATED_MARKER));
     }
 }
