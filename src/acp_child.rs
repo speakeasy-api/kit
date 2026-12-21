@@ -21,11 +21,10 @@ mod negotiation_tests;
 mod protocol;
 pub(crate) mod stream;
 use agentkit_acp::{
-    CloseSessionRequest, ConfigOptionUpdate, ContentBlock, DeleteSessionRequest,
-    ForkSessionRequest, PermissionOption, PermissionOptionKind, PromptResponse,
-    RequestPermissionOutcome, RequestPermissionResponse, SelectedPermissionOutcome,
-    SessionConfigKind, SessionConfigOption, SessionConfigOptionValue, SessionId,
-    SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
+    CloseSessionRequest, ConfigOptionUpdate, ContentBlock, ForkSessionRequest, PermissionOption,
+    PermissionOptionKind, PromptResponse, RequestPermissionOutcome, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionConfigKind, SessionConfigOption, SessionConfigOptionValue,
+    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest, StopReason,
 };
 use agentkit_core::TurnCancellation;
 use futures_util::future::{Either, select};
@@ -614,7 +613,6 @@ struct Fork {
 }
 struct Close {
     session_id: SessionId,
-    delete: bool,
     reply: oneshot::Sender<Result<Option<ChildError>, ChildError>>,
 }
 struct Steer {
@@ -1285,35 +1283,29 @@ impl ChildSession {
         self.capabilities.session_capabilities.fork.is_some()
     }
 
-    /// Release a session without deleting persistent history.
+    pub fn supports_session_close(&self) -> bool {
+        self.capabilities.session_capabilities.close.is_some()
+    }
+
+    /// Release a session without requesting history deletion.
     pub async fn close(&self) -> Result<(), ChildError> {
-        self.close_session(false).await.map(|_| ())
+        self.close_with_cleanup().await.map(|_| ())
     }
 
-    /// Explicitly discard a branch and its persistent history when supported.
-    /// An outer error means live-session cleanup failed; an inner error only
-    /// reports history deletion failure after the live session was released.
-    pub async fn discard(&self) -> Result<Option<ChildError>, ChildError> {
-        self.close_session(true).await
-    }
-
-    async fn close_session(&self, discard: bool) -> Result<Option<ChildError>, ChildError> {
-        let delete = discard && self.capabilities.session_capabilities.delete.is_some();
-        if self.capabilities.session_capabilities.close.is_none() {
+    /// An inner error means snapshot cleanup failed after the session closed.
+    pub(crate) async fn close_with_cleanup(&self) -> Result<Option<ChildError>, ChildError> {
+        if !self.supports_session_close() {
             if self.tx.strong_count() != 1 {
                 return Err(ChildError::Failed(
                     "ACP harness does not support closing one session while sibling sessions share its process".into(),
                 ));
             }
-            if !delete {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         let (reply, response) = oneshot::channel();
         self.tx
             .send(Request::Close(Close {
                 session_id: self.session_id.clone(),
-                delete,
                 reply,
             }))
             .await
@@ -2091,37 +2083,16 @@ async fn run(
                         tasks.spawn(async move {
                             // Dropping an SDK request on timeout sends $/cancel_request.
                             let result = async {
-                                if supports_close {
-                                    tokio::time::timeout(CANCEL_SETTLE, protocol::request(connection.clone(), version, CloseSessionRequest::new(close.session_id.clone())))
-                                        .await
-                                        .map_err(|_| ChildError::Failed("ACP harness did not answer session/close within 5 seconds".into()))?
-                                        .map_err(|error| ChildError::Failed(child_request_error(error, &auth_methods)))?;
-                                }
-                                // Commit live-session removal before fallible history cleanup.
-                                if supports_close && let Ok(mut sessions) = sessions.lock() {
+                                tokio::time::timeout(CANCEL_SETTLE, protocol::request(connection, version, CloseSessionRequest::new(close.session_id.clone())))
+                                    .await
+                                    .map_err(|_| ChildError::Failed("ACP harness did not answer session/close within 5 seconds".into()))?
+                                    .map_err(|error| ChildError::Failed(child_request_error(error, &auth_methods)))?;
+                                if let Ok(mut sessions) = sessions.lock() {
                                     sessions.retain(|id| id != &close.session_id);
                                 }
-                                let deletion = async {
-                                if close.delete {
-                                    tokio::time::timeout(CANCEL_SETTLE, protocol::request(connection.clone(), version, DeleteSessionRequest::new(close.session_id.clone())))
-                                        .await
-                                        .map_err(|_| ChildError::Failed("ACP harness did not answer session/delete within 5 seconds".into()))?
-                                        .map_err(|error| ChildError::Failed(format!("session/delete failed: {error}")))?;
-                                }
-                                Ok::<(), ChildError>(())
-                                }.await;
-                                Ok(deletion.err())
+                                Ok(session_snapshots.remove(&close.session_id)
+                                    .err().map(|error| ChildError::Failed(error.to_string())))
                             }.await;
-                            if !supports_close && matches!(result, Ok(None))
-                                && let Ok(mut sessions) = sessions.lock()
-                            {
-                                sessions.retain(|id| id != &close.session_id);
-                            }
-                            let result = result.map(|deletion| {
-                                let cleanup = session_snapshots.remove(&close.session_id)
-                                    .err().map(|error| ChildError::Failed(error.to_string()));
-                                deletion.or(cleanup)
-                            });
                             let _ = close.reply.send(result);
                         });
                     }
@@ -2336,8 +2307,10 @@ mod test_support {
         pub(crate) fn closure_probe_for_test() -> (Self, oneshot::Receiver<()>) {
             let (tx, mut rx) = mpsc::channel(1);
             let (closed_tx, closed_rx) = oneshot::channel();
+            let (exit, closed) = watch::channel(false);
             tokio::spawn(async move {
                 while rx.recv().await.is_some() {}
+                let _ = exit.send(true);
                 let _ = closed_tx.send(());
             });
             (
@@ -2346,7 +2319,7 @@ mod test_support {
                     session_id: "test".into(),
                     capabilities: agentkit_acp::AgentCapabilities::default(),
                     serial: Arc::default(),
-                    closed: watch::channel(false).1,
+                    closed,
                 },
                 closed_rx,
             )
@@ -2529,7 +2502,6 @@ mod tests {
                         let (reply, response) = oneshot::channel();
                         tx.send(Request::Close(Close {
                             session_id: id.to_string().into(),
-                            delete: false,
                             reply,
                         }))
                         .await
@@ -2628,7 +2600,6 @@ mod tests {
                     let (reply, _response) = oneshot::channel();
                     tx.send(Request::Close(Close {
                         session_id: "wake".into(),
-                        delete: false,
                         reply,
                     }))
                     .await
@@ -3900,14 +3871,8 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
-    async fn explicit_disposal_deletes_only_advertised_sessions() {
-        for (delete, fail, fail_close, slow_delete) in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (true, true, false, false),
-            (true, false, true, false),
-            (true, false, false, true),
-        ] {
+    async fn closing_native_branch_preserves_history_and_sibling() {
+        for fail_close in [false, true] {
             let root = tempfile::tempdir().unwrap();
             let log = root.path().join("requests.jsonl");
             let mut profiles = BTreeMap::new();
@@ -3918,16 +3883,9 @@ for line in sys.stdin:
                     args: vec![
                         format!("{}/fixtures/mock-acp.py", env!("CARGO_MANIFEST_DIR")),
                         format!("--request-log={}", log.display()),
-                        if delete { "--delete" } else { "--unused" }.into(),
-                        if fail { "--fail-delete" } else { "--unused" }.into(),
+                        "--delete".into(),
                         if fail_close {
                             "--fail-first-close"
-                        } else {
-                            "--unused"
-                        }
-                        .into(),
-                        if slow_delete {
-                            "--slow-delete"
                         } else {
                             "--unused"
                         }
@@ -3972,15 +3930,7 @@ for line in sys.stdin:
                 .fork(None, None, &TurnCancellation::default())
                 .await
                 .unwrap();
-            let outcome = branch.discard().await;
-            assert_eq!(outcome.is_err(), fail_close);
-            if !fail_close {
-                let deletion = outcome.unwrap();
-                assert_eq!(deletion.is_some(), fail || slow_delete);
-                if let Some(error) = deletion {
-                    assert!(error.to_string().contains("session/delete"));
-                }
-            }
+            assert_eq!(branch.close().await.is_err(), fail_close);
             assert_eq!(
                 base.prompt(
                     "s-test".into(),
@@ -4008,23 +3958,7 @@ for line in sys.stdin:
                     .count(),
                 if fail_close { 2 } else { 1 }
             );
-            let deletions = requests
-                .iter()
-                .filter(|r| r["method"] == "session/delete")
-                .collect::<Vec<_>>();
-            assert_eq!(deletions.len(), usize::from(delete && !fail_close));
-            if delete && !fail_close {
-                assert_eq!(deletions[0]["sessionId"], "branch-1");
-                let close = requests
-                    .iter()
-                    .position(|r| r["method"] == "session/close" && r["sessionId"] == "branch-1")
-                    .unwrap();
-                let delete = requests
-                    .iter()
-                    .position(|r| r["method"] == "session/delete")
-                    .unwrap();
-                assert!(close < delete);
-            }
+            assert!(!requests.iter().any(|r| r["method"] == "session/delete"));
             assert!(
                 requests
                     .iter()
