@@ -569,8 +569,7 @@ impl Form {
     }
 
     pub(super) fn from_value(request: Value) -> Result<Self, String> {
-        let encoded = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
-        if encoded.len() > 128 * 1024 {
+        if crate::compose_output::value_json_bytes_within(&request, 128 * 1024).is_none() {
             return Err("Form exceeds 128 KiB".into());
         }
         bounded(&request)?;

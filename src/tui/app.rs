@@ -1185,22 +1185,78 @@ pub struct App {
 /// return in such a burst is a line break in the pasted text, not a send.
 const PASTE_GAP: Duration = Duration::from_millis(8);
 
-fn edit_distance(left: &str, right: &str) -> usize {
-    let mut costs = (0..=right.chars().count()).collect::<Vec<_>>();
-    for (row, a) in left.chars().enumerate() {
-        let mut previous = costs[0];
-        costs[0] = row + 1;
-        for (column, b) in right.chars().enumerate() {
-            let old = costs[column + 1];
-            costs[column + 1] = if a == b {
-                previous
-            } else {
-                1 + previous.min(costs[column]).min(old)
-            };
-            previous = old;
-        }
+fn edit_distance_slice_within<T: Eq>(a: &[T], b: &[T], limit: usize) -> Option<usize> {
+    if a.len().abs_diff(b.len()) > limit {
+        return None;
     }
-    *costs.last().unwrap_or(&0)
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let a = &a[prefix..];
+    let b = &b[prefix..];
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let a = &a[..a.len() - suffix];
+    let b = &b[..b.len() - suffix];
+    if a.is_empty() {
+        return (b.len() <= limit).then_some(b.len());
+    }
+    if b.is_empty() {
+        return (a.len() <= limit).then_some(a.len());
+    }
+    let run = |costs: &mut [usize]| -> Option<usize> {
+        for (column, cell) in costs.iter_mut().enumerate() {
+            *cell = column;
+        }
+        for (row, a_ch) in a.iter().enumerate() {
+            let mut previous = costs[0];
+            costs[0] = row + 1;
+            let mut row_min = costs[0];
+            for (column, b_ch) in b.iter().enumerate() {
+                let old = costs[column + 1];
+                let value = if a_ch == b_ch {
+                    previous
+                } else {
+                    1 + previous.min(costs[column]).min(old)
+                };
+                previous = old;
+                costs[column + 1] = value;
+                row_min = row_min.min(value);
+            }
+            if row_min > limit {
+                return None;
+            }
+        }
+        let distance = costs[b.len()];
+        (distance <= limit).then_some(distance)
+    };
+    if b.len() < 64 {
+        let mut stack = [0usize; 64];
+        run(&mut stack[..=b.len()])
+    } else {
+        let mut heap = vec![0usize; b.len() + 1];
+        run(&mut heap)
+    }
+}
+
+fn edit_distance_within(
+    left: &str,
+    left_chars: usize,
+    right: &str,
+    right_chars: usize,
+    limit: usize,
+) -> Option<usize> {
+    if left_chars.abs_diff(right_chars) > limit {
+        return None;
+    }
+    if left.is_ascii() && right.is_ascii() {
+        return edit_distance_slice_within(left.as_bytes(), right.as_bytes(), limit);
+    }
+    let left_chars = left.chars().collect::<Vec<_>>();
+    let right_chars = right.chars().collect::<Vec<_>>();
+    edit_distance_slice_within(&left_chars, &right_chars, limit)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1212,46 +1268,204 @@ struct ModelScore {
     start: usize,
 }
 
-fn model_tokens(value: &str) -> Vec<String> {
+fn split_model_tokens(value: &str) -> impl Iterator<Item = &str> {
     value
         .split(|character: char| !character.is_alphanumeric())
         .filter(|part| !part.is_empty())
-        .map(str::to_lowercase)
-        .collect()
 }
 
-fn typo_limit(term: &str) -> usize {
-    match term.chars().count() {
+fn lowercase_cow(value: &str) -> std::borrow::Cow<'_, str> {
+    if value.is_ascii() && !value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(value)
+    } else {
+        std::borrow::Cow::Owned(value.to_lowercase())
+    }
+}
+
+fn typo_limit_for_len(char_len: usize) -> usize {
+    match char_len {
         0..=3 => 0,
         4..=7 => 1,
         _ => 2,
     }
 }
 
-fn ordered_token_score(candidate: &[String], query: &[String]) -> Option<ModelScore> {
-    let mut previous = vec![None; candidate.len()];
-    for (term_index, term) in query.iter().enumerate() {
-        let mut next = vec![None; candidate.len()];
-        for (index, token) in candidate.iter().enumerate() {
-            let edit = edit_distance(token, term);
-            if !token.starts_with(term) && edit > typo_limit(term) {
+#[derive(Default)]
+struct ModelScoreScratch {
+    previous: Vec<Option<(usize, usize)>>,
+    next: Vec<Option<(usize, usize)>>,
+}
+
+struct PreparedModelQuery {
+    normalized: String,
+    tokens: Vec<(String, usize, usize)>,
+}
+
+impl PreparedModelQuery {
+    fn new(query: &str) -> Option<Self> {
+        let normalized = query.trim().to_lowercase();
+        let tokens = split_model_tokens(&normalized)
+            .map(|token| {
+                let char_len = token.chars().count();
+                (token.to_owned(), char_len, typo_limit_for_len(char_len))
+            })
+            .collect::<Vec<_>>();
+        (!tokens.is_empty()).then_some(Self { normalized, tokens })
+    }
+
+    fn score(
+        &self,
+        name: &str,
+        qualifier: &str,
+        scratch: &mut ModelScoreScratch,
+    ) -> Option<ModelScore> {
+        let model = lowercase_cow(name);
+        let basename = model.rsplit('/').next().unwrap_or(model.as_ref());
+
+        if self.normalized == model.as_ref() || self.normalized == basename {
+            return Some(ModelScore {
+                tier: 0,
+                distance: 0,
+                unmatched: 0,
+                gaps: 0,
+                start: 0,
+            });
+        }
+
+        if basename.len() != model.len()
+            && split_model_tokens(basename)
+                .eq(self.tokens.iter().map(|(token, _, _)| token.as_str()))
+        {
+            return Some(ModelScore {
+                tier: 1,
+                distance: 0,
+                unmatched: 0,
+                gaps: 0,
+                start: 0,
+            });
+        }
+
+        let candidate_tokens = split_model_tokens(model.as_ref())
+            .map(|token| {
+                let char_len = if token.is_ascii() {
+                    token.len()
+                } else {
+                    token.chars().count()
+                };
+                (token, char_len)
+            })
+            .collect::<Vec<_>>();
+        if candidate_tokens.len() == self.tokens.len()
+            && candidate_tokens
+                .iter()
+                .zip(&self.tokens)
+                .all(|((cand, _), (term, _, _))| *cand == term.as_str())
+        {
+            return Some(ModelScore {
+                tier: 1,
+                distance: 0,
+                unmatched: 0,
+                gaps: 0,
+                start: 0,
+            });
+        }
+        if let Some(start) = candidate_tokens
+            .windows(self.tokens.len())
+            .position(|tokens| {
+                tokens
+                    .iter()
+                    .zip(&self.tokens)
+                    .all(|((cand, _), (term, _, _))| *cand == term.as_str())
+            })
+        {
+            return Some(ModelScore {
+                tier: 2,
+                distance: 0,
+                unmatched: candidate_tokens.len() - self.tokens.len(),
+                gaps: 0,
+                start,
+            });
+        }
+        if let Some(score) = ordered_token_score(&candidate_tokens, &self.tokens, scratch) {
+            return Some(score);
+        }
+
+        if qualifier.is_empty() {
+            return None;
+        }
+        let qualifier_lower = lowercase_cow(qualifier);
+        let mut all_tokens = split_model_tokens(qualifier_lower.as_ref())
+            .map(|token| {
+                let char_len = if token.is_ascii() {
+                    token.len()
+                } else {
+                    token.chars().count()
+                };
+                (token, char_len)
+            })
+            .collect::<Vec<_>>();
+        if all_tokens.is_empty() {
+            return None;
+        }
+        all_tokens.extend(candidate_tokens);
+        ordered_token_score(&all_tokens, &self.tokens, scratch)
+            .map(|score| ModelScore { tier: 4, ..score })
+    }
+}
+
+fn ordered_token_score(
+    candidate: &[(&str, usize)],
+    query: &[(String, usize, usize)],
+    scratch: &mut ModelScoreScratch,
+) -> Option<ModelScore> {
+    if candidate.len() < query.len() {
+        return None;
+    }
+    scratch.previous.clear();
+    scratch.previous.resize(candidate.len(), None);
+    scratch.next.clear();
+    scratch.next.resize(candidate.len(), None);
+    for (term_index, (term, term_chars, limit)) in query.iter().enumerate() {
+        scratch.next.fill(None);
+        let mut any_hit = false;
+        for (index, &(token, token_chars)) in candidate.iter().enumerate() {
+            if index < term_index {
                 continue;
             }
-            next[index] = if term_index == 0 {
+            let edit = if token.starts_with(term.as_str()) {
+                token_chars - *term_chars
+            } else if *limit == 0 {
+                continue;
+            } else {
+                let Some(edit) =
+                    edit_distance_within(token, token_chars, term, *term_chars, *limit)
+                else {
+                    continue;
+                };
+                edit
+            };
+            scratch.next[index] = if term_index == 0 {
                 Some((edit, index))
             } else {
-                previous[..index]
+                scratch.previous[..index]
                     .iter()
                     .flatten()
                     .map(|(distance, start)| (distance + edit, *start))
                     .min_by_key(|(distance, start)| (*distance, Reverse(*start)))
             };
+            if scratch.next[index].is_some() {
+                any_hit = true;
+            }
         }
-        previous = next;
+        if !any_hit {
+            return None;
+        }
+        std::mem::swap(&mut scratch.previous, &mut scratch.next);
     }
 
-    previous
-        .into_iter()
+    scratch
+        .previous
+        .iter()
         .enumerate()
         .filter_map(|(end, state)| {
             state.map(|(distance, start)| ModelScore {
@@ -1269,66 +1483,21 @@ fn rank_by_name<T>(items: Vec<T>, query: &str, name: impl Fn(&T) -> &str) -> Vec
     if query.trim().is_empty() {
         return items;
     }
+    let Some(prepared) = PreparedModelQuery::new(query) else {
+        return Vec::new();
+    };
+    let mut scratch = ModelScoreScratch::default();
     let mut ranked = items
         .into_iter()
         .enumerate()
         .filter_map(|(index, item)| {
-            model_score(name(&item), "", query).map(|score| (score, index, item))
+            prepared
+                .score(name(&item), "", &mut scratch)
+                .map(|score| (score, index, item))
         })
         .collect::<Vec<_>>();
     ranked.sort_by_key(|(score, index, _)| (*score, *index));
     ranked.into_iter().map(|(_, _, item)| item).collect()
-}
-
-fn model_score(name: &str, qualifier: &str, query: &str) -> Option<ModelScore> {
-    let query = query.trim().to_lowercase();
-    let model = name.to_lowercase();
-    let basename = model.rsplit('/').next().unwrap_or(&model);
-    let query_tokens = model_tokens(&query);
-    if query_tokens.is_empty() {
-        return None;
-    }
-
-    if query == model || query == basename {
-        return Some(ModelScore {
-            tier: 0,
-            distance: 0,
-            unmatched: 0,
-            gaps: 0,
-            start: 0,
-        });
-    }
-
-    let basename_tokens = model_tokens(basename);
-    let candidate_tokens = model_tokens(&model);
-    if basename_tokens == query_tokens || candidate_tokens == query_tokens {
-        return Some(ModelScore {
-            tier: 1,
-            distance: 0,
-            unmatched: 0,
-            gaps: 0,
-            start: 0,
-        });
-    }
-    if let Some(start) = candidate_tokens
-        .windows(query_tokens.len())
-        .position(|tokens| tokens == query_tokens)
-    {
-        return Some(ModelScore {
-            tier: 2,
-            distance: 0,
-            unmatched: candidate_tokens.len() - query_tokens.len(),
-            gaps: 0,
-            start,
-        });
-    }
-    if let Some(score) = ordered_token_score(&candidate_tokens, &query_tokens) {
-        return Some(score);
-    }
-
-    let mut all_tokens = model_tokens(qualifier);
-    all_tokens.extend(candidate_tokens);
-    ordered_token_score(&all_tokens, &query_tokens).map(|score| ModelScore { tier: 4, ..score })
 }
 
 fn agent_status_rank(status: SubagentStatus) -> u8 {
@@ -4081,11 +4250,14 @@ impl App {
     }
 
     fn closest_model(&self, query: &str) -> Option<ModelChoice> {
+        let prepared = PreparedModelQuery::new(query)?;
+        let mut scratch = ModelScoreScratch::default();
         self.model_choices
             .iter()
             .enumerate()
             .filter_map(|(index, choice)| {
-                model_score(&choice.model, &choice.provider, query)
+                prepared
+                    .score(&choice.model, &choice.provider, &mut scratch)
                     .map(|score| (score, index, choice))
             })
             .min_by_key(|(score, index, _)| (*score, *index))
@@ -13566,6 +13738,61 @@ mod tests {
             });
             assert_eq!(call(&app, "big").output, ["short"]);
             assert_eq!(call(&app, "big").output_line_count(), 1);
+        }
+
+        #[test]
+        fn edit_distance_within_matches_reference_and_model_tiers() {
+            fn reference_edit(left: &str, right: &str) -> usize {
+                let mut costs = (0..=right.chars().count()).collect::<Vec<_>>();
+                for (row, a) in left.chars().enumerate() {
+                    let mut previous = costs[0];
+                    costs[0] = row + 1;
+                    for (column, b) in right.chars().enumerate() {
+                        let old = costs[column + 1];
+                        costs[column + 1] = if a == b {
+                            previous
+                        } else {
+                            1 + previous.min(costs[column]).min(old)
+                        };
+                        previous = old;
+                    }
+                }
+                *costs.last().unwrap_or(&0)
+            }
+
+            let long_a = format!("{}alpha{}", "x".repeat(40), "y".repeat(40));
+            let long_b = format!("{}alhpa{}", "x".repeat(40), "y".repeat(40));
+            for (left, right) in [
+                ("sonnet", "sonet"),
+                ("claude", "claud"),
+                ("gemini", "gemni"),
+                ("café", "cafe"),
+                ("gpt", "gpx"),
+                (long_a.as_str(), long_b.as_str()),
+            ] {
+                let expected = reference_edit(left, right);
+                let l_chars = left.chars().count();
+                let r_chars = right.chars().count();
+                for limit in 0..=2 {
+                    assert_eq!(
+                        super::super::edit_distance_within(left, l_chars, right, r_chars, limit),
+                        (expected <= limit).then_some(expected),
+                        "left={left} right={right} limit={limit}"
+                    );
+                }
+            }
+
+            let prepared = super::super::PreparedModelQuery::new("openrouter gemni flsh").unwrap();
+            let mut scratch = super::super::ModelScoreScratch::default();
+            let tier4 = prepared
+                .score("google/gemini-2-5-flash", "openrouter", &mut scratch)
+                .unwrap();
+            assert_eq!(tier4.tier, 4);
+            assert!(
+                prepared
+                    .score("google/gemini-2-5-flash", "", &mut scratch)
+                    .is_none()
+            );
         }
     }
 }
