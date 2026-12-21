@@ -79,6 +79,7 @@ async fn assert_stream_budget_case(configured: u64, cli: Option<u64>, succeeds: 
         .env_clear()
         .env("HOME", home.path())
         .env("PATH", "/usr/bin:/bin")
+        .env("TOKIO_WORKER_THREADS", "2")
         .env("OPENROUTER_API_KEY", "local-test-key")
         .env("OPENROUTER_BASE_URL", url)
         .args([
@@ -136,7 +137,15 @@ async fn startup_resolves_effective_stream_budget_and_cli_precedence() {
     ] {
         set.spawn(assert_stream_budget_case(configured, cli, succeeds));
     }
+    let mut first_error = None;
     while let Some(outcome) = set.join_next().await {
-        outcome.unwrap();
+        if let Err(error) = outcome
+            && first_error.is_none()
+        {
+            first_error = Some(error);
+        }
+    }
+    if let Some(error) = first_error {
+        std::panic::resume_unwind(error.into_panic());
     }
 }

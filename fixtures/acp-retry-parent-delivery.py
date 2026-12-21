@@ -66,6 +66,7 @@ def run(version, background, notice_support=True):
         server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Provider)
         threading.Thread(target=server.serve_forever, daemon=True).start()
         environment = {"HOME": directory, "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                       "TOKIO_WORKER_THREADS": "2",
                        "OPENROUTER_API_KEY": "local-only",
                        "OPENROUTER_BASE_URL": f"http://127.0.0.1:{server.server_port}"}
         # A file, rather than an unread stderr pipe, cannot block the child.

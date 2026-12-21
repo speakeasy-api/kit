@@ -224,7 +224,7 @@ fn terminal_input_lifecycle() {
         child_case(&case);
         return;
     }
-    let cases = [
+    for case in [
         "idle",
         "startup_no_cursor",
         "saturated",
@@ -237,16 +237,9 @@ fn terminal_input_lifecycle() {
         "worker_unwind",
         "setup_failure",
         "hangup",
-    ];
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = cases
-            .into_iter()
-            .map(|case| scope.spawn(move || run_pty(case)))
-            .collect();
-        for handle in handles {
-            handle.join().unwrap();
-        }
-    });
+    ] {
+        run_pty(case);
+    }
 }
 
 fn run_pty(case: &str) {

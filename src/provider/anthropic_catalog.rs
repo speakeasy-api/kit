@@ -195,10 +195,13 @@ mod tests {
                     "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nLocation: http://127.0.0.1:1/leak\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
-                if stream.write_all(header.as_bytes()).await.is_ok() {
-                    // An over-limit client may close before reading the body.
-                    let _ = stream.write_all(body.as_bytes()).await;
-                }
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    if stream.write_all(header.as_bytes()).await.is_ok() {
+                        // An over-limit client may close before reading the body.
+                        let _ = stream.write_all(body.as_bytes()).await;
+                    }
+                })
+                .await;
                 requests.push(String::from_utf8(request).unwrap());
             }
             requests
