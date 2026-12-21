@@ -2368,7 +2368,7 @@ impl App {
         if let Some(notice) = notice {
             self.note(notice);
         }
-        let background = self.background_calls().len();
+        let background = self.background_call_count();
         let since_prompt = if self.prompt_seen {
             observed_duration(self.prompt_started, at)
         } else {
@@ -2381,7 +2381,7 @@ impl App {
     }
 
     /// Top-level calls that detached from their turn and are still running.
-    pub fn background_calls(&self) -> Vec<&ToolCall> {
+    pub fn background_calls_iter(&self) -> impl Iterator<Item = &ToolCall> {
         // The ordered dynamic index includes every running call, including
         // detached calls; preserve transcript order without scanning history.
         self.transcript_dynamic
@@ -2394,7 +2394,15 @@ impl App {
                 }
                 _ => None,
             })
-            .collect()
+    }
+
+    pub fn background_call_count(&self) -> usize {
+        self.background_calls_iter().count()
+    }
+
+    #[cfg(test)]
+    pub fn background_calls(&self) -> Vec<&ToolCall> {
+        self.background_calls_iter().collect()
     }
 
     /// The session's name: its catalog title when known, else its first prompt.
@@ -2506,7 +2514,7 @@ impl App {
         }
         if self.phase != Phase::Idle {
             self.push_block(Block::TurnDuration {
-                background: self.background_calls().len(),
+                background: self.background_call_count(),
                 since_prompt: None,
             });
         }
