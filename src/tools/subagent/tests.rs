@@ -2200,7 +2200,46 @@ async fn unsupported_prompt_content_preserves_continuation_handle() {
 }
 
 #[tokio::test]
-async fn delete_failure_releases_closed_branch_capacity() {
+async fn dropped_close_keeps_branch_capacity_until_failed_close_is_cleaned_up() {
+    let scenario = MockAcpScenario::new(ScenarioOptions {
+        gate_close: true,
+        fail_close_session: Some("branch-1"),
+        ..Default::default()
+    });
+    let source = scenario.create("source").await;
+    let branch = scenario
+        .spawn_fork(source.clone(), "branch")
+        .await
+        .unwrap()
+        .unwrap();
+    let manager = scenario.manager.clone();
+    let close = tokio::spawn(async move {
+        manager
+            .close(&branch.id, &TurnCancellation::default())
+            .await
+    });
+    scenario
+        .wait_for(|request| {
+            matches!(request, LoggedRequest::Close { session_id } if session_id == "branch-1")
+        })
+        .await;
+    close.abort();
+    assert!(close.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        scenario.manager.capacity.available_permits(),
+        MAX_LIVE_SUBAGENTS - 2
+    );
+    MockAcpScenario::release(&scenario.close_release);
+    scenario
+        .manager
+        .close(&source.id, &TurnCancellation::default())
+        .await
+        .unwrap();
+    wait_for_available_permits(&scenario.manager, MAX_LIVE_SUBAGENTS).await;
+}
+
+#[tokio::test]
+async fn close_preserves_history_and_releases_branch_capacity() {
     let scenario = MockAcpScenario::new(ScenarioOptions {
         fail_delete: true,
         ..Default::default()
@@ -2211,12 +2250,11 @@ async fn delete_failure_releases_closed_branch_capacity() {
         .await
         .unwrap()
         .unwrap();
-    let error = scenario
+    scenario
         .manager
         .close(&branch.id, &TurnCancellation::default())
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("delete failed"));
+        .unwrap();
     wait_for_available_permits(&scenario.manager, MAX_LIVE_SUBAGENTS - 1).await;
     let replacement = scenario
         .spawn_fork(source, "replacement")
@@ -2225,6 +2263,11 @@ async fn delete_failure_releases_closed_branch_capacity() {
         .unwrap();
     assert_ne!(replacement.id, branch.id);
     assert!(scenario.manager.lookup(&branch).is_err());
+    assert!(
+        !std::fs::read_to_string(&scenario.requests)
+            .unwrap()
+            .contains("session/delete")
+    );
 }
 
 #[tokio::test]

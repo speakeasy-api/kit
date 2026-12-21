@@ -1,46 +1,6 @@
 //! Nested under `tests` so the real ACP fixture helpers remain private.
 use super::*;
 
-#[tokio::test]
-async fn dropped_detached_close_retains_capacity_until_deletion_finishes() {
-    let mut scenario = RecoveryScenario::new(&["--delete"]);
-    let prior = scenario.completed().await;
-    let release = scenario.root.path().join("close-release");
-    scenario
-        .args
-        .push(fixture_path_arg("--close-release", &release));
-    let manager = scenario.manager(scenario.open(true));
-    let closing = manager.clone();
-    let task =
-        tokio::spawn(async move { closing.close(&prior.id, &TurnCancellation::default()).await });
-    wait_for_logged(&scenario.requests, |request| {
-        matches!(request, LoggedRequest::Close { .. })
-    })
-    .await;
-    task.abort();
-    assert!(task.await.unwrap_err().is_cancelled());
-    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS - 1);
-    assert!(
-        manager
-            .list(&TurnCancellation::default())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    std::fs::write(release, "continue").unwrap();
-    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
-    assert_eq!(scenario.requests("session/delete").len(), 1);
-    drop(manager);
-    let manager = scenario.manager(scenario.open(true));
-    assert!(
-        manager
-            .list(&TurnCancellation::default())
-            .await
-            .unwrap()
-            .is_empty()
-    );
-}
-
 struct RecoveryScenario {
     root: tempfile::TempDir,
     storage: tempfile::TempDir,
@@ -101,7 +61,7 @@ impl RecoveryScenario {
             .await
             .unwrap();
         assert_eq!(value.output, json!("first turn"));
-        // Dropping the manager is shutdown, not explicit history deletion.
+        // Dropping the manager is shutdown, not explicit close.
         drop(manager);
         value
     }
@@ -205,7 +165,7 @@ async fn competing_prompts_only_advance_a_recovered_handle_once() {
 }
 
 #[tokio::test]
-async fn explicit_close_of_detached_child_persists_closed_and_deletes_history() {
+async fn explicit_close_of_detached_child_persists_closed_without_reconnecting() {
     let scenario = RecoveryScenario::new(&["--delete"]);
     let prior = scenario.completed().await;
     let manager = scenario.manager(scenario.open(true));
@@ -220,11 +180,9 @@ async fn explicit_close_of_detached_child_persists_closed_and_deletes_history() 
             .unwrap()
             .is_empty()
     );
-    for method in ["session/resume", "session/delete"] {
-        let requests = scenario.requests(method);
-        assert_eq!(requests.len(), 1, "{method}");
-        assert_eq!(requests[0]["sessionId"], "base");
-    }
+    assert!(scenario.requests("session/resume").is_empty());
+    assert!(scenario.requests("session/delete").is_empty());
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
     drop(manager);
     let opened = scenario.open(true);
     assert_eq!(
@@ -240,7 +198,7 @@ async fn explicit_close_of_detached_child_persists_closed_and_deletes_history() 
             .is_empty()
     );
     assert!(reprompt(&manager, prior, "cannot resurrect").await.is_err());
-    assert_eq!(scenario.requests("session/resume").len(), 1);
+    assert!(scenario.requests("session/resume").is_empty());
 }
 
 #[tokio::test]
