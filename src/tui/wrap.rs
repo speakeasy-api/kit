@@ -21,30 +21,28 @@ pub struct LinkedSpan {
 }
 
 #[derive(Clone, Debug)]
+enum LineSpans {
+    Plain(Vec<Span<'static>>),
+    Linked(Vec<LinkedSpan>),
+}
+
+#[derive(Clone, Debug)]
 pub struct LinkedLine {
-    pub spans: Vec<LinkedSpan>,
+    spans: LineSpans,
     leading_gutter: Option<bool>,
 }
 
 impl LinkedLine {
     pub fn new(spans: Vec<LinkedSpan>) -> Self {
         Self {
-            spans,
+            spans: LineSpans::Linked(spans),
             leading_gutter: Some(false),
         }
     }
 
     pub fn plain(line: Line<'static>) -> Self {
         Self {
-            spans: line
-                .spans
-                .into_iter()
-                .map(|span| LinkedSpan {
-                    span,
-                    url: None,
-                    image_end: false,
-                })
-                .collect(),
+            spans: LineSpans::Plain(line.spans),
             leading_gutter: None,
         }
     }
@@ -52,6 +50,70 @@ impl LinkedLine {
     pub fn with_leading_gutter(mut self) -> Self {
         self.leading_gutter = Some(true);
         self
+    }
+
+    pub(super) fn has_image_end(&self) -> bool {
+        match &self.spans {
+            LineSpans::Plain(_) => false,
+            LineSpans::Linked(spans) => spans.iter().any(|span| span.image_end),
+        }
+    }
+
+    pub(super) fn linked_spans_cloned(&self) -> Vec<LinkedSpan> {
+        match &self.spans {
+            LineSpans::Plain(spans) => spans
+                .iter()
+                .map(|span| LinkedSpan {
+                    span: span.clone(),
+                    url: None,
+                    image_end: false,
+                })
+                .collect(),
+            LineSpans::Linked(spans) => spans.clone(),
+        }
+    }
+
+    pub(super) fn with_linked_spans(&self, spans: Vec<LinkedSpan>) -> Self {
+        Self {
+            spans: LineSpans::Linked(spans),
+            leading_gutter: self.leading_gutter,
+        }
+    }
+
+    pub(super) fn extend_linked(&mut self, extra: impl IntoIterator<Item = LinkedSpan>) {
+        match &mut self.spans {
+            LineSpans::Linked(spans) => spans.extend(extra),
+            LineSpans::Plain(plain) => {
+                let mut linked: Vec<LinkedSpan> = plain
+                    .drain(..)
+                    .map(|span| LinkedSpan {
+                        span,
+                        url: None,
+                        image_end: false,
+                    })
+                    .collect();
+                linked.extend(extra);
+                self.spans = LineSpans::Linked(linked);
+            }
+        }
+    }
+
+    pub(super) fn heap_bytes(&self) -> usize {
+        match &self.spans {
+            LineSpans::Plain(spans) => {
+                spans.capacity() * std::mem::size_of::<Span<'static>>()
+                    + spans.iter().map(|span| span.content.len()).sum::<usize>()
+            }
+            LineSpans::Linked(spans) => {
+                spans.capacity() * std::mem::size_of::<LinkedSpan>()
+                    + spans
+                        .iter()
+                        .map(|span| {
+                            span.span.content.len() + span.url.as_ref().map_or(0, String::capacity)
+                        })
+                        .sum::<usize>()
+            }
+        }
     }
 
     /// Continue a split logical line without mistaking its first prose span for
@@ -70,35 +132,49 @@ impl LinkedLine {
             spans.insert(
                 0,
                 LinkedSpan {
-                    span: Span::raw(
-                        " ".repeat(hanging_indent_linked(&self.spans, self.leading_gutter)),
-                    ),
+                    span: Span::raw(spaces(hanging_indent_line(self))),
                     url: None,
                     image_end: false,
                 },
             );
         }
         Self {
-            spans,
+            spans: LineSpans::Linked(spans),
             leading_gutter: self.leading_gutter,
         }
     }
 
     #[cfg(test)]
     pub fn line(&self) -> Line<'static> {
-        Line::from(
-            self.spans
-                .iter()
-                .map(|span| span.span.clone())
-                .collect::<Vec<_>>(),
-        )
+        match &self.spans {
+            LineSpans::Plain(spans) => Line::from(spans.clone()),
+            LineSpans::Linked(spans) => Line::from(
+                spans
+                    .iter()
+                    .map(|span| span.span.clone())
+                    .collect::<Vec<_>>(),
+            ),
+        }
     }
 
     fn width(&self) -> usize {
-        self.spans
-            .iter()
-            .map(|span| display_width(span.span.content.as_ref()))
-            .sum()
+        match &self.spans {
+            LineSpans::Plain(spans) => spans
+                .iter()
+                .map(|span| display_width(span.content.as_ref()))
+                .sum(),
+            LineSpans::Linked(spans) => spans
+                .iter()
+                .map(|span| display_width(span.span.content.as_ref()))
+                .sum(),
+        }
+    }
+
+    fn has_links(&self) -> bool {
+        match &self.spans {
+            LineSpans::Plain(_) => false,
+            LineSpans::Linked(spans) => spans.iter().any(|span| span.url.is_some()),
+        }
     }
 }
 
@@ -204,7 +280,7 @@ pub fn wrap_linked_tagged_owned_measured<T: Clone>(
             prefix_max_line_width = prefix_max_line_width.max(line_width);
         }
         if line_width <= width {
-            let (line, hits) = linked_flush(line.spans);
+            let (line, hits) = flush_owned_line(line);
             wrapped.push((line, tag, RowLinks::from_vec(hits), String::new()));
             continue;
         }
@@ -247,7 +323,7 @@ pub fn wrap_linked_tagged_measured<T: Clone>(
             prefix_max_line_width = prefix_max_line_width.max(line_width);
         }
         if line_width <= width {
-            let (line, hits) = linked_flush_ref(&line.spans);
+            let (line, hits) = flush_ref_line(line);
             wrapped.push((line, tag.clone(), RowLinks::from_vec(hits), String::new()));
             continue;
         }
@@ -262,8 +338,10 @@ struct WrapState<F> {
     width: usize,
     indent: usize,
     preserve_gutter: bool,
+    has_links: bool,
     emitted_rows: usize,
-    spans: Vec<LinkedSpan>,
+    spans: Vec<Span<'static>>,
+    urls: Vec<Option<String>>,
     separator: String,
     used: usize,
     emit: F,
@@ -272,30 +350,33 @@ struct WrapState<F> {
 impl<F: FnMut(Line<'static>, Vec<LinkHit>, String)> WrapState<F> {
     fn emit_row(&mut self) {
         let before = std::mem::take(&mut self.separator);
-        let trailing = trim_linked_and_emit(
+        let trailing = trim_and_emit(
             &mut self.emitted_rows,
             &mut self.spans,
+            &mut self.urls,
+            self.has_links,
             before,
             self.preserve_gutter,
             &mut self.emit,
         );
-        self.separator.push_str(&trailing);
+        self.separator = trailing;
     }
 
     fn push_indent(&mut self) {
         if self.indent > 0 {
-            self.spans.push(LinkedSpan {
-                span: Span::raw(spaces(self.indent)),
-                url: None,
-                image_end: false,
-            });
+            self.spans.push(Span::raw(spaces(self.indent)));
+            if self.has_links {
+                self.urls.push(None);
+            }
             self.used = self.indent;
         }
     }
 
     fn push_chunk(&mut self, chunk: &str, style: Style, url: Option<&str>, is_gutter: bool) {
-        push_linked_chunk(
+        push_span_chunk(
             &mut self.spans,
+            &mut self.urls,
+            self.has_links,
             chunk,
             style,
             url,
@@ -342,8 +423,10 @@ impl<F: FnMut(Line<'static>, Vec<LinkHit>, String)> WrapState<F> {
             {
                 if !run.is_empty() {
                     let piece = std::mem::take(&mut run);
-                    push_linked_owned(
+                    push_span_owned(
                         &mut self.spans,
+                        &mut self.urls,
+                        self.has_links,
                         piece,
                         style,
                         url,
@@ -359,8 +442,10 @@ impl<F: FnMut(Line<'static>, Vec<LinkHit>, String)> WrapState<F> {
             run.push_str(grapheme);
         }
         if !run.is_empty() {
-            push_linked_owned(
+            push_span_owned(
                 &mut self.spans,
+                &mut self.urls,
+                self.has_links,
                 run,
                 style,
                 url,
@@ -443,9 +528,11 @@ impl<F: FnMut(Line<'static>, Vec<LinkHit>, String)> WrapState<F> {
     fn finish(mut self) {
         if !self.spans.is_empty() {
             let separator = std::mem::take(&mut self.separator);
-            trim_linked_and_emit(
+            trim_and_emit(
                 &mut self.emitted_rows,
                 &mut self.spans,
+                &mut self.urls,
+                self.has_links,
                 separator,
                 self.preserve_gutter,
                 &mut self.emit,
@@ -463,38 +550,56 @@ fn wrap_linked_line_with_width(
     mut emit: impl FnMut(Line<'static>, Vec<LinkHit>, String),
 ) {
     if line_width <= width {
-        let (row, hits) = linked_flush_ref(&line.spans);
+        let (row, hits) = flush_ref_line(line);
         emit(row, hits, String::new());
         return;
     }
-    let indent = hanging_indent_linked(&line.spans, line.leading_gutter).min(width / 2);
+    let indent = hanging_indent_line(line).min(width / 2);
     let preserve_gutter = line.leading_gutter == Some(true);
+    let has_links = line.has_links();
     let mut state = WrapState {
         width,
         indent,
         preserve_gutter,
+        has_links,
         emitted_rows: 0,
         spans: Vec::new(),
+        urls: Vec::new(),
         separator: String::new(),
         used: 0,
         emit,
     };
 
-    for (index, linked) in line.spans.iter().enumerate() {
-        let style = linked.span.style;
-        let url = linked.url.as_deref();
-        let text = linked.span.content.as_ref();
+    let mut feed = |index: usize, style: Style, url: Option<&str>, text: &str| {
         if index == 0 && preserve_gutter {
             state.process_chunk(text, text.trim().is_empty(), style, url, true);
-            continue;
+            return;
         }
         if text.bytes().all(is_printable_ascii) {
             state.process_ascii_span(text, style, url);
-            continue;
+            return;
         }
         for_each_str_chunk(text, |chunk, blank| {
             state.process_chunk(chunk, blank, style, url, false);
         });
+    };
+
+    match &line.spans {
+        LineSpans::Plain(spans) => {
+            for (index, span) in spans.iter().enumerate() {
+                feed(index, span.style, None, span.content.as_ref());
+            }
+        }
+        LineSpans::Linked(spans) => {
+            for (index, linked) in spans.iter().enumerate() {
+                feed(
+                    index,
+                    linked.span.style,
+                    linked.url.as_deref(),
+                    linked.span.content.as_ref(),
+                );
+            }
+        }
     }
     state.finish();
 }
@@ -526,8 +631,11 @@ fn display_width(text: &str) -> usize {
     }
 }
 
-fn push_linked_chunk(
-    spans: &mut Vec<LinkedSpan>,
+#[allow(clippy::too_many_arguments)]
+fn push_span_chunk(
+    spans: &mut Vec<Span<'static>>,
+    urls: &mut Vec<Option<String>>,
+    has_links: bool,
     chunk: &str,
     style: Style,
     url: Option<&str>,
@@ -537,23 +645,24 @@ fn push_linked_chunk(
     let block_coalesce = is_gutter || (keep_first_gutter && spans.len() == 1);
     if !block_coalesce
         && let Some(last) = spans.last_mut()
-        && last.span.style == style
-        && last.url.as_deref() == url
-        && !last.image_end
-        && can_coalesce_boundary(last.span.content.as_ref(), chunk)
+        && last.style == style
+        && (!has_links || urls.last().and_then(Option::as_deref) == url)
+        && can_coalesce_boundary(last.content.as_ref(), chunk)
     {
-        last.span.content.to_mut().push_str(chunk);
+        last.content.to_mut().push_str(chunk);
     } else {
-        spans.push(LinkedSpan {
-            span: Span::styled(chunk.to_owned(), style),
-            url: url.map(str::to_owned),
-            image_end: false,
-        });
+        spans.push(Span::styled(chunk.to_owned(), style));
+        if has_links {
+            urls.push(url.map(str::to_owned));
+        }
     }
 }
 
-fn push_linked_owned(
-    spans: &mut Vec<LinkedSpan>,
+#[allow(clippy::too_many_arguments)]
+fn push_span_owned(
+    spans: &mut Vec<Span<'static>>,
+    urls: &mut Vec<Option<String>>,
+    has_links: bool,
     chunk: String,
     style: Style,
     url: Option<&str>,
@@ -563,49 +672,85 @@ fn push_linked_owned(
     let block_coalesce = is_gutter || (keep_first_gutter && spans.len() == 1);
     if !block_coalesce
         && let Some(last) = spans.last_mut()
-        && last.span.style == style
-        && last.url.as_deref() == url
-        && !last.image_end
-        && can_coalesce_boundary(last.span.content.as_ref(), &chunk)
+        && last.style == style
+        && (!has_links || urls.last().and_then(Option::as_deref) == url)
+        && can_coalesce_boundary(last.content.as_ref(), &chunk)
     {
-        last.span.content.to_mut().push_str(&chunk);
+        last.content.to_mut().push_str(&chunk);
     } else {
-        spans.push(LinkedSpan {
-            span: Span::styled(chunk, style),
-            url: url.map(str::to_owned),
-            image_end: false,
-        });
+        spans.push(Span::styled(chunk, style));
+        if has_links {
+            urls.push(url.map(str::to_owned));
+        }
     }
 }
 
-fn trim_linked_and_emit(
+fn trim_and_emit(
     emitted_rows: &mut usize,
-    spans: &mut Vec<LinkedSpan>,
+    spans: &mut Vec<Span<'static>>,
+    urls: &mut Vec<Option<String>>,
+    has_links: bool,
     separator: String,
     preserve_gutter: bool,
     emit: &mut impl FnMut(Line<'static>, Vec<LinkHit>, String),
 ) -> String {
     let mut extra_trailing = Vec::new();
-    while let Some(span) = spans.pop_if(|span| span.span.content.trim().is_empty()) {
-        extra_trailing.push(span.span.content.into_owned());
+    while let Some(span) = spans.pop_if(|span| span.content.trim().is_empty()) {
+        if has_links {
+            urls.pop();
+        }
+        extra_trailing.push(span.content.into_owned());
     }
     let mut trailing = String::new();
     let protect_gutter = preserve_gutter && *emitted_rows == 0 && spans.len() == 1;
     if !protect_gutter && let Some(last) = spans.last_mut() {
-        let trimmed_len = last.span.content.trim_end().len();
-        if trimmed_len < last.span.content.len() {
-            trailing.push_str(&last.span.content[trimmed_len..]);
-            last.span.content.to_mut().truncate(trimmed_len);
+        let trimmed_len = last.content.trim_end().len();
+        if trimmed_len < last.content.len() {
+            trailing.push_str(&last.content[trimmed_len..]);
+            last.content.to_mut().truncate(trimmed_len);
         }
     }
     for piece in extra_trailing.into_iter().rev() {
         trailing.push_str(&piece);
     }
-    let hits = linked_hits(spans);
-    let row = Line::from(spans.drain(..).map(|span| span.span).collect::<Vec<_>>());
+    let hits = if has_links {
+        let hits = span_url_hits(spans, urls);
+        urls.clear();
+        hits
+    } else {
+        Vec::new()
+    };
+    let row = Line::from(std::mem::take(spans));
     *emitted_rows += 1;
     emit(row, hits, separator);
     trailing
+}
+
+fn span_url_hits(spans: &[Span<'static>], urls: &[Option<String>]) -> Vec<LinkHit> {
+    if !urls.iter().any(Option::is_some) {
+        return Vec::new();
+    }
+    let mut hits: Vec<LinkHit> = Vec::new();
+    let mut column = 0;
+    for (span, url) in spans.iter().zip(urls) {
+        let span_width = display_width(span.content.as_ref());
+        if let Some(url) = url {
+            if let Some(hit) = hits.last_mut()
+                && hit.end == column
+                && hit.url == *url
+            {
+                hit.end += span_width;
+            } else {
+                hits.push(LinkHit {
+                    start: column,
+                    end: column + span_width,
+                    url: url.clone(),
+                });
+            }
+        }
+        column += span_width;
+    }
+    hits
 }
 
 fn linked_hits(spans: &[LinkedSpan]) -> Vec<LinkHit> {
@@ -635,21 +780,31 @@ fn linked_hits(spans: &[LinkedSpan]) -> Vec<LinkHit> {
     hits
 }
 
-fn linked_flush(spans: Vec<LinkedSpan>) -> (Line<'static>, Vec<LinkHit>) {
-    let hits = linked_hits(&spans);
-    let line = Line::from(spans.into_iter().map(|span| span.span).collect::<Vec<_>>());
-    (line, hits)
+fn flush_owned_line(line: LinkedLine) -> (Line<'static>, Vec<LinkHit>) {
+    match line.spans {
+        LineSpans::Plain(spans) => (Line::from(spans), Vec::new()),
+        LineSpans::Linked(spans) => {
+            let hits = linked_hits(&spans);
+            let line = Line::from(spans.into_iter().map(|span| span.span).collect::<Vec<_>>());
+            (line, hits)
+        }
+    }
 }
 
-fn linked_flush_ref(spans: &[LinkedSpan]) -> (Line<'static>, Vec<LinkHit>) {
-    let hits = linked_hits(spans);
-    let line = Line::from(
-        spans
-            .iter()
-            .map(|span| span.span.clone())
-            .collect::<Vec<_>>(),
-    );
-    (line, hits)
+fn flush_ref_line(line: &LinkedLine) -> (Line<'static>, Vec<LinkHit>) {
+    match &line.spans {
+        LineSpans::Plain(spans) => (Line::from(spans.clone()), Vec::new()),
+        LineSpans::Linked(spans) => {
+            let hits = linked_hits(spans);
+            let line = Line::from(
+                spans
+                    .iter()
+                    .map(|span| span.span.clone())
+                    .collect::<Vec<_>>(),
+            );
+            (line, hits)
+        }
+    }
 }
 
 fn for_each_str_chunk(text: &str, mut f: impl FnMut(&str, bool)) {
@@ -670,10 +825,9 @@ fn for_each_str_chunk(text: &str, mut f: impl FnMut(&str, bool)) {
     }
 }
 
-fn leading_whitespace_width(spans: &[LinkedSpan]) -> usize {
+fn leading_whitespace_width_iter<'a>(texts: impl Iterator<Item = &'a str>) -> usize {
     let mut width = 0;
-    for linked in spans {
-        let text = linked.span.content.as_ref();
+    for text in texts {
         let trimmed = text.trim_start();
         let ws_len = text.len() - trimmed.len();
         if ws_len > 0 {
@@ -688,25 +842,38 @@ fn leading_whitespace_width(spans: &[LinkedSpan]) -> usize {
 
 /// Continuation indent: the line's own leading whitespace, plus the width of a
 /// leading gutter span such as `› ` or `✓ ` so wrapped text stays aligned.
-fn hanging_indent_linked(spans: &[LinkedSpan], leading_gutter: Option<bool>) -> usize {
-    let leading = leading_whitespace_width(spans);
-    let gutter_span = match leading_gutter {
-        Some(true) => spans.first(),
-        Some(false) => None,
-        None => spans.first().filter(|span| {
-            span.span.content.ends_with(' ') && display_width(span.span.content.as_ref()) <= 8
-        }),
+fn hanging_indent_line(line: &LinkedLine) -> usize {
+    let (leading, first, content_indent) = match &line.spans {
+        LineSpans::Plain(spans) => (
+            leading_whitespace_width_iter(spans.iter().map(|s| s.content.as_ref())),
+            spans.first().map(|s| s.content.as_ref()),
+            spans.get(1..).map_or(0, |rest| {
+                leading_whitespace_width_iter(rest.iter().map(|s| s.content.as_ref()))
+            }),
+        ),
+        LineSpans::Linked(spans) => (
+            leading_whitespace_width_iter(spans.iter().map(|s| s.span.content.as_ref())),
+            spans.first().map(|s| s.span.content.as_ref()),
+            spans.get(1..).map_or(0, |rest| {
+                leading_whitespace_width_iter(rest.iter().map(|s| s.span.content.as_ref()))
+            }),
+        ),
     };
-    let Some(gutter_span) = gutter_span else {
+    let gutter_text = match line.leading_gutter {
+        Some(true) => first,
+        Some(false) => None,
+        None => first.filter(|text| text.ends_with(' ') && display_width(text) <= 8),
+    };
+    let Some(gutter_text) = gutter_text else {
         return leading;
     };
-    let gutter = display_width(gutter_span.span.content.as_ref());
-    let content_indent = if gutter_span.span.content.trim().is_empty() {
+    let gutter = display_width(gutter_text);
+    let extra = if gutter_text.trim().is_empty() {
         0
     } else {
-        leading_whitespace_width(&spans[1..])
+        content_indent
     };
-    leading.max(gutter + content_indent)
+    leading.max(gutter + extra)
 }
 
 #[cfg(test)]
@@ -1037,5 +1204,39 @@ mod tests {
         let cloned = populated.clone();
         assert_eq!(populated, cloned);
         assert!(std::ptr::eq(populated.as_ptr(), cloned.as_ptr()));
+    }
+
+    #[test]
+    fn plain_and_linked_lines_wrap_identically_and_plain_uses_compact_storage() {
+        use super::{LinkedSpan, wrap_linked_tagged_measured, wrap_linked_tagged_owned_measured};
+
+        let plain = LinkedLine::plain(Line::from(vec![
+            Span::raw("• "),
+            Span::raw("alpha beta gamma delta epsilon zeta"),
+        ]))
+        .with_leading_gutter();
+        let linked = LinkedLine::new(vec![
+            LinkedSpan {
+                span: Span::raw("• "),
+                url: None,
+                image_end: false,
+            },
+            LinkedSpan {
+                span: Span::raw("alpha beta gamma delta epsilon zeta"),
+                url: None,
+                image_end: false,
+            },
+        ])
+        .with_leading_gutter();
+        assert!(plain.heap_bytes() < linked.heap_bytes());
+
+        for width in [12, 20, 80] {
+            let plain_ref = wrap_linked_tagged_measured(&[(plain.clone(), 1usize)], width, 1);
+            let linked_ref = wrap_linked_tagged_measured(&[(linked.clone(), 1usize)], width, 1);
+            let plain_owned =
+                wrap_linked_tagged_owned_measured([(plain.clone(), 1usize)], width, 1);
+            assert_eq!(plain_ref, linked_ref, "ref mismatch at width {width}");
+            assert_eq!(plain_owned, linked_ref, "owned mismatch at width {width}");
+        }
     }
 }

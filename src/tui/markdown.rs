@@ -306,22 +306,20 @@ pub(super) fn render_copyable_incremental(
             continue;
         }
         let mut line = block_line(raw, trimmed);
-        if split_images && line.spans.iter().any(|span| span.image_end) {
+        if split_images && line.has_image_end() {
             // Parse the whole line first, so emphasis spanning a preview retains
             // its style. Only prose is split: tables and fences remain intact.
             let mut references = image_references(raw).into_iter();
             let mut start = offset;
             let mut pending = Vec::new();
-            for span in line.spans.clone() {
+            for span in line.linked_spans_cloned() {
                 let image_end = span.image_end;
                 pending.push(span);
                 if image_end && let Some((range, _)) = references.next() {
                     let end = offset + range.end;
                     let segment_spans = std::mem::take(&mut pending);
                     let segment = if start == offset {
-                        let mut segment = line.clone();
-                        segment.spans = segment_spans;
-                        segment
+                        line.with_linked_spans(segment_spans)
                     } else {
                         line.continuation(segment_spans)
                     };
@@ -331,7 +329,7 @@ pub(super) fn render_copyable_incremental(
             }
             if !pending.is_empty() {
                 if start == offset {
-                    line.spans = pending;
+                    line = line.with_linked_spans(pending);
                 } else {
                     line = line.continuation(pending);
                 }
@@ -678,7 +676,7 @@ fn block_line(raw: &str, trimmed: &str) -> LinkedLine {
         } else {
             plain_span(format!("{}▏ ", spaces(indent_len)), theme::faint())
         };
-        let mut spans = Vec::with_capacity(4);
+        let mut spans = Vec::with_capacity(2);
         spans.push(gutter);
         inline_into(
             &mut spans,
@@ -693,7 +691,7 @@ fn block_line(raw: &str, trimmed: &str) -> LinkedLine {
         } else {
             plain_span(format!("{}• ", spaces(indent_len)), theme::accent())
         };
-        let mut spans = Vec::with_capacity(4);
+        let mut spans = Vec::with_capacity(2);
         spans.push(gutter);
         inline_into(&mut spans, item, theme::text());
         return LinkedLine::new(spans).with_leading_gutter();
@@ -705,7 +703,7 @@ fn heading_line(indent_len: usize, heading: &str, style: Style) -> LinkedLine {
     if indent_len == 0 {
         return LinkedLine::new(inline(heading, style));
     }
-    let mut spans = Vec::with_capacity(4);
+    let mut spans = Vec::with_capacity(2);
     spans.push(plain_span(spaces(indent_len), Style::default()));
     inline_into(&mut spans, heading, style);
     LinkedLine::new(spans)
@@ -1938,12 +1936,12 @@ mod tests {
         assert_eq!(
             rendered
                 .iter()
-                .flat_map(|line| &line.spans)
-                .filter_map(|span| span.url.as_deref())
+                .flat_map(|line| line.linked_spans_cloned())
+                .filter_map(|span| span.url)
                 .collect::<Vec<_>>(),
             ["https://example.com", "https://example.com"]
         );
-        assert!(rendered[3].spans.iter().any(|span| {
+        assert!(rendered[3].linked_spans_cloned().iter().any(|span| {
             span.span.content == "a | b" && span.span.style.add_modifier.contains(Modifier::BOLD)
         }));
     }
@@ -2090,7 +2088,7 @@ mod tests {
                     assert!(
                         lines[1]
                             .0
-                            .spans
+                            .linked_spans_cloned()
                             .iter()
                             .skip(1)
                             .all(|s| s.span.style == theme::code())
@@ -2240,7 +2238,7 @@ mod tests {
     fn linked_urls(source: &str) -> Vec<String> {
         render_linked(source)
             .into_iter()
-            .flat_map(|line| line.spans)
+            .flat_map(|line| line.linked_spans_cloned())
             .filter_map(|span| span.url)
             .collect()
     }
@@ -2270,19 +2268,14 @@ mod tests {
             (format!("_[label]({url})_"), Modifier::ITALIC),
         ] {
             let rendered = render_linked(&source);
-            let line = &rendered[0];
-            let joined: String = line
-                .spans
+            let spans = rendered[0].linked_spans_cloned();
+            let joined: String = spans
                 .iter()
                 .map(|span| span.span.content.as_ref())
                 .collect();
             assert_eq!(joined, format!("label ({url})"));
 
-            let linked: Vec<_> = line
-                .spans
-                .iter()
-                .filter(|span| span.url.is_some())
-                .collect();
+            let linked: Vec<_> = spans.iter().filter(|span| span.url.is_some()).collect();
             assert_eq!(linked.len(), 2);
             assert!(linked.iter().all(|span| span.url.as_deref() == Some(url)));
             assert!(linked.iter().all(|span| {
@@ -2296,9 +2289,8 @@ mod tests {
     fn leaves_markdown_links_inside_code_spans_literal_and_unlinked() {
         let source = "`[label](https://example.com/docs)`";
         let rendered = render_linked(source);
-        let line = &rendered[0];
-        let joined: String = line
-            .spans
+        let spans = rendered[0].linked_spans_cloned();
+        let joined: String = spans
             .iter()
             .map(|span| span.span.content.as_ref())
             .collect();
