@@ -2008,20 +2008,15 @@ impl Runtime {
     // committed only after a successful scan; cancellation leaves the previous
     // snapshot intact. No caller acquires this gate while holding a plugin lease.
     pub(crate) async fn polled_skills(&self) -> Result<Arc<[Skill]>, String> {
-        self.background_skills(false).await
-    }
-
-    async fn background_skills(&self, remote: bool) -> Result<Arc<[Skill]>, String> {
         let mut cache = self.skill_scan.lock().await;
-        if !remote
-            && let Some((scanned, skills)) = &cache.polled
+        if let Some((scanned, skills)) = &cache.polled
             && (self.skill_poll_interval.is_zero() || scanned.elapsed() < self.skill_poll_interval)
         {
             return Ok(Arc::clone(skills));
         }
         let cached_local = cache.local_snapshot.clone();
         let (current, next_local, next_merged) = self
-            .scan_skills(remote, false, cached_local, cache.merged.as_ref())
+            .scan_skills(false, cached_local, cache.merged.as_ref())
             .await?;
         cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
@@ -2031,10 +2026,14 @@ impl Runtime {
     }
 
     pub(crate) async fn current_skills(&self) -> Result<CurrentSkills, String> {
+        // Git and MCP admission must not own the local scan gate.
+        if self.plugin_runtime.is_some() {
+            self.mcp.refresh().await?;
+        }
         let mut cache = self.skill_scan.lock().await;
         let cached_local = cache.local_snapshot.clone();
         let (current, next_local, next_merged) = self
-            .scan_skills(true, true, cached_local, cache.merged.as_ref())
+            .scan_skills(true, cached_local, cache.merged.as_ref())
             .await?;
         cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
@@ -2180,43 +2179,22 @@ impl Runtime {
 
     async fn scan_skills(
         &self,
-        refresh_remote: bool,
-        pin_generation: bool,
+        explicit: bool,
         cached_local: LocalSkillSnapshot,
         cached_merged: Option<&MergedSkillCache>,
     ) -> Result<(CurrentSkills, LocalSkillSnapshot, Option<MergedSkillCache>), String> {
-        let refresh = async {
-            if self.plugin_runtime.is_some() {
-                if refresh_remote {
-                    self.mcp.refresh().await?;
-                } else {
-                    self.mcp.refresh_for_skill_poll().await?;
-                }
-            }
-            Ok::<(), String>(())
+        let (local_skills, next_local) =
+            self.discover_local_skills(cached_local, !explicit).await?;
+        let local_len = match &local_skills {
+            LocalSkills::Cached(s) => s.len(),
+            LocalSkills::Uncached(s) => s.len(),
         };
-        // A rejected MCP/plugin candidate must not freeze unrelated local edits.
-        // Explicit scans and initial setup still report configuration errors.
-        let (reload, local) = futures_util::future::join(
-            refresh,
-            self.discover_local_skills(cached_local, !refresh_remote),
-        )
-        .await;
-        if let Err(error) = reload {
-            if pin_generation || self.catalog.reader().borrow().is_none() {
-                return Err(error);
-            }
-            tracing::debug!(%error, "retaining the previous plugin generation");
-        }
-        let (local_skills, next_local) = local?;
-        // Always take a read lease around plugin snapshot selection so polling
-        // cannot observe an outgoing generation while a publication holds the
-        // writer; only `current_skills` keeps the lease alive across return.
+        // Hold the lease through publication. A prompt keeps it until insertion.
         let (generation, snapshot) = match &self.plugin_runtime {
             Some(plugins) => {
                 let lease = plugins.generation_lease().await;
                 let snapshot = plugins.snapshot();
-                (pin_generation.then_some(lease), Some(snapshot))
+                (Some(lease), Some(snapshot))
             }
             None => (None, None),
         };
@@ -2283,11 +2261,8 @@ impl Runtime {
                 skills,
                 resolved: snapshot,
                 _generation: generation,
-                _plugin_runtime: if pin_generation {
-                    self.plugin_runtime.clone()
-                } else {
-                    None
-                },
+                local_len,
+                _plugin_runtime: self.plugin_runtime.clone(),
             },
             next_local,
             next_merged,
@@ -2385,10 +2360,13 @@ impl Runtime {
                 })
         });
         let local = local.map(|inner| {
-            if live_catalog {
+            if live_catalog
+                && (self.plugin_runtime.is_some() || self.skill_package_roots.is_empty())
+            {
                 Arc::new(published_skill::PublishedSkillTool::new(
                     inner,
                     self.catalog.reader(),
+                    self.plugin_runtime.clone(),
                 )) as Arc<dyn Tool>
             } else {
                 inner
@@ -3344,6 +3322,7 @@ impl Runtime {
 
 pub(crate) struct CurrentSkills {
     pub(crate) skills: Arc<[Skill]>,
+    local_len: usize,
     resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
     _generation: Option<tokio::sync::OwnedRwLockReadGuard<()>>,
     _plugin_runtime: Option<crate::plugins::PluginRuntime>,

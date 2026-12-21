@@ -14,6 +14,7 @@ use super::catalog::Snapshot;
 /// validates the requested skill against the live registry.
 pub(super) struct PublishedSkillTool {
     inner: Arc<dyn Tool>,
+    plugins: Option<crate::plugins::PluginRuntime>,
     published: watch::Receiver<Option<Arc<Snapshot>>>,
 }
 
@@ -21,8 +22,13 @@ impl PublishedSkillTool {
     pub(super) fn new(
         inner: Arc<dyn Tool>,
         published: watch::Receiver<Option<Arc<Snapshot>>>,
+        plugins: Option<crate::plugins::PluginRuntime>,
     ) -> Self {
-        Self { inner, published }
+        Self {
+            inner,
+            published,
+            plugins,
+        }
     }
     fn build_spec(&self, published: &Snapshot) -> Option<ToolSpec> {
         let skills = &published.skills;
@@ -79,6 +85,7 @@ impl Tool for PublishedSkillTool {
 
     fn current_spec(&self) -> Option<ToolSpec> {
         let published = self.published.borrow().clone()?;
+        let published = published.reconcile(self.plugins.as_ref());
         published
             .spec
             .get_or_init(|| self.build_spec(&published))
@@ -132,10 +139,11 @@ mod tests {
             .unwrap();
         let expected = inner.current_spec().unwrap();
         let (tx, rx) = watch::channel(None);
-        let tool = PublishedSkillTool::new(inner.clone(), rx);
+        let tool = PublishedSkillTool::new(inner.clone(), rx, None);
         assert!(tool.current_spec().is_none());
         let registry = registry.discover_skills().await;
         tx.send_replace(Some(Arc::new(Snapshot {
+            local_len: 0,
             spec: Default::default(),
             skills: registry.skills().into_iter().cloned().collect(),
             resolved: None,
@@ -165,13 +173,15 @@ mod tests {
             frontmatter: Default::default(),
         };
         let (tx, rx) = watch::channel(Some(Arc::new(Snapshot {
+            local_len: 0,
             spec: Default::default(),
             skills: Arc::from([]),
             resolved: Some(Arc::new(ResolvedPlugins::default())),
         })));
-        let tool = PublishedSkillTool::new(inner.clone(), rx);
+        let tool = PublishedSkillTool::new(inner.clone(), rx, None);
         assert_eq!(tool.current_spec().as_ref(), Some(inner.spec()));
         tx.send_replace(Some(Arc::new(Snapshot {
+            local_len: 0,
             spec: Default::default(),
             skills: Arc::from([skill.clone()]),
             resolved: Some(Arc::new(ResolvedPlugins {
@@ -179,6 +189,16 @@ mod tests {
                 ..Default::default()
             })),
         })));
+        // A tool-driven reload retires this generation before the next poll.
+        let accepted = crate::plugins::PluginRuntime::new(
+            path.join("config"),
+            path.to_path_buf(),
+            path.join("cache"),
+            path.join("data"),
+            ResolvedPlugins::default(),
+        );
+        let retired = PublishedSkillTool::new(inner.clone(), tx.subscribe(), Some(accepted));
+        assert_eq!(retired.current_spec().as_ref(), Some(inner.spec()));
         drop(tx);
         let spec = tool.current_spec().unwrap();
         assert_eq!(

@@ -4,7 +4,7 @@ use std::sync::{Arc, OnceLock, Weak};
 use std::time::Duration;
 
 use agentkit_tool_skills::Skill;
-use futures_util::future::{Either, select};
+use futures_util::future::select;
 use tokio::sync::{Notify, watch};
 
 use super::{CurrentSkills, Runtime};
@@ -19,6 +19,7 @@ pub(super) struct Catalog {
 
 #[derive(Default)]
 pub(crate) struct Snapshot {
+    pub(super) local_len: usize,
     pub(super) spec: OnceLock<Option<agentkit_tools_core::ToolSpec>>,
     pub(super) skills: Arc<[Skill]>,
     pub(super) resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
@@ -28,6 +29,45 @@ impl std::ops::Deref for Snapshot {
     type Target = [Skill];
     fn deref(&self) -> &Self::Target {
         &self.skills
+    }
+}
+
+impl Snapshot {
+    // Plugin publication is also possible outside this coordinator (tool_search,
+    // explicit reload). The prefix contains exactly the local, higher-priority skills.
+    pub(super) fn reconcile(
+        self: &Arc<Self>,
+        plugins: Option<&crate::plugins::PluginRuntime>,
+    ) -> Arc<Self> {
+        let Some(plugins) = plugins else {
+            return Arc::clone(self);
+        };
+        let accepted = plugins.snapshot();
+        if self
+            .resolved
+            .as_ref()
+            .is_some_and(|old| Arc::ptr_eq(old, &accepted))
+        {
+            return Arc::clone(self);
+        }
+        let mut skills = self.skills[..self.local_len].to_vec();
+        let mut names = skills
+            .iter()
+            .map(|s| s.name.clone())
+            .collect::<std::collections::BTreeSet<_>>();
+        skills.extend(
+            accepted
+                .skills
+                .iter()
+                .filter(|s| names.insert(s.name.clone()))
+                .cloned(),
+        );
+        Arc::new(Self {
+            skills: skills.into(),
+            local_len: self.local_len,
+            resolved: Some(accepted),
+            spec: OnceLock::new(),
+        })
     }
 }
 
@@ -64,6 +104,7 @@ impl Catalog {
             return;
         }
         self.published.send_replace(Some(Arc::new(Snapshot {
+            local_len: current.local_len,
             spec: OnceLock::new(),
             skills: Arc::clone(&current.skills),
             resolved: current.resolved.clone(),
@@ -114,21 +155,14 @@ impl Runtime {
             };
             let published = self.catalog.published.borrow().clone();
             if let Some(snapshot) = published {
-                // Tool calls can independently publish a new plugin generation.
-                // Never submit an obsolete plugin body under the new lease.
-                let same_generation = match (&self.plugin_runtime, &snapshot.resolved) {
-                    (Some(runtime), Some(resolved)) => Arc::ptr_eq(&runtime.snapshot(), resolved),
-                    (None, None) => true,
-                    _ => false,
-                };
-                if same_generation {
-                    return Ok(CurrentSkills {
-                        skills: Arc::clone(&snapshot.skills),
-                        resolved: snapshot.resolved.clone(),
-                        _generation: lease,
-                        _plugin_runtime: self.plugin_runtime.clone(),
-                    });
-                }
+                let snapshot = snapshot.reconcile(self.plugin_runtime.as_ref());
+                return Ok(CurrentSkills {
+                    skills: Arc::clone(&snapshot.skills),
+                    local_len: snapshot.local_len,
+                    resolved: snapshot.resolved.clone(),
+                    _generation: lease,
+                    _plugin_runtime: self.plugin_runtime.clone(),
+                });
             }
             // Release the lease before acquiring the scan gate on a miss.
         }
@@ -136,48 +170,68 @@ impl Runtime {
     }
 }
 
-// A session subscription wakes an idle coordinator. No strong runtime reference
-// is retained between scans, including when the final session closes.
+// A subscription wakes the coordinator. Only active subscribers retain the runtime.
 async fn refresh_loop(runtime: Weak<Runtime>, wake: Arc<Notify>, interval: Duration) {
-    let mut remote = tokio::time::Instant::now();
-    let mut previous_error = None;
     loop {
+        wake.notified().await;
         let Some(active) = runtime.upgrade() else {
             return;
         };
-        if active.catalog.published.receiver_count() == 0 {
-            drop(active);
-            wake.notified().await;
-            continue;
-        }
-        // Mutable Git references have no filesystem notification. Refresh them
-        // less frequently than local paths; explicit discovery can still force it.
-        let due = remote.elapsed() >= Duration::from_secs(60);
-        if due {
-            remote = tokio::time::Instant::now();
-        }
-        match select(
-            std::pin::pin!(active.catalog.published.closed()),
-            std::pin::pin!(active.background_skills(due)),
-        )
-        .await
-        {
-            Either::Left(_) => continue,
-            Either::Right((Ok(_), _)) => previous_error = None,
-            Either::Right((Err(error), _)) => {
-                if previous_error.as_ref() != Some(&error) {
-                    tracing::warn!(%error, "could not refresh capability catalog; retaining previous inventory");
-                    previous_error = Some(error);
-                }
-            }
-        }
-        drop(active);
+        // Cancellation drops both loops together. MCP owns completion of any
+        // reload already admitted, but never owns the local scanner or runtime.
         let _ = select(
-            std::pin::pin!(tokio::time::sleep(interval)),
-            std::pin::pin!(wake.notified()),
+            std::pin::pin!(active.catalog.published.closed()),
+            std::pin::pin!(futures_util::future::join(
+                local_loop(&active, interval),
+                plugin_loop(&active, interval)
+            )),
         )
         .await;
     }
+}
+
+async fn local_loop(active: &Runtime, interval: Duration) {
+    let mut previous = None;
+    loop {
+        report(&mut previous, active.polled_skills().await.err());
+        tokio::time::sleep(interval).await;
+    }
+}
+
+async fn plugin_loop(active: &Runtime, interval: Duration) {
+    let Some(plugins) = &active.plugin_runtime else {
+        return;
+    };
+    let mut remote = tokio::time::Instant::now();
+    let mut previous = None;
+    loop {
+        tokio::time::sleep(interval).await;
+        let result = if remote.elapsed() >= Duration::from_secs(60) {
+            remote = tokio::time::Instant::now();
+            active.mcp.refresh().await
+        } else {
+            active.mcp.refresh_for_skill_poll().await
+        };
+        report(&mut previous, result.err());
+        let _gate = active.skill_scan.lock().await;
+        let _lease = plugins.generation_lease().await;
+        let old = active.catalog.published.borrow().clone();
+        if let Some(old) = old {
+            let next = old.reconcile(Some(plugins));
+            if !Arc::ptr_eq(&next, &old) {
+                active.catalog.published.send_replace(Some(next));
+            }
+        }
+    }
+}
+
+fn report(previous: &mut Option<String>, error: Option<String>) {
+    if let Some(error) = &error
+        && previous.as_ref() != Some(error)
+    {
+        tracing::warn!(%error, "capability refresh failed; retaining last accepted configuration");
+    }
+    *previous = error;
 }
 
 #[cfg(test)]
