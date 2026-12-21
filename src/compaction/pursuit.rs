@@ -10,7 +10,7 @@ use crate::{
 };
 use agentkit_core::{Delta, FinishReason, Item, ItemKind, Part, PartId, PartKind, Timestamp};
 use agentkit_loop::{AgentEvent, LoopCtx, LoopError, LoopStep, TurnResult};
-use std::cell::Cell;
+use std::{cell::Cell, collections::BTreeSet};
 
 // Keep the initial direction and the latest corrections when the full source
 // history would itself exhaust the fresh model context.
@@ -19,6 +19,7 @@ const DIRECTION: &str = "kit.persistent.direction";
 const ASSIGNMENT: &str = "kit.persistent.assignment";
 const WORKER_START: &str = "kit.persistent.worker_start";
 const REOPEN: &str = "kit.persistent.reopen";
+const PENDING_CALLS: &str = "kit.persistent.pending_calls";
 const CHECKPOINT: &str = "kit.persistent.worker_assignment";
 const UNFINISHED_WORKER: &str = "kit.persistent.unfinished_worker";
 const PRIOR_REPLY: &str = "kit.persistent.prior_reply";
@@ -288,50 +289,95 @@ pub(super) fn mark_split_start(items: &mut [Item], split: usize) {
 pub(super) struct Worker<'a> {
     instruction: &'a str,
     open: bool,
+    pending: BTreeSet<&'a str>,
 }
 
 impl Worker<'_> {
     pub(super) fn pin(&self, metadata: &mut agentkit_core::MetadataMap) {
         metadata.insert(CHECKPOINT.into(), self.instruction.into());
         metadata.insert(UNFINISHED_WORKER.into(), self.open.into());
+        if !self.pending.is_empty() {
+            metadata.insert(
+                PENDING_CALLS.into(),
+                self.pending.iter().copied().collect::<Vec<_>>().into(),
+            );
+        }
     }
 }
 
-/// Only an explicit continuation reopens a completed worker. In particular,
-/// cancelling a subsequent discovery can append an interrupted assistant item.
+/// Replay only the last assignment. A completed reply closes admission to
+/// new calls, but results from calls it already owns can still reopen it.
 pub(super) fn worker(history: &[Item]) -> Option<Worker<'_>> {
-    let mut open = None;
-    for (index, item) in history.iter().enumerate().rev() {
-        if worker_start(history, index) {
-            return Some(Worker {
-                instruction: super::item_text(item)?,
-                open: open.unwrap_or(true),
-            });
+    let index = (0..history.len()).rev().find(|&i| {
+        let item = &history[i];
+        worker_start(history, i)
+            || is_compaction_summary(item)
+            || item.metadata.contains_key(DECISION)
+    })?;
+    let boundary = &history[index];
+    let mut worker = if is_compaction_summary(boundary) {
+        Worker {
+            instruction: boundary.metadata.get(CHECKPOINT)?.as_str()?,
+            open: boundary.metadata.get(UNFINISHED_WORKER)?.as_bool()?,
+            pending: boundary
+                .metadata
+                .get(PENDING_CALLS)
+                .and_then(|v| v.as_array())
+                .into_iter()
+                .flatten()
+                .filter_map(|id| id.as_str())
+                .collect(),
         }
-        if is_compaction_summary(item) {
-            return Some(Worker {
-                instruction: item.metadata.get(CHECKPOINT)?.as_str()?,
-                open: open.unwrap_or(item.metadata.get(UNFINISHED_WORKER)?.as_bool()?),
-            });
+    } else if boundary.metadata.contains_key(DECISION) {
+        return None;
+    } else {
+        Worker {
+            instruction: super::item_text(boundary)?,
+            open: true,
+            pending: BTreeSet::new(),
         }
-        if item.metadata.contains_key(DECISION) {
-            return None;
-        }
+    };
+    for item in &history[index + 1..] {
         if crate::modes::pending_handoff(item).is_some() {
             if item.metadata.get(REOPEN).and_then(|v| v.as_bool()) != Some(true) {
                 return None;
             }
-            open.get_or_insert(true);
+            worker.open = true;
         } else if crate::provider::is_detached_notification(item) {
-            open.get_or_insert(true);
-        } else if item.kind == ItemKind::Assistant
-            && item.finish_reason == Some(FinishReason::Completed)
-            && !crate::transcript::is_interrupted_assistant(item)
-        {
-            open.get_or_insert(false);
+            for part in &item.parts {
+                if let Part::Structured(result) = part
+                    && let Some(id) = result.value.get("call_id").and_then(|id| id.as_str())
+                    && worker.pending.remove(id)
+                {
+                    worker.open = true;
+                }
+            }
+        } else if !worker.open {
+            if item.kind == ItemKind::User {
+                return None;
+            }
+        } else if item.kind == ItemKind::Assistant {
+            for part in &item.parts {
+                if let Part::ToolCall(call) = part {
+                    worker.pending.insert(call.id.0.as_str());
+                }
+            }
+            if item.finish_reason == Some(FinishReason::Completed)
+                && !crate::transcript::is_interrupted_assistant(item)
+            {
+                worker.open = false;
+            }
+        } else if item.kind == ItemKind::Tool {
+            for part in &item.parts {
+                if let Part::ToolResult(result) = part
+                    && !crate::transcript::is_detach_placeholder(result)
+                {
+                    worker.pending.remove(result.call_id.0.as_str());
+                }
+            }
         }
     }
-    None
+    Some(worker)
 }
 
 pub(super) fn unfinished_worker(history: &[Item]) -> bool {
@@ -517,6 +563,53 @@ mod tests {
         steered.push(reply.clone());
         assert!(!unfinished_worker(&steered));
 
+        let detached = |id: &str| {
+            [
+                Item::new(
+                    ItemKind::Assistant,
+                    vec![Part::ToolCall(agentkit_core::ToolCallPart::new(
+                        id,
+                        "compose",
+                        serde_json::json!({}),
+                    ))],
+                ),
+                Item::new(
+                    ItemKind::Tool,
+                    vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                        id,
+                        agentkit_core::ToolOutput::text(
+                            "Tool compose is now running in the background. The result will be delivered when it completes.",
+                        ),
+                    ))],
+                ),
+            ]
+        };
+        let result = Item::new(
+            ItemKind::Notification,
+            vec![
+                Part::text("Background tool results: 1 total, 0 failed, 0 with metadata."),
+                Part::structured(
+                    serde_json::json!({"call_id":"job","output":{"Text":"done"},"is_error":false,"metadata":{}}),
+                ),
+            ],
+        );
+        let mut unrelated = completed.clone();
+        unrelated.push(Item::new(
+            ItemKind::User,
+            vec![Part::structured(serde_json::json!({"request":"other"}))],
+        ));
+        unrelated.extend(detached("job"));
+        unrelated.push(reply.clone());
+        unrelated.push(result.clone());
+        assert!(!unfinished_worker(&unrelated));
+        let mut different = vec![completed[0].clone()];
+        different.extend(detached("other"));
+        different.push(reply.clone());
+        different.push(result.clone());
+        assert!(!unfinished_worker(&different));
+        let mut completed = vec![completed[0].clone()];
+        completed.extend(detached("job"));
+        completed.push(reply.clone());
         let mut checkpoint = Item::text(ItemKind::User, "Summary");
         checkpoint
             .metadata
@@ -526,10 +619,7 @@ mod tests {
             .pin(&mut checkpoint.metadata);
         for mut history in [completed, vec![checkpoint]] {
             assert!(!unfinished_worker(&history));
-            history.push(Item::new(ItemKind::Notification, vec![
-                Part::text("Background tool results: 1 total, 0 failed, 0 with metadata."),
-                Part::structured(serde_json::json!({"call_id":"job","output":{"Text":"done"},"is_error":false,"metadata":{}})),
-            ]));
+            history.push(result.clone());
             assert!(unfinished_worker(&history));
             let mut projected = history.clone();
             project(&mut projected);
@@ -541,6 +631,7 @@ mod tests {
                 1
             );
             history.push(reply.clone());
+            history.push(result.clone());
             assert!(!unfinished_worker(&history));
         }
     }

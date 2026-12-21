@@ -133,7 +133,7 @@ pub(crate) struct ForkBoundary {
     pub(crate) occurrence_digest: String,
 }
 
-fn is_detach_placeholder(result: &ToolResultPart) -> bool {
+pub(crate) fn is_detach_placeholder(result: &ToolResultPart) -> bool {
     if result.is_error || !result.metadata.is_empty() {
         return false;
     }
