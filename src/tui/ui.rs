@@ -258,12 +258,6 @@ fn draw_child(
     child: &mut super::app::ChildView,
     images: &mut ImageRuntime,
 ) {
-    let name = root
-        .agent_tree_rows()
-        .into_iter()
-        .find(|row| row.row.id == id)
-        .map(|row| row.row.name.clone())
-        .unwrap_or_else(|| "Subagent".into());
     let app = &mut child.app;
     app.prompt_width = frame.area().width.saturating_sub(4).max(1) as usize;
     let (child_ranges, child_cursor) = app.editor.row_ranges_with_cursor(app.prompt_width);
@@ -285,6 +279,7 @@ fn draw_child(
         Paragraph::new("← Back to main (Esc)").style(theme::accent()),
         back,
     );
+    let name = root.agent_name(id).unwrap_or("Subagent");
     frame.render_widget(
         Paragraph::new(format!("{name} · {id} · g{}", child.generation)).style(theme::accent()),
         title,
@@ -3481,6 +3476,19 @@ fn working_line(app: &App) -> Line<'static> {
 }
 
 fn truncate_to_width(text: &str, width: usize) -> String {
+    if text.bytes().all(|byte| (0x20..=0x7e).contains(&byte)) {
+        if text.len() <= width {
+            return text.to_owned();
+        }
+        if width == 0 {
+            return String::new();
+        }
+        let content_width = width - 1;
+        let mut truncated = String::with_capacity(content_width + '…'.len_utf8());
+        truncated.push_str(&text[..content_width]);
+        truncated.push('…');
+        return truncated;
+    }
     if UnicodeWidthStr::width(text) <= width {
         return text.to_string();
     }
@@ -3489,15 +3497,16 @@ fn truncate_to_width(text: &str, width: usize) -> String {
     }
 
     let content_width = width.saturating_sub(1);
-    let mut truncated = String::new();
-    for grapheme in text.graphemes(true) {
-        let previous_len = truncated.len();
-        truncated.push_str(grapheme);
-        if UnicodeWidthStr::width(truncated.as_str()) > content_width {
-            truncated.truncate(previous_len);
+    let mut end = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let candidate_end = index + grapheme.len();
+        if UnicodeWidthStr::width(&text[..candidate_end]) > content_width {
             break;
         }
+        end = candidate_end;
     }
+    let mut truncated = String::with_capacity(end + '…'.len_utf8());
+    truncated.push_str(&text[..end]);
     truncated.push('…');
     truncated
 }

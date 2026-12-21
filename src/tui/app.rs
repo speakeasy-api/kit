@@ -1820,6 +1820,10 @@ impl App {
         self.clamp_agents_scroll();
     }
 
+    pub fn agent_name(&self, id: &str) -> Option<&str> {
+        self.agents.get(id).map(|row| row.name.as_str())
+    }
+
     pub fn agent_tree_rows(&self) -> Vec<AgentTreeRow<'_>> {
         fn status_rank(status: SubagentStatus) -> u8 {
             match status {
@@ -1843,8 +1847,12 @@ impl App {
                 ))
         }
 
-        fn ancestry_is_acyclic(row: &AgentRow, agents: &HashMap<String, AgentRow>) -> bool {
-            let mut seen = HashSet::new();
+        fn ancestry_is_acyclic<'a>(
+            row: &'a AgentRow,
+            agents: &'a HashMap<String, AgentRow>,
+            seen: &mut HashSet<&'a str>,
+        ) -> bool {
+            seen.clear();
             let mut current = row;
             while let Some(parent) = current
                 .parent_id
@@ -1862,42 +1870,44 @@ impl App {
         fn append_subtree<'a>(
             row: &'a AgentRow,
             children: &HashMap<&str, Vec<&'a AgentRow>>,
-            ancestor_has_next_sibling: &[bool],
+            ancestors: &mut Vec<bool>,
             has_next_sibling: bool,
             missing_parent: bool,
             rows: &mut Vec<AgentTreeRow<'a>>,
         ) {
             rows.push(AgentTreeRow {
                 row,
-                depth: ancestor_has_next_sibling.len(),
-                ancestor_has_next_sibling: ancestor_has_next_sibling.to_vec(),
+                depth: ancestors.len(),
+                ancestor_has_next_sibling: ancestors.clone(),
                 has_next_sibling,
                 missing_parent,
             });
             if let Some(descendants) = children.get(row.id.as_str()) {
-                let mut child_ancestors = ancestor_has_next_sibling.to_vec();
-                child_ancestors.push(has_next_sibling);
+                ancestors.push(has_next_sibling);
                 for (index, descendant) in descendants.iter().enumerate() {
                     append_subtree(
                         descendant,
                         children,
-                        &child_ancestors,
+                        ancestors,
                         index + 1 < descendants.len(),
                         false,
                         rows,
                     );
                 }
+                ancestors.pop();
             }
         }
 
-        let mut roots = Vec::new();
+        let mut roots = Vec::with_capacity(self.agents.len());
         let mut children: HashMap<&str, Vec<&AgentRow>> = HashMap::new();
+        let mut seen: HashSet<&str> = HashSet::new();
         for row in self.agents.values() {
-            if ancestry_is_acyclic(row, &self.agents)
-                && let Some(parent_id) = row
-                    .parent_id
-                    .as_deref()
-                    .filter(|parent_id| self.agents.contains_key(*parent_id))
+            let Some(parent_id) = row.parent_id.as_deref() else {
+                roots.push(row);
+                continue;
+            };
+            if self.agents.contains_key(parent_id)
+                && ancestry_is_acyclic(row, &self.agents, &mut seen)
             {
                 children.entry(parent_id).or_default().push(row);
             } else {
@@ -1910,11 +1920,12 @@ impl App {
         }
 
         let mut rows = Vec::with_capacity(self.agents.len());
+        let mut ancestors = Vec::new();
         for (index, root) in roots.iter().enumerate() {
             append_subtree(
                 root,
                 &children,
-                &[],
+                &mut ancestors,
                 index + 1 < roots.len(),
                 root.parent_id
                     .as_deref()
@@ -1929,7 +1940,11 @@ impl App {
     pub fn subagent_cost_totals(&self) -> std::collections::BTreeMap<String, f64> {
         let mut totals = std::collections::BTreeMap::new();
         for cost in self.agent_costs.values() {
-            *totals.entry(cost.currency.clone()).or_default() += cost.amount;
+            if let Some(total) = totals.get_mut(&cost.currency) {
+                *total += cost.amount;
+            } else {
+                totals.insert(cost.currency.clone(), cost.amount);
+            }
         }
         totals
     }
