@@ -9942,6 +9942,13 @@ mod signal_tests {
     }
 
     #[tokio::test]
+    async fn process_signals_cancel_startup_and_end_the_session() {
+        // Both scenarios signal this process. A concurrent SIGTERM can reach
+        // the startup listener before its SIGINT and mask the interrupt.
+        startup_stop_survives_handoff_and_cancels_requests().await;
+        a_termination_signal_ends_the_session().await;
+    }
+
     async fn startup_stop_survives_handoff_and_cancels_requests() {
         for (signal, interrupted) in [("-INT", true), ("-TERM", false), ("-HUP", false)] {
             let mut stop = Stop::new().unwrap();
@@ -9971,7 +9978,6 @@ mod signal_tests {
 
     /// A client killed from outside must still reach its restore path, or it
     /// leaves the shell in raw mode with mouse reporting on.
-    #[tokio::test]
     async fn a_termination_signal_ends_the_session() {
         let mut stop = Stop::new().expect("signal handlers install");
         let mut ticker = tokio::time::interval(Duration::from_millis(20));
