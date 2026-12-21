@@ -6,7 +6,7 @@ fn update(patch: Value) -> Update {
         session: "child-lifecycle".into(),
         call: "outer:compose:child".into(),
         start: None,
-        patch: Some(patch),
+        patch: Some(Arc::new(patch)),
         ok: false,
     }
 }
@@ -62,7 +62,9 @@ fn lag_marks_only_live_child_terminal_ids_without_fabricated_exits() {
     let mut budget = terminal::Budget::default();
     let mut start = update(Value::Null);
     start.patch = None;
-    start.start = Some(json!({"toolCallId": start.call, "title": "Child"}));
+    start.start = Some(Arc::new(
+        json!({"toolCallId": start.call, "title": "Child"}),
+    ));
     forward_event(
         Ok(start),
         &mut receiver,

@@ -242,9 +242,9 @@ async fn lag_invalidates_active_cards_and_recovers_for_fresh_calls() {
         call: "parent:compose:node".into(),
         patch: None,
         ok: false,
-        start: Some(
+        start: Some(Arc::new(
             json!({"toolCallId": "parent:compose:node", "title": "Running", "status": "in_progress"}),
-        ),
+        )),
     };
     sender.send(update.clone()).unwrap();
     let _ = messages.recv().await.unwrap();
@@ -399,7 +399,9 @@ async fn lag_exits_live_terminal_before_invalidating_its_card() {
     let start = Update {
         session: "terminal-lag".into(),
         call: "parent:compose:node".into(),
-        start: Some(json!({"toolCallId": "parent:compose:node", "status": "in_progress"})),
+        start: Some(Arc::new(
+            json!({"toolCallId": "parent:compose:node", "status": "in_progress"}),
+        )),
         patch: None,
         ok: false,
     };
@@ -407,7 +409,9 @@ async fn lag_exits_live_terminal_before_invalidating_its_card() {
     receive.recv().await.unwrap();
     let mut terminal = start.clone();
     terminal.start = None;
-    terminal.patch = Some(json!({"sessionUpdate": "terminal_update", "terminalId": terminal.call}));
+    terminal.patch = Some(Arc::new(
+        json!({"sessionUpdate": "terminal_update", "terminalId": terminal.call}),
+    ));
     sender.send(terminal.clone()).unwrap();
     receive.recv().await.unwrap();
     // No await: force the bounded receiver to observe lag deterministically.
@@ -512,7 +516,9 @@ async fn terminal_bursts_never_enter_the_v1_queue_with_mixed_clients() {
     let start = Update {
         session: "v1-isolated".into(),
         call: "parent:compose:node".into(),
-        start: Some(json!({"toolCallId": "parent:compose:node", "status": "in_progress"})),
+        start: Some(Arc::new(
+            json!({"toolCallId": "parent:compose:node", "status": "in_progress"}),
+        )),
         patch: None,
         ok: false,
     };
@@ -520,7 +526,7 @@ async fn terminal_bursts_never_enter_the_v1_queue_with_mixed_clients() {
     for _ in 0..CAPACITY + 1 {
         buses.publish(Update {
             session: "v2-burst".into(), call: "parent:compose:other".into(),
-            start: None, patch: Some(json!({"sessionUpdate": "terminal_output_chunk", "terminalId": "parent:compose:other", "data": "YQ=="})), ok: false,
+            start: None, patch: Some(Arc::new(json!({"sessionUpdate": "terminal_output_chunk", "terminalId": "parent:compose:other", "data": "YQ=="}))), ok: false,
         });
     }
     buses.publish(Update {
@@ -725,4 +731,49 @@ async fn failed_delivery_releases_route() {
     ));
     (&mut subscription.task).await.unwrap();
     assert!(routes().senders(session).is_none());
+}
+
+#[test]
+fn dual_protocol_subscribers_share_arc_payload_and_decode_without_cloning() {
+    let session = "dual-protocol-arc-share";
+    let registration = routes().register(session.into());
+    assert_eq!(routes().subscriber_count(session), 0);
+    assert_eq!(routes().v2_subscriber_count(session), 0);
+    let mut rx_v1 = registration.buses().v1.subscribe();
+    let mut rx_v2 = registration.buses().v2.subscribe();
+    assert_eq!(routes().subscriber_count(session), 2);
+    assert_eq!(routes().v2_subscriber_count(session), 1);
+
+    let req = request(session, "edit", json!({"path": "/tmp/demo.rs"}));
+    let inv = Invocation::start(&req, None).unwrap();
+    diff(
+        &req,
+        std::path::Path::new("/tmp/demo.rs"),
+        Some("a"),
+        Some("b"),
+    );
+    inv.finish(true);
+
+    let start_v1 = rx_v1.try_recv().unwrap();
+    let start_v2 = rx_v2.try_recv().unwrap();
+    assert!(Arc::ptr_eq(
+        start_v1.start.as_ref().unwrap(),
+        start_v2.start.as_ref().unwrap()
+    ));
+    assert!(start_v1.v1().is_ok());
+    assert!(start_v2.v2().is_ok());
+
+    let diff_v1 = rx_v1.try_recv().unwrap();
+    let diff_v2 = rx_v2.try_recv().unwrap();
+    assert!(Arc::ptr_eq(
+        diff_v1.patch.as_ref().unwrap(),
+        diff_v2.patch.as_ref().unwrap()
+    ));
+    assert!(diff_v1.v1().is_ok());
+    assert!(diff_v2.v2().is_ok());
+
+    let done_v1 = rx_v1.try_recv().unwrap();
+    let done_v2 = rx_v2.try_recv().unwrap();
+    assert!(done_v1.v1().is_ok());
+    assert!(done_v2.v2().is_ok());
 }
