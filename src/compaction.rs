@@ -1292,6 +1292,11 @@ impl std::io::Write for ByteCount {
         Ok(buf.len())
     }
 
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(())
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -1305,11 +1310,11 @@ fn estimate_item_tokens(item: &Item) -> usize {
 }
 
 fn tool_safe_boundaries(items: &[Item]) -> Vec<bool> {
-    let mut call_indices = HashMap::new();
+    let mut call_indices = HashMap::<&str, usize>::new();
     for (index, item) in items.iter().enumerate() {
         for part in &item.parts {
             if let Part::ToolCall(call) = part {
-                call_indices.entry(call.id.to_string()).or_insert(index);
+                call_indices.entry(call.id.0.as_str()).or_insert(index);
             }
         }
     }
@@ -1321,7 +1326,7 @@ fn tool_safe_boundaries(items: &[Item]) -> Vec<bool> {
             let Part::ToolResult(result) = part else {
                 continue;
             };
-            let Some(&call_index) = call_indices.get(&result.call_id.to_string()) else {
+            let Some(&call_index) = call_indices.get(result.call_id.0.as_str()) else {
                 continue;
             };
             if call_index < result_index {

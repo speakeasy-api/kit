@@ -3,7 +3,7 @@
 //! The index accepts an arbitrary document slice so the same search layer can
 //! back a future `kit docs` command and focused tests.
 
-use std::{cmp::Reverse, collections::BTreeSet, fmt};
+use std::{cmp::Reverse, collections::BTreeSet, fmt, sync::OnceLock};
 
 use serde::Serialize;
 
@@ -57,8 +57,11 @@ impl fmt::Display for SearchError {
 struct Chunk<'a> {
     path: &'a str,
     title: String,
+    title_lower: String,
     section: String,
+    section_lower: String,
     content: String,
+    content_lower: String,
     ordinal: usize,
 }
 
@@ -73,7 +76,7 @@ pub struct SearchIndex<'a> {
 }
 
 impl<'a> SearchIndex<'a> {
-    pub fn new(documents: &'a [Document<'a>]) -> Self {
+    pub fn new(documents: &[Document<'a>]) -> Self {
         let chunks = documents
             .iter()
             .flat_map(|document| chunks(document))
@@ -127,7 +130,13 @@ impl<'a> SearchIndex<'a> {
                 break;
             }
             let limit = remaining.min(MAX_MATCH_CHARS);
-            let (content, shortened) = excerpt(&item.chunk.content, &normalized, &terms, limit);
+            let (content, shortened) = excerpt(
+                &item.chunk.content,
+                &item.chunk.content_lower,
+                &normalized,
+                &terms,
+                limit,
+            );
             let (path, path_shortened) = truncate(item.chunk.path, MAX_METADATA_CHARS);
             let (title, title_shortened) = truncate(&item.chunk.title, MAX_METADATA_CHARS);
             let (section, section_shortened) = truncate(&item.chunk.section, MAX_METADATA_CHARS);
@@ -153,14 +162,18 @@ impl<'a> SearchIndex<'a> {
 }
 
 pub fn bundled_search(query: &str) -> Result<SearchResponse, SearchError> {
-    let documents = BUNDLED_DOCUMENTS
-        .iter()
-        .map(|(path, content)| Document { path, content })
-        .collect::<Vec<_>>();
-    SearchIndex::new(&documents).search(query)
+    static INDEX: OnceLock<SearchIndex<'static>> = OnceLock::new();
+    let index = INDEX.get_or_init(|| {
+        let documents = BUNDLED_DOCUMENTS
+            .iter()
+            .map(|&(path, content)| Document { path, content })
+            .collect::<Vec<_>>();
+        SearchIndex::new(&documents)
+    });
+    index.search(query)
 }
 
-fn chunks<'a>(document: &'a Document<'a>) -> Vec<Chunk<'a>> {
+fn chunks<'a>(document: &Document<'a>) -> Vec<Chunk<'a>> {
     let title = document
         .content
         .lines()
@@ -202,24 +215,29 @@ fn push_chunk<'a>(
         chunks.push(Chunk {
             path,
             title: title.to_owned(),
+            title_lower: title.to_lowercase(),
             section: section.to_owned(),
+            section_lower: section.to_lowercase(),
             content: content.to_owned(),
+            content_lower: content.to_lowercase(),
             ordinal,
         });
     }
 }
 
 fn score(chunk: &Chunk<'_>, query: &str, terms: &BTreeSet<String>) -> usize {
-    let title = chunk.title.to_lowercase();
-    let section = chunk.section.to_lowercase();
-    let content = chunk.content.to_lowercase();
-    let mut score = usize::from(content.contains(query)) * 100;
+    let mut score = usize::from(chunk.content_lower.contains(query)) * 100;
+    let mut all_in_content = !terms.is_empty();
     for term in terms {
-        score += usize::from(title.contains(term)) * 20;
-        score += usize::from(section.contains(term)) * 12;
-        score += content.matches(term).count().min(8) * 2;
+        score += usize::from(chunk.title_lower.contains(term.as_str())) * 20;
+        score += usize::from(chunk.section_lower.contains(term.as_str())) * 12;
+        let hits = chunk.content_lower.matches(term.as_str()).take(8).count();
+        if hits == 0 {
+            all_in_content = false;
+        }
+        score += hits * 2;
     }
-    if !terms.is_empty() && terms.iter().all(|term| content.contains(term)) {
+    if all_in_content {
         score += 25;
     }
     score
@@ -256,37 +274,55 @@ fn is_stopword(term: &str) -> bool {
     )
 }
 
-fn excerpt(value: &str, query: &str, terms: &BTreeSet<String>, limit: usize) -> (String, bool) {
-    let characters = value.chars().collect::<Vec<_>>();
+fn excerpt(
+    value: &str,
+    normalized: &str,
+    query: &str,
+    terms: &BTreeSet<String>,
+    limit: usize,
+) -> (String, bool) {
     if limit == 0 {
-        return (String::new(), !characters.is_empty());
+        return (String::new(), !value.is_empty());
     }
-    if limit <= 2 && characters.len() > limit {
+    if value.len() <= limit {
+        return (value.to_owned(), false);
+    }
+    let char_len = value.chars().count();
+    if limit <= 2 && char_len > limit {
         return ("…".to_owned(), true);
     }
-    if characters.len() <= limit {
+    if char_len <= limit {
         return (value.to_owned(), false);
     }
 
-    let normalized = value.to_lowercase();
-    let match_byte = normalized
-        .find(query)
-        .or_else(|| terms.iter().filter_map(|term| normalized.find(term)).min());
+    let match_byte = normalized.find(query).or_else(|| {
+        terms
+            .iter()
+            .filter_map(|term| normalized.find(term.as_str()))
+            .min()
+    });
     let match_character = match_byte
         .map(|byte| normalized[..byte].chars().count())
         .unwrap_or_default();
     let payload = limit.saturating_sub(2);
     let start = match_character
         .saturating_sub(payload / 3)
-        .min(characters.len().saturating_sub(payload));
-    let end = (start + payload).min(characters.len());
+        .min(char_len.saturating_sub(payload));
+    let end = (start + payload).min(char_len);
 
-    let mut result = String::new();
+    let mut indices = value.char_indices().map(|(byte, _)| byte);
+    let start_byte = indices.nth(start).unwrap_or(value.len());
+    let end_byte = if end <= start {
+        start_byte
+    } else {
+        indices.nth(end - start - 1).unwrap_or(value.len())
+    };
+    let mut result = String::with_capacity((end_byte - start_byte) + 6);
     if start > 0 {
         result.push('…');
     }
-    result.extend(&characters[start..end]);
-    if end < characters.len() {
+    result.push_str(&value[start_byte..end_byte]);
+    if end < char_len {
         result.push('…');
     }
     (result, true)
@@ -420,5 +456,28 @@ mod tests {
                 .iter()
                 .any(|item| item.path == "docs/user/mcp.md")
         );
+    }
+
+    #[test]
+    fn excerpt_handles_multibyte_utf8_boundaries_and_small_limits() {
+        let content = format!(
+            "{}café 日本語 needle 🚀{}",
+            "αβγ ".repeat(40),
+            "δεζ ".repeat(40)
+        );
+        let lower = content.to_lowercase();
+        let terms = BTreeSet::from(["needle".to_owned()]);
+        for limit in [0, 1, 2, 3, 16, 40, content.chars().count()] {
+            let (out, truncated) = excerpt(&content, &lower, "needle", &terms, limit);
+            assert!(out.chars().count() <= limit, "limit={limit} out={out:?}");
+            if limit == 0 {
+                assert!(out.is_empty() && truncated);
+            } else if limit == content.chars().count() {
+                assert_eq!(out, content);
+                assert!(!truncated);
+            } else {
+                assert!(truncated);
+            }
+        }
     }
 }
