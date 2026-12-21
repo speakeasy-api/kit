@@ -23,10 +23,45 @@ jobs:
       - name: Ensure Linux build prerequisites
         run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: mise run test:scripts
-      - run: mise run lint
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
-  test-rust:
+  lint-headless:
     runs-on: blacksmith-8vcpu-ubuntu-2404
+    steps:
+      - uses: useblacksmith/checkout@v1
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-lint-headless-v2
+      - name: Ensure Linux build prerequisites
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
+      - run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+
+  test-core:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    env:
+      # Local Cargo.toml keeps line-tables-only for developer backtraces; CI skips
+      # workspace DWARF emission to cut test compile+link time without altering
+      # dependency cache hashes (dependencies already use debug = 0).
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: useblacksmith/checkout@v1
+      - uses: jdx/mise-action@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.140
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-test-core-v2
+      - name: Ensure Linux build prerequisites
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
+      - run: scripts/isolated-home.sh cargo nextest run --locked -p kit-core --no-fail-fast
+
+  test-kit:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
@@ -38,11 +73,13 @@ jobs:
           shared-key: linux-test-v2
       - name: Ensure Linux build prerequisites
         run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
-      - run: scripts/isolated-home.sh cargo nextest run --locked --workspace --no-fail-fast
+      - run: scripts/isolated-home.sh cargo nextest run --locked --workspace --exclude kit-core --no-fail-fast
 
   # The container images build without the tui feature.
   test-headless:
     runs-on: blacksmith-8vcpu-ubuntu-2404
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
@@ -56,9 +93,11 @@ jobs:
         run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: scripts/isolated-home.sh cargo nextest run --locked --no-default-features --no-fail-fast
 
-  # Build and smoke-check production-linked full and headless Linux binaries in parallel with tests.
+  # Build and smoke-check production-linked full and headless Linux binaries in parallel.
   build-linux:
     runs-on: blacksmith-8vcpu-ubuntu-2404
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: useblacksmith/checkout@v1
       - uses: jdx/mise-action@v4
@@ -70,6 +109,19 @@ jobs:
       - run: mise run build
       - name: Check the full binary
         run: target/debug/kit --version
+
+  build-headless:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: useblacksmith/checkout@v1
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-build-headless-v2
+      - name: Ensure Linux build prerequisites
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: mise run build:headless
       - name: Check the headless binary
         run: |
@@ -89,6 +141,39 @@ jobs:
           shared-key: macos-desktop-ci-opt0-v1
       - name: Check generated Xcode project drift
         run: mise run macos:check
+      - name: Fingerprint Xcode toolchain
+        id: xcode
+        shell: bash
+        run: |
+          xcode_build=$(xcodebuild -version | awk '/Build version/ {print $3}')
+          sdk_build=$(xcrun --sdk macosx --show-sdk-build-version)
+          echo "toolchain=${xcode_build}-${sdk_build}" >> "$GITHUB_OUTPUT"
+      - name: Cache Xcode DerivedData
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/macos-derived
+          key: macos-xcode-derived-v2-${{ steps.xcode.outputs.toolchain }}-${{ hashFiles('macos/ACP/**', 'macos/Config/**', 'macos/KitDesktop/**', 'macos/KitDesktop.xcodeproj/**', 'macos/KitDesktopTests/**', 'macos/project.yml', 'Cargo.toml') }}
+          restore-keys: |
+            macos-xcode-derived-v2-${{ steps.xcode.outputs.toolchain }}-
+      - name: Restore cached macOS source timestamps for unchanged files
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          state = Path(os.environ["RUNNER_TEMP"]) / "macos-derived" / "input-mtimes.json"
+          if not state.is_file():
+              raise SystemExit(0)
+          recorded = json.loads(state.read_text())
+          for rel, (digest, mtime_ns) in recorded.items():
+              path = Path(rel)
+              if not path.is_file():
+                  continue
+              if hashlib.sha256(path.read_bytes()).hexdigest() == digest:
+                  os.utime(path, ns=(mtime_ns, mtime_ns))
+          PY
       - name: Build shared Kit helper
         shell: bash
         env:
@@ -106,8 +191,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          test_derived="${RUNNER_TEMP}/DesktopDerivedData"
-          archive_derived="${RUNNER_TEMP}/ArchiveDerivedData"
+          test_derived="${RUNNER_TEMP}/macos-derived/ci-test"
+          archive_derived="${RUNNER_TEMP}/macos-derived/ci-archive"
           archive_path="${RUNNER_TEMP}/Kit.xcarchive"
           helper_src="${GITHUB_WORKSPACE}/target/aarch64-apple-darwin/release/kit"
 
@@ -149,14 +234,61 @@ jobs:
           version=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$version"
 
+          # Record input hashes and mtimes so fresh checkouts can reuse cached
+          # Swift compilation outputs when file contents are unchanged.
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+
+          roots = [
+              Path("macos/ACP"),
+              Path("macos/Config"),
+              Path("macos/KitDesktop"),
+              Path("macos/KitDesktop.xcodeproj"),
+              Path("macos/KitDesktopTests"),
+              Path("macos/project.yml"),
+          ]
+          recorded = {}
+          for root in roots:
+              files = [root] if root.is_file() else sorted(p for p in root.rglob("*") if p.is_file())
+              for path in files:
+                  st = path.stat()
+                  recorded[path.as_posix()] = [
+                      hashlib.sha256(path.read_bytes()).hexdigest(),
+                      st.st_mtime_ns,
+                  ]
+          out = Path(os.environ["RUNNER_TEMP"]) / "macos-derived" / "input-mtimes.json"
+          out.parent.mkdir(parents=True, exist_ok=True)
+          out.write_text(json.dumps(recorded, sort_keys=True))
+          PY
+
+          # Keep cached DerivedData compact by dropping per-run logs and the
+          # disposable Rust helper binary (always overwritten before tests/archive).
+          rm -rf \
+            "$test_derived/Logs" \
+            "$archive_derived/Logs" \
+            "$test_derived/Build/Products/Debug/Kit.app/Contents/Helpers/kit" \
+            "$archive_derived/Build/Intermediates.noindex/ArchiveIntermediates/KitDesktop/InstallationBuildProductsLocation/Applications/Kit.app/Contents/Helpers/kit"
+
   test:
     if: always()
-    needs: [lint, test-rust, build-linux]
+    needs: [lint, lint-headless, test-core, test-kit, test-headless, build-linux, build-headless]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     steps:
       - name: Require lint, Rust tests, and Linux binary checks
         env:
           LINT_RESULT: ${{ needs.lint.result }}
-          TEST_RESULT: ${{ needs.test-rust.result }}
+          LINT_HEADLESS_RESULT: ${{ needs.lint-headless.result }}
+          TEST_CORE_RESULT: ${{ needs.test-core.result }}
+          TEST_KIT_RESULT: ${{ needs.test-kit.result }}
+          TEST_HEADLESS_RESULT: ${{ needs.test-headless.result }}
           BUILD_RESULT: ${{ needs.build-linux.result }}
-        run: test "$LINT_RESULT" = success && test "$TEST_RESULT" = success && test "$BUILD_RESULT" = success
+          BUILD_HEADLESS_RESULT: ${{ needs.build-headless.result }}
+        run: |
+          test "$LINT_RESULT" = success \
+            && test "$LINT_HEADLESS_RESULT" = success \
+            && test "$TEST_CORE_RESULT" = success \
+            && test "$TEST_KIT_RESULT" = success \
+            && test "$TEST_HEADLESS_RESULT" = success \
+            && test "$BUILD_RESULT" = success \
+            && test "$BUILD_HEADLESS_RESULT" = success
