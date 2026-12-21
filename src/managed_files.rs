@@ -334,8 +334,8 @@ pub(crate) fn collect_selected_files(
     cancellation: Option<&TurnCancellation>,
 ) -> Result<Vec<(String, FileReference)>> {
     let mut selection = Selection::default();
-    let mut pointer = String::new();
-    selection.walk(value, &mut pointer, 0, cancellation)?;
+    let mut path = Vec::new();
+    selection.walk(value, &mut path, 0, 0, cancellation)?;
     if selection.files.is_empty() {
         return Ok(Vec::new());
     }
@@ -466,10 +466,11 @@ struct Selection {
 }
 
 impl Selection {
-    fn walk(
+    fn walk<'a>(
         &mut self,
-        value: &Value,
-        pointer: &mut String,
+        value: &'a Value,
+        path: &mut Vec<PathSegment<'a>>,
+        pointer_len: usize,
         depth: usize,
         cancellation: Option<&TurnCancellation>,
     ) -> Result<()> {
@@ -477,7 +478,7 @@ impl Selection {
             check_cancelled(cancellation)?;
         }
         self.nodes += 1;
-        if self.nodes > MAX_NODES || depth > MAX_DEPTH || pointer.len() > 2048 {
+        if self.nodes > MAX_NODES || depth > MAX_DEPTH || pointer_len > 2048 {
             return Err("compose return exceeds file-selection traversal budget".into());
         }
         match value {
@@ -486,29 +487,31 @@ impl Selection {
                 if self.files.len() >= MAX_OCCURRENCES {
                     return Err("compose return exceeds 64 File reference occurrences".into());
                 }
-                self.files
-                    .push((pointer.clone(), FileReference::from_value(value)?));
+                self.files.push((
+                    format_pointer(path, pointer_len),
+                    FileReference::from_value(value)?,
+                ));
             }
             Value::Object(object) => {
                 // Check before allocating a sorted traversal frontier.
                 if object.len() > MAX_NODES - self.nodes {
                     return Err("compose return exceeds file-selection traversal budget".into());
                 }
-                let saved = pointer.len();
-                let already_sorted = object.len() <= 1
-                    || object
-                        .keys()
-                        .zip(object.keys().skip(1))
-                        .all(|(left, right)| left <= right);
+                let mut prev: Option<&str> = None;
+                let already_sorted = object.keys().all(|key| {
+                    let ok = prev.is_none_or(|prev| prev <= key.as_str());
+                    prev = Some(key.as_str());
+                    ok
+                });
                 if already_sorted {
                     for (key, child) in object.iter() {
-                        self.walk_object_entry(key, child, pointer, saved, depth, cancellation)?;
+                        self.walk_object_entry(key, child, path, pointer_len, depth, cancellation)?;
                     }
                 } else {
                     let mut entries = object.iter().collect::<Vec<_>>();
                     entries.sort_unstable_by_key(|(a, _)| *a);
                     for (key, child) in entries {
-                        self.walk_object_entry(key, child, pointer, saved, depth, cancellation)?;
+                        self.walk_object_entry(key, child, path, pointer_len, depth, cancellation)?;
                     }
                 }
             }
@@ -516,13 +519,30 @@ impl Selection {
                 if array.len() > MAX_NODES - self.nodes {
                     return Err("compose return exceeds file-selection traversal budget".into());
                 }
-                let saved = pointer.len();
+                let scalar_pointer_safe = pointer_len + 1 + 20 <= 2048;
                 for (index, child) in array.iter().enumerate() {
-                    use std::fmt::Write as _;
-                    let _ = write!(pointer, "/{index}");
-                    let result = self.walk(child, pointer, depth + 1, cancellation);
-                    pointer.truncate(saved);
-                    result?;
+                    if matches!(child, Value::Object(_) | Value::Array(_)) {
+                        let child_pointer_len = pointer_len + 1 + decimal_digits(index);
+                        path.push(PathSegment::Index(index));
+                        let result =
+                            self.walk(child, path, child_pointer_len, depth + 1, cancellation);
+                        path.pop();
+                        result?;
+                    } else {
+                        if !self.files.is_empty() {
+                            check_cancelled(cancellation)?;
+                        }
+                        self.nodes += 1;
+                        if self.nodes > MAX_NODES
+                            || depth + 1 > MAX_DEPTH
+                            || (!scalar_pointer_safe
+                                && pointer_len + 1 + decimal_digits(index) > 2048)
+                        {
+                            return Err(
+                                "compose return exceeds file-selection traversal budget".into()
+                            );
+                        }
+                    }
                 }
             }
             _ => {}
@@ -530,34 +550,85 @@ impl Selection {
         Ok(())
     }
 
-    fn walk_object_entry(
+    fn walk_object_entry<'a>(
         &mut self,
-        key: &str,
-        child: &Value,
-        pointer: &mut String,
-        saved: usize,
+        key: &'a str,
+        child: &'a Value,
+        path: &mut Vec<PathSegment<'a>>,
+        pointer_len: usize,
         depth: usize,
         cancellation: Option<&TurnCancellation>,
     ) -> Result<()> {
         if key.len() > MAX_HEADER_BYTES {
             return Err("compose return key exceeds file-selection label budget".into());
         }
+        if matches!(child, Value::Object(_) | Value::Array(_)) {
+            let child_pointer_len = pointer_len + 1 + escaped_key_len(key);
+            path.push(PathSegment::Key(key));
+            let result = self.walk(child, path, child_pointer_len, depth + 1, cancellation);
+            path.pop();
+            result
+        } else {
+            if !self.files.is_empty() {
+                check_cancelled(cancellation)?;
+            }
+            self.nodes += 1;
+            if self.nodes > MAX_NODES
+                || depth + 1 > MAX_DEPTH
+                || (pointer_len + 1 + key.len() * 2 > 2048
+                    && pointer_len + 1 + escaped_key_len(key) > 2048)
+            {
+                return Err("compose return exceeds file-selection traversal budget".into());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum PathSegment<'a> {
+    Key(&'a str),
+    Index(usize),
+}
+
+fn escaped_key_len(key: &str) -> usize {
+    let escapes = key
+        .as_bytes()
+        .iter()
+        .filter(|&&byte| byte == b'~' || byte == b'/')
+        .count();
+    key.len() + escapes
+}
+
+fn decimal_digits(n: usize) -> usize {
+    if n == 0 { 1 } else { n.ilog10() as usize + 1 }
+}
+
+fn format_pointer(path: &[PathSegment<'_>], pointer_len: usize) -> String {
+    let mut pointer = String::with_capacity(pointer_len);
+    for segment in path {
         pointer.push('/');
-        if key.contains(['~', '/']) {
-            for ch in key.chars() {
-                match ch {
-                    '~' => pointer.push_str("~0"),
-                    '/' => pointer.push_str("~1"),
-                    _ => pointer.push(ch),
+        match *segment {
+            PathSegment::Key(key) => {
+                if key.contains(['~', '/']) {
+                    for ch in key.chars() {
+                        match ch {
+                            '~' => pointer.push_str("~0"),
+                            '/' => pointer.push_str("~1"),
+                            _ => pointer.push(ch),
+                        }
+                    }
+                } else {
+                    pointer.push_str(key);
                 }
             }
-        } else {
-            pointer.push_str(key);
+            PathSegment::Index(index) => {
+                use std::fmt::Write as _;
+                let _ = write!(pointer, "{index}");
+            }
         }
-        let result = self.walk(child, pointer, depth + 1, cancellation);
-        pointer.truncate(saved);
-        result
     }
+    pointer
 }
 
 fn inspect_image(bytes: &[u8]) -> Result<(String, ImageDimensions)> {

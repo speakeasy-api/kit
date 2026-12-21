@@ -298,21 +298,22 @@ pub(crate) fn scan_fork_boundaries(
     mut visit: impl FnMut(ForkBoundarySource<'_>, usize, usize),
 ) {
     let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
-    let active: Vec<usize> = transcript
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, item)| {
-            (!crate::protocols::acp::model_switch::is_compact_marker(item)).then_some(idx)
-        })
-        .collect();
+    let mut active = Vec::with_capacity(transcript.len());
+    for (idx, item) in transcript.iter().enumerate() {
+        if !crate::protocols::acp::model_switch::is_compact_marker(item) {
+            active.push(idx);
+        }
+    }
 
     // Pass 1: count entity identities across the transcript to reject ambiguous
     // anchors without letting a later duplicate tool ID taint an earlier prefix.
-    let mut user_id_counts: HashMap<&str, usize> = HashMap::new();
-    let mut prompt_group_counts: HashMap<&str, usize> = HashMap::new();
-    let mut agent_id_runs: HashMap<&str, usize> = HashMap::new();
-    let mut tool_call_id_counts: HashMap<&str, usize> = HashMap::new();
-    let mut tool_result_id_counts: HashMap<&str, usize> = HashMap::new();
+    let approx_turns = active.len() / 4;
+    let mut user_id_counts: HashMap<&str, u32> = HashMap::with_capacity(approx_turns);
+    let mut prompt_group_counts: HashMap<&str, u32> = HashMap::new();
+    let mut agent_id_runs: HashMap<&str, u32> = HashMap::with_capacity(approx_turns);
+    // (call_count, result_count) per tool call ID.
+    let mut tool_id_counts: HashMap<&str, (u32, u32)> = HashMap::with_capacity(approx_turns);
+    let mut seen_agent_ids: HashSet<&str> = HashSet::new();
 
     let mut pos = 0;
     while pos < active.len() {
@@ -341,7 +342,8 @@ pub(crate) fn scan_fork_boundaries(
                 pos += 1;
             }
             ItemKind::Assistant => {
-                let mut seen_agent_ids: HashSet<&str> = HashSet::new();
+                let mut first_agent_id: Option<&str> = None;
+                seen_agent_ids.clear();
                 while pos < active.len() && transcript[active[pos]].kind == ItemKind::Assistant {
                     let run_item = &transcript[active[pos]];
                     for part in &run_item.parts {
@@ -353,18 +355,31 @@ pub(crate) fn scan_fork_boundaries(
                                     .and_then(Value::as_str)
                                     .filter(|id| !id.is_empty())
                                 {
-                                    seen_agent_ids.insert(id);
+                                    match first_agent_id {
+                                        None => first_agent_id = Some(id),
+                                        Some(first) if first == id => {}
+                                        Some(first) => {
+                                            if seen_agent_ids.is_empty() {
+                                                seen_agent_ids.insert(first);
+                                            }
+                                            seen_agent_ids.insert(id);
+                                        }
+                                    }
                                 }
                             }
                             Part::ToolCall(call) if !call.id.0.is_empty() => {
-                                *tool_call_id_counts.entry(call.id.0.as_str()).or_default() += 1;
+                                tool_id_counts.entry(call.id.0.as_str()).or_default().0 += 1;
                             }
                             _ => {}
                         }
                     }
                     pos += 1;
                 }
-                for id in seen_agent_ids {
+                if !seen_agent_ids.is_empty() {
+                    for id in seen_agent_ids.drain() {
+                        *agent_id_runs.entry(id).or_default() += 1;
+                    }
+                } else if let Some(id) = first_agent_id {
                     *agent_id_runs.entry(id).or_default() += 1;
                 }
             }
@@ -373,9 +388,10 @@ pub(crate) fn scan_fork_boundaries(
                     if let Part::ToolResult(result) = part
                         && !result.call_id.0.is_empty()
                     {
-                        *tool_result_id_counts
+                        tool_id_counts
                             .entry(result.call_id.0.as_str())
-                            .or_default() += 1;
+                            .or_default()
+                            .1 += 1;
                     }
                 }
                 pos += 1;
@@ -394,6 +410,8 @@ pub(crate) fn scan_fork_boundaries(
     let mut batch_last_displayed_call: Option<&str> = None;
     let mut batch_had_synthetic_result = false;
     let mut prefix_tainted = false;
+    let mut calls: Vec<(usize, &ToolCallPart)> = Vec::new();
+    let mut run_items: Vec<&Item> = Vec::new();
 
     let mut pos = 0;
     while pos < active.len() {
@@ -448,7 +466,7 @@ pub(crate) fn scan_fork_boundaries(
                         }
                     }
                     let contiguous_context = pos - group_start;
-                    let total_context = prompt_group_counts.get(id).copied().unwrap_or(0);
+                    let total_context = prompt_group_counts.get(id).copied().unwrap_or(0) as usize;
                     if contiguous_context == total_context && group_start > 0 {
                         visit(
                             ForkBoundarySource::BeforeUserMessage { id, item },
@@ -460,10 +478,10 @@ pub(crate) fn scan_fork_boundaries(
                 pos += 1;
             }
             ItemKind::Assistant => {
-                let mut calls: Vec<(usize, &ToolCallPart)> = Vec::new();
+                calls.clear();
+                run_items.clear();
                 let mut last_text_id: Option<&str> = None;
                 let mut run_interrupted = false;
-                let mut run_items: Vec<&Item> = Vec::new();
                 while pos < active.len() && transcript[active[pos]].kind == ItemKind::Assistant {
                     let run_idx = active[pos];
                     let run_item = &transcript[run_idx];
@@ -497,7 +515,7 @@ pub(crate) fn scan_fork_boundaries(
                     batch_calls.clear();
                     batch_last_displayed_call = None;
                     batch_had_synthetic_result = false;
-                    for (call_item_idx, call) in calls {
+                    for (call_item_idx, call) in calls.drain(..) {
                         let call_id = call.id.0.as_str();
                         if call_id.is_empty() || !open_calls.insert(call_id) {
                             prefix_tainted = true;
@@ -547,8 +565,7 @@ pub(crate) fn scan_fork_boundaries(
                     && !batch_had_synthetic_result
                     && !prefix_tainted
                     && let Some(anchor_id) = batch_last_displayed_call
-                    && tool_call_id_counts.get(anchor_id) == Some(&1)
-                    && tool_result_id_counts.get(anchor_id) == Some(&1)
+                    && tool_id_counts.get(anchor_id) == Some(&(1, 1))
                     && let Some(&(call_item_idx, call)) = batch_calls.get(anchor_id)
                 {
                     visit(

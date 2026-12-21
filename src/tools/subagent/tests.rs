@@ -1520,6 +1520,10 @@ async fn close_during_create_or_fork_prompt_cannot_publish_idle() {
         .close(&starting[0].id, &TurnCancellation::default())
         .await
         .unwrap();
+    assert_eq!(
+        create_scenario.manager.capacity.available_permits(),
+        MAX_LIVE_SUBAGENTS - 1
+    );
     MockAcpScenario::release(&create_scenario.new_release);
     assert!(create.await.unwrap().is_err());
     assert!(
@@ -2282,7 +2286,46 @@ async fn unsupported_prompt_content_preserves_continuation_handle() {
 }
 
 #[tokio::test]
-async fn delete_failure_releases_closed_branch_capacity() {
+async fn dropped_close_keeps_branch_capacity_until_failed_close_is_cleaned_up() {
+    let scenario = MockAcpScenario::new(ScenarioOptions {
+        gate_close: true,
+        fail_close_session: Some("branch-1"),
+        ..Default::default()
+    });
+    let source = scenario.create("source").await;
+    let branch = scenario
+        .spawn_fork(source.clone(), "branch")
+        .await
+        .unwrap()
+        .unwrap();
+    let manager = scenario.manager.clone();
+    let close = tokio::spawn(async move {
+        manager
+            .close(&branch.id, &TurnCancellation::default())
+            .await
+    });
+    scenario
+        .wait_for(|request| {
+            matches!(request, LoggedRequest::Close { session_id } if session_id == "branch-1")
+        })
+        .await;
+    close.abort();
+    assert!(close.await.unwrap_err().is_cancelled());
+    assert_eq!(
+        scenario.manager.capacity.available_permits(),
+        MAX_LIVE_SUBAGENTS - 2
+    );
+    MockAcpScenario::release(&scenario.close_release);
+    scenario
+        .manager
+        .close(&source.id, &TurnCancellation::default())
+        .await
+        .unwrap();
+    wait_for_available_permits(&scenario.manager, MAX_LIVE_SUBAGENTS).await;
+}
+
+#[tokio::test]
+async fn close_preserves_history_and_releases_branch_capacity() {
     let scenario = MockAcpScenario::new(ScenarioOptions {
         fail_delete: true,
         ..Default::default()
@@ -2293,12 +2336,11 @@ async fn delete_failure_releases_closed_branch_capacity() {
         .await
         .unwrap()
         .unwrap();
-    let error = scenario
+    scenario
         .manager
         .close(&branch.id, &TurnCancellation::default())
         .await
-        .unwrap_err();
-    assert!(error.to_string().contains("delete failed"));
+        .unwrap();
     wait_for_available_permits(&scenario.manager, MAX_LIVE_SUBAGENTS - 1).await;
     let replacement = scenario
         .spawn_fork(source, "replacement")
@@ -2307,6 +2349,11 @@ async fn delete_failure_releases_closed_branch_capacity() {
         .unwrap();
     assert_ne!(replacement.id, branch.id);
     assert!(scenario.manager.lookup(&branch).is_err());
+    assert!(
+        !std::fs::read_to_string(&scenario.requests)
+            .unwrap()
+            .contains("session/delete")
+    );
 }
 
 #[tokio::test]
@@ -2485,6 +2532,15 @@ async fn shutdown_propagates_child_close_failure() {
 
 #[tokio::test]
 async fn shutdown_without_optional_close_releases_the_sole_owner() {
+    check_sole_owner_exit(true).await;
+}
+
+#[tokio::test]
+async fn close_without_optional_close_releases_the_sole_owner() {
+    check_sole_owner_exit(false).await;
+}
+
+async fn check_sole_owner_exit(shutdown: bool) {
     let root = tempfile::tempdir().unwrap();
     let mut config = manager_with_generic_harness(root.path(), Vec::new()).child_config();
     // A real ACP subprocess that advertises no optional session capabilities.
@@ -2527,7 +2583,16 @@ for line in sys.stdin:
         .unwrap();
     let state = manager.lookup(&handle).unwrap();
     let mut closed = state.lock().await.child.as_ref().unwrap().closed_signal();
-    manager.shutdown().await.unwrap();
+    if shutdown {
+        manager.shutdown().await.unwrap();
+    } else {
+        manager
+            .close(&handle.id, &TurnCancellation::default())
+            .await
+            .unwrap();
+        assert!(*closed.borrow());
+        assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
+    }
     assert!(state.lock().await.child.is_none());
     tokio::time::timeout(std::time::Duration::from_secs(2), async {
         while !*closed.borrow() {

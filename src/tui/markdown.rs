@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use super::{
     theme,
-    wrap::{LinkedLine, LinkedSpan},
+    wrap::{LinkedLine, LinkedSpan, spaces},
 };
 use ratatui::{
     style::{Modifier, Style},
@@ -173,7 +173,7 @@ pub(super) fn render_copyable_incremental(
             (offset, raw)
         })
         .collect();
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(raw_lines.len());
     let mut code_syntax = syntax::CodeSyntax::plain();
     let mut continued_fence_end = None;
     let mut fence_opened_line: Option<usize> = None;
@@ -306,22 +306,20 @@ pub(super) fn render_copyable_incremental(
             continue;
         }
         let mut line = block_line(raw, trimmed);
-        if split_images && line.spans.iter().any(|span| span.image_end) {
+        if split_images && line.has_image_end() {
             // Parse the whole line first, so emphasis spanning a preview retains
             // its style. Only prose is split: tables and fences remain intact.
             let mut references = image_references(raw).into_iter();
             let mut start = offset;
             let mut pending = Vec::new();
-            for span in line.spans.clone() {
+            for span in line.linked_spans_cloned() {
                 let image_end = span.image_end;
                 pending.push(span);
                 if image_end && let Some((range, _)) = references.next() {
                     let end = offset + range.end;
                     let segment_spans = std::mem::take(&mut pending);
                     let segment = if start == offset {
-                        let mut segment = line.clone();
-                        segment.spans = segment_spans;
-                        segment
+                        line.with_linked_spans(segment_spans)
                     } else {
                         line.continuation(segment_spans)
                     };
@@ -331,7 +329,7 @@ pub(super) fn render_copyable_incremental(
             }
             if !pending.is_empty() {
                 if start == offset {
-                    line.spans = pending;
+                    line = line.with_linked_spans(pending);
                 } else {
                     line = line.continuation(pending);
                 }
@@ -379,11 +377,18 @@ fn table_at(
     max_width: Option<usize>,
 ) -> Option<(usize, Vec<LinkedLine>)> {
     let header_line = lines.get(start)?.1;
+    if !header_line.contains('|') {
+        return None;
+    }
+    let delimiter_line = lines.get(start + 1)?.1;
+    if !delimiter_line.contains('|') || !delimiter_line.contains('-') {
+        return None;
+    }
     if !table_row_allowed(header_line) {
         return None;
     }
     let header = table_cells(header_line)?;
-    let delimiter = table_cells(lines.get(start + 1)?.1)?;
+    let delimiter = table_cells(delimiter_line)?;
     if header.len() != delimiter.len() || header.is_empty() {
         return None;
     }
@@ -436,14 +441,13 @@ fn table_at(
         return Some((end, stacked_table(&rows)));
     }
 
-    let mut rendered = vec![table_rule(&widths, '┌', '┬', '┐')];
-    rendered.push(table_row(&rows[0], &widths, &alignments));
+    let mut rows = rows.into_iter();
+    let header_row = rows.next()?;
+    let mut rendered = Vec::with_capacity(rows.len() + 4);
+    rendered.push(table_rule(&widths, '┌', '┬', '┐'));
+    rendered.push(table_row(header_row, &widths, &alignments));
     rendered.push(table_rule(&widths, '├', '┼', '┤'));
-    rendered.extend(
-        rows[1..]
-            .iter()
-            .map(|row| table_row(row, &widths, &alignments)),
-    );
+    rendered.extend(rows.map(|row| table_row(row, &widths, &alignments)));
     rendered.push(table_rule(&widths, '└', '┴', '┘'));
     Some((end, rendered))
 }
@@ -470,45 +474,67 @@ fn table_cells(line: &str) -> Option<Vec<String>> {
     if line.is_empty() || !line.contains('|') {
         return None;
     }
+    if !line.contains('\\') {
+        let mut parts = line.split('|');
+        if line.starts_with('|') {
+            parts.next();
+        }
+        if line.ends_with('|') {
+            parts.next_back();
+        }
+        return Some(parts.map(|cell| cell.trim().to_string()).collect());
+    }
 
-    let characters: Vec<char> = line.chars().collect();
+    // Both `\\` and `|` are ASCII bytes and valid UTF-8 boundaries.
+    let bytes = line.as_bytes();
     let mut cells = Vec::new();
     let mut cell = String::new();
     let mut saw_pipe = false;
     let mut ends_with_separator = false;
     let mut index = 0;
-    while index < characters.len() {
-        if characters[index] == '\\' {
-            let start = index;
-            while index < characters.len() && characters[index] == '\\' {
-                index += 1;
-            }
-            let count = index - start;
-            if index < characters.len() && characters[index] == '|' {
-                cell.extend(std::iter::repeat_n('\\', count / 2));
-                if count % 2 == 1 {
-                    cell.push('|');
-                    ends_with_separator = false;
+    let mut chunk_start = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\\' => {
+                cell.push_str(&line[chunk_start..index]);
+                let start = index;
+                while index < bytes.len() && bytes[index] == b'\\' {
                     index += 1;
+                }
+                let count = index - start;
+                if index < bytes.len() && bytes[index] == b'|' {
+                    cell.extend(std::iter::repeat_n('\\', count / 2));
+                    if count % 2 == 1 {
+                        cell.push('|');
+                        ends_with_separator = false;
+                        index += 1;
+                        chunk_start = index;
+                        continue;
+                    }
+                    chunk_start = index;
+                } else {
+                    cell.extend(std::iter::repeat_n('\\', count));
+                    ends_with_separator = false;
+                    chunk_start = index;
                     continue;
                 }
-            } else {
-                cell.extend(std::iter::repeat_n('\\', count));
+            }
+            b'|' => {
+                cell.push_str(&line[chunk_start..index]);
+                cells.push(cell.trim().to_string());
+                cell.clear();
+                saw_pipe = true;
+                ends_with_separator = true;
+                index += 1;
+                chunk_start = index;
+            }
+            _ => {
                 ends_with_separator = false;
-                continue;
+                index += 1;
             }
         }
-        if characters[index] == '|' {
-            cells.push(cell.trim().to_string());
-            cell.clear();
-            saw_pipe = true;
-            ends_with_separator = true;
-        } else {
-            cell.push(characters[index]);
-            ends_with_separator = false;
-        }
-        index += 1;
     }
+    cell.push_str(&line[chunk_start..]);
     cells.push(cell.trim().to_string());
 
     if !saw_pipe {
@@ -574,7 +600,7 @@ fn stacked_table(rows: &[Vec<TableCell>]) -> Vec<LinkedLine> {
 fn table_rule(widths: &[usize], left: char, middle: char, right: char) -> LinkedLine {
     let mut rule = String::from(left);
     for (index, width) in widths.iter().enumerate() {
-        rule.push_str(&"─".repeat(width + 2));
+        rule.extend(std::iter::repeat_n('─', width + 2));
         rule.push(if index + 1 == widths.len() {
             right
         } else {
@@ -584,18 +610,19 @@ fn table_rule(widths: &[usize], left: char, middle: char, right: char) -> Linked
     plain_line(Line::from(Span::styled(rule, theme::faint())))
 }
 
-fn table_row(cells: &[TableCell], widths: &[usize], alignments: &[TableAlignment]) -> LinkedLine {
-    let mut spans = vec![plain_span("│", theme::faint())];
-    for (index, cell) in cells.iter().enumerate() {
+fn table_row(cells: Vec<TableCell>, widths: &[usize], alignments: &[TableAlignment]) -> LinkedLine {
+    let mut spans = Vec::with_capacity(cells.len() * 4 + 1);
+    spans.push(plain_span("│", theme::faint()));
+    for (index, cell) in cells.into_iter().enumerate() {
         let remaining = widths[index] - cell.width;
         let (left, right) = match alignments[index] {
             TableAlignment::Left => (0, remaining),
             TableAlignment::Center => (remaining / 2, remaining - remaining / 2),
             TableAlignment::Right => (remaining, 0),
         };
-        spans.push(plain_span(" ".repeat(left + 1), theme::text()));
-        spans.extend(cell.spans.iter().cloned());
-        spans.push(plain_span(" ".repeat(right + 1), theme::text()));
+        spans.push(plain_span(spaces(left + 1), theme::text()));
+        spans.extend(cell.spans);
+        spans.push(plain_span(spaces(right + 1), theme::text()));
         spans.push(plain_span("│", theme::faint()));
     }
     LinkedLine::new(spans)
@@ -627,35 +654,58 @@ fn closing_fence(line: &str, marker: char, minimum: usize) -> bool {
 }
 
 fn block_line(raw: &str, trimmed: &str) -> LinkedLine {
-    let indent = " ".repeat(raw.len() - trimmed.len());
     if trimmed.starts_with("---") && trimmed.chars().all(|character| character == '-') {
-        return plain_line(Line::from(Span::styled("─".repeat(40), theme::faint())));
+        return plain_line(Line::from(Span::styled(
+            "────────────────────────────────────────",
+            theme::faint(),
+        )));
     }
+    let indent_len = raw.len() - trimmed.len();
     if let Some(heading) = trimmed.strip_prefix("### ") {
-        return heading_line(indent, heading, theme::bold(theme::text_color()));
+        return heading_line(indent_len, heading, theme::bold(theme::text_color()));
     }
     if let Some(heading) = trimmed.strip_prefix("## ") {
-        return heading_line(indent, heading, theme::bold(theme::accent_color()));
+        return heading_line(indent_len, heading, theme::bold(theme::accent_color()));
     }
     if let Some(heading) = trimmed.strip_prefix("# ") {
-        return heading_line(indent, heading, theme::bold(theme::accent_color()));
+        return heading_line(indent_len, heading, theme::bold(theme::accent_color()));
     }
     if let Some(quoted) = trimmed.strip_prefix("> ") {
-        let mut spans = vec![plain_span(format!("{indent}▏ "), theme::faint())];
-        spans.extend(inline(quoted, theme::dim().add_modifier(Modifier::ITALIC)));
+        let gutter = if indent_len == 0 {
+            plain_span("▏ ", theme::faint())
+        } else {
+            plain_span(format!("{}▏ ", spaces(indent_len)), theme::faint())
+        };
+        let mut spans = Vec::with_capacity(2);
+        spans.push(gutter);
+        inline_into(
+            &mut spans,
+            quoted,
+            theme::dim().add_modifier(Modifier::ITALIC),
+        );
         return LinkedLine::new(spans).with_leading_gutter();
     }
     if let Some(item) = bullet(trimmed) {
-        let mut spans = vec![plain_span(format!("{indent}• "), theme::accent())];
-        spans.extend(inline(item, theme::text()));
+        let gutter = if indent_len == 0 {
+            plain_span("• ", theme::accent())
+        } else {
+            plain_span(format!("{}• ", spaces(indent_len)), theme::accent())
+        };
+        let mut spans = Vec::with_capacity(2);
+        spans.push(gutter);
+        inline_into(&mut spans, item, theme::text());
         return LinkedLine::new(spans).with_leading_gutter();
     }
     LinkedLine::new(inline(raw, theme::text()))
 }
 
-fn heading_line(indent: String, heading: &str, style: Style) -> LinkedLine {
-    let mut spans = vec![plain_span(indent, Style::default())];
-    spans.extend(inline(heading, style));
+fn heading_line(indent_len: usize, heading: &str, style: Style) -> LinkedLine {
+    if indent_len == 0 {
+        return LinkedLine::new(inline(heading, style));
+    }
+    let mut spans = Vec::with_capacity(2);
+    spans.push(plain_span(spaces(indent_len), Style::default()));
+    inline_into(&mut spans, heading, style);
     LinkedLine::new(spans)
 }
 
@@ -719,21 +769,49 @@ struct DelimiterMatches {
 }
 
 impl DelimiterMatches {
-    fn new(source: &str) -> Self {
-        let mut matches = Self {
-            source_len: source.len(),
+    fn empty(source_len: usize) -> Self {
+        Self {
+            source_len,
             image_labels: std::collections::HashMap::new(),
             raw_label_ends: std::collections::HashMap::new(),
             image_parentheses: std::collections::HashMap::new(),
             link_destinations: std::collections::HashMap::new(),
-        };
-        if !source.contains('[') && !source.contains('(') {
+        }
+    }
+
+    fn new(source: &str) -> Self {
+        let mut matches = Self::empty(source.len());
+        // Both markdown links (`[label](url)`) and images (`![alt](url)`)
+        // require `](`. Skipping when absent avoids 4 HashMap/Vec allocations
+        // and full-line byte scans on prose containing ordinary `(` or `[`.
+        if !source.contains("](") {
             return matches;
         }
+        let has_image = source.contains("![");
         let mut raw_brackets = Vec::new();
+        let mut parentheses = Vec::new();
+        if !has_image {
+            for (index, byte) in source.bytes().enumerate() {
+                match byte {
+                    b'[' => raw_brackets.push(index),
+                    b']' => {
+                        for open in raw_brackets.drain(..) {
+                            matches.raw_label_ends.insert(open, index);
+                        }
+                    }
+                    b'(' => parentheses.push(index),
+                    b')' => {
+                        if let Some(open) = parentheses.pop() {
+                            matches.link_destinations.insert(open, index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return matches;
+        }
         let mut image_parentheses = Vec::new();
         let mut brackets = Vec::new();
-        let mut parentheses = Vec::new();
         let mut escaped = false;
         for (index, byte) in source.bytes().enumerate() {
             match byte {
@@ -807,6 +885,9 @@ pub(super) fn image_references_with_fence(
     source: &str,
     initial_fence: Option<(char, usize)>,
 ) -> Vec<(Range<usize>, String)> {
+    if !source.contains("![") {
+        return Vec::new();
+    }
     image_references_before(source, source.len(), false, 0, None, initial_fence)
 }
 
@@ -1027,6 +1108,9 @@ fn next_markdown_link<'a>(
     before: usize,
     matches: &DelimiterMatches,
 ) -> Option<Link<'a>> {
+    if matches.raw_label_ends.is_empty() {
+        return None;
+    }
     let mut offset = 0;
     while offset < before {
         let Some(relative_start) = source[offset..before].find('[') else {
@@ -1064,6 +1148,9 @@ fn next_markdown_link<'a>(
 /// Extract destinations through the rendering parser so replay rewrites exactly
 /// the links displayed by the terminal, including within nested emphasis.
 pub(super) fn image_label_link_destinations(source: &str) -> Vec<(Range<usize>, String)> {
+    if !source.contains("[Image") || !source.contains("](") {
+        return Vec::new();
+    }
     let mut destinations = Vec::new();
     inline_with_link_destinations_and_ranges(
         source,
@@ -1124,6 +1211,9 @@ fn next_link<'a>(
 }
 
 pub(super) fn image_label_links(source: &str) -> Vec<(usize, String)> {
+    if !source.contains("[Image") || !source.contains("](") {
+        return Vec::new();
+    }
     source
         .split('\n')
         .enumerate()
@@ -1155,6 +1245,10 @@ fn inline(source: &str, base: Style) -> Vec<LinkedSpan> {
     inline_with_link_destinations(source, base, true)
 }
 
+fn inline_into(spans: &mut Vec<LinkedSpan>, source: &str, base: Style) {
+    inline_with_link_destinations_and_ranges_into(spans, source, base, true, 0, None, &[]);
+}
+
 fn inline_with_link_destinations(
     source: &str,
     base: Style,
@@ -1163,65 +1257,114 @@ fn inline_with_link_destinations(
     inline_with_link_destinations_and_ranges(source, base, show_link_destinations, 0, None, &[])
 }
 
+#[derive(Default)]
+struct InlineScan {
+    has_marker: bool,
+    has_bracket: bool,
+    has_bang: bool,
+    has_newline: bool,
+    has_colon: bool,
+}
+
+impl InlineScan {
+    fn of(source: &str) -> Self {
+        let mut scan = Self::default();
+        for &byte in source.as_bytes() {
+            match byte {
+                b'`' | b'*' | b'_' => scan.has_marker = true,
+                b'[' => scan.has_bracket = true,
+                b'!' => scan.has_bang = true,
+                b'\n' => scan.has_newline = true,
+                b':' => scan.has_colon = true,
+                _ => {}
+            }
+        }
+        scan
+    }
+}
+
 fn inline_with_link_destinations_and_ranges(
+    source: &str,
+    base: Style,
+    show_link_destinations: bool,
+    offset: usize,
+    destinations: Option<&mut Vec<(Range<usize>, String)>>,
+    labels: &[(Range<usize>, String)],
+) -> Vec<LinkedSpan> {
+    let mut spans = Vec::new();
+    inline_with_link_destinations_and_ranges_into(
+        &mut spans,
+        source,
+        base,
+        show_link_destinations,
+        offset,
+        destinations,
+        labels,
+    );
+    spans
+}
+
+fn inline_with_link_destinations_and_ranges_into(
+    spans: &mut Vec<LinkedSpan>,
     source: &str,
     base: Style,
     show_link_destinations: bool,
     offset: usize,
     mut destinations: Option<&mut Vec<(Range<usize>, String)>>,
     labels: &[(Range<usize>, String)],
-) -> Vec<LinkedSpan> {
+) {
     if source.is_empty() {
-        return Vec::new();
+        return;
     }
+    let scan = InlineScan::of(source);
+    let has_scheme = scan.has_colon && source.contains("://");
     if labels.is_empty()
-        && !source.contains(['`', '*', '_', '[', '!', '\n'])
-        && !source.contains("http://")
-        && !source.contains("https://")
+        && !scan.has_marker
+        && !scan.has_bracket
+        && !scan.has_newline
+        && (!has_scheme || (!source.contains("http://") && !source.contains("https://")))
     {
-        return vec![LinkedSpan {
+        spans.push(LinkedSpan {
             span: Span::styled(source.to_owned(), base),
             url: None,
             image_end: false,
-        }];
+        });
+        return;
     }
-    let mut spans = Vec::new();
+    let initial_len = spans.len();
     let mut plain = String::new();
     let mut rest = source;
-    let matches = DelimiterMatches::new(source);
-    let mut markers = source.match_indices(['`', '*', '_']).peekable();
-    let mut schemes = source
+    let matches = if scan.has_bracket {
+        DelimiterMatches::new(source)
+    } else {
+        DelimiterMatches::empty(source.len())
+    };
+    let mut markers = (if scan.has_marker { source } else { "" })
+        .match_indices(['`', '*', '_'])
+        .peekable();
+    let mut schemes = (if has_scheme { source } else { "" })
         .match_indices("http")
         .filter_map(|(index, _)| {
             (source[index..].starts_with("https://") || source[index..].starts_with("http://"))
                 .then_some(index)
         })
         .peekable();
-    let mut image_starts = source
-        .match_indices("![")
-        .map(|(index, _)| index)
-        .peekable();
-    let mut newlines = source
+    let mut image_starts = (if scan.has_bang && scan.has_bracket {
+        source
+    } else {
+        ""
+    })
+    .match_indices("![")
+    .map(|(index, _)| index)
+    .peekable();
+    let mut newlines = (if scan.has_newline { source } else { "" })
         .match_indices('\n')
         .map(|(index, _)| index)
         .peekable();
-    // A failed underscore closer search must not rescan the remaining line for
-    // every opener. These are precisely the old parser's eligible closers.
-    let underscore_closers: Vec<_> = if source.contains('_') {
-        source
-            .match_indices('_')
-            .filter_map(|(index, _)| {
-                (!source[..index].ends_with(char::is_whitespace)
-                    && source[index + 1..]
-                        .chars()
-                        .next()
-                        .is_none_or(|character| !character.is_alphanumeric()))
-                .then_some(index)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Lazily collect eligible underscore closers only when an eligible `_`
+    // opener is actually reached, avoiding scans and Vec allocations on
+    // snake_case identifiers and inline code spans.
+    let mut underscore_closers: Option<Vec<usize>> = None;
     while !rest.is_empty() {
         let relative = source.len() - rest.len();
         while markers.peek().is_some_and(|(index, _)| *index < relative) {
@@ -1373,8 +1516,21 @@ fn inline_with_link_destinations_and_ranges(
         // `2 * 3 * 4` stays arithmetic instead of turning italic.
         let paired = if delimiter == "_" {
             let body_start = source.len() - body.len();
-            underscore_closers
-                .get(underscore_closers.partition_point(|index| *index <= body_start))
+            let closers = underscore_closers.get_or_insert_with(|| {
+                source
+                    .match_indices('_')
+                    .filter_map(|(index, _)| {
+                        (!source[..index].ends_with(char::is_whitespace)
+                            && source[index + 1..]
+                                .chars()
+                                .next()
+                                .is_none_or(|character| !character.is_alphanumeric()))
+                        .then_some(index)
+                    })
+                    .collect()
+            });
+            closers
+                .get(closers.partition_point(|index| *index <= body_start))
                 .map(|index| *index - body_start)
         } else {
             body.find(delimiter).filter(|end| {
@@ -1396,24 +1552,24 @@ fn inline_with_link_destinations_and_ranges(
         if delimiter == "`" {
             spans.push(plain_span(format!("`{}`", &body[..close]), style));
         } else {
-            spans.extend(inline_with_link_destinations_and_ranges(
+            inline_with_link_destinations_and_ranges_into(
+                spans,
                 &body[..close],
                 style,
                 show_link_destinations,
                 offset + source.len() - body.len(),
                 destinations.as_deref_mut(),
                 labels,
-            ));
+            );
         }
         rest = &body[close + delimiter.len()..];
     }
     if !plain.is_empty() {
         spans.push(plain_span(plain, base));
     }
-    if spans.is_empty() {
+    if spans.len() == initial_len {
         spans.push(plain_span(String::new(), base));
     }
-    spans
 }
 
 #[cfg(test)]
@@ -1780,12 +1936,12 @@ mod tests {
         assert_eq!(
             rendered
                 .iter()
-                .flat_map(|line| &line.spans)
-                .filter_map(|span| span.url.as_deref())
+                .flat_map(|line| line.linked_spans_cloned())
+                .filter_map(|span| span.url)
                 .collect::<Vec<_>>(),
             ["https://example.com", "https://example.com"]
         );
-        assert!(rendered[3].spans.iter().any(|span| {
+        assert!(rendered[3].linked_spans_cloned().iter().any(|span| {
             span.span.content == "a | b" && span.span.style.add_modifier.contains(Modifier::BOLD)
         }));
     }
@@ -1932,7 +2088,7 @@ mod tests {
                     assert!(
                         lines[1]
                             .0
-                            .spans
+                            .linked_spans_cloned()
                             .iter()
                             .skip(1)
                             .all(|s| s.span.style == theme::code())
@@ -2082,7 +2238,7 @@ mod tests {
     fn linked_urls(source: &str) -> Vec<String> {
         render_linked(source)
             .into_iter()
-            .flat_map(|line| line.spans)
+            .flat_map(|line| line.linked_spans_cloned())
             .filter_map(|span| span.url)
             .collect()
     }
@@ -2112,19 +2268,14 @@ mod tests {
             (format!("_[label]({url})_"), Modifier::ITALIC),
         ] {
             let rendered = render_linked(&source);
-            let line = &rendered[0];
-            let joined: String = line
-                .spans
+            let spans = rendered[0].linked_spans_cloned();
+            let joined: String = spans
                 .iter()
                 .map(|span| span.span.content.as_ref())
                 .collect();
             assert_eq!(joined, format!("label ({url})"));
 
-            let linked: Vec<_> = line
-                .spans
-                .iter()
-                .filter(|span| span.url.is_some())
-                .collect();
+            let linked: Vec<_> = spans.iter().filter(|span| span.url.is_some()).collect();
             assert_eq!(linked.len(), 2);
             assert!(linked.iter().all(|span| span.url.as_deref() == Some(url)));
             assert!(linked.iter().all(|span| {
@@ -2138,9 +2289,8 @@ mod tests {
     fn leaves_markdown_links_inside_code_spans_literal_and_unlinked() {
         let source = "`[label](https://example.com/docs)`";
         let rendered = render_linked(source);
-        let line = &rendered[0];
-        let joined: String = line
-            .spans
+        let spans = rendered[0].linked_spans_cloned();
+        let joined: String = spans
             .iter()
             .map(|span| span.span.content.as_ref())
             .collect();
@@ -2264,5 +2414,52 @@ mod tests {
             linked_urls("Read \"https://example.com/docs\""),
             ["https://example.com/docs"]
         );
+    }
+
+    #[test]
+    fn table_cells_handles_edge_cases_with_and_without_escapes() {
+        assert_eq!(table_cells("|"), Some(Vec::new()));
+        assert_eq!(table_cells("||"), Some(vec![String::new()]));
+        assert_eq!(table_cells("| a | b |"), Some(vec!["a".into(), "b".into()]));
+        assert_eq!(table_cells("a | b"), Some(vec!["a".into(), "b".into()]));
+        assert_eq!(table_cells(r"a \| b"), None);
+        assert_eq!(
+            table_cells(r"| a \| b | c \\| d |"),
+            Some(vec!["a | b".into(), r"c \".into(), "d".into()])
+        );
+        assert_eq!(table_cells(r"| a \|"), Some(vec!["a |".into()]));
+        assert_eq!(table_cells(r"| \é |"), Some(vec![r"\é".into()]));
+    }
+
+    #[test]
+    fn image_label_link_fast_path_preserves_matches_and_skips_non_matches() {
+        assert!(image_label_links("Plain text with [link](https://example.com)").is_empty());
+        assert!(image_label_links("Plain [Image #1] without destination").is_empty());
+        assert_eq!(
+            image_label_links("line 0\nSee *[Image #2](https://example.com/a.png)*"),
+            vec![(1, "https://example.com/a.png".into())]
+        );
+        assert!(
+            image_label_link_destinations("`[Image #1](https://example.com/a.png)`").is_empty()
+        );
+    }
+
+    #[test]
+    fn lazy_underscore_and_link_only_delimiters_match_inline_contract() {
+        let spans = inline_spans(
+            "Note: `foo_bar` and snake_case_ident plus _italic_ and _unclosed [doc](https://example.com/a)",
+            Style::default(),
+        );
+        let text: String = spans.iter().map(|s| s.span.content.as_ref()).collect();
+        assert_eq!(
+            text,
+            "Note: `foo_bar` and snake_case_ident plus italic and _unclosed doc"
+        );
+        assert!(spans.iter().any(|s| {
+            s.span.content == "italic" && s.span.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+        assert!(spans.iter().any(|s| {
+            s.span.content == "doc" && s.url.as_deref() == Some("https://example.com/a")
+        }));
     }
 }

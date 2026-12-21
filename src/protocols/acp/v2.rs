@@ -3348,12 +3348,72 @@ fn resolve_issued_fork_prefix(
     matched_prefix.ok_or_else(invalid_fork_cursor)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct CachedBoundaryKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct CachedBoundaryPos {
     kind: crate::session::ForkCursorKind,
-    entity_id: String,
     prefix_len: usize,
     source_end_idx: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct EntryIndexKey {
+    kind: crate::session::ForkCursorKind,
+    entity_id: String,
+    occurrence_digest: String,
+}
+
+impl std::hash::Hash for EntryIndexKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+trait EntryKeyBorrow {
+    fn key_parts(&self) -> (crate::session::ForkCursorKind, &str, &str);
+}
+
+impl EntryKeyBorrow for EntryIndexKey {
+    fn key_parts(&self) -> (crate::session::ForkCursorKind, &str, &str) {
+        (
+            self.kind,
+            self.entity_id.as_str(),
+            self.occurrence_digest.as_str(),
+        )
+    }
+}
+
+impl EntryKeyBorrow for (crate::session::ForkCursorKind, &str, &str) {
+    fn key_parts(&self) -> (crate::session::ForkCursorKind, &str, &str) {
+        *self
+    }
+}
+
+impl PartialEq for dyn EntryKeyBorrow + '_ {
+    fn eq(&self, other: &Self) -> bool {
+        self.key_parts() == other.key_parts()
+    }
+}
+
+impl Eq for dyn EntryKeyBorrow + '_ {}
+
+impl std::hash::Hash for dyn EntryKeyBorrow + '_ {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.key_parts().hash(state);
+    }
+}
+
+impl<'a> std::borrow::Borrow<dyn EntryKeyBorrow + 'a> for EntryIndexKey {
+    fn borrow(&self) -> &(dyn EntryKeyBorrow + 'a) {
+        self
+    }
+}
+
+fn fork_cursor_kind_index(kind: crate::session::ForkCursorKind) -> usize {
+    match kind {
+        crate::session::ForkCursorKind::BeforeUserMessage => 0,
+        crate::session::ForkCursorKind::AfterAgentMessage => 1,
+        crate::session::ForkCursorKind::AfterToolCall => 2,
+    }
 }
 
 /// Tracks issued ACP session cursors for one live attachment and persists
@@ -3362,16 +3422,16 @@ struct CachedBoundaryKey {
 struct SessionCursorTracker {
     root: Option<PathBuf>,
     store: crate::session::DurableForkCursorStore,
-    entry_index: HashMap<(crate::session::ForkCursorKind, String, String), usize>,
+    entry_index: HashMap<EntryIndexKey, usize>,
     dirty: bool,
     announced: std::collections::HashSet<wire::CursorId>,
     active_order: Vec<wire::CursorId>,
-    active_set: std::collections::HashSet<wire::CursorId>,
-    hidden_anchors: std::collections::HashSet<(crate::session::ForkCursorKind, String)>,
+    active_set: std::collections::HashSet<String>,
+    hidden_anchors: [std::collections::HashSet<String>; 3],
     replace_generation_source: Option<Arc<std::sync::atomic::AtomicU64>>,
     cached_replace_generation: Option<u64>,
     cached_transcript_len: usize,
-    cached_digests: HashMap<CachedBoundaryKey, String>,
+    cached_digests: Vec<(CachedBoundaryPos, String, String)>,
 }
 
 impl Default for SessionCursorTracker {
@@ -3384,11 +3444,11 @@ impl Default for SessionCursorTracker {
             announced: std::collections::HashSet::new(),
             active_order: Vec::new(),
             active_set: std::collections::HashSet::new(),
-            hidden_anchors: std::collections::HashSet::new(),
+            hidden_anchors: std::array::from_fn(|_| std::collections::HashSet::new()),
             replace_generation_source: None,
             cached_replace_generation: None,
             cached_transcript_len: 0,
-            cached_digests: HashMap::new(),
+            cached_digests: Vec::new(),
         }
     }
 }
@@ -3417,31 +3477,28 @@ impl SessionCursorTracker {
         };
 
         let mut hash_scratch = Vec::with_capacity(4096);
-        let mut current: Vec<(CachedBoundaryKey, String)> = Vec::new();
+        let mut current: Vec<(CachedBoundaryPos, String, String)> = Vec::new();
         crate::transcript::scan_fork_boundaries(
             canonical_transcript,
             identity::KEY,
             super::is_replayable_user_part,
             |source, prefix_len, source_end_idx| {
                 let (kind, entity_id) = boundary_source_key(&source);
-                let key = CachedBoundaryKey {
+                let pos_key = CachedBoundaryPos {
                     kind,
-                    entity_id: entity_id.to_owned(),
                     prefix_len,
                     source_end_idx,
                 };
                 let digest = source.occurrence_digest(&mut hash_scratch);
-                current.push((key, digest));
+                current.push((pos_key, entity_id.to_owned(), digest));
             },
         );
-        let cached_digests = current
-            .iter()
-            .map(|(key, digest)| (key.clone(), digest.clone()))
-            .collect();
         let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, &str, &str)> =
             current
                 .iter()
-                .map(|(key, digest)| (key.kind, key.entity_id.as_str(), digest.as_str()))
+                .map(|(pos_key, entity_id, digest)| {
+                    (pos_key.kind, entity_id.as_str(), digest.as_str())
+                })
                 .collect();
 
         // Prune revoked/superseded stored cursors whose occurrence is no longer retained.
@@ -3454,6 +3511,7 @@ impl SessionCursorTracker {
                     entry.occurrence_digest.as_str(),
                 ))
         });
+        drop(current_occ);
         let dirty = store.entries.len() != before_len;
         if dirty && store.entries.capacity() > store.entries.len().saturating_mul(2).max(16) {
             store.entries.shrink_to_fit();
@@ -3467,33 +3525,36 @@ impl SessionCursorTracker {
             announced: std::collections::HashSet::new(),
             active_order: Vec::new(),
             active_set: std::collections::HashSet::new(),
-            hidden_anchors: std::collections::HashSet::new(),
+            hidden_anchors: std::array::from_fn(|_| std::collections::HashSet::new()),
             replace_generation_source: None,
             cached_replace_generation: None,
             cached_transcript_len: canonical_transcript.len(),
-            cached_digests,
+            cached_digests: Vec::with_capacity(current.len()),
         };
         tracker.rebuild_entry_index();
 
-        let mut replayed_entities = std::collections::HashSet::new();
+        let mut replayed_entities: std::collections::HashSet<(
+            crate::session::ForkCursorKind,
+            &str,
+        )> = std::collections::HashSet::with_capacity(replayed.len());
         for notification in replayed {
             match &notification.update {
                 wire::SessionUpdate::UserMessage(message) => {
                     replayed_entities.insert((
                         crate::session::ForkCursorKind::BeforeUserMessage,
-                        message.message_id.to_string(),
+                        message.message_id.0.as_ref(),
                     ));
                 }
                 wire::SessionUpdate::AgentMessage(message) => {
                     replayed_entities.insert((
                         crate::session::ForkCursorKind::AfterAgentMessage,
-                        message.message_id.to_string(),
+                        message.message_id.0.as_ref(),
                     ));
                 }
                 wire::SessionUpdate::ToolCallUpdate(call) => {
                     replayed_entities.insert((
                         crate::session::ForkCursorKind::AfterToolCall,
-                        call.tool_call_id.to_string(),
+                        call.tool_call_id.0.as_ref(),
                     ));
                 }
                 _ => {}
@@ -3511,14 +3572,13 @@ impl SessionCursorTracker {
                         .get(identity::KEY)
                         .and_then(Value::as_str)
                         .filter(|id| !id.is_empty())
+                        && !replayed_entities
+                            .contains(&(crate::session::ForkCursorKind::BeforeUserMessage, id))
                     {
-                        let key = (
+                        tracker.hidden_anchors[fork_cursor_kind_index(
                             crate::session::ForkCursorKind::BeforeUserMessage,
-                            id.to_owned(),
-                        );
-                        if !replayed_entities.contains(&key) {
-                            tracker.hidden_anchors.insert(key);
-                        }
+                        )]
+                        .insert(id.to_owned());
                     }
                 }
                 ItemKind::Assistant => {
@@ -3530,24 +3590,28 @@ impl SessionCursorTracker {
                                     .get(identity::KEY)
                                     .and_then(Value::as_str)
                                     .filter(|id| !id.is_empty())
-                                {
-                                    let key = (
+                                    && !replayed_entities.contains(&(
                                         crate::session::ForkCursorKind::AfterAgentMessage,
-                                        id.to_owned(),
-                                    );
-                                    if !replayed_entities.contains(&key) {
-                                        tracker.hidden_anchors.insert(key);
-                                    }
+                                        id,
+                                    ))
+                                {
+                                    tracker.hidden_anchors[fork_cursor_kind_index(
+                                        crate::session::ForkCursorKind::AfterAgentMessage,
+                                    )]
+                                    .insert(id.to_owned());
                                 }
                             }
-                            Part::ToolCall(call) if !call.id.0.is_empty() => {
-                                let key = (
+                            Part::ToolCall(call)
+                                if !call.id.0.is_empty()
+                                    && !replayed_entities.contains(&(
+                                        crate::session::ForkCursorKind::AfterToolCall,
+                                        call.id.0.as_str(),
+                                    )) =>
+                            {
+                                tracker.hidden_anchors[fork_cursor_kind_index(
                                     crate::session::ForkCursorKind::AfterToolCall,
-                                    call.id.0.clone(),
-                                );
-                                if !replayed_entities.contains(&key) {
-                                    tracker.hidden_anchors.insert(key);
-                                }
+                                )]
+                                .insert(call.id.0.clone());
                             }
                             _ => {}
                         }
@@ -3558,19 +3622,25 @@ impl SessionCursorTracker {
         }
 
         let mut updates = Vec::new();
-        for (key, occurrence_digest) in current {
-            let kind = key.kind;
-            let entity_id = key.entity_id;
-            if !replayed_entities.contains(&(kind, entity_id.clone())) {
-                tracker.hidden_anchors.insert((kind, entity_id));
+        for (pos_key, entity_id, occurrence_digest) in current {
+            let kind = pos_key.kind;
+            if !replayed_entities.contains(&(kind, entity_id.as_str())) {
+                tracker.hidden_anchors[fork_cursor_kind_index(kind)].insert(entity_id.clone());
+                tracker
+                    .cached_digests
+                    .push((pos_key, entity_id, occurrence_digest));
                 continue;
             }
             let anchor = boundary_anchor(kind, &entity_id);
-            let Some(cursor_id) = tracker.ensure_issued(kind, entity_id, occurrence_digest) else {
+            let cursor_id = tracker.ensure_issued(kind, &entity_id, &occurrence_digest);
+            tracker
+                .cached_digests
+                .push((pos_key, entity_id, occurrence_digest));
+            let Some(cursor_id) = cursor_id else {
                 continue;
             };
             tracker.announced.insert(cursor_id.clone());
-            tracker.active_set.insert(cursor_id.clone());
+            tracker.active_set.insert(cursor_id.0.as_ref().to_owned());
             tracker.active_order.push(cursor_id.clone());
             updates.push(wire::UpdateSessionNotification::new(
                 session_id.clone(),
@@ -3594,11 +3664,11 @@ impl SessionCursorTracker {
         }
         for (idx, entry) in self.store.entries.iter().enumerate() {
             self.entry_index
-                .entry((
-                    entry.kind,
-                    entry.entity_id.clone(),
-                    entry.occurrence_digest.clone(),
-                ))
+                .entry(EntryIndexKey {
+                    kind: entry.kind,
+                    entity_id: entry.entity_id.clone(),
+                    occurrence_digest: entry.occurrence_digest.clone(),
+                })
                 .or_insert(idx);
         }
     }
@@ -3616,11 +3686,13 @@ impl SessionCursorTracker {
     fn ensure_issued(
         &mut self,
         kind: crate::session::ForkCursorKind,
-        entity_id: String,
-        occurrence_digest: String,
+        entity_id: &str,
+        occurrence_digest: &str,
     ) -> Option<wire::CursorId> {
-        let key = (kind, entity_id, occurrence_digest);
-        if let Some(&idx) = self.entry_index.get(&key) {
+        if let Some(&idx) = self
+            .entry_index
+            .get(&(kind, entity_id, occurrence_digest) as &dyn EntryKeyBorrow)
+        {
             let existing = &self.store.entries[idx];
             return existing
                 .forkable
@@ -3628,14 +3700,23 @@ impl SessionCursorTracker {
         }
         let cursor_id = format!("cur-{}", crate::session::new_id());
         let idx = self.store.entries.len();
+        let entity_owned = entity_id.to_owned();
+        let digest_owned = occurrence_digest.to_owned();
         self.store.entries.push(crate::session::IssuedForkCursor {
             cursor_id: cursor_id.clone(),
-            kind: key.0,
-            entity_id: key.1.clone(),
-            occurrence_digest: key.2.clone(),
+            kind,
+            entity_id: entity_owned.clone(),
+            occurrence_digest: digest_owned.clone(),
             forkable: true,
         });
-        self.entry_index.insert(key, idx);
+        self.entry_index.insert(
+            EntryIndexKey {
+                kind,
+                entity_id: entity_owned,
+                occurrence_digest: digest_owned,
+            },
+            idx,
+        );
         self.dirty = true;
         Some(wire::CursorId::new(cursor_id))
     }
@@ -3661,77 +3742,134 @@ impl SessionCursorTracker {
         let can_reuse = current_gen.is_some()
             && current_gen == self.cached_replace_generation
             && transcript.len() >= self.cached_transcript_len;
-        if !can_reuse {
-            self.cached_digests.clear();
+        if can_reuse && transcript.len() == self.cached_transcript_len {
+            if let Some((root, store)) = self.take_dirty_snapshot() {
+                crate::session::save_fork_cursors(&root, &store);
+            }
+            return;
         }
+        let mut old_digests = std::mem::take(&mut self.cached_digests);
+        if !can_reuse {
+            old_digests.clear();
+        }
+        let mut old_idx = 0usize;
         let mut hash_scratch = Vec::new();
-        let mut current: Vec<(CachedBoundaryKey, String)> = Vec::new();
+        let mut current: Vec<(CachedBoundaryPos, String, String)> =
+            Vec::with_capacity(old_digests.len() + 4);
         crate::transcript::scan_fork_boundaries(
             transcript,
             identity::KEY,
             super::is_replayable_user_part,
             |source, prefix_len, source_end_idx| {
                 let (kind, entity_id) = boundary_source_key(&source);
-                let cache_key = CachedBoundaryKey {
+                let pos_key = CachedBoundaryPos {
                     kind,
-                    entity_id: entity_id.to_owned(),
                     prefix_len,
                     source_end_idx,
                 };
-                let digest = if can_reuse && source_end_idx < self.cached_transcript_len {
-                    if let Some(cached) = self.cached_digests.get(&cache_key) {
-                        cached.clone()
-                    } else {
-                        source.occurrence_digest(&mut hash_scratch)
+                if can_reuse && source_end_idx < self.cached_transcript_len {
+                    while old_idx < old_digests.len()
+                        && old_digests[old_idx].0.source_end_idx < source_end_idx
+                    {
+                        old_idx += 1;
                     }
-                } else {
-                    source.occurrence_digest(&mut hash_scratch)
-                };
-                current.push((cache_key, digest));
+                    if let Some(entry) = old_digests.get_mut(old_idx)
+                        && entry.0 == pos_key
+                        && entry.1 == entity_id
+                    {
+                        let cached_entity = std::mem::take(&mut entry.1);
+                        let cached_digest = std::mem::take(&mut entry.2);
+                        old_idx += 1;
+                        current.push((pos_key, cached_entity, cached_digest));
+                        return;
+                    }
+                }
+                let digest = source.occurrence_digest(&mut hash_scratch);
+                current.push((pos_key, entity_id.to_owned(), digest));
             },
         );
-        if current_gen.is_some() {
-            self.cached_digests = current
-                .iter()
-                .map(|(key, digest)| (key.clone(), digest.clone()))
-                .collect();
-            self.cached_replace_generation = current_gen;
-            self.cached_transcript_len = transcript.len();
-        } else {
-            self.cached_digests.clear();
-            self.cached_replace_generation = None;
-            self.cached_transcript_len = 0;
-        }
-        let current_occ: std::collections::HashSet<(crate::session::ForkCursorKind, &str, &str)> =
-            current
-                .iter()
-                .map(|(key, digest)| (key.kind, key.entity_id.as_str(), digest.as_str()))
-                .collect();
 
         // Permanently revoke and prune stored cursors whose occurrence is no longer retained.
         let mut revoked_ids: std::collections::HashSet<wire::CursorId> =
             std::collections::HashSet::new();
-        let before_len = self.store.entries.len();
-        self.store.entries.retain(|entry| {
-            let keep = entry.forkable
-                && current_occ.contains(&(
-                    entry.kind,
-                    entry.entity_id.as_str(),
-                    entry.occurrence_digest.as_str(),
-                ));
-            if !keep {
-                if entry.forkable {
-                    revoked_ids.insert(wire::CursorId::new(entry.cursor_id.clone()));
+        let mut matched_entries: Vec<Option<usize>> = Vec::new();
+        if !self.store.entries.is_empty() {
+            if self.entry_index.len() == self.store.entries.len() {
+                matched_entries.reserve(current.len());
+                let mut retained = vec![false; self.store.entries.len()];
+                let mut retained_count = 0usize;
+                for (pos_key, entity_id, digest) in &current {
+                    let matched = self
+                        .entry_index
+                        .get(&(pos_key.kind, entity_id.as_str(), digest.as_str())
+                            as &dyn EntryKeyBorrow)
+                        .copied();
+                    if let Some(idx) = matched
+                        && self.store.entries[idx].forkable
+                        && !retained[idx]
+                    {
+                        retained[idx] = true;
+                        retained_count += 1;
+                    }
+                    matched_entries.push(matched);
                 }
-                self.dirty = true;
+                if retained_count < self.store.entries.len() {
+                    let mut idx = 0usize;
+                    self.store.entries.retain(|entry| {
+                        let keep = retained[idx];
+                        idx += 1;
+                        if !keep {
+                            if entry.forkable {
+                                revoked_ids.insert(wire::CursorId::new(entry.cursor_id.clone()));
+                            }
+                            self.dirty = true;
+                        }
+                        keep
+                    });
+                    if self.store.entries.capacity()
+                        > self.store.entries.len().saturating_mul(2).max(16)
+                    {
+                        self.store.entries.shrink_to_fit();
+                    }
+                    self.rebuild_entry_index();
+                    matched_entries.clear();
+                }
+            } else {
+                let current_occ: std::collections::HashSet<(
+                    crate::session::ForkCursorKind,
+                    &str,
+                    &str,
+                )> = current
+                    .iter()
+                    .map(|(pos_key, entity_id, digest)| {
+                        (pos_key.kind, entity_id.as_str(), digest.as_str())
+                    })
+                    .collect();
+                let before_len = self.store.entries.len();
+                self.store.entries.retain(|entry| {
+                    let keep = entry.forkable
+                        && current_occ.contains(&(
+                            entry.kind,
+                            entry.entity_id.as_str(),
+                            entry.occurrence_digest.as_str(),
+                        ));
+                    if !keep {
+                        if entry.forkable {
+                            revoked_ids.insert(wire::CursorId::new(entry.cursor_id.clone()));
+                        }
+                        self.dirty = true;
+                    }
+                    keep
+                });
+                if self.store.entries.len() != before_len {
+                    if self.store.entries.capacity()
+                        > self.store.entries.len().saturating_mul(2).max(16)
+                    {
+                        self.store.entries.shrink_to_fit();
+                    }
+                    self.rebuild_entry_index();
+                }
             }
-            keep
-        });
-        if self.store.entries.len() != before_len {
-            if self.store.entries.capacity() > self.store.entries.len().saturating_mul(2).max(16) {
-                self.store.entries.shrink_to_fit();
-            }
-            self.rebuild_entry_index();
         }
 
         // Only send revocations for cursors actually announced on this attachment.
@@ -3745,7 +3883,7 @@ impl SessionCursorTracker {
             let mut revoked_for_attachment = Vec::new();
             self.active_order.retain(|id| {
                 if revoked_ids.contains(id) {
-                    self.active_set.remove(id);
+                    self.active_set.remove(id.0.as_ref());
                     revoked_for_attachment.push(id.clone());
                     false
                 } else {
@@ -3764,40 +3902,59 @@ impl SessionCursorTracker {
         }
 
         // Announce newly committed boundaries visible to this attachment in timeline order.
-        for (boundary_key, occurrence_digest) in current {
-            let kind = boundary_key.kind;
-            let entity_id = boundary_key.entity_id;
-            if !self.hidden_anchors.is_empty()
-                && self.hidden_anchors.contains(&(kind, entity_id.clone()))
-            {
+        let use_prematched = !matched_entries.is_empty();
+        for (i, (pos_key, entity_id, occurrence_digest)) in current.iter().enumerate() {
+            let kind = pos_key.kind;
+            let hidden = &self.hidden_anchors[fork_cursor_kind_index(kind)];
+            if !hidden.is_empty() && hidden.contains(entity_id.as_str()) {
                 continue;
             }
-            let key = (kind, entity_id, occurrence_digest);
-            let cursor_id = if let Some(&idx) = self.entry_index.get(&key) {
+            let existing_idx = if use_prematched {
+                matched_entries[i]
+            } else {
+                self.entry_index
+                    .get(&(kind, entity_id.as_str(), occurrence_digest.as_str())
+                        as &dyn EntryKeyBorrow)
+                    .copied()
+            };
+            let cursor_id = if let Some(idx) = existing_idx {
                 let existing = &self.store.entries[idx];
-                if !existing.forkable {
+                if !existing.forkable || self.active_set.contains(existing.cursor_id.as_str()) {
                     continue;
                 }
                 wire::CursorId::new(existing.cursor_id.clone())
             } else {
-                let Some(cursor_id) = self.ensure_issued(key.0, key.1.clone(), key.2) else {
+                let Some(cursor_id) = self.ensure_issued(kind, entity_id, occurrence_digest) else {
                     continue;
                 };
                 cursor_id
             };
-            if !self.active_set.insert(cursor_id.clone()) {
+            if !self.active_set.insert(cursor_id.0.as_ref().to_owned()) {
                 continue;
             }
             self.active_order.push(cursor_id.clone());
             let mut update =
                 wire::CursorUpdate::new(cursor_id.clone()).capabilities(fork_cursor_capabilities());
             if self.announced.insert(cursor_id) {
-                update = update.anchor(boundary_anchor(kind, &key.1));
+                update = update.anchor(boundary_anchor(kind, entity_id));
             }
             emit(wire::UpdateSessionNotification::new(
                 session_id.clone(),
                 wire::SessionUpdate::CursorUpdate(update),
             ));
+        }
+
+        if current_gen.is_some() {
+            if current.capacity() > current.len().saturating_mul(2).max(16) {
+                current.shrink_to_fit();
+            }
+            self.cached_digests = current;
+            self.cached_replace_generation = current_gen;
+            self.cached_transcript_len = transcript.len();
+        } else {
+            self.cached_digests.clear();
+            self.cached_replace_generation = None;
+            self.cached_transcript_len = 0;
         }
 
         if let Some((root, store)) = self.take_dirty_snapshot() {
@@ -3844,9 +4001,10 @@ fn transcript_replay(
     session_id: &wire::SessionId,
     transcript: &[Item],
 ) -> Vec<wire::UpdateSessionNotification> {
-    let mut replay = Vec::new();
+    let mut replay = Vec::with_capacity(transcript.len());
     let mut message_indices: HashMap<(wire::MessageId, bool), usize> = HashMap::new();
     let mut presentation_order: HashMap<wire::MessageId, (String, usize)> = HashMap::new();
+    let mut messages: Vec<(wire::MessageId, bool, Vec<wire::ContentBlock>)> = Vec::new();
     for (item_index, item) in transcript.iter().enumerate() {
         if model_switch::is_compact_marker(item) {
             continue;
@@ -3898,14 +4056,14 @@ fn transcript_replay(
                 }
             }
             ItemKind::Assistant => {
-                let mut messages: Vec<(wire::MessageId, bool, Vec<wire::ContentBlock>)> =
-                    Vec::new();
+                messages.clear();
                 for part in &item.parts {
                     if let Part::Reasoning(reasoning) = part
                         && let Some(sections) = reasoning.metadata.get(identity::SECTIONS_KEY)
-                        && let Ok(sections) = serde_json::from_value::<Vec<identity::ThoughtSection>>(
-                            sections.clone(),
-                        )
+                        && let Ok(sections) =
+                            <Vec<identity::ThoughtSection> as serde::Deserialize>::deserialize(
+                                sections,
+                            )
                     {
                         for section in sections {
                             if !section.group.is_empty() {
@@ -3958,7 +4116,7 @@ fn transcript_replay(
                         messages.push((id, thought, vec![content]));
                     }
                 }
-                for (id, thought, content) in messages {
+                for (id, thought, content) in messages.drain(..) {
                     // One streamed message can span multiple assistant items. Replay
                     // emits a full replacement, so accumulate rather than overwrite it.
                     if let Some(&index) = message_indices.get(&(id.clone(), thought)) {
@@ -11458,5 +11616,89 @@ for line in sys.stdin:
                 .is_empty(),
             "delete_workspace must remove the cursor sidecar cleanly"
         );
+    }
+
+    #[test]
+    fn cursor_sync_fast_path_flushes_dirty_store_and_preserves_append_and_rewrite_semantics() {
+        let root = tempfile::tempdir().unwrap();
+        let session_id = wire::SessionId::new("cursor-fast-path-session");
+        let make_user = |text: &str, id: &str| {
+            let mut item = Item::text(ItemKind::User, text);
+            item.metadata
+                .insert(identity::KEY.into(), Value::String(id.into()));
+            item
+        };
+        let make_agent = |text: &str, id: &str| {
+            let mut part = agentkit_core::TextPart::new(text);
+            part.metadata
+                .insert(identity::KEY.into(), Value::String(id.into()));
+            Item::new(ItemKind::Assistant, vec![Part::Text(part)])
+        };
+        let base = vec![
+            Item::text(ItemKind::System, "system prompt"),
+            make_user("turn one", "u1"),
+            make_agent("answer one", "a1"),
+        ];
+        // Pre-seed a stale persisted cursor so `open()` marks the tracker dirty.
+        let mut stale_store =
+            crate::session::DurableForkCursorStore::empty(session_id.to_string(), None);
+        stale_store.entries.push(crate::session::IssuedForkCursor {
+            cursor_id: "cur-stale".into(),
+            kind: crate::session::ForkCursorKind::AfterAgentMessage,
+            entity_id: "stale-agent".into(),
+            occurrence_digest: "deadbeef".into(),
+            forkable: true,
+        });
+        crate::session::save_fork_cursors(root.path(), &stale_store);
+
+        let replayed = partial_transcript_replay(&session_id, &base, None).unwrap();
+        let (mut tracker, initial_updates) = SessionCursorTracker::open(
+            Some(root.path().to_path_buf()),
+            &session_id,
+            None,
+            &base,
+            &replayed,
+        );
+        assert_eq!(initial_updates.len(), 2);
+        assert!(tracker.dirty);
+        let replace_gen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        tracker.track_replace_generation(Arc::clone(&replace_gen));
+
+        // Unchanged transcript takes the fast path, emits nothing, and flushes dirty state.
+        let mut unchanged_updates = Vec::new();
+        tracker.sync(&session_id, &base, |update| unchanged_updates.push(update));
+        assert!(unchanged_updates.is_empty());
+        assert!(!tracker.dirty);
+        let persisted =
+            crate::session::load_fork_cursors(root.path(), &session_id.to_string(), None);
+        assert_eq!(persisted.entries.len(), 2);
+        assert!(persisted.entries.iter().all(|e| e.cursor_id != "cur-stale"));
+
+        // Appending a turn reuses cached digests and emits only the new boundaries.
+        let mut extended = base;
+        extended.push(make_user("turn two", "u2"));
+        extended.push(make_agent("answer two", "a2"));
+        let mut appended_updates = Vec::new();
+        tracker.sync(&session_id, &extended, |update| {
+            appended_updates.push(update);
+        });
+        assert_eq!(appended_updates.len(), 2);
+
+        // Rewriting a retained item with a replace_generation bump revokes the stale cursor.
+        let a1_cursor = tracker
+            .store
+            .entries
+            .iter()
+            .find(|entry| entry.entity_id == "a1")
+            .map(|entry| wire::CursorId::new(entry.cursor_id.clone()))
+            .unwrap();
+        extended[2] = make_agent("answer one updated", "a1");
+        replace_gen.fetch_add(1, Ordering::AcqRel);
+        let mut rewrite_updates = Vec::new();
+        tracker.sync(&session_id, &extended, |update| {
+            rewrite_updates.push(update);
+        });
+        assert!(tracker.resolve_fork_prefix(&extended, &a1_cursor).is_err());
+        assert!(rewrite_updates.len() >= 2);
     }
 }

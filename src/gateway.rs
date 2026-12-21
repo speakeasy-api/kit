@@ -836,33 +836,20 @@ struct CommittedOwner {
     recovery_id: Option<String>,
     recovery_attempt: Option<u64>,
 }
-struct ByteCount(usize);
-impl std::io::Write for ByteCount {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 pub(crate) fn json_byte_len(value: &Value) -> usize {
-    let mut counter = ByteCount(0);
-    let _ = serde_json::to_writer(&mut counter, value);
-    counter.0
+    crate::compose_output::value_json_bytes_within(value, usize::MAX).unwrap_or(usize::MAX)
 }
 
 struct Attachment {
     id: String,
     touched: Instant,
     next: u64,
-    events: VecDeque<(u64, Value, usize)>,
+    events: VecDeque<(u64, Arc<Value>, usize)>,
     bytes: usize,
     live: bool,
 }
 impl Attachment {
-    fn push_sized(&mut self, message: Value, bytes: usize) -> bool {
+    fn push_sized(&mut self, message: Arc<Value>, bytes: usize) -> bool {
         if self.events.len() >= MAX_QUEUE || self.bytes + bytes > MAX_REPLAY {
             return false;
         }
@@ -898,7 +885,7 @@ struct Actor {
     // Native child sessions start idle; only lifecycle notifications change this.
     // Independent of bounded transcript retention, never inferred from text.
     state: Value,
-    journal: VecDeque<(Value, usize)>,
+    journal: VecDeque<(Arc<Value>, usize)>,
     journal_bytes: usize,
     replay_complete: bool,
     activity: watch::Sender<u64>,
@@ -1138,9 +1125,9 @@ impl Actor {
     }
     fn emit(&mut self, message: Value) {
         let bytes = json_byte_len(&message);
-        self.emit_sized(message, bytes);
+        self.emit_sized(Arc::new(message), bytes);
     }
-    fn emit_sized(&mut self, message: Value, bytes: usize) {
+    fn emit_sized(&mut self, message: Arc<Value>, bytes: usize) {
         if let Some(attachment) = &mut self.attachment {
             if !attachment.push_sized(message, bytes) {
                 let retired = self.attachment.take().map(|attachment| attachment.id);
@@ -1154,9 +1141,9 @@ impl Actor {
     #[cfg(test)]
     fn remember(&mut self, message: Value) {
         let bytes = json_byte_len(&message);
-        self.remember_sized(message, bytes);
+        self.remember_sized(Arc::new(message), bytes);
     }
-    fn remember_sized(&mut self, message: Value, bytes: usize) {
+    fn remember_sized(&mut self, message: Arc<Value>, bytes: usize) {
         self.journal_bytes += bytes;
         self.journal.push_back((message, bytes));
         while self.journal_bytes > MAX_REPLAY || self.journal.len() > MAX_QUEUE - 3 {
@@ -1198,10 +1185,11 @@ impl Actor {
                 result["configOptions"] = options.clone();
             }
             if self.attachment.as_ref().is_some_and(|a| a.live) {
-                self.remember_sized(message.clone(), bytes);
-                self.emit_sized(message, bytes);
+                let shared = Arc::new(message);
+                self.remember_sized(Arc::clone(&shared), bytes);
+                self.emit_sized(shared, bytes);
             } else {
-                self.remember_sized(message, bytes);
+                self.remember_sized(Arc::new(message), bytes);
             }
         } else if let Some(id) = message["id"].as_u64()
             && let Some(pending) = self.pending.remove(&id)
@@ -1308,14 +1296,20 @@ impl Actor {
         id: Value,
         replay: bool,
         attachment: &str,
-    ) -> Result<Vec<(Value, usize)>, Failure> {
+    ) -> Result<Vec<(Arc<Value>, usize)>, Failure> {
         if replay && !self.replay_complete {
             return Err(Failure::replay("full live replay is unavailable"));
         }
-        let mut messages: Vec<(Value, usize)> = if replay {
-            self.journal.iter().cloned().collect()
+        let mut messages: Vec<(Arc<Value>, usize)> = if replay {
+            let mut out = Vec::with_capacity(self.journal.len() + 3);
+            out.extend(
+                self.journal
+                    .iter()
+                    .map(|(message, bytes)| (Arc::clone(message), *bytes)),
+            );
+            out
         } else {
-            Vec::new()
+            Vec::with_capacity(3)
         };
         let options = result
             .get("configOptions")
@@ -1337,7 +1331,7 @@ impl Actor {
                 ),
             ]);
             let bytes = json_byte_len(&msg);
-            messages.push((msg, bytes));
+            messages.push((Arc::new(msg), bytes));
         }
         result["sessionId"] = self.id.clone().into();
         result["_meta"]["kit/gateway"] = object([
@@ -1348,7 +1342,7 @@ impl Actor {
         ]);
         let response = object([("jsonrpc", "2.0".into()), ("id", id), ("result", result)]);
         let bytes = json_byte_len(&response);
-        messages.push((response, bytes));
+        messages.push((Arc::new(response), bytes));
         if messages.iter().any(|(_, bytes)| *bytes > MAX_HTTP_FRAME)
             || messages.len() > MAX_QUEUE
             || messages.iter().map(|(_, bytes)| *bytes).sum::<usize>() > MAX_REPLAY
@@ -1604,7 +1598,10 @@ impl Actor {
                     .iter()
                     .take(128)
                     .map(|(sequence, message, _)| {
-                        object([("cursor", (*sequence).into()), ("message", message.clone())])
+                        object([
+                            ("cursor", (*sequence).into()),
+                            ("message", message.as_ref().clone()),
+                        ])
                     })
                     .collect();
                 Ok(object([
@@ -1630,7 +1627,7 @@ impl Actor {
                     return Err(Failure::bad("invalid ACP message"));
                 }
                 if let Some(session) = message["params"].get("sessionId")
-                    && session != &Value::String(self.id.clone())
+                    && session.as_str() != Some(self.id.as_str())
                 {
                     return Err(Failure::bad("ACP session does not match gateway session"));
                 }

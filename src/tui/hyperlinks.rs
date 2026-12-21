@@ -8,7 +8,7 @@ use std::{
     rc::Rc,
 };
 
-use super::wrap::LinkHit;
+use super::wrap::{LinkHit, RowLinks};
 use crossterm::{
     cursor::{Hide, RestorePosition, SavePosition, Show},
     queue,
@@ -27,16 +27,102 @@ struct Link {
     url: String,
 }
 
-type Links = BTreeMap<(u16, u16), Rc<Link>>;
+#[derive(PartialEq, Eq)]
+struct LinkRun {
+    y: u16,
+    start_x: u16,
+    end_x: u16,
+    link: Rc<Link>,
+}
+
+#[derive(Default, PartialEq, Eq)]
+struct Links {
+    runs: Vec<LinkRun>,
+}
+
+impl Links {
+    fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.runs.clear();
+    }
+
+    fn push_cell(&mut self, x: u16, y: u16, link: &Rc<Link>) {
+        if let Some(last) = self.runs.last_mut()
+            && last.y == y
+            && last.end_x == x
+            && (Rc::ptr_eq(&last.link, link) || *last.link == **link)
+        {
+            last.end_x = x.saturating_add(1);
+            return;
+        }
+        self.runs.push(LinkRun {
+            y,
+            start_x: x,
+            end_x: x.saturating_add(1),
+            link: Rc::clone(link),
+        });
+    }
+
+    fn get(&self, x: u16, y: u16) -> Option<&Rc<Link>> {
+        let index = self
+            .runs
+            .partition_point(|run| (run.y, run.end_x) <= (y, x));
+        let run = self.runs.get(index)?;
+        (run.y == y && x >= run.start_x && x < run.end_x).then_some(&run.link)
+    }
+}
+
 const OSC8_OPEN: &[u8] = b"\x1b]8;";
 const OSC8_CLOSE: &[u8] = b"\x1b]8;;\x1b\\";
 
-type SpanCache = HashMap<(u16, usize, usize), Vec<(Rc<str>, Rc<Link>)>>;
+enum CachedSpan {
+    One(Rc<str>, Rc<Link>),
+    Many(Vec<(Rc<str>, Rc<Link>)>),
+}
+
+impl CachedSpan {
+    fn find(&self, url: &str) -> Option<(&Rc<str>, &Rc<Link>)> {
+        match self {
+            Self::One(raw, link) => (raw.as_ref() == url).then_some((raw, link)),
+            Self::Many(items) => items
+                .iter()
+                .find(|(raw, _)| raw.as_ref() == url)
+                .map(|(raw, link)| (raw, link)),
+        }
+    }
+
+    fn insert(&mut self, raw: Rc<str>, link: Rc<Link>) {
+        match self {
+            Self::One(existing_raw, existing_link) => {
+                if existing_raw.as_ref() != raw.as_ref() {
+                    let prev = (Rc::clone(existing_raw), Rc::clone(existing_link));
+                    *self = Self::Many(vec![prev, (raw, link)]);
+                }
+            }
+            Self::Many(items) => {
+                if !items
+                    .iter()
+                    .any(|(existing, _)| existing.as_ref() == raw.as_ref())
+                {
+                    items.push((raw, link));
+                }
+            }
+        }
+    }
+}
+
+type SpanCache = HashMap<(u16, usize, usize), CachedSpan>;
 
 #[derive(Default)]
 struct Metadata {
     links: Links,
+    scratch_links: Links,
     spans: SpanCache,
+    scratch_spans: SpanCache,
+    hits_buf: Vec<(usize, usize, Rc<Link>)>,
     forced: Vec<(u16, u16, Cell)>,
 }
 
@@ -92,15 +178,15 @@ impl<W: Write> HyperlinkBackend<W> {
 }
 
 #[cfg(test)]
-pub struct FrameLinks {
-    pub rows: Vec<Vec<LinkHit>>,
+pub struct FrameLinks<R = Vec<LinkHit>> {
+    pub rows: Vec<R>,
     pub left: usize,
     pub top: usize,
     pub obscured: bool,
 }
 
-pub struct FrameLinksRef<'a> {
-    pub rows: &'a [Vec<LinkHit>],
+pub struct FrameLinksRef<'a, R = RowLinks> {
+    pub rows: &'a [R],
     pub left: usize,
     pub top: usize,
     pub obscured: bool,
@@ -109,9 +195,9 @@ pub struct FrameLinksRef<'a> {
 /// Enclose *all* terminal output, including autoresize and cursor updates.
 /// Cursor visibility requests are deferred until after Ratatui positions it.
 #[cfg(test)]
-pub fn draw<W: Write>(
+pub fn draw<W: Write, R: AsRef<[LinkHit]>>(
     terminal: &mut Terminal<HyperlinkBackend<W>>,
-    render: impl FnOnce(&mut Frame<'_>) -> FrameLinks,
+    render: impl FnOnce(&mut Frame<'_>) -> FrameLinks<R>,
 ) -> io::Result<()> {
     let mut rendered = None;
     draw_with(
@@ -137,11 +223,11 @@ pub fn draw<W: Write>(
 
 /// Enclose *all* terminal output while borrowing hyperlink rows directly from
 /// `state` after `render` finishes, avoiding a per-frame `Vec<Vec<LinkHit>>` clone.
-pub fn draw_with<W: Write, T>(
+pub fn draw_with<W: Write, T, R: AsRef<[LinkHit]>>(
     terminal: &mut Terminal<HyperlinkBackend<W>>,
     state: &mut T,
     render: impl FnOnce(&mut Frame<'_>, &mut T),
-    links: impl FnOnce(&T) -> FrameLinksRef<'_>,
+    links: impl FnOnce(&T) -> FrameLinksRef<'_, R>,
 ) -> io::Result<()> {
     let metadata = Rc::clone(&terminal.backend().metadata);
     let was_visible = terminal.backend().cursor_visible;
@@ -151,17 +237,28 @@ pub fn draw_with<W: Write, T>(
                 render(frame, state);
                 let rendered = links(state);
                 let mut previous = metadata.borrow_mut();
-                let (next, next_spans) = prepare(
+                prepare(
                     frame.buffer_mut(),
                     rendered.rows,
                     rendered.left,
                     rendered.top,
                     rendered.obscured,
-                    &previous.spans,
+                    &mut previous,
                 );
-                previous.forced = invalidate(frame.buffer_mut(), &previous.links, &next);
-                previous.links = next;
-                previous.spans = next_spans;
+                let Metadata {
+                    links,
+                    scratch_links,
+                    spans,
+                    scratch_spans,
+                    forced,
+                    ..
+                } = &mut *previous;
+                invalidate(frame.buffer_mut(), links, scratch_links, forced);
+                std::mem::swap(links, scratch_links);
+                std::mem::swap(spans, scratch_spans);
+                // Release previous frame's Rc<Link> handles while keeping capacities.
+                scratch_links.clear();
+                scratch_spans.clear();
             })
             .map(|_| ())
     });
@@ -171,23 +268,30 @@ pub fn draw_with<W: Write, T>(
     result.and(cleanup)
 }
 
-fn prepare(
+fn prepare<R: AsRef<[LinkHit]>>(
     buffer: &Buffer,
-    rows: &[Vec<LinkHit>],
+    rows: &[R],
     left: usize,
     top: usize,
     obscured: bool,
-    previous_spans: &SpanCache,
-) -> (Links, SpanCache) {
-    let mut links = Links::new();
-    let mut next_spans = SpanCache::new();
+    metadata: &mut Metadata,
+) {
+    let Metadata {
+        scratch_links: links,
+        spans: previous_spans,
+        scratch_spans: next_spans,
+        hits_buf,
+        ..
+    } = metadata;
+    links.clear();
+    next_spans.clear();
     if obscured {
-        return (links, next_spans);
+        return;
     }
     let area_left = usize::from(buffer.area.left());
     let area_right = usize::from(buffer.area.right());
-    let mut hits_buf: Vec<(usize, usize, Rc<Link>)> = Vec::new();
     for (row, hits) in rows.iter().enumerate() {
+        let hits = hits.as_ref();
         let Some(y) = top.checked_add(row).and_then(|y| u16::try_from(y).ok()) else {
             continue;
         };
@@ -216,12 +320,10 @@ fn prepare(
             row_min_x = row_min_x.min(clipped_start);
             row_max_x = row_max_x.max(clipped_end);
             let span_key = (y, clipped_start, clipped_end);
-            let (raw_url, link) = if let Some((cached_url, cached_link)) =
-                previous_spans.get(&span_key).and_then(|candidates| {
-                    candidates
-                        .iter()
-                        .find(|(raw_url, _)| raw_url.as_ref() == hit.url.as_str())
-                }) {
+            let (raw_url, link) = if let Some((cached_url, cached_link)) = previous_spans
+                .get(&span_key)
+                .and_then(|cached| cached.find(hit.url.as_str()))
+            {
                 (Rc::clone(cached_url), Rc::clone(cached_link))
             } else {
                 let url = escape_url(&hit.url);
@@ -238,12 +340,13 @@ fn prepare(
                 );
                 (Rc::<str>::from(hit.url.as_str()), Rc::new(Link { id, url }))
             };
-            let bucket = next_spans.entry(span_key).or_default();
-            if !bucket
-                .iter()
-                .any(|(existing_url, _)| existing_url.as_ref() == raw_url.as_ref())
-            {
-                bucket.push((raw_url, Rc::clone(&link)));
+            match next_spans.entry(span_key) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(CachedSpan::One(raw_url, Rc::clone(&link)));
+                }
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().insert(raw_url, Rc::clone(&link));
+                }
             }
             hits_buf.push((start, end, link));
         }
@@ -267,27 +370,40 @@ fn prepare(
             if let Some((_, _, link)) = hits_buf.iter().rev().find(|(start, end, _)| {
                 start < end && usize::from(x) < *end && usize::from(covered_until) > *start
             }) {
-                links.insert((x, y), Rc::clone(link));
+                links.push_cell(x, y, link);
             }
         }
     }
-    (links, next_spans)
+    hits_buf.clear();
 }
 
-fn invalidate(buffer: &Buffer, old: &Links, new: &Links) -> Vec<(u16, u16, Cell)> {
-    let mut forced = Vec::new();
+fn invalidate(buffer: &Buffer, old: &Links, new: &Links, forced: &mut Vec<(u16, u16, Cell)>) {
+    forced.clear();
     if old == new {
-        return forced;
+        return;
     }
-    let touched_rows: std::collections::BTreeSet<u16> = old
-        .keys()
-        .chain(new.keys())
-        .map(|&(_, y)| y)
-        .filter(|&y| y >= buffer.area.top() && y < buffer.area.bottom())
-        .collect();
+    let top = buffer.area.top();
+    let bottom = buffer.area.bottom();
+    let mut old_idx = old.runs.partition_point(|run| run.y < top);
+    let mut new_idx = new.runs.partition_point(|run| run.y < top);
     // Walk grapheme starts only on rows with old or new links, never the
-    // continuation cell or an image's Skip cell.
-    for y in touched_rows {
+    // continuation cell or an image's Skip cell. Both `runs` slices are sorted
+    // by `(y, start_x)`, so a two-pointer merge avoids allocating a row set.
+    while let Some(y) = match (
+        old.runs.get(old_idx).filter(|run| run.y < bottom),
+        new.runs.get(new_idx).filter(|run| run.y < bottom),
+    ) {
+        (Some(a), Some(b)) => Some(a.y.min(b.y)),
+        (Some(a), None) => Some(a.y),
+        (None, Some(b)) => Some(b.y),
+        (None, None) => None,
+    } {
+        while old.runs.get(old_idx).is_some_and(|run| run.y == y) {
+            old_idx += 1;
+        }
+        while new.runs.get(new_idx).is_some_and(|run| run.y == y) {
+            new_idx += 1;
+        }
         let mut x = buffer.area.left();
         while x < buffer.area.right() {
             let cell = &buffer[(x, y)];
@@ -295,14 +411,13 @@ fn invalidate(buffer: &Buffer, old: &Links, new: &Links) -> Vec<(u16, u16, Cell)
                 .saturating_add(cell.cell_width().max(1))
                 .min(buffer.area.right());
             if !cell_is_skipped(cell)
-                && (x..end).any(|column| old.get(&(column, y)) != new.get(&(column, y)))
+                && (x..end).any(|column| old.get(column, y) != new.get(column, y))
             {
                 forced.push((x, y, cell.clone()));
             }
             x = end;
         }
     }
-    forced
 }
 
 #[allow(deprecated)]
@@ -331,48 +446,34 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
         if forced.is_empty() && links.is_empty() {
             return self.inner.draw(content);
         }
-        // Merge metadata-only updates with the real diff before printing. Using
-        // AlwaysUpdate on the frame would persist in Ratatui's previous buffer
-        // and cause a redundant repaint when that marker disappears next frame.
-        let mut extra: BTreeMap<_, _> =
-            forced.iter().map(|(x, y, cell)| ((*y, *x), cell)).collect();
-        let updates: Vec<_> = content
-            .inspect(|(x, y, _)| {
-                extra.remove(&(*y, *x));
-            })
-            .collect();
-        // Preserve Ratatui's order: VS16 wide-grapheme updates can clear
-        // continuation cells *before* printing their leading grapheme.
-        let mut content = extra
-            .into_iter()
-            .map(|((y, x), cell)| (x, y, cell))
-            .chain(updates)
-            .peekable();
-        while let Some(&(x, y, _)) = content.peek() {
-            let target = links.get(&(x, y));
-            if let Some(link) = target {
-                self.inner.write_all(OSC8_OPEN)?;
-                write!(self.inner, "id={};", link.id)?;
-                self.inner.write_all(link.url.as_bytes())?;
-                self.inner.write_all(b"\x1b\\")?;
-            }
-            let run = std::iter::from_fn(|| {
-                let &(x, y, _) = content.peek()?;
-                if links.get(&(x, y)) == target {
-                    content.next()
-                } else {
-                    None
-                }
-            });
-            let result = self.inner.draw(run);
-            let close = if target.is_some() {
-                self.inner.write_all(OSC8_CLOSE)
-            } else {
-                Ok(())
-            };
-            result.and(close)?;
-        }
-        Ok(())
+        let result = if forced.is_empty() {
+            draw_linked_runs(&mut self.inner, links, content)
+        } else {
+            // Merge metadata-only updates with the real diff before printing. Using
+            // AlwaysUpdate on the frame would persist in Ratatui's previous buffer
+            // and cause a redundant repaint when that marker disappears next frame.
+            let mut extra: BTreeMap<_, _> =
+                forced.iter().map(|(x, y, cell)| ((*y, *x), cell)).collect();
+            let updates: Vec<_> = content
+                .inspect(|(x, y, _)| {
+                    extra.remove(&(*y, *x));
+                })
+                .collect();
+            // Preserve Ratatui's order: VS16 wide-grapheme updates can clear
+            // continuation cells *before* printing their leading grapheme.
+            draw_linked_runs(
+                &mut self.inner,
+                links,
+                extra
+                    .into_iter()
+                    .map(|((y, x), cell)| (x, y, cell))
+                    .chain(updates),
+            )
+        };
+        let mut forced = forced;
+        forced.clear();
+        metadata.forced = forced;
+        result
     }
     fn hide_cursor(&mut self) -> io::Result<()> {
         self.cursor_visible = false;
@@ -397,7 +498,12 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
         self.inner.set_cursor_position(p)
     }
     fn clear(&mut self) -> io::Result<()> {
-        self.metadata.borrow_mut().links.clear();
+        let mut metadata = self.metadata.borrow_mut();
+        metadata.links.clear();
+        metadata.scratch_links.clear();
+        metadata.spans.clear();
+        metadata.scratch_spans.clear();
+        metadata.hits_buf.clear();
         self.inner.clear()
     }
     fn clear_region(&mut self, kind: ClearType) -> io::Result<()> {
@@ -415,6 +521,43 @@ impl<W: Write> Backend for HyperlinkBackend<W> {
     fn flush(&mut self) -> io::Result<()> {
         Backend::flush(&mut self.inner)
     }
+}
+
+fn draw_linked_runs<'a, W, I>(
+    inner: &mut CrosstermBackend<W>,
+    links: &Links,
+    content: I,
+) -> io::Result<()>
+where
+    W: Write,
+    I: Iterator<Item = (u16, u16, &'a Cell)>,
+{
+    let mut content = content.peekable();
+    while let Some(&(x, y, _)) = content.peek() {
+        let target = links.get(x, y);
+        if let Some(link) = target {
+            inner.write_all(OSC8_OPEN)?;
+            write!(inner, "id={};", link.id)?;
+            inner.write_all(link.url.as_bytes())?;
+            inner.write_all(b"\x1b\\")?;
+        }
+        let run = std::iter::from_fn(|| {
+            let &(x, y, _) = content.peek()?;
+            if links.get(x, y) == target {
+                content.next()
+            } else {
+                None
+            }
+        });
+        let result = inner.draw(run);
+        let close = if target.is_some() {
+            inner.write_all(OSC8_CLOSE)
+        } else {
+            Ok(())
+        };
+        result.and(close)?;
+    }
+    Ok(())
 }
 
 fn escape_url(url: &str) -> String {
@@ -479,7 +622,7 @@ mod tests {
                         url: url.into(),
                     })
                     .into_iter()
-                    .collect(),
+                    .collect::<Vec<_>>(),
                 ],
                 left: 0,
                 top: 0,
@@ -921,12 +1064,43 @@ mod tests {
             },
         )
         .unwrap();
-        let result = draw(&mut terminal, |_| {
+        let result = draw(&mut terminal, |_| -> FrameLinks {
             panic!("must not render after failed begin")
         });
         assert!(result.is_err());
         let text = output(&capture);
         assert!(!text.contains("\x1b8"));
         assert!(text.ends_with("\x1b[?25h\x1b[?2026l"));
+    }
+
+    #[test]
+    fn links_run_coalescing_preserves_gaps_and_distinct_links() {
+        let mut links = Links::default();
+        let first = Rc::new(Link {
+            id: "a".into(),
+            url: "https://a.example".into(),
+        });
+        let second = Rc::new(Link {
+            id: "b".into(),
+            url: "https://b.example".into(),
+        });
+        // Contiguous cells coalesce into one run; skipped cell 4 creates a gap.
+        links.push_cell(2, 1, &first);
+        links.push_cell(3, 1, &first);
+        links.push_cell(5, 1, &first);
+        links.push_cell(6, 1, &second);
+        links.push_cell(2, 2, &first);
+
+        assert_eq!(links.runs.len(), 4);
+        let url_at = |x, y| links.get(x, y).map(|link| link.url.as_str());
+        assert_eq!(url_at(1, 1), None);
+        assert_eq!(url_at(2, 1), Some("https://a.example"));
+        assert_eq!(url_at(3, 1), Some("https://a.example"));
+        assert_eq!(url_at(4, 1), None);
+        assert_eq!(url_at(5, 1), Some("https://a.example"));
+        assert_eq!(url_at(6, 1), Some("https://b.example"));
+        assert_eq!(url_at(7, 1), None);
+        assert_eq!(url_at(2, 2), Some("https://a.example"));
+        assert_eq!(url_at(2, 3), None);
     }
 }

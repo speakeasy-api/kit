@@ -14,6 +14,7 @@ use agentkit_loop::{
 };
 use async_trait::async_trait;
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     sync::Arc,
     time::Instant,
@@ -141,19 +142,589 @@ fn truncate_chars(value: &str, limit: usize) -> Option<String> {
     Some(format!("{}\n[truncated]", &value[..cutoff]))
 }
 
+const TRUNCATED_MARKER: &str = "\n[truncated]";
+
 fn truncate_bytes(value: &str, limit: usize) -> Option<String> {
     if value.len() <= limit {
         return None;
     }
-    const MARKER: &str = "\n[truncated]";
-    if limit <= MARKER.len() {
-        return Some(MARKER[..limit].to_string());
+    if limit <= TRUNCATED_MARKER.len() {
+        return Some(TRUNCATED_MARKER[..limit].to_string());
     }
-    let mut cutoff = limit - MARKER.len();
+    let mut cutoff = limit - TRUNCATED_MARKER.len();
     while !value.is_char_boundary(cutoff) {
         cutoff -= 1;
     }
-    Some(format!("{}{}", &value[..cutoff], MARKER))
+    Some(format!("{}{}", &value[..cutoff], TRUNCATED_MARKER))
+}
+
+struct BoundedPrefixWriter {
+    buf: Vec<u8>,
+    limit: usize,
+    exceeded: bool,
+}
+
+impl BoundedPrefixWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::with_capacity(limit.min(8 * 1024)),
+            limit,
+            exceeded: false,
+        }
+    }
+
+    fn write_bytes(&mut self, data: &[u8]) -> bool {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() <= remaining {
+            self.buf.extend_from_slice(data);
+            return true;
+        }
+        self.buf.extend_from_slice(&data[..remaining]);
+        self.exceeded = true;
+        false
+    }
+
+    fn finish_truncated(mut self) -> Option<String> {
+        if self.limit <= TRUNCATED_MARKER.len() {
+            return Some(TRUNCATED_MARKER[..self.limit].to_string());
+        }
+        let cutoff = self.limit - TRUNCATED_MARKER.len();
+        self.buf.truncate(cutoff);
+        let valid_len = match std::str::from_utf8(&self.buf) {
+            Ok(_) => self.buf.len(),
+            Err(error) => error.valid_up_to(),
+        };
+        self.buf.truncate(valid_len);
+        self.buf.extend_from_slice(TRUNCATED_MARKER.as_bytes());
+        String::from_utf8(self.buf).ok()
+    }
+}
+
+impl std::io::Write for BoundedPrefixWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.write_bytes(data) {
+            Ok(data.len())
+        } else {
+            Err(std::io::Error::other("compaction output limit exceeded"))
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Emits a JSON-escaped string while scanning only up to the writer's remaining
+/// byte budget, avoiding multi-megabyte scans on long unescaped strings.
+fn write_bounded_json_str(writer: &mut BoundedPrefixWriter, value: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    if !writer.write_bytes(b"\"") {
+        return false;
+    }
+    let bytes = value.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        let remaining = writer.limit.saturating_sub(writer.buf.len());
+        if remaining == 0 {
+            writer.exceeded = true;
+            return false;
+        }
+        // Only scan enough bytes to fill the remaining budget plus one byte so
+        // an oversized unescaped run stops in O(limit) work.
+        let scan_end = index
+            .saturating_add(remaining)
+            .saturating_add(1)
+            .min(bytes.len());
+        let mut run_end = index;
+        while run_end < scan_end {
+            let byte = bytes[run_end];
+            if byte < 0x20 || byte == b'"' || byte == b'\\' {
+                break;
+            }
+            run_end += 1;
+        }
+        if run_end > index && !writer.write_bytes(&bytes[index..run_end]) {
+            return false;
+        }
+        index = run_end;
+        if index < scan_end {
+            let byte = bytes[index];
+            let escaped: &[u8] = match byte {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                0x08 => b"\\b",
+                0x0c => b"\\f",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                _ => {
+                    let seq = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(byte >> 4) as usize],
+                        HEX[(byte & 0x0f) as usize],
+                    ];
+                    if !writer.write_bytes(&seq) {
+                        return false;
+                    }
+                    index += 1;
+                    continue;
+                }
+            };
+            if !writer.write_bytes(escaped) {
+                return false;
+            }
+            index += 1;
+        }
+    }
+    writer.write_bytes(b"\"")
+}
+
+const SERDE_JSON_NUMBER_TOKEN: &str = "$serde_json::private::Number";
+const SERDE_JSON_RAW_VALUE_TOKEN: &str = "$serde_json::private::RawValue";
+
+/// Compact `serde::Serializer` that stops scanning and writing as soon as
+/// `BoundedPrefixWriter` reaches `limit`, including inside multi-megabyte
+/// unescaped string runs across both `ToolOutput::Structured` and `ToolOutput::Parts`.
+struct BoundedJsonSerializer<'a> {
+    writer: &'a mut BoundedPrefixWriter,
+    raw_fragment: bool,
+}
+
+#[derive(Debug)]
+struct BoundedSerError(String);
+
+impl std::fmt::Display for BoundedSerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BoundedSerError {}
+
+impl serde::ser::Error for BoundedSerError {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+        Self(msg.to_string())
+    }
+}
+
+impl BoundedJsonSerializer<'_> {
+    fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), BoundedSerError> {
+        if self.writer.write_bytes(bytes) {
+            Ok(())
+        } else {
+            Err(BoundedSerError(String::new()))
+        }
+    }
+
+    fn write_str_json(&mut self, value: &str) -> Result<(), BoundedSerError> {
+        if write_bounded_json_str(self.writer, value) {
+            Ok(())
+        } else {
+            Err(BoundedSerError(String::new()))
+        }
+    }
+
+    fn write_via_serde_json<T: serde::Serialize + ?Sized>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), BoundedSerError> {
+        serde_json::to_writer(&mut *self.writer, value)
+            .map_err(|error| BoundedSerError(error.to_string()))
+    }
+}
+
+struct BoundedSeq<'a, 'b> {
+    ser: &'a mut BoundedJsonSerializer<'b>,
+    first: bool,
+    close: &'static [u8],
+}
+
+impl serde::ser::SerializeSeq for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if !self.first {
+            self.ser.write_bytes(b",")?;
+        }
+        self.first = false;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.ser.write_bytes(self.close)
+    }
+}
+
+impl serde::ser::SerializeTuple for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_element<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+impl serde::ser::SerializeTupleStruct for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+impl serde::ser::SerializeTupleVariant for BoundedSeq<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeSeq::serialize_element(self, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeSeq::end(self)
+    }
+}
+
+struct BoundedMap<'a, 'b> {
+    ser: &'a mut BoundedJsonSerializer<'b>,
+    first: bool,
+    close: &'static [u8],
+    raw_token: Option<&'static str>,
+}
+
+impl serde::ser::SerializeMap for BoundedMap<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_key<T: ?Sized + serde::Serialize>(&mut self, key: &T) -> Result<(), Self::Error> {
+        if !self.first {
+            self.ser.write_bytes(b",")?;
+        }
+        self.first = false;
+        key.serialize(&mut *self.ser)
+    }
+
+    fn serialize_value<T: ?Sized + serde::Serialize>(
+        &mut self,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        self.ser.write_bytes(b":")?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.ser.write_bytes(self.close)
+    }
+}
+
+impl serde::ser::SerializeStruct for BoundedMap<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        if let Some(token) = self.raw_token {
+            if key != token {
+                return Err(BoundedSerError(format!(
+                    "unexpected serde_json token field {key}"
+                )));
+            }
+            self.ser.raw_fragment = true;
+            let result = value.serialize(&mut *self.ser);
+            self.ser.raw_fragment = false;
+            return result;
+        }
+        if !self.first {
+            self.ser.write_bytes(b",")?;
+        }
+        self.first = false;
+        self.ser.write_str_json(key)?;
+        self.ser.write_bytes(b":")?;
+        value.serialize(&mut *self.ser)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        self.ser.write_bytes(self.close)
+    }
+}
+
+impl serde::ser::SerializeStructVariant for BoundedMap<'_, '_> {
+    type Ok = ();
+    type Error = BoundedSerError;
+
+    fn serialize_field<T: ?Sized + serde::Serialize>(
+        &mut self,
+        key: &'static str,
+        value: &T,
+    ) -> Result<(), Self::Error> {
+        serde::ser::SerializeStruct::serialize_field(self, key, value)
+    }
+
+    fn end(self) -> Result<Self::Ok, Self::Error> {
+        serde::ser::SerializeStruct::end(self)
+    }
+}
+
+impl<'a, 'b> serde::Serializer for &'a mut BoundedJsonSerializer<'b> {
+    type Ok = ();
+    type Error = BoundedSerError;
+    type SerializeSeq = BoundedSeq<'a, 'b>;
+    type SerializeTuple = BoundedSeq<'a, 'b>;
+    type SerializeTupleStruct = BoundedSeq<'a, 'b>;
+    type SerializeTupleVariant = BoundedSeq<'a, 'b>;
+    type SerializeMap = BoundedMap<'a, 'b>;
+    type SerializeStruct = BoundedMap<'a, 'b>;
+    type SerializeStructVariant = BoundedMap<'a, 'b>;
+
+    fn serialize_bool(self, v: bool) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(if v { b"true" } else { b"false" })
+    }
+
+    fn serialize_i8(self, v: i8) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i16(self, v: i16) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i32(self, v: i32) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i64(self, v: i64) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u8(self, v: u8) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u16(self, v: u16) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u32(self, v: u32) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u64(self, v: u64) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_u128(self, v: u128) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_f32(self, v: f32) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+        self.write_via_serde_json(&v)
+    }
+
+    fn serialize_char(self, v: char) -> Result<Self::Ok, Self::Error> {
+        let mut buf = [0u8; 4];
+        self.write_str_json(v.encode_utf8(&mut buf))
+    }
+
+    fn serialize_str(self, v: &str) -> Result<Self::Ok, Self::Error> {
+        if self.raw_fragment {
+            self.write_bytes(v.as_bytes())
+        } else {
+            self.write_str_json(v)
+        }
+    }
+
+    fn serialize_bytes(self, v: &[u8]) -> Result<Self::Ok, Self::Error> {
+        use serde::ser::SerializeSeq as _;
+        let mut seq = self.serialize_seq(Some(v.len()))?;
+        for byte in v {
+            seq.serialize_element(byte)?;
+        }
+        seq.end()
+    }
+
+    fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"null")
+    }
+
+    fn serialize_some<T: ?Sized + serde::Serialize>(
+        self,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"null")
+    }
+
+    fn serialize_unit_struct(self, _name: &'static str) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"null")
+    }
+
+    fn serialize_unit_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+    ) -> Result<Self::Ok, Self::Error> {
+        self.write_str_json(variant)
+    }
+
+    fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+        self,
+        _name: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        value.serialize(self)
+    }
+
+    fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        value: &T,
+    ) -> Result<Self::Ok, Self::Error> {
+        self.write_bytes(b"{")?;
+        self.write_str_json(variant)?;
+        self.write_bytes(b":")?;
+        value.serialize(&mut *self)?;
+        self.write_bytes(b"}")
+    }
+
+    fn serialize_seq(self, _len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+        self.write_bytes(b"[")?;
+        Ok(BoundedSeq {
+            ser: self,
+            first: true,
+            close: b"]",
+        })
+    }
+
+    fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_struct(
+        self,
+        _name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+        self.serialize_seq(Some(len))
+    }
+
+    fn serialize_tuple_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        self.write_bytes(b"{")?;
+        self.write_str_json(variant)?;
+        self.write_bytes(b":[")?;
+        Ok(BoundedSeq {
+            ser: self,
+            first: true,
+            close: b"]}",
+        })
+    }
+
+    fn serialize_map(self, _len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+        self.write_bytes(b"{")?;
+        Ok(BoundedMap {
+            ser: self,
+            first: true,
+            close: b"}",
+            raw_token: None,
+        })
+    }
+
+    fn serialize_struct(
+        self,
+        name: &'static str,
+        len: usize,
+    ) -> Result<Self::SerializeStruct, Self::Error> {
+        if matches!(name, SERDE_JSON_NUMBER_TOKEN | SERDE_JSON_RAW_VALUE_TOKEN) {
+            return Ok(BoundedMap {
+                ser: self,
+                first: true,
+                close: b"",
+                raw_token: Some(name),
+            });
+        }
+        self.serialize_map(Some(len))
+    }
+
+    fn serialize_struct_variant(
+        self,
+        _name: &'static str,
+        _variant_index: u32,
+        variant: &'static str,
+        _len: usize,
+    ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        self.write_bytes(b"{")?;
+        self.write_str_json(variant)?;
+        self.write_bytes(b":{")?;
+        Ok(BoundedMap {
+            ser: self,
+            first: true,
+            close: b"}}",
+            raw_token: None,
+        })
+    }
+}
+
+/// Serializes `output` up to `limit` bytes, returning `Some(truncated)` only
+/// when the JSON representation exceeds `limit`. Avoids formatting or scanning
+/// megabytes of trailing JSON when only a short prefix will be retained.
+fn truncate_tool_output_json(output: &ToolOutput, limit: usize) -> Option<String> {
+    let mut writer = BoundedPrefixWriter::new(limit);
+    let mut serializer = BoundedJsonSerializer {
+        writer: &mut writer,
+        raw_fragment: false,
+    };
+    match serde::Serialize::serialize(output, &mut serializer) {
+        Ok(()) => None,
+        Err(_) if writer.exceeded => writer.finish_truncated(),
+        Err(_) => truncate_bytes("[unserializable tool output]", limit),
+    }
 }
 
 fn compact_tool_output(output: ToolOutput, limit: usize) -> ToolOutput {
@@ -162,16 +733,29 @@ fn compact_tool_output(output: ToolOutput, limit: usize) -> ToolOutput {
             .map(ToolOutput::Text)
             .unwrap_or(ToolOutput::Text(text));
     }
-    let projected = summary_tool_output(output);
-    let rendered = match &projected {
-        ToolOutput::Text(text) => text.clone(),
-        other => {
-            serde_json::to_string(other).unwrap_or_else(|_| "[unserializable tool output]".into())
+    if let ToolOutput::Structured(value) = output {
+        // `ToolOutput::Structured(v)` serializes as `{"Structured":<v>}`.
+        const WRAPPER_BYTES: usize = "{\"Structured\":}".len();
+        if limit >= WRAPPER_BYTES
+            && crate::compose_output::value_json_bytes_within(&value, limit - WRAPPER_BYTES)
+                .is_some()
+        {
+            return ToolOutput::Structured(value);
         }
-    };
-    truncate_bytes(&rendered, limit)
-        .map(ToolOutput::Text)
-        .unwrap_or(projected)
+        let projected = ToolOutput::Structured(value);
+        return truncate_tool_output_json(&projected, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(projected);
+    }
+    let projected = summary_tool_output(output);
+    match projected {
+        ToolOutput::Text(text) => truncate_bytes(&text, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(ToolOutput::Text(text)),
+        other => truncate_tool_output_json(&other, limit)
+            .map(ToolOutput::Text)
+            .unwrap_or(other),
+    }
 }
 
 fn compact_conversation_tool_outputs(items: &mut [Item]) {
@@ -277,20 +861,20 @@ fn summary_part(part: Part) -> Part {
     }
 }
 
-enum PreparedSummaryPart {
-    Text(String),
+enum PreparedSummaryPart<'a> {
+    Text(Cow<'a, str>),
     TaggedText {
-        prefix: String,
-        text: String,
+        prefix: Cow<'static, str>,
+        text: &'a str,
     },
     Json {
-        prefix: String,
+        prefix: Cow<'static, str>,
         fallback_prefix: Option<String>,
         raw: String,
     },
     Composite {
         prefix: String,
-        children: Vec<PreparedSummaryPart>,
+        children: Vec<PreparedSummaryPart<'a>>,
     },
     Literal(String),
 }
@@ -321,48 +905,48 @@ fn custom_part_header(custom: &agentkit_core::CustomPart) -> String {
     }
 }
 
-fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
+fn prepare_summary_part<'a>(part: &'a Part) -> Option<PreparedSummaryPart<'a>> {
     match part {
         Part::Text(text) => {
-            (!text.text.is_empty()).then(|| PreparedSummaryPart::Text(text.text.clone()))
+            (!text.text.is_empty()).then(|| PreparedSummaryPart::Text(Cow::Borrowed(&text.text)))
         }
-        Part::Media(media) => Some(PreparedSummaryPart::Text(format!(
+        Part::Media(media) => Some(PreparedSummaryPart::Text(Cow::Owned(format!(
             "[{:?} attachment: {}; {}]",
             media.modality,
             media.mime_type,
             bounded_reference(&media.data)
-        ))),
-        Part::File(file) => Some(PreparedSummaryPart::Text(format!(
+        )))),
+        Part::File(file) => Some(PreparedSummaryPart::Text(Cow::Owned(format!(
             "[file attachment: name={}; mime_type={}; {}]",
             file.name.as_deref().unwrap_or("unknown"),
             file.mime_type.as_deref().unwrap_or("unknown"),
             bounded_reference(&file.data)
-        ))),
+        )))),
         Part::Structured(structured) => Some(PreparedSummaryPart::Json {
-            prefix: "[Structured] ".into(),
+            prefix: Cow::Borrowed("[Structured] "),
             fallback_prefix: None,
             raw: serde_json::to_string(&structured.value)
                 .unwrap_or_else(|_| "[unserializable structured part]".into()),
         }),
         Part::ToolCall(call) => {
             let name = quote_for_summary(&call.name);
-            let id = quote_for_summary(&call.id.to_string());
+            let id = quote_for_summary(&call.id.0);
             let raw = serde_json::to_string(&call.input)
                 .unwrap_or_else(|_| "[unserializable tool input]".into());
             Some(PreparedSummaryPart::Json {
-                prefix: format!("[ToolCall name={name} id={id}] "),
+                prefix: Cow::Owned(format!("[ToolCall name={name} id={id}] ")),
                 fallback_prefix: None,
                 raw,
             })
         }
         Part::ToolResult(result) => {
-            let id = quote_for_summary(&result.call_id.to_string());
+            let id = quote_for_summary(&result.call_id.0);
             let status = if result.is_error { " error=true" } else { "" };
             let prefix = format!("[ToolResult id={id}{status}] ");
             match &result.output {
                 ToolOutput::Text(text) => Some(PreparedSummaryPart::TaggedText {
-                    prefix,
-                    text: text.clone(),
+                    prefix: Cow::Owned(prefix),
+                    text: text.as_str(),
                 }),
                 ToolOutput::Parts(parts) => {
                     let children = parts
@@ -371,8 +955,8 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
                         .collect::<Vec<_>>();
                     if children.is_empty() {
                         Some(PreparedSummaryPart::TaggedText {
-                            prefix,
-                            text: String::new(),
+                            prefix: Cow::Owned(prefix),
+                            text: "",
                         })
                     } else {
                         Some(PreparedSummaryPart::Composite { prefix, children })
@@ -382,25 +966,25 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
                     let children = files
                         .iter()
                         .map(|file| {
-                            PreparedSummaryPart::Text(format!(
+                            PreparedSummaryPart::Text(Cow::Owned(format!(
                                 "[file attachment: name={}; mime_type={}; {}]",
                                 file.name.as_deref().unwrap_or("unknown"),
                                 file.mime_type.as_deref().unwrap_or("unknown"),
                                 bounded_reference(&file.data)
-                            ))
+                            )))
                         })
                         .collect::<Vec<_>>();
                     if children.is_empty() {
                         Some(PreparedSummaryPart::TaggedText {
-                            prefix,
-                            text: String::new(),
+                            prefix: Cow::Owned(prefix),
+                            text: "",
                         })
                     } else {
                         Some(PreparedSummaryPart::Composite { prefix, children })
                     }
                 }
                 other => Some(PreparedSummaryPart::Json {
-                    prefix,
+                    prefix: Cow::Owned(prefix),
                     fallback_prefix: None,
                     raw: serde_json::to_string(other)
                         .unwrap_or_else(|_| "[unserializable tool output]".into()),
@@ -412,8 +996,8 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
             .as_deref()
             .filter(|summary| !summary.is_empty())
             .map(|summary| PreparedSummaryPart::TaggedText {
-                prefix: "[Reasoning] ".into(),
-                text: summary.to_owned(),
+                prefix: Cow::Borrowed("[Reasoning] "),
+                text: summary,
             }),
         Part::Custom(custom) => {
             let kind = quote_for_summary(&custom.kind);
@@ -424,7 +1008,7 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
                     .unwrap_or_else(|_| "[unserializable custom value]".into());
                 let fallback_prefix = (header != short_header).then(|| format!("{short_header} "));
                 Some(PreparedSummaryPart::Json {
-                    prefix: format!("{header} "),
+                    prefix: Cow::Owned(format!("{header} ")),
                     fallback_prefix,
                     raw,
                 })
@@ -482,11 +1066,7 @@ fn truncate_head_tail_bytes(
     truncate_head_tail_bytes_checked(value, limit, marker, head_numerator, head_denominator).0
 }
 
-fn escape_xml_delimiters(value: String) -> String {
-    if !value.as_bytes().iter().any(|&b| b == b'<' || b == b'>') {
-        return value;
-    }
-    let mut out = String::with_capacity(value.len() + 10);
+fn push_xml_escaped(out: &mut String, value: &str) {
     let mut start = 0usize;
     for (index, &byte) in value.as_bytes().iter().enumerate() {
         let escaped = match byte {
@@ -503,8 +1083,35 @@ fn escape_xml_delimiters(value: String) -> String {
     if start < value.len() {
         out.push_str(&value[start..]);
     }
+}
+
+fn escape_xml_delimiters(value: String) -> String {
+    if !value.as_bytes().iter().any(|&b| b == b'<' || b == b'>') {
+        return value;
+    }
+    let mut out = String::with_capacity(value.len() + 10);
+    push_xml_escaped(&mut out, &value);
     out
 }
+
+const SUMMARY_ESCAPE_EXTRA: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 0x20 {
+        table[b] = 5;
+        b += 1;
+    }
+    table[b'"' as usize] = 1;
+    table[b'\\' as usize] = 1;
+    table[0x08] = 1;
+    table[0x0c] = 1;
+    table[b'\n' as usize] = 1;
+    table[b'\r' as usize] = 1;
+    table[b'\t' as usize] = 1;
+    table[b'<' as usize] = 5;
+    table[b'>' as usize] = 5;
+    table
+};
 
 fn encoded_json_summary_char_len(ch: char) -> usize {
     match ch {
@@ -516,18 +1123,22 @@ fn encoded_json_summary_char_len(ch: char) -> usize {
 }
 
 fn encoded_json_summary_len_bounded(value: &str, max_bytes: usize) -> Option<usize> {
-    let mut len = 0usize;
-    for &byte in value.as_bytes() {
-        len += match byte {
-            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
-            b'<' | b'>' | 0x00..=0x1f => 6,
-            _ => 1,
-        };
-        if len > max_bytes {
+    if value.len() > max_bytes {
+        return None;
+    }
+    let mut extra = 0usize;
+    let max_extra = max_bytes - value.len();
+    for chunk in value.as_bytes().chunks(256) {
+        let mut chunk_extra = 0usize;
+        for &byte in chunk {
+            chunk_extra += usize::from(SUMMARY_ESCAPE_EXTRA[byte as usize]);
+        }
+        extra += chunk_extra;
+        if extra > max_extra {
             return None;
         }
     }
-    Some(len)
+    Some(value.len() + extra)
 }
 
 fn push_json_summary_escaped(out: &mut String, value: &str) {
@@ -643,6 +1254,18 @@ fn quote_bounded_for_summary_checked(
     let (tail_rel_start, tail_used) =
         encoded_suffix_start(&value[head_end..], effective_tail_budget);
     let tail_start = head_end + tail_rel_start;
+    let (head_end, head_used) = if head_numerator > 0 {
+        let leftover = content_budget.saturating_sub(head_used.saturating_add(tail_used));
+        if leftover > 0 && head_end < tail_start {
+            let (extra_end, extra_used) =
+                encoded_prefix_end(&value[head_end..tail_start], leftover);
+            (head_end + extra_end, head_used + extra_used)
+        } else {
+            (head_end, head_used)
+        }
+    } else {
+        (head_end, head_used)
+    };
     let has_source = head_end > 0 || tail_start < value.len();
     let mut out = String::with_capacity(2 + head_used + marker_len + tail_used);
     out.push('"');
@@ -654,7 +1277,7 @@ fn quote_bounded_for_summary_checked(
 }
 
 fn render_prepared_part_for_summary_checked(
-    part: &PreparedSummaryPart,
+    part: &PreparedSummaryPart<'_>,
     max_body_bytes: Option<usize>,
     marker: &str,
     head_numerator: usize,
@@ -707,9 +1330,9 @@ fn render_prepared_part_for_summary_checked(
                     (short, Some(limit.saturating_sub(short.len())))
                 }
                 (Some(limit), Some(_)) => {
-                    (prefix.as_str(), Some(limit.saturating_sub(prefix.len())))
+                    (prefix.as_ref(), Some(limit.saturating_sub(prefix.len())))
                 }
-                (limit, _) => (prefix.as_str(), limit),
+                (limit, _) => (prefix.as_ref(), limit),
             };
             let (body, has_source) = encode_json(raw, json_limit);
             (format!("{active_prefix}{body}"), has_source)
@@ -805,7 +1428,7 @@ fn render_prepared_part_for_summary_checked(
 }
 
 fn render_prepared_part_for_summary(
-    part: &PreparedSummaryPart,
+    part: &PreparedSummaryPart<'_>,
     max_body_bytes: Option<usize>,
     marker: &str,
     head_numerator: usize,
@@ -839,7 +1462,19 @@ fn render_part_for_summary(
     ))
 }
 
-fn prepared_part_min_bytes(part: &PreparedSummaryPart) -> usize {
+fn item_kind_prefix(kind: ItemKind) -> Cow<'static, str> {
+    match kind {
+        ItemKind::System => Cow::Borrowed("[System] "),
+        ItemKind::Developer => Cow::Borrowed("[Developer] "),
+        ItemKind::User => Cow::Borrowed("[User] "),
+        ItemKind::Assistant => Cow::Borrowed("[Assistant] "),
+        ItemKind::Tool => Cow::Borrowed("[Tool] "),
+        ItemKind::Context => Cow::Borrowed("[Context] "),
+        other => Cow::Owned(format!("[{other:?}] ")),
+    }
+}
+
+fn prepared_part_min_bytes(part: &PreparedSummaryPart<'_>) -> usize {
     match part {
         PreparedSummaryPart::Text(text) => text.len().saturating_add(2),
         PreparedSummaryPart::TaggedText { prefix, text } => {
@@ -857,12 +1492,79 @@ fn prepared_part_min_bytes(part: &PreparedSummaryPart) -> usize {
     }
 }
 
+fn push_prepared_part_full_within(
+    out: &mut String,
+    part: &PreparedSummaryPart<'_>,
+    max_bytes: usize,
+) -> bool {
+    let push_quoted = |out: &mut String, text: &str| -> bool {
+        let Some(body_limit) = max_bytes.checked_sub(out.len().saturating_add(2)) else {
+            return false;
+        };
+        if encoded_json_summary_len_bounded(text, body_limit).is_none() {
+            return false;
+        }
+        out.push('"');
+        push_json_summary_escaped(out, text);
+        out.push('"');
+        true
+    };
+    match part {
+        PreparedSummaryPart::Text(text) => push_quoted(out, text),
+        PreparedSummaryPart::TaggedText { prefix, text } => {
+            if out.len().saturating_add(prefix.len()) > max_bytes {
+                return false;
+            }
+            out.push_str(prefix);
+            push_quoted(out, text)
+        }
+        PreparedSummaryPart::Json { prefix, raw, .. } => {
+            if out
+                .len()
+                .saturating_add(prefix.len())
+                .saturating_add(raw.len())
+                > max_bytes
+            {
+                return false;
+            }
+            out.push_str(prefix);
+            push_xml_escaped(out, raw);
+            out.len() <= max_bytes
+        }
+        PreparedSummaryPart::Composite { prefix, children } => {
+            if out.len().saturating_add(prefix.len()) > max_bytes {
+                return false;
+            }
+            out.push_str(prefix);
+            for (index, child) in children.iter().enumerate() {
+                if index > 0 {
+                    if out.len().saturating_add(3) > max_bytes {
+                        return false;
+                    }
+                    out.push_str(" | ");
+                }
+                if !push_prepared_part_full_within(out, child, max_bytes) {
+                    return false;
+                }
+            }
+            true
+        }
+        PreparedSummaryPart::Literal(literal) => {
+            if out.len().saturating_add(literal.len()) > max_bytes {
+                return false;
+            }
+            out.push_str(literal);
+            true
+        }
+    }
+}
+
 fn try_render_full_within_budget(
     kind: ItemKind,
-    prepared_parts: &[PreparedSummaryPart],
+    prepared_parts: &[PreparedSummaryPart<'_>],
     max_bytes: usize,
 ) -> Option<String> {
-    let prefix = format!("[{kind:?}] ");
+    let prefix = item_kind_prefix(kind);
     let sep_bytes = prepared_parts.len().saturating_sub(1).saturating_mul(3);
     let min_bytes = prepared_parts.iter().map(prepared_part_min_bytes).fold(
         prefix.len().saturating_add(sep_bytes),
@@ -875,20 +1577,20 @@ fn try_render_full_within_budget(
     out.push_str(&prefix);
     for (index, part) in prepared_parts.iter().enumerate() {
         if index > 0 {
+            if out.len().saturating_add(3) > max_bytes {
+                return None;
+            }
             out.push_str(" | ");
         }
-        let remaining = max_bytes.checked_sub(out.len())?;
-        let rendered = render_prepared_part_for_summary(part, None, "", 1, 2);
-        if rendered.len() > remaining {
+        if !push_prepared_part_full_within(&mut out, part, max_bytes) {
             return None;
         }
-        out.push_str(&rendered);
     }
     Some(out)
 }
 
 fn sample_prepared_part_raw(
-    part: &PreparedSummaryPart,
+    part: &PreparedSummaryPart<'_>,
     limit: usize,
     marker: &str,
     head_numerator: usize,
@@ -919,7 +1621,7 @@ fn sample_prepared_part_raw(
             let min_body = raw.len().min(marker.len().saturating_add(24));
             let active_prefix = match fallback_prefix.as_deref() {
                 Some(short) if prefix.len().saturating_add(min_body) > limit => short,
-                _ => prefix.as_str(),
+                _ => prefix.as_ref(),
             };
             let body_limit = limit.saturating_sub(active_prefix.len());
             format!(
@@ -1053,7 +1755,7 @@ fn quote_source_balanced_for_summary(
 
 fn render_bounded_fallback(
     kind: ItemKind,
-    prepared_parts: &[PreparedSummaryPart],
+    prepared_parts: &[PreparedSummaryPart<'_>],
     max_bytes: usize,
     marker: &str,
     head_numerator: usize,
@@ -1094,7 +1796,7 @@ fn render_bounded_fallback(
     } else {
         format!("{head_sample}{marker}{tail_sample}")
     };
-    let prefix = format!("[{kind:?}] ");
+    let prefix = item_kind_prefix(kind);
     if let Some(body_budget) = max_bytes.checked_sub(prefix.len())
         && body_budget >= 2
     {
@@ -1125,9 +1827,11 @@ fn render_item_within_budget(
     if let Some(full) = try_render_full_within_budget(item.kind, &prepared_parts, max_bytes) {
         return Ok(full);
     }
-    let prefix_len = format!("[{:?}] ", item.kind).len();
+    let kind_prefix = item_kind_prefix(item.kind);
+    let prefix_len = kind_prefix.len();
     let render_with = |per_part: usize| -> (String, bool) {
-        let mut out = format!("[{:?}] ", item.kind);
+        let mut out = String::with_capacity(max_bytes.min(4 * 1024));
+        out.push_str(&kind_prefix);
         let mut first_has_source = false;
         let mut last_has_source = false;
         let mut any_source = false;
@@ -1162,7 +1866,15 @@ fn render_item_within_budget(
         (out, preserves_source)
     };
     if prepared_parts.len() == 1 {
-        let single_budget = max_bytes.saturating_sub(prefix_len);
+        let single_budget = match &prepared_parts[0] {
+            PreparedSummaryPart::TaggedText { prefix, .. }
+            | PreparedSummaryPart::Json {
+                prefix,
+                fallback_prefix: None,
+                ..
+            } => max_bytes.saturating_sub(prefix_len.saturating_add(prefix.len())),
+            _ => max_bytes.saturating_sub(prefix_len),
+        };
         let (candidate, preserves_source) = render_with(single_budget);
         if candidate.len() <= max_bytes
             && preserves_source
@@ -1294,6 +2006,11 @@ impl std::io::Write for ByteCount {
         Ok(buf.len())
     }
 
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0 = self.0.saturating_add(buf.len());
+        Ok(())
+    }
+
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
     }
@@ -1307,11 +2024,11 @@ fn estimate_item_tokens(item: &Item) -> usize {
 }
 
 fn tool_safe_boundaries(items: &[Item]) -> Vec<bool> {
-    let mut call_indices = HashMap::new();
+    let mut call_indices = HashMap::<&str, usize>::new();
     for (index, item) in items.iter().enumerate() {
         for part in &item.parts {
             if let Part::ToolCall(call) = part {
-                call_indices.entry(call.id.to_string()).or_insert(index);
+                call_indices.entry(call.id.0.as_str()).or_insert(index);
             }
         }
     }
@@ -1323,7 +2040,7 @@ fn tool_safe_boundaries(items: &[Item]) -> Vec<bool> {
             let Part::ToolResult(result) = part else {
                 continue;
             };
-            let Some(&call_index) = call_indices.get(&result.call_id.to_string()) else {
+            let Some(&call_index) = call_indices.get(result.call_id.0.as_str()) else {
                 continue;
             };
             if call_index < result_index {
@@ -1607,50 +2324,74 @@ fn referenced_files_section(items: &[Item], max_bytes: usize) -> String {
 }
 
 fn build_summary_prompt(request: &SummaryRequest) -> Result<String, CompactionError> {
-    let mut conversation =
-        String::from("Here is the conversation to checkpoint:\n\n<conversation>\n");
-    let mut first = true;
+    const OPENING: &str = "Here is the conversation to checkpoint:\n\n<conversation>\n";
+    const CLOSING: &str = "\n</conversation>";
+
+    let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
+    let mut items_len = 0usize;
     for item in request
         .items
         .iter()
         .filter(|item| !is_compaction_summary(item))
     {
-        if !first {
-            conversation.push_str("\n\n");
-        }
-        let rendered = if matches!(item.kind, ItemKind::System | ItemKind::Context) {
+        let is_protected = matches!(item.kind, ItemKind::System | ItemKind::Context);
+        let rendered = if is_protected {
             render_protected_summary_item(item)?
         } else {
             render_summary_item(item)?
         };
-        conversation.push_str(&rendered);
-        first = false;
+        if !rendered_items.is_empty() {
+            items_len += 2;
+        }
+        items_len += rendered.len();
+        rendered_items.push((item, is_protected, rendered));
     }
-    conversation.push_str("\n</conversation>");
 
     let previous_section = prior_checkpoint_section(request);
-    let mut prompt = format!("{conversation}{previous_section}");
+    let base_len = OPENING.len() + items_len + CLOSING.len() + previous_section.len();
     let budget = request
         .metadata
         .get(SUMMARY_PROMPT_BUDGET_METADATA_KEY)
         .and_then(serde_json::Value::as_u64)
         .and_then(|budget| usize::try_from(budget).ok())
         .unwrap_or_else(|| summary_prompt_budget(&request.items));
-    if prompt.len() <= budget {
-        let mut slack = budget - prompt.len();
+    if base_len <= budget {
+        let mut slack = budget - base_len;
         let next_prompt_section = next_user_prompt_section(request);
-        if !next_prompt_section.is_empty() && next_prompt_section.len() <= slack {
-            prompt.push_str(&next_prompt_section);
+        let include_next = !next_prompt_section.is_empty() && next_prompt_section.len() <= slack;
+        if include_next {
             slack -= next_prompt_section.len();
         }
         let referenced_section = referenced_files_section(&request.items, slack);
+        let total_len = base_len
+            + if include_next {
+                next_prompt_section.len()
+            } else {
+                0
+            }
+            + referenced_section.len();
+        let mut prompt = String::with_capacity(total_len);
+        prompt.push_str(OPENING);
+        for (index, (_, _, rendered)) in rendered_items.iter().enumerate() {
+            if index > 0 {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(rendered);
+        }
+        prompt.push_str(CLOSING);
+        prompt.push_str(&previous_section);
+        if include_next {
+            prompt.push_str(&next_prompt_section);
+        }
         if !referenced_section.is_empty() {
             prompt.push_str(&referenced_section);
         }
         Ok(prompt)
     } else {
-        bounded_summary_prompt(
+        bounded_summary_prompt_from_rendered(
             request,
+            rendered_items,
+            previous_section,
             budget,
             "\n[intermediate history omitted for compaction prompt budget]\n",
         )
@@ -1679,21 +2420,43 @@ fn bounded_summary_prompt(
     budget: usize,
     marker: &str,
 ) -> Result<String, CompactionError> {
-    let mut protected = String::new();
-    let mut history_items = Vec::new();
+    let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
     for item in request
         .items
         .iter()
         .filter(|item| !is_compaction_summary(item))
     {
-        if matches!(item.kind, ItemKind::System | ItemKind::Context) {
-            protected.push_str(&render_protected_summary_item(item)?);
-            protected.push_str("\n\n");
+        let is_protected = matches!(item.kind, ItemKind::System | ItemKind::Context);
+        let rendered = if is_protected {
+            render_protected_summary_item(item)?
         } else {
-            history_items.push((item, render_summary_item(item)?));
-        }
+            render_summary_item(item)?
+        };
+        rendered_items.push((item, is_protected, rendered));
     }
     let previous_section = prior_checkpoint_section(request);
+    bounded_summary_prompt_from_rendered(request, rendered_items, previous_section, budget, marker)
+}
+
+fn bounded_summary_prompt_from_rendered(
+    request: &SummaryRequest,
+    rendered_items: Vec<(&Item, bool, String)>,
+    previous_section: String,
+    budget: usize,
+    marker: &str,
+) -> Result<String, CompactionError> {
+    use std::borrow::Cow;
+
+    let mut protected = String::new();
+    let mut history_items = Vec::with_capacity(rendered_items.len());
+    for (item, is_protected, rendered) in rendered_items {
+        if is_protected {
+            protected.push_str(&rendered);
+            protected.push_str("\n\n");
+        } else {
+            history_items.push((item, rendered));
+        }
+    }
     let framing = "Here is the conversation to checkpoint (oldest history first; protected messages from this prefix follow):\n\n<conversation>\n";
     let closing = "\n</conversation>";
     let fixed_len =
@@ -1732,26 +2495,26 @@ fn bounded_summary_prompt(
     } else {
         let head_budget = remaining * 7 / 8;
         let tail_budget = remaining - head_budget;
-        let mut head_parts: Vec<String> = Vec::new();
+        let mut head_parts: Vec<Cow<'_, str>> = Vec::new();
         let mut head_used = 0usize;
         let mut head_count = 0usize;
         for (_, rendered) in &history_items {
             let needed = rendered.len() + 2;
             if head_used + needed <= head_budget {
-                head_parts.push(rendered.clone());
+                head_parts.push(Cow::Borrowed(rendered.as_str()));
                 head_used += needed;
                 head_count += 1;
             } else {
                 break;
             }
         }
-        let mut tail_parts: Vec<String> = Vec::new();
+        let mut tail_parts: Vec<Cow<'_, str>> = Vec::new();
         let mut tail_used = 0usize;
         let mut tail_count = 0usize;
         for (_, rendered) in history_items[head_count..].iter().rev() {
             let needed = rendered.len() + 2;
             if tail_used + needed <= tail_budget {
-                tail_parts.push(rendered.clone());
+                tail_parts.push(Cow::Borrowed(rendered.as_str()));
                 tail_used += needed;
                 tail_count += 1;
             } else {
@@ -1787,7 +2550,7 @@ fn bounded_summary_prompt(
             if slice_budget >= min_slice {
                 let truncated = render_item_within_budget(last_item, slice_budget, marker, 0, 1)?;
                 tail_used = truncated.len() + 2;
-                tail_parts.push(truncated);
+                tail_parts.push(Cow::Owned(truncated));
                 tail_sliced = true;
             }
         } else if !tail_parts.is_empty() {
@@ -1800,7 +2563,7 @@ fn bounded_summary_prompt(
                     let truncated =
                         render_item_within_budget(tail_item, spare_tail_budget, marker, 0, 1)?;
                     tail_used += truncated.len() + 2;
-                    tail_parts.insert(0, truncated);
+                    tail_parts.insert(0, Cow::Owned(truncated));
                     tail_sliced = true;
                 }
             }
@@ -1828,10 +2591,10 @@ fn bounded_summary_prompt(
                     head_num,
                     head_den,
                 )?;
-                head_parts.push(truncated);
+                head_parts.push(Cow::Owned(truncated));
             }
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(head_used + tail_used + marker.len());
         for part in &head_parts {
             out.push_str(part);
             out.push_str("\n\n");
@@ -1845,9 +2608,25 @@ fn bounded_summary_prompt(
         }
         out
     };
-    Ok(format!(
-        "{framing}{history}\n{protected}{closing}{previous_section}{next_prompt_section}{referenced_section}"
-    ))
+    let mut prompt = String::with_capacity(
+        framing.len()
+            + history.len()
+            + 1
+            + protected.len()
+            + closing.len()
+            + previous_section.len()
+            + next_prompt_section.len()
+            + referenced_section.len(),
+    );
+    prompt.push_str(framing);
+    prompt.push_str(&history);
+    prompt.push('\n');
+    prompt.push_str(&protected);
+    prompt.push_str(closing);
+    prompt.push_str(&previous_section);
+    prompt.push_str(&next_prompt_section);
+    prompt.push_str(&referenced_section);
+    Ok(prompt)
 }
 
 fn recovery_attempt(reason: &CompactionReason) -> u32 {
@@ -5437,5 +6216,95 @@ mod tests {
             rendered.contains("final decision"),
             "expected source-balanced fallback to keep final decision: {rendered}"
         );
+    }
+
+    #[test]
+    fn compact_tool_output_matches_full_json_truncation_across_utf8_and_limits() {
+        let all_controls: String = (0u8..0x20).map(char::from).collect();
+        let samples = [
+            ToolOutput::Structured(serde_json::json!({
+                "text": format!("café 界 🚀 \"quoted\"\n\\{all_controls}tail"),
+                "ok": true,
+                "n": [null, false, -42, 3.5],
+            })),
+            ToolOutput::Parts(vec![
+                Part::text("hello café 界 🚀"),
+                Part::structured(serde_json::json!({"nested": [1, 2, "日本語"]})),
+            ]),
+        ];
+        for sample in samples {
+            let full = serde_json::to_string(&sample).unwrap();
+            for limit in (0..=full.len() + 2).collect::<Vec<_>>() {
+                let actual = compact_tool_output(sample.clone(), limit);
+                let expected = truncate_bytes(&full, limit)
+                    .map(ToolOutput::Text)
+                    .unwrap_or_else(|| sample.clone());
+                assert_eq!(actual, expected, "mismatch at limit={limit} full={full}");
+            }
+        }
+        // Large unescaped payloads (e.g. base64) stop at the historical cap
+        // for both structured and multipart outputs.
+        let huge_structured = ToolOutput::Structured(serde_json::json!({
+            "blob": "A".repeat(4 * 1024 * 1024),
+        }));
+        let truncated = compact_tool_output(huge_structured, HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        let ToolOutput::Text(text) = truncated else {
+            panic!("expected truncated text");
+        };
+        assert_eq!(text.len(), HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        assert!(text.starts_with("{\"Structured\":{\"blob\":\"AAAA"));
+        assert!(text.ends_with(TRUNCATED_MARKER));
+
+        let huge_parts = ToolOutput::Parts(vec![Part::text("B".repeat(4 * 1024 * 1024))]);
+        let truncated_parts = compact_tool_output(huge_parts, HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        let ToolOutput::Text(parts_text) = truncated_parts else {
+            panic!("expected truncated multipart text");
+        };
+        assert_eq!(parts_text.len(), HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
+        assert!(parts_text.starts_with("{\"Parts\":["));
+        assert!(parts_text.ends_with(TRUNCATED_MARKER));
+    }
+
+    #[test]
+    fn summary_lut_and_single_part_fast_path_match_reference_budgets() {
+        for byte in 0u8..=0x7f {
+            let bytes = [byte];
+            let s = std::str::from_utf8(&bytes).unwrap();
+            let quoted = quote_for_summary(s);
+            let body_len = quoted.len() - 2;
+            assert_eq!(
+                encoded_json_summary_len_bounded(s, body_len),
+                Some(body_len)
+            );
+            assert_eq!(encoded_json_summary_len_bounded(s, body_len - 1), None);
+        }
+        let oversized_tool = Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                agentkit_core::ToolCallId::new("call_fast"),
+                ToolOutput::text("line <tag> \"q\"\n".repeat(1_200)),
+            ))],
+        );
+        let rendered = render_summary_item(&oversized_tool).unwrap();
+        assert!(rendered.len() <= SUMMARY_ITEM_MAX_BYTES);
+        assert!(rendered.starts_with("[Tool] [ToolResult id=\"call_fast\"] \""));
+        assert!(rendered.contains("item truncated for compaction budget"));
+        assert!(!rendered.contains('<') && !rendered.contains('>'));
+
+        // Unused bytes left by a multi-byte tail escape are reclaimed by the head.
+        let summary = format!("{}{}", "a".repeat(200), ">".repeat(200));
+        let reasoning_item = Item::new(
+            ItemKind::Assistant,
+            vec![Part::Reasoning(agentkit_core::ReasoningPart {
+                summary: Some(summary),
+                data: None,
+                redacted: false,
+                metadata: MetadataMap::new(),
+            })],
+        );
+        let bounded =
+            render_item_within_budget(&reasoning_item, 160, "\n[omitted]\n", 1, 2).unwrap();
+        assert!(bounded.starts_with(&format!("[Assistant] [Reasoning] \"{}", "a".repeat(61))));
+        assert!(bounded.len() <= 160);
     }
 }

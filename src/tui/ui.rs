@@ -1,10 +1,11 @@
 //! Frame drawing: header, transcript, prompt, and status.
 
-use std::ops::Range;
+use std::{ops::Range, sync::Arc};
 
 use agent_client_protocol::v2::schema::{ToolCallStatus, ToolKind};
 use ratatui::{
     Frame,
+    buffer::{Buffer, CellWidth},
     layout::{Alignment, Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -30,7 +31,7 @@ use super::{
     image::{ImageRuntime, RESERVED_ROWS},
     markdown, theme,
     wrap::{
-        LinkedLine, LinkedSpan, wrap_linked_tagged, wrap_linked_tagged_measured,
+        LinkedLine, LinkedSpan, RowLinks, spaces, wrap_linked_tagged, wrap_linked_tagged_measured,
         wrap_linked_tagged_owned, wrap_linked_tagged_owned_measured,
     },
 };
@@ -258,12 +259,6 @@ fn draw_child(
     child: &mut super::app::ChildView,
     images: &mut ImageRuntime,
 ) {
-    let name = root
-        .agent_tree_rows()
-        .into_iter()
-        .find(|row| row.row.id == id)
-        .map(|row| row.row.name.clone())
-        .unwrap_or_else(|| "Subagent".into());
     let app = &mut child.app;
     app.prompt_width = frame.area().width.saturating_sub(4).max(1) as usize;
     let (child_ranges, child_cursor) = app.editor.row_ranges_with_cursor(app.prompt_width);
@@ -285,6 +280,7 @@ fn draw_child(
         Paragraph::new("← Back to main (Esc)").style(theme::accent()),
         back,
     );
+    let name = root.agent_name(id).unwrap_or("Subagent");
     frame.render_widget(
         Paragraph::new(format!("{name} · {id} · g{}", child.generation)).style(theme::accent()),
         title,
@@ -363,17 +359,17 @@ struct PromptViewport {
     first_row: usize,
 }
 
-struct CompletionPopup {
+struct CompletionPopup<'a> {
     title: &'static str,
-    rows: Vec<Line<'static>>,
+    rows: Vec<Line<'a>>,
     selected: Option<usize>,
-    footer: Option<Line<'static>>,
+    footer: Option<Line<'a>>,
     max_rows: usize,
     max_width: u16,
     prefer_below: bool,
 }
 
-fn draw_completion_popup(frame: &mut Frame<'_>, anchor: Rect, popup: CompletionPopup) {
+fn draw_completion_popup(frame: &mut Frame<'_>, anchor: Rect, popup: CompletionPopup<'_>) {
     let outer = frame.area();
     let width = anchor.width.min(popup.max_width);
     let below_y = anchor.y.saturating_add(anchor.height);
@@ -518,24 +514,18 @@ fn draw_file_picker(
                     let start = range.start.max(cursor).min(end);
                     let range_end = range.end.max(start).min(end);
                     if cursor < start {
-                        spans.push(Span::styled(
-                            item.relative_path[cursor..start].to_string(),
-                            path_style,
-                        ));
+                        spans.push(Span::styled(&item.relative_path[cursor..start], path_style));
                     }
                     if start < range_end {
                         spans.push(Span::styled(
-                            item.relative_path[start..range_end].to_string(),
+                            &item.relative_path[start..range_end],
                             theme::accent(),
                         ));
                     }
                     cursor = range_end;
                 }
                 if cursor < end {
-                    spans.push(Span::styled(
-                        item.relative_path[cursor..end].to_string(),
-                        path_style,
-                    ));
+                    spans.push(Span::styled(&item.relative_path[cursor..end], path_style));
                 }
                 Line::from(spans)
             })
@@ -1222,42 +1212,78 @@ fn cost_label(amount: f64, currency: &str) -> String {
 
 /// Ten-cell context gauge with the automatic compaction threshold marked.
 fn gauge_spans(used: u64, size: u64) -> Vec<Span<'static>> {
-    const CELLS: u64 = 10;
-    const COMPACT_AT: u64 = 8;
+    const CELLS: usize = 10;
+    const COMPACT_AT: usize = 8;
+    const FILLED: &str = "▰▰▰▰▰▰▰▰▰▰";
+    const EMPTY: &str = "▱▱▱▱▱▱▱▱▱▱";
+    const FILLED_BYTES: usize = "▰".len();
+    const EMPTY_BYTES: usize = "▱".len();
     let filled = used
-        .saturating_mul(CELLS)
+        .saturating_mul(CELLS as u64)
         .checked_div(size)
         .unwrap_or(0)
-        .min(CELLS);
+        .min(CELLS as u64) as usize;
     let fill = Style::default().fg(if filled >= COMPACT_AT {
         theme::warn_color()
     } else {
         theme::running_color()
     });
-    let mut spans = Vec::with_capacity(12);
-    for cell in 0..CELLS {
-        if cell == COMPACT_AT {
-            spans.push(Span::styled("┆", theme::faint()));
-        }
-        if cell < filled {
-            spans.push(Span::styled("▰", fill));
-        } else {
-            spans.push(Span::styled("▱", theme::faint()));
-        }
+    // Reserve room for the 3–4 gauge spans plus the caller's 3 usage text spans.
+    let mut spans = Vec::with_capacity(7);
+    let before_filled = filled.min(COMPACT_AT);
+    if before_filled > 0 {
+        spans.push(Span::styled(&FILLED[..before_filled * FILLED_BYTES], fill));
+    }
+    let before_empty = COMPACT_AT - before_filled;
+    if before_empty > 0 {
+        spans.push(Span::styled(
+            &EMPTY[..before_empty * EMPTY_BYTES],
+            theme::faint(),
+        ));
+    }
+    spans.push(Span::styled("┆", theme::faint()));
+    let after_filled = filled.saturating_sub(COMPACT_AT);
+    if after_filled > 0 {
+        spans.push(Span::styled(&FILLED[..after_filled * FILLED_BYTES], fill));
+    }
+    let after_empty = (CELLS - COMPACT_AT) - after_filled;
+    if after_empty > 0 {
+        spans.push(Span::styled(
+            &EMPTY[..after_empty * EMPTY_BYTES],
+            theme::faint(),
+        ));
     }
     spans
 }
 
-fn header_field(priority: u8, spans: Vec<Span<'static>>) -> (u8, Vec<Span<'static>>) {
+fn header_field<'a>(priority: u8, spans: Vec<Span<'a>>) -> (u8, Vec<Span<'a>>) {
     (priority, spans)
+}
+
+fn fields_width(fields: &[(u8, Vec<Span<'_>>)], sep_width: usize) -> usize {
+    let content: usize = fields.iter().map(|(_, field)| spans_width(field)).sum();
+    content + fields.len().saturating_sub(1) * sep_width
+}
+
+fn extend_joined<'a>(
+    target: &mut Vec<Span<'a>>,
+    fields: Vec<(u8, Vec<Span<'a>>)>,
+    separator: &'static str,
+) {
+    for (index, (_, field)) in fields.into_iter().enumerate() {
+        if index > 0 {
+            target.push(Span::styled(separator, theme::faint()));
+        }
+        target.extend(field);
+    }
 }
 
 /// Where, then which model, then how much room. Lowest-priority fields drop
 /// first rather than clipping a value into something misleading.
 fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
     let root = app.root.file_name().map_or_else(
-        || app.root.display().to_string(),
-        |name| name.to_string_lossy().into_owned(),
+        || std::borrow::Cow::Owned(app.root.display().to_string()),
+        std::ffi::OsStr::to_string_lossy,
     );
     let prefix = vec![
         Span::styled(" kit", theme::bold(theme::accent_color())),
@@ -1278,9 +1304,9 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
         right.push(header_field(
             6,
             vec![
-                Span::styled(app.model.clone(), theme::text()),
+                Span::styled(app.model.as_str(), theme::text()),
                 Span::styled(" · ", theme::faint()),
-                Span::styled(app.reasoning_effort.clone(), theme::dim()),
+                Span::styled(app.reasoning_effort.as_str(), theme::dim()),
             ],
         ));
         for (&id, &enabled) in &app.execution_modes {
@@ -1318,7 +1344,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
     if let Some(id) = &app.session_id {
         right.push(header_field(
             3,
-            vec![Span::styled(id.clone(), theme::dim())],
+            vec![Span::styled(id.as_str(), theme::dim())],
         ));
     }
     if !app.a2a.is_empty() {
@@ -1328,25 +1354,11 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
         ));
     }
 
-    let join = |fields: &[(u8, Vec<Span<'static>>)], separator: &str| {
-        let mut spans = Vec::new();
-        for (index, (_, field)) in fields.iter().enumerate() {
-            if index > 0 {
-                spans.push(Span::styled(separator.to_owned(), theme::faint()));
-            }
-            spans.extend(field.iter().cloned());
-        }
-        spans
-    };
-    let width = |left: &[(u8, Vec<Span<'static>>)], right: &[(u8, Vec<Span<'static>>)]| {
-        spans_width(&prefix)
-            + Line::from(join(left, " ")).width()
-            + 2
-            + Line::from(join(right, " ▏ ")).width()
-            + 1
-    };
-    while width(&left, &right) > area.width as usize {
-        let lowest = |fields: &[(u8, Vec<Span<'static>>)]| {
+    let prefix_width = spans_width(&prefix);
+    while prefix_width + fields_width(&left, 1) + 2 + fields_width(&right, 3) + 1
+        > area.width as usize
+    {
+        let lowest = |fields: &[(u8, Vec<Span<'_>>)]| {
             fields
                 .iter()
                 .enumerate()
@@ -1370,21 +1382,20 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
             (None, None) => break,
         }
     }
-    let mut spans = prefix;
-    spans.extend(join(&left, " "));
-    let right_spans = join(&right, " ▏ ");
+    let left_width = prefix_width + fields_width(&left, 1);
+    let right_width = fields_width(&right, 3);
     let gap = (area.width as usize)
-        .saturating_sub(spans_width(&spans) + spans_width(&right_spans) + 1)
+        .saturating_sub(left_width + right_width + 1)
         .max(1);
-    spans.push(Span::raw(" ".repeat(gap)));
     // The session id is a click target: where it starts is where the fields
     // before it end, if it survived the width fitting.
     let session_area = right
         .get(session_field)
         .filter(|(priority, _)| *priority == 3)
         .map(|(_, field)| {
-            let before = spans_width(&spans)
-                + Line::from(join(&right[..session_field], " ▏ ")).width()
+            let before = left_width
+                + gap
+                + fields_width(&right[..session_field], 3)
                 + if session_field > 0 { 3 } else { 0 };
             Rect::new(
                 area.x + u16::try_from(before).unwrap_or(u16::MAX),
@@ -1393,11 +1404,20 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
                 1,
             )
         });
-    spans.extend(right_spans);
+    let mut spans = prefix;
+    extend_joined(&mut spans, left, " ");
+    spans.push(Span::raw(spaces(gap)));
+    extend_joined(&mut spans, right, " ▏ ");
     let metadata = Rect { height: 1, ..area };
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(theme::bar()),
-        metadata,
+    let buf = frame.buffer_mut();
+    buf.set_style(metadata, theme::bar());
+    draw_line_truncated(
+        buf,
+        metadata.x,
+        metadata.y,
+        theme::bar(),
+        &spans,
+        metadata.width,
     );
 
     if area.height > 1 {
@@ -1406,10 +1426,7 @@ fn draw_header(frame: &mut Frame<'_>, app: &App, area: Rect) -> Option<Rect> {
             height: 1,
             ..area
         };
-        frame.render_widget(
-            Paragraph::new(rainbow_line(area.width as usize, "━")),
-            rainbow,
-        );
+        draw_rainbow_line(frame.buffer_mut(), rainbow, "━");
     }
     session_area
 }
@@ -1486,7 +1503,7 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     let width = inner.width.max(1) as usize;
     app.viewport = inner.height as usize;
     refresh_transcript_cache_with_images(app, images, width);
-    let working_rows = if app.working() {
+    let working_rows: Vec<CachedTranscriptRow> = if app.working() {
         wrap_linked_tagged_owned(
             [(LinkedLine::plain(working_line(app)), (None, None, None))],
             width,
@@ -1516,51 +1533,75 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     app.row_calls.reserve(height);
     app.row_code.reserve(height);
     app.row_links.reserve(height);
-    let mut visible = Vec::with_capacity(height);
+    let mut vis_row = 0usize;
     let end = offset.saturating_add(height);
-    let separator = (
-        Line::default(),
-        (None, None, None),
-        Vec::new(),
-        String::new(),
-    );
+    let selection_range = app.selection.map(|selection| selection.ordered());
+    let mut row_widths = selection_range.map(|_| Vec::with_capacity(height));
     let mut user_rules = Vec::new();
     let mut visible_images: Vec<(usize, usize, Option<String>, i16)> = Vec::new();
-    let mut materialize = |row: &crate::tui::app::CachedTranscriptRow, code: Option<CodeHit>| {
-        visible.push(row.0.clone());
-        app.row_calls.push(row.1.0.clone());
-        app.row_code.push(code);
-        app.row_links.push(row.2.clone());
-    };
-    if offset < transcript_rows && !app.blocks.is_empty() {
-        let mut block_index = app
-            .transcript_prefixes
+    let blocks = &app.blocks;
+    let prefixes = &app.transcript_prefixes;
+    let cache = &app.transcript_cache;
+    let row_calls = &mut app.row_calls;
+    let row_code = &mut app.row_code;
+    let row_links = &mut app.row_links;
+    if offset < transcript_rows && !blocks.is_empty() {
+        let mut block_index = prefixes
             .partition_point(|prefix| *prefix <= offset)
             .saturating_sub(1)
-            .min(app.blocks.len() - 1);
-        while block_index < app.blocks.len() {
-            let span_start = app.transcript_prefixes[block_index];
+            .min(blocks.len() - 1);
+        while block_index < blocks.len() {
+            let span_start = prefixes[block_index];
             if span_start >= end {
                 break;
             }
-            if app.transcript_prefixes[block_index + 1] == span_start {
+            if prefixes[block_index + 1] == span_start {
                 block_index += 1;
                 continue;
             }
             let separator_rows = usize::from(span_start > 0);
             if separator_rows > 0 && offset <= span_start && span_start < end {
-                materialize(&separator, None);
+                vis_row += 1;
+                if let Some(widths) = row_widths.as_mut() {
+                    widths.push(0);
+                }
+                row_calls.push(None);
+                row_code.push(None);
+                row_links.push(RowLinks::default());
             }
             let content_start = span_start + separator_rows;
-            if let Some(block) = &app.transcript_cache[block_index] {
+            if let Some(block) = &cache[block_index] {
                 let first_row = offset.saturating_sub(content_start);
                 for (row_index, row) in block.rows.iter().enumerate().skip(first_row) {
                     let absolute = content_start + row_index;
                     if absolute >= end {
                         break;
                     }
-                    materialize(row, block.resolved_code_hit(row_index));
-                    if matches!(app.blocks[block_index], Block::User(_))
+                    if let (Some((sel_start, sel_end)), Some(widths)) =
+                        (selection_range, row_widths.as_mut())
+                    {
+                        let line_index = offset + vis_row;
+                        widths.push(if line_index >= sel_start.0 && line_index <= sel_end.0 {
+                            row.0.width()
+                        } else {
+                            0
+                        });
+                    }
+                    if inner.width > 0 {
+                        draw_line_truncated(
+                            frame.buffer_mut(),
+                            inner.x,
+                            inner.y + vis_row as u16,
+                            row.0.style,
+                            &row.0.spans,
+                            inner.width,
+                        );
+                    }
+                    vis_row += 1;
+                    row_calls.push(row.1.0.clone());
+                    row_code.push(block.resolved_code_hit(row_index));
+                    row_links.push(row.2.clone());
+                    if matches!(blocks[block_index], Block::User(_))
                         && row_index + 1 == block.rows.len()
                     {
                         user_rules.push(absolute - offset);
@@ -1586,7 +1627,13 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
     if !working_rows.is_empty() && transcript_rows < end {
         let separator_row = transcript_rows;
         if offset <= separator_row && separator_row < end {
-            materialize(&separator, None);
+            vis_row += 1;
+            if let Some(widths) = row_widths.as_mut() {
+                widths.push(0);
+            }
+            row_calls.push(None);
+            row_code.push(None);
+            row_links.push(RowLinks::default());
         }
         let content_start = separator_row + 1;
         let first_row = offset.saturating_sub(content_start);
@@ -1594,35 +1641,44 @@ fn draw_transcript(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRunti
             if content_start + row_index >= end {
                 break;
             }
-            materialize(row, row.1.1.clone());
-        }
-    }
-    let row_widths = app.selection.map(|selection| {
-        let (start, end) = selection.ordered();
-        visible
-            .iter()
-            .enumerate()
-            .map(|(row_index, line)| {
-                let line_index = offset + row_index;
-                if line_index >= start.0 && line_index <= end.0 {
-                    line.width()
+            if let (Some((sel_start, sel_end)), Some(widths)) =
+                (selection_range, row_widths.as_mut())
+            {
+                let line_index = offset + vis_row;
+                widths.push(if line_index >= sel_start.0 && line_index <= sel_end.0 {
+                    row.0.width()
                 } else {
                     0
+                });
+            }
+            if inner.width > 0 {
+                draw_line_truncated(
+                    frame.buffer_mut(),
+                    inner.x,
+                    inner.y + vis_row as u16,
+                    row.0.style,
+                    &row.0.spans,
+                    inner.width,
+                );
+            }
+            vis_row += 1;
+            row_calls.push(row.1.0.clone());
+            row_code.push(row.1.1.clone());
+            row_links.push(row.2.clone());
+        }
+    }
+    if !user_rules.is_empty() && inner.width > 0 {
+        let symbol = ratatui::symbols::border::ROUNDED.horizontal_bottom;
+        let buf = frame.buffer_mut();
+        let style = theme::accent();
+        for row in user_rules {
+            let y = inner.y + row as u16;
+            if y < buf.area.bottom() {
+                for x in inner.x..inner.right().min(buf.area.right()) {
+                    buf[(x, y)].set_symbol(symbol).set_style(style);
                 }
-            })
-            .collect::<Vec<_>>()
-    });
-    frame.render_widget(Paragraph::new(visible), inner);
-    for row in user_rules {
-        frame.render_widget(
-            Paragraph::new(
-                ratatui::symbols::border::ROUNDED
-                    .horizontal_bottom
-                    .repeat(inner.width as usize),
-            )
-            .style(theme::accent()),
-            Rect::new(inner.x, inner.y + row as u16, inner.width, 1),
-        );
+            }
+        }
     }
     if let Some(row_widths) = row_widths.as_deref() {
         draw_selection(frame, app, inner, offset, row_widths);
@@ -1711,6 +1767,116 @@ fn draw_selection(
     }
 }
 
+/// Renders `spans` onto a single row, truncating cleanly at `max_width` across
+/// span boundaries so a wide grapheme that does not fit stops the whole row.
+/// Printable ASCII spans bypass grapheme segmentation and cell-width lookups.
+fn draw_line_truncated(
+    buf: &mut Buffer,
+    x: u16,
+    y: u16,
+    line_style: Style,
+    spans: &[Span<'_>],
+    max_width: u16,
+) {
+    if max_width == 0
+        || y < buf.area.top()
+        || y >= buf.area.bottom()
+        || x < buf.area.left()
+        || x >= buf.area.right()
+    {
+        return;
+    }
+    let row_width = buf.area.right().saturating_sub(x).min(max_width);
+    let mut remaining = row_width;
+    let mut col = x;
+    for span in spans {
+        if remaining == 0 {
+            break;
+        }
+        let style = line_style.patch(span.style);
+        let text = span.content.as_ref();
+        // Inspect at most `remaining + 1` bytes so huge single-line diagnostics
+        // stay O(visible columns); checking the extra byte ensures the last
+        // visible ASCII char is not followed by a combining mark.
+        let probe_len = text.len().min(usize::from(remaining).saturating_add(1));
+        if text.as_bytes()[..probe_len]
+            .iter()
+            .all(|byte| (0x20..=0x7e).contains(byte))
+        {
+            let take = text.len().min(usize::from(remaining));
+            for offset in 0..take {
+                buf[(col, y)]
+                    .set_symbol(&text[offset..offset + 1])
+                    .set_style(style);
+                col += 1;
+            }
+            remaining -= take as u16;
+            if take < text.len() {
+                return;
+            }
+            continue;
+        }
+        for symbol in UnicodeSegmentation::graphemes(text, true) {
+            if symbol.contains(char::is_control) {
+                continue;
+            }
+            let width = symbol.cell_width();
+            if width == 0 {
+                continue;
+            }
+            if width > remaining {
+                if width > row_width {
+                    continue;
+                }
+                return;
+            }
+            buf[(col, y)].set_symbol(symbol).set_style(style);
+            let mut cont = Style::default();
+            if let Some(bg) = style.bg {
+                cont = cont.bg(bg);
+            }
+            if style.add_modifier.contains(Modifier::REVERSED) {
+                cont = cont.add_modifier(Modifier::REVERSED);
+                if let Some(fg) = style.fg {
+                    cont = cont.fg(fg);
+                }
+            }
+            let next_col = col + width;
+            col += 1;
+            while col < next_col {
+                buf[(col, y)].set_symbol(" ").set_style(cont);
+                col += 1;
+            }
+            remaining -= width;
+        }
+    }
+}
+
+fn draw_rainbow_line(buf: &mut Buffer, area: Rect, symbol: &str) {
+    let area = area.intersection(buf.area);
+    if area.is_empty() {
+        return;
+    }
+    let width = area.width as usize;
+    let colors = theme::brand_rainbow();
+    let mut x = area.x;
+    for (index, color) in colors.iter().enumerate() {
+        let start = index * width / colors.len();
+        let end = (index + 1) * width / colors.len();
+        let len = end - start;
+        if len > 0 {
+            let style = Style::default().fg(*color);
+            for offset in 0..len as u16 {
+                buf[(x + offset, area.y)]
+                    .set_symbol(symbol)
+                    .set_style(style);
+            }
+            x += len as u16;
+        }
+    }
+}
+
+#[cfg(test)]
 fn rainbow_line(width: usize, symbol: &str) -> Line<'static> {
     let colors = theme::brand_rainbow();
     Line::from(
@@ -2213,13 +2379,7 @@ fn rewrap_lines_bytes(lines: &[TaggedTranscriptLine]) -> usize {
     lines
         .iter()
         .fold(std::mem::size_of_val(lines), |acc, (line, (tool, _, _))| {
-            let spans_bytes = line.spans.capacity() * std::mem::size_of::<LinkedSpan>()
-                + line.spans.iter().fold(0usize, |span_acc, span| {
-                    span_acc
-                        + span.span.content.len()
-                        + span.url.as_ref().map_or(0, String::capacity)
-                });
-            acc + spans_bytes + tool.as_ref().map_or(0, String::capacity)
+            acc + line.heap_bytes() + tool.as_deref().map_or(0, str::len)
         })
 }
 
@@ -2436,7 +2596,7 @@ fn user_block_rows_with_width(
             })
             .collect::<Vec<_>>();
         labels.sort_by_key(|(range, _)| range.start);
-        line.spans.extend(markdown::inline_spans_with_image_labels(
+        line.extend_linked(markdown::inline_spans_with_image_labels(
             text,
             theme::bold(theme::text_color()),
             &labels,
@@ -2454,7 +2614,7 @@ fn user_block_rows_with_width(
     rows.push((
         Line::default(),
         (None, None, source_line),
-        Vec::new(),
+        RowLinks::default(),
         String::new(),
     ));
     (rows, max_line_width)
@@ -2596,7 +2756,7 @@ fn agent_block_rows_incremental(
                 (
                     Line::default(),
                     (None, None, None),
-                    Vec::new(),
+                    RowLinks::default(),
                     String::new(),
                 )
             }));
@@ -2701,7 +2861,7 @@ fn agent_parts_rows(
                         (
                             Line::default(),
                             (None, None, None),
-                            Vec::new(),
+                            RowLinks::default(),
                             String::new(),
                         )
                     }));
@@ -2750,10 +2910,14 @@ fn transcript_block_rows(
                 start + 1,
                 start + children.len()
             );
+            let call_id = rows
+                .first()
+                .and_then(|row| row.1.0.clone())
+                .unwrap_or_else(|| Arc::<str>::from(call.id.as_str()));
             rows.extend(wrap_linked_tagged(
                 &[(
                     LinkedLine::plain(Line::from(Span::styled(label, theme::faint()))),
-                    (Some(call.id.clone()), None, None),
+                    (Some(call_id), None, None),
                 )],
                 width,
             ));
@@ -2815,7 +2979,7 @@ fn single_transcript_block_rows(
                 width,
                 block_index,
             ))),
-            Some(call.id.clone()),
+            Some(Arc::<str>::from(call.id.as_str())),
         ),
         Block::TurnDuration {
             background,
@@ -2900,18 +3064,19 @@ fn single_transcript_block_rows(
         width,
     );
     let mut placements = Vec::new();
-    if let Block::Tool(call) = block
-        && call.expanded
-        && (!call.is_compose() || call.compose_view == ComposeView::Output)
+    if let Block::Tool(tool_call) = block
+        && tool_call.expanded
+        && (!tool_call.is_compose() || tool_call.compose_view == ComposeView::Output)
     {
-        for (source, image) in call.images.iter().enumerate() {
+        let call_id = call.unwrap_or_else(|| Arc::<str>::from(tool_call.id.as_str()));
+        for (source, image) in tool_call.images.iter().enumerate() {
             rows.extend(wrap_linked_tagged_owned(
                 [(
                     LinkedLine::plain(Line::from(Span::styled(
                         format!("   [Image: {}]", image.mime_type),
                         theme::dim(),
                     ))),
-                    (Some(call.id.clone()), None, None),
+                    (Some(Arc::clone(&call_id)), None, None),
                 )],
                 width,
             ));
@@ -2922,8 +3087,8 @@ fn single_transcript_block_rows(
             rows.extend((0..RESERVED_ROWS).map(|_| {
                 (
                     Line::default(),
-                    (Some(call.id.clone()), None, None),
-                    Vec::new(),
+                    (Some(Arc::clone(&call_id)), None, None),
+                    RowLinks::default(),
                     String::new(),
                 )
             }));
@@ -2970,7 +3135,7 @@ fn spread(mut left: Vec<Span<'static>>, right: Vec<Span<'static>>, width: usize)
     }
     let used = spans_width(&left) + spans_width(&right);
     let gap = if used + 2 <= width { width - used } else { 2 };
-    left.push(Span::raw(" ".repeat(gap)));
+    left.push(Span::raw(spaces(gap)));
     left.extend(right);
     Line::from(left)
 }
@@ -3434,6 +3599,21 @@ fn working_line(app: &App) -> Line<'static> {
 }
 
 fn truncate_to_width(text: &str, width: usize) -> String {
+    let is_printable_ascii = |byte: &u8| (0x20..=0x7e).contains(byte);
+    if text.len() <= width {
+        if text.as_bytes().iter().all(is_printable_ascii) {
+            return text.to_owned();
+        }
+    } else if text.as_bytes()[..width + 1].iter().all(is_printable_ascii) {
+        if width == 0 {
+            return String::new();
+        }
+        let content_width = width - 1;
+        let mut truncated = String::with_capacity(content_width + '…'.len_utf8());
+        truncated.push_str(&text[..content_width]);
+        truncated.push('…');
+        return truncated;
+    }
     if UnicodeWidthStr::width(text) <= width {
         return text.to_string();
     }
@@ -3442,15 +3622,16 @@ fn truncate_to_width(text: &str, width: usize) -> String {
     }
 
     let content_width = width.saturating_sub(1);
-    let mut truncated = String::new();
-    for grapheme in text.graphemes(true) {
-        let previous_len = truncated.len();
-        truncated.push_str(grapheme);
-        if UnicodeWidthStr::width(truncated.as_str()) > content_width {
-            truncated.truncate(previous_len);
+    let mut end = 0;
+    for (index, grapheme) in text.grapheme_indices(true) {
+        let candidate_end = index + grapheme.len();
+        if UnicodeWidthStr::width(&text[..candidate_end]) > content_width {
             break;
         }
+        end = candidate_end;
     }
+    let mut truncated = String::with_capacity(end + '…'.len_utf8());
+    truncated.push_str(&text[..end]);
     truncated.push('…');
     truncated
 }
@@ -3569,7 +3750,7 @@ fn agent_lines(
         theme::text(),
     ));
     let used = spans_width(&first) + spans_width(&right);
-    first.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    first.push(Span::raw(spaces(width.saturating_sub(used))));
     first.extend(right);
     let first = Line::from(first);
 
@@ -3580,20 +3761,18 @@ fn agent_lines(
     let second_prefix = truncate_to_width(&second_prefix, width);
     let prefix_width = UnicodeWidthStr::width(second_prefix.as_str());
     let idle = matches!(row.status, SubagentStatus::Idle) && !failed;
-    let excerpt = if idle {
-        "idle · resumable".to_owned()
+    let excerpt_room = width.saturating_sub(prefix_width);
+    let excerpt: std::borrow::Cow<'static, str> = if idle {
+        std::borrow::Cow::Owned(truncate_to_width("idle · resumable", excerpt_room))
     } else if failed {
-        "failed".to_owned()
+        std::borrow::Cow::Owned(truncate_to_width("failed", excerpt_room))
     } else {
-        row.excerpt()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+        std::borrow::Cow::Owned(collapse_whitespace_truncated(row.excerpt(), excerpt_room))
     };
     let second = Line::from(vec![
         Span::styled(second_prefix.clone(), theme::faint()),
         Span::styled(
-            truncate_to_width(&excerpt, width.saturating_sub(prefix_width)),
+            excerpt,
             if failed {
                 Style::default().fg(theme::error_color())
             } else {
@@ -3621,22 +3800,64 @@ fn agent_lines(
     [first, second, Line::from(third)]
 }
 
+/// Collapses runs of whitespace to single spaces before truncating to
+/// `max_width`. For printable-ASCII inputs (where every byte has width 1 and
+/// no later character can contract an earlier ligature), stops at
+/// `max_width + 1` bytes so long excerpts do not allocate a full copy.
+fn collapse_whitespace_truncated(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    let additive_ascii = text
+        .bytes()
+        .all(|byte| (0x20..=0x7e).contains(&byte) || byte.is_ascii_whitespace());
+    let mut collapsed = String::with_capacity(if additive_ascii {
+        max_width.saturating_add(4)
+    } else {
+        text.len()
+    });
+    let mut first = true;
+    for word in text.split_whitespace() {
+        if !first {
+            collapsed.push(' ');
+            if additive_ascii && collapsed.len() > max_width {
+                break;
+            }
+        }
+        first = false;
+        if additive_ascii {
+            let need = max_width.saturating_add(1).saturating_sub(collapsed.len());
+            if word.len() >= need {
+                collapsed.push_str(&word[..need]);
+                break;
+            }
+            collapsed.push_str(word);
+        } else {
+            collapsed.push_str(word);
+        }
+    }
+    truncate_to_width(&collapsed, max_width)
+}
+
 /// Six-cell context gauge for an agent row, followed by a space.
-fn agent_gauge(used: u64, size: u64) -> Vec<Span<'static>> {
-    const CELLS: u64 = 6;
+fn agent_gauge(used: u64, size: u64) -> [Span<'static>; 3] {
+    const CELLS: usize = 6;
+    const FILLED: &str = "▰▰▰▰▰▰";
+    const EMPTY: &str = "▱▱▱▱▱▱";
+    const GLYPH_BYTES: usize = "▰".len();
     let filled = used
-        .saturating_mul(CELLS)
+        .saturating_mul(CELLS as u64)
         .checked_div(size)
         .unwrap_or(0)
-        .min(CELLS);
+        .min(CELLS as u64) as usize;
     let fill = Style::default().fg(if used.saturating_mul(10) >= size.saturating_mul(8) {
         theme::warn_color()
     } else {
         theme::running_color()
     });
-    vec![
-        Span::styled("▰".repeat(filled as usize), fill),
-        Span::styled("▱".repeat((CELLS - filled) as usize), theme::faint()),
+    [
+        Span::styled(&FILLED[..filled * GLYPH_BYTES], fill),
+        Span::styled(&EMPTY[..(CELLS - filled) * GLYPH_BYTES], theme::faint()),
         Span::raw(" "),
     ]
 }
@@ -3661,27 +3882,36 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     app.set_agents_viewport(area, visible_rows);
     let now = crate::events::now_millis();
     let show_vendor = !app.agents_all_kit();
-    let lines = app
-        .agent_tree_rows()
-        .into_iter()
-        .skip(app.agents_scroll())
-        .take(visible_rows)
-        .flat_map(|row| {
-            let mut lines = agent_lines(&row, show_vendor, app.tick, now, inner.width as usize);
-            if app.agents_selected.as_deref() == Some(row.row.id.as_str()) {
-                for line in &mut lines {
-                    *line = std::mem::take(line)
-                        .style(Style::default().add_modifier(Modifier::REVERSED));
+    let selected = app.agents_selected.as_deref();
+    let mut y = inner.y;
+    let max_y = inner.y.saturating_add(row_area_height);
+    if inner.width > 0 {
+        let buf = frame.buffer_mut();
+        for row in app
+            .agent_tree_rows()
+            .into_iter()
+            .skip(app.agents_scroll())
+            .take(visible_rows)
+        {
+            let lines = agent_lines(&row, show_vendor, app.tick, now, inner.width as usize);
+            let is_selected = selected == Some(row.row.id.as_str());
+            let row_style = if is_selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            for line in lines {
+                if y >= max_y {
+                    break;
                 }
+                if is_selected {
+                    buf.set_style(Rect::new(inner.x, y, inner.width, 1), row_style);
+                }
+                draw_line_truncated(buf, inner.x, y, row_style, &line.spans, inner.width);
+                y += 1;
             }
-            lines
-        })
-        .collect::<Vec<_>>();
-    let rows_area = Rect {
-        height: row_area_height,
-        ..inner
-    };
-    frame.render_widget(Paragraph::new(lines), rows_area);
+        }
+    }
 
     if inner.height > 0 {
         let counts = app.agent_counts();
@@ -3709,17 +3939,22 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             height: 1,
             ..inner
         };
-        frame.render_widget(
-            Paragraph::new(spread(
-                vec![Span::styled(parts.join(" · "), theme::faint())],
-                if costs.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Span::styled(costs.join(" + "), theme::dim())]
-                },
-                inner.width as usize,
-            )),
-            footer,
+        let footer_line = spread(
+            vec![Span::styled(parts.join(" · "), theme::faint())],
+            if costs.is_empty() {
+                Vec::new()
+            } else {
+                vec![Span::styled(costs.join(" + "), theme::dim())]
+            },
+            inner.width as usize,
+        );
+        draw_line_truncated(
+            frame.buffer_mut(),
+            footer.x,
+            footer.y,
+            footer_line.style,
+            &footer_line.spans,
+            footer.width,
         );
     }
 }
@@ -3732,25 +3967,37 @@ fn draw_logs(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let height = inner.height as usize;
-    let tail: Vec<Line<'static>> = app
-        .logs
-        .iter()
-        .rev()
-        .take(height)
-        .rev()
-        .map(|line| Line::from(Span::styled(line.clone(), theme::faint())))
-        .collect();
-    // The newest line sits on the bottom row, so the pane reads like a tail.
-    let mut lines = vec![Line::default(); height.saturating_sub(tail.len())];
-    lines.extend(tail);
-    if app.logs.is_empty() {
-        lines.pop();
-        lines.push(Line::from(Span::styled(
-            "no diagnostics yet",
-            theme::faint(),
-        )));
+    if height == 0 || inner.width == 0 {
+        return;
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    let buf = frame.buffer_mut();
+    let style = theme::faint();
+    if app.logs.is_empty() {
+        let span = [Span::styled("no diagnostics yet", style)];
+        draw_line_truncated(
+            buf,
+            inner.x,
+            inner.y + inner.height - 1,
+            Style::default(),
+            &span,
+            inner.width,
+        );
+        return;
+    }
+    let count = app.logs.len().min(height);
+    let start_idx = app.logs.len() - count;
+    let start_y = inner.y + (height - count) as u16;
+    for (offset, line) in app.logs[start_idx..].iter().enumerate() {
+        let span = [Span::styled(line.as_str(), style)];
+        draw_line_truncated(
+            buf,
+            inner.x,
+            start_y + offset as u16,
+            Style::default(),
+            &span,
+            inner.width,
+        );
+    }
 }
 
 /// Whether the dock shows an agents summary: the panel is hidden by width.
@@ -3763,7 +4010,7 @@ const MAX_DOCK_ROWS: usize = 4;
 
 fn dock_entry_count(app: &App, narrow: bool) -> usize {
     usize::from(app.pending_fork_checkout.is_some())
-        + app.background_calls().len()
+        + app.background_call_count()
         + usize::from(dock_agents_row(app, narrow))
         + app.pending_prompts.len()
 }
@@ -3820,7 +4067,7 @@ fn draw_dock(frame: &mut Frame<'_>, app: &App, area: Rect, narrow: bool) {
             entries.push((spread(left, right, width), true));
         }
     }
-    for call in app.background_calls() {
+    for call in app.background_calls_iter() {
         let focused = app.focus_call().is_some_and(|focus| focus.id == call.id);
         let mut right = vec![Span::styled(timing_label(call.elapsed()), theme::dim())];
         if focused {
@@ -4085,14 +4332,16 @@ fn draw_start_prompt_frame(frame: &mut Frame<'_>, area: Rect) -> Rect {
     {
         let corner = Style::default().fg(color).bg(Color::Reset);
         let y = area.y + area.height - 1;
-        frame.render_widget(
-            Paragraph::new(Span::styled("▜", corner)),
-            Rect::new(area.x, y, 1, 1),
-        );
-        frame.render_widget(
-            Paragraph::new(Span::styled("▛", corner)),
-            Rect::new(area.x + area.width - 1, y, 1, 1),
-        );
+        let buf = frame.buffer_mut();
+        if y < buf.area.bottom() {
+            if area.x < buf.area.right() {
+                buf[(area.x, y)].set_symbol("▜").set_style(corner);
+            }
+            let right_x = area.x + area.width - 1;
+            if right_x < buf.area.right() {
+                buf[(right_x, y)].set_symbol("▛").set_style(corner);
+            }
+        }
     }
     let inner = Rect {
         x: area.x + 1,
@@ -4101,10 +4350,7 @@ fn draw_start_prompt_frame(frame: &mut Frame<'_>, area: Rect) -> Rect {
         height: area.height.saturating_sub(2),
     };
     let rainbow = Rect { height: 1, ..area };
-    frame.render_widget(
-        Paragraph::new(rainbow_line(area.width as usize, "▔")),
-        rainbow,
-    );
+    draw_rainbow_line(frame.buffer_mut(), rainbow, "▔");
     inner
 }
 
@@ -4117,10 +4363,14 @@ fn draw_prompt_editor(
 ) -> PromptViewport {
     let [gutter, field] =
         Layout::horizontal([Constraint::Length(2), Constraint::Min(1)]).areas(area);
-    frame.render_widget(
-        Paragraph::new(Span::styled("›", theme::bold(theme::accent_color()))),
-        gutter,
-    );
+    if !gutter.is_empty() {
+        let buf = frame.buffer_mut();
+        if gutter.x < buf.area.right() && gutter.y < buf.area.bottom() {
+            buf[(gutter.x, gutter.y)]
+                .set_symbol("›")
+                .set_style(theme::bold(theme::accent_color()));
+        }
+    }
 
     let height = field.height as usize;
     let field_width = field.width as usize;
@@ -4134,26 +4384,46 @@ fn draw_prompt_editor(
     // Keep the cursor's row on screen when the prompt is taller than the box.
     let first = cursor_row.saturating_sub(height.saturating_sub(1));
     let visible_end = first.saturating_add(height).min(ranges.len());
-    let lines: Vec<Line<'static>> = if app.editor.text().is_empty() {
-        vec![Line::from(Span::styled(
-            if app.phase == Phase::Working && app.can_steer {
-                "steer kit…"
-            } else if app.phase == Phase::Working && app.can_queue {
-                "queue a prompt…"
-            } else {
-                "message kit…"
-            },
-            placeholder_style,
-        ))]
-    } else {
-        prompt_lines_for_ranges(
-            &ranges[first..visible_end],
-            app.editor.text(),
-            &app.available_commands,
-            !app.auth_methods.is_empty(),
-        )
-    };
-    frame.render_widget(Paragraph::new(lines), field);
+    if !field.is_empty() {
+        let buf = frame.buffer_mut();
+        if app.editor.text().is_empty() {
+            let placeholder = [Span::styled(
+                if app.phase == Phase::Working && app.can_steer {
+                    "steer kit…"
+                } else if app.phase == Phase::Working && app.can_queue {
+                    "queue a prompt…"
+                } else {
+                    "message kit…"
+                },
+                placeholder_style,
+            )];
+            draw_line_truncated(
+                buf,
+                field.x,
+                field.y,
+                Style::default(),
+                &placeholder,
+                field.width,
+            );
+        } else {
+            let lines = prompt_lines_for_ranges(
+                &ranges[first..visible_end],
+                app.editor.text(),
+                &app.available_commands,
+                !app.auth_methods.is_empty(),
+            );
+            for (row, line) in lines.iter().enumerate().take(height) {
+                draw_line_truncated(
+                    buf,
+                    field.x,
+                    field.y + row as u16,
+                    line.style,
+                    &line.spans,
+                    field.width,
+                );
+            }
+        }
+    }
     if !app.queue_focused && !app.agents_keyboard_focus {
         frame.set_cursor_position(Position::new(
             field.x
@@ -4170,12 +4440,12 @@ fn draw_prompt_editor(
 }
 
 #[cfg(test)]
-fn prompt_lines(
+fn prompt_lines<'a>(
     rows: Vec<String>,
-    input: &str,
+    input: &'a str,
     available_commands: &[command::Command],
     login_available: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<Line<'a>> {
     let mut offset = 0;
     let ranges: Vec<(usize, usize)> = rows
         .into_iter()
@@ -4189,12 +4459,12 @@ fn prompt_lines(
     prompt_lines_for_ranges(&ranges, input, available_commands, login_available)
 }
 
-fn prompt_lines_for_ranges(
+fn prompt_lines_for_ranges<'a>(
     ranges: &[(usize, usize)],
-    input: &str,
+    input: &'a str,
     available_commands: &[command::Command],
     login_available: bool,
-) -> Vec<Line<'static>> {
+) -> Vec<Line<'a>> {
     if ranges.is_empty() {
         return Vec::new();
     }
@@ -4250,20 +4520,20 @@ fn prompt_lines_for_ranges(
                 let highlighted_end = range.end.min(end);
                 if cursor < highlighted_start {
                     spans.push(Span::styled(
-                        input[cursor..highlighted_start].to_string(),
+                        &input[cursor..highlighted_start],
                         theme::text(),
                     ));
                 }
                 if highlighted_start < highlighted_end {
                     spans.push(Span::styled(
-                        input[highlighted_start..highlighted_end].to_string(),
+                        &input[highlighted_start..highlighted_end],
                         theme::accent(),
                     ));
                 }
                 cursor = highlighted_end;
             }
             if cursor < end {
-                spans.push(Span::styled(input[cursor..end].to_string(), theme::text()));
+                spans.push(Span::styled(&input[cursor..end], theme::text()));
             }
             Line::from(spans)
         })
@@ -4315,7 +4585,7 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
             theme::dim(),
         ));
     }
-    let background = app.background_calls().len();
+    let background = app.background_call_count();
     if background > 0 {
         left.push(Span::styled(
             format!(" · {background} background"),
@@ -4325,10 +4595,11 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if let Some(toast) = app.toast_text() {
         left.push(Span::styled("  ", theme::dim()));
         left.push(Span::styled(
-            toast.to_string(),
+            toast,
             Style::default().fg(theme::warn_color()),
         ));
     }
+    let working_hints;
     let hints = if !app.elicitations.is_empty() {
         ""
     } else if app.queue_focused && !app.pending_prompts.is_empty() {
@@ -4352,21 +4623,31 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         let stop = app
             .focus_call()
             .is_some_and(|call| call.backgrounded && call.running());
-        let mut keys = Vec::new();
+        let mut buf = String::with_capacity(96);
+        let mut push_key = |key: &str| {
+            if !buf.is_empty() {
+                buf.push_str("   ");
+            }
+            buf.push_str(key);
+        };
         if app.can_steer {
-            keys.push("⏎ steer");
+            push_key("⏎ steer");
         } else if app.can_queue {
-            keys.push("⏎ queue");
+            push_key("⏎ queue");
         }
         if !app.pending_prompts.is_empty() {
-            keys.push("F2 queue");
+            push_key("F2 queue");
         }
-        keys.push("esc interrupt");
+        push_key("esc interrupt");
         if stop {
-            keys.push("^k stop");
+            push_key("^k stop");
         }
-        keys.extend(["⌘b background", "^t reasoning", "^r agents"]);
-        &format!("{} ", keys.join("   "))
+        for key in ["⌘b background", "^t reasoning", "^r agents"] {
+            push_key(key);
+        }
+        buf.push(' ');
+        working_hints = buf;
+        working_hints.as_str()
     } else if !app.pending_prompts.is_empty() {
         "F2 queue   ⏎ send   ⇧⏎ newline "
     } else if app.phase == Phase::Idle
@@ -4391,7 +4672,7 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let used: usize = left.iter().map(|span| span.content.chars().count()).sum();
 
     let hint_width = hints.chars().count();
-    let hints = if used + hint_width + 1 > area.width as usize {
+    let (hints, final_hint_width) = if used + hint_width + 1 > area.width as usize {
         // Drop hints from the right until the phase stays readable.
         let mut trimmed = hints.trim_end().to_owned();
         while used + trimmed.chars().count() + 2 > area.width as usize
@@ -4399,16 +4680,20 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         {
             trimmed.truncate(cut);
         }
-        format!("{trimmed} ")
+        trimmed.push(' ');
+        let width = trimmed.chars().count();
+        (std::borrow::Cow::Owned(trimmed), width)
     } else {
-        hints.to_owned()
+        (std::borrow::Cow::Borrowed(hints), hint_width)
     };
     let gap = (area.width as usize)
-        .saturating_sub(used + hints.chars().count())
+        .saturating_sub(used + final_hint_width)
         .max(1);
-    left.push(Span::styled(" ".repeat(gap), theme::dim()));
+    left.push(Span::styled(spaces(gap), theme::dim()));
     left.push(Span::styled(hints, theme::dim()));
-    frame.render_widget(Paragraph::new(Line::from(left)).style(theme::bar()), area);
+    let buf = frame.buffer_mut();
+    buf.set_style(area, theme::bar());
+    draw_line_truncated(buf, area.x, area.y, theme::bar(), &left, area.width);
 }
 
 fn percent(used: u64, size: u64) -> String {
@@ -8239,7 +8524,7 @@ mod tests {
         assert!(frame.contains("old row 0"), "{frame}");
         assert!(!frame.contains("visible link"), "{frame}");
         assert_eq!(app.row_links.len(), app.viewport);
-        assert!(app.row_links.iter().all(Vec::is_empty));
+        assert!(app.row_links.iter().all(|links| links.is_empty()));
     }
 
     #[test]
@@ -8375,14 +8660,13 @@ mod tests {
             "inspect [Image #1](file:///tmp/image_(1).png)",
             true,
         )];
-        let links = lines[0]
-            .spans
+        let spans = lines[0].linked_spans_cloned();
+        let links = spans
             .iter()
             .filter_map(|span| span.url.as_deref())
             .collect::<Vec<_>>();
         assert_eq!(links, ["file:///tmp/image_(1).png"]);
-        let displayed = lines[0]
-            .spans
+        let displayed = spans
             .iter()
             .map(|span| span.span.content.as_ref())
             .collect::<String>();
@@ -9415,6 +9699,250 @@ mod tests {
                     .is_some_and(|cached| !cached.evicted && !cached.rows.is_empty()),
                 "visible tail block must stay materialized after resize"
             );
+        }
+
+        #[test]
+        fn rainbow_line_handles_narrow_standard_and_ultra_wide_widths() {
+            for symbol in ["━", "▔", "-"] {
+                for width in [0, 1, 6, 80, 384, 600] {
+                    let line = rainbow_line(width, symbol);
+                    let rendered: String = line
+                        .spans
+                        .iter()
+                        .map(|span| span.content.as_ref())
+                        .collect();
+                    assert_eq!(
+                        rendered,
+                        symbol.repeat(width),
+                        "symbol={symbol} width={width}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn styled_arabic_ligature_preserves_both_graphemes_across_span_boundary() {
+            use ratatui::{Terminal, backend::TestBackend};
+            use std::path::PathBuf;
+
+            let mut app = App::new(
+                PathBuf::from("/workspace"),
+                "anthropic".into(),
+                "claude".into(),
+                String::new(),
+            );
+            app.session_setup = None;
+            app.apply(Update::AgentMessage {
+                id: "arabic-1".into(),
+                text: "**لا** next".into(),
+                append: false,
+            });
+            let mut images = ImageRuntime::disabled();
+            let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut app, &mut images))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let y = app.transcript_top as u16;
+            let x = app.transcript_left as u16;
+            assert_eq!(buffer[(x, y)].symbol(), "ل");
+            assert_eq!(buffer[(x + 1, y)].symbol(), "ا");
+            assert_eq!(buffer[(x + 2, y)].symbol(), " ");
+            assert_eq!(buffer[(x + 3, y)].symbol(), "n");
+        }
+
+        #[test]
+        fn subagent_cost_totals_normalize_negative_zero_to_positive_zero() {
+            let mut app = super::panel_app(1);
+            app.apply(Update::Runtime(
+                crate::events::RuntimeEvent::SubagentUsage {
+                    id: "agent-0".into(),
+                    used: 1,
+                    size: 2,
+                    cost: agent_client_protocol::schema::MaybeUndefined::Value(
+                        agent_client_protocol::v2::schema::Cost::new(-0.0, "USD"),
+                    ),
+                },
+            ));
+            assert_eq!(
+                app.subagent_cost_totals()["USD"].to_bits(),
+                0.0_f64.to_bits()
+            );
+        }
+
+        #[test]
+        fn truncate_to_width_ascii_prefix_probe_respects_combining_marks() {
+            assert_eq!(truncate_to_width("ab\u{0301}", 2), "ab\u{0301}");
+            assert_eq!(truncate_to_width("abc\u{0301}", 2), "a…");
+            assert_eq!(truncate_to_width("abcdef🚀", 4), "abc…");
+            assert_eq!(truncate_to_width("abc", 0), "");
+            assert_eq!(truncate_to_width("\u{200b}", 0), "\u{200b}");
+        }
+
+        #[test]
+        fn gauge_spans_and_draw_rainbow_line_match_expected_cells() {
+            for filled in 0..=10u64 {
+                let spans = super::super::gauge_spans(filled, 10);
+                let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                let mut expected = String::new();
+                for cell in 0..10u64 {
+                    if cell == 8 {
+                        expected.push('┆');
+                    }
+                    expected.push(if cell < filled { '▰' } else { '▱' });
+                }
+                assert_eq!(text, expected, "filled={filled}");
+            }
+            for symbol in ["━", "▔"] {
+                for width in [0u16, 1, 6, 80, 120, 160] {
+                    let area = ratatui::layout::Rect::new(0, 0, width, 1);
+                    let mut direct = ratatui::buffer::Buffer::empty(area);
+                    super::super::draw_rainbow_line(&mut direct, area, symbol);
+                    let mut via_line = ratatui::buffer::Buffer::empty(area);
+                    let line = super::super::rainbow_line(width as usize, symbol);
+                    via_line.set_line(0, 0, &line, width);
+                    assert_eq!(direct, via_line, "symbol={symbol} width={width}");
+                }
+            }
+        }
+
+        #[test]
+        fn draw_line_truncated_stops_row_on_overflowing_wide_grapheme() {
+            let spans = [
+                Span::styled("ab界", theme::text()),
+                Span::styled("X", theme::accent()),
+            ];
+            let area = ratatui::layout::Rect::new(0, 0, 5, 1);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            super::super::draw_line_truncated(&mut buf, 0, 0, Style::default(), &spans, 3);
+            assert_eq!(buf[(0, 0)].symbol(), "a");
+            assert_eq!(buf[(1, 0)].symbol(), "b");
+            // Column 2 stays empty: `界` (width 2) did not fit, so `"X"` must not spill in.
+            assert_eq!(buf[(2, 0)].symbol(), " ");
+            assert_eq!(buf[(3, 0)].symbol(), " ");
+
+            let mut wide = ratatui::buffer::Buffer::empty(area);
+            super::super::draw_line_truncated(&mut wide, 0, 0, Style::default(), &spans, 5);
+            assert_eq!(wide[(0, 0)].symbol(), "a");
+            assert_eq!(wide[(1, 0)].symbol(), "b");
+            assert_eq!(wide[(2, 0)].symbol(), "界");
+            assert_eq!(wide[(4, 0)].symbol(), "X");
+        }
+
+        #[test]
+        fn draw_line_truncated_preserves_surface_bg_on_wide_continuation_cell() {
+            let area = ratatui::layout::Rect::new(0, 0, 5, 1);
+            let mut buf = ratatui::buffer::Buffer::empty(area);
+            buf.set_style(area, theme::composer());
+            let spans = [Span::styled(
+                "a😀b",
+                theme::text().add_modifier(Modifier::UNDERLINED),
+            )];
+            super::super::draw_line_truncated(&mut buf, 0, 0, Style::default(), &spans, 5);
+            assert_eq!(buf[(0, 0)].symbol(), "a");
+            assert_eq!(buf[(1, 0)].symbol(), "😀");
+            assert_eq!(buf[(2, 0)].symbol(), " ");
+            assert_eq!(buf[(3, 0)].symbol(), "b");
+            assert_eq!(buf[(1, 0)].bg, theme::composer().bg.unwrap());
+            assert_eq!(buf[(2, 0)].bg, theme::composer().bg.unwrap());
+            assert!(buf[(1, 0)].modifier.contains(Modifier::UNDERLINED));
+            assert!(!buf[(2, 0)].modifier.contains(Modifier::UNDERLINED));
+
+            // Reverse-video selection highlights must carry REVERSED and fg onto
+            // the continuation cell without leaking UNDERLINED.
+            let mut rev_buf = ratatui::buffer::Buffer::empty(area);
+            let rev_style = theme::accent().add_modifier(Modifier::REVERSED | Modifier::UNDERLINED);
+            let rev_spans = [Span::styled("a😀b", rev_style)];
+            super::super::draw_line_truncated(&mut rev_buf, 0, 0, Style::default(), &rev_spans, 5);
+            assert!(rev_buf[(2, 0)].modifier.contains(Modifier::REVERSED));
+            assert!(!rev_buf[(2, 0)].modifier.contains(Modifier::UNDERLINED));
+            assert_eq!(rev_buf[(2, 0)].fg, rev_buf[(1, 0)].fg);
+        }
+
+        #[test]
+        fn halfwidth_kana_wrapping_keeps_link_hitbox_aligned_with_rendered_label() {
+            let mut app = App::new(
+                std::path::PathBuf::from("/tmp/kit-kana-wrap"),
+                "anthropic".into(),
+                "claude-sonnet-4".into(),
+                String::new(),
+            );
+            let url = "https://example.com/kana";
+            app.apply(Update::test_text(format!(
+                "123456789012345\u{ff76}\u{ff9e}\u{ff76}\u{ff9e}界[1]({url})"
+            )));
+            let mut images = super::super::ImageRuntime::disabled();
+            // Width 23 => text_area 22 => inner transcript width 20.
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(23, 12)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &mut app, &mut images))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let (row_offset, hit) = app
+                .row_links
+                .iter()
+                .enumerate()
+                .find_map(|(row, links)| {
+                    links
+                        .iter()
+                        .find(|hit| hit.url == url)
+                        .map(|hit| (row, hit.clone()))
+                })
+                .expect("link remains clickable after wrapping");
+            let x = (app.transcript_left + hit.start) as u16;
+            let y = (app.transcript_top + row_offset) as u16;
+            assert_eq!(buffer[(x, y)].symbol(), "1");
+        }
+
+        #[test]
+        fn agent_gauge_and_collapse_whitespace_truncated_match_reference() {
+            for filled in 0..=6u64 {
+                let spans = super::super::agent_gauge(filled, 6);
+                let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                assert_eq!(
+                    text,
+                    format!(
+                        "{}{} ",
+                        "▰".repeat(filled as usize),
+                        "▱".repeat((6 - filled) as usize)
+                    )
+                );
+            }
+            for sample in [
+                "",
+                "   ",
+                "single",
+                "  alpha   beta\t\ngamma   ",
+                "abcde   f",
+                "ab\u{0301}  界  🚀 tail",
+                "لاx🚀y",
+            ] {
+                let normalized = sample.split_whitespace().collect::<Vec<_>>().join(" ");
+                for width in 1..=16 {
+                    assert_eq!(
+                        super::super::collapse_whitespace_truncated(sample, width),
+                        truncate_to_width(&normalized, width),
+                        "sample={sample:?} width={width}"
+                    );
+                }
+            }
+
+            let mut app = App::new(
+                std::path::PathBuf::from("/tmp/kit-narrow-log"),
+                "anthropic".into(),
+                "claude-sonnet-4".into(),
+                String::new(),
+            );
+            app.logs.push("🚀error".into());
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(3, 3)).unwrap();
+            terminal
+                .draw(|frame| {
+                    super::super::draw_logs(frame, &app, ratatui::layout::Rect::new(0, 0, 3, 3))
+                })
+                .unwrap();
+            assert_eq!(terminal.backend().buffer()[(1, 1)].symbol(), "e");
         }
     }
 }

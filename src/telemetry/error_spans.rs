@@ -82,7 +82,42 @@ impl Snapshot {
                         .iter()
                         .all(|(key, value)| approved_value(key, value))
             })
-            && serde_json::to_vec_pretty(self).is_ok_and(|bytes| bytes.len() <= MAX_SNAPSHOT_BYTES)
+            && pretty_json_fits_budget(self, MAX_SNAPSHOT_BYTES) == Some(true)
+    }
+}
+
+fn pretty_json_fits_budget<T: Serialize>(value: &T, limit: usize) -> Option<bool> {
+    struct BoundedCounter {
+        count: usize,
+        limit: usize,
+    }
+
+    impl std::io::Write for BoundedCounter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.count = self.count.saturating_add(buf.len());
+            if self.count > self.limit {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "snapshot exceeds byte budget",
+                ));
+            }
+            Ok(buf.len())
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+            self.write(buf).map(|_| ())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = BoundedCounter { count: 0, limit };
+    match serde_json::to_writer_pretty(&mut counter, value) {
+        Ok(()) => Some(true),
+        Err(_) if counter.count > limit => Some(false),
+        Err(_) => None,
     }
 }
 
@@ -199,7 +234,7 @@ pub(crate) fn snapshot(span: &Span) -> Option<Snapshot> {
         let capture = span.extensions().get::<Capture>().cloned()?;
         let mut snapshot = capture.history.try_lock().ok()?.clone();
         // Keep encoding outside all locks. A failed/contended capture is optional.
-        while serde_json::to_vec_pretty(&snapshot).ok()?.len() > MAX_SNAPSHOT_BYTES {
+        while !pretty_json_fits_budget(&snapshot, MAX_SNAPSHOT_BYTES)? {
             snapshot.fragments.pop()?;
             snapshot.truncated = true;
         }

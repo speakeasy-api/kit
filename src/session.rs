@@ -9,7 +9,6 @@ use std::{
     borrow::Cow,
     collections::BTreeMap,
     env,
-    ffi::OsStr,
     io::{self, BufRead, BufReader, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -45,9 +44,9 @@ pub(crate) const SUBAGENT_SESSION_ORIGIN: &str = "subagent";
 pub(crate) const TOP_LEVEL_SESSION_ORIGIN: &str = "top_level";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Borrowed mirror of [`Record`] for zero-clone JSONL serialization on hot
-/// append, replacement, and initial-batch paths. Field order and serde
-/// attributes must stay identical to [`Record`].
+/// Borrowed JSONL transcript record serializer for zero-clone writes on hot
+/// append, replacement, migration, and initial-batch paths. Field order and
+/// serde attributes must stay identical to the test-only `Record` fixture type.
 #[derive(Serialize)]
 struct RecordRef<'a> {
     schema_version: u32,
@@ -113,15 +112,75 @@ fn encode_record_ref(record: &RecordRef<'_>) -> Result<Vec<u8>, String> {
     Ok(encoded)
 }
 
-/// Borrowing mirror of [`Record`] for zero-allocation envelope deserialization
-/// when scanning JSONL transcripts line-by-line.
+/// Deserializes a JSON string as `Cow::Borrowed` when unescaped, falling back
+/// to `Cow::Owned` only when JSON unescaping is needed. Serde's default `Cow`
+/// deserializer calls `deserialize_string`, which always allocates.
+fn deserialize_borrowed_cow<'de, D>(deserializer: D) -> Result<Cow<'de, str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Cow<'de, str>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a string")
+        }
+
+        fn visit_borrowed_str<E>(self, value: &'de str) -> Result<Self::Value, E> {
+            Ok(Cow::Borrowed(value))
+        }
+
+        fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(value.to_owned()))
+        }
+
+        fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Cow::Owned(value))
+        }
+    }
+    deserializer.deserialize_str(Visitor)
+}
+
+fn deserialize_borrowed_opt_cow<'de, D>(deserializer: D) -> Result<Option<Cow<'de, str>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct OptVisitor;
+    impl<'de> serde::de::Visitor<'de> for OptVisitor {
+        type Value = Option<Cow<'de, str>>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("an optional string")
+        }
+
+        fn visit_none<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_some<D2>(self, deserializer: D2) -> Result<Self::Value, D2::Error>
+        where
+            D2: serde::Deserializer<'de>,
+        {
+            deserialize_borrowed_cow(deserializer).map(Some)
+        }
+    }
+    deserializer.deserialize_option(OptVisitor)
+}
+
+/// Borrowing JSONL transcript record deserializer for zero-allocation envelope
+/// parsing when scanning transcripts line-by-line.
 #[derive(Deserialize)]
 struct RecordBorrow<'a> {
     schema_version: u32,
-    #[serde(borrow)]
+    #[serde(borrow, deserialize_with = "deserialize_borrowed_cow")]
     session_id: Cow<'a, str>,
     generation: u64,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     workspace_root: Option<Cow<'a, str>>,
     #[serde(default)]
     item: Option<Item>,
@@ -133,21 +192,21 @@ struct RecordBorrow<'a> {
     child: Option<DurableChild>,
     #[serde(default)]
     snapshot: Option<ChildSnapshot>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     reasoning_effort: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     model: Option<Cow<'a, str>>,
     #[serde(default, deserialize_with = "recorded_modes")]
     execution_modes: Option<crate::ExecutionModes>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     session_incarnation: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     forked_from: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
+    #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
     forked_from_incarnation: Option<Cow<'a, str>>,
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
     schema_version: u32,
@@ -3185,7 +3244,7 @@ impl<'a> RecordAccumulator<'a> {
         }
         if let Some(record_workspace) = &record.workspace_root {
             if let Some(existing) = &self.workspace_root {
-                if existing.as_os_str() != OsStr::new(record_workspace.as_ref()) {
+                if existing.as_path() != Path::new(record_workspace.as_ref()) {
                     return Err(format!(
                         "conflicting workspace roots in transcript {}",
                         self.path.display()
@@ -3553,9 +3612,9 @@ fn parse_workspace_line(
 ) -> Result<(), String> {
     #[derive(Deserialize)]
     struct WorkspaceRecord<'a> {
-        #[serde(borrow)]
+        #[serde(borrow, deserialize_with = "deserialize_borrowed_cow")]
         session_id: Cow<'a, str>,
-        #[serde(default, borrow)]
+        #[serde(default, borrow, deserialize_with = "deserialize_borrowed_opt_cow")]
         workspace_root: Option<Cow<'a, str>>,
     }
     let record: WorkspaceRecord<'_> = serde_json::from_str(line)
@@ -3568,7 +3627,7 @@ fn parse_workspace_line(
     }
     if let Some(record_workspace) = record.workspace_root {
         if let Some(existing) = workspace.as_ref() {
-            if existing.as_os_str() != OsStr::new(record_workspace.as_ref()) {
+            if existing.as_path() != Path::new(record_workspace.as_ref()) {
                 return Err(format!(
                     "conflicting workspace roots in transcript {}",
                     path.display()
@@ -3973,12 +4032,30 @@ fn catalog_for_workspace_with(
         Unreadable,
         Miss(String, Option<CatalogFingerprint>, bool),
     }
+    fn lookup_id(id: &str) -> Cow<'_, str> {
+        if id.bytes().any(|byte| byte.is_ascii_uppercase()) {
+            Cow::Owned(id.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(id)
+        }
+    }
+    let check_global = !index.global_present.is_empty();
+    let check_legacy = !index.legacy_present.is_empty();
+    let check_metadata = !index.metadata_present.is_empty();
     let check_cached = |idx: usize, id: &String| -> CachedLookup {
-        let lower_transcript = format!("{id}.jsonl").to_ascii_lowercase();
-        let lower_metadata = format!("{id}.metadata.json").to_ascii_lowercase();
-        let has_global = index.global_present.contains(&lower_transcript);
-        let has_legacy = index.legacy_present.contains(&lower_transcript);
-        let has_display_name = index.metadata_present.contains(&lower_metadata);
+        let lower_id = (check_global || check_legacy || check_metadata).then(|| lookup_id(id));
+        let has_global = check_global
+            && lower_id
+                .as_deref()
+                .is_some_and(|key| index.global_present.contains(key));
+        let has_legacy = check_legacy
+            && lower_id
+                .as_deref()
+                .is_some_and(|key| index.legacy_present.contains(key));
+        let has_display_name = check_metadata
+            && lower_id
+                .as_deref()
+                .is_some_and(|key| index.metadata_present.contains(key));
         let fingerprint = (|| -> Option<CatalogFingerprint> {
             let mut candidates = [None, None, None];
             candidates[0] = scoped_fingerprints.get(idx).cloned().flatten()?;
@@ -4048,23 +4125,61 @@ fn catalog_for_workspace_with(
     let mut entries = Vec::with_capacity(index.ids.len());
     let mut misses: Vec<(String, Option<CatalogFingerprint>, bool)> = Vec::new();
     let mut index_updates: Vec<(String, WorkspaceCatalogRecord)> = Vec::new();
-    if index.ids.len() >= 32 {
+    // Resolve pure in-memory workspace index hits inline first so populated
+    // catalogs only spawn worker threads when >= 32 sessions need per-file I/O.
+    let mut pending_io: Vec<(usize, &String)> = Vec::new();
+    for (idx, id) in index.ids.iter().enumerate() {
+        let lower_id = (check_global || check_legacy || check_metadata).then(|| lookup_id(id));
+        let needs_extra_io = (check_global
+            && lower_id
+                .as_deref()
+                .is_some_and(|key| index.global_present.contains(key)))
+            || (check_legacy
+                && lower_id
+                    .as_deref()
+                    .is_some_and(|key| index.legacy_present.contains(key)))
+            || (check_metadata
+                && lower_id
+                    .as_deref()
+                    .is_some_and(|key| index.metadata_present.contains(key)));
+        if !needs_extra_io
+            && let Some(scoped_fp) = scoped_fingerprints.get(idx).and_then(|fp| fp.as_ref())
+            && let Some(record) = workspace_entries.get(id)
+            && record.fingerprint.candidates[0] == *scoped_fp
+            && record.fingerprint.candidates[1].is_none()
+            && record.fingerprint.candidates[2].is_none()
+        {
+            match &record.outcome {
+                WorkspaceCatalogOutcome::Entry(cached)
+                    if valid_cached_catalog_entry(cached, id) =>
+                {
+                    if !cached.is_subagent {
+                        entries.push(cached.clone());
+                    }
+                    continue;
+                }
+                WorkspaceCatalogOutcome::Unreadable => continue,
+                WorkspaceCatalogOutcome::Entry(_) => {}
+            }
+        }
+        pending_io.push((idx, id));
+    }
+    if pending_io.len() >= 32 {
         let workers = std::thread::available_parallelism()
             .map_or(4, |n| n.get())
             .min(8)
-            .min(index.ids.len());
-        let chunk_size = index.ids.len().div_ceil(workers);
+            .min(pending_io.len());
+        let chunk_size = pending_io.len().div_ceil(workers);
         std::thread::scope(|scope| -> Result<(), String> {
             let mut handles = Vec::with_capacity(workers);
-            for (chunk_idx, chunk) in index.ids.chunks(chunk_size).enumerate() {
-                let start = chunk_idx * chunk_size;
+            for chunk in pending_io.chunks(chunk_size) {
                 let check = &check_cached;
                 match std::thread::Builder::new().spawn_scoped(scope, move || {
                     let mut hits = Vec::new();
                     let mut chunk_misses = Vec::new();
                     let mut chunk_updates = Vec::new();
-                    for (offset, id) in chunk.iter().enumerate() {
-                        match check(start + offset, id) {
+                    for &(idx, id) in chunk {
+                        match check(idx, id) {
                             CachedLookup::Hit(entry, update) => {
                                 hits.push(entry);
                                 if let Some(update) = update {
@@ -4086,8 +4201,8 @@ fn catalog_for_workspace_with(
                 }) {
                     Ok(handle) => handles.push(handle),
                     Err(_) => {
-                        for (offset, id) in chunk.iter().enumerate() {
-                            match check(start + offset, id) {
+                        for &(idx, id) in chunk {
+                            match check(idx, id) {
                                 CachedLookup::Hit(entry, update) => {
                                     entries.push(entry);
                                     if let Some(update) = update {
@@ -4117,7 +4232,7 @@ fn catalog_for_workspace_with(
             Ok(())
         })?;
     } else {
-        for (idx, id) in index.ids.iter().enumerate() {
+        for (idx, id) in pending_io {
             match check_cached(idx, id) {
                 CachedLookup::Hit(entry, update) => {
                     entries.push(entry);
@@ -4711,8 +4826,10 @@ fn discover_workspace_index(
 ) -> Result<WorkspaceSessionIndex, String> {
     let scoped_directory = workspace_storage_directory(global_directory, root);
     let legacy_directory = workspace_directory(root);
-    let (scoped_ids, metadata_present) = list_dir_index_with(filesystem, &scoped_directory)?;
-    let (global_candidates, global_present) = list_dir_index_with(filesystem, global_directory)?;
+    let (scoped_ids, metadata_present) =
+        list_dir_index_with(filesystem, &scoped_directory, ".metadata.json")?;
+    let (global_candidates, global_present) =
+        list_dir_index_with(filesystem, global_directory, ".jsonl")?;
     let mut matched_global = Vec::new();
     let mut uncached_global = Vec::new();
     let mut global_binding_updates: Vec<(String, CachedWorkspaceBinding)> = Vec::new();
@@ -4869,7 +4986,8 @@ fn discover_workspace_index(
             }
         }
     }
-    let (legacy_list, legacy_present) = list_dir_index_with(filesystem, &legacy_directory)?;
+    let (legacy_list, legacy_present) =
+        list_dir_index_with(filesystem, &legacy_directory, ".jsonl")?;
     let mut ids = scoped_ids;
     ids.extend(matched_global);
     // Its location scopes this pre-global-layout directory to the workspace.
@@ -4901,6 +5019,7 @@ fn cached_workspace_binding_hit_with_fp(
 fn list_dir_index_with(
     filesystem: &Fs,
     directory: &Path,
+    present_suffix: &str,
 ) -> Result<(Vec<String>, std::collections::HashSet<String>), String> {
     let entries = match filesystem.read_dir(directory) {
         Ok(entries) => entries,
@@ -4924,7 +5043,13 @@ fn list_dir_index_with(
         let Some(name) = path.file_name().and_then(|value| value.to_str()) else {
             continue;
         };
-        present.insert(name.to_ascii_lowercase());
+        if let Some(prefix_len) = name.len().checked_sub(present_suffix.len())
+            && prefix_len > 0
+            && name.is_char_boundary(prefix_len)
+            && name[prefix_len..].eq_ignore_ascii_case(present_suffix)
+        {
+            present.insert(name[..prefix_len].to_ascii_lowercase());
+        }
         if let Some(id) = name.strip_suffix(".jsonl")
             && validate_id(id).is_ok()
             && entry
@@ -5143,7 +5268,7 @@ fn transcript_snapshot(
             .map_or(0, |index| index + 1);
         let tail = &bytes[tail_start..];
         let incomplete = match std::str::from_utf8(tail) {
-            Ok(_) => serde_json::from_slice::<Record>(tail)
+            Ok(tail) => serde_json::from_str::<RecordBorrow<'_>>(tail)
                 .is_err_and(|error| error.classify() == serde_json::error::Category::Eof),
             Err(error) => error.error_len().is_none(),
         };
@@ -5625,7 +5750,7 @@ fn lock_migration_sources(
 fn write_migration_record(
     filesystem: &Fs,
     path: &Path,
-    record: &Record,
+    record: &impl Serialize,
     create: bool,
 ) -> Result<(), String> {
     write_migration_record_with(filesystem, path, record, create, |file, encoded| {
@@ -5636,7 +5761,7 @@ fn write_migration_record(
 fn write_migration_record_with(
     filesystem: &Fs,
     path: &Path,
-    record: &Record,
+    record: &impl Serialize,
     create: bool,
     write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
 ) -> Result<(), String> {
@@ -5754,85 +5879,65 @@ fn establish_scoped_authority(
     };
     let title_seed =
         title_seed.filter(|seed| *seed != items && existing_items.as_deref() != Some(*seed));
+    let reasoning_effort_recorded = reasoning_effort.map(recorded_effort);
     if !children.is_empty() || had_children {
-        return write_migration_record(
-            filesystem,
-            path,
-            &Record {
-                schema_version: schema_version(CHILD_SCHEMA_VERSION),
-                session_id: session_id.into(),
-                generation,
-                workspace_root: Some(root.to_path_buf()),
-                item: None,
-                replacement: None,
-                redirect: None,
-                child: None,
-                reasoning_effort: reasoning_effort.map(recorded_effort),
-                execution_modes,
-                model: model.map(str::to_owned),
-                session_incarnation: session_incarnation.map(str::to_owned),
-                forked_from: forked_from.map(str::to_owned),
-                forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
-                snapshot: Some(ChildSnapshot {
-                    replacement: items.to_vec(),
-                    children: children.to_vec(),
-                    title_seed: title_seed.map(<[Item]>::to_vec),
-                }),
-            },
-            !exists,
+        let snapshot = ChildSnapshot {
+            replacement: items.to_vec(),
+            children: children.to_vec(),
+            title_seed: title_seed.map(<[Item]>::to_vec),
+        };
+        let mut record = RecordRef::new(
+            schema_version(CHILD_SCHEMA_VERSION),
+            session_id,
+            generation,
+            Some(root),
         );
+        record.reasoning_effort = reasoning_effort_recorded.as_deref();
+        record.execution_modes = execution_modes;
+        record.model = model;
+        record.session_incarnation = session_incarnation;
+        record.forked_from = forked_from;
+        record.forked_from_incarnation = forked_from_incarnation;
+        record.snapshot = Some(&snapshot);
+        return write_migration_record(filesystem, path, &record, !exists);
     }
     let mut create = !exists;
     if let Some(title_seed) = title_seed {
-        write_migration_record(
-            filesystem,
-            path,
-            &Record {
-                schema_version: schema_version(SCHEMA_VERSION),
-                session_id: session_id.into(),
-                generation,
-                workspace_root: Some(root.to_path_buf()),
-                item: None,
-                replacement: Some(title_seed.to_vec()),
-                redirect: None,
-                child: None,
-                reasoning_effort: reasoning_effort.map(recorded_effort),
-                execution_modes,
-                model: model.map(str::to_owned),
-                session_incarnation: session_incarnation.map(str::to_owned),
-                forked_from: forked_from.map(str::to_owned),
-                forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
-                snapshot: None,
-            },
-            create,
-        )?;
+        let seed_refs: Vec<&Item> = title_seed.iter().collect();
+        let mut record = RecordRef::new(
+            schema_version(SCHEMA_VERSION),
+            session_id,
+            generation,
+            Some(root),
+        );
+        record.replacement = Some(&seed_refs);
+        record.reasoning_effort = reasoning_effort_recorded.as_deref();
+        record.execution_modes = execution_modes;
+        record.model = model;
+        record.session_incarnation = session_incarnation;
+        record.forked_from = forked_from;
+        record.forked_from_incarnation = forked_from_incarnation;
+        write_migration_record(filesystem, path, &record, create)?;
         generation = generation
             .checked_add(1)
             .ok_or_else(|| "session generation overflowed".to_string())?;
         create = false;
     }
-    write_migration_record(
-        filesystem,
-        path,
-        &Record {
-            schema_version: schema_version(SCHEMA_VERSION),
-            session_id: session_id.into(),
-            generation,
-            workspace_root: Some(root.to_path_buf()),
-            item: None,
-            replacement: Some(items.to_vec()),
-            redirect: None,
-            child: None,
-            reasoning_effort: reasoning_effort.map(recorded_effort),
-            execution_modes,
-            model: model.map(str::to_owned),
-            session_incarnation: session_incarnation.map(str::to_owned),
-            forked_from: forked_from.map(str::to_owned),
-            forked_from_incarnation: forked_from_incarnation.map(str::to_owned),
-            snapshot: None,
-        },
-        create,
-    )?;
+    let item_refs: Vec<&Item> = items.iter().collect();
+    let mut record = RecordRef::new(
+        schema_version(SCHEMA_VERSION),
+        session_id,
+        generation,
+        Some(root),
+    );
+    record.replacement = Some(&item_refs);
+    record.reasoning_effort = reasoning_effort_recorded.as_deref();
+    record.execution_modes = execution_modes;
+    record.model = model;
+    record.session_incarnation = session_incarnation;
+    record.forked_from = forked_from;
+    record.forked_from_incarnation = forked_from_incarnation;
+    write_migration_record(filesystem, path, &record, create)?;
     Ok(())
 }
 
@@ -5856,28 +5961,9 @@ fn redirect_legacy_transcript(
             return Err(format!("invalid session redirect in {}", path.display()));
         }
     };
-    write_migration_record(
-        filesystem,
-        path,
-        &Record {
-            schema_version: REDIRECT_SCHEMA_VERSION,
-            session_id: session_id.into(),
-            generation,
-            workspace_root: Some(root.to_path_buf()),
-            item: None,
-            replacement: None,
-            redirect: Some(target),
-            child: None,
-            reasoning_effort: None,
-            execution_modes: None,
-            model: None,
-            snapshot: None,
-            session_incarnation: None,
-            forked_from: None,
-            forked_from_incarnation: None,
-        },
-        false,
-    )
+    let mut record = RecordRef::new(REDIRECT_SCHEMA_VERSION, session_id, generation, Some(root));
+    record.redirect = Some(&target);
+    write_migration_record(filesystem, path, &record, false)
 }
 
 fn legacy_transcript_for_workspace(
@@ -12463,5 +12549,70 @@ mod tests {
             transcript_workspace_in(filesystem, &path, "escaped").unwrap(),
             Some(PathBuf::from("/tmp/proj"))
         );
+
+        // Equivalent path spellings (e.g. trailing slash) preserve Path equality,
+        // and unescaped JSON strings truly borrow zero-copy.
+        let slash_path = dir.path().join("slash.jsonl");
+        let slash_content = format!(
+            "{{\"schema_version\":3,\"session_id\":\"slash\",\"generation\":1,\"workspace_root\":\"/tmp/proj/\",\"item\":{item}}}\n{{\"schema_version\":3,\"session_id\":\"slash\",\"generation\":2,\"workspace_root\":\"/tmp/proj\",\"item\":{item}}}\n"
+        );
+        std::fs::write(&slash_path, slash_content.as_bytes()).unwrap();
+        let StoredTranscript::History(slash_history) =
+            read_records_direct_in(filesystem, &slash_path, "slash").unwrap()
+        else {
+            panic!("expected history");
+        };
+        assert_eq!(slash_history.items.len(), 2);
+        assert_eq!(
+            transcript_workspace_in(filesystem, &slash_path, "slash").unwrap(),
+            Some(PathBuf::from("/tmp/proj/"))
+        );
+        let unescaped = "{\"schema_version\":3,\"session_id\":\"borrow\",\"generation\":1,\"workspace_root\":\"/tmp/proj\",\"model\":\"gpt-5\"}";
+        let borrowed: RecordBorrow<'_> = serde_json::from_str(unescaped).unwrap();
+        assert!(matches!(borrowed.session_id, Cow::Borrowed("borrow")));
+        assert!(matches!(
+            borrowed.workspace_root,
+            Some(Cow::Borrowed("/tmp/proj"))
+        ));
+        assert!(matches!(borrowed.model, Some(Cow::Borrowed("gpt-5"))));
+    }
+
+    #[test]
+    fn warm_catalog_suffix_filter_tracks_metadata_and_mixed_case_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let global = dir.path().join("global");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        let fs = crate::resilient_fs::global();
+        let canonical = fs.canonicalize(&workspace).unwrap();
+        let scoped_dir = workspace_storage_directory(&global, &canonical);
+        std::fs::create_dir_all(&scoped_dir).unwrap();
+        for id in ["sess-plain", "Sess-Upper"] {
+            let item = serde_json::to_string(&Item::text(ItemKind::User, id)).unwrap();
+            let line = format!(
+                "{{\"schema_version\":3,\"session_id\":\"{id}\",\"generation\":1,\"workspace_root\":{},\"item\":{item}}}\n",
+                serde_json::to_string(&canonical).unwrap()
+            );
+            std::fs::write(scoped_dir.join(format!("{id}.jsonl")), line).unwrap();
+        }
+        std::fs::write(
+            scoped_dir.join("Sess-Upper.metadata.json"),
+            r#"{"display_name":"Custom Upper"}"#,
+        )
+        .unwrap();
+
+        let (ids, metadata_ids) = list_dir_index_with(fs, &scoped_dir, ".metadata.json").unwrap();
+        assert_eq!(ids, vec!["Sess-Upper", "sess-plain"]);
+        assert_eq!(metadata_ids.len(), 1);
+        assert!(metadata_ids.contains("sess-upper"));
+
+        // First call builds the workspace index; second hits the inline warm path.
+        let _ = catalog_for_workspace_with(fs, &workspace, &global, true).unwrap();
+        let warm = catalog_for_workspace_with(fs, &workspace, &global, true).unwrap();
+        let upper = warm.iter().find(|e| e.id == "Sess-Upper").unwrap();
+        assert_eq!(upper.title.as_deref(), Some("Custom Upper"));
+        let plain = warm.iter().find(|e| e.id == "sess-plain").unwrap();
+        assert_eq!(plain.title.as_deref(), Some("sess-plain"));
     }
 }

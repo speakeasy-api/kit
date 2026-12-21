@@ -29,7 +29,8 @@ pub(crate) struct Stream {
 struct State {
     parent: Option<String>,
     // In insertion order, so reconnect snapshots always announce ancestors first.
-    nodes: Vec<Event>,
+    // The third element tracks the serialized JSON byte size of the retained update.
+    nodes: Vec<(String, Value, usize)>,
     positions: HashMap<String, usize>,
     subscribers: Vec<broadcast::Sender<Event>>,
     history: VecDeque<(Event, usize)>,
@@ -48,7 +49,7 @@ impl State {
     /// Drop the oldest removed direct child and everything it owned. Its
     /// steering entry stays, so a late report cannot announce it again.
     fn reclaim(&mut self) {
-        let Some(retired) = self.nodes.iter().find_map(|(owner, update)| {
+        let Some(retired) = self.nodes.iter().find_map(|(owner, update, _)| {
             let id = update["sessionId"].as_str()?;
             (owner.is_empty() && self.steering.get(id).is_some_and(|entry| entry.removed))
                 .then(|| id.to_owned())
@@ -69,7 +70,7 @@ impl State {
             self.retired.push_back(removal);
         }
         let mut dropped = std::collections::HashSet::from([retired]);
-        self.nodes.retain(|(owner, update)| {
+        self.nodes.retain(|(owner, update, _)| {
             let id = update["sessionId"].as_str().unwrap_or_default();
             if dropped.contains(id) {
                 return false;
@@ -84,7 +85,7 @@ impl State {
             .nodes
             .iter()
             .enumerate()
-            .filter_map(|(position, (_, update))| {
+            .filter_map(|(position, (_, update, _))| {
                 Some((update["sessionId"].as_str()?.to_owned(), position))
             })
             .collect();
@@ -125,7 +126,7 @@ impl Stream {
         for removal in &state.retired {
             let _ = sender.send((parent.clone(), removal.clone()));
         }
-        for (owner, update) in &state.nodes {
+        for (owner, update, _) in &state.nodes {
             // Ownership is needed even for no-history resumes. Cached grants
             // are not fresh authorizations on a new subscription.
             let mut update = update.clone();
@@ -232,13 +233,9 @@ impl Stream {
             return;
         }
         steering.supported = supported;
-        let mut update = match serde_json::to_value(SessionUpdate::SubagentUpdate(
-            acp::SubagentUpdate::new(id.to_owned()),
-        )) {
-            Ok(update) => update,
-            Err(_) => return,
-        };
-        update["_meta"] = steering.meta();
+        let mut update = subagent_update_envelope(id);
+        update.insert("_meta".into(), steering.meta());
+        let update = Value::Object(update);
         let Some(update_bytes) = frame_bytes(&update) else {
             return;
         };
@@ -260,31 +257,52 @@ impl Stream {
         {
             return;
         }
-        let Ok(mut update) = serde_json::to_value(SessionUpdate::SubagentUpdate(
-            acp::SubagentUpdate::new(id.to_owned()),
-        )) else {
-            return;
-        };
-        update["_meta"] = Value::Object(serde_json::Map::from_iter([(key.to_owned(), value)]));
+        let mut update = subagent_update_envelope(id);
+        update.insert(
+            "_meta".into(),
+            Value::Object(serde_json::Map::from_iter([(key.to_owned(), value)])),
+        );
+        let update = Value::Object(update);
         let Some(update_bytes) = frame_bytes(&update) else {
             return;
         };
-        let cost = state.retained_meta(id).and_then(|meta| {
-            meta.get(crate::events::SUBAGENT_USAGE_META)?
-                .get("cost")
-                .cloned()
-        });
+        let cost = (key == crate::events::SUBAGENT_USAGE_META)
+            .then(|| {
+                state.retained_meta(id).and_then(|meta| {
+                    meta.get(crate::events::SUBAGENT_USAGE_META)?
+                        .get("cost")
+                        .cloned()
+                })
+            })
+            .flatten();
         Self::publish(&mut state, "", update, update_bytes);
-        let Some(meta) = state.retained_meta(id) else {
+        let Some(&position) = state.positions.get(id) else {
+            return;
+        };
+        let Some(meta) = state.nodes[position]
+            .1
+            .get_mut("_meta")
+            .and_then(Value::as_object_mut)
+        else {
             return;
         };
         if key == crate::events::SUBAGENT_ACTIVITY_META {
+            // Removing the transient activity delta only shrinks the retained
+            // node, so the cached size remains a valid conservative upper bound
+            // without rescanning the snapshot under the lock.
             meta.remove(key);
         } else if key == crate::events::SUBAGENT_USAGE_META
             && let Some(cost) = cost
             && let Some(usage) = meta.get_mut(key).and_then(Value::as_object_mut)
+            && !usage.contains_key("cost")
         {
-            usage.entry("cost").or_insert(cost);
+            let cost_bytes = crate::compose_output::value_json_bytes_within(&cost, FRAME_BYTES)
+                .unwrap_or(FRAME_BYTES);
+            usage.insert("cost".into(), cost);
+            state.nodes[position].2 = state.nodes[position]
+                .2
+                .saturating_add(cost_bytes)
+                .saturating_add(",\"cost\":".len());
         }
     }
 
@@ -362,15 +380,29 @@ impl Stream {
                 if state.nodes[position].0 != owner {
                     return;
                 }
+                let current_bytes = state.nodes[position].2;
                 if let (Some(current), Some(patch)) =
                     (state.nodes[position].1.as_object_mut(), update.as_object())
                 {
-                    let mut merged = current.clone();
-                    patch_update(&mut merged, patch);
-                    if serde_json::to_writer(Limit(FRAME_BYTES), &merged).is_err() {
-                        return;
+                    if current_bytes.saturating_add(update_bytes) <= FRAME_BYTES {
+                        // Conservative upper bound guarantees the merged map fits
+                        // within `FRAME_BYTES`, so we can patch in place without
+                        // cloning the retained node snapshot.
+                        patch_update(current, patch);
+                        state.nodes[position].2 =
+                            crate::compose_output::map_json_bytes_within(current, FRAME_BYTES)
+                                .unwrap_or(FRAME_BYTES);
+                    } else {
+                        let mut merged = current.clone();
+                        patch_update(&mut merged, patch);
+                        let Some(merged_bytes) =
+                            crate::compose_output::map_json_bytes_within(&merged, FRAME_BYTES)
+                        else {
+                            return;
+                        };
+                        *current = merged;
+                        state.nodes[position].2 = merged_bytes;
                     }
-                    *current = merged;
                 }
             } else {
                 if state.nodes.len() == NODES {
@@ -378,7 +410,9 @@ impl Stream {
                 }
                 let position = state.nodes.len();
                 state.positions.insert(id.to_owned(), position);
-                state.nodes.push((owner.to_owned(), update.clone()));
+                state
+                    .nodes
+                    .push((owner.to_owned(), update.clone(), update_bytes));
             }
         }
         if update["sessionUpdate"] == "state_update"
@@ -387,35 +421,62 @@ impl Stream {
         {
             let mut activity = object.clone();
             activity.remove("sessionUpdate");
-            let mut snapshot = state.nodes[position].1.clone();
-            snapshot["state"] = Value::Object(activity);
-            if let Some(steering) = state.steering.get_mut(owner) {
+            let activity_value = Value::Object(activity);
+            let steering_meta = state.steering.get_mut(owner).map(|steering| {
                 if update["state"] != "running" {
                     steering.active = false;
                 }
-                if let Some(snapshot) = snapshot.as_object_mut() {
-                    patch_update(
-                        snapshot,
-                        &serde_json::Map::from_iter([("_meta".into(), steering.meta())]),
-                    );
+                steering.meta()
+            });
+            let current_bytes = state.nodes[position].2;
+            let steering_bytes = steering_meta.as_ref().map_or(0, |meta| {
+                crate::compose_output::value_json_bytes_within(meta, FRAME_BYTES)
+                    .unwrap_or(FRAME_BYTES)
+            });
+            let mut updated_snapshot = false;
+            if current_bytes
+                .saturating_add(update_bytes)
+                .saturating_add(steering_bytes)
+                .saturating_add(32)
+                <= FRAME_BYTES
+            {
+                if let Some(snapshot) = state.nodes[position].1.as_object_mut() {
+                    snapshot.insert("state".into(), activity_value.clone());
+                    if let Some(meta) = steering_meta.as_ref().and_then(Value::as_object) {
+                        patch_meta(snapshot, meta);
+                    }
+                    state.nodes[position].2 =
+                        crate::compose_output::map_json_bytes_within(snapshot, FRAME_BYTES)
+                            .unwrap_or(FRAME_BYTES);
+                    updated_snapshot = true;
+                }
+            } else {
+                let mut snapshot = state.nodes[position].1.clone();
+                if let Some(map) = snapshot.as_object_mut() {
+                    map.insert("state".into(), activity_value.clone());
+                    if let Some(meta) = steering_meta.as_ref().and_then(Value::as_object) {
+                        patch_meta(map, meta);
+                    }
+                    if let Some(bytes) =
+                        crate::compose_output::map_json_bytes_within(map, FRAME_BYTES)
+                    {
+                        state.nodes[position].1 = snapshot;
+                        state.nodes[position].2 = bytes;
+                        updated_snapshot = true;
+                    }
                 }
             }
-            if serde_json::to_writer(Limit(FRAME_BYTES), &snapshot).is_ok() {
+            if updated_snapshot {
                 // V1 has no child-addressed state_update. Publish a minimal
                 // parent-addressed association patch as well as retaining it,
                 // before the raw v2 update. This is a known ownership edge.
                 let association_owner = state.nodes[position].0.clone();
-                let mut patch = match serde_json::to_value(SessionUpdate::SubagentUpdate(
-                    acp::SubagentUpdate::new(owner.to_owned()),
-                )) {
-                    Ok(patch) => patch,
-                    Err(_) => return,
-                };
-                patch["state"] = snapshot["state"].clone();
-                if let Some(steering) = state.steering.get(owner) {
-                    patch["_meta"] = steering.meta();
+                let mut patch = subagent_update_envelope(owner);
+                patch.insert("state".into(), activity_value);
+                if let Some(meta) = steering_meta {
+                    patch.insert("_meta".into(), meta);
                 }
-                state.nodes[position].1 = snapshot;
+                let patch = Value::Object(patch);
                 if let Some(patch_bytes) = frame_bytes(&patch) {
                     Self::publish(state, &association_owner, patch, patch_bytes);
                 }
@@ -467,6 +528,35 @@ impl Stream {
         }
     }
 }
+/// Builds the wire envelope of `SessionUpdate::SubagentUpdate(SubagentUpdate::new(id))`
+/// directly without serde reflection on hot metadata/state update paths.
+fn subagent_update_envelope(id: &str) -> serde_json::Map<String, Value> {
+    serde_json::Map::from_iter([
+        ("sessionUpdate".into(), Value::from("subagent_update")),
+        ("sessionId".into(), Value::from(id)),
+    ])
+}
+
+fn patch_meta(current: &mut serde_json::Map<String, Value>, keys: &serde_json::Map<String, Value>) {
+    let meta = match current.get_mut("_meta") {
+        Some(Value::Object(meta)) => meta,
+        _ => {
+            current.insert("_meta".into(), Value::Object(serde_json::Map::new()));
+            let Some(Value::Object(meta)) = current.get_mut("_meta") else {
+                return;
+            };
+            meta
+        }
+    };
+    for (key, value) in keys {
+        if value.is_null() {
+            meta.remove(key);
+        } else {
+            meta.insert(key.clone(), value.clone());
+        }
+    }
+}
+
 /// `_meta` patches keys, not the whole object. Null values remove individual
 /// keys; a null `_meta` clears the object. Other update fields replace wholesale.
 fn patch_update(
@@ -477,19 +567,7 @@ fn patch_update(
         if key != "_meta" || value.is_null() {
             current.insert(key.clone(), value.clone());
         } else if let Some(keys) = value.as_object() {
-            let mut meta = current
-                .get("_meta")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            for (key, value) in keys {
-                if value.is_null() {
-                    meta.remove(key);
-                } else {
-                    meta.insert(key.clone(), value.clone());
-                }
-            }
-            current.insert("_meta".into(), Value::Object(meta));
+            patch_meta(current, keys);
         }
     }
 }
@@ -537,23 +615,7 @@ impl Steering {
 
 fn frame_bytes(update: &Value) -> Option<usize> {
     // Bound frame admission without allocating a serialized duplicate.
-    let mut limit = Limit(FRAME_BYTES);
-    serde_json::to_writer(&mut limit, update).ok()?;
-    Some(FRAME_BYTES - limit.0)
-}
-
-struct Limit(usize);
-impl std::io::Write for Limit {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if bytes.len() > self.0 {
-            return Err(std::io::Error::other("stream frame exceeds budget"));
-        }
-        self.0 -= bytes.len();
-        Ok(bytes.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+    crate::compose_output::value_json_bytes_within(update, FRAME_BYTES)
 }
 
 /// Connection-local remote IDs are never exposed directly: independent harnesses
@@ -586,11 +648,17 @@ impl Resume {
         if remote == self.root && update["sessionUpdate"] == "state_update" {
             return;
         }
-        let mut limit = Limit(FRAME_BYTES);
-        if serde_json::to_writer(&mut limit, &(remote, &update)).is_err() {
+        let Some(remote_bytes) =
+            crate::compose_output::string_json_bytes_within(remote, FRAME_BYTES.saturating_sub(3))
+        else {
             return;
-        }
-        let size = FRAME_BYTES - limit.0;
+        };
+        let Some(update_bytes) =
+            crate::compose_output::value_json_bytes_within(&update, FRAME_BYTES - 3 - remote_bytes)
+        else {
+            return;
+        };
+        let size = 3 + remote_bytes + update_bytes;
         if update["sessionUpdate"] == "subagent_update" {
             let Some(id) = update["sessionId"].as_str() else {
                 return;
@@ -605,7 +673,8 @@ impl Resume {
                 ) {
                     let mut merged = current.clone();
                     patch_update(&mut merged, patch);
-                    if serde_json::to_writer(Limit(FRAME_BYTES), &merged).is_ok() {
+                    if crate::compose_output::map_json_bytes_within(&merged, FRAME_BYTES).is_some()
+                    {
                         self.associations[position].1 = Value::Object(merged);
                     }
                 }
@@ -624,7 +693,7 @@ impl Resume {
                 activity.remove("sessionUpdate");
                 let mut snapshot = self.associations[position].1.clone();
                 snapshot["state"] = Value::Object(activity);
-                if serde_json::to_writer(Limit(FRAME_BYTES), &snapshot).is_ok() {
+                if frame_bytes(&snapshot).is_some() {
                     self.associations[position].1 = snapshot;
                 }
             }
@@ -814,7 +883,7 @@ impl Routes {
                         }
                         Some(content) => {
                             if let Ok(content) =
-                                serde_json::from_value::<Vec<acp::ContentBlock>>(content.clone())
+                                <Vec<acp::ContentBlock> as serde::Deserialize>::deserialize(content)
                             {
                                 message = message.content(content);
                             }
@@ -829,7 +898,7 @@ impl Routes {
                 }
                 if chunk
                     && let Ok(content) =
-                        serde_json::from_value::<acp::ContentBlock>(update["content"].clone())
+                        <acp::ContentBlock as serde::Deserialize>::deserialize(&update["content"])
                     && let Ok(chunk) = serde_json::to_value(SessionUpdate::SessionMessageChunk(
                         acp::SessionMessageChunk::new(id, content),
                     ))
@@ -1753,5 +1822,94 @@ mod tests {
             &crate::events::SubagentRuntime::default(),
         );
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn patch_update_merges_and_clears_meta_keys_in_place() {
+        let mut current = serde_json::Map::from_iter([
+            ("sessionId".into(), json!("child")),
+            (
+                "_meta".into(),
+                json!({ "keep": 1, "drop": 2, "replace": 3 }),
+            ),
+        ]);
+        let patch = serde_json::Map::from_iter([(
+            "_meta".into(),
+            json!({ "drop": null, "replace": 30, "added": 4 }),
+        )]);
+        super::patch_update(&mut current, &patch);
+        assert_eq!(
+            current["_meta"],
+            json!({ "keep": 1, "replace": 30, "added": 4 })
+        );
+
+        let clear = serde_json::Map::from_iter([("_meta".into(), Value::Null)]);
+        super::patch_update(&mut current, &clear);
+        assert_eq!(current["_meta"], Value::Null);
+
+        let recreate = serde_json::Map::from_iter([("_meta".into(), json!({ "fresh": true }))]);
+        super::patch_update(&mut current, &recreate);
+        assert_eq!(current["_meta"], json!({ "fresh": true }));
+    }
+
+    #[test]
+    fn subagent_update_envelope_matches_typed_serde_and_preserves_frame_cap() {
+        let direct = Value::Object(super::subagent_update_envelope("child-0"));
+        let typed = serde_json::to_value(SessionUpdate::SubagentUpdate(acp::SubagentUpdate::new(
+            "child-0".to_owned(),
+        )))
+        .unwrap();
+        assert_eq!(direct, typed);
+
+        // Filling near FRAME_BYTES and then applying an oversized patch must
+        // keep the retained node intact via the fallback merge path.
+        let stream = Stream::default();
+        let _rx = stream.subscribe("parent".into(), false);
+        let runtime = crate::events::SubagentRuntime::default();
+        stream.announce(
+            "child-0",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            1,
+            &runtime,
+        );
+        stream.meta("child-0", 1, "kit/big_a", json!("a".repeat(40_000)));
+        stream.meta("child-0", 1, "kit/big_b", json!("b".repeat(40_000)));
+        let mut replay = stream.subscribe("parent".into(), false);
+        let (_, retained) = replay.try_recv().unwrap();
+        assert!(retained["_meta"].get("kit/big_a").is_some());
+        assert!(retained["_meta"].get("kit/big_b").is_none());
+
+        // Transient activity removal and preserved usage cost keep replay accurate.
+        stream.meta(
+            "child-0",
+            1,
+            crate::events::SUBAGENT_USAGE_META,
+            json!({"used": 100, "size": 1000, "cost": {"amount": 0.05, "currency": "USD"}}),
+        );
+        stream.meta(
+            "child-0",
+            1,
+            crate::events::SUBAGENT_ACTIVITY_META,
+            json!({"kind": "tool", "title": "transient"}),
+        );
+        stream.meta(
+            "child-0",
+            1,
+            crate::events::SUBAGENT_USAGE_META,
+            json!({"used": 200, "size": 1000}),
+        );
+        let mut replay = stream.subscribe("parent".into(), false);
+        let (_, retained) = replay.try_recv().unwrap();
+        assert!(
+            retained["_meta"]
+                .get(crate::events::SUBAGENT_ACTIVITY_META)
+                .is_none()
+        );
+        assert_eq!(
+            retained["_meta"][crate::events::SUBAGENT_USAGE_META]["cost"]["amount"],
+            json!(0.05)
+        );
     }
 }

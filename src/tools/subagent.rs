@@ -1594,67 +1594,51 @@ impl Subagents {
                 "subagent reconnect is still starting; retry close after startup finishes".into(),
             ));
         }
-        let reconnect_permit = if locked.child.is_none() && locked.recovery.is_some() {
-            Some(self.acquire_permit()?)
-        } else {
-            None
-        };
         self.persist_state(&locked, session::ChildLifecycle::Closed)?;
-        let recovery = locked.recovery.clone();
         locked.status = SubagentStatus::Removed;
         locked.forking = None;
-        let child = locked.child.take();
+        // A pending startup still owns its permit until it settles.
+        let installed = locked
+            .child
+            .take()
+            .map(|child| (child, locked.permit.take()));
         let event = locked.transition(id.to_string());
         drop(locked);
         self.remove_if_same(id, &state);
-        self.emit_event(event);
-
-        let child = match (child, recovery) {
-            (Some(child), _) => child,
-            (None, Some(record)) => {
-                let config = self
-                    .config
-                    .clone()
-                    .with_root(record.root)
-                    .with_tree_slots(tree_slot_directory(&self.tree_slots)?.clone())
-                    .with_parent_context(id.into(), record.name);
-                let cancellation = cancellation.clone();
-                // Tombstoned cleanup owns startup and capacity independently of
-                // the caller. Dropping close must not release a running actor's
-                // permit or abandon its explicit history deletion.
-                return tokio::spawn(async move {
-                    let (child, _) = ChildSession::start_with_output(
-                        config,
-                        record.harness,
-                        Some((record.acp_session_id, true)),
-                        None,
-                        record.depth,
-                        cancellation,
-                    )
-                    .await?;
-                    Self::watch_permit_until_process_exit(reconnect_permit, &child);
-                    match child.discard().await {
-                        Ok(None) => Ok(()),
-                        Ok(Some(error)) | Err(error) => Err(error),
+        // Once removed, cleanup must outlive a cancelled close caller.
+        let cleanup = installed.map(|(child, permit)| {
+            tokio::spawn(async move {
+                match child.close_with_cleanup().await {
+                    Ok(None) => {
+                        if !child.supports_session_close() {
+                            // Drop the last sender to start shutdown. Keep the slot
+                            // until exit so callers can immediately reuse it.
+                            let mut closed = child.closed_signal();
+                            drop(child);
+                            closed.wait_for(|done| *done).await.map_err(|_| {
+                                ChildError::Failed("lost subagent exit signal".into())
+                            })?;
+                        }
+                        drop(permit);
+                        Ok(())
                     }
-                })
-                .await
-                .map_err(|error| {
-                    ChildError::Failed(format!("detached child deletion task failed: {error}"))
-                })?;
-            }
-            (None, None) => return Ok(()),
+                    Ok(Some(error)) => Err(error),
+                    Err(error) => {
+                        if !child_error_is_terminal(&error, &child) {
+                            Self::watch_permit_until_process_exit(permit, &child);
+                        }
+                        Err(error)
+                    }
+                }
+            })
+        });
+        self.emit_event(event);
+        let Some(cleanup) = cleanup else {
+            return Ok(());
         };
-        match child.discard().await {
-            Ok(None) => Ok(()),
-            // The live session is closed; history cleanup failure must not retain capacity.
-            Ok(Some(error)) => Err(error),
-            Err(error) if child_error_is_terminal(&error, &child) => Err(error),
-            Err(error) => {
-                self.retain_permit_until_process_exit(&state, &child).await;
-                Err(error)
-            }
-        }
+        cleanup
+            .await
+            .map_err(|error| ChildError::Failed(format!("subagent close task failed: {error}")))?
     }
 
     fn lookup(&self, prior: &SubagentValue) -> Result<Arc<AsyncMutex<State>>, ChildError> {
@@ -2527,7 +2511,7 @@ impl CloseTool {
             cancel_background: Arc::new(cancel_background),
             spec: ToolSpec::new(
                 ToolName::new("close"),
-                "Close an active subagent by its complete handle or `{ id }`, or cancel a background tool call with `{ call_id }`. Closed subagent handles become unusable and their capacity is released. Explicit close also deletes persistent session history when the harness supports session/delete. History deletion can fail after the live handle has been removed and capacity released. Internal cleanup and process shutdown preserve persistent history.",
+                "Close an active subagent by its complete handle or `{ id }`, or cancel a background tool call with `{ call_id }`. Closed subagent handles become unusable and their capacity is released. Kit does not request transcript deletion. Transcript availability depends on the harness and its persistence settings. Closed handles are not restored on restart.",
                 Value::Object(Map::from_iter([("oneOf".into(), Value::Array(vec![value_schema(), id_schema(), call_id_schema()]))])),
             )
             .with_output_schema(id_schema())
@@ -2669,7 +2653,7 @@ impl Tool for CloseTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let (id, background_call) = serde_json::from_value::<CloseInput>(request.input.clone())
+        let (id, background_call) = <CloseInput as serde::Deserialize>::deserialize(&request.input)
             .map_err(|error| ToolError::InvalidInput(error.to_string()))?
             .target();
         if !(self.cancel_background)(&id, background_call) {
@@ -2699,7 +2683,7 @@ impl Tool for SubagentTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: Input = serde_json::from_value(request.input.clone())
+        let input = <Input as serde::Deserialize>::deserialize(&request.input)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let contract = input.output_schema.map(OutputContract::new).transpose()?;
         let parent_event = crate::ahp::tool_event(&request);
@@ -2736,7 +2720,7 @@ impl Tool for PromptTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: Continuation = serde_json::from_value(request.input.clone())
+        let input = <Continuation as serde::Deserialize>::deserialize(&request.input)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let contract = input.output_schema.map(OutputContract::new).transpose()?;
         result(
@@ -2763,7 +2747,7 @@ impl Tool for ForkTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        let input: ForkInput = serde_json::from_value(request.input.clone())
+        let input = <ForkInput as serde::Deserialize>::deserialize(&request.input)
             .map_err(|e| ToolError::InvalidInput(e.to_string()))?;
         let contract = input.output_schema.map(OutputContract::new).transpose()?;
         let outcome = match input.subagent {

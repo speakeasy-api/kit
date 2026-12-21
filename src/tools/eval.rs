@@ -46,14 +46,19 @@ fn payload(input: Value) -> Result<Value, ToolError> {
     let invalid = || {
         ToolError::InvalidInput("Use state and 1–64 named Noul, Choice, or Score questions; input must not exceed 256 KiB.".into())
     };
-    if serde_json::to_vec(&input).map_err(|_| invalid())?.len() > MAX_BYTES {
+    if crate::compose_output::value_json_bytes_within(&input, MAX_BYTES).is_none() {
         return Err(invalid());
     }
-    let fields = input.as_object().ok_or_else(invalid)?;
-    if fields.len() != 2 || !content(&input["state"]) {
+    let Value::Object(mut fields) = input else {
+        return Err(invalid());
+    };
+    if fields.len() != 2 || !fields.get("state").is_some_and(content) {
         return Err(invalid());
     }
-    let questions = input["questions"].as_object().ok_or_else(invalid)?;
+    let questions = fields
+        .get("questions")
+        .and_then(Value::as_object)
+        .ok_or_else(invalid)?;
     if questions.is_empty() || questions.len() > 64 {
         return Err(invalid());
     }
@@ -86,11 +91,8 @@ fn payload(input: Value) -> Result<Value, ToolError> {
             return Err(invalid());
         }
     }
-    Ok(object([
-        ("model", Value::from("jev-latest")),
-        ("state", input["state"].clone()),
-        ("questions", input["questions"].clone()),
-    ]))
+    fields.insert("model".into(), Value::from("jev-latest"));
+    Ok(Value::Object(fields))
 }
 fn probability(value: &Value) -> bool {
     value.as_f64().is_some_and(|n| (0.0..=1.0).contains(&n))

@@ -88,7 +88,9 @@ branch = fork({
 return { main: second.output, alternative: branch.output }
 ```
 
-Each successful turn returns a session value with `id`, `name`, `output`, and `generation`. `subagent` creates an ID at generation 1. `prompt` keeps that ID and name while incrementing its generation. `fork` creates a different ID and uses its own preferred or fallback name; its generation is one greater than the supplied source value, and it does not advance the source session. Close a session with either `close(value)` or `close({ id: value.id })`; the latter is useful when only an ID is available. Closing an unknown ID fails with `unknown subagent session`. Kit sends ACP `session/close` when the harness advertises it. Explicit `close` also sends `session/delete` when advertised, removing the discarded branch’s persistent history after closing it. Delete failures are reported rather than silently ignored. Process shutdown and internal cleanup do not delete persistent history; this preserves completed child sessions for restart recovery. A standalone process without that capability is terminated when its handle is dropped. If native-fork siblings share a process and the harness cannot close one logical session, `close` fails rather than claiming success or disrupting the siblings.
+Each successful turn returns a session value with `id`, `name`, `output`, and `generation`. `subagent` creates an ID at generation 1. `prompt` keeps that ID and name while incrementing its generation. `fork` creates a different ID and uses its own preferred or fallback name; its generation is one greater than the supplied source value, and it does not advance the source session. Close a session with either `close(value)` or `close({ id: value.id })`; the latter is useful when only an ID is available. Closing an unknown ID fails with `unknown subagent session`.
+
+Closing releases the handle without requesting transcript deletion. Transcript availability depends on the harness and its persistence settings. Kit sends ACP `session/close` for a live session when the harness supports it. A standalone process without that capability is terminated when its handle is dropped. If native-fork siblings share a process and the harness cannot close one logical session, `close` fails rather than claiming success or disrupting the siblings.
 
 `prompt` accepts `{ id }`, the subagent's ID string, or any value returned for it, and always targets the session's current state. `fork` copies a completed turn, so pass it the latest completed value; an older value fails with `stale subagent generation N; current generation is M`. Prompt and fork calls on an individual ACP session are serialized, while separate forked sessions can be prompted concurrently.
 
@@ -207,9 +209,9 @@ Recovery has these limits:
 
 - Only persistent parents can recover completed child handles after restart. Older transcripts without saved child handles cannot reconstruct them, and a parent never adopts unrelated sessions.
 - Interrupted turns are not automatically retried. Inspect project state before repeating work because edits or other side effects may already have occurred.
-- Explicitly closed children are not restored, even if deleting their remote history failed.
+- Explicitly closed children are not restored when you reopen the parent session.
 - Child recovery requires retained history and a harness that supports session loading or resuming. If the harness was removed, cannot restore sessions, or lost its history, reconnect fails instead of silently creating a replacement. Restore the harness configuration or explicitly close the obsolete handle.
-- Storage must be available before mutable child prompts or explicit deletion can proceed. If storage is full, follow [storage recovery](tui-and-sessions.md#recovering-from-full-storage).
+- Storage must be available before mutable child prompts or explicit close can proceed. If storage is full, follow [storage recovery](tui-and-sessions.md#recovering-from-full-storage).
 - If closing a child reports that reconnect is still starting, retry after startup completes or is cancelled.
 - Use a Kit version that understands the saved transcript schema; older readers may reject child-state records.
 
