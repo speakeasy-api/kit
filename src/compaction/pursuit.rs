@@ -35,13 +35,13 @@ pub(crate) fn eligible() -> bool {
     STEP.try_with(Option::is_some).unwrap_or(true)
 }
 
-pub(crate) fn step(
+pub(crate) fn step<'a>(
     allowed: bool,
-    drive: impl Future<Output = Result<LoopStep, LoopError>>,
+    drive: impl Future<Output = Result<LoopStep, LoopError>> + Send + 'a,
 ) -> impl Future<Output = Result<LoopStep, LoopError>> {
     // The driver contains all provider and tool futures. Keep it out of the
     // stack frames of the ACP actor, the live config selector and this scope.
-    let drive = Box::pin(drive);
+    let drive: futures_util::future::BoxFuture<'a, _> = Box::pin(drive);
     STEP.scope(allowed.then(Cell::default), async move {
         let mut step = drive.await?;
         if let LoopStep::Finished(result) = &mut step

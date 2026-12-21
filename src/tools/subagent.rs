@@ -1812,7 +1812,7 @@ impl Subagents {
         release: oneshot::Sender<()>,
         cancellation: &TurnCancellation,
     ) -> Result<Permit, ChildError> {
-        use tokio::time::{Duration, Instant, sleep_until};
+        use tokio::time::{Duration, Instant, timeout_at};
 
         // Allow a previous child's five-second close and process exit. Tree
         // locks have no cross-process notification; never hold a local permit
@@ -1835,9 +1835,9 @@ impl Subagents {
                 Err(full) if Instant::now() >= deadline => return Err(full.into()),
                 Err(_) => {}
             }
-            tokio::select! {
-                _ = cancellation.cancelled() => return Err(ChildError::Cancelled),
-                _ = sleep_until(deadline.min(Instant::now() + Duration::from_millis(100))) => {}
+            let retry_at = deadline.min(Instant::now() + Duration::from_millis(100));
+            if timeout_at(retry_at, cancellation.cancelled()).await.is_ok() {
+                return Err(ChildError::Cancelled);
             }
         }
     }

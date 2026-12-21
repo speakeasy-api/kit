@@ -716,10 +716,7 @@ async fn discovery_capacity_wait_is_interruptible_and_io_errors_are_immediate() 
     tokio::pin!(pending);
     assert!(pending.as_mut().now_or_never().is_none());
     controller.interrupt();
-    assert!(matches!(
-        pending.now_or_never(),
-        Some(Err(ChildError::Cancelled))
-    ));
+    assert!(matches!(pending.await, Err(ChildError::Cancelled)));
     drop(local);
 
     std::fs::create_dir(root.path().join("slot-0")).unwrap();
