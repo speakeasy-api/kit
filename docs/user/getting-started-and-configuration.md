@@ -562,17 +562,23 @@ The value must be a non-negative integer number of seconds. Set it to `0` to dis
 
 ### Provider request budget
 
-By default Kit retries transient inference failures until the request succeeds
-or you cancel it. A disconnect can replace partial model output in the same
-turn. A replacement request can incur additional provider charges. Permanent
-errors such as rejected credentials still stop the request.
+By default, Kit retries transient inference failures without a time limit.
+You can cancel the request. After a disconnect, the CLI and ACP v2 can replace
+partial model output in the same turn. Legacy ACP v1 stops if it has already
+published visible output because it cannot retract that output. A replacement
+request can incur additional provider charges. Permanent errors such as rejected
+credentials still stop the request.
 
 Use `kit prompt --request-budget-seconds 300 "..."` to limit each provider
 request to 300 seconds including retries, backoff, and streamed response reads.
 Set `request_budget_seconds = 300` in `~/.kit/config.toml` for a persistent
 limit (1–3600 seconds). The CLI takes precedence; `--request-budget-seconds unbounded`
-overrides a configured limit. Native Kit ACP children and the TUI server inherit
-this choice. External task deadlines still apply.
+overrides a configured limit. External task deadlines still apply.
+
+The TUI server and built-in Kit ACP children inherit this choice. If you specify
+a Kit executable in `[acp.kit]`, the child inherits numeric limits. When the
+parent is unbounded, Kit passes a 60-second limit to that child because older
+Kit versions accept only numeric limits.
 
 Without a configured limit, background compaction and context recovery keep
 their own 60-second budgets.
