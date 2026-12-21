@@ -146,7 +146,7 @@ impl Editor {
         if self.text.len() <= width && self.text.bytes().all(is_printable_ascii) {
             return vec![(0, self.text.len())];
         }
-        let mut ranges = Vec::with_capacity(self.text.len() / width + 1);
+        let mut ranges = Vec::with_capacity((self.text.len() / width + 1).min(256));
         let mut line_start = 0;
         for line in self.text.split('\n') {
             push_segments(line, width, line_start, &mut ranges);

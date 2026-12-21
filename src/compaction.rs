@@ -1604,50 +1604,74 @@ fn referenced_files_section(items: &[Item], max_bytes: usize) -> String {
 }
 
 fn build_summary_prompt(request: &SummaryRequest) -> Result<String, CompactionError> {
-    let mut conversation =
-        String::from("Here is the conversation to checkpoint:\n\n<conversation>\n");
-    let mut first = true;
+    const OPENING: &str = "Here is the conversation to checkpoint:\n\n<conversation>\n";
+    const CLOSING: &str = "\n</conversation>";
+
+    let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
+    let mut items_len = 0usize;
     for item in request
         .items
         .iter()
         .filter(|item| !is_compaction_summary(item))
     {
-        if !first {
-            conversation.push_str("\n\n");
-        }
-        let rendered = if matches!(item.kind, ItemKind::System | ItemKind::Context) {
+        let is_protected = matches!(item.kind, ItemKind::System | ItemKind::Context);
+        let rendered = if is_protected {
             render_protected_summary_item(item)?
         } else {
             render_summary_item(item)?
         };
-        conversation.push_str(&rendered);
-        first = false;
+        if !rendered_items.is_empty() {
+            items_len += 2;
+        }
+        items_len += rendered.len();
+        rendered_items.push((item, is_protected, rendered));
     }
-    conversation.push_str("\n</conversation>");
 
     let previous_section = prior_checkpoint_section(request);
-    let mut prompt = format!("{conversation}{previous_section}");
+    let base_len = OPENING.len() + items_len + CLOSING.len() + previous_section.len();
     let budget = request
         .metadata
         .get(SUMMARY_PROMPT_BUDGET_METADATA_KEY)
         .and_then(serde_json::Value::as_u64)
         .and_then(|budget| usize::try_from(budget).ok())
         .unwrap_or_else(|| summary_prompt_budget(&request.items));
-    if prompt.len() <= budget {
-        let mut slack = budget - prompt.len();
+    if base_len <= budget {
+        let mut slack = budget - base_len;
         let next_prompt_section = next_user_prompt_section(request);
-        if !next_prompt_section.is_empty() && next_prompt_section.len() <= slack {
-            prompt.push_str(&next_prompt_section);
+        let include_next = !next_prompt_section.is_empty() && next_prompt_section.len() <= slack;
+        if include_next {
             slack -= next_prompt_section.len();
         }
         let referenced_section = referenced_files_section(&request.items, slack);
+        let total_len = base_len
+            + if include_next {
+                next_prompt_section.len()
+            } else {
+                0
+            }
+            + referenced_section.len();
+        let mut prompt = String::with_capacity(total_len);
+        prompt.push_str(OPENING);
+        for (index, (_, _, rendered)) in rendered_items.iter().enumerate() {
+            if index > 0 {
+                prompt.push_str("\n\n");
+            }
+            prompt.push_str(rendered);
+        }
+        prompt.push_str(CLOSING);
+        prompt.push_str(&previous_section);
+        if include_next {
+            prompt.push_str(&next_prompt_section);
+        }
         if !referenced_section.is_empty() {
             prompt.push_str(&referenced_section);
         }
         Ok(prompt)
     } else {
-        bounded_summary_prompt(
+        bounded_summary_prompt_from_rendered(
             request,
+            rendered_items,
+            previous_section,
             budget,
             "\n[intermediate history omitted for compaction prompt budget]\n",
         )
@@ -1676,21 +1700,43 @@ fn bounded_summary_prompt(
     budget: usize,
     marker: &str,
 ) -> Result<String, CompactionError> {
-    let mut protected = String::new();
-    let mut history_items = Vec::new();
+    let mut rendered_items: Vec<(&Item, bool, String)> = Vec::with_capacity(request.items.len());
     for item in request
         .items
         .iter()
         .filter(|item| !is_compaction_summary(item))
     {
-        if matches!(item.kind, ItemKind::System | ItemKind::Context) {
-            protected.push_str(&render_protected_summary_item(item)?);
-            protected.push_str("\n\n");
+        let is_protected = matches!(item.kind, ItemKind::System | ItemKind::Context);
+        let rendered = if is_protected {
+            render_protected_summary_item(item)?
         } else {
-            history_items.push((item, render_summary_item(item)?));
-        }
+            render_summary_item(item)?
+        };
+        rendered_items.push((item, is_protected, rendered));
     }
     let previous_section = prior_checkpoint_section(request);
+    bounded_summary_prompt_from_rendered(request, rendered_items, previous_section, budget, marker)
+}
+
+fn bounded_summary_prompt_from_rendered(
+    request: &SummaryRequest,
+    rendered_items: Vec<(&Item, bool, String)>,
+    previous_section: String,
+    budget: usize,
+    marker: &str,
+) -> Result<String, CompactionError> {
+    use std::borrow::Cow;
+
+    let mut protected = String::new();
+    let mut history_items = Vec::with_capacity(rendered_items.len());
+    for (item, is_protected, rendered) in rendered_items {
+        if is_protected {
+            protected.push_str(&rendered);
+            protected.push_str("\n\n");
+        } else {
+            history_items.push((item, rendered));
+        }
+    }
     let framing = "Here is the conversation to checkpoint (oldest history first; protected messages from this prefix follow):\n\n<conversation>\n";
     let closing = "\n</conversation>";
     let fixed_len =
@@ -1729,26 +1775,26 @@ fn bounded_summary_prompt(
     } else {
         let head_budget = remaining * 7 / 8;
         let tail_budget = remaining - head_budget;
-        let mut head_parts: Vec<String> = Vec::new();
+        let mut head_parts: Vec<Cow<'_, str>> = Vec::new();
         let mut head_used = 0usize;
         let mut head_count = 0usize;
         for (_, rendered) in &history_items {
             let needed = rendered.len() + 2;
             if head_used + needed <= head_budget {
-                head_parts.push(rendered.clone());
+                head_parts.push(Cow::Borrowed(rendered.as_str()));
                 head_used += needed;
                 head_count += 1;
             } else {
                 break;
             }
         }
-        let mut tail_parts: Vec<String> = Vec::new();
+        let mut tail_parts: Vec<Cow<'_, str>> = Vec::new();
         let mut tail_used = 0usize;
         let mut tail_count = 0usize;
         for (_, rendered) in history_items[head_count..].iter().rev() {
             let needed = rendered.len() + 2;
             if tail_used + needed <= tail_budget {
-                tail_parts.push(rendered.clone());
+                tail_parts.push(Cow::Borrowed(rendered.as_str()));
                 tail_used += needed;
                 tail_count += 1;
             } else {
@@ -1784,7 +1830,7 @@ fn bounded_summary_prompt(
             if slice_budget >= min_slice {
                 let truncated = render_item_within_budget(last_item, slice_budget, marker, 0, 1)?;
                 tail_used = truncated.len() + 2;
-                tail_parts.push(truncated);
+                tail_parts.push(Cow::Owned(truncated));
                 tail_sliced = true;
             }
         } else if !tail_parts.is_empty() {
@@ -1797,7 +1843,7 @@ fn bounded_summary_prompt(
                     let truncated =
                         render_item_within_budget(tail_item, spare_tail_budget, marker, 0, 1)?;
                     tail_used += truncated.len() + 2;
-                    tail_parts.insert(0, truncated);
+                    tail_parts.insert(0, Cow::Owned(truncated));
                     tail_sliced = true;
                 }
             }
@@ -1825,10 +1871,10 @@ fn bounded_summary_prompt(
                     head_num,
                     head_den,
                 )?;
-                head_parts.push(truncated);
+                head_parts.push(Cow::Owned(truncated));
             }
         }
-        let mut out = String::new();
+        let mut out = String::with_capacity(head_used + tail_used + marker.len());
         for part in &head_parts {
             out.push_str(part);
             out.push_str("\n\n");
@@ -1842,9 +1888,25 @@ fn bounded_summary_prompt(
         }
         out
     };
-    Ok(format!(
-        "{framing}{history}\n{protected}{closing}{previous_section}{next_prompt_section}{referenced_section}"
-    ))
+    let mut prompt = String::with_capacity(
+        framing.len()
+            + history.len()
+            + 1
+            + protected.len()
+            + closing.len()
+            + previous_section.len()
+            + next_prompt_section.len()
+            + referenced_section.len(),
+    );
+    prompt.push_str(framing);
+    prompt.push_str(&history);
+    prompt.push('\n');
+    prompt.push_str(&protected);
+    prompt.push_str(closing);
+    prompt.push_str(&previous_section);
+    prompt.push_str(&next_prompt_section);
+    prompt.push_str(&referenced_section);
+    Ok(prompt)
 }
 
 fn recovery_attempt(reason: &CompactionReason) -> u32 {

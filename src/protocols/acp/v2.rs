@@ -3867,9 +3867,10 @@ fn transcript_replay(
     session_id: &wire::SessionId,
     transcript: &[Item],
 ) -> Vec<wire::UpdateSessionNotification> {
-    let mut replay = Vec::new();
+    let mut replay = Vec::with_capacity(transcript.len());
     let mut message_indices: HashMap<(wire::MessageId, bool), usize> = HashMap::new();
     let mut presentation_order: HashMap<wire::MessageId, (String, usize)> = HashMap::new();
+    let mut messages: Vec<(wire::MessageId, bool, Vec<wire::ContentBlock>)> = Vec::new();
     for (item_index, item) in transcript.iter().enumerate() {
         if model_switch::is_compact_marker(item) {
             continue;
@@ -3921,14 +3922,14 @@ fn transcript_replay(
                 }
             }
             ItemKind::Assistant => {
-                let mut messages: Vec<(wire::MessageId, bool, Vec<wire::ContentBlock>)> =
-                    Vec::new();
+                messages.clear();
                 for part in &item.parts {
                     if let Part::Reasoning(reasoning) = part
                         && let Some(sections) = reasoning.metadata.get(identity::SECTIONS_KEY)
-                        && let Ok(sections) = serde_json::from_value::<Vec<identity::ThoughtSection>>(
-                            sections.clone(),
-                        )
+                        && let Ok(sections) =
+                            <Vec<identity::ThoughtSection> as serde::Deserialize>::deserialize(
+                                sections,
+                            )
                     {
                         for section in sections {
                             if !section.group.is_empty() {
@@ -3981,7 +3982,7 @@ fn transcript_replay(
                         messages.push((id, thought, vec![content]));
                     }
                 }
-                for (id, thought, content) in messages {
+                for (id, thought, content) in messages.drain(..) {
                     // One streamed message can span multiple assistant items. Replay
                     // emits a full replacement, so accumulate rather than overwrite it.
                     if let Some(&index) = message_indices.get(&(id.clone(), thought)) {

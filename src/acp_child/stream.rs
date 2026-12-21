@@ -814,7 +814,7 @@ impl Routes {
                         }
                         Some(content) => {
                             if let Ok(content) =
-                                serde_json::from_value::<Vec<acp::ContentBlock>>(content.clone())
+                                <Vec<acp::ContentBlock> as serde::Deserialize>::deserialize(content)
                             {
                                 message = message.content(content);
                             }
@@ -829,7 +829,7 @@ impl Routes {
                 }
                 if chunk
                     && let Ok(content) =
-                        serde_json::from_value::<acp::ContentBlock>(update["content"].clone())
+                        <acp::ContentBlock as serde::Deserialize>::deserialize(&update["content"])
                     && let Ok(chunk) = serde_json::to_value(SessionUpdate::SessionMessageChunk(
                         acp::SessionMessageChunk::new(id, content),
                     ))
