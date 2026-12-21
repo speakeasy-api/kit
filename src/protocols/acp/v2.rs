@@ -1358,6 +1358,9 @@ impl Server {
         let session_id = wire::SessionId::new(claim.id());
         let servers = client_mcp_servers(mcp_servers)?;
         let mcp = runtime.isolated_session_mcp(servers, &cwd).await?;
+        let initializers = mcp.session_initializers();
+        // Failed attachment and abrupt actor exit bypass the registry close job.
+        let cancel_initializers = initializers.cancel_on_drop();
         let mcp_events = mcp
             .subscribe(session_id.to_string())
             .map_err(AcpRuntimeError::Loop)?;
@@ -1497,6 +1500,7 @@ impl Server {
         let initial_cancellation = handle.cancellation_handle().checkpoint();
         let actor_task = tokio::spawn(async move {
             let _guard = guard;
+            let _cancel_initializers = cancel_initializers;
             if activated.await.is_ok() {
                 let sink = actor.sink.clone();
                 let runtime = Arc::clone(&actor.runtime);
@@ -1563,10 +1567,12 @@ impl Server {
         let close_background_jobs = background_jobs.clone();
         let close_tasks = tasks.clone();
         let close = Arc::new(move || {
+            let initializers = initializers.clone();
             let close_background_jobs = close_background_jobs.clone();
             let close_tasks = close_tasks.clone();
             let weak = weak.clone();
             Box::pin(async move {
+                initializers.shutdown().await;
                 super::cancel_background_jobs(&close_tasks, &close_background_jobs).await;
                 let commands = weak.upgrade().ok_or(AcpRuntimeError::ClientClosed)?;
                 let (reply, acknowledged) = oneshot::channel();
@@ -10691,6 +10697,96 @@ mod tests {
         server.abort();
         let _ = server.await;
         result.expect("MCP lifecycle client timed out").unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn v2_close_stops_only_its_own_abandoned_mcp_initializer() {
+        use agentkit_tools_core::{AllowAllPermissions, OwnedToolContext, Tool, ToolRequest};
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let cwd = root.path().canonicalize().unwrap();
+        let credentials = crate::credentials::CredentialStorage::Memory;
+        crate::provider::store_openrouter_test_credentials(&credentials);
+        let runtime = Runtime::new_with_provider_and_credentials(
+            root.path(),
+            "test-model",
+            crate::ProviderKind::OpenRouter,
+            credentials,
+        )
+        .unwrap();
+        let state = Arc::new(Server::new(runtime, SessionRegistry::new()));
+        let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
+        let client = tokio::spawn(async move {
+            agent_client_protocol::Client
+                .v2()
+                .connect_to(client_transport)
+                .await
+        });
+        let agent = agent_client_protocol::Agent.v2().connect_with(agent_transport, async move |connection| {
+            // The stdio peer blocks during initialization. The side channel
+            // confirms both process lifetime and isolation without sleeps.
+            let script = r#"
+import json, socket, sys
+for line in sys.stdin:
+    request = json.loads(line)
+    if request['method'] == 'initialize':
+        signal = socket.create_connection(('127.0.0.1', int(sys.argv[1])))
+        while data := signal.recv(1):
+            signal.sendall(data)
+        break
+    if 'id' in request:
+        print(json.dumps({'jsonrpc':'2.0', 'id':request['id'], 'error':{'code':-32601,'message':'Legacy fixture'}}), flush=True)
+"#;
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut sessions = Vec::new();
+            for _ in 0..2 {
+                let peer = wire::McpServerStdio::new("blocked", PathBuf::from("/usr/bin/env"))
+                    .args(vec!["python3".into(), "-u".into(), "-c".into(), script.into(), listener.local_addr().unwrap().port().to_string()]);
+                let (response, activation) = state.new_session(
+                    wire::NewSessionRequest::new(cwd.clone()).mcp_servers(vec![wire::McpServer::Stdio(peer)]), connection.clone(),
+                ).await.unwrap();
+                activation.send(()).unwrap();
+                let id = response.session_id;
+                let mcp = { state.sessions.lock().unwrap().get(&id).unwrap().mcp.clone() };
+                let search = crate::tools::mcp::ToolSearch::new(mcp, cwd.clone());
+                let context = OwnedToolContext {
+                    session_id: SessionId::new(id.to_string()),
+                    turn_id: agentkit_core::TurnId::new("turn"),
+                    metadata: MetadataMap::new(),
+                    permissions: Arc::new(AllowAllPermissions),
+                    resources: Arc::new(()),
+                    cancellation: None,
+                    execution_scope: None,
+                    approved_request: None,
+                };
+                let mut borrowed = context.borrowed();
+                let (socket, _) = tokio::select! {
+                    ready = listener.accept() => ready.unwrap(),
+                    _ = search.invoke(
+                        ToolRequest::new("discovery", "tool_search", json!({"query": "mcp"}), id.to_string(), "turn"),
+                        &mut borrowed,
+                    ) => panic!("discovery settled before peer initialized"),
+                };
+                // Dropping the losing discovery future simulates a turn timeout.
+                sessions.push((id, socket));
+            }
+            for (id, mut socket) in sessions {
+                socket.write_all(b"?").await.unwrap();
+                assert_eq!(socket.read_u8().await.unwrap(), b'?');
+                state.close(wire::CloseSessionRequest::new(id)).await.unwrap();
+                timeout(Duration::from_secs(5), async {
+                    assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                }).await.expect("stdio peer survived session close");
+            }
+            Ok(())
+        });
+        let result = timeout(Duration::from_secs(30), agent).await;
+        client.abort();
+        let _ = client.await;
+        result.expect("MCP close client timed out").unwrap();
     }
 
     #[cfg(unix)]

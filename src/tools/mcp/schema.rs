@@ -254,7 +254,10 @@ impl Tool for ToolSchema {
             records,
             tools: available,
             ..
-        } = self.runtime.discovery_catalog(false).await?;
+        } = self
+            .runtime
+            .discovery_catalog(false, super::login::Reload::Discover)
+            .await?;
         let output = tokio::task::spawn_blocking(move || {
             for (server, tools) in available {
                 for spec in tools {

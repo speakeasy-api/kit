@@ -7,6 +7,7 @@ mod event_wire;
 mod events;
 mod login;
 mod machine;
+mod reconnect;
 mod refresh;
 #[cfg(test)]
 #[allow(
@@ -17,6 +18,7 @@ mod refresh;
     clippy::disallowed_macros
 )]
 pub(crate) mod refresh_tests;
+mod shutdown;
 mod skills;
 mod subscriptions;
 pub(crate) use skills::RemoteSkill;
@@ -191,7 +193,9 @@ struct Inner {
     reload: Mutex<ReloadState>,
     reload_flight: Arc<Semaphore>,
     reload_epoch: AtomicU64,
-    initialization: Mutex<()>,
+    retry_catalog: tokio::sync::watch::Sender<Weak<SearchCatalog>>,
+    initializers: shutdown::Initializers,
+    initialization: Arc<Mutex<()>>,
     auth_setup: Mutex<()>,
     operations: Mutex<BTreeMap<String, Weak<RwLock<()>>>>,
     event_routes: EventRoutes,
@@ -212,6 +216,7 @@ struct ServerRecord {
     subscription: Option<Value>,
     discovery_challenges: Option<admission::Challenges>,
     attempted_login: Option<credentials::Lease>,
+    stdio_attempt: Option<reconnect::Attempt>,
     status: ServerStatus,
 }
 
@@ -1411,6 +1416,7 @@ fn prepare_server(
                     subscription: None,
                     discovery_challenges: None,
                     attempted_login: None,
+                    stdio_attempt: None,
                     status: ServerStatus::Uninitialized,
                 },
             ))
@@ -1462,6 +1468,7 @@ fn prepare_server(
                     subscription: None,
                     discovery_challenges: None,
                     attempted_login: None,
+                    stdio_attempt: None,
                     status: ServerStatus::Uninitialized,
                 },
             ))
@@ -1759,6 +1766,7 @@ fn prepare_plugin_server(
             subscription: None,
             discovery_challenges: None,
             attempted_login: None,
+            stdio_attempt: None,
             status: ServerStatus::Uninitialized,
         },
     })
@@ -2270,7 +2278,9 @@ impl McpRuntime {
                 reload: Mutex::new(reload),
                 reload_flight: Arc::new(Semaphore::new(1)),
                 reload_epoch: AtomicU64::new(0),
-                initialization: Mutex::new(()),
+                retry_catalog: tokio::sync::watch::Sender::new(Weak::new()),
+                initializers: shutdown::Initializers::default(),
+                initialization: Arc::new(Mutex::new(())),
                 auth_setup: Mutex::new(()),
                 operations: Mutex::new(BTreeMap::new()),
                 event_routes: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -2860,7 +2870,7 @@ impl McpRuntime {
                     None
                 }
             } else {
-                if matches!(login, login::Reload::Discover) {
+                if matches!(login, login::Reload::Discover | login::Reload::Search(_)) {
                     changed.extend(self.stale_logins(&prepared).await);
                 }
                 None
@@ -2909,9 +2919,35 @@ impl McpRuntime {
                 drop(waited);
                 continue;
             }
+            // Optional repair never holds up a required config/login change,
+            // waits behind a running call, or restarts unrelated servers.
+            let mut retry = None;
             let mut initialization_guard = None;
-            if !changed.is_empty() {
-                initialization_guard = Some(self.inner.initialization.lock().await);
+            if changed.is_empty()
+                && let login::Reload::Search(query) = &login
+                && let Some((name, attempt)) = self.retry_stdio(&prepared, query).await
+                && let Ok(guard) = self.operation_gate(&name).await.try_write_owned()
+                && let Ok(initialization) = self.inner.initialization.clone().try_lock_owned()
+                && let Some(server) = prepared.get_mut(&name)
+            {
+                operation_guards.push(guard);
+                initialization_guard = Some(initialization);
+                // Capture the fallback before mutating any registration. The
+                // committed replacement goes straight to its tracked owner.
+                let mut snapshot = self.read_catalog(true).await;
+                // Event listing needs the manager held by the retry. Report
+                // partial discovery instead of advertising a complete miss.
+                snapshot.events_incomplete = !snapshot.event_servers.is_empty();
+                snapshot.event_servers.clear();
+                if let Some(peer) = snapshot.records.get_mut(&name) {
+                    peer.status = ServerStatus::Error("stdio reconnect in progress".into());
+                }
+                let snapshot = Arc::new(snapshot);
+                server.record.stdio_attempt = Some(attempt);
+                retry = Some((name.clone(), server.record.clone(), snapshot));
+                changed.insert(name);
+            } else if !changed.is_empty() {
+                initialization_guard = Some(self.inner.initialization.clone().lock_owned().await);
             }
             // Admission revalidates under the same operation gate. Invalidate
             // queued payloads before the old endpoint is disconnected.
@@ -3027,7 +3063,25 @@ impl McpRuntime {
                 transaction.complete();
             }
             drop(generation_writer);
-            drop(initialization_guard);
+            if let Some((name, record, snapshot)) = retry {
+                // The reload owner admits the retry before releasing the permit.
+                // A dropped caller cannot leave a retry for another search to start.
+                self.inner
+                    .retry_catalog
+                    .send_replace(Arc::downgrade(&snapshot));
+                let runtime = self.clone();
+                outcome.retry = Some(self.inner.initializers.spawn(async move {
+                    let _initialization = initialization_guard;
+                    let _snapshot = snapshot;
+                    let result = runtime.initialize_admitted(vec![(name, record)]).await;
+                    // Readers may still hold the previous Arc. Retire its weak
+                    // pointer before allowing a new generation to publish.
+                    runtime.inner.retry_catalog.send_replace(Weak::new());
+                    result
+                }));
+            } else {
+                drop(initialization_guard);
+            }
             drop(operation_guards);
             drop(gates);
             // A deleted name can still have callers holding or waiting on its
@@ -3067,7 +3121,7 @@ impl McpRuntime {
         self.ensure_healthy()?;
         refresh::start(&self.inner);
         skills::start(&self.inner);
-        let _initialization = self.inner.initialization.lock().await;
+        let initialization = self.inner.initialization.clone().lock_owned().await;
         let records = {
             let servers = self.inner.servers.read().await;
             names
@@ -3083,6 +3137,34 @@ impl McpRuntime {
         if records.is_empty() {
             return Ok(());
         }
+        // Waiters can cancel before admission. Once admitted, keep the original
+        // registrations pinned until publication completes, even if discovery
+        // or a direct call times out. Never transfer dispatch to this task.
+        let runtime = self.clone();
+        self.inner
+            .initializers
+            .spawn(async move {
+                let _initialization = initialization;
+                runtime.initialize_admitted(records).await
+            })
+            .await
+            .map_err(|error| format!("MCP initialization task failed: {error}"))?
+    }
+
+    async fn initialize_admitted(
+        &self,
+        records: Vec<(String, ServerRecord)>,
+    ) -> Result<(), String> {
+        let mut cooldowns = records
+            .iter()
+            .filter(|(_, record)| record.url.is_none())
+            .map(|(name, record)| {
+                (
+                    name.clone(),
+                    reconnect::Attempt::next_delay(record.stdio_attempt),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         let expected_owners = {
             let sessions = self.inner.oauth_sessions.lock().await;
             let mut owners = BTreeMap::new();
@@ -3245,6 +3327,8 @@ impl McpRuntime {
                             "MCP configuration changed during initialization".to_string()
                         })?;
                     current.attempted_login = attempted_logins.remove(&name);
+                    current.stdio_attempt =
+                        cooldowns.remove(&name).map(reconnect::Attempt::completed);
                 }
                 let expected = expected_owners.get(&name).and_then(Option::as_ref);
                 self.commit_auth_state(
@@ -3277,8 +3361,14 @@ impl McpRuntime {
             ToolError::InvalidInput("query must contain a letter or number".into())
         })?;
         let include_events = prepared.normalized != "mcp";
-        let catalog = self.discovery_catalog(include_events).await?;
-        let events = event_search::discover(self, &prepared, catalog.event_servers).await;
+        let catalog = self
+            .discovery_catalog(include_events, login::Reload::Search(query.to_owned()))
+            .await?;
+        let events = if include_events && catalog.events_incomplete {
+            event_search::Matches::incomplete()
+        } else {
+            event_search::discover(self, &prepared, catalog.event_servers).await
+        };
         tokio::task::spawn_blocking(move || {
             render_search_scoped(&prepared, &catalog.records, &catalog.tools, &scope)
                 .map(|response| events.append(response))
@@ -3289,22 +3379,67 @@ impl McpRuntime {
 
     // Read-only snapshot: preserve existing lock order (servers released before manager),
     // and never retain guards across rendering, artifact I/O, or an await.
-    async fn discovery_catalog(&self, include_events: bool) -> Result<SearchCatalog, ToolError> {
-        self.reload_config_with_policy(None, true, login::Reload::Discover)
+    async fn discovery_catalog(
+        &self,
+        include_events: bool,
+        policy: login::Reload,
+    ) -> Result<SearchCatalog, ToolError> {
+        let outcome = self
+            .reload_config_with_policy(None, true, policy)
             .await
             .map_err(ToolError::Unavailable)?;
-        self.initialize_uninitialized()
+        if let Some(retry) = outcome.retry {
+            retry
+                .await
+                .map_err(|e| ToolError::Unavailable(e.to_string()))?
+                .map_err(ToolError::Unavailable)?;
+        }
+        // Only the initiating search waits for a retry. Other searches and
+        // schema readers may race its admission after their own reload. Use
+        // the frozen catalog until the retry releases its generation guard.
+        let mut retries = self.inner.retry_catalog.subscribe();
+        loop {
+            let snapshot = retries.borrow_and_update().upgrade();
+            if let Some(snapshot) = snapshot {
+                self.ensure_healthy().map_err(ToolError::Unavailable)?;
+                return Ok((*snapshot).clone());
+            }
+            let current = async {
+                self.initialize_uninitialized()
+                    .await
+                    .map_err(ToolError::Unavailable)?;
+                Ok(self.read_catalog(include_events).await)
+            };
+            if let futures_util::future::Either::Right((result, _)) = futures_util::future::select(
+                std::pin::pin!(retries.changed()),
+                std::pin::pin!(current),
+            )
             .await
-            .map_err(ToolError::Unavailable)?;
+            {
+                return result;
+            }
+        }
+    }
+
+    async fn read_catalog(&self, include_events: bool) -> SearchCatalog {
         let mut records = self.inner.servers.read().await.clone();
         let manager = self.inner.manager.lock().await;
         refresh::annotate(&self.inner, &manager, &mut records).await;
         let available = records
-            .keys()
-            .filter_map(|name| {
-                manager
-                    .connected_server(&McpServerId::new(name))
-                    .map(|handle| (name.clone(), handle.tool_registry().specs()))
+            .iter_mut()
+            .filter_map(|(name, record)| {
+                let handle = manager.connected_server(&McpServerId::new(name));
+                if record.url.is_none()
+                    && handle.is_none_or(|h| h.connection().is_transport_closed())
+                {
+                    if matches!(record.status, ServerStatus::Connected) {
+                        record.status = ServerStatus::Error(format!(
+                            "stdio transport closed; search for {name} after backoff"
+                        ));
+                    }
+                    return None;
+                }
+                Some((name.clone(), handle?.tool_registry().specs()))
             })
             .collect();
         let connections = manager
@@ -3323,11 +3458,12 @@ impl McpRuntime {
             }
         }
         event_servers.sort_unstable();
-        Ok(SearchCatalog {
+        SearchCatalog {
             records,
             tools: available,
             event_servers,
-        })
+            events_incomplete: false,
+        }
     }
 
     async fn authorize(
@@ -3357,9 +3493,6 @@ impl McpRuntime {
                 ("affected_servers".into(), Value::from(outcome.affected)),
             ])));
         }
-        self.initialize_uninitialized()
-            .await
-            .map_err(ToolError::Unavailable)?;
         let operation = self.operation_gate(name).await;
         let _operation = tokio::time::timeout(CONNECT_TIMEOUT, operation.write())
             .await
@@ -3969,10 +4102,12 @@ impl McpRuntime {
     }
 }
 
+#[derive(Clone)]
 struct SearchCatalog {
     records: BTreeMap<String, ServerRecord>,
     tools: BTreeMap<String, Vec<ToolSpec>>,
     event_servers: Vec<String>,
+    events_incomplete: bool,
 }
 
 #[derive(Clone)]
@@ -5639,6 +5774,7 @@ mod tests {
             subscription: None,
             discovery_challenges: None,
             attempted_login: None,
+            stdio_attempt: None,
             status: ServerStatus::Connected,
         }
     }
@@ -8041,6 +8177,7 @@ mod tests {
             subscription: None,
             discovery_challenges: None,
             attempted_login: None,
+            stdio_attempt: None,
             status,
         }
     }
@@ -9865,7 +10002,7 @@ for line in sys.stdin:
             server.args[3] = server.args[3].replace(
                 "if method == 'initialize':",
                 &format!(
-                    "if method == 'initialize':\n        import socket\n        signal = socket.create_connection(('127.0.0.1', {}))\n        sys.stdin.read()\n        sys.exit(0)",
+                    "if method == 'initialize':\n        import socket\n        signal = socket.create_connection(('127.0.0.1', {}))\n        signal.recv(1)",
                     listener.local_addr().unwrap().port()
                 ),
             );
@@ -9893,9 +10030,9 @@ for line in sys.stdin:
                 "turn",
             );
             let mut borrowed = context.borrowed();
-            let (outcome, ()) =
+            let (outcome, connection) =
                 tokio::join!(tool.invoke_outcome(request.clone(), &mut borrowed), async {
-                    let _connection =
+                    let connection =
                         tokio::time::timeout(Duration::from_secs(5), listener.accept())
                             .await
                             .unwrap()
@@ -9903,6 +10040,7 @@ for line in sys.stdin:
                     if cancel {
                         controller.interrupt();
                     }
+                    connection
                 });
             if cancel {
                 assert!(matches!(
@@ -9914,12 +10052,10 @@ for line in sys.stdin:
                     matches!(outcome, ToolExecutionOutcome::Failed(ToolError::ExecutionFailed(ref error)) if error.contains("timed out"))
                 );
             }
-            // Incomplete backend publication must fence subsequent real calls.
-            let context = scope.nested_context(MetadataMap::new());
-            assert!(matches!(
-                tool.invoke(request, &mut context.borrowed()).await,
-                Err(ToolError::Unavailable(_))
-            ));
+            // The cancelled waiter never dispatches. Release the real peer;
+            // the publication owner finishes and the runtime stays usable.
+            drop(connection);
+            assert_eq!(call_session_stdio(&runtime).await["value"], "blocked");
         }
     }
 

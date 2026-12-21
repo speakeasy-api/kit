@@ -23,11 +23,13 @@ impl PreparedServer {
 pub(super) enum Reload {
     ConfigOnly,
     Discover,
+    Search(String),
     Reset(String, AuthAction),
 }
 
 #[derive(Default)]
 pub(super) struct Reset {
+    pub retry: Option<tokio::task::JoinHandle<Result<(), String>>>,
     pub affected: Vec<String>,
     pub claim: Option<credentials::BrowserClaim>,
     pub fingerprint: Option<Vec<u8>>,

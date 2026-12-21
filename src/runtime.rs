@@ -1535,8 +1535,8 @@ impl Runtime {
     }
 
     /// Defer base MCP connections until discovery or invocation. Call before
-    /// installing MCP sources for ACP v2, whose sessions own isolated runtimes.
-    /// Other entrypoints retain eager initialization by default.
+    /// installing MCP sources. CLI entrypoints use this mode; library callers
+    /// retain background initialization by default.
     pub fn with_lazy_mcp_initialization(runtime: Arc<Self>) -> Result<Arc<Self>, String> {
         let mut runtime = Arc::try_unwrap(runtime)
             .map_err(|_| "could not configure MCP after runtime was shared".to_string())?;

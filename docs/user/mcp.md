@@ -133,7 +133,11 @@ Higher-precedence JSON entries override same-named plugin servers. Kit reloads e
 
 ## MCP JSON configuration
 
-The top-level key is `mcpServers`; each key beneath it is the server name shown by `tool_search` and accepted by `auth`. The JSON schema is strict: unknown fields, mixed `command`/`url` transports, and mismatched transport types are invalid. The optional `type` is `stdio` for a command server and `streamable-http` or `http` for a URL server; legacy entries without `type` remain valid. Kit validates every named layer before changing runtime state, then reloads them before each `tool_search` and `auth` call so live sessions see added, changed, and removed servers—and restored lower layers—without a restart. An invalid edit makes the current call fail but retains the last valid combined configuration so it becomes usable again when the file is repaired. Every configured server begins connecting in the background when Kit starts, using stored or provisioned machine credentials; interactive OAuth is never started implicitly. Each `tool_search` call waits for servers that are still initializing—including servers just added by a reload—before searching, so results always reflect a settled configuration. Give every server a specific `description`: it appears in listings and search results, and it is how an agent recognizes a server that still needs authentication. Use the exact query `mcp` (case-insensitive) for a compact configured-server status list. If the response cap omits tail entries, `total_servers`, `returned_servers`, and `truncated` report the omission.
+The top-level key is `mcpServers`; each key beneath it is the server name shown by `tool_search` and accepted by `auth`. The JSON schema is strict: unknown fields, mixed `command`/`url` transports, and mismatched transport types are invalid. The optional `type` is `stdio` for a command server and `streamable-http` or `http` for a URL server; legacy entries without `type` remain valid. Kit validates every named layer before changing runtime state, then reloads them before each `tool_search` and `auth` call so live sessions see added, changed, and removed servers—and restored lower layers—without a restart. An invalid edit makes the current call fail but retains the last valid combined configuration so it becomes usable again when the file is repaired.
+
+Kit validates MCP configuration at startup but waits until you use MCP to launch stdio commands or connect to HTTP servers. The first `tool_search` query, even `mcp`, initializes all configured servers and waits for their results. Later searches also initialize servers added by a reload. Kit can use stored or provisioned machine credentials but never starts interactive OAuth implicitly.
+
+Give every server a specific `description`: it appears in listings and search results, and it is how an agent recognizes a server that still needs authentication. Use the exact query `mcp` (case-insensitive) for a compact configured-server status list. If the response cap omits tail entries, `total_servers`, `returned_servers`, and `truncated` report the omission.
 
 ```json
 {
@@ -177,7 +181,7 @@ Server names must have unambiguous tool prefixes. Do not configure names where o
 
 ### Local stdio transport
 
-A stdio server requires a non-empty `command`. Optional fields are `args` (an array of strings), `env` (a string-to-string object), `cwd`, `description`, and `max_line_length`. Kit starts and connects a configured stdio server in the background at startup, or as soon as a reload adds it and the next `tool_search` or `auth` call initializes it. Treat `command`, `args`, `cwd`, and environment values as executable configuration, and review the file before using it.
+A stdio server requires a non-empty `command`. Optional fields are `args` (an array of strings), `env` (a string-to-string object), `cwd`, `description`, and `max_line_length`. Treat `command`, `args`, `cwd`, and environment values as executable configuration, and review the file before using it.
 
 Kit limits each incoming stdio JSON-RPC line to **64 MiB**, including its trailing newline. This bounds the read buffer while allowing large replies from existing servers that exceed AgentKit's 16 MiB default. To override the limit, set `max_line_length` on the server's entry in a Kit MCP configuration file, for example `"max_line_length": 134217728` for 128 MiB. Use a positive integer in bytes; there is no unlimited setting. Plugin and ACP client-supplied stdio declarations use the Kit default and do not accept this field.
 
@@ -321,6 +325,8 @@ Machine tokens are not persisted by `--credential-store`; each Kit process acqui
 
 ## Discover, authenticate, and call MCP tools
 
+To [discover remote skills](getting-started-and-configuration.md#discover-skills-from-an-mcp-server), ask the agent to call `skill({ name: "mcp:list" })`. This connects to all configured servers. If you have a saved selector, pass it as the skill name instead to connect only to that server. If discovery is still running, the list reports `truncated: true` or the selector reports an incomplete inventory. Retry the request after discovery finishes.
+
 Kit subscribes to catalog changes from connected servers and refreshes their tools in the background. Servers using MCP 2026-07-28 use acknowledged notification subscriptions; older servers retain their legacy notification path. A tool can be added, removed, or given a new input schema without restarting Kit or editing its configuration. Modern server entries include a `subscription` diagnostic with its state and, while active, the requested and acknowledged filters. A partial acknowledgment means only the accepted notifications will trigger updates.
 
 Search and schema lookup use the last successfully published catalog while a refresh is pending. A server entry reports `catalog_stale: true` during that gap, and `catalog_error` if its last refresh failed. Kit retains the last usable tools and retries failed refreshes automatically. After a changed schema is published, request a new schema reference through `tool_search`; a reference to the previous schema no longer resolves. Routine catalog notifications do not start an assistant turn.
@@ -452,7 +458,7 @@ credential_store = "file"
 credential_dir = "/path/to/private/credentials"
 ```
 
-Persistent stores restore OpenAI credentials when Kit starts and restore MCP OAuth credentials during the background server initialization at startup—or when a later reload adds the server and the next `tool_search` or `auth` call initializes it; either path may refresh access tokens. This also works for the inferred default OAuth identity of a remote server with no `auth` block. Reuse the same backend, directory, URL, and OAuth settings across commands. Upgrade all Kit processes that share credentials together. Older versions cannot read the shared login state or enforce sign-out. Processes sharing a credential backend coordinate token refreshes, so you can reuse the same store across Kit commands.
+Persistent stores restore OpenAI credentials when Kit starts and MCP OAuth credentials when Kit connects to the server. Connecting may refresh access tokens. This also works for the inferred default OAuth identity of a remote server with no `auth` block. Reuse the same backend, directory, URL, and OAuth settings across commands. Upgrade all Kit processes that share credentials together. Older versions cannot read the shared login state or enforce sign-out. Processes sharing a credential backend coordinate token refreshes, so you can reuse the same store across Kit commands.
 
 ## Security guidance
 
@@ -470,7 +476,8 @@ Persistent stores restore OpenAI credentials when Kit starts and restore MCP OAu
 - **`invalid MCP config ...`**: validate JSON syntax, the exact `mcpServers` spelling, field types, and field names such as `bearerToken`, `clientId`, `clientMetadataUrl`, and `dynamicRegistration`. Unknown fields are rejected.
 - **`MCP server names must not be empty`**, **`has an empty command`**, or **`has an empty URL`**: give every entry a non-blank name and its transport a non-blank `command` or `url`.
 - **Plugin server missing**: an SSE declaration, an unsupported `cwd`, a `./` command outside the plugin root, or a name already declared by a lexically earlier plugin alias leaves that server unavailable. Migrate SSE to `streamable-http` and fix or rename the declaration.
-- **MCP server status `error`**: Kit tolerates initialization failures—startup continues and the per-server diagnostic is included in `tool_search`. Run a failing stdio command directly to check that it exists and speaks MCP over stdio; for HTTP, check DNS, HTTPS, proxy/firewall access, authentication settings, headers, and the endpoint URL. The connection timeout is 20 seconds.
+- **A stdio server exited during a session**: Search for the exact server name, for example `tool_search({ query: "issues" })`. Use `mcp:` before a punctuation-only name. With just one configured server, any search retries an exited server or a failed start after a short delay. The delay starts at 250 ms and doubles up to 30 seconds for repeated attempts. Kit does not launch retries while idle. Kit does not replay a failed stdio tool call. Before repeating a call that changes data, check whether the original operation took effect.
+- **MCP server status `error`**: Check the per-server diagnostic in `tool_search`. Run a failing stdio command directly to check that it exists and speaks MCP over stdio; for HTTP, check DNS, HTTPS, proxy/firewall access, authentication settings, headers, and the endpoint URL. The connection timeout is 20 seconds.
 
 ### OAuth and authentication errors
 
@@ -523,11 +530,9 @@ separate resource settings per session, or a shared HTTP MCP service designed
 for concurrent clients. The gateway runs one child per session, but multiple
 children can still compete for the same host-wide lock or port.
 
-For singleton stdio servers, prefer `kit acp --protocol-version 2` (including
-the gateway child path), which defers unused base connections. Mixed-protocol
-`kit serve` retains eager base initialization for its other protocols; its ACP
-v2 session can compete with that base connection. Use a concurrent HTTP service
-in that deployment instead.
+In mixed-protocol `kit serve`, ACP v2 sessions and other protocols can still
+compete for a singleton server if both use MCP. Even a tool search can launch
+the server. Use a shared HTTP service if both need access.
 
 ### Add or update a live session's MCP servers
 

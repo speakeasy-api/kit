@@ -307,7 +307,70 @@ impl Drop for Inventory {
     }
 }
 
+fn supports_skills(connection: &McpConnection) -> bool {
+    connection
+        .wire_capabilities()
+        .is_some_and(|caps| caps.resources.is_some() && caps.supports_skills())
+}
+
 impl McpRuntime {
+    pub(crate) fn has_skill_sources(&self) -> bool {
+        // Keep lookup available during configuration publication without blocking tool rendering.
+        self.ensure_healthy().is_ok()
+            && self
+                .inner
+                .servers
+                .try_read()
+                .ok()
+                .is_none_or(|servers| !servers.is_empty())
+    }
+
+    pub(crate) async fn discover_skills(
+        &self,
+        target: Option<&str>,
+    ) -> Result<SkillInventorySnapshot, String> {
+        self.reload_config().await?;
+        if let Some(server) = target {
+            self.initialize_servers(&[server.to_owned()]).await?;
+        } else {
+            self.initialize_uninitialized().await?;
+        }
+
+        // Initialization may finish before the worker gets a scan slot. Check
+        // the same connection identities under the worker's publication order
+        // (manager then entries), without reserving work on its behalf.
+        let manager = self.inner.manager.lock().await;
+        self.ensure_healthy()?;
+        let mut snapshot = self
+            .inner
+            .skills
+            .entries
+            .lock()
+            .map_err(|_| "MCP skill inventory unavailable")?
+            .clone();
+        if let Some(server) = target {
+            snapshot.retain(|name, _| name == server);
+        }
+        let pending = manager.connected_servers().into_iter().any(|handle| {
+            let name = handle.server_id().to_string();
+            if target.is_some_and(|server| server != name) {
+                return false;
+            }
+            let connection = handle.connection();
+            !connection.is_transport_closed()
+                && supports_skills(&connection)
+                && !snapshot.get(&name).is_some_and(|entry| {
+                    entry.epoch == connection.connection_epoch()
+                        && entry.connection.ptr_eq(&Arc::downgrade(&connection))
+                })
+        });
+        drop(manager);
+        let mut result = self.render_skill_inventory(snapshot);
+        result.truncated |= pending;
+        self.ensure_healthy()?;
+        Ok(result)
+    }
+
     pub(crate) fn skill_inventory(&self) -> Vec<RemoteSkill> {
         self.skill_inventory_snapshot().skills
     }
@@ -321,6 +384,10 @@ impl McpRuntime {
         };
         let snapshot = entries.clone();
         drop(entries);
+        self.render_skill_inventory(snapshot)
+    }
+
+    fn render_skill_inventory(&self, snapshot: BTreeMap<String, Entry>) -> SkillInventorySnapshot {
         let mut result = SkillInventorySnapshot::default();
         for (server, entry) in snapshot {
             if !entry.connection.upgrade().is_some_and(|connection| {
@@ -418,10 +485,7 @@ async fn run(weak: Weak<Inner>) {
                     None => (RETRY_INITIAL, None, false, true),
                 }
             };
-            if !connection
-                .wire_capabilities()
-                .is_some_and(|caps| caps.resources.is_some() && caps.supports_skills())
-            {
+            if !supports_skills(&connection) {
                 continue;
             }
             if first_scan {
@@ -538,8 +602,60 @@ async fn run(weak: Weak<Inner>) {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_macros)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod tests {
+    #[tokio::test]
+    async fn mcp_skill_discovery_initializes_only_requested_servers_and_reloads_config() {
+        use crate::tools::mcp::{
+            CredentialStorage, ServerStatus, connect_with_initialization, refresh_tests::Peer,
+        };
+        use serde_json::json;
+        use std::time::Duration;
+
+        let first = Peer::with_protocol(Vec::new(), true).await;
+        first.advertise_skills("first").await;
+        let second = Peer::with_protocol(Vec::new(), true).await;
+        second.advertise_skills("second").await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mcp.json");
+        let config = json!({"mcpServers": {"one": {"url": first.url}, "two": {"url": second.url}}});
+        std::fs::write(&path, config.to_string()).unwrap();
+        let runtime =
+            connect_with_initialization(Some(&path), &[], false, CredentialStorage::Memory, false)
+                .await
+                .unwrap();
+        assert!(runtime.has_skill_sources());
+        let snapshot = runtime.discover_skills(Some("one")).await.unwrap();
+        assert!(snapshot.truncated || !snapshot.skills.is_empty());
+        assert!(matches!(
+            runtime.inner.servers.read().await["two"].status,
+            ServerStatus::Uninitialized
+        ));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while runtime.skill_inventory().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let snapshot = runtime.discover_skills(Some("one")).await.unwrap();
+        assert!(!snapshot.truncated);
+        assert!(snapshot.skills.iter().any(|skill| skill.server == "one"));
+
+        std::fs::write(&path, "{").unwrap();
+        assert!(runtime.discover_skills(None).await.is_err());
+        assert!(!runtime.skill_inventory().is_empty());
+        let updated = json!({"mcpServers": {"two": {"url": second.url}}});
+        std::fs::write(&path, updated.to_string()).unwrap();
+        let snapshot = runtime.discover_skills(None).await.unwrap();
+        assert!(snapshot.truncated || !snapshot.skills.is_empty());
+        assert!(snapshot.skills.iter().all(|skill| skill.server == "two"));
+        assert!(matches!(
+            runtime.inner.servers.read().await["two"].status,
+            ServerStatus::Connected
+        ));
+    }
+
     #[test]
     fn mcp_skill_inventory_retries_allow_an_individual_page_up_to_the_scan_ceiling() {
         assert_eq!(
