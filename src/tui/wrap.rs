@@ -132,9 +132,9 @@ pub fn wrap_linked_tagged_owned<T: Clone>(
 }
 
 /// Returns a `Cow<'static, str>` of `count` ASCII spaces without heap
-/// allocation for common indentation and padding widths.
+/// allocation for common indentation, padding, and bar-gap widths.
 pub(super) fn spaces(count: usize) -> std::borrow::Cow<'static, str> {
-    const SPACES: &str = "                                ";
+    const SPACES: &str = "                                                                                                                                ";
     if count <= SPACES.len() {
         std::borrow::Cow::Borrowed(&SPACES[..count])
     } else {
