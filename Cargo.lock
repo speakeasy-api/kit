@@ -188,9 +188,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-adapter-completions"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e947b67ac0506e914b75a9d1edecd73c63a774227a138be60707a73981878d0"
+checksum = "819de06ac0344c5baa02d576a80ce731e83c617523dbbaaf9d7aa79abdb0e84f"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -258,9 +258,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-http"
-version = "0.10.7"
+version = "0.10.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "697f08884433720327a7a5b4345fceff1a3ef46e67751d546ebb39a816f4b824"
+checksum = "23e708e9e9c127605cc9d7f9ff2fa995fd29f1fe987134920eda9a23221ce135"
 dependencies = [
  "async-trait",
  "bytes",
@@ -278,9 +278,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-loop"
-version = "0.11.3"
+version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6a6584c28a5eab73612a249fe76675cdaa2e98410f14d9b8ccf3a996fd74e26"
+checksum = "9e3b834c7248848f1bf2de16c4fbda58780c40fb7713bcf2c89fb15ba3b6f44e"
 dependencies = [
  "agentkit-core",
  "agentkit-task-manager",
@@ -333,9 +333,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-anthropic"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5146d35ed83d9cdd16e421ca5328aa52bfe5473a5f36ce3668ebe0b11d2aca38"
+checksum = "2c5d4f0e08c1129807a1093b85a76499b5d792da48f848bc265b9757b0a298e1"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -351,9 +351,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-gemini"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3798292d0df75d49cd53590f2915fc1abc5b5a7690a45b8f75bd857660303fbb"
+checksum = "cffdb4f844aa89ab4d09fdeba7bf89f1875f409f95c62d31ea0ce5fa7a239ebd"
 dependencies = [
  "agentkit-core",
  "agentkit-http",
@@ -369,9 +369,9 @@ dependencies = [
 
 [[package]]
 name = "agentkit-provider-openai"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b784def208ab1ae4eba747efc397adeb8c2a9e69f2ad820de60e7bfab255792"
+checksum = "822ccb16dddcc9f88e1b03020ba41af1d8be4198948c4229e5d37197b76dd839"
 dependencies = [
  "agentkit-adapter-completions",
  "agentkit-core",
