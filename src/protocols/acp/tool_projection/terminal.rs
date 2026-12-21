@@ -23,7 +23,7 @@ impl Output {
             session: self.session.clone(),
             call: self.call.clone(),
             start: None,
-            patch: Some(patch),
+            patch: Some(std::sync::Arc::new(patch)),
             ok: false,
         });
     }
@@ -61,9 +61,7 @@ pub(crate) struct Terminal(Option<Output>);
 
 impl Terminal {
     pub(crate) fn start(request: &ToolRequest, command: &str, cwd: &Path) -> Self {
-        if routes()
-            .senders(&request.session_id.0)
-            .is_none_or(|(_, v2)| v2.receiver_count() == 0)
+        if routes().v2_subscriber_count(&request.session_id.0) == 0
             || request.session_id.0.len() > MAX_ID
             || request.call_id.0.len() > MAX_ID
             || !request.call_id.0.contains(":compose:")

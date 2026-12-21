@@ -23,7 +23,7 @@ pub(crate) fn publish(request: &ToolRequest, items: &[Value], truncated: bool) {
             session: request.session_id.0.clone(),
             call: request.call_id.0.clone(),
             start: None,
-            patch: Some(patch),
+            patch: Some(std::sync::Arc::new(patch)),
             ok: false,
         });
     }
