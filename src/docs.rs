@@ -3,7 +3,7 @@
 //! The index accepts an arbitrary document slice so the same search layer can
 //! back a future `kit docs` command and focused tests.
 
-use std::{cmp::Reverse, collections::BTreeSet, fmt, sync::OnceLock};
+use std::{cmp::Reverse, collections::HashMap, fmt, sync::OnceLock};
 
 use serde::Serialize;
 
@@ -73,15 +73,96 @@ struct Scored<'a> {
 
 pub struct SearchIndex<'a> {
     chunks: Vec<Chunk<'a>>,
+    trigrams: HashMap<[u8; 3], Vec<u32>>,
+}
+
+fn index_trigrams(trigrams: &mut HashMap<[u8; 3], Vec<u32>>, text: &str, chunk_idx: u32) {
+    for window in text.as_bytes().windows(3) {
+        let key = [window[0], window[1], window[2]];
+        let list = trigrams.entry(key).or_default();
+        if list.last() != Some(&chunk_idx) {
+            list.push(chunk_idx);
+        }
+    }
 }
 
 impl<'a> SearchIndex<'a> {
     pub fn new(documents: &[Document<'a>]) -> Self {
-        let chunks = documents
+        let chunks: Vec<Chunk<'a>> = documents
             .iter()
             .flat_map(|document| chunks(document))
             .collect();
-        Self { chunks }
+        let mut trigrams: HashMap<[u8; 3], Vec<u32>> = HashMap::new();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let chunk_idx = idx as u32;
+            index_trigrams(&mut trigrams, &chunk.title_lower, chunk_idx);
+            index_trigrams(&mut trigrams, &chunk.section_lower, chunk_idx);
+            index_trigrams(&mut trigrams, &chunk.content_lower, chunk_idx);
+        }
+        for list in trigrams.values_mut() {
+            list.shrink_to_fit();
+        }
+        Self { chunks, trigrams }
+    }
+
+    fn rarest_pair(&self, needle: &str) -> (&[u32], Option<&[u32]>) {
+        let mut first: Option<([u8; 3], &[u32])> = None;
+        let mut second: Option<([u8; 3], &[u32])> = None;
+        for window in needle.as_bytes().windows(3) {
+            let key = [window[0], window[1], window[2]];
+            let Some(list) = self.trigrams.get(&key) else {
+                return (&[], None);
+            };
+            let slice = list.as_slice();
+            match first {
+                None => first = Some((key, slice)),
+                Some((fk, _)) if fk == key => {}
+                Some((fk, fs)) if slice.len() < fs.len() => {
+                    second = Some((fk, fs));
+                    first = Some((key, slice));
+                }
+                Some(_) => {
+                    if second.is_none_or(|(sk, ss)| sk != key && slice.len() < ss.len()) {
+                        second = Some((key, slice));
+                    }
+                }
+            }
+        }
+        match first {
+            Some((_, fs)) => (fs, second.map(|(_, ss)| ss)),
+            None => (&[], None),
+        }
+    }
+
+    fn visit_candidates(&self, needle: &str, mut visit: impl FnMut(usize)) {
+        if needle.len() < 3 {
+            for idx in 0..self.chunks.len() {
+                visit(idx);
+            }
+            return;
+        }
+        let (a, second) = self.rarest_pair(needle);
+        match second {
+            None => {
+                for &idx in a {
+                    visit(idx as usize);
+                }
+            }
+            Some(b) => {
+                let (mut i, mut j) = (0, 0);
+                while i < a.len() && j < b.len() {
+                    match a[i].cmp(&b[j]) {
+                        std::cmp::Ordering::Less => i += 1,
+                        std::cmp::Ordering::Greater => j += 1,
+                        std::cmp::Ordering::Equal => {
+                            visit(a[i] as usize);
+                            i += 1;
+                            j += 1;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pub fn search(&self, query: &str) -> Result<SearchResponse, SearchError> {
@@ -90,21 +171,97 @@ impl<'a> SearchIndex<'a> {
     }
 
     fn search_validated(&self, query: &str) -> SearchResponse {
-        let normalized = query.to_lowercase();
-        let mut terms = tokenize(query)
-            .into_iter()
-            .filter(|term| !is_stopword(term))
-            .collect::<BTreeSet<_>>();
-        if terms.is_empty() {
-            terms.extend(tokenize(query));
+        let normalized = if query.is_ascii() {
+            query.to_ascii_lowercase()
+        } else {
+            query.to_lowercase()
+        };
+        let owned_tokens = if query.is_ascii() {
+            Vec::new()
+        } else {
+            tokenize(query)
+        };
+        let terms: Vec<&str> = if query.is_ascii() {
+            let mut filtered: Vec<&str> = normalized
+                .split(|ch: char| !ch.is_ascii_alphanumeric())
+                .filter(|term| !term.is_empty() && !is_stopword(term))
+                .collect();
+            if filtered.is_empty() {
+                filtered = normalized
+                    .split(|ch: char| !ch.is_ascii_alphanumeric())
+                    .filter(|term| !term.is_empty())
+                    .collect();
+            }
+            filtered.sort_unstable();
+            filtered.dedup();
+            filtered
+        } else {
+            let mut filtered: Vec<&str> = owned_tokens
+                .iter()
+                .map(String::as_str)
+                .filter(|term| !is_stopword(term))
+                .collect();
+            if filtered.is_empty() {
+                filtered = owned_tokens.iter().map(String::as_str).collect();
+            }
+            filtered.sort_unstable();
+            filtered.dedup();
+            filtered
+        };
+
+        let chunk_count = self.chunks.len();
+        let mut scores = vec![0usize; chunk_count];
+        let mut content_hits = vec![0u32; chunk_count];
+
+        for &term in &terms {
+            self.visit_candidates(term, |idx| {
+                let chunk = &self.chunks[idx];
+                let mut delta = usize::from(chunk.title_lower.contains(term)) * 20
+                    + usize::from(chunk.section_lower.contains(term)) * 12;
+                let hits = chunk.content_lower.matches(term).take(8).count();
+                if hits > 0 {
+                    content_hits[idx] += 1;
+                    delta += hits * 2;
+                }
+                scores[idx] += delta;
+            });
         }
 
-        let mut scored = self
-            .chunks
-            .iter()
-            .filter_map(|chunk| {
-                let score = score(chunk, &normalized, &terms);
-                (score > 0).then_some(Scored { chunk, score })
+        let term_count = terms.len() as u32;
+        let all_terms_in_normalized =
+            !terms.is_empty() && terms.iter().all(|term| normalized.contains(*term));
+        if all_terms_in_normalized {
+            for idx in 0..chunk_count {
+                if content_hits[idx] == term_count {
+                    scores[idx] += 25;
+                    if self.chunks[idx].content_lower.contains(&normalized) {
+                        scores[idx] += 100;
+                    }
+                }
+            }
+        } else {
+            if !terms.is_empty() {
+                for idx in 0..chunk_count {
+                    if content_hits[idx] == term_count {
+                        scores[idx] += 25;
+                    }
+                }
+            }
+            self.visit_candidates(&normalized, |idx| {
+                if self.chunks[idx].content_lower.contains(&normalized) {
+                    scores[idx] += 100;
+                }
+            });
+        }
+
+        let mut scored = scores
+            .into_iter()
+            .enumerate()
+            .filter_map(|(idx, score)| {
+                (score > 0).then_some(Scored {
+                    chunk: &self.chunks[idx],
+                    score,
+                })
             })
             .collect::<Vec<_>>();
         scored.sort_by_key(|item| {
@@ -234,7 +391,8 @@ fn push_chunk<'a>(
     }
 }
 
-fn score(chunk: &Chunk<'_>, query: &str, terms: &BTreeSet<String>) -> usize {
+#[cfg(test)]
+fn score(chunk: &Chunk<'_>, query: &str, terms: &std::collections::BTreeSet<String>) -> usize {
     let mut score = usize::from(chunk.content_lower.contains(query)) * 100;
     let mut all_in_content = !terms.is_empty();
     for term in terms {
@@ -287,7 +445,7 @@ fn excerpt(
     value: &str,
     normalized: &str,
     query: &str,
-    terms: &BTreeSet<String>,
+    terms: &[&str],
     limit: usize,
 ) -> (String, bool) {
     if limit == 0 {
@@ -304,12 +462,9 @@ fn excerpt(
         return (value.to_owned(), false);
     }
 
-    let match_byte = normalized.find(query).or_else(|| {
-        terms
-            .iter()
-            .filter_map(|term| normalized.find(term.as_str()))
-            .min()
-    });
+    let match_byte = normalized
+        .find(query)
+        .or_else(|| terms.iter().filter_map(|term| normalized.find(*term)).min());
     let match_character = match_byte
         .map(|byte| normalized[..byte].chars().count())
         .unwrap_or_default();
@@ -475,7 +630,7 @@ mod tests {
             "δεζ ".repeat(40)
         );
         let lower = content.to_lowercase();
-        let terms = BTreeSet::from(["needle".to_owned()]);
+        let terms = ["needle"];
         for limit in [0, 1, 2, 3, 16, 40, content.chars().count()] {
             let (out, truncated) = excerpt(&content, &lower, "needle", &terms, limit);
             assert!(out.chars().count() <= limit, "limit={limit} out={out:?}");
@@ -497,5 +652,67 @@ mod tests {
             bundled_search(&"x".repeat(MAX_QUERY_CHARS + 1)),
             Err(SearchError::QueryTooLong)
         );
+    }
+
+    #[test]
+    fn trigram_index_matches_reference_scoring_across_edge_cases() {
+        let mut docs: Vec<Document<'_>> = BUNDLED_DOCUMENTS
+            .iter()
+            .map(|&(path, content)| Document { path, content })
+            .collect();
+        docs.push(Document {
+            path: "docs/user/unicode.md",
+            content: "# İstanbul CAFÉ\n\n## ΌΣ & ---\n\nContains aaaa, xy, and İstanbul café ός --- markers.",
+        });
+        let index = SearchIndex::new(&docs);
+        for query in [
+            "how to configure mcp oauth server",
+            "resume persisted session stale lock force",
+            "the and or",
+            "xy",
+            "---",
+            "aaaa",
+            "İstanbul CAFÉ ΌΣ",
+            "nonexistent_xyzzy_token",
+            "tool_search",
+        ] {
+            let actual = index.search(query).unwrap();
+            let trimmed = validate_query(query).unwrap();
+            let normalized = trimmed.to_lowercase();
+            let mut terms = tokenize(trimmed)
+                .into_iter()
+                .filter(|term| !is_stopword(term))
+                .collect::<std::collections::BTreeSet<_>>();
+            if terms.is_empty() {
+                terms.extend(tokenize(trimmed));
+            }
+            let mut expected = index
+                .chunks
+                .iter()
+                .filter_map(|chunk| {
+                    let s = score(chunk, &normalized, &terms);
+                    (s > 0).then_some((chunk, s))
+                })
+                .collect::<Vec<_>>();
+            expected.sort_by_key(|(chunk, s)| {
+                (
+                    Reverse(*s),
+                    chunk.path,
+                    chunk.section.as_str(),
+                    chunk.ordinal,
+                )
+            });
+            let expected_top: Vec<_> = expected
+                .iter()
+                .take(MAX_MATCHES)
+                .map(|(chunk, s)| (chunk.path, chunk.section.as_str(), *s))
+                .collect();
+            let actual_top: Vec<_> = actual
+                .matches
+                .iter()
+                .map(|m| (m.path.as_str(), m.section.as_str(), m.score))
+                .collect();
+            assert_eq!(actual_top, expected_top, "query={query:?}");
+        }
     }
 }

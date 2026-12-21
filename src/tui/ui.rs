@@ -1831,10 +1831,13 @@ fn draw_line_truncated(
                 return;
             }
             buf[(col, y)].set_symbol(symbol).set_style(style);
+            let cont = style
+                .bg
+                .map_or_else(Style::default, |bg| Style::default().bg(bg));
             let next_col = col + width;
             col += 1;
             while col < next_col {
-                buf[(col, y)].set_symbol(" ").set_style(style);
+                buf[(col, y)].set_symbol(" ").set_style(cont);
                 col += 1;
             }
             remaining -= width;
@@ -9837,7 +9840,10 @@ mod tests {
             let area = ratatui::layout::Rect::new(0, 0, 5, 1);
             let mut buf = ratatui::buffer::Buffer::empty(area);
             buf.set_style(area, theme::composer());
-            let spans = [Span::styled("a😀b", theme::text())];
+            let spans = [Span::styled(
+                "a😀b",
+                theme::text().add_modifier(Modifier::UNDERLINED),
+            )];
             super::super::draw_line_truncated(&mut buf, 0, 0, Style::default(), &spans, 5);
             assert_eq!(buf[(0, 0)].symbol(), "a");
             assert_eq!(buf[(1, 0)].symbol(), "😀");
@@ -9845,6 +9851,8 @@ mod tests {
             assert_eq!(buf[(3, 0)].symbol(), "b");
             assert_eq!(buf[(1, 0)].bg, theme::composer().bg.unwrap());
             assert_eq!(buf[(2, 0)].bg, theme::composer().bg.unwrap());
+            assert!(buf[(1, 0)].modifier.contains(Modifier::UNDERLINED));
+            assert!(!buf[(2, 0)].modifier.contains(Modifier::UNDERLINED));
         }
 
         #[test]

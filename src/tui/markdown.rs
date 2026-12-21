@@ -678,8 +678,13 @@ fn block_line(raw: &str, trimmed: &str) -> LinkedLine {
         } else {
             plain_span(format!("{}▏ ", spaces(indent_len)), theme::faint())
         };
-        let mut spans = vec![gutter];
-        spans.extend(inline(quoted, theme::dim().add_modifier(Modifier::ITALIC)));
+        let mut spans = Vec::with_capacity(4);
+        spans.push(gutter);
+        inline_into(
+            &mut spans,
+            quoted,
+            theme::dim().add_modifier(Modifier::ITALIC),
+        );
         return LinkedLine::new(spans).with_leading_gutter();
     }
     if let Some(item) = bullet(trimmed) {
@@ -688,8 +693,9 @@ fn block_line(raw: &str, trimmed: &str) -> LinkedLine {
         } else {
             plain_span(format!("{}• ", spaces(indent_len)), theme::accent())
         };
-        let mut spans = vec![gutter];
-        spans.extend(inline(item, theme::text()));
+        let mut spans = Vec::with_capacity(4);
+        spans.push(gutter);
+        inline_into(&mut spans, item, theme::text());
         return LinkedLine::new(spans).with_leading_gutter();
     }
     LinkedLine::new(inline(raw, theme::text()))
@@ -699,8 +705,9 @@ fn heading_line(indent_len: usize, heading: &str, style: Style) -> LinkedLine {
     if indent_len == 0 {
         return LinkedLine::new(inline(heading, style));
     }
-    let mut spans = vec![plain_span(spaces(indent_len), Style::default())];
-    spans.extend(inline(heading, style));
+    let mut spans = Vec::with_capacity(4);
+    spans.push(plain_span(spaces(indent_len), Style::default()));
+    inline_into(&mut spans, heading, style);
     LinkedLine::new(spans)
 }
 
@@ -782,10 +789,31 @@ impl DelimiterMatches {
         if !source.contains("](") {
             return matches;
         }
+        let has_image = source.contains("![");
         let mut raw_brackets = Vec::new();
+        let mut parentheses = Vec::new();
+        if !has_image {
+            for (index, byte) in source.bytes().enumerate() {
+                match byte {
+                    b'[' => raw_brackets.push(index),
+                    b']' => {
+                        for open in raw_brackets.drain(..) {
+                            matches.raw_label_ends.insert(open, index);
+                        }
+                    }
+                    b'(' => parentheses.push(index),
+                    b')' => {
+                        if let Some(open) = parentheses.pop() {
+                            matches.link_destinations.insert(open, index);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return matches;
+        }
         let mut image_parentheses = Vec::new();
         let mut brackets = Vec::new();
-        let mut parentheses = Vec::new();
         let mut escaped = false;
         for (index, byte) in source.bytes().enumerate() {
             match byte {
@@ -1219,6 +1247,10 @@ fn inline(source: &str, base: Style) -> Vec<LinkedSpan> {
     inline_with_link_destinations(source, base, true)
 }
 
+fn inline_into(spans: &mut Vec<LinkedSpan>, source: &str, base: Style) {
+    inline_with_link_destinations_and_ranges_into(spans, source, base, true, 0, None, &[]);
+}
+
 fn inline_with_link_destinations(
     source: &str,
     base: Style,
@@ -1230,7 +1262,6 @@ fn inline_with_link_destinations(
 #[derive(Default)]
 struct InlineScan {
     has_marker: bool,
-    has_underscore: bool,
     has_bracket: bool,
     has_bang: bool,
     has_newline: bool,
@@ -1242,11 +1273,7 @@ impl InlineScan {
         let mut scan = Self::default();
         for &byte in source.as_bytes() {
             match byte {
-                b'`' | b'*' => scan.has_marker = true,
-                b'_' => {
-                    scan.has_marker = true;
-                    scan.has_underscore = true;
-                }
+                b'`' | b'*' | b'_' => scan.has_marker = true,
                 b'[' => scan.has_bracket = true,
                 b'!' => scan.has_bang = true,
                 b'\n' => scan.has_newline = true,
@@ -1263,26 +1290,50 @@ fn inline_with_link_destinations_and_ranges(
     base: Style,
     show_link_destinations: bool,
     offset: usize,
-    mut destinations: Option<&mut Vec<(Range<usize>, String)>>,
+    destinations: Option<&mut Vec<(Range<usize>, String)>>,
     labels: &[(Range<usize>, String)],
 ) -> Vec<LinkedSpan> {
+    let mut spans = Vec::new();
+    inline_with_link_destinations_and_ranges_into(
+        &mut spans,
+        source,
+        base,
+        show_link_destinations,
+        offset,
+        destinations,
+        labels,
+    );
+    spans
+}
+
+fn inline_with_link_destinations_and_ranges_into(
+    spans: &mut Vec<LinkedSpan>,
+    source: &str,
+    base: Style,
+    show_link_destinations: bool,
+    offset: usize,
+    mut destinations: Option<&mut Vec<(Range<usize>, String)>>,
+    labels: &[(Range<usize>, String)],
+) {
     if source.is_empty() {
-        return Vec::new();
+        return;
     }
     let scan = InlineScan::of(source);
+    let has_scheme = scan.has_colon && source.contains("://");
     if labels.is_empty()
         && !scan.has_marker
         && !scan.has_bracket
         && !scan.has_newline
-        && (!scan.has_colon || (!source.contains("http://") && !source.contains("https://")))
+        && (!has_scheme || (!source.contains("http://") && !source.contains("https://")))
     {
-        return vec![LinkedSpan {
+        spans.push(LinkedSpan {
             span: Span::styled(source.to_owned(), base),
             url: None,
             image_end: false,
-        }];
+        });
+        return;
     }
-    let mut spans = Vec::new();
+    let initial_len = spans.len();
     let mut plain = String::new();
     let mut rest = source;
     let matches = if scan.has_bracket {
@@ -1293,7 +1344,7 @@ fn inline_with_link_destinations_and_ranges(
     let mut markers = (if scan.has_marker { source } else { "" })
         .match_indices(['`', '*', '_'])
         .peekable();
-    let mut schemes = (if scan.has_colon { source } else { "" })
+    let mut schemes = (if has_scheme { source } else { "" })
         .match_indices("http")
         .filter_map(|(index, _)| {
             (source[index..].starts_with("https://") || source[index..].starts_with("http://"))
@@ -1312,23 +1363,10 @@ fn inline_with_link_destinations_and_ranges(
         .match_indices('\n')
         .map(|(index, _)| index)
         .peekable();
-    // A failed underscore closer search must not rescan the remaining line for
-    // every opener. These are precisely the old parser's eligible closers.
-    let underscore_closers: Vec<_> = if scan.has_underscore {
-        source
-            .match_indices('_')
-            .filter_map(|(index, _)| {
-                (!source[..index].ends_with(char::is_whitespace)
-                    && source[index + 1..]
-                        .chars()
-                        .next()
-                        .is_none_or(|character| !character.is_alphanumeric()))
-                .then_some(index)
-            })
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Lazily collect eligible underscore closers only when an eligible `_`
+    // opener is actually reached, avoiding scans and Vec allocations on
+    // snake_case identifiers and inline code spans.
+    let mut underscore_closers: Option<Vec<usize>> = None;
     while !rest.is_empty() {
         let relative = source.len() - rest.len();
         while markers.peek().is_some_and(|(index, _)| *index < relative) {
@@ -1480,8 +1518,21 @@ fn inline_with_link_destinations_and_ranges(
         // `2 * 3 * 4` stays arithmetic instead of turning italic.
         let paired = if delimiter == "_" {
             let body_start = source.len() - body.len();
-            underscore_closers
-                .get(underscore_closers.partition_point(|index| *index <= body_start))
+            let closers = underscore_closers.get_or_insert_with(|| {
+                source
+                    .match_indices('_')
+                    .filter_map(|(index, _)| {
+                        (!source[..index].ends_with(char::is_whitespace)
+                            && source[index + 1..]
+                                .chars()
+                                .next()
+                                .is_none_or(|character| !character.is_alphanumeric()))
+                        .then_some(index)
+                    })
+                    .collect()
+            });
+            closers
+                .get(closers.partition_point(|index| *index <= body_start))
                 .map(|index| *index - body_start)
         } else {
             body.find(delimiter).filter(|end| {
@@ -1503,24 +1554,24 @@ fn inline_with_link_destinations_and_ranges(
         if delimiter == "`" {
             spans.push(plain_span(format!("`{}`", &body[..close]), style));
         } else {
-            spans.extend(inline_with_link_destinations_and_ranges(
+            inline_with_link_destinations_and_ranges_into(
+                spans,
                 &body[..close],
                 style,
                 show_link_destinations,
                 offset + source.len() - body.len(),
                 destinations.as_deref_mut(),
                 labels,
-            ));
+            );
         }
         rest = &body[close + delimiter.len()..];
     }
     if !plain.is_empty() {
         spans.push(plain_span(plain, base));
     }
-    if spans.is_empty() {
+    if spans.len() == initial_len {
         spans.push(plain_span(String::new(), base));
     }
-    spans
 }
 
 #[cfg(test)]
@@ -2399,5 +2450,24 @@ mod tests {
         assert!(
             image_label_link_destinations("`[Image #1](https://example.com/a.png)`").is_empty()
         );
+    }
+
+    #[test]
+    fn lazy_underscore_and_link_only_delimiters_match_inline_contract() {
+        let spans = inline_spans(
+            "Note: `foo_bar` and snake_case_ident plus _italic_ and _unclosed [doc](https://example.com/a)",
+            Style::default(),
+        );
+        let text: String = spans.iter().map(|s| s.span.content.as_ref()).collect();
+        assert_eq!(
+            text,
+            "Note: `foo_bar` and snake_case_ident plus italic and _unclosed doc"
+        );
+        assert!(spans.iter().any(|s| {
+            s.span.content == "italic" && s.span.style.add_modifier.contains(Modifier::ITALIC)
+        }));
+        assert!(spans.iter().any(|s| {
+            s.span.content == "doc" && s.url.as_deref() == Some("https://example.com/a")
+        }));
     }
 }
