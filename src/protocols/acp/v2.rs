@@ -2773,7 +2773,7 @@ fn insert_prompts<S: ModelSession>(
 ) -> Result<Vec<(PendingPrompt, wire::MessageId)>, AcpRuntimeError> {
     // Record the settled worker in the same commit as the steer. Only the
     // trailing user input can drive the next request.
-    let mut input = Vec::from_iter(outcome);
+    let mut input = Vec::from_iter(outcome.map(crate::compaction::pursuit::reopen_for_steer));
     let mut inserted = Vec::with_capacity(batch.len());
     for mut prompt in batch {
         let mut items = prompt.take_items();

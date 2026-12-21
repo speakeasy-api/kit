@@ -1945,13 +1945,7 @@ pub(super) fn project_tool_output_images(
         if visited > MAX_NODES {
             return Err(tool_image_traversal_error());
         }
-        if !needs_projection
-            && item.kind == agentkit_core::ItemKind::Notification
-            && matches!(item.parts.first(), Some(Part::Text(text)) if text.text.starts_with("Background tool results: "))
-            && item.parts.iter().any(
-                |part| matches!(part, Part::Structured(value) if is_detached_result(&value.value)),
-            )
-        {
+        if !needs_projection && is_detached_notification(item) {
             needs_projection = true;
         }
         // Store only one iterator per nesting level, never a transcript-wide
@@ -2039,6 +2033,15 @@ pub(super) fn project_tool_output_images(
     }
     request.transcript = transcript;
     Ok(request)
+}
+
+pub(crate) fn is_detached_notification(item: &agentkit_core::Item) -> bool {
+    item.kind == agentkit_core::ItemKind::Notification
+        && matches!(item.parts.first(), Some(Part::Text(text)) if text.text.starts_with("Background tool results: "))
+        && item
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::Structured(value) if is_detached_result(&value.value)))
 }
 
 // maybe_convert_detached adds no dedicated metadata marker. Match its exact

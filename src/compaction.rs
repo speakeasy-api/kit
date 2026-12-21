@@ -2920,6 +2920,7 @@ impl CompactionStrategy for SummarizeForContinuation {
         let retained_directive = latest_user
             .filter(|index| recovery_attempt(&request.reason) > 0 && *index < split)
             .map(|index| conversation[index].clone());
+        pursuit::mark_split_start(&mut conversation, split);
         let (head, recent) = conversation.split_at(split);
 
         if head.is_empty() {
@@ -3022,7 +3023,10 @@ impl CompactionStrategy for SummarizeForContinuation {
                 .enumerate()
                 .filter_map(|(i, item)| (Some(i) != retained).then_some(item)),
         );
-        let unfinished = pursuit::unfinished_worker(&summarized);
+        let mut worker_metadata = MetadataMap::new();
+        if let Some(worker) = pursuit::worker(&summarized) {
+            worker.pin(&mut worker_metadata);
+        }
         let reply = pursuit::latest_reply(&summarized);
         let attachments = pursuit::latest_attachments(&summarized);
         let work_history =
@@ -3036,7 +3040,7 @@ impl CompactionStrategy for SummarizeForContinuation {
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
             pursuit::pin(item, direction);
-            pursuit::pin_unfinished_worker(item, unfinished);
+            item.metadata.extend(worker_metadata);
             pursuit::pin_reply(item, reply);
             pursuit::pin_attachments(item, attachments);
             work_history.save(item);
@@ -4962,6 +4966,14 @@ mod tests {
                 .unwrap()
                 .transcript;
             assert_eq!(pursuit::unfinished_worker(&transcript), unfinished);
+            let mut projected = transcript.clone();
+            pursuit::project(&mut projected);
+            assert_eq!(
+                projected.iter().any(
+                    |item| item_text(item).is_some_and(|text| text.ends_with("Measure labels"))
+                ),
+                unfinished
+            );
         }
     }
 

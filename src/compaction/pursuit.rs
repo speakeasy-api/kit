@@ -18,6 +18,8 @@ const DIRECTION_BYTES: usize = 64 * 1024;
 const DIRECTION: &str = "kit.persistent.direction";
 const ASSIGNMENT: &str = "kit.persistent.assignment";
 const WORKER_START: &str = "kit.persistent.worker_start";
+const REOPEN: &str = "kit.persistent.reopen";
+const CHECKPOINT: &str = "kit.persistent.worker_assignment";
 const UNFINISHED_WORKER: &str = "kit.persistent.unfinished_worker";
 const PRIOR_REPLY: &str = "kit.persistent.prior_reply";
 const DECISION: &str = "kit.persistent.decision";
@@ -267,44 +269,73 @@ fn worker_start(history: &[Item], index: usize) -> bool {
         .is_some_and(|expected| expected.parts == item.parts)
 }
 
-/// A new driver has no in-memory Assignment after a restart. Only a committed
-/// worker can be resumed; a discovery proposal or yield is not a worker reply.
-pub(super) fn unfinished_worker(history: &[Item]) -> bool {
-    let mut saw_reply = false;
-    for (index, item) in history.iter().enumerate().rev() {
-        if worker_start(history, index) {
-            return true;
-        }
-        if is_compaction_summary(item) {
-            return item
-                .metadata
-                .get(UNFINISHED_WORKER)
-                .and_then(|v| v.as_bool())
-                == Some(true);
-        }
-        if item.metadata.contains_key(DECISION) || crate::modes::pending_handoff(item).is_some() {
-            return false;
-        }
-        if item.kind == ItemKind::Assistant && !saw_reply {
-            if item.finish_reason == Some(FinishReason::Completed)
-                && !crate::transcript::is_interrupted_assistant(item)
-            {
-                return false;
-            }
-            // An earlier assistant response may have completed before a
-            // detached result restarted this worker.
-            saw_reply = true;
-        }
-    }
-    false
+/// ACP commits the settled outcome together with a correction. Reopening
+/// keeps the same inference context, unlike a new worker start.
+pub(crate) fn reopen_for_steer(mut outcome: Item) -> Item {
+    outcome.metadata.insert(REOPEN.into(), true.into());
+    outcome
 }
 
-pub(super) fn pin_unfinished_worker(summary: &mut Item, unfinished: bool) {
-    if unfinished {
-        summary
+/// A legacy proposal may fall on the opposite side of the summary cut.
+pub(super) fn mark_split_start(items: &mut [Item], split: usize) {
+    if split > 0 && split < items.len() && worker_start(items, split) {
+        items[split]
             .metadata
-            .insert(UNFINISHED_WORKER.into(), true.into());
+            .insert(WORKER_START.into(), true.into());
     }
+}
+
+pub(super) struct Worker<'a> {
+    instruction: &'a str,
+    open: bool,
+}
+
+impl Worker<'_> {
+    pub(super) fn pin(&self, metadata: &mut agentkit_core::MetadataMap) {
+        metadata.insert(CHECKPOINT.into(), self.instruction.into());
+        metadata.insert(UNFINISHED_WORKER.into(), self.open.into());
+    }
+}
+
+/// Only an explicit continuation reopens a completed worker. In particular,
+/// cancelling a subsequent discovery can append an interrupted assistant item.
+pub(super) fn worker(history: &[Item]) -> Option<Worker<'_>> {
+    let mut open = None;
+    for (index, item) in history.iter().enumerate().rev() {
+        if worker_start(history, index) {
+            return Some(Worker {
+                instruction: super::item_text(item)?,
+                open: open.unwrap_or(true),
+            });
+        }
+        if is_compaction_summary(item) {
+            return Some(Worker {
+                instruction: item.metadata.get(CHECKPOINT)?.as_str()?,
+                open: open.unwrap_or(item.metadata.get(UNFINISHED_WORKER)?.as_bool()?),
+            });
+        }
+        if item.metadata.contains_key(DECISION) {
+            return None;
+        }
+        if crate::modes::pending_handoff(item).is_some() {
+            if item.metadata.get(REOPEN).and_then(|v| v.as_bool()) != Some(true) {
+                return None;
+            }
+            open.get_or_insert(true);
+        } else if crate::provider::is_detached_notification(item) {
+            open.get_or_insert(true);
+        } else if item.kind == ItemKind::Assistant
+            && item.finish_reason == Some(FinishReason::Completed)
+            && !crate::transcript::is_interrupted_assistant(item)
+        {
+            open.get_or_insert(false);
+        }
+    }
+    None
+}
+
+pub(super) fn unfinished_worker(history: &[Item]) -> bool {
+    worker(history).is_some_and(|worker| worker.open)
 }
 
 /// Project only the inference copy. Keep every part of the current worker's
@@ -319,6 +350,11 @@ pub(crate) fn project(transcript: &mut Vec<Item>) {
         let mut fresh = worker_context(&transcript[..index]);
         fresh.extend(transcript.drain(index..));
         *transcript = fresh;
+    } else if let Some(index) = transcript.iter().rposition(is_compaction_summary)
+        && let Some(worker) = worker(&transcript[index..]).filter(|worker| worker.open)
+    {
+        let instruction = Item::notification(worker.instruction);
+        transcript.insert(index + 1, instruction);
     }
     transcript.retain(|item| !item.metadata.contains_key(DECISION));
 }
@@ -455,6 +491,61 @@ mod tests {
     use crate::compaction::COMPACTION_SUMMARY_METADATA_KEY;
 
     #[test]
+    fn completed_worker_requires_an_explicit_reopen() {
+        let mut start = Item::notification("Measure the clipped labels");
+        start.metadata.insert(WORKER_START.into(), true.into());
+        let mut reply = Item::text(ItemKind::Assistant, "Measured");
+        reply.finish_reason = Some(FinishReason::Completed);
+        let completed = vec![start, reply.clone()];
+        let mut cancelled = completed.clone();
+        cancelled.push(Item::text(ItemKind::User, "New task"));
+        cancelled.push(Item::text(ItemKind::Assistant, "Interrupted"));
+        assert!(!unfinished_worker(&cancelled));
+
+        let mut steered = completed.clone();
+        let mut handoff = Item::notification("Measured");
+        handoff.metadata.insert(
+            "kit.persistent.reminder".into(),
+            serde_json::json!({"review":true}),
+        );
+        steered.push(reopen_for_steer(handoff));
+        steered.push(Item::text(ItemKind::User, "Use the compact viewport"));
+        let mut call = Item::text(ItemKind::Assistant, "Checking");
+        call.finish_reason = Some(FinishReason::ToolCall);
+        steered.push(call);
+        assert!(unfinished_worker(&steered));
+        steered.push(reply.clone());
+        assert!(!unfinished_worker(&steered));
+
+        let mut checkpoint = Item::text(ItemKind::User, "Summary");
+        checkpoint
+            .metadata
+            .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
+        worker(&completed)
+            .expect("worker")
+            .pin(&mut checkpoint.metadata);
+        for mut history in [completed, vec![checkpoint]] {
+            assert!(!unfinished_worker(&history));
+            history.push(Item::new(ItemKind::Notification, vec![
+                Part::text("Background tool results: 1 total, 0 failed, 0 with metadata."),
+                Part::structured(serde_json::json!({"call_id":"job","output":{"Text":"done"},"is_error":false,"metadata":{}})),
+            ]));
+            assert!(unfinished_worker(&history));
+            let mut projected = history.clone();
+            project(&mut projected);
+            assert_eq!(
+                projected
+                    .iter()
+                    .filter(|i| super::super::item_text(i) == Some("Measure the clipped labels"))
+                    .count(),
+                1
+            );
+            history.push(reply.clone());
+            assert!(!unfinished_worker(&history));
+        }
+    }
+
+    #[test]
     fn legacy_worker_requires_the_exact_committed_assignment() {
         let mut proposal = Item::text(ItemKind::Assistant, "Next: measure labels");
         proposal.metadata.insert(DECISION.into(), true.into());
@@ -467,6 +558,8 @@ mod tests {
         assert!(!unfinished_worker(&history));
         history[1] = start;
         assert!(unfinished_worker(&history));
+        mark_split_start(&mut history, 1);
+        assert!(unfinished_worker(&history[1..]));
         history[1]
             .metadata
             .insert(WORKER_START.into(), false.into());
