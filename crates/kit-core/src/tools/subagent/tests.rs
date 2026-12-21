@@ -2333,11 +2333,18 @@ async fn listing_omits_terminally_retired_subagents() {
 async fn listing_includes_named_starting_and_idle_subagents() {
     let root = tempfile::tempdir().unwrap();
     let fixture = format!("{}/fixtures/mock-acp.py", crate::REPO_ROOT);
+    let second_prompt_release = root.path().join("second-prompt-release");
     let harnesses = crate::acp_child::AcpHarnesses::new(std::collections::BTreeMap::from([(
         "generic".into(),
         crate::acp_child::AcpHarnessProfile {
             command: "python3".into(),
-            args: vec![fixture, "--no-fork".into(), "--prompt-delay=0".into()],
+            args: vec![
+                fixture,
+                "--no-fork".into(),
+                "--prompt-delay=0".into(),
+                fixture_path_arg("--prompt-release", &second_prompt_release),
+                "--prompt-release-text=second prompt".into(),
+            ],
             permissions: Default::default(),
         },
     )]))
@@ -2441,6 +2448,7 @@ async fn listing_includes_named_starting_and_idle_subagents() {
     })
     .await
     .expect("working continuation was not listable");
+    std::fs::write(&second_prompt_release, b"release").unwrap();
     let continued = continued.await.unwrap().unwrap();
     assert_eq!(continued.name.as_deref(), Some(allocated_name.as_str()));
     let listing = manager.list(&TurnCancellation::default()).await.unwrap();
