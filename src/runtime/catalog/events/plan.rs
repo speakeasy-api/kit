@@ -1,6 +1,6 @@
 //! Separate the event spellings we accept from the physical directories we watch.
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::{fs, io};
 
 use notify::RecursiveMode::{self, NonRecursive, Recursive};

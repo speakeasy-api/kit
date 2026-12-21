@@ -66,7 +66,22 @@ impl Backend {
                     signal.rebuild.store(true, Ordering::Release);
                     true
                 }
-                Ok(event) => filter.borrow().invalidates(&event),
+                Ok(event) => {
+                    let relevant = filter.borrow().invalidates(&event);
+                    // inotify can retire a watch on MOVED_FROM even when the
+                    // same directory returns before the debounce window ends.
+                    if relevant
+                        && cfg!(any(target_os = "linux", target_os = "android"))
+                        && matches!(
+                            event.kind,
+                            EventKind::Modify(notify::event::ModifyKind::Name(_))
+                                | EventKind::Remove(_)
+                        )
+                    {
+                        signal.rebuild.store(true, Ordering::Release);
+                    }
+                    relevant
+                }
                 Err(_) => {
                     signal.failed.store(true, Ordering::Release);
                     true

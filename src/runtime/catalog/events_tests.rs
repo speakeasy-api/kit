@@ -147,3 +147,27 @@ async fn retargeted_agents_root_observes_edits_in_new_location() {
     );
     wait_for_skill(&mut live, Some("Updated")).await;
 }
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn moved_out_and_back_restores_descendant_watches() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join(".agents/skills/event-skill");
+    fs::create_dir_all(&dir).unwrap();
+    let skill = dir.join("SKILL.md");
+    write_skill(&skill, "Original");
+    let runtime = Runtime::with_skill_poll_interval(
+        Runtime::new(root.path(), "test-model").unwrap(),
+        POLL_INTERVAL,
+    )
+    .unwrap();
+    let mut live = runtime.subscribe_catalog().await;
+    wait_for_skill(&mut live, Some("Original")).await;
+    let other = root.path().join("moved");
+    fs::rename(&dir, &other).unwrap();
+    write_skill(&other.join("SKILL.md"), "Moved");
+    fs::rename(&other, &dir).unwrap();
+    wait_for_skill(&mut live, Some("Moved")).await;
+    write_skill(&skill, "After return");
+    wait_for_skill(&mut live, Some("After return")).await;
+}
