@@ -14,6 +14,7 @@ use agentkit_loop::{
 };
 use async_trait::async_trait;
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     sync::Arc,
     time::Instant,
@@ -858,20 +859,20 @@ fn summary_part(part: Part) -> Part {
     }
 }
 
-enum PreparedSummaryPart {
-    Text(String),
+enum PreparedSummaryPart<'a> {
+    Text(Cow<'a, str>),
     TaggedText {
-        prefix: String,
-        text: String,
+        prefix: Cow<'static, str>,
+        text: &'a str,
     },
     Json {
-        prefix: String,
+        prefix: Cow<'static, str>,
         fallback_prefix: Option<String>,
         raw: String,
     },
     Composite {
         prefix: String,
-        children: Vec<PreparedSummaryPart>,
+        children: Vec<PreparedSummaryPart<'a>>,
     },
     Literal(String),
 }
@@ -902,48 +903,48 @@ fn custom_part_header(custom: &agentkit_core::CustomPart) -> String {
     }
 }
 
-fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
+fn prepare_summary_part<'a>(part: &'a Part) -> Option<PreparedSummaryPart<'a>> {
     match part {
         Part::Text(text) => {
-            (!text.text.is_empty()).then(|| PreparedSummaryPart::Text(text.text.clone()))
+            (!text.text.is_empty()).then(|| PreparedSummaryPart::Text(Cow::Borrowed(&text.text)))
         }
-        Part::Media(media) => Some(PreparedSummaryPart::Text(format!(
+        Part::Media(media) => Some(PreparedSummaryPart::Text(Cow::Owned(format!(
             "[{:?} attachment: {}; {}]",
             media.modality,
             media.mime_type,
             bounded_reference(&media.data)
-        ))),
-        Part::File(file) => Some(PreparedSummaryPart::Text(format!(
+        )))),
+        Part::File(file) => Some(PreparedSummaryPart::Text(Cow::Owned(format!(
             "[file attachment: name={}; mime_type={}; {}]",
             file.name.as_deref().unwrap_or("unknown"),
             file.mime_type.as_deref().unwrap_or("unknown"),
             bounded_reference(&file.data)
-        ))),
+        )))),
         Part::Structured(structured) => Some(PreparedSummaryPart::Json {
-            prefix: "[Structured] ".into(),
+            prefix: Cow::Borrowed("[Structured] "),
             fallback_prefix: None,
             raw: serde_json::to_string(&structured.value)
                 .unwrap_or_else(|_| "[unserializable structured part]".into()),
         }),
         Part::ToolCall(call) => {
             let name = quote_for_summary(&call.name);
-            let id = quote_for_summary(&call.id.to_string());
+            let id = quote_for_summary(&call.id.0);
             let raw = serde_json::to_string(&call.input)
                 .unwrap_or_else(|_| "[unserializable tool input]".into());
             Some(PreparedSummaryPart::Json {
-                prefix: format!("[ToolCall name={name} id={id}] "),
+                prefix: Cow::Owned(format!("[ToolCall name={name} id={id}] ")),
                 fallback_prefix: None,
                 raw,
             })
         }
         Part::ToolResult(result) => {
-            let id = quote_for_summary(&result.call_id.to_string());
+            let id = quote_for_summary(&result.call_id.0);
             let status = if result.is_error { " error=true" } else { "" };
             let prefix = format!("[ToolResult id={id}{status}] ");
             match &result.output {
                 ToolOutput::Text(text) => Some(PreparedSummaryPart::TaggedText {
-                    prefix,
-                    text: text.clone(),
+                    prefix: Cow::Owned(prefix),
+                    text: text.as_str(),
                 }),
                 ToolOutput::Parts(parts) => {
                     let children = parts
@@ -952,8 +953,8 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
                         .collect::<Vec<_>>();
                     if children.is_empty() {
                         Some(PreparedSummaryPart::TaggedText {
-                            prefix,
-                            text: String::new(),
+                            prefix: Cow::Owned(prefix),
+                            text: "",
                         })
                     } else {
                         Some(PreparedSummaryPart::Composite { prefix, children })
@@ -963,25 +964,25 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
                     let children = files
                         .iter()
                         .map(|file| {
-                            PreparedSummaryPart::Text(format!(
+                            PreparedSummaryPart::Text(Cow::Owned(format!(
                                 "[file attachment: name={}; mime_type={}; {}]",
                                 file.name.as_deref().unwrap_or("unknown"),
                                 file.mime_type.as_deref().unwrap_or("unknown"),
                                 bounded_reference(&file.data)
-                            ))
+                            )))
                         })
                         .collect::<Vec<_>>();
                     if children.is_empty() {
                         Some(PreparedSummaryPart::TaggedText {
-                            prefix,
-                            text: String::new(),
+                            prefix: Cow::Owned(prefix),
+                            text: "",
                         })
                     } else {
                         Some(PreparedSummaryPart::Composite { prefix, children })
                     }
                 }
                 other => Some(PreparedSummaryPart::Json {
-                    prefix,
+                    prefix: Cow::Owned(prefix),
                     fallback_prefix: None,
                     raw: serde_json::to_string(other)
                         .unwrap_or_else(|_| "[unserializable tool output]".into()),
@@ -993,8 +994,8 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
             .as_deref()
             .filter(|summary| !summary.is_empty())
             .map(|summary| PreparedSummaryPart::TaggedText {
-                prefix: "[Reasoning] ".into(),
-                text: summary.to_owned(),
+                prefix: Cow::Borrowed("[Reasoning] "),
+                text: summary,
             }),
         Part::Custom(custom) => {
             let kind = quote_for_summary(&custom.kind);
@@ -1005,7 +1006,7 @@ fn prepare_summary_part(part: &Part) -> Option<PreparedSummaryPart> {
                     .unwrap_or_else(|_| "[unserializable custom value]".into());
                 let fallback_prefix = (header != short_header).then(|| format!("{short_header} "));
                 Some(PreparedSummaryPart::Json {
-                    prefix: format!("{header} "),
+                    prefix: Cow::Owned(format!("{header} ")),
                     fallback_prefix,
                     raw,
                 })
@@ -1063,11 +1064,7 @@ fn truncate_head_tail_bytes(
     truncate_head_tail_bytes_checked(value, limit, marker, head_numerator, head_denominator).0
 }
 
-fn escape_xml_delimiters(value: String) -> String {
-    if !value.as_bytes().iter().any(|&b| b == b'<' || b == b'>') {
-        return value;
-    }
-    let mut out = String::with_capacity(value.len() + 10);
+fn push_xml_escaped(out: &mut String, value: &str) {
     let mut start = 0usize;
     for (index, &byte) in value.as_bytes().iter().enumerate() {
         let escaped = match byte {
@@ -1084,8 +1081,35 @@ fn escape_xml_delimiters(value: String) -> String {
     if start < value.len() {
         out.push_str(&value[start..]);
     }
+}
+
+fn escape_xml_delimiters(value: String) -> String {
+    if !value.as_bytes().iter().any(|&b| b == b'<' || b == b'>') {
+        return value;
+    }
+    let mut out = String::with_capacity(value.len() + 10);
+    push_xml_escaped(&mut out, &value);
     out
 }
+
+const SUMMARY_ESCAPE_EXTRA: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0usize;
+    while b < 0x20 {
+        table[b] = 5;
+        b += 1;
+    }
+    table[b'"' as usize] = 1;
+    table[b'\\' as usize] = 1;
+    table[0x08] = 1;
+    table[0x0c] = 1;
+    table[b'\n' as usize] = 1;
+    table[b'\r' as usize] = 1;
+    table[b'\t' as usize] = 1;
+    table[b'<' as usize] = 5;
+    table[b'>' as usize] = 5;
+    table
+};
 
 fn encoded_json_summary_char_len(ch: char) -> usize {
     match ch {
@@ -1097,18 +1121,22 @@ fn encoded_json_summary_char_len(ch: char) -> usize {
 }
 
 fn encoded_json_summary_len_bounded(value: &str, max_bytes: usize) -> Option<usize> {
-    let mut len = 0usize;
-    for &byte in value.as_bytes() {
-        len += match byte {
-            b'"' | b'\\' | 0x08 | 0x0c | b'\n' | b'\r' | b'\t' => 2,
-            b'<' | b'>' | 0x00..=0x1f => 6,
-            _ => 1,
-        };
-        if len > max_bytes {
+    if value.len() > max_bytes {
+        return None;
+    }
+    let mut extra = 0usize;
+    let max_extra = max_bytes - value.len();
+    for chunk in value.as_bytes().chunks(256) {
+        let mut chunk_extra = 0usize;
+        for &byte in chunk {
+            chunk_extra += usize::from(SUMMARY_ESCAPE_EXTRA[byte as usize]);
+        }
+        extra += chunk_extra;
+        if extra > max_extra {
             return None;
         }
     }
-    Some(len)
+    Some(value.len() + extra)
 }
 
 fn push_json_summary_escaped(out: &mut String, value: &str) {
@@ -1235,7 +1263,7 @@ fn quote_bounded_for_summary_checked(
 }
 
 fn render_prepared_part_for_summary_checked(
-    part: &PreparedSummaryPart,
+    part: &PreparedSummaryPart<'_>,
     max_body_bytes: Option<usize>,
     marker: &str,
     head_numerator: usize,
@@ -1288,9 +1316,9 @@ fn render_prepared_part_for_summary_checked(
                     (short, Some(limit.saturating_sub(short.len())))
                 }
                 (Some(limit), Some(_)) => {
-                    (prefix.as_str(), Some(limit.saturating_sub(prefix.len())))
+                    (prefix.as_ref(), Some(limit.saturating_sub(prefix.len())))
                 }
-                (limit, _) => (prefix.as_str(), limit),
+                (limit, _) => (prefix.as_ref(), limit),
             };
             let (body, has_source) = encode_json(raw, json_limit);
             (format!("{active_prefix}{body}"), has_source)
@@ -1386,7 +1414,7 @@ fn render_prepared_part_for_summary_checked(
 }
 
 fn render_prepared_part_for_summary(
-    part: &PreparedSummaryPart,
+    part: &PreparedSummaryPart<'_>,
     max_body_bytes: Option<usize>,
     marker: &str,
     head_numerator: usize,
@@ -1420,7 +1448,19 @@ fn render_part_for_summary(
     ))
 }
 
-fn prepared_part_min_bytes(part: &PreparedSummaryPart) -> usize {
+fn item_kind_prefix(kind: ItemKind) -> Cow<'static, str> {
+    match kind {
+        ItemKind::System => Cow::Borrowed("[System] "),
+        ItemKind::Developer => Cow::Borrowed("[Developer] "),
+        ItemKind::User => Cow::Borrowed("[User] "),
+        ItemKind::Assistant => Cow::Borrowed("[Assistant] "),
+        ItemKind::Tool => Cow::Borrowed("[Tool] "),
+        ItemKind::Context => Cow::Borrowed("[Context] "),
+        other => Cow::Owned(format!("[{other:?}] ")),
+    }
+}
+
+fn prepared_part_min_bytes(part: &PreparedSummaryPart<'_>) -> usize {
     match part {
         PreparedSummaryPart::Text(text) => text.len().saturating_add(2),
         PreparedSummaryPart::TaggedText { prefix, text } => {
@@ -1438,12 +1478,79 @@ fn prepared_part_min_bytes(part: &PreparedSummaryPart) -> usize {
     }
 }
 
+fn push_prepared_part_full_within(
+    out: &mut String,
+    part: &PreparedSummaryPart<'_>,
+    max_bytes: usize,
+) -> bool {
+    let push_quoted = |out: &mut String, text: &str| -> bool {
+        let Some(body_limit) = max_bytes.checked_sub(out.len().saturating_add(2)) else {
+            return false;
+        };
+        if encoded_json_summary_len_bounded(text, body_limit).is_none() {
+            return false;
+        }
+        out.push('"');
+        push_json_summary_escaped(out, text);
+        out.push('"');
+        true
+    };
+    match part {
+        PreparedSummaryPart::Text(text) => push_quoted(out, text),
+        PreparedSummaryPart::TaggedText { prefix, text } => {
+            if out.len().saturating_add(prefix.len()) > max_bytes {
+                return false;
+            }
+            out.push_str(prefix);
+            push_quoted(out, text)
+        }
+        PreparedSummaryPart::Json { prefix, raw, .. } => {
+            if out
+                .len()
+                .saturating_add(prefix.len())
+                .saturating_add(raw.len())
+                > max_bytes
+            {
+                return false;
+            }
+            out.push_str(prefix);
+            push_xml_escaped(out, raw);
+            out.len() <= max_bytes
+        }
+        PreparedSummaryPart::Composite { prefix, children } => {
+            if out.len().saturating_add(prefix.len()) > max_bytes {
+                return false;
+            }
+            out.push_str(prefix);
+            for (index, child) in children.iter().enumerate() {
+                if index > 0 {
+                    if out.len().saturating_add(3) > max_bytes {
+                        return false;
+                    }
+                    out.push_str(" | ");
+                }
+                if !push_prepared_part_full_within(out, child, max_bytes) {
+                    return false;
+                }
+            }
+            true
+        }
+        PreparedSummaryPart::Literal(literal) => {
+            if out.len().saturating_add(literal.len()) > max_bytes {
+                return false;
+            }
+            out.push_str(literal);
+            true
+        }
+    }
+}
+
 fn try_render_full_within_budget(
     kind: ItemKind,
-    prepared_parts: &[PreparedSummaryPart],
+    prepared_parts: &[PreparedSummaryPart<'_>],
     max_bytes: usize,
 ) -> Option<String> {
-    let prefix = format!("[{kind:?}] ");
+    let prefix = item_kind_prefix(kind);
     let sep_bytes = prepared_parts.len().saturating_sub(1).saturating_mul(3);
     let min_bytes = prepared_parts.iter().map(prepared_part_min_bytes).fold(
         prefix.len().saturating_add(sep_bytes),
@@ -1456,20 +1563,20 @@ fn try_render_full_within_budget(
     out.push_str(&prefix);
     for (index, part) in prepared_parts.iter().enumerate() {
         if index > 0 {
+            if out.len().saturating_add(3) > max_bytes {
+                return None;
+            }
             out.push_str(" | ");
         }
-        let remaining = max_bytes.checked_sub(out.len())?;
-        let rendered = render_prepared_part_for_summary(part, None, "", 1, 2);
-        if rendered.len() > remaining {
+        if !push_prepared_part_full_within(&mut out, part, max_bytes) {
             return None;
         }
-        out.push_str(&rendered);
     }
     Some(out)
 }
 
 fn sample_prepared_part_raw(
-    part: &PreparedSummaryPart,
+    part: &PreparedSummaryPart<'_>,
     limit: usize,
     marker: &str,
     head_numerator: usize,
@@ -1500,7 +1607,7 @@ fn sample_prepared_part_raw(
             let min_body = raw.len().min(marker.len().saturating_add(24));
             let active_prefix = match fallback_prefix.as_deref() {
                 Some(short) if prefix.len().saturating_add(min_body) > limit => short,
-                _ => prefix.as_str(),
+                _ => prefix.as_ref(),
             };
             let body_limit = limit.saturating_sub(active_prefix.len());
             format!(
@@ -1634,7 +1741,7 @@ fn quote_source_balanced_for_summary(
 
 fn render_bounded_fallback(
     kind: ItemKind,
-    prepared_parts: &[PreparedSummaryPart],
+    prepared_parts: &[PreparedSummaryPart<'_>],
     max_bytes: usize,
     marker: &str,
     head_numerator: usize,
@@ -1675,7 +1782,7 @@ fn render_bounded_fallback(
     } else {
         format!("{head_sample}{marker}{tail_sample}")
     };
-    let prefix = format!("[{kind:?}] ");
+    let prefix = item_kind_prefix(kind);
     if let Some(body_budget) = max_bytes.checked_sub(prefix.len())
         && body_budget >= 2
     {
@@ -1706,9 +1813,11 @@ fn render_item_within_budget(
     if let Some(full) = try_render_full_within_budget(item.kind, &prepared_parts, max_bytes) {
         return Ok(full);
     }
-    let prefix_len = format!("[{:?}] ", item.kind).len();
+    let kind_prefix = item_kind_prefix(item.kind);
+    let prefix_len = kind_prefix.len();
     let render_with = |per_part: usize| -> (String, bool) {
-        let mut out = format!("[{:?}] ", item.kind);
+        let mut out = String::with_capacity(max_bytes.min(4 * 1024));
+        out.push_str(&kind_prefix);
         let mut first_has_source = false;
         let mut last_has_source = false;
         let mut any_source = false;
@@ -1743,7 +1852,15 @@ fn render_item_within_budget(
         (out, preserves_source)
     };
     if prepared_parts.len() == 1 {
-        let single_budget = max_bytes.saturating_sub(prefix_len);
+        let single_budget = match &prepared_parts[0] {
+            PreparedSummaryPart::TaggedText { prefix, .. }
+            | PreparedSummaryPart::Json {
+                prefix,
+                fallback_prefix: None,
+                ..
+            } => max_bytes.saturating_sub(prefix_len.saturating_add(prefix.len())),
+            _ => max_bytes.saturating_sub(prefix_len),
+        };
         let (candidate, preserves_source) = render_with(single_budget);
         if candidate.len() <= max_bytes
             && preserves_source
@@ -6083,5 +6200,32 @@ mod tests {
         assert_eq!(parts_text.len(), HISTORICAL_TOOL_OUTPUT_MAX_BYTES);
         assert!(parts_text.starts_with("{\"Parts\":["));
         assert!(parts_text.ends_with(TRUNCATED_MARKER));
+    }
+
+    #[test]
+    fn summary_lut_and_single_part_fast_path_match_reference_budgets() {
+        for byte in 0u8..=0x7f {
+            let bytes = [byte];
+            let s = std::str::from_utf8(&bytes).unwrap();
+            let quoted = quote_for_summary(s);
+            let body_len = quoted.len() - 2;
+            assert_eq!(
+                encoded_json_summary_len_bounded(s, body_len),
+                Some(body_len)
+            );
+            assert_eq!(encoded_json_summary_len_bounded(s, body_len - 1), None);
+        }
+        let oversized_tool = Item::new(
+            ItemKind::Tool,
+            vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
+                agentkit_core::ToolCallId::new("call_fast"),
+                ToolOutput::text("line <tag> \"q\"\n".repeat(1_200)),
+            ))],
+        );
+        let rendered = render_summary_item(&oversized_tool).unwrap();
+        assert!(rendered.len() <= SUMMARY_ITEM_MAX_BYTES);
+        assert!(rendered.starts_with("[Tool] [ToolResult id=\"call_fast\"] \""));
+        assert!(rendered.contains("item truncated for compaction budget"));
+        assert!(!rendered.contains('<') && !rendered.contains('>'));
     }
 }

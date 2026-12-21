@@ -3735,7 +3735,7 @@ fn agent_lines(
         theme::text(),
     ));
     let used = spans_width(&first) + spans_width(&right);
-    first.push(Span::raw(" ".repeat(width.saturating_sub(used))));
+    first.push(Span::raw(spaces(width.saturating_sub(used))));
     first.extend(right);
     let first = Line::from(first);
 
@@ -3746,20 +3746,18 @@ fn agent_lines(
     let second_prefix = truncate_to_width(&second_prefix, width);
     let prefix_width = UnicodeWidthStr::width(second_prefix.as_str());
     let idle = matches!(row.status, SubagentStatus::Idle) && !failed;
-    let excerpt = if idle {
-        "idle · resumable".to_owned()
+    let excerpt_room = width.saturating_sub(prefix_width);
+    let excerpt: std::borrow::Cow<'static, str> = if idle {
+        std::borrow::Cow::Owned(truncate_to_width("idle · resumable", excerpt_room))
     } else if failed {
-        "failed".to_owned()
+        std::borrow::Cow::Owned(truncate_to_width("failed", excerpt_room))
     } else {
-        row.excerpt()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
+        std::borrow::Cow::Owned(collapse_whitespace_truncated(row.excerpt(), excerpt_room))
     };
     let second = Line::from(vec![
         Span::styled(second_prefix.clone(), theme::faint()),
         Span::styled(
-            truncate_to_width(&excerpt, width.saturating_sub(prefix_width)),
+            excerpt,
             if failed {
                 Style::default().fg(theme::error_color())
             } else {
@@ -3787,22 +3785,57 @@ fn agent_lines(
     [first, second, Line::from(third)]
 }
 
+/// Collapses runs of whitespace to single spaces while stopping once the
+/// display width exceeds `max_width` so long excerpts do not allocate a full
+/// normalized copy before truncation.
+fn collapse_whitespace_truncated(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    // Keep one extra character beyond `max_width` so `truncate_to_width` knows
+    // whether to append an ellipsis.
+    let mut collapsed = String::with_capacity(max_width.saturating_add(4));
+    let mut width = 0usize;
+    let mut first = true;
+    for word in text.split_whitespace() {
+        if !first {
+            collapsed.push(' ');
+            width += 1;
+            if width > max_width {
+                break;
+            }
+        }
+        first = false;
+        for grapheme in UnicodeSegmentation::graphemes(word, true) {
+            collapsed.push_str(grapheme);
+            width += UnicodeWidthStr::width(grapheme);
+            if width > max_width {
+                return truncate_to_width(&collapsed, max_width);
+            }
+        }
+    }
+    truncate_to_width(&collapsed, max_width)
+}
+
 /// Six-cell context gauge for an agent row, followed by a space.
-fn agent_gauge(used: u64, size: u64) -> Vec<Span<'static>> {
-    const CELLS: u64 = 6;
+fn agent_gauge(used: u64, size: u64) -> [Span<'static>; 3] {
+    const CELLS: usize = 6;
+    const FILLED: &str = "▰▰▰▰▰▰";
+    const EMPTY: &str = "▱▱▱▱▱▱";
+    const GLYPH_BYTES: usize = "▰".len();
     let filled = used
-        .saturating_mul(CELLS)
+        .saturating_mul(CELLS as u64)
         .checked_div(size)
         .unwrap_or(0)
-        .min(CELLS);
+        .min(CELLS as u64) as usize;
     let fill = Style::default().fg(if used.saturating_mul(10) >= size.saturating_mul(8) {
         theme::warn_color()
     } else {
         theme::running_color()
     });
-    vec![
-        Span::styled("▰".repeat(filled as usize), fill),
-        Span::styled("▱".repeat((CELLS - filled) as usize), theme::faint()),
+    [
+        Span::styled(&FILLED[..filled * GLYPH_BYTES], fill),
+        Span::styled(&EMPTY[..(CELLS - filled) * GLYPH_BYTES], theme::faint()),
         Span::raw(" "),
     ]
 }
@@ -3827,27 +3860,36 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
     app.set_agents_viewport(area, visible_rows);
     let now = crate::events::now_millis();
     let show_vendor = !app.agents_all_kit();
-    let lines = app
-        .agent_tree_rows()
-        .into_iter()
-        .skip(app.agents_scroll())
-        .take(visible_rows)
-        .flat_map(|row| {
-            let mut lines = agent_lines(&row, show_vendor, app.tick, now, inner.width as usize);
-            if app.agents_selected.as_deref() == Some(row.row.id.as_str()) {
-                for line in &mut lines {
-                    *line = std::mem::take(line)
-                        .style(Style::default().add_modifier(Modifier::REVERSED));
+    let selected = app.agents_selected.as_deref();
+    let mut y = inner.y;
+    let max_y = inner.y.saturating_add(row_area_height);
+    if inner.width > 0 {
+        let buf = frame.buffer_mut();
+        for row in app
+            .agent_tree_rows()
+            .into_iter()
+            .skip(app.agents_scroll())
+            .take(visible_rows)
+        {
+            let lines = agent_lines(&row, show_vendor, app.tick, now, inner.width as usize);
+            let is_selected = selected == Some(row.row.id.as_str());
+            let row_style = if is_selected {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            for line in lines {
+                if y >= max_y {
+                    break;
                 }
+                if is_selected {
+                    buf.set_style(Rect::new(inner.x, y, inner.width, 1), row_style);
+                }
+                draw_line_truncated(buf, inner.x, y, row_style, &line.spans, inner.width);
+                y += 1;
             }
-            lines
-        })
-        .collect::<Vec<_>>();
-    let rows_area = Rect {
-        height: row_area_height,
-        ..inner
-    };
-    frame.render_widget(Paragraph::new(lines), rows_area);
+        }
+    }
 
     if inner.height > 0 {
         let counts = app.agent_counts();
@@ -3875,17 +3917,22 @@ fn draw_agents(frame: &mut Frame<'_>, app: &mut App, area: Rect) {
             height: 1,
             ..inner
         };
-        frame.render_widget(
-            Paragraph::new(spread(
-                vec![Span::styled(parts.join(" · "), theme::faint())],
-                if costs.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Span::styled(costs.join(" + "), theme::dim())]
-                },
-                inner.width as usize,
-            )),
-            footer,
+        let footer_line = spread(
+            vec![Span::styled(parts.join(" · "), theme::faint())],
+            if costs.is_empty() {
+                Vec::new()
+            } else {
+                vec![Span::styled(costs.join(" + "), theme::dim())]
+            },
+            inner.width as usize,
+        );
+        draw_line_truncated(
+            frame.buffer_mut(),
+            footer.x,
+            footer.y,
+            footer_line.style,
+            &footer_line.spans,
+            footer.width,
         );
     }
 }
@@ -3898,25 +3945,37 @@ fn draw_logs(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let height = inner.height as usize;
-    let tail: Vec<Line<'_>> = app
-        .logs
-        .iter()
-        .rev()
-        .take(height)
-        .rev()
-        .map(|line| Line::from(Span::styled(line.as_str(), theme::faint())))
-        .collect();
-    // The newest line sits on the bottom row, so the pane reads like a tail.
-    let mut lines = vec![Line::default(); height.saturating_sub(tail.len())];
-    lines.extend(tail);
-    if app.logs.is_empty() {
-        lines.pop();
-        lines.push(Line::from(Span::styled(
-            "no diagnostics yet",
-            theme::faint(),
-        )));
+    if height == 0 || inner.width == 0 {
+        return;
     }
-    frame.render_widget(Paragraph::new(lines), inner);
+    let buf = frame.buffer_mut();
+    let style = theme::faint();
+    if app.logs.is_empty() {
+        let span = [Span::styled("no diagnostics yet", style)];
+        draw_line_truncated(
+            buf,
+            inner.x,
+            inner.y + inner.height - 1,
+            Style::default(),
+            &span,
+            inner.width,
+        );
+        return;
+    }
+    let count = app.logs.len().min(height);
+    let start_idx = app.logs.len() - count;
+    let start_y = inner.y + (height - count) as u16;
+    for (offset, line) in app.logs[start_idx..].iter().enumerate() {
+        let span = [Span::styled(line.as_str(), style)];
+        draw_line_truncated(
+            buf,
+            inner.x,
+            start_y + offset as u16,
+            Style::default(),
+            &span,
+            inner.width,
+        );
+    }
 }
 
 /// Whether the dock shows an agents summary: the panel is hidden by width.
@@ -9763,6 +9822,39 @@ mod tests {
             let x = (app.transcript_left + hit.start) as u16;
             let y = (app.transcript_top + row_offset) as u16;
             assert_eq!(buffer[(x, y)].symbol(), "1");
+        }
+
+        #[test]
+        fn agent_gauge_and_collapse_whitespace_truncated_match_reference() {
+            for filled in 0..=6u64 {
+                let spans = super::super::agent_gauge(filled, 6);
+                let text: String = spans.iter().map(|s| s.content.as_ref()).collect();
+                assert_eq!(
+                    text,
+                    format!(
+                        "{}{} ",
+                        "▰".repeat(filled as usize),
+                        "▱".repeat((6 - filled) as usize)
+                    )
+                );
+            }
+            for sample in [
+                "",
+                "   ",
+                "single",
+                "  alpha   beta\t\ngamma   ",
+                "abcde   f",
+                "ab\u{0301}  界  🚀 tail",
+            ] {
+                let normalized = sample.split_whitespace().collect::<Vec<_>>().join(" ");
+                for width in 1..=16 {
+                    assert_eq!(
+                        super::super::collapse_whitespace_truncated(sample, width),
+                        truncate_to_width(&normalized, width),
+                        "sample={sample:?} width={width}"
+                    );
+                }
+            }
         }
     }
 }
