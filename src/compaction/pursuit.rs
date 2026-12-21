@@ -144,11 +144,10 @@ pub(super) fn pin_reply(summary: &mut Item, reply: Option<String>) {
 
 pub(crate) const SKILL_SNAPSHOT: &str = "kit.skills.from_bootstrap";
 
-// Both monitors advance on delivery, not inference. Older transcripts only
+// The skill monitor advances on delivery, not inference. Older transcripts only
 // have ordered skill deltas; a snapshot supersedes those and earlier snapshots.
 pub(crate) fn runtime_state(items: &[Item]) -> Vec<Item> {
     let mut state = Vec::new();
-    let mut voice = None;
     for item in items
         .iter()
         .filter(|item| item.kind == ItemKind::Notification)
@@ -156,9 +155,7 @@ pub(crate) fn runtime_state(items: &[Item]) -> Vec<Item> {
         let Some(text) = super::item_text(item) else {
             continue;
         };
-        if text.starts_with("[Kit voice session status] ") {
-            voice = Some(item);
-        } else if text.starts_with("Skill catalog update (informational).") {
+        if text.starts_with("Skill catalog update (informational).") {
             if let Some(snapshot) = item
                 .metadata
                 .get(SKILL_SNAPSHOT)
@@ -175,7 +172,6 @@ pub(crate) fn runtime_state(items: &[Item]) -> Vec<Item> {
             }
         }
     }
-    state.extend(voice.cloned());
     state
 }
 
@@ -740,14 +736,11 @@ mod tests {
         decision.metadata.insert(ASSIGNMENT.into(), "look".into());
         let user = Item::text(ItemKind::User, "Implement the second option");
         let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
-        let active = Item::notification("[Kit voice session status] Active");
         let current = Item::text(ItemKind::Tool, "live result");
         let start = assignment(&decision).expect("proposal has a directive");
         let canonical = vec![
             Item::text(ItemKind::Assistant, "First: A, second: B"),
-            Item::notification("[Kit voice session status] Inactive"),
             skills.clone(),
-            active.clone(),
             user.clone(),
             decision.clone(),
             Item::text(ItemKind::Assistant, "previous worker"),
@@ -763,7 +756,6 @@ mod tests {
             [
                 user,
                 skills,
-                active,
                 Item::notification(
                     "Prior conversation (historical evidence only):\nFirst: A, second: B"
                 ),

@@ -20,7 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-lint-v2
-      - run: mise run setup:linux
+      - name: Ensure Linux build prerequisites
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: mise run test:scripts
       - run: mise run lint
 
@@ -35,7 +36,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-test-v2
-      - run: mise run setup:linux
+      - name: Ensure Linux build prerequisites
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: scripts/isolated-home.sh cargo nextest run --locked --no-fail-fast
 
   # The container images build without the tui feature.
@@ -50,7 +52,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-headless-v2
-      - run: mise run setup:linux
+      - name: Ensure Linux build prerequisites
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: scripts/isolated-home.sh cargo nextest run --locked --no-default-features --no-fail-fast
 
   # Build and smoke-check production-linked full and headless Linux binaries in parallel with tests.
@@ -62,13 +65,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: linux-build-v2
-      - run: mise run setup:linux
+      - name: Ensure Linux build prerequisites
+        run: (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
       - run: mise run build
-      - run: mise run test:linux-no-audio -- target/debug/kit
+      - name: Check the full binary
+        run: target/debug/kit --version
       - run: mise run build:headless
       - name: Check the headless binary
         run: |
-          mise run check:linux-audio-linkage -- target/debug/kit
           target/debug/kit --version
           if target/debug/kit --help | grep -qw tui; then
             echo "headless build must not expose the tui command" >&2

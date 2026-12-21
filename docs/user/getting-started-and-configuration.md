@@ -20,19 +20,11 @@ A version can be pinned with `github:speakeasy-api/kit@VERSION`, where `VERSION`
 
 ### Linux runtime libraries
 
-Linux builds load ALSA/PulseAudio libraries only when voice is started. Ordinary
-Kit commands and the TUI do not require audio libraries or devices. The GNU
-binary needs the standard C/C++ runtime libraries (`libstdc++6` on Debian/Ubuntu).
+The GNU binary needs the standard C/C++ runtime libraries (`libstdc++6` on
+Debian/Ubuntu).
 
-For voice, install `libpulse0` for PulseAudio (including PipeWire's PulseAudio
-compatibility service), or `libasound2` on Debian 12 / `libasound2t64` on Ubuntu
-24.04 for ALSA. A working audio service/device and microphone and speaker access
-are also required. If audio libraries or usable devices are missing, `/voice on`
-fails locally before creating a subscription call. See [Native voice](native-voice.md)
-for setup and controls; using the packaged binary does not require build tools.
-
-Use the packaged binary when you need the terminal client or voice. The container
-images are headless: they omit the terminal client, voice, and audio libraries.
+Use the packaged binary when you need the terminal client. The container
+images are headless and omit the terminal client.
 Debian flavors include `libstdc++6`; Alpine includes `libstdc++`. The Alpine container is a separate
 dynamically linked musl build, not a fully static binary for arbitrary
 distributions or `scratch`. The release workflow publishes x86-64 and arm64 GNU Linux
@@ -369,9 +361,6 @@ mcp_config = "/path/to/mcp.json"
 credential_store = "file" # "memory", "keychain", or "file"
 credential_dir = "/path/to/private/credentials"
 
-[experimental]
-voice = false # opt in to native TUI voice with true
-
 [acp.review]
 command = "review-agent"
 args = ["acp"]
@@ -401,8 +390,6 @@ url = "https://plugins.example.com/repository.git"
 rev = "main"
 subdir = "agent-plugins/example"
 ```
-
-`experimental.voice` enables experimental native voice in the TUI. It defaults to `false` when the table or key is absent and accepts only TOML booleans (`true` or `false`), not strings or numbers. Enable it with `kit config set experimental.voice true`; disable it with `kit config set experimental.voice false` or remove it with `kit config unset experimental.voice`. The TUI snapshots this setting at startup; restart the TUI after changing it. Enabling the setting only makes the controls available: it does not connect a paid session or start microphone capture. Use `/voice on` explicitly to connect or resume capture, `/voice mute` to pause capture, and `/voice off` to end the call. When disabled, voice completion/help is hidden and local `/voice` commands are rejected. See [Native Voice](native-voice.md) for requirements and usage.
 
 `root`, `provider`, `model`, and credential settings apply to all four runtime commands. Subagent model aliases and explicit-override allowlists are scoped by fully qualified harness under `[subagent.harnesses."acp.name"]`. Omitting `allow_model_overrides` permits all explicit model selections accepted by that harness; an empty list disables explicit model overrides. This policy does not restrict the harness's inherited or default model.
 
@@ -539,7 +526,7 @@ Kit retains up to 256 skill entries and 256 KiB of metadata per server. MCP skil
 
 ### Invoke a skill with a slash command
 
-In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/voice`, `/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
+In the TUI or an ACP client, enter `/name` to load a skill by name. Append optional task details, for example `/release-notes focus on user-facing fixes`. Kit loads the latest skill instructions when you invoke the command. Skill commands that collide with `/compact` or Kit’s local commands (`/new`, `/clear`, `/resume`, `/sessions`, `/close`, `/model`, `/effort`, `/ultra`, `/persistent`, `/agents`, `/login`, and `/usage`) are hidden; use the `skill` tool to load those skills instead. Unknown or removed skill commands are sent as ordinary prompts; Kit does not reuse their old instructions.
 
 Kit watches local skills, path plugins, and MCP configuration while a session is open. Sessions sharing a runtime share the watches. Kit groups rapid edits, then updates the catalog in the background. Ordinary prompts use the latest published catalog. Slash commands check the source before expansion.
 

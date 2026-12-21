@@ -1525,9 +1525,6 @@ const CONFIG_MIGRATIONS: &[ConfigMigration] = &[
         apply: migrate_credentials_to_shared_store,
     },
     ConfigMigration {
-        apply: migrate_experimental_voice,
-    },
-    ConfigMigration {
         apply: migrate_compaction_policy,
     },
     ConfigMigration {
@@ -1579,18 +1576,6 @@ fn migrate_compaction_policy(config: &mut toml::Table) {
     config
         .entry("compaction")
         .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-}
-
-fn migrate_experimental_voice(config: &mut toml::Table) {
-    let experimental = config
-        .entry("experimental")
-        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
-    // Leave malformed shapes intact for strict typed deserialization.
-    if let Some(experimental) = experimental.as_table_mut() {
-        experimental
-            .entry("voice")
-            .or_insert(toml::Value::Boolean(false));
-    }
 }
 
 fn migrate_credentials_to_shared_store(config: &mut toml::Table) {
@@ -1681,9 +1666,6 @@ where
 struct ExperimentalConfig {
     #[serde(default)]
     eval: bool,
-    #[cfg(feature = "tui")]
-    #[serde(default)]
-    voice: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -3031,7 +3013,6 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let a2a = config.a2a(a2a);
             let credential_storage = mcp.credentials.storage(&config)?;
             let (_, explicit_mcp) = mcp.config_paths(&config)?;
-            let voice_enabled = config.experimental.voice;
             let prepared = stop
                 .until(async {
                     let config_path = config.config_path.clone();
@@ -3061,7 +3042,6 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 openrouter_api_key.as_ref().map(|(key, _)| key),
                 initial_session,
                 force,
-                voice_enabled,
                 model_override,
                 &mut stop,
                 execution_modes.overrides(),
@@ -3605,67 +3585,32 @@ mod tests {
         assert!(updated.contains("model = 'new'"));
     }
 
-    #[cfg(feature = "tui")]
     #[test]
-    fn config_experimental_voice_defaults_and_strict_boolean() {
-        assert!(!Config::default().experimental.voice);
-        for (text, expected) in [
-            ("", false),
-            ("[experimental]", false),
-            ("[experimental]\nvoice = true", true),
-            ("[experimental]\nvoice = false", false),
-            ("[experimental]\nfuture = true", false),
+    fn config_experimental_ignores_legacy_voice_key() {
+        for text in [
+            "",
+            "[experimental]",
+            "[experimental]\nvoice = true",
+            "[experimental]\nvoice = false",
+            "[experimental]\nfuture = true",
         ] {
             let config: Config = toml::from_str(text).unwrap();
-            assert_eq!(config.experimental.voice, expected);
+            assert!(!config.experimental.eval);
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.toml");
             fs::write(&path, text).unwrap();
-            assert_eq!(Config::load(&path).unwrap().experimental.voice, expected);
+            assert!(!Config::load(&path).unwrap().experimental.eval);
             assert_eq!(fs::read_to_string(&path).unwrap(), text);
             let migrated = super::migrate_config(toml::from_str(text).unwrap());
             assert_eq!(super::migrate_config(migrated.clone()), migrated);
         }
-        for text in [
-            "[experimental]\nvoice = 'true'",
-            "[experimental]\nvoice = 1",
-            "[experimental]\nvoice = 0.0",
-            "[experimental]\nvoice = []",
-            "[experimental]\nvoice = {}",
-            "experimental = true",
-            "experimental = []",
-        ] {
+        for text in ["experimental = true", "experimental = []"] {
             assert!(toml::from_str::<Config>(text).is_err(), "{text}");
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("config.toml");
             fs::write(&path, text).unwrap();
             assert!(Config::load(&path).is_err(), "{text}");
         }
-    }
-
-    #[cfg(feature = "tui")]
-    #[test]
-    fn config_experimental_voice_writer_preserves_settings() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("config.toml");
-        let original =
-            "# preserved\nmodel = 'old'\n[experimental]\nvoice = true # opt in\nfuture = 'keep'\n";
-        fs::write(&path, original).unwrap();
-        kit::config_editor::set(&path, "model", "'new'").unwrap();
-        let updated = fs::read_to_string(&path).unwrap();
-        assert!(updated.contains("voice = true # opt in"));
-        assert!(updated.contains("future = 'keep'"));
-        assert!(updated.starts_with("# preserved\n"));
-        assert!(Config::load(&path).unwrap().experimental.voice);
-        kit::config_editor::set(&path, "experimental.voice", "false").unwrap();
-        assert!(!Config::load(&path).unwrap().experimental.voice);
-        kit::config_editor::unset(&path, "experimental.voice").unwrap();
-        assert!(!Config::load(&path).unwrap().experimental.voice);
-        assert!(
-            fs::read_to_string(&path)
-                .unwrap()
-                .contains("future = 'keep'")
-        );
     }
 
     #[test]

@@ -21,8 +21,6 @@ enum Kind {
     ExecutionMode,
     Agents,
     Login,
-
-    Voice,
 }
 
 struct Spec {
@@ -56,11 +54,6 @@ impl From<&str> for Command {
 // Agent-advertised commands remain ordinary prompts. Only these commands are
 // interpreted by the client itself.
 const LOCAL_COMMANDS: &[Spec] = &[
-    Spec {
-        token: "/voice",
-        description: "Voice: on connects/listens (billable subscription); mute pauses; off ends (headphones)",
-        kind: Kind::Voice,
-    },
     Spec {
         token: "/new",
         description: "Start a new session",
@@ -154,8 +147,6 @@ pub enum Parsed<'a> {
     ExecutionMode(&'static str, Option<&'a str>),
     Agents,
     Login { method_id: Option<&'a str> },
-
-    Voice { control: Option<&'a str> },
     Prompt(&'a str),
 }
 
@@ -185,9 +176,6 @@ pub fn parse(input: &str, login_available: bool) -> Parsed<'_> {
     match spec.kind {
         Kind::Usage => Parsed::Usage {
             provider: prompt.map(str::trim),
-        },
-        Kind::Voice => Parsed::Voice {
-            control: prompt.map(str::trim),
         },
         Kind::New => Parsed::New { prompt },
         Kind::Clear => Parsed::Clear { prompt },
@@ -254,7 +242,6 @@ pub fn completions(
     cursor: usize,
     advertised: &[Command],
     login_available: bool,
-    voice_enabled: bool,
 ) -> Vec<Command> {
     let Some(prefix) = completion_prefix(input, cursor) else {
         return Vec::new();
@@ -263,13 +250,12 @@ pub fn completions(
     let mut matches: Vec<Command> = LOCAL_COMMANDS
         .iter()
         .filter(|spec| login_available || !matches!(spec.kind, Kind::Login))
-        .filter(|spec| voice_enabled || !matches!(spec.kind, Kind::Voice))
         .filter(|spec| spec.token.starts_with(prefix))
         .map(|spec| Command::new(spec.token, spec.description))
         .collect();
     for command in advertised {
         let name = command.name.strip_prefix('/').unwrap_or(&command.name);
-        if name.is_empty() || (!voice_enabled && name == "voice") {
+        if name.is_empty() {
             continue;
         }
         let token = format!("/{name}");
@@ -304,7 +290,7 @@ mod tests {
     }
 
     fn completions(input: &str, cursor: usize, advertised: &[Command]) -> Vec<Command> {
-        complete_commands(input, cursor, advertised, false, true)
+        complete_commands(input, cursor, advertised, false)
     }
 
     #[test]
@@ -322,18 +308,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_voice_is_hidden_even_when_advertised_by_agent() {
-        let advertised = [Command::new("voice", "remote voice")];
-        assert!(complete_commands("/voi", 4, &advertised, false, false).is_empty());
-        assert_eq!(
-            complete_commands("/voi", 4, &advertised, false, true).len(),
-            1
-        );
-        // Still reserve the local command so it cannot become an agent prompt.
-        assert!(matches!(parse("/voice on"), Parsed::Voice { .. }));
-    }
-
-    #[test]
     fn usage_is_local_and_requires_an_exact_token() {
         assert_eq!(parse("/usage"), Parsed::Usage { provider: None });
         assert_eq!(
@@ -344,22 +318,6 @@ mod tests {
         );
         assert_eq!(parse("/usages"), Parsed::Prompt("/usages"));
         assert_eq!(completions("/usa", 4, &[])[0].name, "/usage");
-    }
-
-    #[test]
-    fn voice_controls_are_local_and_require_an_exact_token() {
-        for control in ["on", "off", "mute"] {
-            let input = format!("/voice {control}");
-            assert_eq!(
-                parse(&input),
-                Parsed::Voice {
-                    control: Some(control)
-                }
-            );
-        }
-        assert_eq!(parse("/voice"), Parsed::Voice { control: None });
-        assert_eq!(parse("/voices on"), Parsed::Prompt("/voices on"));
-        assert_eq!(completions("/voi", 4, &[])[0].name, "/voice");
     }
 
     #[test]
@@ -485,7 +443,7 @@ mod tests {
         );
         assert_eq!(find_known_token("/login", &[], true), Some(0..6));
         assert_eq!(
-            complete_commands("/log", 4, &[], true, false),
+            complete_commands("/log", 4, &[], true),
             [Command::new("/login", "Authenticate with the agent")]
         );
     }
@@ -504,7 +462,6 @@ mod tests {
                 .map(|command| command.name.as_str())
                 .collect::<Vec<_>>(),
             [
-                "/voice",
                 "/new",
                 "/clear",
                 "/fork",

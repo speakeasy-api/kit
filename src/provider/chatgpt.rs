@@ -3297,7 +3297,7 @@ mod tests {
 #[path = "chatgpt_image_tests.rs"]
 mod image_tests;
 
-#[cfg(all(test, feature = "tui"))]
+#[cfg(test)]
 mod websocket_tests;
 
 #[cfg(test)]

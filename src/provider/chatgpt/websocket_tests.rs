@@ -1,6 +1,6 @@
 //! Real loopback API-boundary tests: no credential storage or live inference.
-//! Gated on `tui` to reuse its optional tungstenite dependency. Headless tests
-//! intentionally omit WebSocket runtime coverage (no additional dependencies).
+//! Uses `tokio-tungstenite` as a dev-dependency so both default and
+//! `--no-default-features` test runs exercise the WebSocket client boundary.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,

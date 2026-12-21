@@ -211,11 +211,19 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-linux-${{ matrix.arch }}
-      # Blacksmith's arm64 image preinstalls an OSS shim that conflicts with libasound2.
-      - name: Remove conflicting ALSA shim
-        if: matrix.arch == 'arm64'
-        run: sudo apt-get remove -y liboss4-salsa-asound2
-      - run: mise run setup:linux
+      - name: Ensure Linux build prerequisites
+        shell: bash
+        run: |
+          if grep -q 'cubeb-sys' Cargo.toml; then
+            # Older unpublished release candidates still build cubeb and need
+            # audio headers (and ARM64 shim removal before libasound2-dev).
+            if [ "${{ matrix.arch }}" = "arm64" ]; then
+              sudo apt-get remove -y liboss4-salsa-asound2
+            fi
+            mise run setup:linux
+          else
+            (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null) || mise run setup:linux
+          fi
       - name: Build and package
         shell: bash
         run: |
@@ -223,8 +231,6 @@ jobs:
           KIT_RELEASE_BINARY=1 mise run build:release -- --target ${{ matrix.target }}
           mkdir -p stage dist
           cp target/${{ matrix.target }}/release/kit stage/kit
-          mise run test:linux-no-audio -- stage/kit
-          stage/kit --version
           cp LICENSE THIRD_PARTY_NOTICES.md stage/
           mkdir -p stage/third_party
           cp -R third_party/licenses stage/third_party/licenses

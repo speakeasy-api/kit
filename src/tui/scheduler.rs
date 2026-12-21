@@ -1,7 +1,7 @@
 //! Bounded queue turns and event-independent frame pacing for the active session.
 
 use super::{
-    ActiveSessionRoute, App, BackgroundCompletion, BackgroundWorkers, ClipboardPastes, NativeVoice,
+    ActiveSessionRoute, App, BackgroundCompletion, BackgroundWorkers, ClipboardPastes,
     QueuedUpdate, Update, accept_queued_update, finish_clipboard_paste, input::Input,
     refresh_config_state,
 };
@@ -174,11 +174,10 @@ pub(super) struct Applied {
 }
 
 /// Apply completions in FIFO order and coalesce their redraw requests. Keep
-/// voice/config observation on every accepted update, never just the last one.
+/// config observation on every accepted update, never just the last one.
 pub(super) fn apply_completions(
     app: &mut App,
     route: &Arc<Mutex<ActiveSessionRoute>>,
-    voice: &mut NativeVoice,
     pastes: &mut ClipboardPastes,
     completed: &mut mpsc::Receiver<BackgroundCompletion>,
     first: BackgroundCompletion,
@@ -200,7 +199,6 @@ pub(super) fn apply_completions(
                     if let Update::ConfigOptions(options) = &update {
                         refresh_config_state(app, Some(options));
                     }
-                    voice.observe(&update, app);
                     app.apply_materialized(update, images);
                     applied.dirty = true;
                 }
@@ -238,7 +236,7 @@ pub(super) fn apply_completions(
 )]
 mod tests {
     use super::*;
-    use crate::tui::{ClipboardResult, VoiceHandoff, app::Block};
+    use crate::tui::{ClipboardResult, app::Block};
     use std::sync::atomic::AtomicBool;
 
     #[test]
@@ -660,7 +658,6 @@ mod tests {
         let applied = apply_completions(
             &mut app,
             &route(),
-            &mut NativeVoice::default(),
             &mut pastes,
             &mut completed,
             BackgroundCompletion::Clipboard {
@@ -684,14 +681,7 @@ mod tests {
             .ok()
             .unwrap();
         let first = completed.try_recv().unwrap();
-        let applied = apply_completions(
-            &mut app,
-            &route(),
-            &mut NativeVoice::default(),
-            &mut pastes,
-            &mut completed,
-            first,
-        );
+        let applied = apply_completions(&mut app, &route(), &mut pastes, &mut completed, first);
         assert!(applied.urgent);
         assert!(!applied.submit_after_paste);
         assert_eq!(app.editor.text(), "current");
@@ -722,13 +712,8 @@ mod tests {
     }
 
     #[test]
-    fn completions_apply_ordered_replacements_and_observe_every_voice_update() {
+    fn completions_apply_ordered_replacements_and_drop_stale_updates() {
         let mut app = app();
-        let mut voice = NativeVoice::default();
-        voice.handoff = Some(VoiceHandoff {
-            id: "task".into(),
-            ..Default::default()
-        });
         let (sender, mut completed) = mpsc::channel(16);
         let updates = [
             Update::UserMessage {
@@ -752,15 +737,11 @@ mod tests {
                 text: " answer".into(),
                 append: true,
             },
-            Update::VoicePromptAccepted {
-                id: "task".into(),
-                result: Ok("user".into()),
-            },
         ];
         for update in updates {
             sender.try_send(completion(7, update)).ok().unwrap();
         }
-        // Stale data must not append to either the app or voice's accepted turn.
+        // Stale data must not append to the active turn.
         sender
             .try_send(completion(
                 6,
@@ -776,23 +757,12 @@ mod tests {
         let mut pastes = ClipboardPastes::default();
         let mut dirty = false;
         while let Ok(first) = completed.try_recv() {
-            let applied = apply_completions(
-                &mut app,
-                &route,
-                &mut voice,
-                &mut pastes,
-                &mut completed,
-                first,
-            );
+            let applied = apply_completions(&mut app, &route, &mut pastes, &mut completed, first);
             dirty |= applied.dirty;
             assert!(!applied.urgent);
             assert!(!applied.submit_after_paste);
         }
         assert!(dirty);
-        let handoff = voice.handoff.as_ref().unwrap();
-        assert_eq!(handoff.accepted_message_id.as_deref(), Some("user"));
-        assert_eq!(handoff.user_message_id.as_deref(), Some("user"));
-        assert_eq!(handoff.text, "new answer");
         assert!(matches!(app.blocks.last(), Some(Block::Agent(text)) if text == "new answer"));
     }
 
@@ -803,7 +773,6 @@ mod tests {
         let applied = apply_completions(
             &mut app,
             &route(),
-            &mut NativeVoice::default(),
             &mut ClipboardPastes::default(),
             &mut completed,
             completion(6, Update::Log("stale".into())),
@@ -826,7 +795,6 @@ mod tests {
         let applied = apply_completions(
             &mut app,
             &route(),
-            &mut NativeVoice::default(),
             &mut pastes,
             &mut completed,
             BackgroundCompletion::Clipboard {
@@ -862,7 +830,6 @@ mod tests {
         let applied = apply_completions(
             &mut app,
             &route(),
-            &mut NativeVoice::default(),
             &mut pastes,
             &mut completed,
             BackgroundCompletion::Clipboard {
@@ -893,7 +860,6 @@ mod tests {
         let applied = apply_completions(
             &mut app,
             &route(),
-            &mut NativeVoice::default(),
             &mut pastes,
             &mut completed,
             BackgroundCompletion::Clipboard {
@@ -924,7 +890,6 @@ mod tests {
         let applied = apply_completions(
             &mut app,
             &route(),
-            &mut NativeVoice::default(),
             &mut ClipboardPastes::default(),
             &mut completed,
             first,

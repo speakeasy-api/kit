@@ -13,7 +13,6 @@ fn command_name(name: &str) -> bool {
         && !matches!(
             name,
             "compact"
-                | "voice"
                 | "new"
                 | "clear"
                 | "resume"
