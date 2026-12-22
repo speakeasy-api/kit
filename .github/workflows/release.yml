@@ -21,6 +21,9 @@ concurrency:
 
 jobs:
   verify:
+    permissions:
+      contents: read
+      actions: read
     runs-on: blacksmith-4vcpu-ubuntu-2404
     outputs:
       version: ${{ steps.release.outputs.version }}
@@ -38,9 +41,6 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - uses: jdx/mise-action@v4
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-verify
       - name: Prepare release candidate
         id: release
         shell: bash
@@ -135,8 +135,21 @@ jobs:
               echo "::error::Tag $tag already exists."
               exit 1
             fi
+          fi
 
-            CURRENT_VERSION=$cargo_version NEXT_VERSION=$version python3 <<'PY'
+          # Reuse only the main push suite for this exact source, never PR CI.
+          ci=$(gh api --method GET "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs" \
+            -f branch=main -f event=push -f head_sha="$source_sha" -f per_page=1 \
+            --jq '.workflow_runs[0].conclusion // "missing or pending"')
+          if [[ $ci != success ]]; then
+            echo "::error::Main CI for $source_sha is $ci. Release after it succeeds."
+            exit 1
+          fi
+
+          # Reconstruct the version-only tree even on resume. Never extend the
+          # source CI result to arbitrary changes in an existing release tag.
+          git checkout --detach "$source_sha"
+          CURRENT_VERSION=${previous_tag#v} NEXT_VERSION=$version python3 <<'PY'
           import json
           import os
           import re
@@ -168,12 +181,19 @@ jobs:
               expected_count=len(workspace_names),
           )
           PY
-            cargo metadata --locked --no-deps --format-version 1 >/dev/null
-            git diff --check
+          cargo metadata --locked --no-deps --format-version 1 >/dev/null
+          git diff --check
+          git add Cargo.toml Cargo.lock
+          if [[ $resume == true ]]; then
+            git diff --cached --exit-code --quiet "$release_sha" || {
+              echo "::error::$tag differs from the expected version-only release."
+              exit 1
+            }
+          else
             git config user.name github-actions[bot]
             git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-            git add Cargo.toml Cargo.lock
-            git commit -m "chore(release): $tag"
+            # The deploy-key push would otherwise start the same suite again.
+            git commit -m "chore(release): $tag" -m "[skip ci]"
             release_sha=$(git rev-parse HEAD)
           fi
 
@@ -188,9 +208,6 @@ jobs:
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
           echo "prerelease=false" >> "$GITHUB_OUTPUT"
-      - run: mise run setup:linux
-      - run: mise run lint
-      - run: mise run test
       - uses: actions/upload-artifact@v4
         with:
           name: release-candidate
@@ -198,22 +215,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  linux:
-    name: Build Linux CLI (${{ matrix.arch }})
+  linux-x64:
+    name: Build Linux CLI (x64)
     needs: verify
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - arch: x64
-            target: x86_64-unknown-linux-gnu
-            runner: blacksmith-8vcpu-ubuntu-2404
-          - arch: arm64
-            target: aarch64-unknown-linux-gnu
-            runner: blacksmith-8vcpu-ubuntu-2404-arm
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-    steps:
+      ARCH: x64
+      TARGET: x86_64-unknown-linux-gnu
+    steps: &linux-steps
       - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
@@ -224,14 +234,14 @@ jobs:
       - uses: jdx/mise-action@v4
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-linux-${{ matrix.arch }}
+          shared-key: release-linux-${{ env.ARCH }}
       - name: Ensure Linux build prerequisites
         shell: bash
         run: |
           if grep -q 'cubeb-sys' Cargo.toml; then
             # Older unpublished release candidates still build cubeb and need
             # audio headers (and ARM64 shim removal before libasound2-dev).
-            if [ "${{ matrix.arch }}" = "arm64" ]; then
+            if [ "$ARCH" = "arm64" ]; then
               sudo apt-get remove -y liboss4-salsa-asound2
             fi
             mise run setup:linux
@@ -242,20 +252,31 @@ jobs:
         shell: bash
         run: |
           version=$RELEASE_VERSION
-          KIT_RELEASE_BINARY=1 mise run build:release -- --target ${{ matrix.target }}
+          KIT_RELEASE_BINARY=1 mise run build:release -- --target "$TARGET"
           mkdir -p stage dist
-          cp target/${{ matrix.target }}/release/kit stage/kit
+          cp "target/$TARGET/release/kit" stage/kit
           cp LICENSE THIRD_PARTY_NOTICES.md stage/
           mkdir -p stage/third_party
           cp -R third_party/licenses stage/third_party/licenses
           stage/kit --version
-          tar -C stage -czf "dist/kit-v${version}-${{ matrix.target }}.tar.gz" \
+          tar -C stage -czf "dist/kit-v${version}-$TARGET.tar.gz" \
             kit LICENSE THIRD_PARTY_NOTICES.md third_party/licenses
       - uses: actions/upload-artifact@v4
         with:
-          name: kit-linux-${{ matrix.arch }}
+          name: kit-linux-${{ env.ARCH }}
           path: dist/*
+          compression-level: 0
           if-no-files-found: error
+
+  linux-arm64:
+    name: Build Linux CLI (arm64)
+    needs: verify
+    runs-on: blacksmith-16vcpu-ubuntu-2404-arm
+    env:
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      ARCH: arm64
+      TARGET: aarch64-unknown-linux-gnu
+    steps: *linux-steps
 
   macos-cli-arm64:
     needs: verify
@@ -368,10 +389,11 @@ jobs:
         with:
           name: kit-macos-cli-arm64
           path: dist/kit-*.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   release-notes:
-    needs: [verify, linux]
+    needs: [verify, linux-x64]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: kit-release-notes
     permissions:
@@ -392,7 +414,8 @@ jobs:
         with:
           name: kit-linux-x64
           path: dist
-      - name: Verify the CLI built by this release run
+      - &verify-downloaded-cli
+        name: Verify the CLI built by this release run
         shell: bash
         run: |
           tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP" kit
@@ -428,7 +451,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [verify, linux, macos-cli-arm64, container-build, release-notes]
+    needs: [verify, linux-arm64, macos-cli-arm64, container-build, release-notes]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -572,15 +595,7 @@ jobs:
             echo "::error::SLACK_CHANNEL_ID must be a Slack channel ID, not a channel name."
             exit 1
           fi
-      - name: Verify the CLI built by this release run
-        shell: bash
-        run: |
-          tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP" kit
-          actual=$("$RUNNER_TEMP/kit" --version)
-          if [[ $actual != "kit $RELEASE_VERSION" ]]; then
-            echo "::error::Expected kit $RELEASE_VERSION, got $actual"
-            exit 1
-          fi
+      - *verify-downloaded-cli
       - name: Post and verify announcement with the released Kit CLI
         id: kit
         uses: speakeasy-api/kit-action@1299d686a346f535cb6167e3e416d5ab01ae4628 # v1.0.0
@@ -622,9 +637,6 @@ jobs:
     name: Build container images (${{ matrix.arch }}, ${{ matrix.family }})
     needs: verify
     runs-on: ${{ matrix.runner }}
-    concurrency:
-      group: release-container-cache-${{ matrix.arch }}-${{ matrix.family }}
-      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -634,19 +646,19 @@ jobs:
         include:
           - arch: amd64
             platform: linux/amd64
-            runner: ubuntu-24.04
+            runner: blacksmith-16vcpu-ubuntu-2404
             family: gnu
           - arch: amd64
             platform: linux/amd64
-            runner: ubuntu-24.04
+            runner: blacksmith-16vcpu-ubuntu-2404
             family: musl
           - arch: arm64
             platform: linux/arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-16vcpu-ubuntu-2404-arm
             family: gnu
           - arch: arm64
             platform: linux/arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-16vcpu-ubuntu-2404-arm
             family: musl
     env:
       IMAGE: ghcr.io/${{ github.repository }}
@@ -661,8 +673,10 @@ jobs:
       - uses: ./.github/actions/checkout-release-candidate
         with:
           release-sha: ${{ needs.verify.outputs.release_sha }}
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      # Registry layer exports omit the Cargo registry and target cache mounts.
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2
+        with:
+          cache-key: kit-release-${{ matrix.arch }}-${{ matrix.family }}
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
@@ -675,7 +689,6 @@ jobs:
         env:
           # Tags are applied later by docker:tag from the pushed digests.
           KIT_IMAGE: ""
-          CACHE: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}-${{ matrix.family }}
         run: |
           case ${{ matrix.family }} in
             gnu) flavors=(slim bookworm) ;;
@@ -683,14 +696,8 @@ jobs:
           esac
           for flavor in "${flavors[@]}"; do
             metadata=$RUNNER_TEMP/$flavor-metadata.json
-            cache_to=()
-            # slim aliases the bookworm build, whose run also refreshes the cache.
-            if [[ $flavor != slim ]]; then
-              cache_to=(--cache-to "$CACHE,mode=max,ignore-error=true")
-            fi
             mise run docker:build "$flavor" -- \
               --platform ${{ matrix.platform }} \
-              --cache-from "$CACHE" ${cache_to[@]+"${cache_to[@]}"} \
               --output type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true \
               --provenance "mode=max,builder-id=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
               --metadata-file "$metadata"
@@ -751,8 +758,6 @@ jobs:
           else
             echo "floating=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
@@ -760,29 +765,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish slim manifest
+      - name: Publish image manifests
         shell: bash
         env:
           KIT_FLOATING_TAGS: ${{ steps.release.outputs.floating }}
         run: |
-          mapfile -t digests < <(find /tmp/digests/slim -type f -printf "${IMAGE}@sha256:%f\n")
-          mise run docker:tag slim -- "${digests[@]}"
+          shopt -s nullglob
+          publish() {
+            local flavor=$1 file
+            local -a digests=()
+            for file in /tmp/digests/"$flavor"/*; do
+              digests+=("${IMAGE}@sha256:${file##*/}")
+            done
+            if [[ ${#digests[@]} != 2 ]]; then
+              echo "::error::Expected two architecture digests for $flavor"
+              return 1
+            fi
+            mise run docker:tag "$flavor" -- "${digests[@]}" || {
+              local status=$?
+              echo "::error::Failed to publish $flavor (exit $status)"
+              return "$status"
+            }
+          }
 
-      - name: Publish Bookworm manifest
-        shell: bash
-        env:
-          KIT_FLOATING_TAGS: ${{ steps.release.outputs.floating }}
-        run: |
-          mapfile -t digests < <(find /tmp/digests/bookworm -type f -printf "${IMAGE}@sha256:%f\n")
-          mise run docker:tag bookworm -- "${digests[@]}"
-
-      - name: Publish Alpine manifest
-        shell: bash
-        env:
-          KIT_FLOATING_TAGS: ${{ steps.release.outputs.floating }}
-        run: |
-          mapfile -t digests < <(find /tmp/digests/alpine -type f -printf "${IMAGE}@sha256:%f\n")
-          mise run docker:tag alpine -- "${digests[@]}"
+          # Advance the default image before moving either variant tag.
+          publish slim
+          publish bookworm &
+          bookworm=$!
+          status=0
+          publish alpine || status=$?
+          wait "$bookworm" || status=$?
+          exit "$status"
 
       - name: Verify container package is public
         env:
