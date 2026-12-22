@@ -116,26 +116,3 @@ jobs:
             exit 1
           fi
       - uses: ./.github/actions/finish-rust-ci
-
-  test:
-    if: always()
-    needs: [lint, lint-headless, test-core, test-kit, test-headless, build-linux, build-headless]
-    runs-on: blacksmith-2vcpu-ubuntu-2404
-    steps:
-      - name: Require lint, Rust tests, and Linux binary checks
-        env:
-          LINT_RESULT: ${{ needs.lint.result }}
-          LINT_HEADLESS_RESULT: ${{ needs.lint-headless.result }}
-          TEST_CORE_RESULT: ${{ needs.test-core.result }}
-          TEST_KIT_RESULT: ${{ needs.test-kit.result }}
-          TEST_HEADLESS_RESULT: ${{ needs.test-headless.result }}
-          BUILD_RESULT: ${{ needs.build-linux.result }}
-          BUILD_HEADLESS_RESULT: ${{ needs.build-headless.result }}
-        run: |
-          test "$LINT_RESULT" = success \
-            && test "$LINT_HEADLESS_RESULT" = success \
-            && test "$TEST_CORE_RESULT" = success \
-            && test "$TEST_KIT_RESULT" = success \
-            && test "$TEST_HEADLESS_RESULT" = success \
-            && test "$BUILD_RESULT" = success \
-            && test "$BUILD_HEADLESS_RESULT" = success
