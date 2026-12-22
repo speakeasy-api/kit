@@ -4787,6 +4787,25 @@ fn translate(notification: UpdateSessionNotification) -> (String, Vec<Update>) {
                 backgrounded,
             }]
         }
+        SessionUpdate::SessionInfoUpdate(info) => {
+            let title = match info.title {
+                MaybeUndefined::Value(title)
+                    if title
+                        .chars()
+                        .all(kit_core::session::is_safe_display_name_character) =>
+                {
+                    Some(title)
+                }
+                MaybeUndefined::Null => None,
+                MaybeUndefined::Undefined | MaybeUndefined::Value(_) => {
+                    return (session_id, Vec::new());
+                }
+            };
+            vec![Update::SessionTitle {
+                session_id: session_id.clone(),
+                title,
+            }]
+        }
         SessionUpdate::AvailableCommandsUpdate(update) => vec![Update::AvailableCommands {
             session_id: session_id.clone(),
             commands: update

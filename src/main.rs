@@ -1539,7 +1539,16 @@ const CONFIG_MIGRATIONS: &[ConfigMigration] = &[
     ConfigMigration {
         apply: migrate_execution_modes,
     },
+    ConfigMigration {
+        apply: migrate_titles,
+    },
 ];
+
+fn migrate_titles(config: &mut toml::Table) {
+    config
+        .entry("titles")
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+}
 
 fn migrate_execution_modes(config: &mut toml::Table) {
     for key in ["ultra", "persistent"] {
@@ -1611,6 +1620,8 @@ struct Config {
     skill_poll_interval_seconds: Option<u64>,
     #[serde(default)]
     compaction: kit::compaction::policy::CompactionConfig,
+    #[serde(default)]
+    titles: kit::runtime::TitleConfig,
     #[serde(default, deserialize_with = "deserialize_experimental_config")]
     experimental: ExperimentalConfig,
     request_budget_seconds: Option<kit::request_budget::RequestBudget>,
@@ -2668,6 +2679,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 execution_modes.overrides(),
             )?;
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
+            let runtime = kit::Runtime::with_titles(runtime, config.titles)?;
             let runtime = match config.skill_poll_interval_seconds {
                 Some(seconds) => kit::Runtime::with_skill_poll_interval(
                     runtime,
@@ -2799,6 +2811,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 runtime
             };
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
+            let runtime = kit::Runtime::with_titles(runtime, config.titles)?;
             let runtime = match config.skill_poll_interval_seconds {
                 Some(seconds) => kit::Runtime::with_skill_poll_interval(
                     runtime,
@@ -2891,6 +2904,7 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 execution_modes.overrides(),
             )?;
             let runtime = kit::Runtime::with_compaction(runtime, config.compaction)?;
+            let runtime = kit::Runtime::with_titles(runtime, config.titles)?;
             let runtime = match config.skill_poll_interval_seconds {
                 Some(seconds) => kit::Runtime::with_skill_poll_interval(
                     runtime,
@@ -3326,6 +3340,38 @@ mod tests {
             ],
         ] {
             assert!(Cli::try_parse_from(conflicting).is_err());
+        }
+    }
+
+    #[test]
+    fn config_titles_defaults_migration_and_writer() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.toml");
+        for text in ["", "model = 'gpt-5.4'", "[titles]"] {
+            fs::write(&path, text).unwrap();
+            let config = Config::load(&path).unwrap();
+            assert!(config.titles.enabled);
+            assert!(!config.titles.cross_provider_fallback);
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+            let migrated = super::migrate_config(toml::from_str(text).unwrap());
+            assert_eq!(super::migrate_config(migrated.clone()), migrated);
+        }
+        kit::config_editor::set(&path, "titles.cross_provider_fallback", "true").unwrap();
+        assert!(Config::load(&path).unwrap().titles.enabled);
+        kit::config_editor::set(&path, "titles.enabled", "false").unwrap();
+        let config = Config::load(&path).unwrap();
+        assert!(!config.titles.enabled);
+        assert!(config.titles.cross_provider_fallback);
+        kit::config_editor::unset(&path, "titles.enabled").unwrap();
+        assert!(Config::load(&path).unwrap().titles.enabled);
+        for text in [
+            "titles = false",
+            "[titles]\nenabled = 1",
+            "[titles]\ncross_provider_fallback = 'true'",
+            "[titles]\nenable = false",
+        ] {
+            fs::write(&path, text).unwrap();
+            assert!(Config::load(&path).is_err(), "{text}");
         }
     }
 

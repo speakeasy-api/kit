@@ -64,6 +64,7 @@ pub(crate) mod retry_projection;
 mod session_info;
 mod session_pagination;
 mod skill_catalog;
+pub(crate) const ORIGINAL_COMMAND: &str = "kit.original_command";
 mod subagents;
 pub(crate) mod tool_projection;
 pub(crate) mod usage;

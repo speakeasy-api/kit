@@ -428,6 +428,24 @@ impl<S: AcpSessionUpdateSink> ResponseReplacementSink<S> {
     }
 }
 
+// Poll alongside the actor so a title completing after Idle can refresh the
+// client without racing foreground projections or synthesizing a new turn.
+async fn publish_late_title_cost(
+    activity: &SessionActivity,
+    session_id: &wire::SessionId,
+    sink: &impl AcpSessionUpdateSink,
+) {
+    activity.wait_for_late_title_cost().await;
+    if let Some(update) = activity.session_usage().and_then(|usage| usage.v2())
+        && let Err(error) = sink.update(wire::UpdateSessionNotification::new(
+            session_id.clone(),
+            wire::SessionUpdate::UsageUpdate(update),
+        ))
+    {
+        tracing::debug!(%error, "failed to queue ACP v2 title cost update");
+    }
+}
+
 /// Native v2 is a projection of the same session lifecycle as v1.
 fn native_activity<S: AcpSessionUpdateSink + 'static>(
     session_id: wire::SessionId,
@@ -1484,6 +1502,7 @@ impl Server {
             let _cancel_initializers = cancel_initializers;
             if activated.await.is_ok() {
                 let sink = actor.sink.clone();
+                let activity = actor.activity.clone();
                 let runtime = Arc::clone(&actor.runtime);
                 let session_id = actor.session_id.clone();
                 if let Some((used, size)) = restored_context {
@@ -1532,7 +1551,11 @@ impl Server {
                     let _ = sink.update(available_commands_update(session_id.clone(), commands));
                 }));
                 // Dropping the losing future unsubscribes this session from the catalog.
-                let _ = select(actor, select(polling, info)).await;
+                let cost = std::pin::pin!(publish_late_title_cost(&activity, &session_id, &sink));
+                let session = select(actor, select(polling, info));
+                if let Either::Right(((), session)) = select(session, cost).await {
+                    let _ = session.await;
+                }
             }
         });
         let interrupt_handle = handle.clone();
@@ -5397,6 +5420,43 @@ mod tests {
             serde_json::to_value(usage).unwrap().get("cost"),
             Some(&serde_json::Value::Null)
         );
+    }
+
+    #[tokio::test]
+    async fn late_title_cost_refreshes_idle_usage_without_a_new_turn() {
+        let sink = RecordingSink::default();
+        let id = wire::SessionId::new("title-cost");
+        let activity = native_activity(id.clone(), sink.clone());
+        activity.observe(&AgentEvent::TurnStarted {
+            session_id: SessionId::new("title-cost"),
+            turn_id: agentkit_core::TurnId::new("first"),
+        });
+        activity.begin_request();
+        activity.record_cost(
+            &Usage::new(agentkit_core::TokenUsage::new(10, 2))
+                .with_cost(agentkit_core::CostUsage::new(2.0, "USD"))
+                .with_metadata(MetadataMap::from([("context_window".into(), json!(1000))])),
+        );
+        activity
+            .settle(Some(FinishReason::Cancelled), None)
+            .unwrap();
+        activity.record_title_cost(agentkit_core::CostUsage::new(0.25, "USD"));
+        publish_late_title_cost(&activity, &id, &sink).await;
+        let updates = sink.updates.lock().unwrap();
+        let [_, _, idle, late] = updates.as_slice() else {
+            panic!("expected one update after idle")
+        };
+        assert!(matches!(
+            &idle.update,
+            wire::SessionUpdate::StateUpdate(wire::StateUpdate::Idle(_))
+        ));
+        let wire::SessionUpdate::UsageUpdate(usage) = &late.update else {
+            panic!("missing late charge")
+        };
+        let value = serde_json::to_value(usage).unwrap();
+        assert_eq!(value["cost"]["amount"], 2.25);
+        assert_eq!(value["used"], 12);
+        assert_eq!(value["size"], 1000);
     }
 
     #[test]

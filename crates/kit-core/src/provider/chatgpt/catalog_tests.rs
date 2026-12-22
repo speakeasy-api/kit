@@ -14,7 +14,8 @@ const WAIT: Duration = Duration::from_secs(5);
 const CATALOG: &str =
     r#"{"models":[{"slug":"gpt-5.4","context_window":272000,"visibility":"list"}]}"#;
 
-pub(super) async fn adapter() -> (OpenAiSubscriptionAdapter, TcpListener, tempfile::TempDir) {
+pub(in crate::provider) async fn adapter()
+-> (OpenAiSubscriptionAdapter, TcpListener, tempfile::TempDir) {
     let directory = tempfile::tempdir().unwrap();
     let storage = crate::credentials::CredentialStorage::Filesystem(directory.path().into());
     let record = auth::test_support::token_record("loopback-only", "account", "generation");
@@ -81,6 +82,40 @@ pub(super) async fn discovered(session: &OpenAiSubscriptionSession) {
             .and_then(|model| model.window),
         Some(272_000)
     );
+}
+
+#[tokio::test]
+async fn title_catalog_requires_matching_login_and_advertised_low_effort() {
+    let (mut adapter, listener, _directory) = adapter().await;
+    adapter.config.model = "gpt-5.4-mini".into();
+    adapter.reasoning_effort = Some(ReasoningEffort::Low);
+    let record = auth::test_support::token_record("loopback-only", "account", "generation");
+    let binding = binding_string(&record.binding().unwrap());
+    let low = r#"{"models":[{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
+    for (expected, catalog, eligible) in [
+        (Some(binding.as_str()), low, Some(true)),
+        (None, low, Some(true)),
+        (Some("another-login"), low, None),
+        (Some(binding.as_str()), CATALOG, Some(false)),
+        (
+            None,
+            r#"{"models":[{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#,
+            Some(false),
+        ),
+        (
+            None,
+            r#"{"models":[{"slug":"gpt-5.4-mini","visibility":"list"}]}"#,
+            None,
+        ),
+    ] {
+        let (result, ()) = tokio::join!(adapter.title_binding(expected), async {
+            respond(request(&listener).await, "200 OK", catalog).await;
+        });
+        assert_eq!(
+            result.ok(),
+            eligible.map(|available| available.then(|| binding.clone()))
+        );
+    }
 }
 
 #[tokio::test]

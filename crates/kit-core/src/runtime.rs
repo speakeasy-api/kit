@@ -863,6 +863,9 @@ struct SkillScanCache {
     merged: Option<MergedSkillCache>,
 }
 
+pub(crate) mod titles;
+pub use titles::TitleConfig;
+
 pub struct Runtime {
     ask_user_enabled: bool,
     eval: Option<crate::tools::EvalTool>,
@@ -899,6 +902,7 @@ pub struct Runtime {
     hooks: Option<Arc<crate::ahp::Hooks>>,
     hooks_enabled: bool,
     compaction: crate::compaction::policy::CompactionConfig,
+    titles: TitleConfig,
 }
 
 pub(crate) const SYSTEM_PROMPT_PREFIX: &str = "You are a coding agent using Kit version ";
@@ -1030,6 +1034,7 @@ impl Runtime {
             hooks: None,
             hooks_enabled: false,
             compaction: Default::default(),
+            titles: Default::default(),
         }))
     }
 
@@ -1239,6 +1244,13 @@ impl Runtime {
             fallback,
             unattributed_usage_applies: recorded.is_none() && !self.model_override,
         })
+    }
+
+    pub fn with_titles(runtime: Arc<Self>, titles: TitleConfig) -> Result<Arc<Self>, String> {
+        let mut runtime = Arc::try_unwrap(runtime)
+            .map_err(|_| "could not configure titles after runtime was shared".to_string())?;
+        runtime.titles = titles;
+        Ok(Arc::new(runtime))
     }
 
     pub fn with_compaction(
@@ -1877,6 +1889,7 @@ impl Runtime {
             hooks,
             hooks_enabled: self.hooks_enabled,
             compaction: self.compaction,
+            titles: self.titles,
         };
         Ok(Arc::new(runtime))
     }
@@ -2620,11 +2633,20 @@ impl Runtime {
                     crate::ahp::PromptRecord::Session(opened.observer.clone()),
                 ));
             }
+            let input = Item::text(ItemKind::User, prompt);
+            let title = titles::Generator::for_session(
+                self,
+                &adapter,
+                &opened.transcript,
+                opened.forked_from.is_some(),
+                crate::protocols::acp::usage::Accounting::Disabled,
+            )
+            .map(|generator| (generator, titles::prompt_text(&input)));
             let agent = builder
                 .mutator(compactor)
                 .transcript_observer(opened.observer)
                 .transcript(opened.transcript)
-                .input(vec![Item::text(ItemKind::User, prompt)])
+                .input(vec![input])
                 .build()
                 .map_err(|error| {
                     record_runtime_failure(
@@ -2649,13 +2671,20 @@ impl Runtime {
                 pending_creation,
                 pending_selection_persist,
                 saved_reasoning_effort,
+                title,
             ))
         };
         // No model tool work is launched until drive_with_tasks below. Dropping
         // async startup here must never replace the execution cleanup path.
         // Provider-owned blocking credential workers still retain their existing
         // deadline and runtime-shutdown ownership; this is not their quiescence.
-        let (mut driver, pending_creation, pending_selection_persist, saved_reasoning_effort) = {
+        let (
+            mut driver,
+            pending_creation,
+            pending_selection_persist,
+            saved_reasoning_effort,
+            title,
+        ) = {
             let startup = std::pin::pin!(startup);
             let cancellation = std::pin::pin!(cancelled.cancelled());
             match select(cancellation, startup).await {
@@ -2674,6 +2703,11 @@ impl Runtime {
                 observer.set_reasoning_effort(effective_effort)?;
             }
         }
+        // Only dispatch after the new transcript is published.
+        let title = title.map(|(generator, prompt)| {
+            generator.submit(prompt);
+            generator
+        });
         let result = {
             let cancellation = std::pin::pin!(cancelled.cancelled());
             let run = std::pin::pin!(drive_with_tasks(
@@ -2687,6 +2721,13 @@ impl Runtime {
                 Either::Right((result, _)) => result,
             }
         };
+        if let Some(mut generator) = title
+            && result.is_ok()
+        {
+            let cancellation = std::pin::pin!(cancelled.cancelled());
+            let settle = std::pin::pin!(generator.settle());
+            let _ = select(cancellation, settle).await;
+        }
         // The outer cancellation select can drop the drive future before the
         // loop emits its terminal event. Retire after that borrow is released;
         // this is a no-op if the driver already finished the cancelled turn.
@@ -3282,7 +3323,9 @@ impl Runtime {
                 ),
             })
             .model(crate::protocols::acp::usage::Adapter {
-                accounting: crate::protocols::acp::usage::Accounting::Main(context.activity),
+                accounting: crate::protocols::acp::usage::Accounting::Main(
+                    context.activity.clone(),
+                ),
                 inner: crate::protocols::acp::v2::identity::Adapter {
                     enabled: context.response_attempt_replacement,
                     inner: HookedAdapter::new(adapter.clone(), self.hooks.clone(), trigger)
@@ -3320,12 +3363,25 @@ impl Runtime {
                 crate::ahp::PromptRecord::Session(opened.observer.clone()),
             ));
         }
+        // Record the append before the title observer checks writer eligibility.
+        builder = builder.transcript_observer(opened.observer);
+        if !hook_child
+            && !is_fork
+            && let Some(generator) = titles::Generator::for_session(
+                self,
+                &adapter,
+                &opened.transcript,
+                opened.forked_from.is_some(),
+                crate::protocols::acp::usage::Accounting::Title(context.activity),
+            )
+        {
+            builder = builder.transcript_observer(generator);
+        }
         let session_incarnation = opened.session_incarnation.clone();
         let driver = builder
             .mutator(compactor)
             .observer(context.integration.as_ref().clone())
             .observer(crate::fatal::RetryLog)
-            .transcript_observer(opened.observer)
             .transcript(opened.transcript)
             .cancellation(context.cancellation)
             .build()

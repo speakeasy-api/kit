@@ -891,6 +891,14 @@ impl OpenAiSubscriptionAdapter {
                 .await;
             return Ok(arc);
         }
+        self.native_catalog_live().await.map(|(catalog, _)| catalog)
+    }
+
+    // Return the identity used for the HTTP lookup, not a second read of the
+    // credential store that may have changed while discovery was in flight.
+    async fn native_catalog_live(
+        &self,
+    ) -> Result<(Arc<SubscriptionModelCatalog>, String), LoopError> {
         let deadline = auth::checked_deadline(MODEL_CATALOG_AUTH_TIMEOUT)
             .map_err(|error| LoopError::Provider(error.to_string()))?;
         let credentials = load_credentials(
@@ -930,7 +938,35 @@ impl OpenAiSubscriptionAdapter {
         self.model_catalog
             .publish_if_same_binding(&binding, Arc::clone(&arc), now)
             .await;
-        Ok(arc)
+        Ok((arc, binding_string(&binding)))
+    }
+
+    pub(super) async fn title_binding(
+        &self,
+        foreground: Option<&str>,
+    ) -> Result<Option<String>, LoopError> {
+        if !matches!(self.route, Route::Native)
+            || self.reasoning_effort != Some(ReasoningEffort::Low)
+        {
+            return Err(protocol("invalid subscription title route"));
+        }
+        let (catalog, binding) = self.native_catalog_live().await?;
+        if foreground.is_some_and(|expected| expected != binding)
+            || catalog.visible_models.is_empty()
+        {
+            return Err(protocol("unconfirmed subscription title catalog"));
+        }
+        if !catalog.visible_models.contains(&self.config.model) {
+            return Ok(None);
+        }
+        let levels = catalog
+            .efforts
+            .get(&self.config.model)
+            .ok_or_else(|| protocol("unconfirmed subscription title effort"))?;
+        Ok(levels
+            .presets
+            .contains(&ReasoningEffort::Low)
+            .then_some(binding))
     }
 
     /// Foreground lookup: bounded as a whole, including waiting on a background
@@ -1265,6 +1301,12 @@ pub struct OpenAiSubscriptionSession {
     context_window: Arc<ContextWindowDiscovery>,
     authentication_binding: String,
     image_cache: ImageNormalizationCache,
+}
+
+impl OpenAiSubscriptionSession {
+    pub(super) fn authentication_binding(&self) -> &str {
+        &self.authentication_binding
+    }
 }
 
 #[async_trait]
@@ -3143,7 +3185,7 @@ mod image_tests;
 mod websocket_tests;
 
 #[cfg(test)]
-mod catalog_tests;
+pub(super) mod catalog_tests;
 
 #[cfg(test)]
 mod native_catalog_tests;

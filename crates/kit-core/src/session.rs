@@ -298,6 +298,8 @@ struct TranscriptFingerprint {
 #[serde(deny_unknown_fields)]
 struct CatalogFingerprint {
     candidates: [Option<TranscriptFingerprint>; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generated: Option<TranscriptFingerprint>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -571,7 +573,15 @@ fn catalog_fingerprint_for(
             Err(_) => return None,
         }
     }
-    Some(CatalogFingerprint { candidates })
+    let generated = match filesystem.metadata(generated_title_path(directory, id)) {
+        Ok(metadata) => Some(fingerprint_from_metadata(&metadata)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return None,
+    };
+    Some(CatalogFingerprint {
+        candidates,
+        generated,
+    })
 }
 
 fn transcript_fingerprint(filesystem: &Fs, path: &Path) -> Option<TranscriptFingerprint> {
@@ -1085,8 +1095,8 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         let parent = path.parent().ok_or("session transcript has no parent")?;
         for metadata in [
             metadata_path(parent, session_id),
+            generated_title_path(parent, session_id),
             catalog_metadata_path(parent, session_id),
-            parent.join(format!("{session_id}.catalog.metadata.json")),
             fork_cursor_store_path(parent, session_id),
             path.with_extension("workspace.metadata.json"),
         ] {
@@ -1999,9 +2009,7 @@ fn finish_open(
 }
 
 impl SessionObserver {
-    /// Reads only the writer summary, display-name sidecar, and file metadata.
-    /// Does not discover sessions or parse transcripts, including for subagents.
-    pub(crate) fn metadata(&self) -> Result<LiveSessionInfo, String> {
+    fn metadata_writer(&self) -> Result<std::sync::MutexGuard<'_, Writer>, String> {
         let writer = self
             .0
             .lock()
@@ -2020,24 +2028,73 @@ impl SessionObserver {
         if writer.file.is_none() {
             return Err("session transcript persistence was disabled".into());
         }
-        let filesystem = fs::best_effort_global();
-        // The loss domain is shared by other writers: our file can remain Some
-        // after another session abandons accepted buffered records. Never call
-        // ensure_lock here, because a metadata poll must not reconstruct history.
-        let check_scope = || {
-            if matches!(
-                filesystem.best_effort_status(),
-                Some(fs::BestEffortStatus::Dropped | fs::BestEffortStatus::Poisoned)
-            ) {
-                Err("session transcript persistence scope was lost".to_string())
-            } else {
-                Ok(())
-            }
+        Self::check_metadata_scope()?;
+        Ok(writer)
+    }
+
+    // Another writer can abandon the shared buffering domain while our file
+    // remains Some. Never reconstruct history during a metadata operation.
+    fn check_metadata_scope() -> Result<(), String> {
+        if matches!(
+            fs::best_effort_global().best_effort_status(),
+            Some(fs::BestEffortStatus::Dropped | fs::BestEffortStatus::Poisoned)
+        ) {
+            return Err("session transcript persistence scope was lost".into());
+        }
+        Ok(())
+    }
+
+    pub(crate) fn can_save_generated_title(&self) -> bool {
+        self.metadata_writer()
+            .is_ok_and(|writer| writer.session_incarnation.is_some())
+    }
+
+    /// Only the transcript owner writes the generated title. Manual renames use
+    /// a separate file and win regardless of write or buffered replay order.
+    pub(crate) fn save_generated_title(&self, title: &str) -> Result<(), String> {
+        let title = normalize_generated_title(title)?;
+        let (filesystem, path, session_incarnation) = {
+            let writer = self.metadata_writer()?;
+            let directory = writer
+                .path
+                .parent()
+                .ok_or("session transcript has no parent")?;
+            (
+                writer.lock.filesystem()?,
+                generated_title_path(directory, &writer.session_id),
+                writer
+                    .session_incarnation
+                    .clone()
+                    .ok_or("session has no incarnation")?,
+            )
         };
-        check_scope()?;
+        let bytes = serde_json::to_vec(&GeneratedTitle {
+            session_incarnation,
+            title,
+        })
+        .map_err(|error| error.to_string())?;
+        filesystem
+            .replace_private(path, &bytes)
+            .map_err(|error| error.to_string())
+    }
+
+    /// Reads only the writer summary, title sidecars, and file metadata.
+    /// Does not discover sessions or parse transcripts, including for subagents.
+    pub(crate) fn metadata(&self) -> Result<LiveSessionInfo, String> {
+        let writer = self.metadata_writer()?;
+        let filesystem = fs::best_effort_global();
         let mut metadata = writer.metadata.clone();
         if let Some(directory) = writer.path.parent() {
             metadata.title = read_display_name_with(filesystem, directory, &writer.session_id)
+                .or_else(|| {
+                    read_generated_title(
+                        filesystem,
+                        &generated_title_path(directory, &writer.session_id),
+                        writer.session_incarnation.as_deref(),
+                    )
+                    .ok()
+                    .flatten()
+                })
                 .or(metadata.title);
         }
         let file_updated = filesystem
@@ -2052,7 +2109,7 @@ impl SessionObserver {
         // abandon the domain during these reads. The final status check is the
         // read's linearization point; subsequent loss invalidates future reads.
         writer.check_ownership()?;
-        check_scope()?;
+        Self::check_metadata_scope()?;
         Ok(metadata)
     }
 
@@ -3728,7 +3785,7 @@ struct DisplayNameData {
     directory: PathBuf,
     path: PathBuf,
     output: Vec<u8>,
-    effective_title: Option<String>,
+    title: RenameTitle,
 }
 
 /// A prepared metadata replacement owns no accepted writes. Only the picker
@@ -3736,7 +3793,8 @@ struct DisplayNameData {
 #[doc(hidden)]
 pub struct PreparedDisplayName {
     replacement: fs::PreparedPrivateReplace,
-    effective_title: Option<String>,
+    filesystem: Fs,
+    title: RenameTitle,
 }
 
 impl PreparedDisplayName {
@@ -3744,7 +3802,7 @@ impl PreparedDisplayName {
         self.replacement
             .commit()
             .map_err(|error| format!("could not commit session rename: {error}"))?;
-        Ok(self.effective_title)
+        Ok(self.title.resolve(&self.filesystem))
     }
 }
 
@@ -3793,7 +3851,8 @@ pub(crate) fn prepare_display_name_in(
         })?;
     Ok(PreparedDisplayName {
         replacement,
-        effective_title: data.effective_title,
+        filesystem: filesystem.clone(),
+        title: data.title,
     })
 }
 
@@ -3839,21 +3898,27 @@ fn display_name_data_in(
         ));
     }
 
-    let generated_title = catalog_text(&authority.historical, &authority.items).0;
+    let directory = workspace_storage_directory(global_directory, &root);
     let display_name = display_name.map(validate_display_name).transpose()?;
-    let effective_title = display_name.clone().or(generated_title);
+    let title = match &display_name {
+        Some(name) => RenameTitle::Manual(name.clone()),
+        None => RenameTitle::Clear {
+            path: generated_title_path(&directory, session_id),
+            excerpt: catalog_text(&authority.historical, &authority.items).0,
+            incarnation: authority.session_incarnation,
+        },
+    };
     let metadata = SessionMetadata { display_name };
     let mut output = serde_json::to_vec(&metadata)
         .map_err(|error| format!("could not encode metadata for session {session_id}: {error}"))?;
     output.push(b'\n');
 
-    let directory = workspace_storage_directory(global_directory, &root);
     let path = metadata_path(&directory, session_id);
     Ok(DisplayNameData {
         directory,
         path,
         output,
-        effective_title,
+        title,
     })
 }
 
@@ -3875,7 +3940,7 @@ impl DisplayNameData {
                     self.path.display()
                 )
             })?;
-        Ok(self.effective_title)
+        Ok(self.title.resolve(fs::best_effort_global()))
     }
 }
 
@@ -3907,15 +3972,77 @@ fn validate_display_name(value: &str) -> Result<String, String> {
     Ok(value.to_string())
 }
 
+enum RenameTitle {
+    Manual(String),
+    Clear {
+        path: PathBuf,
+        incarnation: Option<String>,
+        excerpt: Option<String>,
+    },
+}
+
+impl RenameTitle {
+    // Generation may finish between preparation and admission of a clear.
+    fn resolve(self, filesystem: &Fs) -> Option<String> {
+        match self {
+            Self::Manual(name) => Some(name),
+            Self::Clear {
+                path,
+                incarnation,
+                excerpt,
+            } => read_generated_title(filesystem, &path, incarnation.as_deref())
+                .ok()
+                .flatten()
+                .or(excerpt),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GeneratedTitle {
+    session_incarnation: String,
+    title: String,
+}
+
+// The retired v1 catalog slot is disposable on older versions and included
+// in their delete path. Never interpret v1 catalog contents as a title.
+fn generated_title_path(directory: &Path, id: &str) -> PathBuf {
+    directory.join(format!("{id}.catalog.metadata.json"))
+}
+
+// Generated titles participate in both catalog caches, which require
+// normalized whitespace and no default-ignorable characters.
+fn normalize_generated_title(title: &str) -> Result<String, String> {
+    let title = normalize_catalog_text(&validate_display_name(title)?);
+    if title.chars().count() > 60 {
+        return Err("generated title exceeds 60 characters".into());
+    }
+    Ok(title)
+}
+
+fn read_generated_title(
+    filesystem: &Fs,
+    path: &Path,
+    incarnation: Option<&str>,
+) -> io::Result<Option<String>> {
+    let Some(incarnation) = incarnation else {
+        return Ok(None);
+    };
+    let bytes = filesystem.read(path)?;
+    Ok(serde_json::from_slice::<GeneratedTitle>(&bytes)
+        .ok()
+        .filter(|saved| saved.session_incarnation == incarnation)
+        .and_then(|saved| normalize_generated_title(&saved.title).ok()))
+}
+
 fn read_display_name_with(filesystem: &Fs, directory: &Path, session_id: &str) -> Option<String> {
-    let input = filesystem.read(metadata_path(directory, session_id)).ok()?;
-    let metadata: SessionMetadata = serde_json::from_slice(&input).ok()?;
-    metadata
-        .display_name
-        .as_deref()
-        .map(validate_display_name)
-        .transpose()
-        .ok()?
+    filesystem
+        .read(metadata_path(directory, session_id))
+        .ok()
+        .and_then(|input| serde_json::from_slice::<SessionMetadata>(&input).ok())
+        .and_then(|metadata| metadata.display_name)
+        .and_then(|name| validate_display_name(&name).ok())
 }
 
 fn catalog_for_workspace(
@@ -3958,13 +4085,25 @@ fn catalog_for_workspace_with(
     let directory = workspace_storage_directory(global_directory, &root);
     let (workspace_entries, had_workspace_index) =
         load_workspace_catalog_index(filesystem, &directory, &root);
+    // Inventory distinguishes <id>.metadata.json from <id>.catalog.metadata.json.
+    // Batch stat only present generated files; warm hits need no content reads.
+    let mut generated_slots = vec![None; index.ids.len()];
 
     // Pre-stat all scoped transcripts in batches so we verify the workspace
     // directory chain once instead of repeating ancestor lstats per file.
     let scoped_fingerprints: Vec<Option<Option<TranscriptFingerprint>>> = if index.ids.is_empty() {
         Vec::new()
     } else {
-        let names: Vec<String> = index.ids.iter().map(|id| format!("{id}.jsonl")).collect();
+        let mut names: Vec<String> = index.ids.iter().map(|id| format!("{id}.jsonl")).collect();
+        for (idx, id) in index.ids.iter().enumerate() {
+            if index
+                .metadata_present
+                .contains(&format!("{}.catalog", id.to_ascii_lowercase()))
+            {
+                generated_slots[idx] = Some(names.len());
+                names.push(format!("{id}.catalog.metadata.json"));
+            }
+        }
         let stat_chunk = |chunk: &[String]| -> Vec<Option<Option<TranscriptFingerprint>>> {
             match filesystem.batch_metadata(&directory, chunk) {
                 Ok(results) => results
@@ -4026,6 +4165,11 @@ fn catalog_for_workspace_with(
         }
     };
 
+    let generated_fingerprint = |idx: usize| match generated_slots[idx] {
+        Some(slot) => scoped_fingerprints[slot].as_ref(),
+        None => Some(&None),
+    };
+
     enum CachedLookup {
         Hit(CatalogEntry, Option<(String, WorkspaceCatalogRecord)>),
         Subagent(Option<(String, WorkspaceCatalogRecord)>),
@@ -4075,7 +4219,10 @@ fn catalog_for_workspace_with(
                     Err(_) => return None,
                 }
             }
-            Some(CatalogFingerprint { candidates })
+            Some(CatalogFingerprint {
+                candidates,
+                generated: generated_fingerprint(idx)?.clone(),
+            })
         })();
         if let Some(fp) = fingerprint.as_ref()
             && let Some(record) = workspace_entries.get(id)
@@ -4145,6 +4292,7 @@ fn catalog_for_workspace_with(
         if !needs_extra_io
             && let Some(scoped_fp) = scoped_fingerprints.get(idx).and_then(|fp| fp.as_ref())
             && let Some(record) = workspace_entries.get(id)
+            && generated_fingerprint(idx) == Some(&record.fingerprint.generated)
             && record.fingerprint.candidates[0] == *scoped_fp
             && record.fingerprint.candidates[1].is_none()
             && record.fingerprint.candidates[2].is_none()
@@ -4323,8 +4471,23 @@ fn catalog_for_workspace_with(
             forked_from: authority.forked_from,
             forked_from_incarnation: authority.forked_from_incarnation,
         };
+        // Cache the incarnation-checked title with its fingerprint. Manual
+        // overrides remain outside the catalog, so clearing reveals it again.
+        let generated = if fingerprint.as_ref().is_none_or(|fp| fp.generated.is_some()) {
+            read_generated_title(
+                filesystem,
+                &generated_title_path(&directory, id),
+                entry.session_incarnation.as_deref(),
+            )
+        } else {
+            Ok(None)
+        };
+        // A transient read failure must not cache an excerpt indefinitely.
+        let cacheable = generated.is_ok();
+        entry.title = generated.ok().flatten().or(entry.title);
         // Isolated startup readers remain read-only.
         if backfill
+            && cacheable
             && let Some(fingerprint) = fingerprint.clone()
             && backfill_catalog(
                 filesystem,
@@ -9174,6 +9337,76 @@ mod tests {
     }
 
     #[test]
+    fn generated_title_survives_rename_cache_and_resume() {
+        let storage = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let (root, storage) = (root.path(), storage.path());
+        let opened = open_in(
+            root,
+            storage,
+            "active",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "Prompt excerpt")],
+        )
+        .unwrap();
+        let check = |observer: &SessionObserver, title: &str| {
+            assert_eq!(observer.metadata().unwrap().title.as_deref(), Some(title));
+            let listed = catalog_for_workspace(root, storage).unwrap();
+            assert_eq!(listed[0].title.as_deref(), Some(title));
+        };
+        check(&opened.observer, "Prompt excerpt");
+        assert!(opened.observer.can_save_generated_title());
+        opened
+            .observer
+            .save_generated_title("Initial    title❤️")
+            .unwrap();
+        check(&opened.observer, "Initial title❤");
+        let directory = workspace_storage_directory(storage, &root.canonicalize().unwrap());
+        let cache: CachedCatalog =
+            serde_json::from_slice(&fs::read(catalog_metadata_path(&directory, "active")).unwrap())
+                .unwrap();
+        assert!(cache.fingerprint.generated.is_some());
+        assert!(valid_cached_catalog_entry(&cache.entry, "active"));
+        assert_eq!(cache.entry.title.as_deref(), Some("Initial title❤"));
+        check(&opened.observer, "Initial title❤");
+        set_display_name_in(root, storage, "active", Some("My name")).unwrap();
+        check(&opened.observer, "My name");
+        let clear =
+            display_name_data_in(fs::best_effort_global(), root, storage, "active", None).unwrap();
+        opened
+            .observer
+            .save_generated_title("Generated title")
+            .unwrap();
+        check(&opened.observer, "My name");
+        let reset = clear.commit().unwrap();
+        assert_eq!(reset.as_deref(), Some("Generated title"));
+        check(&opened.observer, "Generated title");
+        assert!(
+            opened
+                .observer
+                .save_generated_title("invalid\nname")
+                .is_err()
+        );
+        drop(opened);
+        let resumed = open_in(root, storage, "active", true, false, vec![]).unwrap();
+        check(&resumed.observer, "Generated title");
+        let path = generated_title_path(&directory, "active");
+        assert_eq!(path.file_name().unwrap(), "active.catalog.metadata.json");
+        fs::write(
+            &path,
+            br#"{"session_incarnation":"stale","title":"Another session"}"#,
+        )
+        .unwrap();
+        check(&resumed.observer, "Prompt excerpt");
+        fs::write(&path, b"invalid\nname").unwrap();
+        check(&resumed.observer, "Prompt excerpt");
+        drop(resumed);
+        delete_in(root, storage, "active").unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn catalog_text_omits_terminal_controls_and_skips_control_only_parts() {
         let items = vec![
             Item::text(ItemKind::User, "\u{1b}\u{7}"),
@@ -10954,6 +11187,9 @@ mod tests {
             assert_eq!(writer.generation, generation);
         }
         assert!(!transcript_path(root.path(), "abc").exists());
+        assert!(!opened.observer.can_save_generated_title());
+        assert!(opened.observer.save_generated_title("Stale title").is_err());
+        assert!(!generated_title_path(&scoped_directory(root.path()), "abc").exists());
         drop(other);
     }
 
@@ -11971,6 +12207,13 @@ mod tests {
                 .contains("poisoned")
         );
         assert!(opened.observer.metadata().unwrap_err().contains("poisoned"));
+        assert!(
+            opened
+                .observer
+                .save_generated_title("Stale title")
+                .unwrap_err()
+                .contains("poisoned")
+        );
         assert!(opened.observer.commit_creation().is_err());
         assert!(opened.observer.prepare_creation().is_err());
         let original = fs::read(&path).unwrap();
@@ -12296,6 +12539,13 @@ mod tests {
                 opened
                     .observer
                     .metadata()
+                    .unwrap_err()
+                    .contains("awaiting publication")
+            );
+            assert!(
+                opened
+                    .observer
+                    .save_generated_title("Unpublished title")
                     .unwrap_err()
                     .contains("awaiting publication")
             );

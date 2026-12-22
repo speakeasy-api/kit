@@ -133,6 +133,12 @@ pub(super) fn expand_items(skills: &[Skill], items: &mut [Item]) {
         expanded.push_str("\n\nUser arguments:\n");
         expanded.push_str(args);
     }
+    // Keep the bounded command for auxiliary summaries without forwarding
+    // the expanded skill body, local paths, or resource list.
+    text.metadata.insert(
+        super::ORIGINAL_COMMAND.into(),
+        text.text.chars().take(1000).collect::<String>().into(),
+    );
     text.text = expanded;
 }
 
@@ -685,6 +691,10 @@ mod tests {
         );
         let mut items = vec![Item::text(ItemKind::User, "/review focus on tests")];
         expand_items(&skills, &mut items);
+        assert_eq!(
+            crate::runtime::titles::prompt_text(&items[0]).as_deref(),
+            Some("/review focus on tests")
+        );
         let Part::Text(text) = &items[0].parts[0] else {
             panic!("text")
         };

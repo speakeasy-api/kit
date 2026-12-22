@@ -57,6 +57,7 @@ struct Activity {
 /// be rolled back or safely retried after unwind or cancellation.
 #[derive(Clone)]
 pub(crate) struct SessionActivity {
+    late_title_cost: Arc<tokio::sync::Notify>,
     pub(super) tool_projection: Arc<std::sync::OnceLock<super::tool_projection::Subscription>>,
     state: Arc<Mutex<Activity>>,
     project: Arc<dyn Fn(Transition) -> Result<(), AcpRuntimeError> + Send + Sync>,
@@ -67,6 +68,7 @@ impl SessionActivity {
         project: impl Fn(Transition) -> Result<(), AcpRuntimeError> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            late_title_cost: Default::default(),
             tool_projection: Arc::new(std::sync::OnceLock::new()),
             state: Arc::new(Mutex::new(Activity::default())),
             project: Arc::new(project),
@@ -118,6 +120,26 @@ impl SessionActivity {
         if state.state != State::Unavailable && state.current.is_some() {
             state.session_usage.cost.add(cost);
         }
+    }
+
+    // A title may settle after the owning turn goes idle. Add its final cost
+    // once to the session, without touching provisional foreground usage.
+    pub(super) fn record_title_cost(&self, cost: agentkit_core::CostUsage) {
+        if let Ok(mut state) = self.state.lock()
+            && state.state != State::Unavailable
+        {
+            state.session_usage.cost.add(Some(cost));
+            // Active turns include this charge in their terminal projection.
+            // Wake the actor after settlement, never call a sink from Drop.
+            if state.current.is_none() {
+                drop(state);
+                self.late_title_cost.notify_one();
+            }
+        }
+    }
+
+    pub(super) async fn wait_for_late_title_cost(&self) {
+        self.late_title_cost.notified().await;
     }
 
     pub(super) fn session_usage(&self) -> Option<super::usage::SessionUsage> {
