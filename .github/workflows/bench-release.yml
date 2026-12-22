@@ -5,32 +5,16 @@ on:
 permissions:
   contents: read
 jobs:
-  benchmark:
+  build:
+    runs-on: blacksmith-32vcpu-ubuntu-2404
     strategy:
       fail-fast: false
       matrix:
-        arch: [amd64, arm64]
-        cores: [16, 32]
-    runs-on: blacksmith-${{ matrix.cores }}vcpu-ubuntu-2404${{ matrix.arch == 'arm64' && '-arm' || '' }}
-    timeout-minutes: 25
+        variant: [baseline, units, balanced, incremental, no-lto]
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
-        with:
-          cache-key: kit-allocator-trial-${{ matrix.arch }}-${{ matrix.cores }}
-      - run: scripts/docker-build.sh alpine --output type=oci,dest=/tmp/cold.tar
-      - run: |
-          python3 - <<'PY'
-          import re, pathlib
-          for path in map(pathlib.Path, ['Cargo.toml','Cargo.lock']):
-              text=path.read_text()
-              if path.name=='Cargo.lock':
-                  text,n=re.subn(r'(name = "kit(?:-core|-tui|-fs|-plugins)?"\nversion = ")0\.3\.10"',r'\g<1>0.4.0"',text)
-                  assert n==5,n
-              else:
-                  text=text.replace('version = "0.3.10"','version = "0.4.0"',1)
-              path.write_text(text)
-          PY
-          scripts/docker-build.sh alpine --output type=oci,dest=/tmp/warm.tar
+      - uses: jdx/mise-action@v4
+      - run: python3 .github/measure.py ${{ matrix.variant }}
