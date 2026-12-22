@@ -1,0 +1,153 @@
+name: Setup Rust CI with Sticky Disk
+description: Mounts a per-job Blacksmith sticky disk, provisions the pinned Rust toolchain from mise.toml, caches cargo-nextest, runs pre-check disk protection, and restores content-addressed source mtimes.
+
+inputs:
+  cache-key:
+    description: Unique per-job cache key suffix (e.g. test-core, lint, build-linux).
+    required: true
+  install-nextest:
+    description: Whether to ensure cargo-nextest is installed and cached on the sticky disk.
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Mount sticky disk
+      uses: useblacksmith/stickydisk@v1
+      with:
+        key: kit-ci-${{ inputs.cache-key }}-v1
+        path: ${{ runner.temp }}/ci-cache
+        # Fork PRs mount the shared sticky disk read-only (commit=false) so
+        # untrusted pull requests cannot poison shared toolchains or artifacts.
+        commit: ${{ (github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository) && 'on-change' || 'false' }}
+
+    - name: Configure Cargo, Rustup, and pinned Rust toolchain
+      id: toolchain
+      shell: bash
+      env:
+        INSTALL_NEXTEST: ${{ inputs.install-nextest }}
+        NEXTEST_VERSION: "0.9.140"
+        CI_CACHE_DIR: ${{ runner.temp }}/ci-cache
+      run: |
+        set -euo pipefail
+
+        CARGO_HOME="$CI_CACHE_DIR/cargo"
+        RUSTUP_HOME="$CI_CACHE_DIR/rustup"
+        CARGO_TARGET_DIR="$CI_CACHE_DIR/target"
+        mkdir -p "$CARGO_HOME/bin" "$RUSTUP_HOME" "$CARGO_TARGET_DIR"
+
+        {
+          echo "CI_CACHE_DIR=$CI_CACHE_DIR"
+          echo "CARGO_HOME=$CARGO_HOME"
+          echo "RUSTUP_HOME=$RUSTUP_HOME"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR"
+          echo "CARGO_INCREMENTAL=1"
+          echo "CARGO_TERM_COLOR=always"
+        } >> "$GITHUB_ENV"
+
+        export CARGO_HOME RUSTUP_HOME CARGO_TARGET_DIR
+
+        # Single source of truth: read pinned Rust version, profile, and components from mise.toml.
+        eval "$(python3 - <<'PY'
+        import shlex, tomllib
+        with open("mise.toml", "rb") as f:
+            rust = tomllib.load(f)["tools"]["rust"]
+        if isinstance(rust, str):
+            version, profile, components = rust, "minimal", ""
+        else:
+            version = str(rust["version"])
+            profile = str(rust.get("profile", "minimal"))
+            components = str(rust.get("components", ""))
+        print(f"RUST_VERSION={shlex.quote(version)}")
+        print(f"RUST_PROFILE={shlex.quote(profile)}")
+        print(f"RUST_COMPONENTS={shlex.quote(components)}")
+        PY
+        )"
+
+        toolchain_spec="${RUST_VERSION}|${RUST_PROFILE}|${RUST_COMPONENTS}"
+
+        find_toolchain_dir() {
+          [ -f "$RUSTUP_HOME/.kit-toolchain-spec" ] || return 1
+          [ "$(cat "$RUSTUP_HOME/.kit-toolchain-spec")" = "$toolchain_spec" ] || return 1
+          local dir
+          for dir in "$RUSTUP_HOME/toolchains/${RUST_VERSION}-"*; do
+            if [ -x "$dir/bin/cargo" ] && [ -x "$dir/bin/rustc" ] && [ -x "$dir/bin/rustfmt" ] && [ -x "$dir/bin/cargo-clippy" ]; then
+              printf '%s\n' "$dir"
+              return 0
+            fi
+          done
+          return 1
+        }
+
+        if ! toolchain_dir="$(find_toolchain_dir)"; then
+          # On a toolchain version or component change, prune old toolchains and
+          # stale target artifacts immediately (100% of compiled artifacts are invalidated).
+          if [ -d "$RUSTUP_HOME/toolchains" ] && [ -n "$(ls -A "$RUSTUP_HOME/toolchains" 2>/dev/null)" ]; then
+            echo "Rust toolchain spec changed ($toolchain_spec); removing old toolchains and stale target artifacts"
+            rm -rf "$RUSTUP_HOME/toolchains/"* "$CI_CACHE_DIR/src-mtimes.json"
+            find "$CARGO_TARGET_DIR" -mindepth 1 -maxdepth 1 ! -name CACHEDIR.TAG -exec rm -rf {} +
+          fi
+
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --no-modify-path --default-toolchain none
+            export PATH="$CARGO_HOME/bin:$PATH"
+          fi
+
+          comp_args=()
+          IFS=',' read -ra comps <<< "$RUST_COMPONENTS"
+          for c in "${comps[@]}"; do
+            c="${c//[[:space:]]/}"
+            [ -n "$c" ] && comp_args+=(--component "$c")
+          done
+
+          rustup toolchain install "$RUST_VERSION" --profile "$RUST_PROFILE" ${comp_args[@]+"${comp_args[@]}"} --no-self-update
+          printf '%s' "$toolchain_spec" > "$RUSTUP_HOME/.kit-toolchain-spec"
+          toolchain_dir="$(find_toolchain_dir)"
+        fi
+
+        echo "$toolchain_dir/bin" >> "$GITHUB_PATH"
+        echo "$CARGO_HOME/bin" >> "$GITHUB_PATH"
+
+        need_nextest=false
+        if [ "$INSTALL_NEXTEST" = "true" ]; then
+          if [ ! -x "$CARGO_HOME/bin/cargo-nextest" ] \
+            || ! "$CARGO_HOME/bin/cargo-nextest" --version | grep -qE "^cargo-nextest ${NEXTEST_VERSION}([[:space:]]|$)"; then
+            rm -f "$CARGO_HOME/bin/cargo-nextest"
+            need_nextest=true
+          fi
+        fi
+        echo "need_nextest=$need_nextest" >> "$GITHUB_OUTPUT"
+
+    - name: Install cargo-nextest (cache miss)
+      if: inputs.install-nextest == 'true' && steps.toolchain.outputs.need_nextest == 'true'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: cargo-nextest@0.9.140
+
+    - name: Persist cargo-nextest onto sticky disk
+      if: inputs.install-nextest == 'true' && steps.toolchain.outputs.need_nextest == 'true'
+      shell: bash
+      run: |
+        set -euo pipefail
+        src="$(command -v cargo-nextest)"
+        if [ "$src" != "$CARGO_HOME/bin/cargo-nextest" ]; then
+          tmp="$CARGO_HOME/bin/.cargo-nextest.tmp.$$"
+          install -m 755 "$src" "$tmp"
+          mv -f "$tmp" "$CARGO_HOME/bin/cargo-nextest"
+        fi
+
+    - name: Ensure Linux build prerequisites
+      shell: bash
+      run: |
+        if ! (command -v cc >/dev/null && command -v cmake >/dev/null && command -v pkg-config >/dev/null); then
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+        fi
+
+    - name: Pre-check sticky disk health and restore source mtimes
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 scripts/sweep-cargo-target.py --pre-check --cargo-home "$CARGO_HOME" "$CARGO_TARGET_DIR"
+        python3 scripts/sync-ci-mtimes.py restore "$CI_CACHE_DIR/src-mtimes.json"

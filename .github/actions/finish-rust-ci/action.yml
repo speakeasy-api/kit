@@ -1,0 +1,13 @@
+name: Finalize Rust CI Sticky Disk
+description: Records updated source mtimes and sweeps the persistent Cargo target and cache directories before the sticky disk snapshots.
+
+runs:
+  using: composite
+  steps:
+    - name: Save source mtimes and sweep sticky disk
+      if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 scripts/sync-ci-mtimes.py save "$CI_CACHE_DIR/src-mtimes.json"
+        python3 scripts/sweep-cargo-target.py --cargo-home "$CARGO_HOME" "$CARGO_TARGET_DIR"
