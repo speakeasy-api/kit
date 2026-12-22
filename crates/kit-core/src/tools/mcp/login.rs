@@ -153,7 +153,9 @@ mod tests {
         )
         .unwrap();
         let storage = CredentialStorage::Filesystem(dir.path().join("oauth"));
-        let runtime = connect(Some(&path), &[], true, storage).await.unwrap();
+        let runtime = connect_with_initialization(Some(&path), &[], true, storage, false)
+            .await
+            .unwrap();
         (dir, peer, runtime)
     }
 
@@ -265,6 +267,29 @@ mod tests {
             runtime.inner.servers.read().await["remote"].status,
             ServerStatus::Connected
         ));
+    }
+
+    #[tokio::test]
+    async fn authenticate_rechecks_shared_login_after_in_flight_initialization() {
+        let (_dir, peer, runtime) = fixture(true).await;
+        let authority = authority(&runtime).await;
+        let (release, started) = peer.block_next().await;
+        runtime.spawn_eager_initialization();
+        // Startup has read the empty store but hasn't published the 401.
+        tokio::time::timeout(CONNECT_TIMEOUT, started)
+            .await
+            .expect("startup did not reach the private endpoint")
+            .unwrap();
+        let login = claim(&authority).await;
+        login.commit(credentials(None)).await.unwrap();
+
+        let mut auth =
+            std::pin::pin!(runtime.authorize("remote", "test".into(), AuthAction::Authenticate));
+        assert!(futures_util::poll!(auth.as_mut()).is_pending());
+        // Drain any reload admitted by authorize before startup finishes.
+        runtime.reload_config().await.unwrap();
+        release.send(()).unwrap();
+        assert_eq!(auth.await.unwrap()["status"], "authenticated");
     }
 
     #[tokio::test]
