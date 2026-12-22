@@ -1461,7 +1461,11 @@ req = json.loads(sys.stdin.readline())
 items = req['params']['event']['items']
 current = json.dumps(items[-1])
 if 'remove this prompt' in current:
-    effects = [{'type':'modify','target':'request','operation':'replace','value':[items[-2]]}]
+    previous = next(item for item in items if 'denied sentinel' in json.dumps(item))
+    if 'fresh ID' in current:
+        previous['id'] = 'rebuilt'
+        previous['parts'][0]['id'] = 'rebuilt/0'
+    effects = [{'type':'modify','target':'request','operation':'replace','value':[previous]}]
 elif 'accepted question' in current:
     effects = []
 else:
@@ -1486,14 +1490,19 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
     client.start_prompt(3, id, "denied sentinel").await;
     client.wait_idle().await;
     if event == "model.request.before" {
-        client.start_prompt(4, id, "remove this prompt").await;
-        let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-        assert_eq!(body["model"], "test/model");
-        assert!(body["messages"].to_string().contains("denied sentinel"));
-        release.send("History only").unwrap();
-        client.wait_idle().await;
+        for (request, text) in [
+            (4, "remove this prompt"),
+            (5, "remove this prompt with fresh ID"),
+        ] {
+            client.start_prompt(request, id, text).await;
+            let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+            assert_eq!(body["model"], "test/model");
+            assert!(body["messages"].to_string().contains("denied sentinel"));
+            release.send("History only").unwrap();
+            client.wait_idle().await;
+        }
     }
-    client.start_prompt(5, id, "accepted question").await;
+    client.start_prompt(6, id, "accepted question").await;
     let mut models = Vec::new();
     for _ in 0..2 {
         let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();

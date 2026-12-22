@@ -43,18 +43,25 @@ fn edited_prompt_index(originals: &[Item], messages: &[&CanonicalMessage]) -> Op
     if let Some(index) = messages.iter().position(|message| message.id == id) {
         return Some(index);
     }
-    // A replacement may have a new ID. Only accept an unambiguous new user
-    // message, never a retained historical ID (even if it was reordered).
-    let retained: HashSet<_> = history
+    // A fresh ID can identify a rewritten first prompt, but with user history
+    // it could just as easily be a rebuilt copy of a previously denied input.
+    if history.iter().any(|item| item.kind == ItemKind::User) {
+        return None;
+    }
+    let mut replacements = messages
         .iter()
         .enumerate()
-        .map(|(index, item)| super::item_id(item, index))
-        .collect();
-    let mut replacements = messages.iter().enumerate().filter(|(_, message)| {
-        message.role == CanonicalMessageRole::User && !retained.contains(&message.id)
-    });
-    let (index, _) = replacements.next()?;
-    replacements.next().is_none().then_some(index)
+        .filter(|(_, message)| message.role == CanonicalMessageRole::User);
+    let (index, replacement) = replacements.next()?;
+    if replacements.next().is_some()
+        || history
+            .iter()
+            .enumerate()
+            .any(|(i, item)| super::item_id(item, i) == replacement.id)
+    {
+        return None;
+    }
+    Some(index)
 }
 
 /// Model adapter that reports session start and model calls to agent hooks.
