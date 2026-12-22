@@ -10,15 +10,27 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        flavor: [alpine]
-    runs-on: ${{ matrix.arch == 'amd64' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404-arm' }}
+        cores: [16, 32]
+    runs-on: blacksmith-${{ matrix.cores }}vcpu-ubuntu-2404${{ matrix.arch == 'arm64' && '-arm' || '' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
-      - run: scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/cold.tar
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
+        with:
+          cache-key: kit-allocator-trial-${{ matrix.arch }}-${{ matrix.cores }}
+      - run: scripts/docker-build.sh alpine --output type=oci,dest=/tmp/cold.tar
       - run: |
-          echo '// changed source' >> src/main.rs
-          echo '// changed core' >> crates/kit-core/src/lib.rs
-          scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/warm.tar
+          python3 - <<'PY'
+          import re, pathlib
+          for path in map(pathlib.Path, ['Cargo.toml','Cargo.lock']):
+              text=path.read_text()
+              if path.name=='Cargo.lock':
+                  text,n=re.subn(r'(name = "kit(?:-core|-tui|-fs|-plugins)?"\nversion = ")0\.3\.10"',r'\g<1>0.4.0"',text)
+                  assert n==5,n
+              else:
+                  text=text.replace('version = "0.3.10"','version = "0.4.0"',1)
+              path.write_text(text)
+          PY
+          scripts/docker-build.sh alpine --output type=oci,dest=/tmp/warm.tar
