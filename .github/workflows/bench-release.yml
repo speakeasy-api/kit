@@ -5,12 +5,39 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
+  alpine:
+    runs-on: blacksmith-32vcpu-ubuntu-2404-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [baseline, core-size, workspace-size, size-no-lto]
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
+        with:
+          cache-key: kit-profile-trial-${{ matrix.profile }}
+      - run: |
+          case ${{ matrix.profile }} in
+            core-size) printf '\n[profile.release.package.kit-core]\nopt-level = "s"\n' >> Cargo.toml ;;
+            workspace-size) printf '\n[profile.release]\nopt-level = "s"\n[profile.release.package."*"]\nopt-level = 3\n' >> Cargo.toml ;;
+            size-no-lto) printf '\n[profile.release]\nopt-level = "s"\nlto = "off"\n[profile.release.package."*"]\nopt-level = 3\n' >> Cargo.toml ;;
+          esac
+          scripts/docker-build.sh alpine --output type=oci,dest=/tmp/cold.tar
+      - run: |
+          python3 .github/bump.py
+          scripts/docker-build.sh alpine --load
+          docker run --rm kit:0.4.0-alpine --version
+          docker image inspect kit:0.4.0-alpine --format '{{.Size}}'
+          docker run --rm kit:0.4.0-alpine sessions
+  native:
     runs-on: blacksmith-32vcpu-ubuntu-2404
     strategy:
       fail-fast: false
       matrix:
-        variant: [size, light, medium, split, tiny]
+        variant: [baseline, core-size, workspace-size, size-no-lto]
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4

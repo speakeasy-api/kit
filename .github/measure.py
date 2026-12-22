@@ -3,8 +3,10 @@ import subprocess as sp, time, statistics, os, re, sys, json, tempfile
 variant=sys.argv[1]
 root=Path('Cargo.toml'); lock=Path('Cargo.lock')
 toml=root.read_text(); locked=lock.read_text()
-profiles={'size':'"s"','light':'1','medium':'2','split':'3','tiny':'"z"'}
 profile=''
+if variant=='core-size': profile='\n[profile.release.package.kit-core]\nopt-level="s"\n'
+if variant.startswith('workspace') or variant.startswith('size-no'):
+    profile='\n[profile.release]\nopt-level="s"\n'+('lto="off"\n' if variant=='size-no-lto' else '')+'[profile.release.package."*"]\nopt-level=3\n'
 def version(v,only=False):
     root.write_text((toml.replace('version.workspace = true',f'version = "{v}"',1) if only else toml.replace('version = "0.3.10"',f'version = "{v}"',1))+profile)
     names='kit' if only else 'kit(?:-core|-fs|-plugins|-tui)?'
@@ -29,7 +31,5 @@ def runtime(label):
     sp.run(['rustc','--edition','2024','-C','opt-level=3','-L','dependency=target/release/deps','--extern','kit_core='+str(lib),'.github/throughput.rs','-o','/tmp/runtime'],check=True)
     results=sp.check_output(['/tmp/runtime'],text=True).splitlines()[1:]
     print('RUNTIME',label,results,flush=True)
-version('0.3.10');measure('cold');runtime('base')
-profile='\n[profile.release.package.kit-core]\nopt-level='+profiles[variant]+'\n'
-if variant=='split':profile+='codegen-units=32\n'
+version('0.3.10');measure('cold')
 version('0.4.0');measure('workspace');runtime(variant)
