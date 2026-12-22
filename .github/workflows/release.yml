@@ -370,102 +370,6 @@ jobs:
           path: dist/kit-*.tar.gz
           if-no-files-found: error
 
-  macos-app-arm64:
-    needs: [verify, macos-cli-arm64]
-    runs-on: blacksmith-6vcpu-macos-15
-    outputs:
-      signed: ${{ steps.signing.outputs.enabled }}
-    env:
-      MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-      MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
-      APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
-      APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
-      APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
-    steps:
-      - uses: useblacksmith/checkout@v1
-        with:
-          ref: ${{ needs.verify.outputs.source_sha }}
-          persist-credentials: false
-      - uses: ./.github/actions/checkout-release-candidate
-        with:
-          release-sha: ${{ needs.verify.outputs.release_sha }}
-      - uses: actions/download-artifact@v4
-        with:
-          name: kit-macos-cli-arm64
-          path: ${{ runner.temp }}/macos-cli
-      - name: Install shared release helper
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-        run: |
-          mkdir -p target/aarch64-apple-darwin/release
-          tar -xzf "$RUNNER_TEMP/macos-cli/kit-v${RELEASE_VERSION}-aarch64-apple-darwin.tar.gz" \
-            -C target/aarch64-apple-darwin/release kit
-          test -x target/aarch64-apple-darwin/release/kit
-      - name: Check optional signing credentials
-        id: signing
-        shell: bash
-        run: |
-          if [[ '${{ inputs.sign_macos }}' != true ]]; then
-            echo "::warning::Apple signing and notarization disabled; publishing unsigned macOS artifacts."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          credentials=(
-            MACOS_CERTIFICATE_P12_BASE64
-            MACOS_CERTIFICATE_PASSWORD
-            MACOS_SIGNING_IDENTITY
-            APPLE_API_KEY_P8_BASE64
-            APPLE_API_KEY_ID
-            APPLE_API_ISSUER_ID
-          )
-          configured=0
-          for name in "${credentials[@]}"; do
-            if [[ -n ${!name:-} ]]; then
-              configured=$((configured + 1))
-            fi
-          done
-          if [[ $configured -eq 0 ]]; then
-            echo "Apple credentials are not configured; building an unsigned macOS release."
-            echo "enabled=false" >> "$GITHUB_OUTPUT"
-          elif [[ $configured -eq ${#credentials[@]} ]]; then
-            echo "enabled=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Apple signing credentials are only partially configured." >&2
-            exit 1
-          fi
-      - name: Import Developer ID certificate
-        if: steps.signing.outputs.enabled == 'true'
-        shell: bash
-        run: |
-          keychain=$RUNNER_TEMP/kit-signing.keychain-db
-          certificate=$RUNNER_TEMP/kit-signing.p12
-          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$certificate"
-          security create-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$keychain"
-          security set-keychain-settings -lut 21600 "$keychain"
-          security unlock-keychain -p "$MACOS_CERTIFICATE_PASSWORD" "$keychain"
-          security import "$certificate" -P "$MACOS_CERTIFICATE_PASSWORD" \
-            -f pkcs12 -k "$keychain" -T /usr/bin/codesign
-          security set-key-partition-list -S apple-tool:,apple: -s \
-            -k "$MACOS_CERTIFICATE_PASSWORD" "$keychain"
-          security list-keychains -d user -s "$keychain" login.keychain-db
-      - uses: jdx/mise-action@v4
-      - name: Archive, sign, notarize, and package app
-        shell: bash
-        env:
-          SIGN_RELEASE: ${{ steps.signing.outputs.enabled }}
-          KIT_ARCHIVE_PATH: ${{ runner.temp }}/Kit.xcarchive
-        run: |
-          mise run macos:archive
-          mise run macos:package -- \
-            "$KIT_ARCHIVE_PATH/Products/Applications/Kit.app" dist "${{ needs.verify.outputs.version }}"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: kit-macos-app-arm64
-          path: dist/Kit-*
-          if-no-files-found: error
-
   release-notes:
     needs: [verify, linux]
     runs-on: blacksmith-2vcpu-ubuntu-2404
@@ -524,7 +428,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [verify, linux, macos-cli-arm64, macos-app-arm64, container-build, release-notes]
+    needs: [verify, linux, macos-cli-arm64, container-build, release-notes]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -587,7 +491,7 @@ jobs:
         run: |
           cd dist
           prerelease=${{ needs.verify.outputs.prerelease }}
-          assets=(kit-*.tar.gz Kit-*.zip)
+          assets=(kit-*.tar.gz)
           if [[ $prerelease == false ]]; then
             python3 ../scripts/generate-agent-manifest.py "$RELEASE_VERSION" .
             assets+=(agent.json)
