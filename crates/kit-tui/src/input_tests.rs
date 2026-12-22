@@ -301,9 +301,12 @@ fn run_pty(case: &str) {
         // SAFETY: fd points to one initialized pollfd.
         if unsafe { libc::poll(&mut fd, 1, 20) } > 0 {
             let mut bytes = [0; 4096];
+            // The child can exit with DONE still queued. Drain the slave's
+            // output until EOF (or EIO on Linux) before checking the transcript.
             match master.read(&mut bytes) {
+                Ok(0) => break,
                 Ok(count) => output.push_str(&String::from_utf8_lossy(&bytes[..count])),
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => {}
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
                 Err(error) => panic!("{case}: {error}"),
             }
         }
@@ -348,29 +351,29 @@ fn run_pty(case: &str) {
         }
         if case == "hangup" && output.contains("INPUT_TEST:HANGUP") {
             drop(master);
-            let status = loop {
-                assert!(Instant::now() < deadline, "{case} never exited: {output:?}");
-                if let Some(status) = child.0.try_wait().unwrap() {
-                    break status;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            };
-            assert!(status.success(), "{case} failed ({status}): {output:?}");
-            return;
-        }
-        if let Some(status) = child.0.try_wait().unwrap() {
-            assert!(status.success(), "{case} failed ({status}): {output:?}");
-            assert!(output.contains("INPUT_TEST:DONE"), "{case}: {output:?}");
-            let expected_queries = if case.starts_with("handoff") || case == "setup_failure" {
-                2
-            } else {
-                1
-            };
-            assert!(
-                status_queries >= expected_queries,
-                "{case}: actual image detection skipped its queries: {output:?}"
-            );
             break;
         }
     }
+    let status = loop {
+        assert!(Instant::now() < deadline, "{case} never exited: {output:?}");
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(status.success(), "{case} failed ({status}): {output:?}");
+    if case == "hangup" {
+        assert!(output.contains("INPUT_TEST:HANGUP"), "{case}: {output:?}");
+        return;
+    }
+    assert!(output.contains("INPUT_TEST:DONE"), "{case}: {output:?}");
+    let expected_queries = if case.starts_with("handoff") || case == "setup_failure" {
+        2
+    } else {
+        1
+    };
+    assert!(
+        status_queries >= expected_queries,
+        "{case}: actual image detection skipped its queries: {output:?}"
+    );
 }
