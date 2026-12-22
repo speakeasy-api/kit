@@ -31,7 +31,6 @@ jobs:
       previous_tag: ${{ steps.release.outputs.previous_tag }}
       source_sha: ${{ steps.release.outputs.source_sha }}
       release_sha: ${{ steps.release.outputs.release_sha }}
-      prerelease: ${{ steps.release.outputs.prerelease }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -207,7 +206,6 @@ jobs:
           echo "previous_tag=$previous_tag" >> "$GITHUB_OUTPUT"
           echo "source_sha=$source_sha" >> "$GITHUB_OUTPUT"
           echo "release_sha=$release_sha" >> "$GITHUB_OUTPUT"
-          echo "prerelease=false" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: release-candidate
@@ -473,12 +471,9 @@ jobs:
           RELEASE_SHA: ${{ needs.verify.outputs.release_sha }}
         shell: bash
         run: |
-          remote_main=$(
-            git ls-remote --heads origin refs/heads/main | cut -f1
-          )
-          remote_tag=$(
-            git ls-remote --tags --refs origin "refs/tags/$RELEASE_TAG" | cut -f1
-          )
+          refs=$(git ls-remote --refs origin refs/heads/main "refs/tags/$RELEASE_TAG")
+          remote_main=$(awk '$2 == "refs/heads/main" {print $1}' <<< "$refs")
+          remote_tag=$(awk -v tag="refs/tags/$RELEASE_TAG" '$2 == tag {print $1}' <<< "$refs")
 
           if [[ $remote_main == "$SOURCE_SHA" && -z $remote_tag ]]; then
             git push --atomic \
@@ -513,49 +508,32 @@ jobs:
         shell: bash
         run: |
           cd dist
-          prerelease=${{ needs.verify.outputs.prerelease }}
-          assets=(kit-*.tar.gz)
-          if [[ $prerelease == false ]]; then
-            python3 ../scripts/generate-agent-manifest.py "$RELEASE_VERSION" .
-            assets+=(agent.json)
-          fi
+          python3 ../scripts/generate-agent-manifest.py "$RELEASE_VERSION" .
+          assets=(kit-*.tar.gz agent.json)
           sha256sum "${assets[@]}" > SHA256SUMS
           assets+=(SHA256SUMS)
-          title="Kit $RELEASE_VERSION"
+
+          release_args=(
+            --repo "$GITHUB_REPOSITORY"
+            --title "Kit $RELEASE_VERSION"
+            --notes-file ../release-notes.md
+          )
+          latest_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if git merge-base --is-ancestor "$latest_tag" "${{ needs.verify.outputs.release_sha }}"; then
+            release_args+=(--latest)
+          else
+            release_args+=(--latest=false)
+          fi
+
+          # Creation publishes the assets and metadata together. Only a resumed
+          # draft or published release needs separate upload and edit calls.
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" \
               --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$RELEASE_TAG" "${release_args[@]}" --draft=false --prerelease=false
           else
-            create_args=(
-              "$RELEASE_TAG" "${assets[@]}"
-              --repo "$GITHUB_REPOSITORY"
-              --verify-tag
-              --title "$title"
-              --notes-file ../release-notes.md
-            )
-            if [[ $prerelease == true ]]; then
-              create_args+=(--prerelease)
-            fi
-            gh release create "${create_args[@]}"
+            gh release create "$RELEASE_TAG" "${assets[@]}" "${release_args[@]}" --verify-tag
           fi
-          edit_args=(
-            "$RELEASE_TAG"
-            --repo "$GITHUB_REPOSITORY"
-            --title "$title"
-            --notes-file ../release-notes.md
-            --draft=false
-            --prerelease="$prerelease"
-          )
-          if [[ $prerelease == false ]]; then
-            latest_tag=$(
-              gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name
-            )
-            if git merge-base --is-ancestor "$latest_tag" \
-              "${{ needs.verify.outputs.release_sha }}"; then
-              edit_args+=(--latest)
-            fi
-          fi
-          gh release edit "${edit_args[@]}"
 
   announce-release:
     name: Announce release in Slack (Kit MCP smoke test)
