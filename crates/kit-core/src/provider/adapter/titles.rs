@@ -3,19 +3,16 @@ use agentkit_core::{FinishReason, Item, ItemKind, SessionId, TurnId};
 use agentkit_loop::ModelTurnResult;
 
 use super::*;
+use crate::protocols::acp::usage;
 use ProviderKind::{Anthropic, Gemini, OpenAiSubscription, OpenRouter, Speakeasy};
 
-fn providers(current: ProviderKind, cross_provider: bool) -> impl Iterator<Item = ProviderKind> {
-    std::iter::once(current).chain(
-        [OpenAiSubscription, Gemini, OpenRouter, Speakeasy, Anthropic]
-            .into_iter()
-            .filter(move |other| cross_provider && *other != current),
-    )
-}
+// Only a foreground Speakeasy session establishes the project for its title.
+const FALLBACK: [ProviderKind; 4] = [OpenAiSubscription, Gemini, OpenRouter, Anthropic];
+const SUBSCRIPTION_MODEL: &str = "gpt-5.4-mini";
 
 fn title_model(provider: ProviderKind, models: &[String]) -> Option<ModelSelection> {
     let candidates: &[&str] = match provider {
-        OpenAiSubscription => &["gpt-5.4-mini"],
+        OpenAiSubscription => return None, // Requires authenticated effort discovery.
         Anthropic => &["claude-haiku-4-5", "claude-haiku-4-5-20251001"],
         Gemini => &["gemini-2.5-flash-lite"],
         OpenRouter | Speakeasy => &["google/gemini-2.5-flash-lite", "openai/gpt-5.4-nano"],
@@ -26,113 +23,196 @@ fn title_model(provider: ProviderKind, models: &[String]) -> Option<ModelSelecti
         .map(|id| ModelSelection::new(provider, *id))
 }
 
-impl SelectableAdapter {
-    // The picker includes synthetic defaults and the current model, neither of
-    // which proves that the login can use a model for a background request.
-    async fn title_catalog(&self, provider: ProviderKind) -> Option<Vec<String>> {
-        if provider != OpenAiSubscription && self.inference.get(provider).is_some() {
-            // Workload grants for the gateways don't include catalog access.
-            return None;
+impl ApiRoute {
+    // Only a successful, live catalog can establish absence. Picker catalogs
+    // may contain stale or synthetic entries and can hide discovery errors.
+    async fn discover_title(&self) -> Result<Option<ModelSelection>, ()> {
+        tokio::time::timeout(Duration::from_secs(3), self.title_catalog())
+            .await
+            .map_err(|_| ())?
+            .map_err(|_| ())
+    }
+
+    async fn title_catalog(&self) -> Result<Option<ModelSelection>, String> {
+        use crate::provider::{anthropic_catalog, gemini_catalog};
+        let (provider, models) = match self {
+            Self::Anthropic(credentials) => (
+                Anthropic,
+                anthropic_catalog::discover(anthropic_catalog::MODELS_URL, credentials.api_key())
+                    .await?
+                    .into_iter()
+                    .map(|m| m.id)
+                    .collect(),
+            ),
+            Self::Gemini(credentials) => (
+                Gemini,
+                gemini_catalog::discover(gemini_catalog::MODELS_URL, credentials.api_key())
+                    .await?
+                    .iter()
+                    .filter(|m| m.supports_generate_content())
+                    .map(|m| m.id().to_owned())
+                    .collect(),
+            ),
+            // Advisory only: the project may still refuse the model. A refusal
+            // ends the request; it never authorizes a different project.
+            Self::Speakeasy(_) => (
+                Speakeasy,
+                fetch_model_ids_live(OPENROUTER_MODELS_URL).await?.models,
+            ),
+            Self::OpenRouter(config) => {
+                let url = models_url(&config.base_url).ok_or("no catalog for endpoint")?;
+                (OpenRouter, fetch_model_ids_live(&url).await?.models)
+            }
+        };
+        // A completely empty catalog cannot confirm absence for an active
+        // provider: some picker parsers discard malformed entries.
+        if models.is_empty() {
+            return Err("empty model catalog".into());
         }
-        Some(match provider {
-            OpenAiSubscription => {
-                if self.inference.get(provider).is_none()
-                    && !crate::provider::openai_auth::has_credentials(&self.credential_storage)
-                        .ok()?
-                {
-                    return None;
-                }
-                self.discovered_openai_models().await.models
-            }
-            Anthropic => discover_anthropic(&self.credential_storage)
+        Ok(title_model(provider, &models))
+    }
+}
+
+// Keep the final identity check inside session startup, before the accounting
+// wrapper can hand the session to begin_turn with the user's excerpt.
+struct TitleAdapter {
+    inner: KitAdapter,
+    subscription_binding: Option<String>,
+}
+
+#[async_trait]
+impl ModelAdapter for TitleAdapter {
+    type Session = KitSession;
+
+    async fn start_session(&self, config: SessionConfig) -> Result<KitSession, LoopError> {
+        let session = self.inner.start_session(config).await?;
+        let actual = match &session {
+            KitSession::OpenAiSubscription(native) => Some(native.authentication_binding()),
+            _ => None,
+        };
+        if actual != self.subscription_binding.as_deref() {
+            return Err(LoopError::Provider(
+                "subscription title identity changed".into(),
+            ));
+        }
+        Ok(session)
+    }
+}
+
+impl SelectableAdapter {
+    async fn subscription_title(
+        &self,
+        foreground: Option<&str>,
+    ) -> Result<Option<TitleAdapter>, ()> {
+        if self.inference.get(OpenAiSubscription).is_some() {
+            return Err(());
+        }
+        let config = SubscriptionConfig::new(SUBSCRIPTION_MODEL.into())
+            .map_err(|_| ())?
+            .with_credential_storage(self.credential_storage.clone());
+        // Native subscriptions do not support max_output_tokens. Require low
+        // effort, the outer title deadline, and the streamed text limit below.
+        let adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort(
+            config,
+            Some(ReasoningEffort::Low),
+        )
+        .map_err(|_| ())?;
+        let binding =
+            tokio::time::timeout(Duration::from_secs(3), adapter.title_binding(foreground))
                 .await
-                .into_iter()
-                .map(|m| m.id)
-                .collect(),
-            Gemini => discover_gemini(&self.credential_storage)
-                .await
-                .iter()
-                .filter(|m| m.supports_generate_content())
-                .map(|m| m.id().to_owned())
-                .collect(),
-            OpenRouter => {
-                openrouter_config_from_env(
-                    "openrouter/auto".into(),
-                    &self.credential_storage,
-                    self.openrouter_api_key.as_ref(),
-                    |name| std::env::var(name),
-                )
-                .ok()?;
-                fetch_model_ids(&openrouter_catalog_url()?)
-                    .await
-                    .ok()?
-                    .models
-            }
-            Speakeasy => {
-                speakeasy_auth::load(&self.credential_storage).ok()??;
-                fetch_model_ids(OPENROUTER_MODELS_URL).await.ok()?.models
-            }
-        })
+                .map_err(|_| ())?
+                .map_err(|_| ())?;
+        Ok(binding.map(|binding| TitleAdapter {
+            inner: KitAdapter::OpenAiSubscription(adapter),
+            subscription_binding: Some(binding),
+        }))
+    }
+
+    async fn api_title(&self, route: &ApiRoute) -> Result<Option<TitleAdapter>, ()> {
+        let Some(model) = route.discover_title().await? else {
+            return Ok(None);
+        };
+        let effort = (model.model == "openai/gpt-5.4-nano").then_some(ReasoningEffort::Low);
+        let mut inner = route
+            .adapter(
+                model.model,
+                effort,
+                self.gemini_non_thinking.clone(),
+                Some(64),
+            )
+            .map_err(|_| ())?;
+        if let KitAdapter::OpenRouter(adapter) = &mut inner {
+            adapter.models_url = None;
+        }
+        Ok(Some(TitleAdapter {
+            inner,
+            subscription_binding: None,
+        }))
     }
 
     pub(crate) async fn generate_title(
         &self,
         prompt: &str,
         cross_provider_fallback: bool,
+        accounting: usage::Accounting,
     ) -> Option<String> {
-        let current = self.selection().ok()?.provider;
-        for provider in providers(current, cross_provider_fallback) {
-            // Resolve credentials lazily. One stalled catalog should not use the whole budget.
-            let discovery = self.title_catalog(provider);
-            let Ok(Some(catalog)) = tokio::time::timeout(Duration::from_secs(3), discovery).await
-            else {
+        let selected = self.selection_snapshot().ok()?;
+        let (revision, route) = self.foreground_route.get()?;
+        if selected.revision != *revision {
+            return None;
+        }
+        let primary = match route.as_ref() {
+            ForegroundRoute::ChatGpt(binding) => self.subscription_title(Some(binding)).await,
+            ForegroundRoute::Api(route) => self.api_title(route).await,
+        }
+        .ok()?;
+        if let Some(adapter) = primary {
+            return adapter.request_title(prompt, accounting).await;
+        }
+        if !cross_provider_fallback || selected.model.provider == Speakeasy {
+            return None;
+        }
+
+        // Overlap only fallback discovery, retaining priority order. Workload
+        // grants don't provide catalog access; never substitute a local login.
+        let mut candidates = futures_util::stream::FuturesOrdered::new();
+        for provider in FALLBACK {
+            if provider == selected.model.provider || self.inference.get(provider).is_some() {
                 continue;
-            };
-            if let Some(model) = title_model(provider, &catalog) {
-                // Fallback is only for discovery. Never replay a prompt after dispatch.
-                return self.request_title(model, prompt).await;
+            }
+            candidates.push_back(async move {
+                if provider == OpenAiSubscription {
+                    return self.subscription_title(None).await.ok()?;
+                }
+                let route = ApiRoute::resolve(
+                    provider,
+                    &self.credential_storage,
+                    self.openrouter_api_key.as_ref(),
+                )
+                .ok()?;
+                self.api_title(&route).await.ok()?
+            });
+        }
+        while let Some(candidate) = candidates.next().await {
+            if let Some(adapter) = candidate {
+                // Never replay the excerpt on another route after dispatch.
+                return adapter.request_title(prompt, accounting).await;
             }
         }
         None
     }
+}
 
-    async fn request_title(&self, model: ModelSelection, prompt: &str) -> Option<String> {
-        // Flash Lite and Haiku default to no thinking. Do not turn it on.
-        let effort = match model.provider {
-            OpenAiSubscription
-                if self
-                    .openai_model_catalog
-                    .efforts(&model.model)
-                    .is_none_or(|levels| levels.contains(&ReasoningEffort::Low)) =>
-            {
-                Some(ReasoningEffort::Low)
-            }
-            OpenRouter | Speakeasy if model.model == "openai/gpt-5.4-nano" => {
-                Some(ReasoningEffort::Low)
-            }
-            _ => None,
-        };
-        let mut adapter = KitAdapter::new_with_inference(
-            model.provider,
-            model.model,
-            self.credential_storage.clone(),
-            effort,
-            self.openrouter_api_key.as_ref(),
-            self.openai_model_catalog.clone(),
-            self.gemini_non_thinking.clone(),
-            &self.inference,
-            Some(64),
-        )
-        .ok()?;
-        if let KitAdapter::OpenRouter(inner) = &mut adapter {
-            // No context-window lookup for a tiny prompt.
-            inner.models_url = None;
-        }
+impl TitleAdapter {
+    async fn request_title(self, prompt: &str, accounting: usage::Accounting) -> Option<String> {
         let request = title_request(prompt);
-        let mut session = adapter
-            .start_session(SessionConfig::new(request.session_id.clone()))
-            .await
-            .ok()?;
+        let mut session = usage::Adapter {
+            inner: self,
+            accounting,
+        }
+        .start_session(SessionConfig::new(request.session_id.clone()))
+        .await
+        .ok()?;
         let mut turn = session.begin_turn(request, None).await.ok()?;
         let mut streamed_bytes = 0;
         while let Some(event) = turn.next_event(None).await.ok()? {
@@ -186,27 +266,135 @@ fn title_text(result: ModelTurnResult) -> Option<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::disallowed_macros)]
+#[allow(
+    clippy::disallowed_macros,
+    clippy::disallowed_methods,
+    clippy::unwrap_used,
+    clippy::panic
+)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn fallback_is_opt_in_and_never_repeats_the_current_provider() {
-        assert_eq!(providers(Gemini, false).collect::<Vec<_>>(), [Gemini]);
-        assert_eq!(
-            providers(OpenRouter, true).collect::<Vec<_>>(),
-            [OpenRouter, OpenAiSubscription, Gemini, Speakeasy, Anthropic]
+    #[tokio::test]
+    async fn title_session_rejects_login_replaced_after_catalog_discovery() {
+        use crate::provider::{chatgpt::catalog_tests, openai_auth};
+        let (adapter, _listener, directory) = catalog_tests::adapter().await;
+        let foreground = adapter
+            .start_session(SessionConfig::new("foreground"))
+            .await
+            .unwrap();
+        let candidate = TitleAdapter {
+            inner: KitAdapter::OpenAiSubscription(adapter),
+            subscription_binding: Some(foreground.authentication_binding().to_owned()),
+        };
+        candidate
+            .start_session(SessionConfig::new("same"))
+            .await
+            .unwrap();
+        let replacement =
+            openai_auth::test_support::token_record("new-token", "new-account", "new-generation");
+        crate::credentials::CredentialStorage::Filesystem(directory.path().into())
+            .entry("openai-subscription", "subscription")
+            .save(&serde_json::to_vec(&replacement).unwrap())
+            .unwrap();
+        let result = candidate.start_session(SessionConfig::new("changed")).await;
+        assert!(
+            matches!(result, Err(LoopError::Provider(message)) if message == "subscription title identity changed")
         );
+    }
+
+    #[tokio::test]
+    async fn title_route_retains_foreground_speakeasy_project_and_key() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = crate::credentials::CredentialStorage::Filesystem(directory.path().into());
+        let login = |project: &str, key: &str| {
+            let record = serde_json::json!({"api_key":format!("gram_test_{}",key.repeat(64)),"project":project});
+            storage
+                .entry("speakeasy", "default")
+                .save(&serde_json::to_vec(&record).unwrap())
+                .unwrap();
+        };
+        login("first", "a");
+        let adapter =
+            SelectableAdapter::new_with_credentials(Speakeasy, "test/model", storage.clone())
+                .unwrap();
+        let _session = adapter
+            .start_session(SessionConfig::new("foreground"))
+            .await
+            .unwrap();
+        login("second", "b");
+        let (snapshot, _) = adapter.compaction_snapshot().unwrap();
+        let (_, route) = snapshot.foreground_route.get().unwrap();
+        let ForegroundRoute::Api(route) = route.as_ref() else {
+            panic!("missing project")
+        };
+        let title = route
+            .adapter(
+                "google/gemini-2.5-flash-lite".into(),
+                None,
+                snapshot.gemini_non_thinking,
+                Some(64),
+            )
+            .unwrap();
+        let KitAdapter::Speakeasy(title) = title else {
+            panic!("wrong provider")
+        };
+        assert_eq!(title.provider.project, "first");
+        assert_eq!(
+            title.provider.api_key,
+            format!("gram_test_{}", "a".repeat(64))
+        );
+    }
+
+    #[tokio::test]
+    async fn discovery_distinguishes_confirmed_absence_from_unavailable_catalogs() {
+        use axum::{Router, routing::get};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new()
+            .route(
+                "/other/models",
+                get(|| async { r#"{"data":[{"id":"other/model"}]}"# }),
+            )
+            .route("/invalid/models", get(|| async { r#"{"data":[{}]}"# }))
+            .route(
+                "/match/models",
+                get(|| async { r#"{"data":[{"id":"openai/gpt-5.4-nano"}]}"# }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let route = |path: &str| {
+            ApiRoute::OpenRouter(Box::new(
+                OpenRouterConfig::new("test", "test/model")
+                    .with_base_url(format!("http://{address}/{path}/chat/completions")),
+            ))
+        };
+        assert!(route("missing").discover_title().await.is_err());
+        assert!(route("invalid").discover_title().await.is_err());
+        assert_eq!(route("other").discover_title().await, Ok(None));
+        assert_eq!(
+            route("match").discover_title().await,
+            Ok(Some(ModelSelection::new(OpenRouter, "openai/gpt-5.4-nano")))
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn subscriptions_require_more_than_public_model_ids_and_speakeasy_is_not_a_fallback() {
+        assert_eq!(
+            title_model(OpenAiSubscription, &[SUBSCRIPTION_MODEL.into()]),
+            None
+        );
+        assert_eq!(FALLBACK.first(), Some(&OpenAiSubscription));
+        assert!(!FALLBACK.contains(&Speakeasy));
     }
 
     #[test]
     fn only_advertised_low_cost_models_qualify() {
         for (provider, id) in [
-            (OpenAiSubscription, "gpt-5.4-mini"),
+            (Speakeasy, "google/gemini-2.5-flash-lite"),
             (Gemini, "gemini-2.5-flash-lite"),
             (Anthropic, "claude-haiku-4-5-20251001"),
             (OpenRouter, "openai/gpt-5.4-nano"),
-            (Speakeasy, "google/gemini-2.5-flash-lite"),
         ] {
             assert_eq!(
                 title_model(provider, &[id.into()]),

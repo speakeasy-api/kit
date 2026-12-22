@@ -882,6 +882,8 @@ struct Actor {
     pending: HashMap<u64, Pending>,
     initialized: Option<Value>,
     session_result: Option<Value>,
+    // Keep the latest root metadata even after its journal entry is evicted.
+    session_info: Option<(Arc<Value>, usize)>,
     // Native child sessions start idle; only lifecycle notifications change this.
     // Independent of bounded transcript retention, never inferred from text.
     state: Value,
@@ -920,6 +922,7 @@ fn spawn(root: &Path, id: &str, restore: bool, force: bool) -> io::Result<Entry>
         pending: HashMap::new(),
         initialized: None,
         session_result: None,
+        session_info: None,
         state: object([
             ("sessionUpdate", "state_update".into()),
             ("state", "idle".into()),
@@ -1173,23 +1176,25 @@ impl Actor {
                     ),
                 ]));
             }
-            if message["method"] == "session/update"
-                && message["params"]["sessionId"] == self.id
-                && message["params"]["update"]["sessionUpdate"] == "state_update"
-            {
-                self.state = message["params"]["update"].clone();
+            let message = Arc::new(message);
+            if message["method"] == "session/update" && message["params"]["sessionId"] == self.id {
+                let update = &message["params"]["update"];
+                match update["sessionUpdate"].as_str() {
+                    Some("state_update") => self.state = update.clone(),
+                    Some("session_info_update") => {
+                        self.session_info = Some((Arc::clone(&message), bytes));
+                    }
+                    _ => {}
+                }
             }
             if let Some(options) = message["params"]["update"].get("configOptions")
                 && let Some(result) = &mut self.session_result
             {
                 result["configOptions"] = options.clone();
             }
+            self.remember_sized(Arc::clone(&message), bytes);
             if self.attachment.as_ref().is_some_and(|a| a.live) {
-                let shared = Arc::new(message);
-                self.remember_sized(Arc::clone(&shared), bytes);
-                self.emit_sized(shared, bytes);
-            } else {
-                self.remember_sized(Arc::new(message), bytes);
+                self.emit_sized(message, bytes);
             }
         } else if let Some(id) = message["id"].as_u64()
             && let Some(pending) = self.pending.remove(&id)
@@ -1309,7 +1314,9 @@ impl Actor {
             );
             out
         } else {
-            Vec::with_capacity(3)
+            let mut out = Vec::with_capacity(4);
+            out.extend(self.session_info.clone());
+            out
         };
         let options = result
             .get("configOptions")

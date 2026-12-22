@@ -120,6 +120,16 @@ impl SessionActivity {
         }
     }
 
+    // A title may settle after the owning turn goes idle. Add its final cost
+    // once to the session, without touching provisional foreground usage.
+    pub(super) fn record_title_cost(&self, cost: agentkit_core::CostUsage) {
+        if let Ok(mut state) = self.state.lock()
+            && state.state != State::Unavailable
+        {
+            state.session_usage.cost.add(Some(cost));
+        }
+    }
+
     pub(super) fn session_usage(&self) -> Option<super::usage::SessionUsage> {
         let state = self.state.lock().ok()?;
         if state.state == State::Unavailable {

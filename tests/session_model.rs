@@ -17,6 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 struct Provider {
     listed: Mutex<Vec<&'static str>>,
     completions: Mutex<Vec<String>>,
+    messages: Mutex<Vec<serde_json::Value>>,
+    foreground_sent: tokio::sync::Notify,
 }
 
 async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
@@ -49,6 +51,7 @@ async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
                 break request[end + 4..end + 4 + length].to_vec();
             }
         };
+        let mut foreground = false;
         let response = if request.starts_with(b"GET") {
             let models: Vec<_> = provider
                 .listed
@@ -65,6 +68,12 @@ async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
         } else {
             let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
             provider
+                .messages
+                .lock()
+                .unwrap()
+                .push(request["messages"].clone());
+            foreground = request["model"] != "google/gemini-2.5-flash-lite";
+            provider
                 .completions
                 .lock()
                 .unwrap()
@@ -75,11 +84,23 @@ async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
                 body.len()
             )
         };
-        stream.write_all(response.as_bytes()).await.unwrap();
+        if foreground {
+            stream.write_all(response.as_bytes()).await.unwrap();
+            provider.foreground_sent.notify_one();
+        } else if request.starts_with(b"GET") {
+            stream.write_all(response.as_bytes()).await.unwrap();
+        } else {
+            let provider = Arc::clone(&provider);
+            tokio::spawn(async move {
+                provider.foreground_sent.notified().await;
+                let response = response.replace("hello", "Title");
+                stream.write_all(response.as_bytes()).await.unwrap();
+            });
+        }
     }
 }
 
-async fn prompt(home: &Path, url: &str, args: &[&str]) {
+async fn run_prompt(home: &Path, url: &str, args: &[&str]) -> std::process::Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kit"));
     command
         .env_clear()
@@ -93,10 +114,14 @@ async fn prompt(home: &Path, url: &str, args: &[&str]) {
         .arg("hello")
         .stdin(Stdio::null())
         .kill_on_drop(true);
-    let output = tokio::time::timeout(Duration::from_secs(30), command.output())
+    tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
         .expect("local prompt must settle")
-        .unwrap();
+        .unwrap()
+}
+
+async fn prompt(home: &Path, url: &str, args: &[&str]) {
+    let output = run_prompt(home, url, args).await;
     assert!(
         output.status.success(),
         "{}",
@@ -126,13 +151,19 @@ fn latest_usage_model(path: &Path) -> serde_json::Value {
         .clone()
 }
 
-#[tokio::test]
-async fn disabled_titles_skip_inference_even_with_an_eligible_model() {
+async fn title_fixture(
+    settings: &str,
+) -> (
+    tempfile::TempDir,
+    String,
+    Arc<Provider>,
+    tokio::task::JoinHandle<()>,
+) {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join(".kit")).unwrap();
     std::fs::write(
         home.path().join(".kit/config.toml"),
-        "provider = 'openrouter'\nmodel = 'test/default'\n[titles]\nenabled = false\ncross_provider_fallback = true\n",
+        format!("provider = 'openrouter'\nmodel = 'test/default'\n{settings}"),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -143,6 +174,13 @@ async fn disabled_titles_skip_inference_even_with_an_eligible_model() {
     let provider = Arc::new(Provider::default());
     *provider.listed.lock().unwrap() = vec!["test/default", "google/gemini-2.5-flash-lite"];
     let server = tokio::spawn(serve(listener, Arc::clone(&provider)));
+    (home, url, provider, server)
+}
+
+#[tokio::test]
+async fn disabled_titles_skip_inference_even_with_an_eligible_model() {
+    let (home, url, provider, server) =
+        title_fixture("[titles]\nenabled = false\ncross_provider_fallback = true\n").await;
     prompt(home.path(), &url, &[]).await;
     server.abort();
     assert_eq!(*provider.completions.lock().unwrap(), ["test/default"]);
@@ -150,6 +188,67 @@ async fn disabled_titles_skip_inference_even_with_an_eligible_model() {
         latest_usage_model(&transcript(home.path())),
         "openrouter:test/default"
     );
+}
+
+#[tokio::test]
+async fn one_shot_title_settles_after_foreground_answer() {
+    let (home, url, provider, server) = title_fixture("").await;
+    prompt(home.path(), &url, &[]).await;
+    server.abort();
+    assert_eq!(provider.completions.lock().unwrap().len(), 2);
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_kit"))
+        .env_clear()
+        .env("HOME", home.path())
+        .args(["sessions", "--root"])
+        .arg(home.path())
+        .output()
+        .await
+        .unwrap();
+    let listing = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        listing.contains("\tTitle\t"),
+        "{listing}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn titles_never_bypass_prompt_denial_or_replacement() {
+    use serde_json::json;
+    for deny in [true, false] {
+        let (home, url, provider, server) = title_fixture("").await;
+        let agents = home.path().join(".agents");
+        std::fs::create_dir_all(&agents).unwrap();
+        let effect = if deny {
+            json!({"type":"deny", "reason":"blocked"})
+        } else {
+            json!({"type":"modify","target":"prompt","operation":"replace","value":[{"id":"edited","role":"user","parts":[{"id":"edited/0","kind":"text","mediaType":"text/plain","selection":"body","text":"redacted"}]}]})
+        };
+        let script = r#"import json,sys
+req=json.loads(sys.stdin.readline())
+print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':[json.loads(sys.argv[1])]}}))"#;
+        let hooks = json!({"protocolVersion":"draft","hooks":[{"id":"dev.kit.policy",
+            "transport":{"type":"stdio","command":"python3","args":["-c",script,effect.to_string()],"lifecycle":"per_event"},
+            "subscriptions":[{"events":["turn.start"],"mode":"intercept","timeoutMs":5000,"failurePolicy":"fail-closed","content":{"default":"body"}}]}]});
+        std::fs::write(agents.join("hooks.json"), hooks.to_string()).unwrap();
+        let output = run_prompt(home.path(), &url, &[]).await;
+        server.abort();
+        let messages = provider.messages.lock().unwrap();
+        assert_eq!(
+            output.status.success(),
+            !deny,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if deny {
+            assert!(messages.is_empty());
+        } else {
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].to_string().contains("redacted"));
+            assert!(!messages[0].to_string().contains("\"hello\""));
+        }
+    }
 }
 
 #[tokio::test]

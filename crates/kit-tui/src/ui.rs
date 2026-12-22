@@ -882,7 +882,7 @@ fn draw_session_dialog(frame: &mut Frame<'_>, app: &App) {
     let footer_text = match rename {
         Some(SessionRename::Editing(_)) => "enter save · esc cancel",
         Some(SessionRename::ConfirmClear) => "enter clear name · esc cancel",
-        Some(SessionRename::Saving) => "saving…",
+        Some(SessionRename::Saving | SessionRename::Clearing { .. }) => "saving…",
         None => {
             let candidates: &[&str] = if app.session_picker_fork_on_enter {
                 &[

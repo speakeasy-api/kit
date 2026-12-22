@@ -1506,6 +1506,9 @@ async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_lis
     release.send("Second answer").unwrap();
     client.wait_idle().await;
     client.detach().await;
+    let mut resumed = fixture.bridge_options(&url, Some(id), true);
+    assert_no_replay_snapshot(&mut resumed, id, "idle", "Unicode search failure").await;
+    resumed.detach().await;
     stop_gateway(&mut gateway).await;
     provider.abort();
 }
@@ -3115,7 +3118,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     );
     full.detach().await;
     let mut idle = fixture.bridge_options(&url, Some(id), true);
-    assert_no_replay_snapshot(&mut idle, id, "idle").await;
+    assert_no_replay_snapshot(&mut idle, id, "idle", "Grow history").await;
     idle.request(
         3,
         "session/prompt",
@@ -3124,7 +3127,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     .await;
     let (_, abandoned) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
     let mut active = fixture.bridge_options(&url, Some(id), true);
-    assert_no_replay_snapshot(&mut active, id, "running").await;
+    assert_no_replay_snapshot(&mut active, id, "running", "Grow history").await;
     active
         .send_wire(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}}))
         .await;
@@ -3136,7 +3139,7 @@ async fn bridge_recovery_explicit_no_replay_oversized_history_snapshots_idle_and
     provider.abort();
 }
 
-async fn assert_no_replay_snapshot(bridge: &mut Bridge, id: &str, state: &str) {
+async fn assert_no_replay_snapshot(bridge: &mut Bridge, id: &str, state: &str, title: &str) {
     bridge.request(1, "initialize", json!({"protocolVersion":2,"info":{"name":"snapshot-test","version":"0"},"capabilities":{}})).await;
     bridge.send_wire(json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/ignored","mcpServers":[]}})).await;
     let frames = timeout(WAIT, async {
@@ -3171,14 +3174,20 @@ async fn assert_no_replay_snapshot(bridge: &mut Bridge, id: &str, state: &str) {
         .collect();
     assert_eq!(
         candidate.len(),
-        2,
-        "no-replay must contain only authoritative config and state"
+        3,
+        "no-replay must contain only authoritative session info, config and state"
     );
     assert!(
         candidate
             .iter()
             .all(|frame| frame["params"]["sessionId"] == id)
     );
+    let (info, candidate) = candidate.split_first().unwrap();
+    assert_eq!(
+        info["params"]["update"]["sessionUpdate"],
+        "session_info_update"
+    );
+    assert_eq!(info["params"]["update"]["title"], title);
     assert_eq!(
         candidate[0]["params"]["update"]["sessionUpdate"],
         "config_option_update"

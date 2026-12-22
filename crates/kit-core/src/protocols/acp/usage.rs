@@ -185,6 +185,7 @@ pub(crate) enum Accounting {
     Main(SessionActivity),
     // Compaction is independent foreground work, not a replaceable main response.
     Compaction(SessionActivity),
+    Title(SessionActivity),
     Disabled,
 }
 
@@ -314,11 +315,16 @@ impl<T> Drop for Turn<T> {
         if let Accounting::Compaction(activity) = &self.accounting {
             activity.record_compaction_cost(self.cost.take());
         }
+        if let Accounting::Title(activity) = &self.accounting
+            && let Some(cost) = self.cost.take()
+        {
+            activity.record_title_cost(cost);
+        }
         if let Some(tokens) = self.tokens.take() {
             match &self.accounting {
                 Accounting::Main(activity) => activity.record_usage(tokens),
                 Accounting::Compaction(activity) => activity.record_compaction_usage(tokens),
-                Accounting::Disabled => {}
+                Accounting::Title(_) | Accounting::Disabled => {}
             }
         }
     }
@@ -701,6 +707,46 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cost_json(&activity)["cost"]["amount"], 2.0);
+    }
+
+    #[tokio::test]
+    async fn title_cost_after_idle_is_cumulative_without_changing_context() {
+        let activity = SessionActivity::new(|_| Ok(()));
+        activity
+            .execute(
+                ExecutionOrigin::Prompt,
+                async {
+                    start(&activity);
+                    request(
+                        &activity,
+                        vec![Ok(ModelTurnEvent::Usage(monetary(2.0, "USD")))],
+                    )
+                    .await;
+                    Ok(())
+                },
+                |_| None,
+            )
+            .await
+            .unwrap();
+        let mut usage = monetary(0.25, "USD");
+        usage.tokens = Some(TokenUsage::new(41, 3));
+        let mut title = Turn {
+            inner: ProviderTurn(
+                vec![
+                    Ok(ModelTurnEvent::Usage(usage.clone())),
+                    Ok(ModelTurnEvent::Usage(usage)),
+                ]
+                .into(),
+            ),
+            accounting: Accounting::Title(activity.clone()),
+            tokens: None,
+            cost: None,
+        };
+        title.next_event(None).await.unwrap();
+        title.next_event(None).await.unwrap();
+        drop(title);
+        assert_eq!(cost_json(&activity)["cost"]["amount"], 2.25);
+        assert_eq!(activity.session_usage().unwrap().context, Some((12, 1000)));
     }
 
     #[test]

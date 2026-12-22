@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -301,6 +301,7 @@ pub(crate) struct GeminiThinkingCache {
 /// A per-session adapter. Read model settings at dispatch, and persistence again at completion.
 #[derive(Clone)]
 pub struct SelectableAdapter {
+    foreground_route: Arc<OnceLock<(u64, Arc<ForegroundRoute>)>>,
     session_observer: Option<crate::session::SessionObserver>,
     selection: Arc<Mutex<SessionSelection>>,
     credential_storage: crate::credentials::CredentialStorage,
@@ -356,6 +357,7 @@ impl SelectableAdapter {
             return Err("catalog reasoning efforts require an OpenAI subscription model".into());
         }
         Ok(Self {
+            foreground_route: Default::default(),
             session_observer: None,
             selection: Arc::new(Mutex::new(SessionSelection {
                 execution_modes: Default::default(),
@@ -509,6 +511,7 @@ impl SelectableAdapter {
         };
         Ok((
             Self {
+                foreground_route: Arc::new((*self.foreground_route).clone()),
                 session_observer: None,
                 selection: Arc::new(Mutex::new(selected)),
                 credential_storage: self.credential_storage.clone(),
@@ -1044,6 +1047,7 @@ impl ModelAdapter for SelectableAdapter {
             .lock()
             .map(|value| value.clone())
             .map_err(|_| LoopError::InvalidState("session selection lock is poisoned".into()))?;
+        let mut route = None;
         let inner = match KitAdapter::new_with_inference(
             active.model.provider,
             active.model.model.clone(),
@@ -1053,7 +1057,7 @@ impl ModelAdapter for SelectableAdapter {
             self.openai_model_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
-            None,
+            Some(&mut route),
         )
         .map_err(LoopError::InvalidState)?
         .start_session_with_modes(config.clone(), active.execution_modes)
@@ -1077,7 +1081,7 @@ impl ModelAdapter for SelectableAdapter {
                     self.openai_model_catalog.clone(),
                     self.gemini_non_thinking.clone(),
                     &self.inference,
-                    None,
+                    Some(&mut route),
                 )
                 .map_err(LoopError::InvalidState)?
                 .start_session_with_modes(config.clone(), active.execution_modes)
@@ -1092,6 +1096,24 @@ impl ModelAdapter for SelectableAdapter {
             }
             Err(error) => return Err(error),
         };
+        let route = match &inner {
+            KitSession::OpenAiSubscription(session)
+                if self
+                    .inference
+                    .get(ProviderKind::OpenAiSubscription)
+                    .is_none() =>
+            {
+                Some(ForegroundRoute::ChatGpt(
+                    session.authentication_binding().to_owned(),
+                ))
+            }
+            _ => route.map(ForegroundRoute::Api),
+        };
+        if let Some(route) = route {
+            let _ = self
+                .foreground_route
+                .set((active.revision, Arc::new(route)));
+        }
         Ok(SelectableSession {
             selection: Arc::clone(&self.selection),
             credential_storage: self.credential_storage.clone(),
@@ -1489,7 +1511,7 @@ impl KitAdapter {
         catalog: SubscriptionModelCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
         instances: &super::inference::Instances,
-        max_completion_tokens: Option<u32>,
+        capture: Option<&mut Option<ApiRoute>>,
     ) -> Result<Self, String> {
         let Some(instance) = instances.get(provider) else {
             return Self::new_with_credentials_effort_and_catalog(
@@ -1500,7 +1522,7 @@ impl KitAdapter {
                 key,
                 catalog,
                 gemini_non_thinking,
-                max_completion_tokens,
+                capture,
             );
         };
         if provider == ProviderKind::OpenAiSubscription {
@@ -1514,7 +1536,6 @@ impl KitAdapter {
         }
         let mut config = OpenRouterConfig::new(instance.authentication.clone(), model)
             .with_base_url(&instance.endpoint);
-        config.max_completion_tokens = max_completion_tokens;
         apply_openrouter_reasoning_effort(&mut config, effort)?;
         let provider = SpeakeasyProvider {
             openrouter: OpenRouterProvider::from(config),
@@ -1574,7 +1595,7 @@ impl KitAdapter {
         openrouter_api_key: Option<&OpenRouterApiKey>,
         openai_model_catalog: SubscriptionModelCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
-        max_completion_tokens: Option<u32>,
+        capture: Option<&mut Option<ApiRoute>>,
     ) -> Result<Self, String> {
         match provider {
             ProviderKind::OpenAiSubscription => {
@@ -1587,13 +1608,100 @@ impl KitAdapter {
                 )
             }
             .map(Self::OpenAiSubscription),
+            ProviderKind::OpenRouter
+            | ProviderKind::Anthropic
+            | ProviderKind::Gemini
+            | ProviderKind::Speakeasy => {
+                let route = ApiRoute::resolve(provider, &credential_storage, openrouter_api_key)?;
+                let adapter = route.adapter(model, reasoning_effort, gemini_non_thinking, None)?;
+                if let Some(capture) = capture {
+                    *capture = Some(route);
+                }
+                Ok(adapter)
+            }
+        }
+    }
+}
+
+enum ForegroundRoute {
+    ChatGpt(String),
+    Api(ApiRoute),
+}
+
+// Resolve credentials and endpoint together. Catalog discovery and dispatch must
+// use the same route even if the stored login changes between the two.
+enum ApiRoute {
+    Speakeasy(speakeasy_auth::Credentials),
+    OpenRouter(Box<OpenRouterConfig>),
+    Anthropic(super::anthropic_auth::Credentials),
+    Gemini(super::gemini_auth::Credentials),
+}
+
+impl ApiRoute {
+    fn resolve(
+        provider: ProviderKind,
+        credential_storage: &crate::credentials::CredentialStorage,
+        openrouter_api_key: Option<&OpenRouterApiKey>,
+    ) -> Result<Self, String> {
+        match provider {
             ProviderKind::OpenRouter => {
-                let mut config = openrouter_config_from_env(
-                    model.clone(),
-                    &credential_storage,
+                let config = openrouter_config_from_env(
+                    "openrouter/auto".into(),
+                    credential_storage,
                     openrouter_api_key,
                     |name| std::env::var(name),
                 )?;
+                Ok(Self::OpenRouter(Box::new(config)))
+            }
+            ProviderKind::Anthropic => {
+                let credentials = super::anthropic_auth::credentials(credential_storage)?
+                    .ok_or_else(|| "anthropic_auth_required: set ANTHROPIC_API_KEY or run `kit auth login anthropic` before using Anthropic".to_string())?;
+                Ok(Self::Anthropic(credentials))
+            }
+            ProviderKind::Gemini => {
+                let credentials = super::gemini_auth::credentials(credential_storage)?
+                    .ok_or_else(|| "gemini_auth_required: set GEMINI_API_KEY or run `kit auth login gemini` before using Gemini".to_string())?;
+                Ok(Self::Gemini(credentials))
+            }
+            ProviderKind::Speakeasy => {
+                let credentials = speakeasy_auth::load(credential_storage)?
+                    .ok_or_else(|| SPEAKEASY_AUTH_REQUIRED.to_string())?;
+                Ok(Self::Speakeasy(credentials))
+            }
+            ProviderKind::OpenAiSubscription => Err("not an API key route".into()),
+        }
+    }
+
+    fn adapter(
+        &self,
+        model: String,
+        reasoning_effort: Option<ReasoningEffort>,
+        gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
+        max_completion_tokens: Option<u32>,
+    ) -> Result<KitAdapter, String> {
+        match self {
+            Self::Speakeasy(credentials) => {
+                let mut config =
+                    OpenRouterConfig::new("unused", model).with_base_url(SPEAKEASY_COMPLETIONS_URL);
+                config.max_completion_tokens = max_completion_tokens;
+                apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
+                let provider = SpeakeasyProvider {
+                    openrouter: OpenRouterProvider::from(config),
+                    api_key: credentials.api_key.clone(),
+                    project: credentials.project.clone(),
+                    chat_id: None,
+                    federation: false,
+                    name: ProviderKind::Speakeasy,
+                };
+                let client = shared_speakeasy_completions_client()?;
+                Ok(KitAdapter::Speakeasy(Box::new(SpeakeasyKitAdapter {
+                    provider,
+                    client: RequestBudget::current().inference_client(client),
+                })))
+            }
+            Self::OpenRouter(base) => {
+                let mut config = (**base).clone();
+                config.model = model.clone();
                 if let Some(limit) = max_completion_tokens {
                     config.max_completion_tokens =
                         Some(config.max_completion_tokens.unwrap_or(limit).min(limit));
@@ -1609,7 +1717,7 @@ impl KitAdapter {
                 let inner = OpenRouterAdapter::with_client(config, http)
                     .with_resilience(RequestBudget::current().resilience());
                 let client = shared_openrouter_catalog_client()?;
-                Ok(Self::OpenRouter(OpenRouterKitAdapter {
+                Ok(KitAdapter::OpenRouter(OpenRouterKitAdapter {
                     inner,
                     client,
                     models_url,
@@ -1617,25 +1725,21 @@ impl KitAdapter {
                     context_window: Arc::new(tokio::sync::OnceCell::new()),
                 }))
             }
-            ProviderKind::Anthropic => {
-                let credentials = super::anthropic_auth::credentials(&credential_storage)?
-                    .ok_or_else(|| "anthropic_auth_required: set ANTHROPIC_API_KEY or run `kit auth login anthropic` before using Anthropic".to_string())?;
+            Self::Anthropic(credentials) => {
                 let config = AnthropicConfig::new(
                     credentials.api_key(),
                     model,
                     max_completion_tokens.unwrap_or(16384),
                 )
                 .map_err(|error| error.to_string())?;
-                Ok(Self::Anthropic(AnthropicKitAdapter {
+                Ok(KitAdapter::Anthropic(AnthropicKitAdapter {
                     config: Box::new(config),
                     key: zeroize::Zeroizing::new(credentials.api_key().to_owned()),
                     effort: reasoning_effort,
                     models_url: super::anthropic_catalog::MODELS_URL.into(),
                 }))
             }
-            ProviderKind::Gemini => {
-                let credentials = super::gemini_auth::credentials(&credential_storage)?
-                    .ok_or_else(|| "gemini_auth_required: set GEMINI_API_KEY or run `kit auth login gemini` before using Gemini".to_string())?;
+            Self::Gemini(credentials) => {
                 if let Some(effort) = reasoning_effort.filter(ReasoningEffort::is_level) {
                     let _ = gemini_thinking_for_model(&model, effort)?;
                 }
@@ -1644,34 +1748,13 @@ impl KitAdapter {
                 if let Some(limit) = max_completion_tokens {
                     config.max_output_tokens = Some(limit);
                 }
-                Ok(Self::Gemini(GeminiKitAdapter {
+                Ok(KitAdapter::Gemini(GeminiKitAdapter {
                     config: Box::new(config),
                     key: zeroize::Zeroizing::new(credentials.api_key().to_owned()),
                     effort: reasoning_effort,
                     models_url: super::gemini_catalog::MODELS_URL.into(),
                     non_thinking: gemini_non_thinking,
                 }))
-            }
-            ProviderKind::Speakeasy => {
-                let credentials = speakeasy_auth::load(&credential_storage)?
-                    .ok_or_else(|| SPEAKEASY_AUTH_REQUIRED.to_string())?;
-                let mut config =
-                    OpenRouterConfig::new("unused", model).with_base_url(SPEAKEASY_COMPLETIONS_URL);
-                config.max_completion_tokens = max_completion_tokens;
-                apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
-                let provider = SpeakeasyProvider {
-                    openrouter: OpenRouterProvider::from(config),
-                    api_key: credentials.api_key.clone(),
-                    project: credentials.project.clone(),
-                    chat_id: None,
-                    federation: false,
-                    name: ProviderKind::Speakeasy,
-                };
-                let client = shared_speakeasy_completions_client()?;
-                Ok(Self::Speakeasy(Box::new(SpeakeasyKitAdapter {
-                    provider,
-                    client: RequestBudget::current().inference_client(client),
-                })))
             }
         }
     }

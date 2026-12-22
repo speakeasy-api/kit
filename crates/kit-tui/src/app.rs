@@ -275,6 +275,7 @@ pub struct SessionDialog {
 pub enum SessionRename {
     Editing(String),
     ConfirmClear,
+    Clearing { previous_title: Option<String> },
     Saving,
 }
 
@@ -2773,8 +2774,16 @@ impl App {
                 result,
             } => match result {
                 Ok(title) => {
-                    if let Some(dialog) = &mut self.session_dialog {
-                        dialog.rename = None;
+                    // ACP can publish a generated title after the clear commits
+                    // but before its worker returns the earlier prompt excerpt.
+                    if let Some(dialog) = &mut self.session_dialog
+                        && let Some(SessionRename::Clearing { previous_title }) =
+                            dialog.rename.take()
+                        && let Some(entry) = self.session_choices.get(dialog.selected)
+                        && entry.id == session_id
+                        && entry.title != previous_title
+                    {
+                        return;
                     }
                     self.set_session_title(&session_id, title);
                 }
@@ -4420,16 +4429,17 @@ impl App {
 
         if let Some(rename) = &mut dialog.rename {
             match rename {
-                SessionRename::Saving => {}
+                SessionRename::Saving | SessionRename::Clearing { .. } => {}
                 SessionRename::ConfirmClear => match key.code {
                     KeyCode::Enter if pasted => {}
                     KeyCode::Esc => {
                         dialog.rename = Some(SessionRename::Editing(String::new()));
                     }
                     KeyCode::Enter => {
-                        let selected = dialog.selected;
-                        dialog.rename = Some(SessionRename::Saving);
-                        if let Some(entry) = self.session_choices.get(selected) {
+                        if let Some(entry) = self.session_choices.get(dialog.selected) {
+                            dialog.rename = Some(SessionRename::Clearing {
+                                previous_title: entry.title.clone(),
+                            });
                             return Action::RenameSession {
                                 session_id: entry.id.clone(),
                                 display_name: None,
@@ -11707,12 +11717,13 @@ mod tests {
     }
 
     #[test]
-    fn session_dialog_confirms_before_clearing_a_name() {
+    fn session_dialog_confirms_clear_and_preserves_newer_title() {
         let mut app = app();
+        app.start_session("saved".into());
         app.session_choices = vec![kit_core::session::CatalogEntry {
             additional_directories: Vec::new(),
             id: "saved".into(),
-            title: Some("Generated".into()),
+            title: Some("Manual".into()),
             preview: None,
             is_subagent: false,
             updated_at: 0,
@@ -11746,7 +11757,18 @@ mod tests {
             app.handle_key(press(KeyCode::Enter)),
             Action::RenameSession { session_id, display_name: None } if session_id == "saved"
         ));
-        assert!(app.session_dialog.is_some());
+        app.apply(Update::SessionTitle {
+            session_id: "saved".into(),
+            title: Some("Generated".into()),
+        });
+        app.apply(Update::SessionRenamed {
+            session_id: "saved".into(),
+            display_name: None,
+            result: Ok(Some("Original excerpt".into())),
+        });
+        assert!(app.session_dialog.as_ref().unwrap().rename.is_none());
+        assert_eq!(app.session_title().as_deref(), Some("Generated"));
+        assert_eq!(app.session_choices[0].title.as_deref(), Some("Generated"));
     }
 
     #[test]
