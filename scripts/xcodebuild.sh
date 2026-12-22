@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# -ne 2 ]]; then
-  echo "usage: $0 Debug|Release build|test|archive" >&2
+if [[ $# -lt 2 ]]; then
+  echo "usage: $0 Debug|Release build|build-for-testing|test|archive [xcodebuild-args...]" >&2
   exit 2
 fi
 configuration=$1
 action=$2
+shift 2
 root=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 derived=${KIT_DERIVED_DATA:-$root/macos/.build}
 
@@ -34,6 +35,9 @@ if [[ $action == archive ]]; then
 fi
 if [[ -n ${CI:-} ]]; then
   args+=(-quiet)
+fi
+if [[ $# -gt 0 ]]; then
+  args+=("$@")
 fi
 
 exec xcodebuild "$action" "${args[@]}"
