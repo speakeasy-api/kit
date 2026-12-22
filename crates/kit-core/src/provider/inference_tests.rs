@@ -883,7 +883,7 @@ async fn workload_finite_budget_stops_on_direct_and_nested_quota_refusals() {
 
 #[tokio::test]
 async fn federation_refreshes_expired_grants_before_retry_and_stream_reopen() {
-    for streaming in [false, true] {
+    let run_case = |streaming: bool| async move {
         let mut server = Server::start().await;
         let (_dir, path) = source();
         let adapter = server.adapter(
@@ -921,7 +921,8 @@ async fn federation_refreshes_expired_grants_before_retry_and_stream_reopen() {
             assert!(!request.headers.contains("short-lived"));
             assert_eq!(request.body, requests[2].body);
         }
-    }
+    };
+    futures_util::future::join(run_case(false), run_case(true)).await;
 }
 
 #[tokio::test]

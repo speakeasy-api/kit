@@ -750,31 +750,29 @@ async fn exited_sessions_release_capacity_and_preserve_history_without_restart()
     let (fixture, mut requests, provider) = controlled_provider().await;
     let (mut gateway, url) = fixture.gateway().await;
     let mut catalog = SdkClient::connect(&url).await;
-    let mut saved = None;
 
-    // The production resident limit is 64. Every successful admission after
-    // that many exits must reuse capacity in this SAME gateway process.
-    for index in 0..65 {
+    // The production resident limit is 64. Create and save history on session 0,
+    // then admit and kill 64 more resident children in batches of 8 so every
+    // admission beyond the 64-child limit must reuse capacity in this SAME
+    // gateway process without relying on List.
+    let saved = {
         let mut client = SdkClient::connect(&url).await;
         let created = client
             .request(2, "session/new", json!({"cwd":fixture.root}))
             .await;
-        assert!(created.get("error").is_none(), "session {index}: {created}");
+        assert!(created.get("error").is_none(), "session 0: {created}");
         let id = created["result"]["sessionId"].as_str().unwrap().to_owned();
-        if index == 0 {
-            client.start_prompt(3, &id, "Save this history").await;
-            let (_, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-            release.send(ANSWER).unwrap();
-            client.wait_idle().await;
-            saved = Some(id.clone());
-        }
+        client.start_prompt(3, &id, "Save this history").await;
+        let (_, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        release.send(ANSWER).unwrap();
+        client.wait_idle().await;
         client.detach().await;
 
         let children = gateway_child_pids(&mut gateway).await;
         assert_eq!(
             children.len(),
             1,
-            "expected only the current resident child"
+            "expected only the initial resident child"
         );
         let status = Command::new("/bin/kill")
             .args(["-KILL", &children[0].to_string()])
@@ -782,19 +780,59 @@ async fn exited_sessions_release_capacity_and_preserve_history_without_restart()
             .await
             .unwrap();
         assert!(status.success());
-
-        // Wait for actual OS reaping, not a fixed sleep. Do not list here:
-        // each next Create must reclaim capacity without relying on List.
         timeout(WAIT, async {
             while !gateway_child_pids(&mut gateway).await.is_empty() {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
         .await
-        .expect("resident child was not reaped");
+        .expect("initial resident child was not reaped");
+        id
+    };
+
+    const BATCH_SIZE: usize = 8;
+    for batch in 0..8 {
+        let mut created_set = tokio::task::JoinSet::new();
+        for offset in 0..BATCH_SIZE {
+            let index = 1 + batch * BATCH_SIZE + offset;
+            let url = url.clone();
+            let root = fixture.root.clone();
+            created_set.spawn(async move {
+                let mut client = SdkClient::connect(&url).await;
+                let created = client.request(2, "session/new", json!({"cwd": root})).await;
+                assert!(created.get("error").is_none(), "session {index}: {created}");
+                client.detach().await;
+            });
+        }
+        while let Some(joined) = created_set.join_next().await {
+            joined.unwrap();
+        }
+
+        let children = gateway_child_pids(&mut gateway).await;
+        assert_eq!(
+            children.len(),
+            BATCH_SIZE,
+            "expected {BATCH_SIZE} resident children in batch {batch}"
+        );
+        let mut kill = Command::new("/bin/kill");
+        kill.arg("-KILL");
+        for pid in &children {
+            kill.arg(pid.to_string());
+        }
+        let status = kill.status().await.unwrap();
+        assert!(status.success());
+
+        // Wait for actual OS reaping, not a fixed sleep. Do not list here:
+        // each next batch must reclaim capacity without relying on List.
+        timeout(WAIT, async {
+            while !gateway_child_pids(&mut gateway).await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("resident children were not reaped");
     }
 
-    let saved = saved.unwrap();
     let listed = catalog.request(3, "session/list", json!({})).await;
     let row = listed["result"]["sessions"]
         .as_array()
@@ -2232,27 +2270,33 @@ async fn initialize_limit_test_connection(fixture: &Fixture, endpoint: &str) -> 
 async fn bundled_catalog_releases_connection_slots_on_every_exit() {
     let fixture = Fixture::new();
     let (mut gateway, url) = fixture.gateway().await;
-    // Exceed the simultaneous-connection limit using sequential real bounded
-    // clients. Successful CLI exit must await DELETE, not leak logical slots.
-    for _ in 0..65 {
-        let output = timeout(
-            WAIT,
-            fixture
-                .command()
-                .args(["gateway", "list", "--url", &url, "--credential-file"])
-                .arg(&fixture.credential)
-                .output(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(catalog["sessions"], json!([]));
+    // Exceed the 64-slot simultaneous-connection limit using 65 real bounded
+    // clients in bounded waves of 8. Successful CLI exit must await DELETE,
+    // not leak logical slots.
+    const TOTAL_CLIENTS: usize = 65;
+    const MAX_IN_FLIGHT: usize = 8;
+    let mut in_flight = tokio::task::JoinSet::new();
+    let mut launched = 0;
+    while launched < TOTAL_CLIENTS || !in_flight.is_empty() {
+        while launched < TOTAL_CLIENTS && in_flight.len() < MAX_IN_FLIGHT {
+            let mut cmd = fixture.command();
+            cmd.args(["gateway", "list", "--url", &url, "--credential-file"])
+                .arg(&fixture.credential);
+            in_flight.spawn(async move {
+                let output = timeout(WAIT, cmd.output()).await.unwrap().unwrap();
+                assert!(
+                    output.status.success(),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                let catalog: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(catalog["sessions"], json!([]));
+            });
+            launched += 1;
+        }
+        if let Some(joined) = in_flight.join_next().await {
+            joined.unwrap();
+        }
     }
     stop_gateway(&mut gateway).await;
 }

@@ -2056,6 +2056,11 @@ async fn mcp_skill_inventory_publishes_partial_deadline_result_and_retries_expan
         snapshot.truncated && snapshot.skills.len() == INVENTORY_MAX_ENTRIES - 1
     })
     .await;
+    // Once the partial deadline snapshot is published, remove the artificial
+    // page delay so the retry expansion completes immediately; the complete
+    // cursor history below still verifies that the retry skipped prefix scan
+    // and went straight into expansion (2 requests instead of 3).
+    peer.state.lock().await.skills.delay = Duration::ZERO;
     eventually(async || {
         runtime
             .skill_inventory()
@@ -2064,6 +2069,16 @@ async fn mcp_skill_inventory_publishes_partial_deadline_result_and_retries_expan
     })
     .await;
     assert_eq!(runtime.skill_inventory().len(), INVENTORY_MAX_ENTRIES);
+    assert_eq!(
+        peer.state.lock().await.skills.cursor_requests,
+        [
+            None,
+            None,
+            Some("second".into()),
+            None,
+            Some("second".into()),
+        ]
+    );
 }
 
 #[tokio::test]
