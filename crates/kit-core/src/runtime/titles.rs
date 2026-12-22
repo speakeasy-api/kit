@@ -34,7 +34,7 @@ pub(super) struct Generator {
 }
 
 impl Generator {
-    pub(super) fn for_session(
+    pub(super) async fn for_session(
         runtime: &super::Runtime,
         adapter: &SelectableAdapter,
         transcript: &[Item],
@@ -45,6 +45,11 @@ impl Generator {
             || runtime.base_depth != 0
             || forked
             || transcript.iter().any(|item| item.kind == ItemKind::User)
+        {
+            return None;
+        }
+        if let Some(hooks) = &runtime.hooks
+            && !hooks.allows_title_request().await
         {
             return None;
         }
@@ -61,7 +66,9 @@ impl Generator {
     }
 
     pub(super) async fn settle(&mut self) {
-        if let Some(Some(task)) = self.task.get_mut() {
+        if self.adapter.has_title_route()
+            && let Some(Some(task)) = self.task.get_mut()
+        {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
     }
@@ -84,8 +91,9 @@ impl Generator {
             if !matches!(eligible, Ok(true)) {
                 return;
             }
-            let request = adapter.generate_title(&prompt, cross_provider, accounting);
-            let Ok(Some(title)) = tokio::time::timeout(Duration::from_secs(10), request).await
+            let Some(title) = adapter
+                .generate_title(&prompt, cross_provider, accounting)
+                .await
             else {
                 return;
             };
@@ -161,7 +169,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
         let mut transcript = vec![Item::text(ItemKind::System, "setup")];
-        let generator = |items: &[Item], fork| {
+        let generator = async |items: &[Item], fork| {
             Generator::for_session(
                 &runtime,
                 &runtime.adapter,
@@ -169,29 +177,36 @@ mod tests {
                 fork,
                 Accounting::Disabled,
             )
+            .await
         };
-        assert!(generator(&transcript, false).is_some());
-        assert!(generator(&transcript, true).is_none());
+        assert!(generator(&transcript, false).await.is_some());
+        assert!(generator(&transcript, true).await.is_none());
         transcript.push(Item::text(ItemKind::User, "already submitted"));
-        assert!(generator(&transcript, false).is_none());
+        assert!(generator(&transcript, false).await.is_none());
     }
 
     #[tokio::test]
     #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
-    async fn title_setting_applies_with_hooks_configured() {
-        use crate::ahp::test_support::{hooks, observe};
+    async fn titles_allow_observers_and_unrelated_interceptors() {
+        use crate::ahp::test_support::{hooks, intercept, observe};
         use std::sync::Arc;
 
         let root = tempfile::tempdir().unwrap();
         let mut runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
-        let (hooks, _backend) = hooks(vec![observe(&["session.start"])]);
         let runtime = Arc::get_mut(&mut runtime).unwrap();
-        runtime.hooks = Some(hooks);
-        for enabled in [true, false] {
-            runtime.titles.enabled = enabled;
+        for (subscription, allowed) in [
+            (observe(&["turn.start"]), true),
+            (intercept(&["tool.before"]), true),
+            (intercept(&["user.message.inbound"]), false),
+            (intercept(&["turn.start"]), false),
+            (intercept(&["model.request.before"]), false),
+        ] {
+            let (hooks, _backend) = hooks(vec![subscription]);
+            runtime.hooks = Some(hooks);
             let generator =
-                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled);
-            assert_eq!(generator.is_some(), enabled);
+                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled)
+                    .await;
+            assert_eq!(generator.is_some(), allowed);
         }
     }
 

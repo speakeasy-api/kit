@@ -113,6 +113,14 @@ impl Hooks {
             || self.sdk.subscribes(EventType::ContextCompactAfter))
     }
 
+    /// An isolated title request cannot apply prompt or outbound request policy.
+    pub(crate) async fn allows_title_request(&self) -> bool {
+        self.sdk.initialize().await.is_ok()
+            && !self.sdk.intercepts(EventType::UserMessageInbound)
+            && !self.sdk.intercepts(EventType::TurnStart)
+            && !self.sdk.intercepts(EventType::ModelRequestBefore)
+    }
+
     fn intercepts_model_response(&self) -> bool {
         self.sdk.intercepts(EventType::ModelResponseAfter)
     }

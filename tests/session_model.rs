@@ -214,7 +214,7 @@ async fn one_shot_title_settles_after_foreground_answer() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn titles_require_a_foreground_route_but_use_the_original_prompt() {
+async fn titles_never_bypass_prompt_denial_or_replacement() {
     use serde_json::json;
     for deny in [true, false] {
         let (home, url, provider, server) = title_fixture("").await;
@@ -244,18 +244,9 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
         if deny {
             assert!(messages.is_empty());
         } else {
-            assert_eq!(messages.len(), 2);
-            let models = provider.completions.lock().unwrap();
-            let request = |model: &str| {
-                let index = models.iter().position(|name| name == model).unwrap();
-                messages[index].to_string()
-            };
-            let foreground = request("test/default");
-            assert!(foreground.contains("redacted"));
-            assert!(!foreground.contains("\"hello\""));
-            let title = request("google/gemini-2.5-flash-lite");
-            assert!(title.contains("\"hello\""));
-            assert!(!title.contains("redacted"));
+            assert_eq!(messages.len(), 1);
+            assert!(messages[0].to_string().contains("redacted"));
+            assert!(!messages[0].to_string().contains("\"hello\""));
         }
     }
 }
