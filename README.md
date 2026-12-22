@@ -149,7 +149,7 @@ mise run sign                  # macOS only: sign before using the Keychain cred
 
 `mise tasks` lists the rest, including `docker:build` to build a container flavor with `docker buildx`.
 
-macOS release binaries are unsigned and unnotarized by default. Maintainers can enable signing and notarization with the `sign_macos` release workflow input; the CLI uses `com.speakeasy.kit`. See [Releasing](docs/releasing.md).
+macOS release binaries are signed and notarized by default when Apple credentials are configured (`com.speakeasy.kit`). Maintainers can disable signing and notarization with the `sign_macos` release workflow input. See [Releasing](docs/releasing.md).
 
 ## Quick start
 
