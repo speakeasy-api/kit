@@ -117,19 +117,15 @@ class SweepCargoTargetTests(unittest.TestCase):
             # Old hash group (60 KiB across deps + .fingerprint)
             old_h = "aaaaaaaaaaaaaaaa"
             make_file(target / "debug" / "deps" / f"libold-{old_h}.rlib", 50 * 1024, now - 500)
-            make_file(
-                target / "debug" / ".fingerprint" / f"old-{old_h}" / "invoked.timestamp",
-                10 * 1024,
-                now - 500,
-            )
+            old_fp = target / "debug" / ".fingerprint" / f"old-{old_h}"
+            make_file(old_fp / "invoked.timestamp", 10 * 1024, now - 500)
+            os.utime(old_fp, (now - 500, now - 500))
             # New hash group (40 KiB across deps + .fingerprint)
             new_h = "bbbbbbbbbbbbbbbb"
             make_file(target / "debug" / "deps" / f"libnew-{new_h}.rlib", 35 * 1024, now - 10)
-            make_file(
-                target / "debug" / ".fingerprint" / f"new-{new_h}" / "invoked.timestamp",
-                5 * 1024,
-                now - 10,
-            )
+            new_fp = target / "debug" / ".fingerprint" / f"new-{new_h}"
+            make_file(new_fp / "invoked.timestamp", 5 * 1024, now - 10)
+            os.utime(new_fp, (now - 10, now - 10))
 
             # Cap at 60 KiB so Stage 1 (drop incremental -> 100 KiB) is not enough
             # and Stage 2 evicts old_h (leaving new_h at 40 KiB <= 45 KiB goal).

@@ -85,25 +85,26 @@ def entry_size_bytes(path: Path) -> int:
 
 
 def entry_newest_mtime(path: Path) -> float:
-    """Return the newest mtime of a file or top-level contents of a directory."""
+    """Return the newest mtime of a file, or of a non-empty directory's children."""
     try:
         st = path.lstat()
     except OSError:
         return 0.0
-    newest = st.st_mtime
-    if stat.S_ISDIR(st.st_mode):
-        try:
-            with os.scandir(path) as it:
-                for entry in it:
-                    try:
-                        mt = entry.stat(follow_symlinks=False).st_mtime
-                        if mt > newest:
-                            newest = mt
-                    except OSError:
-                        continue
-        except OSError:
-            pass
-    return newest
+    if not stat.S_ISDIR(st.st_mode):
+        return st.st_mtime
+    newest: float | None = None
+    try:
+        with os.scandir(path) as it:
+            for entry in it:
+                try:
+                    mt = entry.stat(follow_symlinks=False).st_mtime
+                    if newest is None or mt > newest:
+                        newest = mt
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return st.st_mtime if newest is None else newest
 
 
 def _handle_remove_readonly(func, path, _exc) -> None:
