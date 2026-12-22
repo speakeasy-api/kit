@@ -49,6 +49,8 @@ jobs:
           install-nextest: "true"
       - run: scripts/isolated-home.sh cargo nextest run --locked -p kit-core --no-fail-fast
       - uses: ./.github/actions/finish-rust-ci
+        with:
+          nextest-args: "-p kit-core"
 
   test-kit:
     runs-on: blacksmith-16vcpu-ubuntu-2404
@@ -62,6 +64,8 @@ jobs:
           install-nextest: "true"
       - run: scripts/isolated-home.sh cargo nextest run --locked --workspace --exclude kit-core --no-fail-fast
       - uses: ./.github/actions/finish-rust-ci
+        with:
+          nextest-args: "--workspace --exclude kit-core"
 
   # The container images build without the tui feature.
   test-headless:
@@ -76,6 +80,8 @@ jobs:
           install-nextest: "true"
       - run: scripts/isolated-home.sh cargo nextest run --locked --no-default-features --no-fail-fast
       - uses: ./.github/actions/finish-rust-ci
+        with:
+          nextest-args: "--no-default-features"
 
   # Build and smoke-check production-linked full and headless Linux binaries in parallel.
   build-linux:

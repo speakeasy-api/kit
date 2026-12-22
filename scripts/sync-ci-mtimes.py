@@ -1,24 +1,26 @@
 #!/usr/bin/env python3
-"""Preserve content-addressed file and directory mtimes across ephemeral CI checkouts.
+"""Preserve content-addressed file, symlink, and directory mtimes across CI checkouts.
 
 A fresh `git checkout` on a new CI runner sets every file and directory mtime to
 `now`, which invalidates Cargo's mtime-based fingerprinting even when compiled
 artifacts are mounted on a persistent sticky disk.
 
 Usage:
-  sync-ci-mtimes.py restore STATE_FILE [--repo-root PATH]
-  sync-ci-mtimes.py save STATE_FILE [--repo-root PATH]
+  sync-ci-mtimes.py restore STATE_FILE [--repo-root PATH] [--target-dir PATH]
+  sync-ci-mtimes.py save STATE_FILE [--repo-root PATH] [--target-dir PATH]
 
-On `restore`:
-  - Tracked files whose SHA-256 matches the saved build state have their saved
-    mtime restored so Cargo skips recompiling unchanged crates.
-  - Tracked files that are new, modified, or reverted have their mtime bumped to
-    `max(now_ns, last_build_ns + 1s)` so they are strictly newer than any
-    cached `.fingerprint` even under VM clock skew.
-  - Tracked directories whose recursive `(relpath, sha256)` tree hash matches
-    the saved state have their saved mtime restored (keeping `build.rs`
-    `rerun-if-changed=<dir>` directives fast); any added, removed, or edited
-    file under a directory bumps that directory's mtime.
+Correctness guarantees:
+  - Watermark monotonicity: `last_build_ns` is never allowed to decrease below
+    the previous manifest's watermark or any retained Cargo `.fingerprint`
+    mtime in `--target-dir`.
+  - Unknown/ahead watermark safety: if the manifest is missing, corrupt, or has
+    an incompatible schema—or if the runner's wall clock lags behind the
+    retained fingerprint watermark—compiled profile artifacts in `--target-dir`
+    are invalidated so Cargo cannot reuse stale outputs.
+  - Symlink tracking: tracked symlinks are recorded by `(kind="symlink", target)`
+    without following links; any symlink addition, removal, retargeting, or
+    file<->symlink type change bumps parent directory mtimes and invalidates
+    `--target-dir`.
 """
 
 from __future__ import annotations
@@ -28,16 +30,25 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import time
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 CLOCK_SKEW_MARGIN_NS = 1_000_000_000  # 1 second
 
 
-def list_tracked_files(repo_root: Path) -> list[str]:
+def is_real_dir(path: Path) -> bool:
+    try:
+        return stat.S_ISDIR(path.lstat().st_mode)
+    except OSError:
+        return False
+
+
+def list_tracked_paths(repo_root: Path) -> list[str]:
     result = subprocess.run(
         ["git", "ls-files", "-z"],
         cwd=repo_root,
@@ -52,9 +63,12 @@ def list_tracked_files(repo_root: Path) -> list[str]:
     tracked: list[str] = []
     for rel in entries:
         full = repo_root / rel
-        if full.is_symlink() or not full.is_file():
+        try:
+            st = full.lstat()
+        except OSError:
             continue
-        tracked.append(rel)
+        if stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            tracked.append(rel)
     tracked.sort()
     return tracked
 
@@ -67,85 +81,244 @@ def sha256_file(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def compute_dir_hashes(file_hashes: dict[str, str]) -> dict[str, str]:
+def inspect_entry(full: Path) -> tuple[str, str, int]:
+    """Return (kind, identity, mtime_ns) without following symlinks."""
+    st = full.lstat()
+    if stat.S_ISLNK(st.st_mode):
+        return ("symlink", os.readlink(full), st.st_mtime_ns)
+    return ("file", sha256_file(full), st.st_mtime_ns)
+
+
+def compute_dir_hashes(entry_identities: dict[str, tuple[str, str]]) -> dict[str, str]:
     """Compute a deterministic SHA-256 over the tracked subtree under each dir."""
-    per_dir: dict[str, list[tuple[str, str]]] = {}
-    for rel, digest in file_hashes.items():
+    per_dir: dict[str, list[tuple[str, str, str]]] = {}
+    for rel, (kind, ident) in entry_identities.items():
         parts = rel.split("/")
         for depth in range(1, len(parts)):
             dir_rel = "/".join(parts[:depth])
-            per_dir.setdefault(dir_rel, []).append((rel, digest))
+            per_dir.setdefault(dir_rel, []).append((rel, kind, ident))
 
     dir_hashes: dict[str, str] = {}
     for dir_rel, items in per_dir.items():
         items.sort()
         hasher = hashlib.sha256()
-        for rel, digest in items:
+        for rel, kind, ident in items:
             hasher.update(rel.encode("utf-8", errors="surrogateescape"))
             hasher.update(b"\0")
-            hasher.update(digest.encode("ascii"))
+            hasher.update(kind.encode("ascii"))
+            hasher.update(b":")
+            hasher.update(ident.encode("utf-8", errors="surrogateescape"))
             hasher.update(b"\n")
         dir_hashes[dir_rel] = hasher.hexdigest()
     return dir_hashes
 
 
-def restore_mtimes(state_file: Path, repo_root: Path) -> tuple[int, int, int, int]:
-    """Restore unchanged file/dir mtimes and bump changed ones."""
-    if not state_file.is_file():
-        print(f"[mtimes] no state file at {state_file}; keeping checkout mtimes")
-        return (0, 0, 0, 0)
+def iter_fingerprint_dirs(target_dir: Path) -> list[Path]:
+    if not is_real_dir(target_dir):
+        return []
+    found: list[Path] = []
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                p = Path(entry.path)
+                fp = p / ".fingerprint"
+                if is_real_dir(fp):
+                    found.append(fp)
+                else:
+                    try:
+                        with os.scandir(p) as sub_it:
+                            for sub in sub_it:
+                                if not sub.is_dir(follow_symlinks=False):
+                                    continue
+                                sfp = Path(sub.path) / ".fingerprint"
+                                if is_real_dir(sfp):
+                                    found.append(sfp)
+                    except OSError:
+                        continue
+    except OSError:
+        pass
+    return found
 
+
+def max_fingerprint_mtime_ns(target_dir: Path | None) -> int:
+    """Return the maximum st_mtime_ns across all retained Cargo fingerprints."""
+    if target_dir is None or not is_real_dir(target_dir):
+        return 0
+    max_ns = 0
+    stack = list(iter_fingerprint_dirs(target_dir))
+    while stack:
+        current = stack.pop()
+        try:
+            st = current.lstat()
+            if st.st_mtime_ns > max_ns:
+                max_ns = st.st_mtime_ns
+            with os.scandir(current) as it:
+                for entry in it:
+                    try:
+                        est = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if est.st_mtime_ns > max_ns:
+                        max_ns = est.st_mtime_ns
+                    if stat.S_ISDIR(est.st_mode):
+                        stack.append(Path(entry.path))
+        except OSError:
+            continue
+    return max_ns
+
+
+def _has_compiled_artifacts(target_dir: Path | None) -> bool:
+    if target_dir is None or not is_real_dir(target_dir):
+        return False
+    try:
+        with os.scandir(target_dir) as it:
+            for entry in it:
+                if entry.name != "CACHEDIR.TAG":
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def invalidate_target_dir(target_dir: Path | None, reason: str) -> bool:
+    """Clear compiled contents inside target_dir when cache freshness cannot be trusted."""
+    if target_dir is None or not is_real_dir(target_dir):
+        return False
+    removed_any = False
+    try:
+        entries = list(os.scandir(target_dir))
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.name == "CACHEDIR.TAG":
+            continue
+        p = Path(entry.path)
+        try:
+            st = p.lstat()
+            if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+                shutil.rmtree(p)
+            else:
+                p.unlink()
+            removed_any = True
+        except FileNotFoundError:
+            pass
+    if removed_any:
+        print(f"[mtimes] invalidated {target_dir}: {reason}")
+    return removed_any
+
+
+def _set_mtime_ns(path: Path, mtime_ns: int, is_symlink: bool) -> None:
+    if is_symlink:
+        try:
+            os.utime(path, ns=(mtime_ns, mtime_ns), follow_symlinks=False)
+        except (NotImplementedError, OSError):
+            pass
+    else:
+        os.utime(path, ns=(mtime_ns, mtime_ns))
+
+
+def _load_valid_state(state_file: Path) -> tuple[dict | None, str]:
+    if not state_file.is_file():
+        return (None, f"no state file at {state_file}")
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
-        print(f"[mtimes] ignoring unreadable state file ({exc}); keeping checkout mtimes")
-        return (0, 0, 0, 0)
-
+        return (None, f"unreadable state file ({exc})")
     if not isinstance(state, dict) or state.get("version") != SCHEMA_VERSION:
-        print("[mtimes] state schema mismatch; keeping checkout mtimes")
-        return (0, 0, 0, 0)
-
-    saved_files = state.get("files")
+        return (None, "state schema mismatch")
+    saved_entries = state.get("entries")
     saved_dirs = state.get("dirs")
     last_build_ns = state.get("last_build_ns")
     if (
-        not isinstance(saved_files, dict)
+        not isinstance(saved_entries, dict)
         or not isinstance(saved_dirs, dict)
         or not isinstance(last_build_ns, int)
     ):
-        print("[mtimes] malformed state file; keeping checkout mtimes")
+        return (None, "malformed state file")
+    return (state, "")
+
+
+def restore_mtimes(
+    state_file: Path,
+    repo_root: Path,
+    target_dir: Path | None = None,
+    now_ns: int | None = None,
+) -> tuple[int, int, int, int]:
+    """Restore unchanged file/symlink/dir mtimes and bump changed ones."""
+    state, error_reason = _load_valid_state(state_file)
+    if state is None:
+        if _has_compiled_artifacts(target_dir):
+            invalidate_target_dir(target_dir, error_reason)
+        print(f"[mtimes] {error_reason}; keeping checkout mtimes")
         return (0, 0, 0, 0)
 
-    bump_ns = max(time.time_ns(), last_build_ns + CLOCK_SKEW_MARGIN_NS)
-    tracked = list_tracked_files(repo_root)
+    saved_entries: dict = state["entries"]
+    saved_dirs: dict = state["dirs"]
+    saved_last_build_ns: int = state["last_build_ns"]
 
-    file_hashes: dict[str, str] = {}
+    fp_max_ns = max_fingerprint_mtime_ns(target_dir)
+    watermark_ns = max(saved_last_build_ns, fp_max_ns)
+    now_ns = time.time_ns() if now_ns is None else now_ns
+
+    if now_ns < watermark_ns and _has_compiled_artifacts(target_dir):
+        invalidate_target_dir(
+            target_dir,
+            f"runner clock ({now_ns}) lags retained fingerprint watermark ({watermark_ns})",
+        )
+
+    bump_ns = max(now_ns, watermark_ns + CLOCK_SKEW_MARGIN_NS)
+    tracked = list_tracked_paths(repo_root)
+    tracked_set = set(tracked)
+
+    # Detect deleted symlinks from the previous build state.
+    symlink_changed = False
+    for old_rel, old_val in saved_entries.items():
+        if (
+            old_rel not in tracked_set
+            and isinstance(old_val, list)
+            and len(old_val) == 3
+            and old_val[0] == "symlink"
+        ):
+            symlink_changed = True
+            break
+
+    entry_identities: dict[str, tuple[str, str]] = {}
     files_restored = 0
     files_bumped = 0
     for rel in tracked:
         full = repo_root / rel
-        digest = sha256_file(full)
-        file_hashes[rel] = digest
-        saved = saved_files.get(rel)
+        kind, ident, _cur_mtime_ns = inspect_entry(full)
+        entry_identities[rel] = (kind, ident)
+        saved = saved_entries.get(rel)
+        is_symlink = kind == "symlink"
         if (
             isinstance(saved, list)
-            and len(saved) == 2
-            and saved[0] == digest
-            and isinstance(saved[1], int)
+            and len(saved) == 3
+            and saved[0] == kind
+            and saved[1] == ident
+            and isinstance(saved[2], int)
         ):
-            mtime_ns = saved[1]
-            os.utime(full, ns=(mtime_ns, mtime_ns))
+            _set_mtime_ns(full, saved[2], is_symlink=is_symlink)
             files_restored += 1
         else:
-            os.utime(full, ns=(bump_ns, bump_ns))
+            if is_symlink or (
+                isinstance(saved, list) and len(saved) == 3 and saved[0] == "symlink"
+            ):
+                symlink_changed = True
+            _set_mtime_ns(full, bump_ns, is_symlink=is_symlink)
             files_bumped += 1
 
-    dir_hashes = compute_dir_hashes(file_hashes)
+    if symlink_changed and _has_compiled_artifacts(target_dir):
+        invalidate_target_dir(target_dir, "tracked symlink added, removed, retargeted, or replaced")
+
+    dir_hashes = compute_dir_hashes(entry_identities)
     dirs_restored = 0
     dirs_bumped = 0
     for dir_rel in sorted(dir_hashes, key=lambda d: d.count("/"), reverse=True):
         full_dir = repo_root / dir_rel
-        if full_dir.is_symlink() or not full_dir.is_dir():
+        if not is_real_dir(full_dir):
             continue
         saved = saved_dirs.get(dir_rel)
         if (
@@ -154,45 +327,55 @@ def restore_mtimes(state_file: Path, repo_root: Path) -> tuple[int, int, int, in
             and saved[0] == dir_hashes[dir_rel]
             and isinstance(saved[1], int)
         ):
-            mtime_ns = saved[1]
-            os.utime(full_dir, ns=(mtime_ns, mtime_ns))
+            os.utime(full_dir, ns=(saved[1], saved[1]))
             dirs_restored += 1
         else:
             os.utime(full_dir, ns=(bump_ns, bump_ns))
             dirs_bumped += 1
 
     print(
-        f"[mtimes] restored {files_restored} files ({files_bumped} changed), "
+        f"[mtimes] restored {files_restored} entries ({files_bumped} changed), "
         f"{dirs_restored} dirs ({dirs_bumped} changed)"
     )
     return (files_restored, files_bumped, dirs_restored, dirs_bumped)
 
 
-def save_mtimes(state_file: Path, repo_root: Path) -> None:
-    """Persist current tracked file/dir content hashes and mtimes atomically."""
-    tracked = list_tracked_files(repo_root)
-    file_hashes: dict[str, str] = {}
-    saved_files: dict[str, list[object]] = {}
+def save_mtimes(
+    state_file: Path,
+    repo_root: Path,
+    target_dir: Path | None = None,
+    now_ns: int | None = None,
+) -> None:
+    """Persist current tracked entry/dir hashes and monotonic build watermark."""
+    prev_state, _ = _load_valid_state(state_file)
+    prev_last_build_ns = prev_state["last_build_ns"] if prev_state is not None else 0
+
+    tracked = list_tracked_paths(repo_root)
+    entry_identities: dict[str, tuple[str, str]] = {}
+    saved_entries: dict[str, list[object]] = {}
     for rel in tracked:
         full = repo_root / rel
-        digest = sha256_file(full)
-        file_hashes[rel] = digest
-        st = full.stat()
-        saved_files[rel] = [digest, st.st_mtime_ns]
+        kind, ident, mtime_ns = inspect_entry(full)
+        entry_identities[rel] = (kind, ident)
+        saved_entries[rel] = [kind, ident, mtime_ns]
 
-    dir_hashes = compute_dir_hashes(file_hashes)
+    dir_hashes = compute_dir_hashes(entry_identities)
     saved_dirs: dict[str, list[object]] = {}
     for dir_rel, digest in dir_hashes.items():
         full_dir = repo_root / dir_rel
-        if full_dir.is_symlink() or not full_dir.is_dir():
+        if not is_real_dir(full_dir):
             continue
-        st = full_dir.stat()
+        st = full_dir.lstat()
         saved_dirs[dir_rel] = [digest, st.st_mtime_ns]
+
+    fp_max_ns = max_fingerprint_mtime_ns(target_dir)
+    now_ns = time.time_ns() if now_ns is None else now_ns
+    last_build_ns = max(now_ns, prev_last_build_ns, fp_max_ns)
 
     payload = {
         "version": SCHEMA_VERSION,
-        "last_build_ns": time.time_ns(),
-        "files": saved_files,
+        "last_build_ns": last_build_ns,
+        "entries": saved_entries,
         "dirs": saved_dirs,
     }
     state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -209,26 +392,31 @@ def save_mtimes(state_file: Path, repo_root: Path) -> None:
         except OSError:
             pass
         raise
-    print(f"[mtimes] saved {len(saved_files)} files and {len(saved_dirs)} dirs to {state_file}")
+    print(
+        f"[mtimes] saved {len(saved_entries)} entries and {len(saved_dirs)} dirs "
+        f"(watermark={last_build_ns}) to {state_file}"
+    )
 
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Save or restore content-addressed git file/dir mtimes for CI caching."
+        description="Save or restore content-addressed git file/symlink/dir mtimes for CI caching."
     )
     parser.add_argument("action", choices=("restore", "save"))
     parser.add_argument("state_file", type=Path)
     parser.add_argument("--repo-root", type=Path, default=Path("."))
+    parser.add_argument("--target-dir", type=Path, default=None)
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     repo_root = args.repo_root.resolve()
+    target_dir = args.target_dir.resolve() if args.target_dir is not None else None
     if args.action == "restore":
-        restore_mtimes(args.state_file, repo_root)
+        restore_mtimes(args.state_file, repo_root, target_dir=target_dir)
     else:
-        save_mtimes(args.state_file, repo_root)
+        save_mtimes(args.state_file, repo_root, target_dir=target_dir)
     return 0
 
 
