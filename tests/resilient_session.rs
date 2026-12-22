@@ -75,7 +75,9 @@ fn session_survives_outage_close_reopen_and_tool_driven_recovery() {
     capacity.exhausted.store(true, Ordering::SeqCst);
     opened.observer.on_transcript_event(TranscriptEvent {
         session_id: &id,
-        item: &Item::text(ItemKind::User, "accepted during outage").with_created_at(Timestamp(123)),
+        item: &Arc::new(
+            Item::text(ItemKind::User, "accepted during outage").with_created_at(Timestamp(123)),
+        ),
     });
     assert!(
         resilient_fs::best_effort_global()
@@ -145,7 +147,9 @@ fn session_survives_outage_close_reopen_and_tool_driven_recovery() {
     );
     reopened.observer.on_transcript_event(TranscriptEvent {
         session_id: &id,
-        item: &Item::text(ItemKind::User, "accepted after repair").with_created_at(Timestamp(124)),
+        item: &Arc::new(
+            Item::text(ItemKind::User, "accepted after repair").with_created_at(Timestamp(124)),
+        ),
     });
     drop(reopened);
     // Tools retain strict storage semantics; transcripts use the independent

@@ -15,7 +15,6 @@ use agentkit_loop::{
 };
 use agentkit_task_manager::{AsyncTaskManager, TaskManager};
 use agentkit_tools_core::ToolRegistry;
-use async_trait::async_trait;
 use std::{
     collections::VecDeque,
     sync::atomic::{AtomicUsize, Ordering},
@@ -27,7 +26,6 @@ struct ResourceModel {
     resume: Arc<Notify>,
 }
 struct ResourceTurn(VecDeque<ModelTurnEvent>);
-#[async_trait]
 impl ModelAdapter for ResourceModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -38,13 +36,12 @@ impl ModelAdapter for ResourceModel {
         })
     }
 }
-#[async_trait]
 impl ModelSession for ResourceModel {
     type Turn = ResourceTurn;
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<ResourceTurn, LoopError> {
         let step = self.step;
         self.step += 1;
@@ -82,14 +79,16 @@ impl ModelSession for ResourceModel {
             let call = ToolCallPart::new(format!("resource-{step}"), "mcp_subscription", input);
             VecDeque::from([
                 ModelTurnEvent::ToolCall(call.clone()),
-                ModelTurnEvent::Finished(ModelTurnResult {
+                ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::ToolCall,
-                    output_items: vec![Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)])],
+                    output_items: vec![
+                        Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)]).into(),
+                    ],
                     usage: None,
                     metadata: MetadataMap::new(),
-                }),
+                })),
             ])
         } else {
             let text = if step == 1 {
@@ -108,24 +107,23 @@ impl ModelSession for ResourceModel {
                     part_id: PartId::new("answer"),
                     chunk: text.into(),
                 }),
-                ModelTurnEvent::Finished(ModelTurnResult {
+                ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                     model: None,
                     response_id: None,
                     finish_reason: FinishReason::Completed,
-                    output_items: vec![Item::text(ItemKind::Assistant, text)],
+                    output_items: vec![Item::text(ItemKind::Assistant, text).into()],
                     usage: None,
                     metadata: MetadataMap::new(),
-                }),
+                })),
             ])
         };
         Ok(ResourceTurn(events))
     }
 }
-#[async_trait]
 impl ModelTurn for ResourceTurn {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.0.pop_front())
     }

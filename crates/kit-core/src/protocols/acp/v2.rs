@@ -569,7 +569,7 @@ impl<S> LoopObserver for ResponseReplacementObserver<S>
 where
     S: AcpSessionUpdateSink + Clone,
 {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         if let Some(update) = self.retry.observe(&event.event) {
             // Notices have the same wire shape in ACP v1 and v2.
             if let Ok(update) = serde_json::to_value(update).and_then(serde_json::from_value)
@@ -600,7 +600,7 @@ where
                 let sink = self.sink.clone();
                 let session_id = self.session_id.clone();
                 super::tool_projection::Subscription::start_v2(
-                    event.session_id.0.clone(),
+                    event.session_id.to_string(),
                     move |update| {
                         update.v2().is_ok_and(|update| {
                             sink.update(wire::UpdateSessionNotification::new(
@@ -2422,7 +2422,7 @@ async fn run_session_actor<S: ModelSession + Send + 'static>(
                         Ok(AcpForkState {
                             source_session_id: session_id.to_string(),
                             source_incarnation: session_incarnation.clone(),
-                            transcript,
+                            transcript: transcript.into_iter().map(Arc::unwrap_or_clone).collect(),
                             model: ForkModel::Live(
                                 adapter.selection().map_err(AcpRuntimeError::Loop)?,
                                 adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?,
@@ -3515,7 +3515,7 @@ fn invalid_fork_cursor() -> AcpRuntimeError {
 
 fn resolve_issued_fork_prefix(
     store: &crate::session::DurableForkCursorStore,
-    transcript: &[Item],
+    transcript: &[impl std::borrow::Borrow<Item>],
     cursor_id: &wire::CursorId,
 ) -> Result<usize, AcpRuntimeError> {
     let target = cursor_id.to_string();
@@ -3803,13 +3803,13 @@ impl SessionCursorTracker {
                                 if !call.id.0.is_empty()
                                     && !replayed_entities.contains(&(
                                         crate::session::ForkCursorKind::AfterToolCall,
-                                        call.id.0.as_str(),
+                                        call.id.as_str(),
                                     )) =>
                             {
                                 tracker.hidden_anchors[fork_cursor_kind_index(
                                     crate::session::ForkCursorKind::AfterToolCall,
                                 )]
-                                .insert(call.id.0.clone());
+                                .insert(call.id.to_string());
                             }
                             _ => {}
                         }
@@ -3921,7 +3921,7 @@ impl SessionCursorTracker {
 
     fn resolve_fork_prefix(
         &self,
-        transcript: &[Item],
+        transcript: &[impl std::borrow::Borrow<Item>],
         cursor_id: &wire::CursorId,
     ) -> Result<usize, AcpRuntimeError> {
         resolve_issued_fork_prefix(&self.store, transcript, cursor_id)
@@ -3930,7 +3930,7 @@ impl SessionCursorTracker {
     fn sync(
         &mut self,
         session_id: &wire::SessionId,
-        transcript: &[Item],
+        transcript: &[impl std::borrow::Borrow<Item>],
         mut emit: impl FnMut(wire::UpdateSessionNotification),
     ) {
         let current_gen = self
@@ -5113,14 +5113,14 @@ mod tests {
             });
             // A repeated terminal observation must not add a second outcome.
             for event in [scheduled, terminal.clone(), terminal] {
-                observer.handle_event(ObservedEvent {
+                observer.handle_event(&ObservedEvent {
                     session_id: Arc::new(loop_id.clone()),
                     event,
                 });
             }
             // Retry notices must not become tracked response content that a
             // supersession clears or replaces with an empty model message.
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_id.clone()),
                 event: AgentEvent::ResponseAttemptSuperseded,
             });
@@ -5290,7 +5290,7 @@ mod tests {
         );
         let loop_session_id = SessionId::new("usage-loop");
         let emit = |usage| {
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_session_id.clone()),
                 event: AgentEvent::UsageUpdated(usage),
             });
@@ -5329,7 +5329,7 @@ mod tests {
             activity.clone(),
         );
         let emit = |event| {
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(SessionId::new("cost-loop")),
                 event,
             })
@@ -5500,7 +5500,7 @@ mod tests {
         let observer =
             ResponseReplacementObserver::new(integration, sink, session_id, activity.clone());
         let emit = |delta| {
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_session_id.clone()),
                 event: AgentEvent::ContentDelta(delta),
             });
@@ -5562,7 +5562,7 @@ mod tests {
             activity.clone(),
         );
         let emit = |event| {
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_session_id.clone()),
                 event,
             });
@@ -5706,7 +5706,7 @@ mod tests {
         let observer =
             ResponseReplacementObserver::new(integration, sink, session_id, activity.clone());
         let emit = |event| {
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_session_id.clone()),
                 event,
             });
@@ -5722,13 +5722,13 @@ mod tests {
             }));
         };
         let finish = |turn_id, finish_reason| {
-            AgentEvent::TurnFinished(TurnResult {
+            AgentEvent::TurnFinished(Box::new(TurnResult {
                 turn_id: agentkit_core::TurnId::new(turn_id),
                 finish_reason,
                 items: Vec::new(),
                 usage: None,
                 metadata: MetadataMap::new(),
-            })
+            }))
         };
 
         emit(AgentEvent::TurnStarted {
@@ -5815,15 +5815,16 @@ mod tests {
     }
 
     // A fake at the real provider boundary records the actual model transcript.
+    type RecordedRequests = Arc<Mutex<Vec<Vec<Arc<Item>>>>>;
+
     struct RecordingModelAdapter {
         inner: TestAdapter,
-        requests: Arc<Mutex<Vec<Vec<Item>>>>,
+        requests: RecordedRequests,
     }
     struct RecordingModelSession {
         inner: TestSession,
-        requests: Arc<Mutex<Vec<Vec<Item>>>>,
+        requests: RecordedRequests,
     }
-    #[async_trait]
     impl ModelAdapter for RecordingModelAdapter {
         type Session = RecordingModelSession;
         async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
@@ -5833,18 +5834,15 @@ mod tests {
             })
         }
     }
-    #[async_trait]
     impl ModelSession for RecordingModelSession {
         type Turn = TestTurn;
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            cancellation: Option<TurnCancellation>,
+            cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
-            self.requests
-                .lock()
-                .unwrap()
-                .push(request.transcript.clone());
+            let transcript = request.transcript.clone();
+            self.requests.lock().unwrap().push(transcript);
             self.inner.begin_turn(request, cancellation).await
         }
     }
@@ -5866,7 +5864,6 @@ mod tests {
         next: u8,
     }
 
-    #[async_trait]
     impl ModelAdapter for StreamingCancellationAdapter {
         type Session = StreamingCancellationSession;
 
@@ -5877,14 +5874,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for StreamingCancellationSession {
         type Turn = StreamingCancellationTurn;
 
         async fn begin_turn(
             &mut self,
             _request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             Ok(StreamingCancellationTurn {
                 interrupt: self.interrupt.clone(),
@@ -5893,11 +5889,10 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelTurn for StreamingCancellationTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             let event = match self.next {
                 0 => ModelTurnEvent::Delta(agentkit_core::Delta::BeginPart {
@@ -5919,7 +5914,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for TestAdapter {
         type Session = TestSession;
 
@@ -5932,14 +5926,13 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for TestSession {
         type Turn = TestTurn;
 
         async fn begin_turn(
             &mut self,
             _request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             self.turns.fetch_add(1, Ordering::Relaxed);
             if let Some(handle) = self.interrupt.take() {
@@ -5956,17 +5949,20 @@ mod tests {
                     Ok(TestTurn {
                         events: VecDeque::from([
                             ModelTurnEvent::ToolCall(call.clone()),
-                            ModelTurnEvent::Finished(ModelTurnResult {
+                            ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                                 model: None,
                                 response_id: None,
                                 finish_reason: FinishReason::ToolCall,
-                                output_items: vec![Item::new(
-                                    ItemKind::Assistant,
-                                    vec![agentkit_core::Part::ToolCall(call)],
-                                )],
+                                output_items: vec![
+                                    Item::new(
+                                        ItemKind::Assistant,
+                                        vec![agentkit_core::Part::ToolCall(call)],
+                                    )
+                                    .into(),
+                                ],
                                 usage: None,
                                 metadata: MetadataMap::new(),
-                            }),
+                            })),
                         ]),
                     })
                 }
@@ -5991,37 +5987,36 @@ mod tests {
                                 part_id: agentkit_core::PartId::new("message-1"),
                                 chunk: text.into(),
                             }),
-                            ModelTurnEvent::Finished(ModelTurnResult {
+                            ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                                 model: None,
                                 response_id: None,
                                 finish_reason,
-                                output_items: vec![Item::text(ItemKind::Assistant, text)],
+                                output_items: vec![Item::text(ItemKind::Assistant, text).into()],
                                 usage: None,
                                 metadata,
-                            }),
+                            })),
                         ]),
                     })
                 }
                 TestOutcome::FinishError => Ok(TestTurn {
-                    events: VecDeque::from([ModelTurnEvent::Finished(ModelTurnResult {
+                    events: VecDeque::from([ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::Error,
                         output_items: Vec::new(),
                         usage: None,
                         metadata: MetadataMap::new(),
-                    })]),
+                    }))]),
                 }),
                 TestOutcome::ProviderError => Err(LoopError::Provider("provider failed".into())),
             }
         }
     }
 
-    #[async_trait]
     impl ModelTurn for TestTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             Ok(self.events.pop_front())
         }
@@ -6617,7 +6612,7 @@ mod tests {
                 json!({"script": "return 1"}),
             )),
         ] {
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_id.clone()),
                 event,
             });
@@ -7708,7 +7703,7 @@ mod tests {
                 .snapshot()
                 .transcript
                 .iter()
-                .filter_map(crate::modes::pending_handoff)
+                .filter_map(|item| crate::modes::pending_handoff(item))
                 .collect::<Vec<_>>(),
             ["autonomous content"]
         );
@@ -11585,7 +11580,6 @@ for line in sys.stdin:
         interrupt: Option<AcpSessionHandle>,
     }
 
-    #[async_trait]
     impl ModelAdapter for SwitchSummaryAdapter {
         type Session = TestSession;
         async fn start_session(&self, _config: SessionConfig) -> Result<Self::Session, LoopError> {
@@ -11734,7 +11728,7 @@ for line in sys.stdin:
                         .snapshot()
                         .transcript
                         .iter()
-                        .any(crate::compaction::is_compaction_summary)
+                        .any(|item| crate::compaction::is_compaction_summary(item))
                 );
             }
         }

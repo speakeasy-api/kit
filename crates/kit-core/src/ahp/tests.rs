@@ -201,7 +201,7 @@ async fn every_lifecycle_event_reports_harness_identity() {
     hooks
         .session_end("abc", SessionEndInputOutcome::Completed)
         .await;
-    let items = [Item::text(ItemKind::User, "old")];
+    let items = [Arc::new(Item::text(ItemKind::User, "old"))];
     hooks
         .compact_before("abc", &items, true, "instructions", None)
         .await;
@@ -335,8 +335,8 @@ impl Tool for Echo {
         &self.spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        self.current.lock().unwrap().clone()
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        Some(self.current.lock().unwrap().clone().map(Arc::new))
     }
 
     async fn invoke_outcome(
@@ -878,15 +878,15 @@ fn a_finished_turn_discards_its_undelivered_context() {
         .unwrap();
     agentkit_loop::LoopObserver::handle_event(
         &TurnHook(hooks.clone()),
-        agentkit_loop::ObservedEvent {
+        &agentkit_loop::ObservedEvent {
             session_id: Arc::new(SessionId::new("abc")),
-            event: agentkit_loop::AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+            event: agentkit_loop::AgentEvent::TurnFinished(Box::new(agentkit_loop::TurnResult {
                 turn_id: agentkit_core::TurnId::new("t"),
                 finish_reason: FinishReason::Error,
                 items: Vec::new(),
                 usage: None,
                 metadata: MetadataMap::new(),
-            }),
+            })),
         },
     );
     let mut items = Vec::new();
@@ -1029,13 +1029,14 @@ async fn tool_after_reports_pre_invocation_failures_as_skipped() {
     assert_eq!(events[0]["execution"]["reason"], "other");
 }
 
+type RecordedRequests = Arc<Mutex<Vec<Vec<Arc<Item>>>>>;
+
 /// Answers every turn with "done" and records the transcripts it was sent.
 #[derive(Clone, Default)]
 struct Model {
-    requests: Arc<Mutex<Vec<Vec<Item>>>>,
+    requests: RecordedRequests,
 }
 
-#[async_trait]
 impl ModelAdapter for Model {
     type Session = Self;
 
@@ -1044,19 +1045,18 @@ impl ModelAdapter for Model {
     }
 }
 
-#[async_trait]
 impl ModelSession for Model {
     type Turn = Reply;
 
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         self.requests.lock().unwrap().push(request.transcript);
         Ok(Reply(Some(ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::Assistant, "done")],
+            output_items: vec![Arc::new(Item::text(ItemKind::Assistant, "done"))],
             usage: None,
             metadata: MetadataMap::new(),
             model: None,
@@ -1075,19 +1075,27 @@ impl ModelSession for Model {
 
 struct Reply(Option<ModelTurnResult>);
 
-#[async_trait]
 impl ModelTurn for Reply {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        Ok(self.0.take().map(ModelTurnEvent::Finished))
+        Ok(self.0.take().map(ModelTurnEvent::finished))
     }
 }
 
-fn last_user_text(transcript: &[Item]) -> Option<String> {
+#[track_caller]
+fn assert_history(actual: &[Arc<Item>], expected: &[Item]) {
+    assert_eq!(actual.len(), expected.len());
+    for (item, expected) in actual.iter().zip(expected) {
+        assert_eq!(item.as_ref(), expected);
+    }
+}
+
+fn last_user_text(transcript: &[impl std::borrow::Borrow<Item>]) -> Option<String> {
     transcript
         .iter()
+        .map(std::borrow::Borrow::borrow)
         .rev()
         .find(|item| item.kind == ItemKind::User)
         .map(|item| item.parts.iter().filter_map(part_text).collect())
@@ -1105,7 +1113,7 @@ async fn prompt(
     hooks: &Arc<Hooks>,
     model: &Model,
     text: &str,
-) -> (Result<LoopStep, LoopError>, Vec<Item>) {
+) -> (Result<LoopStep, LoopError>, Vec<Arc<Item>>) {
     admit(hooks, model, vec![Item::text(ItemKind::User, text)]).await
 }
 
@@ -1113,7 +1121,7 @@ async fn admit(
     hooks: &Arc<Hooks>,
     model: &Model,
     input: Vec<Item>,
-) -> (Result<LoopStep, LoopError>, Vec<Item>) {
+) -> (Result<LoopStep, LoopError>, Vec<Arc<Item>>) {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("sessions");
     let initial = vec![Item::text(ItemKind::System, "system")];
@@ -1142,7 +1150,7 @@ async fn admit(
     let step = driver.next().await;
     hooks.drain_turn_events("abc").await;
     let persisted = crate::session::load_in(root.path(), &directory, "abc").unwrap();
-    (step, persisted)
+    (step, persisted.into_iter().map(Arc::new).collect())
 }
 
 #[tokio::test]
@@ -1435,7 +1443,7 @@ async fn turn_start_owns_prepended_notifications_without_absorbing_history() {
         assert_eq!(requests.len(), usize::from(!deny));
         if !deny {
             assert_eq!(last_user_text(&requests[0]).as_deref(), Some("replacement"));
-            assert_eq!(&requests[0][..history.len()], history.as_slice());
+            assert_history(&requests[0][..history.len()], &history);
             assert!(
                 !requests[0]
                     .iter()
@@ -1501,7 +1509,7 @@ async fn turn_start_admits_manual_compaction_before_the_command_is_consumed() {
         assert_eq!(requests.len(), usize::from(!deny));
         if !deny {
             assert_eq!(last_user_text(&requests[0]).as_deref(), Some("replacement"));
-            assert_eq!(&requests[0][..history.len()], history.as_slice());
+            assert_history(&requests[0][..history.len()], &history);
         }
     }
 }
@@ -1802,8 +1810,8 @@ async fn model_request_denial_fails_the_turn() {
     let request = TurnRequest {
         session_id: SessionId::new("abc"),
         turn_id: TurnId::new("turn"),
-        transcript: vec![Item::text(ItemKind::User, "hello")],
-        available_tools: Vec::new(),
+        transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+        available_tools: Arc::default(),
         cache: None,
         metadata: MetadataMap::new(),
     };
@@ -1840,7 +1848,7 @@ async fn compaction_hooks_supply_and_rewrite_the_summary() {
         "context.compact.before",
         json!([{"type": "return", "value": [{"id": "s/0", "kind": "text", "mediaType": "text/plain", "selection": "body", "text": "supplied"}]}]),
     );
-    let items = [Item::text(ItemKind::User, "old")];
+    let items = [Arc::new(Item::text(ItemKind::User, "old"))];
 
     let before = hooks
         .compact_before("abc", &items, true, "instructions", None)
@@ -2227,7 +2235,6 @@ async fn failed_model_request_ends_the_logical_turn() {
 #[derive(Clone)]
 struct ToolRoundModel(bool);
 
-#[async_trait]
 impl ModelAdapter for ToolRoundModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -2235,13 +2242,12 @@ impl ModelAdapter for ToolRoundModel {
     }
 }
 
-#[async_trait]
 impl ModelSession for ToolRoundModel {
     type Turn = ToolRoundReply;
     async fn begin_turn(
         &mut self,
         _: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let mut events = std::collections::VecDeque::new();
         let call = agentkit_core::ToolCallPart::new("echo-call", "echo", json!({"text": "hello"}));
@@ -2261,16 +2267,16 @@ impl ModelSession for ToolRoundModel {
             events.push_back(ModelTurnEvent::ResponseAttemptSuperseded);
             events.push_back(ModelTurnEvent::ToolCall(call));
         }
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: if self.0 {
                 FinishReason::ToolCall
             } else {
                 FinishReason::Completed
             },
             output_items: if self.0 {
-                vec![assistant]
+                vec![Arc::new(assistant)]
             } else {
-                vec![Item::text(ItemKind::Assistant, "done")]
+                vec![Arc::new(Item::text(ItemKind::Assistant, "done"))]
             },
             usage: None,
             metadata: MetadataMap::new(),
@@ -2283,11 +2289,10 @@ impl ModelSession for ToolRoundModel {
 }
 
 struct ToolRoundReply(std::collections::VecDeque<ModelTurnEvent>);
-#[async_trait]
 impl ModelTurn for ToolRoundReply {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.0.pop_front())
     }
@@ -2296,10 +2301,9 @@ impl ModelTurn for ToolRoundReply {
 #[derive(Clone)]
 struct RecordedToolRoundModel {
     model: ToolRoundModel,
-    requests: Arc<Mutex<Vec<Vec<Item>>>>,
+    requests: RecordedRequests,
 }
 
-#[async_trait]
 impl ModelAdapter for RecordedToolRoundModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -2307,13 +2311,12 @@ impl ModelAdapter for RecordedToolRoundModel {
     }
 }
 
-#[async_trait]
 impl ModelSession for RecordedToolRoundModel {
     type Turn = ToolRoundReply;
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         self.requests
             .lock()
@@ -2451,7 +2454,6 @@ async fn retry_and_tool_continuation_are_one_turn_and_retirement_cancels_once() 
 #[derive(Clone)]
 struct MetadataModel;
 
-#[async_trait]
 impl ModelAdapter for MetadataModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -2459,13 +2461,12 @@ impl ModelAdapter for MetadataModel {
     }
 }
 
-#[async_trait]
 impl ModelSession for MetadataModel {
     type Turn = Reply;
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Reply, LoopError> {
         tokio::task::yield_now().await;
         if request.session_id.to_string() == "failure" {
@@ -2488,7 +2489,7 @@ impl ModelSession for MetadataModel {
         }
         Ok(Reply(Some(ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::Assistant, "done")],
+            output_items: vec![Arc::new(Item::text(ItemKind::Assistant, "done"))],
             usage: Some(
                 agentkit_core::Usage::new(
                     agentkit_core::TokenUsage::new(12, 3)
@@ -2527,8 +2528,8 @@ async fn concurrent_model_payloads_keep_owned_context_usage_and_safe_parameters(
             let request = TurnRequest {
                 session_id: SessionId::new(id),
                 turn_id: TurnId::new(format!("turn-{id}")),
-                transcript: vec![Item::text(ItemKind::User, "hello")],
-                available_tools: vec![Echo::new().spec().clone()],
+                transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+                available_tools: Arc::from([Arc::new(Echo::new().spec().clone())]),
                 cache: Some(
                     agentkit_loop::PromptCacheRequest::automatic().with_key("private-routing-key"),
                 ),
@@ -2691,8 +2692,8 @@ async fn model_request_preserves_content_types_and_tool_correlations() {
             TurnRequest {
                 session_id: SessionId::new("content"),
                 turn_id: TurnId::new("turn"),
-                transcript: vec![item],
-                available_tools: vec![],
+                transcript: vec![Arc::new(item)],
+                available_tools: Arc::default(),
                 cache: None,
                 metadata: MetadataMap::new(),
             },
@@ -2794,8 +2795,8 @@ async fn metadata_selection_does_not_leak_normalized_structured_content() {
             TurnRequest {
                 session_id: SessionId::new("metadata"),
                 turn_id: TurnId::new("turn"),
-                transcript: vec![item],
-                available_tools: vec![],
+                transcript: vec![Arc::new(item)],
+                available_tools: Arc::default(),
                 cache: None,
                 metadata: MetadataMap::new(),
             },
@@ -2817,20 +2818,18 @@ async fn metadata_selection_does_not_leak_normalized_structured_content() {
 
 #[derive(Clone)]
 struct StreamUsageModel(bool);
-#[async_trait]
 impl ModelAdapter for StreamUsageModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
         Ok(self.clone())
     }
 }
-#[async_trait]
 impl ModelSession for StreamUsageModel {
     type Turn = ToolRoundReply;
     async fn begin_turn(
         &mut self,
         _: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let mut events = std::collections::VecDeque::from([ModelTurnEvent::Usage(
             agentkit_core::Usage::new(agentkit_core::TokenUsage::new(99, 99)),
@@ -2842,7 +2841,7 @@ impl ModelSession for StreamUsageModel {
                 agentkit_core::TokenUsage::new(12, 3),
             )));
         }
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: FinishReason::Completed,
             output_items: vec![],
             usage: (!self.0).then(|| {
@@ -2875,7 +2874,7 @@ async fn model_response_merges_latest_streamed_usage_and_discards_superseded_usa
                     session_id: SessionId::new("stream"),
                     turn_id: TurnId::new("turn"),
                     transcript: vec![],
-                    available_tools: vec![],
+                    available_tools: Arc::default(),
                     cache: None,
                     metadata: MetadataMap::new(),
                 },
@@ -2995,8 +2994,8 @@ async fn media_and_file_descriptors_obey_owning_category_selection() {
                     TurnRequest {
                         session_id: SessionId::new("descriptors"),
                         turn_id: TurnId::new("turn"),
-                        transcript: vec![item],
-                        available_tools: vec![],
+                        transcript: vec![Arc::new(item)],
+                        available_tools: Arc::default(),
                         cache: None,
                         metadata: MetadataMap::new(),
                     },
@@ -3204,7 +3203,7 @@ async fn discovered_response_interceptor_with_upload_config_withholds_previews_a
                 session_id: SessionId::new("discovered"),
                 turn_id: TurnId::new("turn"),
                 transcript: vec![],
-                available_tools: vec![],
+                available_tools: Arc::default(),
                 cache: None,
                 metadata: MetadataMap::new(),
             },
@@ -3328,7 +3327,7 @@ async fn denied_batch_never_retries_failed_history_and_allows_the_next_prompt() 
                 .unwrap();
             assert!(matches!(driver.next().await, Err(LoopError::Mutator(_))));
             assert!(model.requests.lock().unwrap().is_empty());
-            assert_eq!(driver.snapshot().transcript, history);
+            assert_history(&driver.snapshot().transcript, &history);
             assert_eq!(recorded.snapshot(), history);
             hooks.drain_turn_events("denied-after-error").await;
             let starts = backend.events("turn.start");
@@ -3352,7 +3351,7 @@ async fn denied_batch_never_retries_failed_history_and_allows_the_next_prompt() 
             ));
             let requests = model.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
-            assert_eq!(&requests[0][..history.len()], history.as_slice());
+            assert_history(&requests[0][..history.len()], &history);
             assert_eq!(
                 last_user_text(&requests[0]).as_deref(),
                 Some("allowed next prompt")

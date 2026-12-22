@@ -20,8 +20,8 @@ pub(crate) fn publish(request: &ToolRequest, items: &[Value], truncated: bool) {
     }
     for patch in patches(request, items, truncated) {
         super::publish(Update {
-            session: request.session_id.0.clone(),
-            call: request.call_id.0.clone(),
+            session: request.session_id.to_string(),
+            call: request.call_id.to_string(),
             start: None,
             patch: Some(std::sync::Arc::new(patch)),
             ok: false,
@@ -211,7 +211,7 @@ fn patches(request: &ToolRequest, items: &[Value], truncated: bool) -> Vec<Value
     };
     if !legacy.is_empty() {
         let mut patch = object([
-            ("toolCallId", Value::from(request.call_id.0.clone())),
+            ("toolCallId", Value::from(request.call_id.as_str())),
             ("content", Value::Array(legacy)),
         ]);
         if let Some(metadata) = &metadata {
@@ -221,7 +221,7 @@ fn patches(request: &ToolRequest, items: &[Value], truncated: bool) -> Vec<Value
     }
     let mut final_content = object([
         ("sessionUpdate", Value::from("tool_call_update")),
-        ("toolCallId", Value::from(request.call_id.0.clone())),
+        ("toolCallId", Value::from(request.call_id.as_str())),
         ("content", Value::Array(content)),
     ]);
     if let Some(metadata) = metadata {

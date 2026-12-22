@@ -260,8 +260,8 @@ impl Tool for ToolSchema {
             .await?;
         let output = tokio::task::spawn_blocking(move || {
             for (server, tools) in available {
-                for spec in tools {
-                    if scope.reference(&server, &records[&server].fingerprint, &spec)
+                for spec in tools.iter() {
+                    if scope.reference(&server, &records[&server].fingerprint, spec)
                         == input.schema_ref
                     {
                         return walk(&scope, &spec.input_schema, &input);

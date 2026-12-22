@@ -9,7 +9,7 @@ use agentkit_core::{
 use agentkit_task_manager::RoutingDecision;
 use agentkit_tools_core::{
     AllowAllPermissions, BasicToolExecutor, OwnedToolContext, Tool, ToolExecutionOutcome,
-    ToolExecutionScope, ToolExecutor, ToolName, ToolRequest, ToolSource,
+    ToolExecutionScope, ToolExecutor, ToolName, ToolRequest, ToolSource, resolve_tool_spec,
 };
 use serde_json::{Value, json};
 
@@ -272,7 +272,7 @@ mod model_persistence {
     struct Observer;
 
     impl agentkit_loop::LoopObserver for Observer {
-        fn handle_event(&self, _event: agentkit_loop::ObservedEvent) {}
+        fn handle_event(&self, _event: &agentkit_loop::ObservedEvent) {}
     }
 
     fn runtime(root: &std::path::Path, model: &str, model_override: bool) -> Arc<Runtime> {
@@ -647,7 +647,7 @@ mod reasoning_effort_persistence {
     struct Observer;
 
     impl agentkit_loop::LoopObserver for Observer {
-        fn handle_event(&self, _event: agentkit_loop::ObservedEvent) {}
+        fn handle_event(&self, _event: &agentkit_loop::ObservedEvent) {}
     }
 
     fn runtime(root: &std::path::Path, effort: Option<ReasoningEffort>) -> Arc<Runtime> {
@@ -1652,10 +1652,12 @@ fn plugin_skill_symlink_retargeting_fails_closed() {
 
     let skills = runtime.skills.tool_registry();
     let tool = ToolSource::get(&skills, &ToolName::new("skill")).unwrap();
-    let catalog = tool
-        .current_spec()
-        .map(|spec| spec.description)
+    let spec = tool.current_spec();
+    let catalog = spec
+        .as_ref()
+        .map(|spec| spec.description.as_str())
         .unwrap_or_default();
+
     assert!(!catalog.contains("plugin-skill"));
     assert!(!catalog.contains("Replaced skill."));
 }
@@ -1683,7 +1685,7 @@ fn project_skills_take_precedence_over_plugin_skills() {
             .unwrap();
     let skills = runtime.skills.tool_registry();
     let tool = ToolSource::get(&skills, &ToolName::new("skill")).unwrap();
-    let catalog = tool.current_spec().unwrap().description;
+    let catalog = &tool.current_spec().unwrap().description;
     assert!(catalog.contains("Project version."));
     assert!(!catalog.contains("Plugin version."));
 }
@@ -1727,8 +1729,7 @@ async fn initially_empty_live_plugin_skill_tool_becomes_actionable_and_tracks_ch
             .get("enum")
             .is_none()
     );
-    let initial = tool
-        .current_spec()
+    let initial = resolve_tool_spec(&tool)
         .expect("the skill tool remains visible with an empty plugin catalog");
     assert!(!initial.input_schema.to_string().contains("live-skill"));
 
@@ -1758,7 +1759,7 @@ async fn initially_empty_live_plugin_skill_tool_becomes_actionable_and_tracks_ch
     );
     drop(refreshed);
     assert!(
-        tool.current_spec()
+        resolve_tool_spec(&tool)
             .unwrap()
             .input_schema
             .to_string()
@@ -1887,9 +1888,8 @@ async fn dynamic_skill_catalog_reads_survive_a_held_generation_writer() {
     );
 
     let generation_writer = plugins.generation_writer().await;
-    let current = tool
-        .current_spec()
-        .expect("a writer must not hide the last published skill catalog");
+    let current =
+        resolve_tool_spec(&tool).expect("a writer must not hide the last published skill catalog");
     assert!(current.input_schema.to_string().contains("plugin-skill"));
     assert!(tool.proposed_requests(&request).is_ok());
     drop(generation_writer);

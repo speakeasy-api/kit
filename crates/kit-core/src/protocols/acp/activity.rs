@@ -472,7 +472,7 @@ impl Drop for ActivityClaim<'_> {
 }
 
 impl LoopObserver for SessionActivity {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         self.observe(&event.event);
     }
 }
@@ -546,13 +546,13 @@ mod tests {
     }
 
     fn finished(reason: FinishReason) -> AgentEvent {
-        AgentEvent::TurnFinished(agentkit_loop::TurnResult {
+        AgentEvent::TurnFinished(Box::new(agentkit_loop::TurnResult {
             turn_id: TurnId::new("logical-turn"),
             finish_reason: reason,
             items: Vec::new(),
             usage: None,
             metadata: MetadataMap::new(),
-        })
+        }))
     }
 
     #[tokio::test]

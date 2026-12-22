@@ -4109,7 +4109,7 @@ impl McpRuntime {
 #[derive(Clone)]
 struct SearchCatalog {
     records: BTreeMap<String, ServerRecord>,
-    tools: BTreeMap<String, Vec<ToolSpec>>,
+    tools: BTreeMap<String, Arc<[Arc<ToolSpec>]>>,
     event_servers: Vec<String>,
     events_incomplete: bool,
 }
@@ -5278,10 +5278,14 @@ fn render_search(
     records: &BTreeMap<String, ServerRecord>,
     available: &BTreeMap<String, Vec<ToolSpec>>,
 ) -> Result<Value, ToolError> {
+    let available = available
+        .iter()
+        .map(|(name, specs)| (name.clone(), specs.iter().cloned().map(Arc::new).collect()))
+        .collect();
     render_search_scoped(
         query,
         records,
-        available,
+        &available,
         &schema::DiscoveryScope::testing(),
     )
 }
@@ -5289,7 +5293,7 @@ fn render_search(
 fn render_search_scoped(
     query: &PreparedQuery,
     records: &BTreeMap<String, ServerRecord>,
-    available: &BTreeMap<String, Vec<ToolSpec>>,
+    available: &BTreeMap<String, Arc<[Arc<ToolSpec>]>>,
     scope: &schema::DiscoveryScope,
 ) -> Result<Value, ToolError> {
     if query.normalized == "mcp" {
@@ -5353,7 +5357,7 @@ fn render_search_scoped(
     let mut any_regular_hit = vec![false; query.tokens.len()];
     let mut candidates: Vec<(&str, &ToolSpec, u32)> = Vec::new();
     for (server, specs) in available {
-        for spec in specs {
+        for spec in specs.iter() {
             doc.fill(&spec.name.0, &spec.description);
             if let Some(score) =
                 score_doc_regular(query, &doc, &mut any_regular_hit).and_then(passes_search_gates)
@@ -5371,7 +5375,7 @@ fn render_search_scoped(
         let fuzzy = any_regular_hit.iter().map(|hit| !hit).collect::<Vec<_>>();
         candidates.clear();
         for (server, specs) in available {
-            for spec in specs {
+            for spec in specs.iter() {
                 doc.fill(&spec.name.0, &spec.description);
                 if let Some(score) = score_doc(query, &doc, &fuzzy).and_then(passes_search_gates) {
                     candidates.push((server.as_str(), spec, score));

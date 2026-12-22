@@ -47,7 +47,7 @@ impl ResponsesSession {
     pub(super) async fn begin(
         &self,
         request: TurnRequest,
-        cancel: Option<TurnCancellation>,
+        cancel: Option<&TurnCancellation>,
     ) -> Result<ResponsesTurn, LoopError> {
         // A non-waiting lease extends upstream's exclusive checkout across the
         // gap between a failed stream and its replacement. No callback can wait
@@ -262,7 +262,7 @@ impl ResponsesTurn {
             let checkpoint = controller.handle().checkpoint();
             self.pending = Some(Pending::Opening {
                 controller,
-                future: Box::pin(async move { live.begin_turn(request, Some(checkpoint)).await }),
+                future: Box::pin(async move { live.begin_turn(request, Some(&checkpoint)).await }),
             });
         }
         let Some(Pending::Opening { future, .. }) = &mut self.pending else {
@@ -282,16 +282,16 @@ impl ResponsesTurn {
 
     pub(super) async fn next_event(
         &mut self,
-        cancel: Option<TurnCancellation>,
+        cancel: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         if self.done {
             return Ok(None);
         }
         loop {
             if self.pending.is_some() {
-                self.reopen(cancel.as_ref()).await?;
+                self.reopen(cancel).await?;
             }
-            let next = self.inner.next_event(cancel.clone());
+            let next = self.inner.next_event(cancel);
             let result = if self.tracker.prior.attempts == 0 {
                 next.await
             } else {

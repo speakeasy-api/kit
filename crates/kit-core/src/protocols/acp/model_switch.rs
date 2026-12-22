@@ -1,4 +1,5 @@
 //! Ephemeral, actor-owned confirmation. Never infer a completion from runtime telemetry.
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use agent_client_protocol::Error;
@@ -39,7 +40,7 @@ struct Pending {
     token: u64,
     current: ModelSelection,
     target: ModelSelection,
-    transcript: Vec<Item>,
+    transcript: Vec<Arc<Item>>,
     cancellation_generation: u64,
 }
 
@@ -50,7 +51,7 @@ pub(super) struct Guard {
 
 /// The margin applies to the latest request occupancy, not lifetime usage. Cached
 /// tokens are already part of input_tokens/context_used and must not be added again.
-fn guarded_tokens(transcript: &[Item]) -> Option<u128> {
+fn guarded_tokens(transcript: &[Arc<Item>]) -> Option<u128> {
     crate::compaction::latest_context_tokens(transcript)
         .map(|tokens| (u128::from(tokens) * 120).div_ceil(100))
 }
@@ -65,7 +66,7 @@ impl Guard {
         current: (&ModelSelection, u64),
         target: ModelSelection,
         catalog: &[ModelGroup],
-        transcript: Vec<Item>,
+        transcript: Vec<Arc<Item>>,
         confirmation: Option<&Value>,
     ) -> Result<Decision, Error> {
         let (current, cancellation_generation) = current;
@@ -151,7 +152,7 @@ pub(crate) fn is_compact_marker(item: &Item) -> bool {
         && item
             .id
             .as_ref()
-            .is_some_and(|id| id.0.as_str().starts_with("kit-model-switch-"))
+            .is_some_and(|id| id.as_str().starts_with("kit-model-switch-"))
         && item.parts.len() == 1
         && matches!(&item.parts[0], agentkit_core::Part::Text(text) if text.text == "/compact")
 }
@@ -159,8 +160,8 @@ pub(crate) fn is_compact_marker(item: &Item) -> bool {
 pub(super) fn compaction_completed(
     reason: &FinishReason,
     marker: &Option<MessageId>,
-    before: &[Item],
-    transcript: &[Item],
+    before: &[Arc<Item>],
+    transcript: &[Arc<Item>],
     cancelled: bool,
 ) -> bool {
     !cancelled
@@ -216,7 +217,7 @@ mod tests {
             (&selection("original"), 0),
             selection("target"),
             &catalog(window),
-            transcript,
+            transcript.into_iter().map(Arc::new).collect(),
             confirmation,
         )
     }
@@ -235,7 +236,7 @@ mod tests {
         let warning = warn(&mut guard);
         assert_eq!(warning.guarded_tokens, "120"); // ceil(100 * 1.20) == 0.80 * 150
         assert_eq!(warning.target_window, 150);
-        assert_eq!(guarded_tokens(&[measured(101)]), Some(122));
+        assert_eq!(guarded_tokens(&[measured(101).into()]), Some(122));
         assert!(check(&mut guard, vec![measured(100)], Some(151), None).is_ok());
         assert!(check(&mut guard, vec![measured(101)], Some(151), None).is_err());
         assert!(check(&mut guard, vec![measured(u64::MAX)], Some(u64::MAX), None).is_err());
@@ -273,15 +274,18 @@ mod tests {
                 .with_cache_write_input_tokens(10),
         ));
         assert_eq!(
-            guarded_tokens(&[measured(1_000_000), last.clone()]),
+            guarded_tokens(&[measured(1_000_000).into(), last.clone().into()]),
             Some(120)
         );
         let mut authoritative = last;
         authoritative.usage.as_mut().unwrap().metadata =
             MetadataMap::from_iter([("context_used".into(), json!(10))]);
-        assert_eq!(guarded_tokens(&[authoritative]), Some(12));
+        assert_eq!(guarded_tokens(&[authoritative.into()]), Some(12));
         let unknown = Item::text(ItemKind::Assistant, "unmeasured").with_usage(Usage::default());
-        assert_eq!(guarded_tokens(&[measured(100), unknown]), None);
+        assert_eq!(
+            guarded_tokens(&[measured(100).into(), unknown.into()]),
+            None
+        );
     }
 
     #[test]
@@ -366,7 +370,7 @@ mod tests {
                             "target"
                         }),
                         &catalog(Some(150)),
-                        vec![measured(if stale == "transcript" { 101 } else { 100 })],
+                        vec![measured(if stale == "transcript" { 101 } else { 100 }).into()],
                         Some(&confirmation),
                     )
                     .is_err(),
@@ -383,7 +387,9 @@ mod tests {
             crate::compaction::COMPACTION_SUMMARY_METADATA_KEY.into(),
             true.into(),
         );
-        let check = |reason: FinishReason, before: &[Item], after: &[Item], cancelled| {
+        let summary = Arc::new(summary);
+        let marker = Arc::new(marker);
+        let check = |reason: FinishReason, before: &[Arc<Item>], after: &[Arc<Item>], cancelled| {
             compaction_completed(&reason, &marker.id, before, after, cancelled)
         };
         assert!(check(
@@ -396,7 +402,7 @@ mod tests {
         // existing checkpoint must not authorize the switch either.
         for after in [
             vec![],
-            vec![Item::text(ItemKind::User, "replacement")],
+            vec![Item::text(ItemKind::User, "replacement").into()],
             vec![summary.clone()],
         ] {
             assert!(!check(
@@ -447,7 +453,7 @@ mod tests {
         ];
         let opened =
             crate::session::open(root.path(), "switch-cancel", false, false, initial).unwrap();
-        let marker = compact_marker();
+        let marker = Arc::new(compact_marker());
         assert!(is_compact_marker(&marker));
         assert!(!is_compact_marker(&Item::text(ItemKind::User, "/compact")));
         let sid = SessionId::new("switch-cancel");
@@ -462,7 +468,10 @@ mod tests {
         assert!(!reopened.transcript.iter().any(is_compact_marker));
         let updates = super::super::transcript_replay(
             &agentkit_acp::SessionId::new("switch-cancel"),
-            &[Item::text(ItemKind::User, "hello"), marker],
+            &[
+                Item::text(ItemKind::User, "hello"),
+                Arc::unwrap_or_clone(marker),
+            ],
             false,
         );
         assert_eq!(updates.len(), 1);

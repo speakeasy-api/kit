@@ -69,8 +69,8 @@ impl Terminal {
             return Self(None);
         }
         let output = Output {
-            session: request.session_id.0.clone(),
-            call: request.call_id.0.clone(),
+            session: request.session_id.to_string(),
+            call: request.call_id.to_string(),
         };
         let mut patch = Value::Object(Map::from_iter([
             ("sessionUpdate".into(), Value::from("terminal_update")),

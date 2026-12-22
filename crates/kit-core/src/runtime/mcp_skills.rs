@@ -166,14 +166,16 @@ impl Tool for InventorySkillTool {
         &self.spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
         let local = self.local.as_ref().and_then(|tool| tool.current_spec());
         let snapshot = self.mcp.skill_inventory_snapshot();
         let inventory = snapshot.skills;
         if inventory.is_empty() && !snapshot.truncated && !self.mcp.has_skill_sources() {
-            return local;
+            return Some(local);
         }
-        let mut spec = local.unwrap_or_else(|| self.spec.clone());
+        let mut spec = local
+            .map(Arc::unwrap_or_clone)
+            .unwrap_or_else(|| self.spec.clone());
         if let Some(name) = spec.input_schema["properties"]["name"].as_object_mut() {
             name.remove("enum");
         }
@@ -217,7 +219,7 @@ impl Tool for InventorySkillTool {
             spec.description
                 .push_str("\nThe MCP skill inventory is incomplete. Discovery may still be retrying or may have reached a limit.");
         }
-        Some(spec)
+        Some(Some(Arc::new(spec)))
     }
 
     fn proposed_requests(
@@ -328,14 +330,14 @@ mod tests {
                 .unwrap();
         let tool = InventorySkillTool::new(None, runtime.clone());
         assert!(
-            tool.current_spec()
+            agentkit_tools_core::resolve_tool_spec(&tool)
                 .unwrap()
                 .description
                 .contains("mcp:list")
         );
         std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
         runtime.refresh_for_skill_poll().await.unwrap();
-        assert!(tool.current_spec().is_none());
+        assert!(agentkit_tools_core::resolve_tool_spec(&tool).is_none());
     }
 
     #[test]

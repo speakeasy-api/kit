@@ -102,16 +102,16 @@ async fn configured_session(
 }
 
 fn request(second: bool) -> TurnRequest {
-    let mut transcript = vec![Item::text(ItemKind::User, "first question")];
+    let mut transcript = vec![Arc::new(Item::text(ItemKind::User, "first question"))];
     if second {
-        transcript.push(Item::text(ItemKind::Assistant, "first answer"));
-        transcript.push(Item::text(ItemKind::User, "second question"));
+        transcript.push(Arc::new(Item::text(ItemKind::Assistant, "first answer")));
+        transcript.push(Arc::new(Item::text(ItemKind::User, "second question")));
     }
     TurnRequest {
         session_id: SessionId::new("session"),
         turn_id: TurnId::new(if second { "second" } else { "first" }),
         transcript,
-        available_tools: vec![],
+        available_tools: Arc::default(),
         cache: None,
         metadata: MetadataMap::new(),
     }
@@ -204,16 +204,16 @@ fn tool_success(socket: &mut Socket, id: &str) {
 }
 
 fn append_tool_result(request: &mut TurnRequest) {
-    request.transcript.push(Item::new(
+    request.transcript.push(Arc::new(Item::new(
         ItemKind::Tool,
         vec![Part::ToolResult(agentkit_core::ToolResultPart::success(
             "call-1",
             ToolOutput::text("found"),
         ))],
-    ));
+    )));
 }
 
-fn assert_continuations(items: &[Item], binding: &str) {
+fn assert_continuations(items: &[Arc<Item>], binding: &str) {
     let parts = items
         .iter()
         .flat_map(|item| &item.parts)
@@ -245,7 +245,7 @@ fn assert_continuations(items: &[Item], binding: &str) {
             _ => None,
         })
         .expect("Finished must retain tool call");
-    assert_eq!(call.id.0, "call-1");
+    assert_eq!(call.id.as_str(), "call-1");
     assert_eq!(call.name, "lookup");
     assert_eq!(call.input, json!({"q": 1}));
     assert_eq!(
@@ -269,7 +269,7 @@ fn success(socket: &mut Socket, id: &str, text: &str) {
     }
 }
 
-async fn finished(turn: &mut KitTurn, id: &str, text: &str) -> Vec<Item> {
+async fn finished(turn: &mut KitTurn, id: &str, text: &str) -> Vec<Arc<Item>> {
     tokio::time::timeout(WAIT, async {
         let mut finishes = 0;
         let mut items = Vec::new();
@@ -478,7 +478,7 @@ async fn subscription_auto_reuses_websocket_with_authoritative_finished_output_a
     request.turn_id = TurnId::new("next-user-turn");
     request
         .transcript
-        .push(Item::text(ItemKind::User, "second question"));
+        .push(Arc::new(Item::text(ItemKind::User, "second question")));
     let mut third = begin_request(&mut session, request).await;
     finished(&mut third, "third", "second answer").await;
     peer.join().unwrap();
@@ -599,7 +599,7 @@ async fn subscription_cancellation_during_protocol_backoff_stops_replay() {
     })));
     let mut turn = begin(&mut session, false).await;
     assert!(matches!(
-        turn.next_event(Some(cancellation)).await,
+        turn.next_event(Some(&cancellation)).await,
         Err(LoopError::Cancelled)
     ));
     assert!(matches!(events.try_recv(), Ok(Retry::Scheduled(_))));
@@ -817,7 +817,7 @@ async fn assert_subscription_protocol_deadline_wins(streaming: bool) {
     let mut turn = begin(&mut session, false).await;
     // Suspend the same next_event future and make the peer's response
     // readable before resuming it with an expired logical deadline.
-    let mut next = turn.next_event(None);
+    let mut next = std::pin::pin!(turn.next_event(None));
     tokio::select! {
         result = &mut next => panic!("unexpected completion: {result:?}"),
         result = pending => result.unwrap(),
@@ -883,7 +883,7 @@ async fn subscription_cancel_and_drop_release_socket_without_late_contamination(
                 controller.interrupt();
                 let result = tokio::time::timeout(
                     WAIT,
-                    old.as_mut().unwrap().next_event(Some(cancellation)),
+                    old.as_mut().unwrap().next_event(Some(&cancellation)),
                 )
                 .await
                 .expect("cancel hung");
@@ -1299,7 +1299,7 @@ async fn subscription_rejected_upgrade_honors_retry_after_and_remains_cancellabl
         }
     })));
     assert!(matches!(
-        tokio::time::timeout(WAIT, session.begin(request(false), Some(cancellation)))
+        tokio::time::timeout(WAIT, session.begin(request(false), Some(&cancellation)))
             .await
             .unwrap(),
         Err(LoopError::Cancelled)
@@ -1328,7 +1328,7 @@ async fn subscription_honors_rejection_hint_and_releases_session_on_cancel() {
         }
     })));
     assert!(matches!(
-        tokio::time::timeout(WAIT, session.begin(request(false), Some(cancellation)))
+        tokio::time::timeout(WAIT, session.begin(request(false), Some(&cancellation)))
             .await
             .unwrap(),
         Err(LoopError::Cancelled)

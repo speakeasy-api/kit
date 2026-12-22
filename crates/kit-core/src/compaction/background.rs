@@ -46,7 +46,7 @@ struct State {
 }
 
 struct Task {
-    snapshot: Arc<[Item]>,
+    snapshot: Arc<[Arc<Item>]>,
     revision: u64,
     cancellation: Option<TurnCancellation>,
     deadline: tokio::time::Instant,
@@ -55,7 +55,7 @@ struct Task {
     // only after handle.is_finished(); panic/abort leave the default false.
     // No destructor or unwind path acquires the registry lock.
     succeeded: Arc<AtomicBool>,
-    handle: JoinHandle<Result<Vec<Item>, CompactionError>>,
+    handle: JoinHandle<Result<Vec<Arc<Item>>, CompactionError>>,
 }
 
 impl Drop for Task {
@@ -94,7 +94,7 @@ impl Preparation {
 
     pub(super) fn arm(
         &self,
-        live: &[Item],
+        live: &[Arc<Item>],
         policy: &CompactionConfig,
         cancellation: Option<TurnCancellation>,
     ) {
@@ -170,7 +170,7 @@ impl Preparation {
         if frozen_revision != revision {
             return;
         }
-        let snapshot: Arc<[Item]> = live
+        let snapshot: Arc<[Arc<Item>]> = live
             .iter()
             .filter(|item| !crate::protocols::acp::model_switch::is_compact_marker(item))
             .cloned()
@@ -227,9 +227,9 @@ impl Preparation {
 
     pub(super) async fn take(
         &self,
-        live: &[Item],
+        live: &[Arc<Item>],
         cancellation: Option<TurnCancellation>,
-    ) -> Option<Vec<Item>> {
+    ) -> Option<Vec<Arc<Item>>> {
         let task = {
             let mut state = self.state.lock().ok()?;
             state.ticket = state.ticket.wrapping_add(1);
@@ -276,21 +276,33 @@ impl Preparation {
     }
 }
 
-fn merge(snapshot: &[Item], mut compacted: Vec<Item>, live: &[Item]) -> Option<Vec<Item>> {
+fn merge(
+    snapshot: &[Arc<Item>],
+    mut compacted: Vec<Arc<Item>>,
+    live: &[Arc<Item>],
+) -> Option<Vec<Arc<Item>>> {
     if compacted.is_empty() || !live.starts_with(snapshot) {
         return None;
     }
     for mut item in live[snapshot.len()..].iter().cloned() {
-        item.parts
-            .retain(|part| !matches!(part, Part::Reasoning(_)));
-        item.usage = None;
+        if item
+            .parts
+            .iter()
+            .any(|part| matches!(part, Part::Reasoning(_)))
+        {
+            Arc::make_mut(&mut item)
+                .parts
+                .retain(|part| !matches!(part, Part::Reasoning(_)));
+        }
         if !item.parts.is_empty() || crate::modes::is_marker(&item) {
             compacted.push(item);
         }
     }
     // Pipeline output should already be clean, but never retain stale occupancy.
     for item in &mut compacted {
-        item.usage = None;
+        if item.usage.is_some() {
+            Arc::make_mut(item).usage = None;
+        }
     }
     Some(compacted)
 }
@@ -314,23 +326,24 @@ mod tests {
     use std::sync::Arc;
     use tokio::sync::Notify;
 
-    fn response(used: u64) -> Item {
+    fn response(used: u64) -> Arc<Item> {
         let mut metadata = MetadataMap::new();
         metadata.insert("context_window".into(), 200_000u64.into());
         metadata.insert("context_used".into(), used.into());
         Item::text(ItemKind::Assistant, "response")
             .with_usage(Usage::new(TokenUsage::new(used, 0)).with_metadata(metadata))
+            .into()
     }
 
     #[test]
     fn exact_prefix_required_even_when_item_identity_matches() {
         let snapshot = vec![response(145_000)];
         let mut live = snapshot.clone();
-        live[0].parts = vec![Part::text("edited in place")];
+        Arc::make_mut(&mut live[0]).parts = vec![Part::text("edited in place")];
         assert!(
             merge(
                 &snapshot,
-                vec![Item::text(ItemKind::Assistant, "summary")],
+                vec![Item::text(ItemKind::Assistant, "summary").into()],
                 &live,
             )
             .is_none()
@@ -342,10 +355,10 @@ mod tests {
         let snapshot = vec![response(145_000)];
         let mut live = snapshot.clone();
         live.push(response(160_000));
-        live.push(Item::text(ItemKind::User, "new instruction"));
+        live.push(Item::text(ItemKind::User, "new instruction").into());
         let result = merge(
             &snapshot,
-            vec![Item::text(ItemKind::Assistant, "summary")],
+            vec![Item::text(ItemKind::Assistant, "summary").into()],
             &live,
         )
         .unwrap();
@@ -363,22 +376,22 @@ mod tests {
             "kit.persistent.reminder".into(),
             serde_json::json!({"review":true}),
         );
-        live.push(Item::new(ItemKind::Notification, vec![]));
-        live.push(reminder.clone());
+        live.push(Item::new(ItemKind::Notification, vec![]).into());
+        live.push(reminder.clone().into());
         let result = merge(&snapshot, vec![response(1)], &live).unwrap();
-        assert_eq!(&result[1..], &[reminder]);
+        assert_eq!(&result[1..], &[reminder.into()]);
     }
 
     #[tokio::test]
     async fn unmeasured_tail_does_not_override_provider_usage() {
         let (preparation, started, dropped) = pending();
         let mut live = vec![response(145_000)];
-        live.push(Item::text(ItemKind::User, "x".repeat(200_000)));
+        live.push(Item::text(ItemKind::User, "x".repeat(200_000)).into());
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
         let result = merge(
             &live[..1],
-            vec![Item::text(ItemKind::Assistant, "summary")],
+            vec![Item::text(ItemKind::Assistant, "summary").into()],
             &live,
         )
         .unwrap();
@@ -539,7 +552,7 @@ mod tests {
             self.started.notify_one();
             self.release.notified().await;
             Ok(CompactionResult {
-                transcript: vec![Item::text(ItemKind::Assistant, "prepared summary")],
+                transcript: vec![Item::text(ItemKind::Assistant, "prepared summary").into()],
                 replaced_items: 1,
                 metadata: MetadataMap::new(),
             })
@@ -574,7 +587,7 @@ mod tests {
         let mut live = vec![response(145_000)];
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
-        live.push(Item::text(ItemKind::User, "appended instruction"));
+        live.push(Item::text(ItemKind::User, "appended instruction").into());
         let take = preparation.take(&live, None);
         let release_work = async {
             release.notify_one();
@@ -627,7 +640,7 @@ mod tests {
         let mut live = [response(145_000)];
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
-        live[0].parts.push(Part::text("edited"));
+        Arc::make_mut(&mut live[0]).parts.push(Part::text("edited"));
         assert!(preparation.take(&live, None).await.is_none());
         observed(&dropped).await;
     }
@@ -649,7 +662,7 @@ mod tests {
             ),
         ] {
             let snapshot = vec![response(145_000)];
-            let item = Item::new(ItemKind::User, vec![part]);
+            let item = Arc::new(Item::new(ItemKind::User, vec![part]));
             let mut live = snapshot.clone();
             live.push(item.clone());
             let result = merge(&snapshot, vec![item.clone()], &live).unwrap();
@@ -662,8 +675,8 @@ mod tests {
         let snapshot = vec![response(145_000)];
         let system = Item::new(ItemKind::System, vec![Part::text("x".repeat(1_000_000))]);
         let prepared = vec![
-            system,
-            Item::new(ItemKind::Assistant, vec![Part::text("summary")]),
+            system.into(),
+            Item::new(ItemKind::Assistant, vec![Part::text("summary")]).into(),
         ];
         assert_eq!(
             merge(&snapshot, prepared.clone(), &snapshot),
@@ -675,13 +688,16 @@ mod tests {
     fn appended_reasoning_is_removed_before_installation() {
         let snapshot = vec![response(145_000)];
         let mut live = snapshot.clone();
-        live.push(Item::new(
-            ItemKind::Assistant,
-            vec![Part::reasoning("private"), Part::text("answer")],
-        ));
+        live.push(
+            Item::new(
+                ItemKind::Assistant,
+                vec![Part::reasoning("private"), Part::text("answer")],
+            )
+            .into(),
+        );
         let result = merge(
             &snapshot,
-            vec![Item::text(ItemKind::Assistant, "summary")],
+            vec![Item::text(ItemKind::Assistant, "summary").into()],
             &live,
         )
         .unwrap();
@@ -889,8 +905,11 @@ mod tests {
         let (preparation, _, _) = pending();
         let policy = CompactionConfig::default();
         for live in [
-            vec![Item::text(ItemKind::User, "x".repeat(200_000))],
-            vec![response(1), Item::text(ItemKind::User, "x".repeat(200_000))],
+            vec![Item::text(ItemKind::User, "x".repeat(200_000)).into()],
+            vec![
+                response(1),
+                Item::text(ItemKind::User, "x".repeat(200_000)).into(),
+            ],
             vec![response(160_000)],
         ] {
             preparation.arm(&live, &policy, None);

@@ -526,7 +526,7 @@ impl Tool for AskUserTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
-        if request.session_id.0.as_str() != self.session.0.as_ref() {
+        if request.session_id.as_str() != self.session.0.as_ref() {
             return Err(ToolError::ExecutionFailed(
                 "question belongs to a different session".into(),
             ));

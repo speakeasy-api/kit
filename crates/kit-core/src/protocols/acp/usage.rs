@@ -9,7 +9,6 @@ use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, RetryObserver, SessionConfig,
     TurnRequest,
 };
-use async_trait::async_trait;
 
 use super::activity::SessionActivity;
 
@@ -131,7 +130,7 @@ impl SessionUsage {
 /// Context occupancy for a session whose window is known without a new response.
 /// A recorded window describes only the model that produced the latest usage.
 pub(super) fn restored_context(
-    transcript: &[agentkit_core::Item],
+    transcript: &[impl std::borrow::Borrow<agentkit_core::Item>],
     catalog: &[crate::provider::ModelGroup],
     selection: &crate::provider::ModelSelection,
     unattributed_usage_applies: bool,
@@ -147,7 +146,7 @@ pub(super) fn restored_context(
         let producer = transcript
             .iter()
             .rev()
-            .find_map(|item| item.usage.as_ref())?
+            .find_map(|item| item.borrow().usage.as_ref())?
             .metadata
             .get(crate::provider::USAGE_MODEL_METADATA_KEY);
         let applies = match producer.and_then(serde_json::Value::as_str) {
@@ -207,7 +206,6 @@ pub(crate) struct Turn<T> {
     cost: Option<agentkit_core::CostUsage>,
 }
 
-#[async_trait]
 impl<A: ModelAdapter> ModelAdapter for Adapter<A> {
     type Session = Session<A::Session>;
 
@@ -223,7 +221,8 @@ impl<A: ModelAdapter> ModelAdapter for Adapter<A> {
     }
 }
 
-#[async_trait]
+// Keep the nested identity, hook and provider futures out of the loop driver.
+// Inlining both begin_turn and next_event overflows ACP worker stacks in debug builds.
 impl<S: ModelSession> ModelSession for Session<S> {
     type Turn = Turn<S::Turn>;
 
@@ -234,13 +233,13 @@ impl<S: ModelSession> ModelSession for Session<S> {
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         if let Accounting::Main(activity) = &self.accounting {
             activity.begin_request();
         }
         Ok(Turn {
-            inner: self.inner.begin_turn(request, cancellation).await?,
+            inner: Box::pin(self.inner.begin_turn(request, cancellation)).await?,
             accounting: self.accounting.clone(),
             tokens: None,
             cost: None,
@@ -256,7 +255,6 @@ impl<S: ModelSession> ModelSession for Session<S> {
     }
 }
 
-#[async_trait]
 impl<T: ModelTurn> ModelTurn for Turn<T> {
     fn on_cancelled(&mut self) {
         self.inner.on_cancelled();
@@ -264,9 +262,9 @@ impl<T: ModelTurn> ModelTurn for Turn<T> {
 
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        let event = self.inner.next_event(cancellation).await?;
+        let event = Box::pin(self.inner.next_event(cancellation)).await?;
         let usage = match &event {
             Some(ModelTurnEvent::Usage(usage)) => Some(usage),
             Some(ModelTurnEvent::Finished(result)) => result.usage.as_ref(),
@@ -346,11 +344,10 @@ mod tests {
 
     struct ProviderTurn(VecDeque<Result<ModelTurnEvent, LoopError>>);
 
-    #[async_trait]
     impl ModelTurn for ProviderTurn {
         async fn next_event(
             &mut self,
-            _: Option<TurnCancellation>,
+            _: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             self.0.pop_front().transpose()
         }
@@ -358,27 +355,24 @@ mod tests {
 
     #[derive(Clone)]
     struct Provider;
-    #[async_trait]
     impl ModelAdapter for Provider {
         type Session = Self;
         async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
             Ok(Self)
         }
     }
-    #[async_trait]
     impl ModelSession for Provider {
         type Turn = ProviderTurn;
         async fn begin_turn(
             &mut self,
             _: TurnRequest,
-            _: Option<TurnCancellation>,
+            _: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let mut final_event = finished(Some(TokenUsage::new(10, 5)));
             if let ModelTurnEvent::Finished(result) = &mut final_event {
-                result.output_items.push(agentkit_core::Item::text(
-                    agentkit_core::ItemKind::Assistant,
-                    "done",
-                ));
+                result.output_items.push(
+                    agentkit_core::Item::text(agentkit_core::ItemKind::Assistant, "done").into(),
+                );
             }
             Ok(ProviderTurn(
                 vec![
@@ -433,14 +427,14 @@ mod tests {
     }
 
     fn finished(tokens: Option<TokenUsage>) -> ModelTurnEvent {
-        ModelTurnEvent::Finished(ModelTurnResult {
+        ModelTurnEvent::Finished(Box::new(ModelTurnResult {
             finish_reason: FinishReason::Completed,
             output_items: vec![],
             usage: tokens.map(Usage::new),
             metadata: MetadataMap::new(),
             model: None,
             response_id: None,
-        })
+        }))
     }
 
     #[test]
@@ -509,7 +503,12 @@ mod tests {
             None
         );
         assert_eq!(
-            restored_context(&[], &catalog(vec![]), &selection, true),
+            restored_context(
+                &[] as &[agentkit_core::Item],
+                &catalog(vec![]),
+                &selection,
+                true
+            ),
             None
         );
     }
@@ -795,13 +794,15 @@ mod tests {
                     )
                     .await;
                     // Another logical turn in the same foreground interval.
-                    activity.observe(&AgentEvent::TurnFinished(agentkit_loop::TurnResult {
-                        turn_id: TurnId::new("logical-turn"),
-                        finish_reason: FinishReason::Completed,
-                        items: vec![],
-                        usage: Some(Usage::new(TokenUsage::new(200, 10))),
-                        metadata: MetadataMap::new(),
-                    }));
+                    activity.observe(&AgentEvent::TurnFinished(Box::new(
+                        agentkit_loop::TurnResult {
+                            turn_id: TurnId::new("logical-turn"),
+                            finish_reason: FinishReason::Completed,
+                            items: vec![],
+                            usage: Some(Usage::new(TokenUsage::new(200, 10))),
+                            metadata: MetadataMap::new(),
+                        },
+                    )));
                     start(&activity);
                     request(&activity, vec![Ok(finished(Some(TokenUsage::new(50, 2))))]).await;
                     Ok(())
@@ -905,9 +906,9 @@ mod tests {
                 crate::compaction::policy::CompactionConfig::default(),
             );
             let history = vec![
-                Item::text(ItemKind::User, "old question ".repeat(10_000)),
-                Item::text(ItemKind::Assistant, "old answer ".repeat(10_000)),
-                Item::text(ItemKind::User, "current request"),
+                Item::text(ItemKind::User, "old question ".repeat(10_000)).into(),
+                Item::text(ItemKind::Assistant, "old answer ".repeat(10_000)).into(),
+                Item::text(ItemKind::User, "current request").into(),
             ];
             compactor
                 .compact(&history, CompactionReason::Manual, None)

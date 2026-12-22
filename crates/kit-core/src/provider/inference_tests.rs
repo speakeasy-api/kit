@@ -284,8 +284,8 @@ fn request() -> TurnRequest {
     TurnRequest {
         session_id: SessionId::new("federation-contract"),
         turn_id: TurnId::new("turn"),
-        transcript: vec![Item::text(ItemKind::User, "hello")],
-        available_tools: Vec::new(),
+        transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+        available_tools: Arc::default(),
         cache: None,
         metadata: MetadataMap::new(),
     }
@@ -1125,7 +1125,8 @@ async fn federation_repeated_status_failures_are_cancellable() {
         .await
         .unwrap();
     let controller = agentkit_core::CancellationController::new();
-    let turn = session.begin_turn(request(), Some(controller.handle().checkpoint()));
+    let checkpoint = controller.handle().checkpoint();
+    let turn = session.begin_turn(request(), Some(&checkpoint));
     let cancel = async {
         let mut sends = 0;
         while let Some(request) = server.requests.recv().await {

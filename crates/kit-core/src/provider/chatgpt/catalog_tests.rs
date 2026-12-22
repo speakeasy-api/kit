@@ -227,7 +227,7 @@ async fn rediscovery_blocks_an_unsupported_effort_before_the_next_turn() {
         session_id: agentkit_core::SessionId::new("late"),
         turn_id: agentkit_core::TurnId::new("first"),
         transcript: vec![],
-        available_tools: vec![],
+        available_tools: Arc::default(),
         cache: None,
         metadata: Default::default(),
     };

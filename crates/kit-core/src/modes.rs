@@ -1,5 +1,5 @@
 //! Execution policies are independent of the model's reasoning effort.
-use std::collections::HashSet;
+use std::{collections::HashSet, sync::Arc};
 
 use agentkit_core::{FinishReason, Item, ItemKind, Part, ToolOutput, ToolResultPart};
 use agentkit_loop::{LoopError, LoopStep, ModelTurnEvent, TurnRequest, TurnResult};
@@ -39,10 +39,12 @@ const PERSISTENT: &str = "Complete and verify the assignment within the user's i
     including any unresolved problem, in one short factual line. If the user requested an answer \
     or other deliverable in chat, provide it below that line.";
 
-// AgentKit 0.11.3 adds no metadata in append_detach_placeholder. Only
+// AgentKit 0.12 adds no metadata in append_detach_placeholder. Only
 // compose can detach, and its ordinary successful results are structured.
 // Match the synthetic result shape AND its outstanding call, never a log line.
-pub(crate) fn detached_results(items: &mut [Item]) -> impl Iterator<Item = &mut ToolResultPart> {
+pub(crate) fn detached_results(
+    items: &mut [Arc<Item>],
+) -> impl Iterator<Item = &mut ToolResultPart> {
     const PLACEHOLDER: &str = "Tool compose is now running in the background. \
         The result will be delivered when it completes.";
     let mut compose = HashSet::new();
@@ -59,14 +61,20 @@ pub(crate) fn detached_results(items: &mut [Item]) -> impl Iterator<Item = &mut 
         if item.kind != ItemKind::Tool {
             return None;
         }
-        let [Part::ToolResult(result)] = item.parts.as_mut_slice() else {
+        let [Part::ToolResult(result)] = item.parts.as_slice() else {
             return None;
         };
-        (compose.remove(&result.call_id)
-            && !result.is_error
-            && result.metadata.is_empty()
-            && matches!(&result.output, ToolOutput::Text(text) if text == PLACEHOLDER))
-        .then_some(result)
+        if !compose.remove(&result.call_id)
+            || result.is_error
+            || !result.metadata.is_empty()
+            || !matches!(&result.output, ToolOutput::Text(text) if text == PLACEHOLDER)
+        {
+            return None;
+        }
+        match Arc::make_mut(item).parts.as_mut_slice() {
+            [Part::ToolResult(result)] => Some(result),
+            _ => None,
+        }
     })
 }
 
@@ -231,7 +239,7 @@ impl ExecutionModes {
         if resume {
             request
                 .transcript
-                .push(Item::text(ItemKind::Notification, TRUNCATED));
+                .push(Item::text(ItemKind::Notification, TRUNCATED).into());
         }
         if self == Self::default() {
             return FollowUp::Off;
@@ -250,7 +258,7 @@ impl ExecutionModes {
             .transcript
             .iter_mut()
             .filter(|item| item.kind == ItemKind::System)
-            .flat_map(|item| &mut item.parts)
+            .flat_map(|item| &mut Arc::make_mut(item).parts)
             .find(|part| matches!(part, Part::Text(_)))
         {
             text.text.push_str("\n\n");
@@ -258,7 +266,7 @@ impl ExecutionModes {
         } else {
             request
                 .transcript
-                .insert(0, Item::text(ItemKind::System, instructions));
+                .insert(0, Item::text(ItemKind::System, instructions).into());
         }
         self.follow_up()
     }
@@ -361,8 +369,8 @@ mod tests {
         let mut request = TurnRequest {
             session_id: "worker".into(),
             turn_id: TurnId::new("test"),
-            transcript: vec![Item::text(ItemKind::User, "task")],
-            available_tools: Vec::new(),
+            transcript: vec![Item::text(ItemKind::User, "task").into()],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
@@ -375,15 +383,16 @@ mod tests {
                 .step(true, async {
                     let follow_up = modes.apply(&mut request);
                     modes.persistent = false;
-                    let mut event =
-                        Some(ModelTurnEvent::Finished(agentkit_loop::ModelTurnResult {
+                    let mut event = Some(ModelTurnEvent::Finished(Box::new(
+                        agentkit_loop::ModelTurnResult {
                             model: None,
                             response_id: None,
                             finish_reason: reason.clone(),
                             output_items: Vec::new(),
                             usage: None,
                             metadata: MetadataMap::new(),
-                        }));
+                        },
+                    )));
                     follow_up.stamp(&mut event);
                     let Some(ModelTurnEvent::Finished(result)) = event else {
                         panic!("missing worker result")
@@ -399,13 +408,13 @@ mod tests {
             };
             request
                 .transcript
-                .push(assignment.next_input(&turn).unwrap());
+                .push(assignment.next_input(&turn).unwrap().into());
         }
         assert_eq!(
             request
                 .transcript
                 .iter()
-                .filter_map(pending_handoff)
+                .filter_map(|item| pending_handoff(item))
                 .count(),
             1
         );
@@ -416,14 +425,17 @@ mod tests {
     async fn assignment_keeps_truncated_blocker_through_silent_completion() {
         let mut assignment = Assignment::default();
         let mut first = finished(FinishReason::MaxTokens);
-        first.items.push(Item::text(
-            ItemKind::Assistant,
-            format!("Blocked: {}", "事".repeat(800)),
-        ));
+        first.items.push(
+            Item::text(
+                ItemKind::Assistant,
+                format!("Blocked: {}", "事".repeat(800)),
+            )
+            .into(),
+        );
         let mut second = finished(FinishReason::Completed);
         second
             .items
-            .push(Item::text(ItemKind::Assistant, "missing approval"));
+            .push(Item::text(ItemKind::Assistant, "missing approval").into());
         for turn in [first, second] {
             assignment
                 .step(true, async { Ok(LoopStep::Finished(turn)) })
@@ -447,8 +459,8 @@ mod tests {
         legacy.parts.clear();
         assert_eq!(pending_handoff(&legacy), None);
         result.items = vec![
-            Item::text(ItemKind::Assistant, "Known limits: "),
-            Item::text(ItemKind::Assistant, "unverified NPCs\nUser-facing details"),
+            Item::text(ItemKind::Assistant, "Known limits: ").into(),
+            Item::text(ItemKind::Assistant, "unverified NPCs\nUser-facing details").into(),
         ];
         let mut assignment = Assignment::default();
         assignment.record(&result);
@@ -457,11 +469,17 @@ mod tests {
             pending_handoff(&marker),
             Some("Known limits: unverified NPCs")
         );
+        let system = Arc::new(Item::text(ItemKind::System, "base instructions"));
         let mut request = TurnRequest {
             session_id: "test".into(),
             turn_id: TurnId::new("test"),
-            transcript: vec![legacy, marker, Item::text(ItemKind::User, "steer")],
-            available_tools: Vec::new(),
+            transcript: vec![
+                Arc::clone(&system),
+                legacy.into(),
+                marker.into(),
+                Item::text(ItemKind::User, "steer").into(),
+            ],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
@@ -470,15 +488,16 @@ mod tests {
             persistent: true,
         };
         modes.apply(&mut request);
+        assert_eq!(system.parts, vec![Part::text("base instructions")]);
         let text = serde_json::to_string(&request.transcript).unwrap();
         assert!(text.contains("Ultra mode") && text.contains("outcome of the entire assignment"));
         assert!(!text.contains("unverified NPCs"));
-        assert!(!request.transcript.iter().any(is_marker));
+        assert!(!request.transcript.iter().any(|item| is_marker(item)));
         assert!(request.available_tools.is_empty());
 
         let truncated = continuation(&finished(FinishReason::MaxTokens)).unwrap();
         assert_eq!(pending_handoff(&truncated), None);
-        request.transcript.push(truncated);
+        request.transcript.push(truncated.into());
         ExecutionModes::default().apply(&mut request);
         assert_eq!(
             request.transcript.last().unwrap().parts,

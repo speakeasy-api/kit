@@ -33,7 +33,7 @@ fn replacements_clears_and_chunks_form_one_final_snapshot() {
     assert_eq!(content[0]["path"], "/new");
     assert_eq!(content[1]["path"], "/chunk");
     assert_eq!(patches[0]["content"], patches[1]["content"]);
-    assert_eq!(patches[0]["toolCallId"], request.call_id.0);
+    assert_eq!(patches[0]["toolCallId"], request.call_id.as_str());
 }
 
 #[test]

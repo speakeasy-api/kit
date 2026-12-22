@@ -35,8 +35,8 @@ impl Tool for SharedTool {
         self.0.spec()
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        self.0.current_spec()
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        self.0.dynamic_spec()
     }
 
     fn proposed_requests(
@@ -69,8 +69,8 @@ impl<T: Tool> Tool for Observed<T> {
         self.0.spec()
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        self.0.current_spec()
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        self.0.dynamic_spec()
     }
 
     fn proposed_requests(

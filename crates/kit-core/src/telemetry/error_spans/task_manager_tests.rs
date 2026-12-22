@@ -33,7 +33,6 @@ struct FixtureAdapter;
 struct FixtureSession(bool);
 struct FixtureTurn(VecDeque<ModelTurnEvent>);
 
-#[async_trait]
 impl ModelAdapter for FixtureAdapter {
     type Session = FixtureSession;
 
@@ -42,14 +41,13 @@ impl ModelAdapter for FixtureAdapter {
     }
 }
 
-#[async_trait]
 impl ModelSession for FixtureSession {
     type Turn = FixtureTurn;
 
     async fn begin_turn(
         &mut self,
         _: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         if self.0 {
             return Err(LoopError::Provider("fixture final failure".into()));
@@ -58,23 +56,24 @@ impl ModelSession for FixtureSession {
         let call = ToolCallPart::new("probe-call", "probe", json!({}));
         Ok(FixtureTurn(VecDeque::from([
             ModelTurnEvent::ToolCall(call.clone()),
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                 finish_reason: FinishReason::ToolCall,
-                output_items: vec![Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)])],
+                output_items: vec![
+                    Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)]).into(),
+                ],
                 usage: None,
                 metadata: MetadataMap::new(),
                 model: None,
                 response_id: None,
-            }),
+            })),
         ])))
     }
 }
 
-#[async_trait]
 impl ModelTurn for FixtureTurn {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.0.pop_front())
     }

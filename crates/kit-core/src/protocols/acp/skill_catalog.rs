@@ -518,9 +518,10 @@ mod tests {
         }
     }
 
-    fn notification_text(items: &[Item]) -> Option<&str> {
+    fn notification_text(items: &[impl std::borrow::Borrow<Item>]) -> Option<&str> {
         let item = items
             .first()
+            .map(std::borrow::Borrow::borrow)
             .filter(|item| item.kind == ItemKind::Notification)?;
         match item.parts.first() {
             Some(Part::Text(TextPart { text, .. })) => Some(text),
@@ -966,7 +967,7 @@ mod tests {
         for current in [&skills[..1], &skills[..]] {
             monitor
                 .submit(current, vec![], |batch| {
-                    items.extend(batch);
+                    items.extend(batch.into_iter().map(std::sync::Arc::new));
                     Ok::<_, ()>(())
                 })
                 .unwrap();
@@ -977,7 +978,7 @@ mod tests {
         assert!(message.contains("first") && message.contains("second"));
         monitor
             .submit(&[], vec![], |batch| {
-                items.extend(batch);
+                items.extend(batch.into_iter().map(std::sync::Arc::new));
                 Ok::<_, ()>(())
             })
             .unwrap();

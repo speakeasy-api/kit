@@ -83,13 +83,17 @@ impl Tool for PublishedSkillTool {
         self.inner.spec()
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        let published = self.published.borrow().clone()?;
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        let Some(published) = self.published.borrow().clone() else {
+            return Some(None);
+        };
         let published = published.reconcile(self.plugins.as_ref());
-        published
-            .spec
-            .get_or_init(|| self.build_spec(&published))
-            .clone()
+        Some(
+            published
+                .spec
+                .get_or_init(|| self.build_spec(&published).map(Arc::new))
+                .clone(),
+        )
     }
 
     fn proposed_requests(
@@ -117,7 +121,7 @@ impl Tool for PublishedSkillTool {
 )]
 mod tests {
     use agentkit_tool_skills::SkillRegistry;
-    use agentkit_tools_core::ToolName;
+    use agentkit_tools_core::{ToolName, resolve_tool_spec};
 
     use super::*;
     use crate::plugins::ResolvedPlugins;
@@ -140,7 +144,7 @@ mod tests {
         let expected = inner.current_spec().unwrap();
         let (tx, rx) = watch::channel(None);
         let tool = PublishedSkillTool::new(inner.clone(), rx, None);
-        assert!(tool.current_spec().is_none());
+        assert!(resolve_tool_spec(&tool).is_none());
         let registry = registry.discover_skills().await;
         tx.send_replace(Some(Arc::new(Snapshot {
             local_len: 0,
@@ -150,9 +154,9 @@ mod tests {
         })));
         root.close().unwrap();
         assert!(inner.current_spec().is_none());
-        assert_eq!(tool.current_spec(), Some(expected));
+        assert_eq!(resolve_tool_spec(&tool), Some(expected));
         tx.send_replace(Some(Arc::default()));
-        assert!(tool.current_spec().is_none());
+        assert!(resolve_tool_spec(&tool).is_none());
     }
 
     #[test]
@@ -179,7 +183,7 @@ mod tests {
             resolved: Some(Arc::new(ResolvedPlugins::default())),
         })));
         let tool = PublishedSkillTool::new(inner.clone(), rx, None);
-        assert_eq!(tool.current_spec().as_ref(), Some(inner.spec()));
+        assert_eq!(resolve_tool_spec(&tool).as_deref(), Some(inner.spec()));
         let mut resolved = ResolvedPlugins::default();
         resolved.skills = vec![skill.clone()];
         tx.send_replace(Some(Arc::new(Snapshot {
@@ -197,9 +201,9 @@ mod tests {
             ResolvedPlugins::default(),
         );
         let retired = PublishedSkillTool::new(inner.clone(), tx.subscribe(), Some(accepted));
-        assert_eq!(retired.current_spec().as_ref(), Some(inner.spec()));
+        assert_eq!(resolve_tool_spec(&retired).as_deref(), Some(inner.spec()));
         drop(tx);
-        let spec = tool.current_spec().unwrap();
+        let spec = resolve_tool_spec(&tool).unwrap();
         assert_eq!(
             spec.input_schema["properties"]["name"]["enum"],
             serde_json::json!(["plugin"])
