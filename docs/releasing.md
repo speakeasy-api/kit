@@ -22,7 +22,8 @@ or start a fresh workflow dispatch with `sign_macos` unchecked if an unsigned
 macOS release is acceptable (rerunning an existing dispatch reuses its original
 inputs). Do not create or push the release tag first.
 
-The workflow verifies that the version in `Cargo.toml` matches the latest release
+The workflow checks that the approval environment requires a reviewer. It then
+verifies that the version in `Cargo.toml` matches the latest release
 tag, then examines commits since that tag. Any breaking commit advances the minor
 version; other commits advance the patch version. It prepares a release commit that
 updates only `Cargo.toml` and `Cargo.lock`. It reuses the source commit’s CI
@@ -40,6 +41,21 @@ release workflow run shown in the error. That run already generated release note
 before pushing the tag. If its legacy Slack announcement cannot authenticate,
 verify whether Slack received the message before announcing manually.
 
+### Approve both announcements
+
+After the tag is pushed, `stage-release` uploads the binaries to a draft GitHub
+release. Open the run summary and check **both** the release notes and the
+Slack text in the staging summary. The `release-copy-<attempt>` artifact holds
+the source files. The tag and workflow artifacts are public; the draft GitHub
+release is not published yet.
+
+Choose **Review deployments**, select `kit-release-approval`, and approve to
+publish both messages. One reviewer is enough, including the person who started
+the run. Reject to stop publication. To regenerate the copy, start a new run on
+`main`; the workflow reuses the tag and refreshes the draft. Do not edit the
+GitHub draft: if the notes no longer match the staged artifact, publication
+stops. Rerunning only a failed job does not regenerate the messages.
+
 The atomic push authenticates with the repository's write-enabled `kit-release`
 deploy key. Add **Deploy keys** to the `main` ruleset bypass list and store that
 key's private half in the repository Actions secret `RELEASE_DEPLOY_KEY`. The
@@ -48,11 +64,11 @@ default `GITHUB_TOKEN` cannot bypass the pull-request and status-check rules.
 The newly built Linux Kit CLI reviews every change since the previous release and
 writes the GitHub release notes before the workflow attaches the archives and
 checksums. Kit uses the `release-notes` skill with the `RELEASE_NOTES_MODEL` model
-through Speakeasy inference at medium reasoning effort. Both jobs read PRs
+through Speakeasy inference at medium reasoning effort. Both drafting sessions read PRs
 for context and use only performance measurements reported there. The notes
 job can search public upstream announcements through keyless Exa MCP. If
-search is unavailable, it uses repository evidence. The Slack job reads the
-published notes and checks the PRs for engineering details.
+search is unavailable, it uses repository evidence. The Slack drafting session reads the
+notes preview and checks the PRs for engineering details.
 
 ## Container build cache
 
@@ -76,7 +92,7 @@ Both jobs pin [Run Kit](https://github.com/speakeasy-api/kit-action) by commit,
 not the CLI. Each job downloads `kit-linux-x64` from the current workflow run,
 checks the executable’s version against the release candidate and passes its
 absolute path as `kit-path`. This skips release lookup and installation, even
-when resuming a release. Update both action pins together when changing the
+when resuming a release. Update the shared action pin when changing the
 wrapper; keep `kit-path` so the smoke test exercises the build being shipped.
 
 The action configures `github-oidc-token.sh` as
@@ -93,8 +109,8 @@ injection, can therefore request GitHub tokens for this job's subject until the
 job ends. Speakeasy admits that subject only as the Kit release agent, so this
 grants nothing beyond the access the job already has. Keeping the credentials
 from Kit's tools would require running Kit as a separate OS user, which this
-workflow does not do. The script, configuration, and responses live in a private
-runner temporary directory and are never uploaded.
+workflow does not do. Only the two editorial responses are uploaded for review. The token script,
+configuration and session files stay on the runner.
 
 ### Speakeasy setup
 
@@ -117,18 +133,16 @@ runner temporary directory and are never uploaded.
 
 ### Slack credential prerequisites
 
-Both jobs read commit messages and diffs, so a prompt injection in merged history
-can reach the announcement job's Slack access. The prompt, the skill, and the
-permalink check run after any tool call and do not authorize anything. These
-controls bound what such a call can do, and they must be in place before
-releasing:
+The drafting job reads mutable research without Slack access. The separate
+posting job has no repository checkout and receives the approved message as
+its only project file. Keep these limits on the publisher's access:
 
 - The Slack bot belongs only to the release channel and has `chat:write`, without
   `chat:write.public` or `im:write`, and the app's App Home Messages tab is off.
   It can then post only to channels it belongs to, not to public channels or
   users' direct messages.
 - The Slack MCP server exposes only posting and permalink retrieval.
-- Releases run only from `main`, so injected content must first be merged.
+- Releases run only from `main`.
 
 ### GitHub setup
 
@@ -137,7 +151,13 @@ Create the `kit-release-notes` and `kit-release` environments and allow only the
 environments, so any job that can authenticate as the agent must run from
 `main`.
 
-Configure these values on both environments (or once on the repository), except
+Use a third environment, `kit-release-approval`, for the `publish` job. Allow
+only `main`, require a review from `@danielkov` or `@speakeasy-api/dev-gram`,
+allow self-review and disable administrator bypass. Configure this before the
+first run: GitHub creates missing environments without protection rules. This
+environment needs no Speakeasy or Slack access.
+
+Configure these values on the two Speakeasy environments (or once on the repository), except
 `SLACK_MCP_URL` and `SLACK_CHANNEL_ID`, which only `kit-release` needs:
 
 | Kind | Name | Value |
@@ -154,14 +174,14 @@ falls back to another credential when a workload exchange fails.
 ## Slack announcement smoke test
 
 After the GitHub release and container images are published, `announce-release`
-runs the newly released Linux CLI with the `announce-kit-release` skill and the
-same `RELEASE_NOTES_MODEL`. Kit posts directly to the configured Slack channel ID
+runs the released CLI with only the approved message in its project directory.
+Kit posts that text verbatim to the configured Slack channel ID
 through MCP tools, checks the posted message returned by Slack, and retrieves its
 permalink. It does not search for the channel, so renaming it does not break the
 announcement destination.
-This exercises skill activation, MCP discovery and tool calling, and workload
+This exercises MCP discovery and tool calling, and workload
 identity authentication for both MCP and inference. The bot does not need
-channel-history access: the skill's restricted-bot path verifies the actual
+channel-history access: the delivery session verifies the actual
 message, channel, timestamp, and formatting in the send response instead of
 fetching channel history. Verification is performed by the agent, not an
 independent Slack API assertion. The job fails if configuration is missing, an
