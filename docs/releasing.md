@@ -9,9 +9,13 @@ GitHub Actions builds and publishes release artifacts on demand.
 Ordinary pull requests do not update release versions. In GitHub, open
 **Actions > release**, select **Run workflow** on `main`, and run it. `sign_macos`
 is enabled by default so macOS CLI releases are signed and notarized whenever
-Apple credentials are configured; disable `sign_macos` only to explicitly publish
-unsigned, unnotarized macOS artifacts without contacting Apple. Do not
-create or push the release tag first.
+Apple credentials are configured (which requires an admin to have accepted all
+required Apple agreements in App Store Connect). If notarization fails because
+an Apple agreement is pending, `publish` is blocked for every platform; either
+have the Apple Account Holder accept the agreement and rerun the failed jobs,
+or start a fresh workflow dispatch with `sign_macos` unchecked if an unsigned
+macOS release is acceptable (rerunning an existing dispatch reuses its original
+inputs). Do not create or push the release tag first.
 
 The workflow verifies that the version in `Cargo.toml` matches the latest release
 tag, then examines commits since that tag. Any breaking commit advances the minor
