@@ -518,13 +518,12 @@ jobs:
             --title "Kit $RELEASE_VERSION"
             --notes-file ../release-notes.md
           )
-          created=false
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" "${assets[@]}" \
               --clobber --repo "$GITHUB_REPOSITORY"
           else
-            gh release create "$RELEASE_TAG" "${assets[@]}" "${release_args[@]}" --verify-tag
-            created=true
+            # Stage the assets without letting GitHub auto-promote the release.
+            gh release create "$RELEASE_TAG" "${assets[@]}" "${release_args[@]}" --verify-tag --draft
           fi
 
           # Check after the uploads. GraphQL returns null if the only releases
@@ -533,10 +532,6 @@ jobs:
             -f query='query($owner:String!, $repo:String!) {
               repository(owner:$owner, name:$repo) { latestRelease { tagName } }
             }' --jq '.data.repository.latestRelease.tagName // ""')
-          if [[ $created == true && $latest_tag == "$RELEASE_TAG" ]]; then
-            exit 0
-          fi
-
           latest=true
           if [[ -n $latest_tag && $latest_tag != "$RELEASE_TAG" ]]; then
             ref="refs/tags/$latest_tag"
