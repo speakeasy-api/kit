@@ -3,9 +3,8 @@ import subprocess as sp, time, statistics, os, re, sys, json, tempfile
 variant=sys.argv[1]
 root=Path('Cargo.toml'); lock=Path('Cargo.lock')
 toml=root.read_text(); locked=lock.read_text()
-profiles={'baseline':'','no-lto':'lto="off"','incremental':'incremental=true','units':'codegen-units=128','balanced':'codegen-units=128\nopt-level=2'}
-profile='\n[profile.release]\n'+profiles[variant]+'\n'
-if variant in ('units','balanced'):profile+='[profile.release.package."*"]\ncodegen-units=16\nopt-level=3\n'
+profiles={'size':'"s"','light':'1','medium':'2','split':'3','tiny':'"z"'}
+profile=''
 def version(v,only=False):
     root.write_text((toml.replace('version.workspace = true',f'version = "{v}"',1) if only else toml.replace('version = "0.3.10"',f'version = "{v}"',1))+profile)
     names='kit' if only else 'kit(?:-core|-fs|-plugins|-tui)?'
@@ -25,8 +24,12 @@ def measure(case):
                 for _ in range(31):
                     a=time.monotonic();sp.run([binary,*sub],env=dict(env,HOME=d),stdout=sp.DEVNULL,check=True);times.append(time.monotonic()-a)
                 print('LATENCY',sub, round(statistics.median(times)*1000,2),flush=True)
-version('0.3.10');measure('cold');measure('unchanged')
-if variant=='baseline':version('0.3.11',True);measure('root-only')
-version('0.4.0');measure('workspace')
-if variant in ('baseline','incremental','balanced'):
-    p=Path('crates/kit-core/src/docs.rs');t=p.read_text();p.write_text(t.replace('fn tokenize(', '#[inline(never)]\nfn tokenize(',1));measure('core-change')
+def runtime(label):
+    lib=max(Path('target/release/deps').glob('libkit_core-*.rlib'),key=lambda f:f.stat().st_mtime)
+    sp.run(['rustc','--edition','2024','-C','opt-level=3','-L','dependency=target/release/deps','--extern','kit_core='+str(lib),'.github/throughput.rs','-o','/tmp/runtime'],check=True)
+    results=sp.check_output(['/tmp/runtime'],text=True).splitlines()[1:]
+    print('RUNTIME',label,results,flush=True)
+version('0.3.10');measure('cold');runtime('base')
+profile='\n[profile.release.package.kit-core]\nopt-level='+profiles[variant]+'\n'
+if variant=='split':profile+='codegen-units=32\n'
+version('0.4.0');measure('workspace');runtime(variant)
