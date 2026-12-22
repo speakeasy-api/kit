@@ -1440,7 +1440,7 @@ async fn controlled_provider() -> (
 
 async fn title_test_models() -> axum::Json<Value> {
     axum::Json(
-        json!({"data":[{"id":"test/model","context_length":128000},{"id":"google/gemini-2.5-flash-lite"}]}),
+        json!({"data":[{"id":"test/model","context_length":128000},{"id":"test/switched","context_length":128000},{"id":"google/gemini-2.5-flash-lite"}]}),
     )
 }
 
@@ -1458,17 +1458,30 @@ async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_lis
         )
         .await;
     let id = created["result"]["sessionId"].as_str().unwrap();
+    let config = agentkit_acp::v2::wire::SetSessionConfigOptionRequest::new(
+        id.to_owned(),
+        "model",
+        "openrouter:test/switched",
+    );
+    let switched = client
+        .request(
+            6,
+            "session/set_config_option",
+            serde_json::to_value(config).unwrap(),
+        )
+        .await;
+    assert!(switched.get("error").is_none(), "{switched}");
     client
         .start_prompt(3, id, "Why does search fail for Unicode?")
         .await;
     let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
     let second = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-    let (main, title) = if first.0["model"] == "test/model" {
+    let (main, title) = if first.0["model"] == "test/switched" {
         (first, second)
     } else {
         (second, first)
     };
-    assert_eq!(main.0["model"], "test/model");
+    assert_eq!(main.0["model"], "test/switched");
     assert_eq!(title.0["model"], "google/gemini-2.5-flash-lite");
     assert_eq!(title.0["max_completion_tokens"], 64);
     assert!(title.0["tools"].is_null() || title.0["tools"] == json!([]));
@@ -1497,7 +1510,7 @@ async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_lis
     );
     client.start_prompt(5, id, "Next question").await;
     let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-    assert_eq!(body["model"], "test/model");
+    assert_eq!(body["model"], "test/switched");
     assert!(
         !body["messages"]
             .to_string()

@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex, OnceLock},
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -301,7 +301,7 @@ pub(crate) struct GeminiThinkingCache {
 /// A per-session adapter. Read model settings at dispatch, and persistence again at completion.
 #[derive(Clone)]
 pub struct SelectableAdapter {
-    foreground_route: Arc<OnceLock<(u64, Arc<ForegroundRoute>)>>,
+    foreground_route: TitleRoute,
     session_observer: Option<crate::session::SessionObserver>,
     selection: Arc<Mutex<SessionSelection>>,
     credential_storage: crate::credentials::CredentialStorage,
@@ -511,7 +511,7 @@ impl SelectableAdapter {
         };
         Ok((
             Self {
-                foreground_route: Arc::new((*self.foreground_route).clone()),
+                foreground_route: Default::default(),
                 session_observer: None,
                 selection: Arc::new(Mutex::new(selected)),
                 credential_storage: self.credential_storage.clone(),
@@ -1001,7 +1001,13 @@ impl SelectableAdapter {
     }
 }
 
+// The first foreground turn publishes its route once. Detached compaction
+// sessions have their own channel and cannot publish into the title job.
+type TitleRoute = tokio::sync::watch::Sender<Option<(u64, Arc<ForegroundRoute>)>>;
+
 pub struct SelectableSession {
+    foreground_route: Option<TitleRoute>,
+    pending_route: Option<ApiRoute>,
     selection: Arc<Mutex<SessionSelection>>,
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<OpenRouterApiKey>,
@@ -1096,25 +1102,9 @@ impl ModelAdapter for SelectableAdapter {
             }
             Err(error) => return Err(error),
         };
-        let route = match &inner {
-            KitSession::OpenAiSubscription(session)
-                if self
-                    .inference
-                    .get(ProviderKind::OpenAiSubscription)
-                    .is_none() =>
-            {
-                Some(ForegroundRoute::ChatGpt(
-                    session.authentication_binding().to_owned(),
-                ))
-            }
-            _ => route.map(ForegroundRoute::Api),
-        };
-        if let Some(route) = route {
-            let _ = self
-                .foreground_route
-                .set((active.revision, Arc::new(route)));
-        }
         Ok(SelectableSession {
+            foreground_route: Some(self.foreground_route.clone()),
+            pending_route: route,
             selection: Arc::clone(&self.selection),
             credential_storage: self.credential_storage.clone(),
             openrouter_api_key: self.openrouter_api_key.clone(),
@@ -1253,6 +1243,7 @@ impl ModelSession for SelectableSession {
             )));
         }
         if selected != self.active {
+            let mut route = None;
             let replacement = KitAdapter::new_with_inference(
                 selected.model.provider,
                 selected.model.model.clone(),
@@ -1262,13 +1253,15 @@ impl ModelSession for SelectableSession {
                 self.openai_model_catalog.clone(),
                 self.gemini_non_thinking.clone(),
                 &self.inference,
-                None,
+                self.foreground_route.as_ref().map(|_| &mut route),
             )
             .map_err(LoopError::InvalidState)?
             .start_session_with_modes(self.config.clone(), selected.execution_modes)
             .await;
             self.replace_active(selected, replacement)?;
+            self.pending_route = route;
         }
+        self.publish_title_route();
         request
             .transcript
             .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
@@ -1335,6 +1328,34 @@ fn stamp_usage_model(event: &mut Option<ModelTurnEvent>, model: &str) {
 }
 
 impl SelectableSession {
+    fn publish_title_route(&mut self) {
+        let Some(sender) = self.foreground_route.take() else {
+            return;
+        };
+        let route = match &self.inner {
+            KitSession::OpenAiSubscription(session)
+                if self
+                    .inference
+                    .get(ProviderKind::OpenAiSubscription)
+                    .is_none() =>
+            {
+                ForegroundRoute::ChatGpt(session.authentication_binding().to_owned())
+            }
+            _ => self
+                .pending_route
+                .take()
+                .map_or(ForegroundRoute::Unsupported, ForegroundRoute::Api),
+        };
+        let value = (self.active.revision, Arc::new(route));
+        sender.send_if_modified(|slot| {
+            if slot.is_some() {
+                return false;
+            }
+            *slot = Some(value);
+            true
+        });
+    }
+
     fn replace_active(
         &mut self,
         selected: SessionSelection,
@@ -1624,6 +1645,7 @@ impl KitAdapter {
 }
 
 enum ForegroundRoute {
+    Unsupported,
     ChatGpt(String),
     Api(ApiRoute),
 }
@@ -5180,6 +5202,8 @@ mod tests {
             revision: 0,
         };
         SelectableSession {
+            foreground_route: Default::default(),
+            pending_route: None,
             selection: Arc::new(Mutex::new(active.clone())),
             credential_storage: Default::default(),
             openrouter_api_key: None,

@@ -71,7 +71,7 @@ impl Generator {
 
     fn start(&self, prompt: String) -> Option<JoinHandle<()>> {
         // Freeze the provider now. Do not keep the writer lease alive during inference.
-        let (adapter, _) = self.adapter.compaction_snapshot().ok()?;
+        let adapter = self.adapter.title_snapshot()?;
         let owner = Arc::downgrade(&self.adapter);
         let cross_provider = self.cross_provider_fallback;
         let accounting = self.accounting.clone();

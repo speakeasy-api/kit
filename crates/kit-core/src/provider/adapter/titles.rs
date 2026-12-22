@@ -150,6 +150,12 @@ impl SelectableAdapter {
         }))
     }
 
+    pub(crate) fn title_snapshot(&self) -> Option<Self> {
+        let (mut snapshot, _) = self.compaction_snapshot().ok()?;
+        snapshot.foreground_route = self.foreground_route.clone();
+        Some(snapshot)
+    }
+
     pub(crate) async fn generate_title(
         &self,
         prompt: &str,
@@ -157,11 +163,13 @@ impl SelectableAdapter {
         accounting: usage::Accounting,
     ) -> Option<String> {
         let selected = self.selection_snapshot().ok()?;
-        let (revision, route) = self.foreground_route.get()?;
-        if selected.revision != *revision {
+        let mut routes = self.foreground_route.subscribe();
+        let (revision, route) = routes.wait_for(Option::is_some).await.ok()?.clone()?;
+        if selected.revision != revision {
             return None;
         }
         let primary = match route.as_ref() {
+            ForegroundRoute::Unsupported => return None,
             ForegroundRoute::ChatGpt(binding) => self.subscription_title(Some(binding)).await,
             ForegroundRoute::Api(route) => self.api_title(route).await,
         }
@@ -318,13 +326,14 @@ mod tests {
         let adapter =
             SelectableAdapter::new_with_credentials(Speakeasy, "test/model", storage.clone())
                 .unwrap();
-        let _session = adapter
+        let mut session = adapter
             .start_session(SessionConfig::new("foreground"))
             .await
             .unwrap();
         login("second", "b");
-        let (snapshot, _) = adapter.compaction_snapshot().unwrap();
-        let (_, route) = snapshot.foreground_route.get().unwrap();
+        let snapshot = adapter.title_snapshot().unwrap();
+        session.publish_title_route();
+        let (_, route) = snapshot.foreground_route.borrow().clone().unwrap();
         let ForegroundRoute::Api(route) = route.as_ref() else {
             panic!("missing project")
         };
