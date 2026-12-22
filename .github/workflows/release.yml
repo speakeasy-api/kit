@@ -198,22 +198,15 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  linux:
-    name: Build Linux CLI (${{ matrix.arch }})
+  linux-x64:
+    name: Build Linux CLI (x64)
     needs: verify
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - arch: x64
-            target: x86_64-unknown-linux-gnu
-            runner: blacksmith-8vcpu-ubuntu-2404
-          - arch: arm64
-            target: aarch64-unknown-linux-gnu
-            runner: blacksmith-8vcpu-ubuntu-2404-arm
+    runs-on: blacksmith-16vcpu-ubuntu-2404
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
-    steps:
+      ARCH: x64
+      TARGET: x86_64-unknown-linux-gnu
+    steps: &linux-steps
       - uses: useblacksmith/checkout@v1
         with:
           ref: ${{ needs.verify.outputs.source_sha }}
@@ -224,14 +217,14 @@ jobs:
       - uses: jdx/mise-action@v4
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: release-linux-${{ matrix.arch }}
+          shared-key: release-linux-${{ env.ARCH }}
       - name: Ensure Linux build prerequisites
         shell: bash
         run: |
           if grep -q 'cubeb-sys' Cargo.toml; then
             # Older unpublished release candidates still build cubeb and need
             # audio headers (and ARM64 shim removal before libasound2-dev).
-            if [ "${{ matrix.arch }}" = "arm64" ]; then
+            if [ "$ARCH" = "arm64" ]; then
               sudo apt-get remove -y liboss4-salsa-asound2
             fi
             mise run setup:linux
@@ -242,20 +235,31 @@ jobs:
         shell: bash
         run: |
           version=$RELEASE_VERSION
-          KIT_RELEASE_BINARY=1 mise run build:release -- --target ${{ matrix.target }}
+          KIT_RELEASE_BINARY=1 mise run build:release -- --target "$TARGET"
           mkdir -p stage dist
-          cp target/${{ matrix.target }}/release/kit stage/kit
+          cp "target/$TARGET/release/kit" stage/kit
           cp LICENSE THIRD_PARTY_NOTICES.md stage/
           mkdir -p stage/third_party
           cp -R third_party/licenses stage/third_party/licenses
           stage/kit --version
-          tar -C stage -czf "dist/kit-v${version}-${{ matrix.target }}.tar.gz" \
+          tar -C stage -czf "dist/kit-v${version}-$TARGET.tar.gz" \
             kit LICENSE THIRD_PARTY_NOTICES.md third_party/licenses
       - uses: actions/upload-artifact@v4
         with:
-          name: kit-linux-${{ matrix.arch }}
+          name: kit-linux-${{ env.ARCH }}
           path: dist/*
+          compression-level: 0
           if-no-files-found: error
+
+  linux-arm64:
+    name: Build Linux CLI (arm64)
+    needs: verify
+    runs-on: blacksmith-16vcpu-ubuntu-2404-arm
+    env:
+      RELEASE_VERSION: ${{ needs.verify.outputs.version }}
+      ARCH: arm64
+      TARGET: aarch64-unknown-linux-gnu
+    steps: *linux-steps
 
   macos-cli-arm64:
     needs: verify
@@ -368,10 +372,11 @@ jobs:
         with:
           name: kit-macos-cli-arm64
           path: dist/kit-*.tar.gz
+          compression-level: 0
           if-no-files-found: error
 
   release-notes:
-    needs: [verify, linux]
+    needs: [verify, linux-x64]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     environment: kit-release-notes
     permissions:
@@ -392,7 +397,8 @@ jobs:
         with:
           name: kit-linux-x64
           path: dist
-      - name: Verify the CLI built by this release run
+      - &verify-downloaded-cli
+        name: Verify the CLI built by this release run
         shell: bash
         run: |
           tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP" kit
@@ -428,7 +434,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [verify, linux, macos-cli-arm64, container-build, release-notes]
+    needs: [verify, linux-arm64, macos-cli-arm64, container-build, release-notes]
     runs-on: blacksmith-2vcpu-ubuntu-2404
     permissions:
       contents: write
@@ -572,15 +578,7 @@ jobs:
             echo "::error::SLACK_CHANNEL_ID must be a Slack channel ID, not a channel name."
             exit 1
           fi
-      - name: Verify the CLI built by this release run
-        shell: bash
-        run: |
-          tar -xzf "dist/kit-v${RELEASE_VERSION}-x86_64-unknown-linux-gnu.tar.gz" -C "$RUNNER_TEMP" kit
-          actual=$("$RUNNER_TEMP/kit" --version)
-          if [[ $actual != "kit $RELEASE_VERSION" ]]; then
-            echo "::error::Expected kit $RELEASE_VERSION, got $actual"
-            exit 1
-          fi
+      - *verify-downloaded-cli
       - name: Post and verify announcement with the released Kit CLI
         id: kit
         uses: speakeasy-api/kit-action@1299d686a346f535cb6167e3e416d5ab01ae4628 # v1.0.0
