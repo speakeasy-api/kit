@@ -26,20 +26,18 @@ struct Model {
 }
 struct Turn(VecDeque<ModelTurnEvent>);
 
-#[async_trait]
 impl ModelAdapter for Model {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
         Ok(self.clone())
     }
 }
-#[async_trait]
 impl ModelSession for Model {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
         mut request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         self.turn += 1;
         let (items, reason, call) = match self.turn {
@@ -85,7 +83,12 @@ impl ModelSession for Model {
                 )
             }
             3 => {
-                assert!(!request.transcript.iter().any(crate::modes::is_marker));
+                assert!(
+                    !request
+                        .transcript
+                        .iter()
+                        .any(|item| crate::modes::is_marker(item))
+                );
                 assert!(
                     serde_json::to_string(&request.transcript)
                         .unwrap()
@@ -113,14 +116,14 @@ impl ModelSession for Model {
                 chunk: self.answers[self.turn - 2].into(),
             }));
         }
-        let mut finished = Some(ModelTurnEvent::Finished(ModelTurnResult {
+        let mut finished = Some(ModelTurnEvent::Finished(Box::new(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason: reason,
-            output_items: items,
+            output_items: items.into_iter().map(Arc::new).collect(),
             usage: None,
             metadata: MetadataMap::new(),
-        }));
+        })));
         if self.turn == 2 {
             self.follow_up.stamp(&mut finished);
         }
@@ -128,11 +131,10 @@ impl ModelSession for Model {
         Ok(Turn(events))
     }
 }
-#[async_trait]
 impl ModelTurn for Turn {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.0.pop_front())
     }
@@ -140,7 +142,6 @@ impl ModelTurn for Turn {
 #[derive(Clone)]
 struct ReplacingModel;
 
-#[async_trait]
 impl ModelAdapter for ReplacingModel {
     type Session = Self;
     async fn start_session(&self, config: SessionConfig) -> Result<Self, LoopError> {
@@ -149,13 +150,12 @@ impl ModelAdapter for ReplacingModel {
     }
 }
 
-#[async_trait]
 impl ModelSession for ReplacingModel {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
         _: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         Ok(Turn(VecDeque::from([
             ModelTurnEvent::Delta(Delta::BeginPart {
@@ -168,14 +168,14 @@ impl ModelSession for ReplacingModel {
             }),
             ModelTurnEvent::ToolCall(ToolCallPart::new("discarded", "gate", json!({}))),
             ModelTurnEvent::ResponseAttemptSuperseded,
-            ModelTurnEvent::Finished(ModelTurnResult {
+            ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                 model: None,
                 response_id: None,
                 finish_reason: FinishReason::Completed,
-                output_items: vec![Item::text(ItemKind::Assistant, "replacement")],
+                output_items: vec![Arc::new(Item::text(ItemKind::Assistant, "replacement"))],
                 usage: None,
                 metadata: MetadataMap::new(),
-            }),
+            })),
         ])))
     }
 }
@@ -443,7 +443,6 @@ struct FailingFollowUp {
     cancel: bool,
 }
 
-#[async_trait]
 impl ModelAdapter for FailingFollowUp {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -451,13 +450,12 @@ impl ModelAdapter for FailingFollowUp {
     }
 }
 
-#[async_trait]
 impl ModelSession for FailingFollowUp {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
         _: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         let Some(finish_reason) = self.responses.pop_front() else {
             return Err(if self.cancel {
@@ -471,14 +469,14 @@ impl ModelSession for FailingFollowUp {
         } else {
             "partial"
         };
-        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+        let mut event = Some(ModelTurnEvent::Finished(Box::new(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason,
-            output_items: vec![Item::text(ItemKind::Assistant, text)],
+            output_items: vec![Arc::new(Item::text(ItemKind::Assistant, text))],
             usage: None,
             metadata: MetadataMap::new(),
-        }));
+        })));
         crate::modes::FollowUp::Persistent.stamp(&mut event);
         Ok(Turn(event.into_iter().collect()))
     }
@@ -529,7 +527,6 @@ async fn persistent_failure_is_not_a_successful_completion() {
 #[derive(Clone)]
 struct TruncatingModel(crate::ExecutionModes);
 
-#[async_trait]
 impl ModelAdapter for TruncatingModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -537,27 +534,26 @@ impl ModelAdapter for TruncatingModel {
     }
 }
 
-#[async_trait]
 impl ModelSession for TruncatingModel {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
         mut request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         let (reason, text) = match request.transcript.last().unwrap().kind {
             ItemKind::User => (FinishReason::MaxTokens, "part"),
             ItemKind::Notification => (FinishReason::Completed, " two"),
             _ => panic!("unexpected prompt"),
         };
-        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+        let mut event = Some(ModelTurnEvent::Finished(Box::new(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason: reason,
-            output_items: vec![Item::text(ItemKind::Assistant, text)],
+            output_items: vec![Arc::new(Item::text(ItemKind::Assistant, text))],
             usage: None,
             metadata: MetadataMap::new(),
-        }));
+        })));
         // Only the first inference runs with persistence on. The user
         // disables it before the truncated response finishes.
         if request.transcript.last().unwrap().kind == ItemKind::User {

@@ -3,7 +3,10 @@ use std::{
     time::Duration,
 };
 
-use agentkit_adapter_completions::{CompletionsAdapter, CompletionsProvider, CompletionsSession};
+use agentkit_adapter_completions::{
+    CompletionsAdapter, CompletionsPromptCachePlan, CompletionsProvider, CompletionsSession,
+    CompletionsStreamOptions,
+};
 use agentkit_core::{
     DataRef, Delta, Modality, Part, PartId, PartKind, ToolOutput, TurnCancellation, Usage,
 };
@@ -22,7 +25,6 @@ use agentkit_provider_openrouter::{
     OpenRouterAdapter, OpenRouterConfig, OpenRouterProvider, OpenRouterRequestConfig,
     OpenRouterSession, OpenRouterTurn, ReasoningEffort as OpenRouterReasoningEffort,
 };
-use async_trait::async_trait;
 use clap::ValueEnum;
 use futures_util::StreamExt as _;
 use serde::Deserialize;
@@ -1024,12 +1026,12 @@ pub struct SelectableSession {
     active: SessionSelection,
     inner: KitSession,
     retry_observer: Option<Arc<dyn agentkit_loop::RetryObserver>>,
+    system_mode_cache: crate::modes::SystemModeCache,
 }
 
 #[derive(Clone)]
 pub(crate) struct CompactionAdapter(SelectableAdapter);
 
-#[async_trait]
 impl ModelAdapter for CompactionAdapter {
     type Session = SelectableSession;
 
@@ -1046,7 +1048,6 @@ impl ModelAdapter for CompactionAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for SelectableAdapter {
     type Session = SelectableSession;
 
@@ -1121,6 +1122,7 @@ impl ModelAdapter for SelectableAdapter {
             active,
             inner,
             retry_observer: None,
+            system_mode_cache: crate::modes::SystemModeCache::default(),
         })
     }
 
@@ -1165,10 +1167,20 @@ fn needs_openai_system_prompt_addendum(model: &str) -> bool {
         || slug.starts_with("o4-")
 }
 
+/// Session-scoped memoization for the model-specific system prompt addendum so
+/// repeated turns reuse the same `Arc<Item>` pointer and keep AgentKit's
+/// append-only wire-fragment prefix cache hot.
+#[derive(Default)]
+pub(super) struct SystemPromptProjectionCache {
+    source: Option<std::sync::Weak<agentkit_core::Item>>,
+    projected: Option<Arc<agentkit_core::Item>>,
+}
+
 fn apply_model_system_prompt(
     request: &mut TurnRequest,
     is_native_openai: bool,
     model: Option<&str>,
+    cache: Option<&mut SystemPromptProjectionCache>,
 ) {
     if !is_native_openai && !model.is_some_and(needs_openai_system_prompt_addendum) {
         return;
@@ -1180,9 +1192,20 @@ fn apply_model_system_prompt(
     else {
         return;
     };
+    if let Some(cache) = cache.as_ref()
+        && let Some(source) = &cache.source
+        && source.strong_count() > 0
+        && std::ptr::eq(source.as_ptr(), Arc::as_ptr(system_item))
+        && let Some(projected) = &cache.projected
+    {
+        *system_item = Arc::clone(projected);
+        return;
+    }
+    // Check whether an edit is actually needed before calling `Arc::make_mut`
+    // so unchanged system prompts keep their canonical `Arc<Item>` identity.
     let Some(Part::Text(text)) = system_item
         .parts
-        .iter_mut()
+        .iter()
         .find(|part| matches!(part, Part::Text(_)))
     else {
         return;
@@ -1192,6 +1215,14 @@ fn apply_model_system_prompt(
     {
         return;
     }
+    let source_weak = Arc::downgrade(system_item);
+    let Some(Part::Text(text)) = Arc::make_mut(system_item)
+        .parts
+        .iter_mut()
+        .find(|part| matches!(part, Part::Text(_)))
+    else {
+        return;
+    };
     if !text.text.ends_with("\n\n") {
         if text.text.ends_with('\n') {
             text.text.push('\n');
@@ -1201,6 +1232,10 @@ fn apply_model_system_prompt(
     }
     text.text.push_str(OPENAI_MODEL_SYSTEM_PROMPT_ADDENDUM);
     text.text.push('\n');
+    if let Some(cache) = cache {
+        cache.source = Some(source_weak);
+        cache.projected = Some(Arc::clone(system_item));
+    }
 }
 
 fn expose_background_call_ids(request: &mut TurnRequest) {
@@ -1212,7 +1247,6 @@ fn expose_background_call_ids(request: &mut TurnRequest) {
     }
 }
 
-#[async_trait]
 impl ModelSession for SelectableSession {
     type Turn = SelectableTurn;
 
@@ -1224,7 +1258,7 @@ impl ModelSession for SelectableSession {
     async fn begin_turn(
         &mut self,
         mut request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let selected = self
             .selection
@@ -1276,7 +1310,7 @@ impl ModelSession for SelectableSession {
         crate::compaction::pursuit::project(&mut request.transcript);
         let mut modes = self.active.execution_modes;
         modes.persistent &= crate::compaction::pursuit::eligible();
-        let follow_up = modes.apply(&mut request);
+        let follow_up = modes.apply_with_cache(&mut request, Some(&mut self.system_mode_cache));
         expose_background_call_ids(&mut request);
         let inner = self.inner.begin_turn(request, cancellation).await?;
         Ok(SelectableTurn {
@@ -1302,7 +1336,6 @@ pub struct SelectableTurn {
     model: String,
 }
 
-#[async_trait]
 impl ModelTurn for SelectableTurn {
     fn on_cancelled(&mut self) {
         self.inner.on_cancelled();
@@ -1310,12 +1343,9 @@ impl ModelTurn for SelectableTurn {
 
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             return Err(LoopError::Cancelled);
         }
         // Stream the answer. The assignment owns its completion stamp even
@@ -1325,10 +1355,25 @@ impl ModelTurn for SelectableTurn {
         stamp_usage_model(&mut event, &self.model);
         Ok(event)
     }
+
+    fn drain_ready(&mut self, out: &mut std::collections::VecDeque<ModelTurnEvent>) {
+        let start = out.len();
+        self.inner.drain_ready(out);
+        for event in out.range_mut(start..) {
+            self.follow_up.stamp_event(event);
+            stamp_usage_model_event(event, &self.model);
+        }
+    }
 }
 
 fn stamp_usage_model(event: &mut Option<ModelTurnEvent>, model: &str) {
-    stamp_event_usage(event, |usage| {
+    if let Some(event) = event {
+        stamp_usage_model_event(event, model);
+    }
+}
+
+fn stamp_usage_model_event(event: &mut ModelTurnEvent, model: &str) {
+    stamp_model_event_usage(event, |usage| {
         usage
             .metadata
             .insert(USAGE_MODEL_METADATA_KEY.into(), model.into());
@@ -1515,20 +1560,16 @@ impl CompletionsProvider for SpeakeasyProvider {
         self.openrouter.streaming()
     }
 
-    fn apply_stream_options(
-        &self,
-        body: &mut serde_json::Map<String, Value>,
-    ) -> Result<(), LoopError> {
-        self.openrouter.apply_stream_options(body)
+    fn stream_options(&self) -> Option<CompletionsStreamOptions> {
+        self.openrouter.stream_options()
     }
 
-    fn apply_prompt_cache(
+    fn prompt_cache_plan(
         &self,
-        body: &mut serde_json::Map<String, Value>,
         request: &TurnRequest,
-    ) -> Result<(), LoopError> {
+    ) -> Result<CompletionsPromptCachePlan, LoopError> {
         self.openrouter
-            .apply_prompt_cache(body, request)
+            .prompt_cache_plan(request)
             .map_err(|error| match error {
                 LoopError::Provider(message) => {
                     LoopError::Provider(message.replacen("OpenRouter", "Speakeasy", 1))
@@ -1917,7 +1958,6 @@ fn apply_openrouter_reasoning_effort(
     Ok(())
 }
 
-#[async_trait]
 impl ModelAdapter for KitAdapter {
     type Session = KitSession;
 
@@ -1966,6 +2006,7 @@ impl KitAdapter {
                 Ok(KitSession::OpenRouter(OpenRouterKitSession {
                     inner: session,
                     context_window,
+                    system_prompt_cache: SystemPromptProjectionCache::default(),
                 }))
             }
             Self::Anthropic(adapter) => {
@@ -2048,7 +2089,7 @@ impl KitAdapter {
             Self::Speakeasy(adapter) => {
                 let mut provider = adapter.provider.clone();
                 if !provider.federation {
-                    provider.chat_id = Some(gram_chat_id(&config.session_id.to_string()));
+                    provider.chat_id = Some(gram_chat_id(config.session_id.as_str()));
                 }
                 let inner = CompletionsAdapter::with_client(provider, adapter.client.clone())
                     .with_resilience(RequestBudget::current().resilience());
@@ -2057,6 +2098,7 @@ impl KitAdapter {
                         inner,
                         context_window: None,
                         federation: adapter.provider.federation,
+                        system_prompt_cache: SystemPromptProjectionCache::default(),
                     })
                 })
             }
@@ -2091,12 +2133,14 @@ pub enum KitSession {
 pub struct OpenRouterKitSession {
     inner: OpenRouterSession,
     context_window: Option<u64>,
+    system_prompt_cache: SystemPromptProjectionCache,
 }
 
 pub struct SpeakeasyKitSession {
     inner: CompletionsSession<SpeakeasyProvider>,
     context_window: Option<u64>,
     federation: bool,
+    system_prompt_cache: SystemPromptProjectionCache,
 }
 
 /// Project only the outbound request; the caller's canonical transcript stays typed.
@@ -2112,6 +2156,11 @@ pub(super) fn project_tool_output_images(
     const MAX_NODES: usize = 100_000;
     const MAX_DEPTH: usize = 64;
     let mut visited = 0;
+    let needs_projection_for_part = |part: &Part| match part {
+        Part::ToolResult(_) => true,
+        Part::Media(media) => !native && media.modality == Modality::Image,
+        _ => false,
+    };
     let mut needs_projection = false;
     let mut pending = Vec::new();
     for item in &request.transcript {
@@ -2134,12 +2183,7 @@ pub(super) fn project_tool_output_images(
             if visited > MAX_NODES {
                 return Err(tool_image_traversal_error());
             }
-            if !needs_projection
-                && pending.len() >= 2
-                && (matches!(part, Part::ToolResult(_))
-                    || (!native
-                        && matches!(part, Part::Media(media) if media.modality == Modality::Image)))
-            {
+            if !needs_projection && pending.len() >= 2 && needs_projection_for_part(part) {
                 needs_projection = true;
             }
             if let Part::ToolResult(result) = part
@@ -2164,10 +2208,8 @@ pub(super) fn project_tool_output_images(
         // The loop has already answered detached calls with placeholders. Its
         // completion notification contains serialized ToolResultPart values,
         // not another tool answer. Even native transports must lift these images.
-        if item.kind == agentkit_core::ItemKind::Notification
-            && matches!(item.parts.first(), Some(Part::Text(text)) if text.text.starts_with("Background tool results: "))
-        {
-            for part in &mut item.parts {
+        if is_detached_notification(&item) {
+            for part in &mut Arc::make_mut(&mut item).parts {
                 if let Part::Structured(value) = part
                     && is_detached_result(&value.value)
                 {
@@ -2182,10 +2224,20 @@ pub(super) fn project_tool_output_images(
                 outstanding.insert(call.id.clone());
             }
         }
-        for part in &mut item.parts {
+        let mut project_results = false;
+        for part in &item.parts {
             if let Part::ToolResult(result) = part {
-                project_result_images(result, &mut images, native)?;
                 outstanding.remove(&result.call_id);
+                if let ToolOutput::Parts(parts) = &result.output {
+                    project_results |= parts.iter().any(needs_projection_for_part);
+                }
+            }
+        }
+        if project_results {
+            for part in &mut Arc::make_mut(&mut item).parts {
+                if let Part::ToolResult(result) = part {
+                    project_result_images(result, &mut images, native)?;
+                }
             }
         }
         transcript.push(item);
@@ -2197,7 +2249,7 @@ pub(super) fn project_tool_output_images(
             attachment
                 .metadata
                 .insert("kit.projected_tool_images".into(), Value::Bool(true));
-            transcript.push(attachment);
+            transcript.push(Arc::new(attachment));
         }
     }
     if !images.is_empty() {
@@ -2326,7 +2378,7 @@ fn project_result_images(
             // Nested calls are content, not new protocol calls. Preserve their
             // provenance and diagnostics while exposing supported content parts.
             let provenance = Value::Object(serde_json::Map::from_iter([
-                ("call_id".into(), Value::String(nested.call_id.0)),
+                ("call_id".into(), Value::String(nested.call_id.to_string())),
                 ("is_error".into(), Value::Bool(nested.is_error)),
                 (
                     "metadata".into(),
@@ -2367,7 +2419,6 @@ fn tool_image_traversal_error() -> LoopError {
     )
 }
 
-#[async_trait]
 impl ModelSession for KitSession {
     type Turn = KitTurn;
 
@@ -2384,7 +2435,7 @@ impl ModelSession for KitSession {
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let is_native_openai = matches!(self, Self::OpenAiSubscription(_));
         let mut request = if is_native_openai {
@@ -2399,7 +2450,19 @@ impl ModelSession for KitSession {
             };
             project_tool_output_images(request, native_tool_images)?
         };
-        apply_model_system_prompt(&mut request, is_native_openai, self.model_name());
+        let model_name = self.model_name().map(str::to_owned);
+        let prompt_cache = match self {
+            Self::OpenAiSubscription(session) => Some(session.system_prompt_cache_mut()),
+            Self::OpenRouter(session) => Some(&mut session.system_prompt_cache),
+            Self::Speakeasy(session) => Some(&mut session.system_prompt_cache),
+            Self::Anthropic(_, _) | Self::Gemini(_, _) => None,
+        };
+        apply_model_system_prompt(
+            &mut request,
+            is_native_openai,
+            model_name.as_deref(),
+            prompt_cache,
+        );
         match self {
             Self::OpenAiSubscription(session) => session
                 .begin_turn(request, cancellation)
@@ -2493,7 +2556,6 @@ pub struct OpenRouterKitTurn {
     federation: Option<super::inference::RequestState>,
 }
 
-#[async_trait]
 impl ModelTurn for KitTurn {
     fn on_cancelled(&mut self) {
         match self {
@@ -2506,7 +2568,7 @@ impl ModelTurn for KitTurn {
 
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         match self {
             Self::OpenAiSubscription(turn) => turn.next_event(cancellation).await,
@@ -2539,6 +2601,46 @@ impl ModelTurn for KitTurn {
             }
         }
     }
+
+    fn drain_ready(&mut self, out: &mut std::collections::VecDeque<ModelTurnEvent>) {
+        let start = out.len();
+        match self {
+            Self::OpenAiSubscription(turn) => turn.drain_ready(out),
+            Self::Anthropic(turn, context_window) => {
+                turn.drain_ready(out);
+                if let Some(window) = context_window {
+                    for event in out.range_mut(start..) {
+                        stamp_context_window_event(event, *window, "anthropic.context_length");
+                    }
+                }
+            }
+            Self::Gemini(turn, context_window) => {
+                turn.drain_ready(out);
+                if let Some(window) = context_window {
+                    for event in out.range_mut(start..) {
+                        stamp_context_window_event(event, *window, "gemini.context_length");
+                    }
+                }
+            }
+            Self::OpenRouter(turn) | Self::Speakeasy(turn) => {
+                turn.inner.drain_ready(out);
+                for event in out.range_mut(start..) {
+                    rewrite_openrouter_model_event(
+                        event,
+                        &mut turn.media_part,
+                        &mut turn.next_media,
+                    );
+                    if let Some(context_window) = turn.context_window {
+                        stamp_context_window_event(
+                            event,
+                            context_window,
+                            "openrouter.context_length",
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn rewrite_openrouter_event(
@@ -2546,14 +2648,22 @@ fn rewrite_openrouter_event(
     media_part: &mut Option<PartId>,
     next_media: &mut usize,
 ) {
+    if let Some(event) = event {
+        rewrite_openrouter_model_event(event, media_part, next_media);
+    }
+}
+
+fn rewrite_openrouter_model_event(
+    event: &mut ModelTurnEvent,
+    media_part: &mut Option<PartId>,
+    next_media: &mut usize,
+) {
     match event {
-        Some(ModelTurnEvent::ResponseAttemptSuperseded) => {
+        ModelTurnEvent::ResponseAttemptSuperseded => {
             *media_part = None;
             *next_media = 0;
         }
-        Some(ModelTurnEvent::Delta(delta)) => {
-            rewrite_openrouter_media(delta, media_part, next_media)
-        }
+        ModelTurnEvent::Delta(delta) => rewrite_openrouter_media(delta, media_part, next_media),
         _ => {}
     }
 }
@@ -2568,9 +2678,10 @@ fn rewrite_openrouter_media(
             *media_part = Some(part_id.clone());
             *kind = PartKind::Text;
         }
-        Delta::CommitPart {
-            part: Part::Media(media),
-        } => {
+        Delta::CommitPart { part } => {
+            let Part::Media(media) = part.as_ref() else {
+                return;
+            };
             *next_media += 1;
             let label = media_label(media, *next_media);
             let part_id = media_part
@@ -2608,7 +2719,17 @@ pub(super) fn stamp_context_window(
     context_window: u64,
     provider_key: &'static str,
 ) {
-    stamp_event_usage(event, |usage| {
+    if let Some(event) = event {
+        stamp_context_window_event(event, context_window, provider_key);
+    }
+}
+
+pub(super) fn stamp_context_window_event(
+    event: &mut ModelTurnEvent,
+    context_window: u64,
+    provider_key: &'static str,
+) {
+    stamp_model_event_usage(event, |usage| {
         usage
             .metadata
             .insert("context_window".into(), context_window.into());
@@ -2618,15 +2739,17 @@ pub(super) fn stamp_context_window(
     });
 }
 
-fn stamp_event_usage(event: &mut Option<ModelTurnEvent>, stamp: impl Fn(&mut Usage)) {
+fn stamp_model_event_usage(event: &mut ModelTurnEvent, stamp: impl Fn(&mut Usage)) {
     match event {
-        Some(ModelTurnEvent::Usage(usage)) => stamp(usage),
-        Some(ModelTurnEvent::Finished(result)) => {
+        ModelTurnEvent::Usage(usage) => stamp(usage),
+        ModelTurnEvent::Finished(result) => {
             if let Some(usage) = &mut result.usage {
                 stamp(usage);
             }
             for item in &mut result.output_items {
-                if let Some(usage) = &mut item.usage {
+                if item.usage.is_some()
+                    && let Some(usage) = &mut Arc::make_mut(item).usage
+                {
                     stamp(usage);
                 }
             }
@@ -3377,22 +3500,25 @@ async fn model_catalog_with_openai(
 fn project_anthropic_reasoning(mut request: TurnRequest) -> TurnRequest {
     // Project the outbound copy only. Foreign summaries lack the opaque proof
     // required to replay Anthropic thinking and must never be sent unsigned.
+    let replayable = |part: &Part| match part {
+        Part::Reasoning(reasoning) => {
+            let key = if reasoning.redacted {
+                "anthropic.redacted_data"
+            } else {
+                "anthropic.thinking_signature"
+            };
+            reasoning
+                .metadata
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|value| !value.is_empty())
+        }
+        _ => true,
+    };
     for item in &mut request.transcript {
-        item.parts.retain(|part| match part {
-            Part::Reasoning(reasoning) => {
-                let key = if reasoning.redacted {
-                    "anthropic.redacted_data"
-                } else {
-                    "anthropic.thinking_signature"
-                };
-                reasoning
-                    .metadata
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.is_empty())
-            }
-            _ => true,
-        });
+        if !item.parts.iter().all(replayable) {
+            Arc::make_mut(item).parts.retain(replayable);
+        }
     }
     // The native encoder skips empty assistant items and merges adjacent users.
     request
@@ -4447,9 +4573,11 @@ mod tests {
             panic!("usage event");
         };
         assert_eq!(stamped(result), Some("openrouter:a".into()));
-        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+        let mut event = Some(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::Assistant, "done").with_usage(usage.clone())],
+            output_items: vec![Arc::new(
+                Item::text(ItemKind::Assistant, "done").with_usage(usage.clone()),
+            )],
             usage: Some(usage),
             metadata: MetadataMap::new(),
             model: None,
@@ -4705,13 +4833,11 @@ mod tests {
             }
         ));
 
-        let mut commit = Delta::CommitPart {
-            part: Part::Media(MediaPart::new(
-                Modality::Image,
-                "image/png",
-                DataRef::Uri("https://example.com/image.png".into()),
-            )),
-        };
+        let mut commit = Delta::commit_part(Part::Media(MediaPart::new(
+            Modality::Image,
+            "image/png",
+            DataRef::Uri("https://example.com/image.png".into()),
+        )));
         rewrite_openrouter_media(&mut commit, &mut active, &mut next);
 
         assert!(matches!(
@@ -4731,13 +4857,11 @@ mod tests {
             event.unwrap()
         };
         let image = || {
-            ModelTurnEvent::Delta(Delta::CommitPart {
-                part: Part::Media(MediaPart::new(
-                    Modality::Image,
-                    "image/png",
-                    DataRef::Uri("data:image/png;base64,c2VjcmV0".into()),
-                )),
-            })
+            ModelTurnEvent::Delta(Delta::commit_part(Part::Media(MediaPart::new(
+                Modality::Image,
+                "image/png",
+                DataRef::Uri("data:image/png;base64,c2VjcmV0".into()),
+            ))))
         };
         rewrite(image());
         rewrite(ModelTurnEvent::Delta(Delta::BeginPart {
@@ -4759,13 +4883,11 @@ mod tests {
     fn openrouter_media_placeholder_does_not_expose_data_urls() {
         let mut active = None;
         let mut next = 0;
-        let mut commit = Delta::CommitPart {
-            part: Part::Media(MediaPart::new(
-                Modality::Image,
-                "image/png",
-                DataRef::Uri("data:image/png;base64,c2VjcmV0".into()),
-            )),
-        };
+        let mut commit = Delta::commit_part(Part::Media(MediaPart::new(
+            Modality::Image,
+            "image/png",
+            DataRef::Uri("data:image/png;base64,c2VjcmV0".into()),
+        )));
 
         rewrite_openrouter_media(&mut commit, &mut active, &mut next);
 
@@ -4794,10 +4916,10 @@ mod tests {
             session_id: SessionId::new("session"),
             turn_id: TurnId::new("turn"),
             transcript: vec![
-                Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)]),
-                Item::new(ItemKind::Tool, vec![Part::ToolResult(result)]),
+                Arc::new(Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)])),
+                Arc::new(Item::new(ItemKind::Tool, vec![Part::ToolResult(result)])),
             ],
-            available_tools: Vec::new(),
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
@@ -4811,12 +4933,13 @@ mod tests {
             crate::modes::FollowUp::Persistent
         ));
         let mut completed = request.clone();
-        let Part::ToolResult(result) = &mut completed.transcript[1].parts[0] else {
+        let Part::ToolResult(result) = &mut Arc::make_mut(&mut completed.transcript[1]).parts[0]
+        else {
             panic!()
         };
         result.output = ToolOutput::Text("worker is now running in the background".into());
         let mut unrelated = request.clone();
-        let Part::ToolCall(call) = &mut unrelated.transcript[0].parts[0] else {
+        let Part::ToolCall(call) = &mut Arc::make_mut(&mut unrelated.transcript[0]).parts[0] else {
             panic!()
         };
         call.name = "shell".into();
@@ -4991,10 +5114,10 @@ mod tests {
                     session_id: SessionId::new("anthropic-contract"),
                     turn_id: TurnId::new("turn"),
                     transcript: vec![
-                        Item::text(ItemKind::User, "hello"),
-                        Item::new(ItemKind::Assistant, vec![foreign.clone()]),
-                        Item::text(ItemKind::User, "continue"),
-                        Item::new(
+                        Arc::new(Item::text(ItemKind::User, "hello")),
+                        Arc::new(Item::new(ItemKind::Assistant, vec![foreign.clone()])),
+                        Arc::new(Item::text(ItemKind::User, "continue")),
+                        Arc::new(Item::new(
                             ItemKind::Assistant,
                             vec![
                                 foreign,
@@ -5002,10 +5125,10 @@ mod tests {
                                 Part::Reasoning(redacted),
                                 Part::text("answer"),
                             ],
-                        ),
-                        Item::text(ItemKind::User, "next"),
+                        )),
+                        Arc::new(Item::text(ItemKind::User, "next")),
                     ],
-                    available_tools: Vec::new(),
+                    available_tools: Arc::default(),
                     cache: None,
                     metadata: MetadataMap::new(),
                 },
@@ -5156,8 +5279,8 @@ mod tests {
                 TurnRequest {
                     session_id: SessionId::new("speakeasy-contract"),
                     turn_id: TurnId::new("turn"),
-                    transcript: vec![Item::text(ItemKind::User, "hello")],
-                    available_tools: Vec::new(),
+                    transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+                    available_tools: Arc::default(),
                     cache: None,
                     metadata: MetadataMap::new(),
                 },
@@ -5207,6 +5330,7 @@ mod tests {
         KitSession::OpenRouter(OpenRouterKitSession {
             inner,
             context_window: None,
+            system_prompt_cache: super::SystemPromptProjectionCache::default(),
         })
     }
 
@@ -5231,6 +5355,7 @@ mod tests {
             active,
             inner,
             retry_observer: None,
+            system_mode_cache: crate::modes::SystemModeCache::default(),
         }
     }
 
@@ -5252,16 +5377,19 @@ mod tests {
             session_id: SessionId::new("provider-identity-test"),
             turn_id: TurnId::new("replay"),
             transcript: vec![
-                Item::new(
+                Arc::new(Item::new(
                     ItemKind::Tool,
                     vec![Part::ToolResult(ToolResultPart::success(
                         "completed-call",
                         ToolOutput::Parts(output),
                     ))],
-                ),
-                Item::text(ItemKind::User, "Continue after switching providers"),
+                )),
+                Arc::new(Item::text(
+                    ItemKind::User,
+                    "Continue after switching providers",
+                )),
             ],
-            available_tools: Vec::new(),
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         }
@@ -5277,13 +5405,12 @@ mod tests {
                 ToolOutput::Parts(vec![part]),
             ));
         }
-        request.transcript[0].parts = vec![part];
+        Arc::make_mut(&mut request.transcript[0]).parts = vec![part];
         let error = super::project_tool_output_images(request.clone(), false).unwrap_err();
         assert!(error.to_string().contains("traversal budget"));
-        request.transcript[0].parts = vec![Part::ToolResult(ToolResultPart::success(
-            "wide",
-            ToolOutput::Parts(vec![Part::text("text"); 100_001]),
-        ))];
+        Arc::make_mut(&mut request.transcript[0]).parts = vec![Part::ToolResult(
+            ToolResultPart::success("wide", ToolOutput::Parts(vec![Part::text("text"); 100_001])),
+        )];
         let error = super::project_tool_output_images(request.clone(), false).unwrap_err();
         assert!(error.to_string().contains("do not retry or rerun"));
     }
@@ -5291,26 +5418,26 @@ mod tests {
     #[test]
     fn selected_image_projection_preserves_user_images_and_text_tool_outputs() {
         let mut request = selected_image_request(false);
-        request.transcript[0] = Item::new(
+        request.transcript[0] = Arc::new(Item::new(
             ItemKind::User,
             vec![Part::media(
                 Modality::Image,
                 "image/png",
                 DataRef::InlineBytes(vec![1, 2, 3]),
             )],
-        );
+        ));
         for output in [
             ToolOutput::Text("done".into()),
             ToolOutput::Structured(json!({"ok": true})),
             ToolOutput::Parts(vec![Part::text("done")]),
         ] {
-            request.transcript.push(Item::new(
+            request.transcript.push(Arc::new(Item::new(
                 ItemKind::Tool,
                 vec![Part::ToolResult(ToolResultPart::success(
                     "text-call",
                     output,
                 ))],
-            ));
+            )));
         }
         let original = serde_json::to_value(&request.transcript).unwrap();
         for native in [false, true] {
@@ -5629,9 +5756,9 @@ mod tests {
     fn context_window_stamping_traverses_finished_usage() {
         let mut item = Item::text(ItemKind::Assistant, "done");
         item.usage = Some(Usage::new(TokenUsage::default()));
-        let mut event = Some(ModelTurnEvent::Finished(ModelTurnResult {
+        let mut event = Some(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![item],
+            output_items: vec![Arc::new(item)],
             usage: Some(Usage::new(TokenUsage::default())),
             metadata: MetadataMap::new(),
             model: None,
@@ -5700,18 +5827,24 @@ mod tests {
             session_id: SessionId::new("prompt-test"),
             turn_id: TurnId::new("turn"),
             transcript: vec![
-                Item::text(ItemKind::System, base_prompt.clone()),
-                Item::text(ItemKind::System, "Project AGENTS.md guidance"),
-                Item::text(ItemKind::User, "fix the bug"),
+                Arc::new(Item::text(ItemKind::System, base_prompt.clone())),
+                Arc::new(Item::text(ItemKind::System, "Project AGENTS.md guidance")),
+                Arc::new(Item::text(ItemKind::User, "fix the bug")),
             ],
-            available_tools: Vec::new(),
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
 
         // OpenAI model gets the addendum appended to the native system prompt, before AGENTS.md.
+        let mut cache = super::SystemPromptProjectionCache::default();
         let mut gpt_request = canonical.clone();
-        apply_model_system_prompt(&mut gpt_request, false, Some("openai/gpt-5.4"));
+        apply_model_system_prompt(
+            &mut gpt_request,
+            false,
+            Some("openai/gpt-5.4"),
+            Some(&mut cache),
+        );
         let Part::Text(gpt_system) = &gpt_request.transcript[0].parts[0] else {
             panic!("expected system text");
         };
@@ -5726,9 +5859,22 @@ mod tests {
         };
         assert_eq!(agents_md.text, "Project AGENTS.md guidance");
 
+        // Repeated turns reuse the exact same projected Arc<Item> pointer.
+        let mut gpt_request_turn2 = canonical.clone();
+        apply_model_system_prompt(
+            &mut gpt_request_turn2,
+            false,
+            Some("openai/gpt-5.4"),
+            Some(&mut cache),
+        );
+        assert!(Arc::ptr_eq(
+            &gpt_request.transcript[0],
+            &gpt_request_turn2.transcript[0]
+        ));
+
         // Native OpenAI subscription sessions get the addendum even for custom/unrecognized model IDs.
         let mut native_custom = canonical.clone();
-        apply_model_system_prompt(&mut native_custom, true, Some("custom-model"));
+        apply_model_system_prompt(&mut native_custom, true, Some("custom-model"), None);
         let Part::Text(native_system) = &native_custom.transcript[0].parts[0] else {
             panic!("expected system text");
         };
@@ -5738,9 +5884,11 @@ mod tests {
                 .contains(OPENAI_MODEL_SYSTEM_PROMPT_ADDENDUM)
         );
 
-        // Idempotent if applied twice.
+        // Idempotent if applied twice, without cloning the existing Arc<Item>.
+        let before_idempotent = Arc::clone(&gpt_request.transcript[0]);
         let once = gpt_system.text.clone();
-        apply_model_system_prompt(&mut gpt_request, true, Some("gpt-5.4"));
+        apply_model_system_prompt(&mut gpt_request, true, Some("gpt-5.4"), None);
+        assert!(Arc::ptr_eq(&before_idempotent, &gpt_request.transcript[0]));
         let Part::Text(gpt_system_again) = &gpt_request.transcript[0].parts[0] else {
             panic!("expected system text");
         };
@@ -5748,22 +5896,32 @@ mod tests {
 
         // Switching to a non-OpenAI model uses the clean canonical transcript without the addendum.
         let mut claude_request = canonical.clone();
-        apply_model_system_prompt(&mut claude_request, false, Some("claude-opus-4-6"));
+        apply_model_system_prompt(&mut claude_request, false, Some("claude-opus-4-6"), None);
+        assert!(Arc::ptr_eq(
+            &canonical.transcript[0],
+            &claude_request.transcript[0]
+        ));
         let Part::Text(claude_system) = &claude_request.transcript[0].parts[0] else {
             panic!("expected system text");
         };
         assert_eq!(claude_system.text, base_prompt);
 
-        // Non-Kit system prompts (such as compaction summarization) are left untouched.
+        // Non-Kit system prompts (such as compaction summarization) are left untouched without cloning.
+        let compaction_item =
+            Arc::new(Item::text(ItemKind::System, "Summarize this conversation."));
         let mut compaction_request = TurnRequest {
             session_id: SessionId::new("compaction-test"),
             turn_id: TurnId::new("turn"),
-            transcript: vec![Item::text(ItemKind::System, "Summarize this conversation.")],
-            available_tools: Vec::new(),
+            transcript: vec![Arc::clone(&compaction_item)],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
-        apply_model_system_prompt(&mut compaction_request, true, Some("gpt-5.4"));
+        apply_model_system_prompt(&mut compaction_request, true, Some("gpt-5.4"), None);
+        assert!(Arc::ptr_eq(
+            &compaction_item,
+            &compaction_request.transcript[0]
+        ));
         let Part::Text(compaction_system) = &compaction_request.transcript[0].parts[0] else {
             panic!("expected system text");
         };

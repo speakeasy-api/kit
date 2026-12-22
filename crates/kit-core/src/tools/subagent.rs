@@ -2976,7 +2976,7 @@ impl Tool for ForkTool {
                     .await
             }
             None => {
-                let source = request.session_id.0.clone();
+                let source = request.session_id.to_string();
                 self.manager
                     .create(
                         input.prompt,

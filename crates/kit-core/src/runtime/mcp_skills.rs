@@ -1,6 +1,9 @@
 //! Read-only presentation of Skills over MCP. Activation is deliberately not
 //! available here: it requires content verification and a per-skill execution gate.
-use std::{fmt::Write as _, sync::Arc};
+use std::{
+    fmt::Write as _,
+    sync::{Arc, Mutex},
+};
 
 use agentkit_core::{MetadataMap, ToolOutput, ToolResultPart};
 use agentkit_tools_core::{
@@ -15,10 +18,28 @@ use crate::{
     tools::mcp::{McpRuntime, RemoteSkill},
 };
 
+struct CachedInventorySkillSpec {
+    local: Option<Arc<ToolSpec>>,
+    truncated: bool,
+    skills: Vec<RemoteSkill>,
+    spec: Arc<ToolSpec>,
+}
+
+fn option_arc_ptr_eq(left: &Option<Arc<ToolSpec>>, right: &Option<Arc<ToolSpec>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 pub(super) struct InventorySkillTool {
     local: Option<Arc<dyn Tool>>,
     mcp: McpRuntime,
     spec: ToolSpec,
+    // Leaf lock guarding a purely derived ToolSpec cache; never held across
+    // nested spec computation or `.await`.
+    cached_spec: Mutex<Option<CachedInventorySkillSpec>>,
 }
 
 impl InventorySkillTool {
@@ -49,7 +70,12 @@ impl InventorySkillTool {
             },
             |tool| tool.spec().clone(),
         );
-        Self { local, mcp, spec }
+        Self {
+            local,
+            mcp,
+            spec,
+            cached_spec: Mutex::new(None),
+        }
     }
 }
 
@@ -166,14 +192,35 @@ impl Tool for InventorySkillTool {
         &self.spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
         let local = self.local.as_ref().and_then(|tool| tool.current_spec());
         let snapshot = self.mcp.skill_inventory_snapshot();
         let inventory = snapshot.skills;
         if inventory.is_empty() && !snapshot.truncated && !self.mcp.has_skill_sources() {
-            return local;
+            return Some(local);
         }
-        let mut spec = local.unwrap_or_else(|| self.spec.clone());
+        {
+            let guard = match self.cached_spec.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.as_ref()
+                && cached.truncated == snapshot.truncated
+                && option_arc_ptr_eq(&cached.local, &local)
+                && cached.skills.len() == inventory.len()
+                && cached
+                    .skills
+                    .iter()
+                    .zip(inventory.iter())
+                    .all(|(a, b)| a.server == b.server && Arc::ptr_eq(&a.skill, &b.skill))
+            {
+                return Some(Some(Arc::clone(&cached.spec)));
+            }
+        }
+        let mut spec = local
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| self.spec.clone());
         if let Some(name) = spec.input_schema["properties"]["name"].as_object_mut() {
             name.remove("enum");
         }
@@ -217,7 +264,18 @@ impl Tool for InventorySkillTool {
             spec.description
                 .push_str("\nThe MCP skill inventory is incomplete. Discovery may still be retrying or may have reached a limit.");
         }
-        Some(spec)
+        let spec = Arc::new(spec);
+        let mut guard = match self.cached_spec.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(CachedInventorySkillSpec {
+            local,
+            truncated: snapshot.truncated,
+            skills: inventory,
+            spec: Arc::clone(&spec),
+        });
+        Some(Some(spec))
     }
 
     fn proposed_requests(
@@ -328,14 +386,14 @@ mod tests {
                 .unwrap();
         let tool = InventorySkillTool::new(None, runtime.clone());
         assert!(
-            tool.current_spec()
+            agentkit_tools_core::resolve_tool_spec(&tool)
                 .unwrap()
                 .description
                 .contains("mcp:list")
         );
         std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
         runtime.refresh_for_skill_poll().await.unwrap();
-        assert!(tool.current_spec().is_none());
+        assert!(agentkit_tools_core::resolve_tool_spec(&tool).is_none());
     }
 
     #[test]

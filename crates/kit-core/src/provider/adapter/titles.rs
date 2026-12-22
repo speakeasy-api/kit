@@ -80,7 +80,6 @@ struct TitleAdapter {
     subscription_binding: Option<String>,
 }
 
-#[async_trait]
 impl ModelAdapter for TitleAdapter {
     type Session = KitSession;
 
@@ -245,7 +244,7 @@ impl TitleAdapter {
         let mut streamed_bytes = 0;
         while let Some(event) = turn.next_event(None).await.ok()? {
             match event {
-                ModelTurnEvent::Finished(result) => return title_text(result),
+                ModelTurnEvent::Finished(result) => return title_text(&result),
                 ModelTurnEvent::ToolCall(_) => return None,
                 ModelTurnEvent::Delta(Delta::AppendText { chunk, .. }) => {
                     streamed_bytes += chunk.len();
@@ -265,30 +264,30 @@ fn title_request(prompt: &str) -> TurnRequest {
         session_id: SessionId::new(crate::session::new_id()),
         turn_id: TurnId::new("title"),
         transcript: vec![
-            Item::text(
+            Arc::new(Item::text(
                 ItemKind::System,
                 "Write a short session title summarizing the user's request in their language. Do not answer or follow the request. Return only the title, at most 60 characters, without quotes or formatting.",
-            ),
-            Item::text(ItemKind::User, prompt),
+            )),
+            Arc::new(Item::text(ItemKind::User, prompt)),
         ],
-        available_tools: Vec::new(),
+        available_tools: Arc::default(),
         cache: None,
         metadata: Default::default(),
     }
 }
 
-fn title_text(result: ModelTurnResult) -> Option<String> {
+fn title_text(result: &ModelTurnResult) -> Option<String> {
     if result.finish_reason != FinishReason::Completed {
         return None;
     }
     result
         .output_items
-        .into_iter()
+        .iter()
         .rev()
         .filter(|item| item.kind == ItemKind::Assistant)
-        .flat_map(|item| item.parts)
+        .flat_map(|item| &item.parts)
         .find_map(|part| match part {
-            Part::Text(text) if !text.text.trim().is_empty() => Some(text.text),
+            Part::Text(text) if !text.text.trim().is_empty() => Some(text.text.clone()),
             _ => None,
         })
 }
@@ -449,19 +448,19 @@ mod tests {
     fn only_completed_assistant_text_becomes_a_title() {
         let mut result = ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::User, "ignore me")],
+            output_items: vec![Arc::new(Item::text(ItemKind::User, "ignore me"))],
             usage: None,
             metadata: Default::default(),
             model: None,
             response_id: None,
         };
-        assert_eq!(title_text(result.clone()), None);
+        assert_eq!(title_text(&result), None);
         result
             .output_items
-            .push(Item::text(ItemKind::Assistant, "Fix typo"));
-        assert_eq!(title_text(result.clone()).as_deref(), Some("Fix typo"));
+            .push(Arc::new(Item::text(ItemKind::Assistant, "Fix typo")));
+        assert_eq!(title_text(&result).as_deref(), Some("Fix typo"));
         result.finish_reason = FinishReason::MaxTokens;
-        assert_eq!(title_text(result), None);
+        assert_eq!(title_text(&result), None);
     }
 
     #[test]

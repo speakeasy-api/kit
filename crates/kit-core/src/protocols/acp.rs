@@ -1493,7 +1493,7 @@ impl ResponseInterruptionNoticeObserver {
 }
 
 impl LoopObserver for ResponseInterruptionNoticeObserver {
-    fn handle_event(&self, event: ObservedEvent) {
+    fn handle_event(&self, event: &ObservedEvent) {
         if let Some(retry) = &self.retry
             && let Some(update) = retry.observe(&event.event)
             && let Err(error) = self
@@ -1516,7 +1516,7 @@ impl LoopObserver for ResponseInterruptionNoticeObserver {
             self.activity.tool_projection.get_or_init(|| {
                 let client = self.client.clone();
                 let session_id = self.session_id.clone();
-                tool_projection::Subscription::start(event.session_id.0.clone(), move |update| {
+                tool_projection::Subscription::start(event.session_id.to_string(), move |update| {
                     update.v1().is_ok_and(|update| {
                         client
                             .notify_session(SessionNotification::new(session_id.clone(), update))
@@ -2601,7 +2601,7 @@ pub(super) async fn detach_compose_call(
     call_id: &str,
 ) -> bool {
     let Some(task) = tasks.list_running().await.into_iter().find(|task| {
-        task.call_id.0 == call_id
+        task.call_id.as_str() == call_id
             && task.tool_name == agentkit_tool_compose::COMPOSE_TOOL_NAME
             && task.kind == agentkit_task_manager::TaskKind::Foreground
     }) else {
@@ -2942,7 +2942,7 @@ async fn session_actor<S: ModelSession>(actor: SessionActor<S>) {
                         Ok(AcpForkState {
                             source_session_id: session_id.to_string(),
                             source_incarnation: session_incarnation.clone(),
-                            transcript,
+                            transcript: transcript.into_iter().map(Arc::unwrap_or_clone).collect(),
                             model: ForkModel::Live(
                                 adapter.selection().map_err(AcpRuntimeError::Loop)?,
                                 adapter.reasoning_effort().map_err(AcpRuntimeError::Loop)?,
@@ -3608,11 +3608,14 @@ async fn prompt_step<S: ModelSession>(
 ) -> Result<Option<LoopStep>, LoopError> {
     let mut failed = None;
     loop {
+        // Box the per-step driver future once per turn/tool step rather than
+        // boxing every streamed `next_event` token, keeping ACP worker stacks
+        // small in debug builds with zero per-token heap allocation.
         let step = progress
             .assignment
             .step(
                 allow_follow_up,
-                driver.next_with_cancellation(cancellation.clone()),
+                Box::pin(driver.next_with_cancellation(cancellation.clone())),
             )
             .await;
         if matches!(
@@ -6904,7 +6907,7 @@ pub(super) mod tests {
             .start(SessionConfig::new(loop_id.clone()).without_cache())
             .await
             .unwrap();
-        observer.handle_event(ObservedEvent {
+        observer.handle_event(&ObservedEvent {
             session_id: Arc::new(loop_id.clone()),
             event: AgentEvent::ToolCallRequested(ToolCallPart::new(
                 "parent",
@@ -7022,7 +7025,7 @@ pub(super) mod tests {
             });
             // A repeated terminal observation must not add a second outcome.
             for event in [scheduled, terminal.clone(), terminal] {
-                observer.handle_event(ObservedEvent {
+                observer.handle_event(&ObservedEvent {
                     session_id: Arc::new(loop_id.clone()),
                     event,
                 });
@@ -7096,7 +7099,7 @@ pub(super) mod tests {
                     metadata,
                 },
             ] {
-                observer.handle_event(ObservedEvent {
+                observer.handle_event(&ObservedEvent {
                     session_id: Arc::new(loop_id.clone()),
                     event,
                 });
@@ -7212,7 +7215,7 @@ pub(super) mod tests {
             test_activity(session_id.clone(), mpsc::unbounded_channel().0),
         );
         let emit = |event| {
-            observer.handle_event(ObservedEvent {
+            observer.handle_event(&ObservedEvent {
                 session_id: Arc::new(loop_session_id.clone()),
                 event,
             });
@@ -7302,7 +7305,6 @@ pub(super) mod tests {
     struct CancelAdapter;
     struct CancelSession;
 
-    #[async_trait]
     impl ModelAdapter for CancelAdapter {
         type Session = CancelSession;
 
@@ -7311,20 +7313,18 @@ pub(super) mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for CancelSession {
         type Turn = ScriptTurn;
 
         async fn begin_turn(
             &mut self,
             _request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             Err(LoopError::Cancelled)
         }
     }
 
-    #[async_trait]
     impl ModelAdapter for ScriptAdapter {
         type Session = ScriptSession;
 
@@ -7337,14 +7337,13 @@ pub(super) mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for ScriptSession {
         type Turn = ScriptTurn;
 
         async fn begin_turn(
             &mut self,
             request: TurnRequest,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Self::Turn, LoopError> {
             let turn = self.turns.fetch_add(1, Ordering::SeqCst) + 1;
             self.user_items_seen.store(
@@ -7379,14 +7378,14 @@ pub(super) mod tests {
                         part_id: PartId::new("answer"),
                         chunk: text.into(),
                     }),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::Completed,
-                        output_items: vec![Item::text(ItemKind::Assistant, text)],
+                        output_items: vec![Item::text(ItemKind::Assistant, text).into()],
                         usage: None,
                         metadata: MetadataMap::new(),
-                    }),
+                    })),
                 ])
             } else if called {
                 let text = "compose detached";
@@ -7399,14 +7398,14 @@ pub(super) mod tests {
                         part_id: PartId::new("detached"),
                         chunk: text.into(),
                     }),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::Completed,
-                        output_items: vec![Item::text(ItemKind::Assistant, text)],
+                        output_items: vec![Item::text(ItemKind::Assistant, text).into()],
                         usage: None,
                         metadata: MetadataMap::new(),
-                    }),
+                    })),
                 ])
             } else {
                 let call = ToolCallPart {
@@ -7417,33 +7416,26 @@ pub(super) mod tests {
                 };
                 VecDeque::from([
                     ModelTurnEvent::ToolCall(call.clone()),
-                    ModelTurnEvent::Finished(ModelTurnResult {
+                    ModelTurnEvent::Finished(Box::new(ModelTurnResult {
                         model: None,
                         response_id: None,
                         finish_reason: FinishReason::ToolCall,
-                        output_items: vec![Item {
-                            id: None,
-                            kind: ItemKind::Assistant,
-                            parts: vec![Part::ToolCall(call)],
-                            metadata: MetadataMap::new(),
-                            usage: None,
-                            finish_reason: None,
-                            created_at: None,
-                        }],
+                        output_items: vec![
+                            Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)]).into(),
+                        ],
                         usage: None,
                         metadata: MetadataMap::new(),
-                    }),
+                    })),
                 ])
             };
             Ok(ScriptTurn { events })
         }
     }
 
-    #[async_trait]
     impl ModelTurn for ScriptTurn {
         async fn next_event(
             &mut self,
-            _cancellation: Option<TurnCancellation>,
+            _cancellation: Option<&TurnCancellation>,
         ) -> Result<Option<ModelTurnEvent>, LoopError> {
             Ok(self.events.pop_front())
         }
@@ -8055,7 +8047,6 @@ pub(super) mod tests {
         detach: bool,
     }
 
-    #[async_trait]
     impl ModelAdapter for BrokenStream {
         type Session = Self;
 
@@ -8064,14 +8055,13 @@ pub(super) mod tests {
         }
     }
 
-    #[async_trait]
     impl ModelSession for BrokenStream {
         type Turn = ScriptTurn;
 
         async fn begin_turn(
             &mut self,
             mut request: TurnRequest,
-            _: Option<TurnCancellation>,
+            _: Option<&TurnCancellation>,
         ) -> Result<ScriptTurn, LoopError> {
             let follow_up = crate::ExecutionModes {
                 persistent: true,
@@ -8098,7 +8088,12 @@ pub(super) mod tests {
                     },
                 )));
             }
-            assert!(!request.transcript.iter().any(crate::modes::is_marker));
+            assert!(
+                !request
+                    .transcript
+                    .iter()
+                    .any(|item| crate::modes::is_marker(item))
+            );
             let mut turn = script.begin_turn(request, None).await?;
             let mut finished = turn.events.pop_back();
             follow_up.stamp(&mut finished);

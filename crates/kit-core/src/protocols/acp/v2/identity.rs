@@ -4,7 +4,6 @@ use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, RetryObserver, SessionConfig,
     TurnRequest,
 };
-use async_trait::async_trait;
 use std::{
     collections::{HashMap, VecDeque},
     sync::{Arc, RwLock},
@@ -65,10 +64,11 @@ pub(super) fn stamp_prompt(
 
 pub(super) fn restored_prompt_keys(
     session_id: &super::wire::SessionId,
-    transcript: &[agentkit_core::Item],
+    transcript: &[impl std::borrow::Borrow<agentkit_core::Item>],
 ) -> impl Iterator<Item = (super::wire::IdempotencyKey, super::wire::MessageId)> {
     let session_id = session_id.to_string();
     transcript.iter().filter_map(move |item| {
+        let item = item.borrow();
         if item.kind != ItemKind::User {
             return None;
         }
@@ -93,7 +93,7 @@ pub(super) struct PromptKeys(RwLock<HashMap<super::wire::IdempotencyKey, super::
 impl PromptKeys {
     pub(super) fn restore(
         session_id: &super::wire::SessionId,
-        transcript: &[agentkit_core::Item],
+        transcript: &[impl std::borrow::Borrow<agentkit_core::Item>],
     ) -> Self {
         let mut keys = HashMap::new();
         for (key, id) in restored_prompt_keys(session_id, transcript) {
@@ -213,7 +213,6 @@ impl Identity {
         }
     }
 }
-#[async_trait]
 impl<A: ModelAdapter> ModelAdapter for Adapter<A> {
     type Session = Session<A::Session>;
     async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
@@ -226,7 +225,6 @@ impl<A: ModelAdapter> ModelAdapter for Adapter<A> {
         self.inner.provider_name()
     }
 }
-#[async_trait]
 impl<S: ModelSession> ModelSession for Session<S> {
     type Turn = Turn<S::Turn>;
     fn set_retry_observer(&mut self, observer: Option<Arc<dyn RetryObserver>>) {
@@ -235,7 +233,7 @@ impl<S: ModelSession> ModelSession for Session<S> {
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         Ok(Turn {
             inner: self.inner.begin_turn(request, cancellation).await?,
@@ -250,46 +248,38 @@ impl<S: ModelSession> ModelSession for Session<S> {
         self.inner.provider_name()
     }
 }
-#[async_trait]
-impl<T: ModelTurn> ModelTurn for Turn<T> {
-    fn on_cancelled(&mut self) {
-        self.pending.clear();
-        self.inner.on_cancelled();
-    }
-    async fn next_event(
-        &mut self,
-        cancellation: Option<TurnCancellation>,
-    ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        if let Some(event) = self.pending.pop_front() {
-            return Ok(Some(event));
-        }
-        let Some(identity) = &mut self.identity else {
-            return self.inner.next_event(cancellation).await;
-        };
-        let mut event = loop {
-            match self.inner.next_event(cancellation.clone()).await? {
-                Some(ModelTurnEvent::ToolCall(call)) => identity.tools.push(call),
-                event => break event,
-            }
-        };
+impl<T> Turn<T> {
+    fn transform_event(
+        identity: &mut Identity,
+        mut event: ModelTurnEvent,
+        out: &mut VecDeque<ModelTurnEvent>,
+    ) {
         match &mut event {
-            Some(ModelTurnEvent::ResponseAttemptSuperseded) => *identity = Identity::new(),
-            Some(ModelTurnEvent::Delta(Delta::BeginPart { part_id, kind })) => {
+            ModelTurnEvent::ToolCall(call) => {
+                identity.tools.push(call.clone());
+                return;
+            }
+            ModelTurnEvent::ResponseAttemptSuperseded => *identity = Identity::new(),
+            ModelTurnEvent::Delta(Delta::BeginPart { part_id, kind }) => {
                 let id = match kind {
                     PartKind::Text => Some(identity.agent.clone()),
                     PartKind::Reasoning => Some(identity.thought(identity.thoughts.len())),
                     _ => None,
                 };
-                if let Some(id) = id {
+                let follow_up = id.map(|id| {
                     identity.parts.insert(part_id.clone(), id.clone());
-                    self.pending
-                        .push_back(ModelTurnEvent::Delta(Delta::SetMetadata {
-                            part_id: part_id.clone(),
-                            metadata: [(KEY.into(), id.into())].into(),
-                        }));
+                    ModelTurnEvent::Delta(Delta::SetMetadata {
+                        part_id: part_id.clone(),
+                        metadata: [(KEY.into(), id.into())].into(),
+                    })
+                });
+                out.push_back(event);
+                if let Some(follow_up) = follow_up {
+                    out.push_back(follow_up);
                 }
+                return;
             }
-            Some(ModelTurnEvent::Delta(Delta::AppendText { part_id, chunk })) => {
+            ModelTurnEvent::Delta(Delta::AppendText { part_id, chunk }) => {
                 if identity.parts.get(part_id) == Some(&identity.agent)
                     && identity.agent_order.is_none()
                 {
@@ -316,34 +306,93 @@ impl<T: ModelTurn> ModelTurn for Turn<T> {
                     }
                 }
             }
-            Some(ModelTurnEvent::Delta(Delta::SetMetadata { part_id, metadata })) => {
+            ModelTurnEvent::Delta(Delta::SetMetadata { part_id, metadata }) => {
                 if let Some(id) = identity.parts.get(part_id) {
                     metadata.insert(KEY.into(), id.clone().into());
                 }
             }
-            Some(ModelTurnEvent::Delta(Delta::CommitPart { part })) => {
+            ModelTurnEvent::Delta(Delta::CommitPart { part }) => {
                 let mut thought = identity.committed_thoughts;
                 identity.stamp(part, &mut thought);
                 identity.committed_thoughts = thought;
             }
-            Some(ModelTurnEvent::Finished(result)) => {
+            ModelTurnEvent::Finished(result) => {
                 let mut thought = 0;
                 for item in &mut result.output_items {
                     if item.kind == ItemKind::Assistant {
-                        for part in &mut item.parts {
+                        for part in &mut Arc::make_mut(item).parts {
                             identity.stamp(part, &mut thought);
                         }
                     }
                 }
                 if !identity.tools.is_empty() {
-                    self.pending
-                        .extend(identity.tools.drain(..).map(ModelTurnEvent::ToolCall));
-                    self.pending.extend(event);
-                    return Ok(self.pending.pop_front());
+                    out.extend(identity.tools.drain(..).map(ModelTurnEvent::ToolCall));
                 }
             }
             _ => {}
         }
-        Ok(event)
+        out.push_back(event);
+    }
+}
+
+impl<T: ModelTurn> ModelTurn for Turn<T> {
+    fn on_cancelled(&mut self) {
+        self.pending.clear();
+        self.inner.on_cancelled();
+    }
+    async fn next_event(
+        &mut self,
+        cancellation: Option<&TurnCancellation>,
+    ) -> Result<Option<ModelTurnEvent>, LoopError> {
+        if let Some(event) = self.pending.pop_front() {
+            return Ok(Some(event));
+        }
+        let Some(identity) = &mut self.identity else {
+            return self.inner.next_event(cancellation).await;
+        };
+        let event = loop {
+            match self.inner.next_event(cancellation).await? {
+                Some(ModelTurnEvent::ToolCall(call)) => identity.tools.push(call),
+                event => break event,
+            }
+        };
+        let Some(event) = event else {
+            return Ok(None);
+        };
+        Self::transform_event(identity, event, &mut self.pending);
+        Ok(self.pending.pop_front())
+    }
+
+    fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        while let Some(front) = self.pending.front() {
+            if matches!(
+                front,
+                ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+            ) {
+                return;
+            }
+            if let Some(event) = self.pending.pop_front() {
+                out.push_back(event);
+            }
+        }
+        let Some(identity) = &mut self.identity else {
+            self.inner.drain_ready(out);
+            return;
+        };
+        let mut raw = VecDeque::new();
+        self.inner.drain_ready(&mut raw);
+        while let Some(event) = raw.pop_front() {
+            if matches!(
+                event,
+                ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+            ) {
+                Self::transform_event(identity, event, &mut self.pending);
+                for rest in raw {
+                    Self::transform_event(identity, rest, &mut self.pending);
+                }
+                return;
+            }
+            Self::transform_event(identity, event, out);
+        }
     }
 }

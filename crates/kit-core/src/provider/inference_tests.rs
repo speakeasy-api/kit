@@ -284,8 +284,8 @@ fn request() -> TurnRequest {
     TurnRequest {
         session_id: SessionId::new("federation-contract"),
         turn_id: TurnId::new("turn"),
-        transcript: vec![Item::text(ItemKind::User, "hello")],
-        available_tools: Vec::new(),
+        transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+        available_tools: Arc::default(),
         cache: None,
         metadata: MetadataMap::new(),
     }
@@ -390,6 +390,7 @@ async fn api_key_stream_reopen_retries_rejections_with_same_body() {
     let session = KitSession::OpenRouter(OpenRouterKitSession {
         inner,
         context_window: None,
+        system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
     });
     let events = tokio::time::timeout(Duration::from_secs(5), run_session(session))
         .await
@@ -857,6 +858,7 @@ async fn workload_finite_budget_stops_on_direct_and_nested_quota_refusals() {
             inner,
             context_window: None,
             federation: true,
+            system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
         });
         server.exchange("access-secret", 3600);
         let quota =
@@ -1125,7 +1127,8 @@ async fn federation_repeated_status_failures_are_cancellable() {
         .await
         .unwrap();
     let controller = agentkit_core::CancellationController::new();
-    let turn = session.begin_turn(request(), Some(controller.handle().checkpoint()));
+    let checkpoint = controller.handle().checkpoint();
+    let turn = session.begin_turn(request(), Some(&checkpoint));
     let cancel = async {
         let mut sends = 0;
         while let Some(request) = server.requests.recv().await {
@@ -1217,6 +1220,8 @@ async fn completions_context_overflow_is_not_replayed() {
             KitSession::OpenRouter(OpenRouterKitSession {
                 inner,
                 context_window: None,
+                system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(
+                ),
             })
         };
         server.enqueue(Reply {

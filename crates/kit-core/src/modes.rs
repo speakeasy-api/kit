@@ -1,5 +1,8 @@
 //! Execution policies are independent of the model's reasoning effort.
-use std::collections::HashSet;
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+};
 
 use agentkit_core::{FinishReason, Item, ItemKind, Part, ToolOutput, ToolResultPart};
 use agentkit_loop::{LoopError, LoopStep, ModelTurnEvent, TurnRequest, TurnResult};
@@ -39,10 +42,12 @@ const PERSISTENT: &str = "Complete and verify the assignment within the user's i
     including any unresolved problem, in one short factual line. If the user requested an answer \
     or other deliverable in chat, provide it below that line.";
 
-// AgentKit 0.11.3 adds no metadata in append_detach_placeholder. Only
+// AgentKit 0.12 adds no metadata in append_detach_placeholder. Only
 // compose can detach, and its ordinary successful results are structured.
 // Match the synthetic result shape AND its outstanding call, never a log line.
-pub(crate) fn detached_results(items: &mut [Item]) -> impl Iterator<Item = &mut ToolResultPart> {
+pub(crate) fn detached_results(
+    items: &mut [Arc<Item>],
+) -> impl Iterator<Item = &mut ToolResultPart> {
     const PLACEHOLDER: &str = "Tool compose is now running in the background. \
         The result will be delivered when it completes.";
     let mut compose = HashSet::new();
@@ -59,14 +64,20 @@ pub(crate) fn detached_results(items: &mut [Item]) -> impl Iterator<Item = &mut 
         if item.kind != ItemKind::Tool {
             return None;
         }
-        let [Part::ToolResult(result)] = item.parts.as_mut_slice() else {
+        let [Part::ToolResult(result)] = item.parts.as_slice() else {
             return None;
         };
-        (compose.remove(&result.call_id)
-            && !result.is_error
-            && result.metadata.is_empty()
-            && matches!(&result.output, ToolOutput::Text(text) if text == PLACEHOLDER))
-        .then_some(result)
+        if !compose.remove(&result.call_id)
+            || result.is_error
+            || !result.metadata.is_empty()
+            || !matches!(&result.output, ToolOutput::Text(text) if text == PLACEHOLDER)
+        {
+            return None;
+        }
+        match Arc::make_mut(item).parts.as_mut_slice() {
+            [Part::ToolResult(result)] => Some(result),
+            _ => None,
+        }
     })
 }
 
@@ -214,9 +225,28 @@ impl Assignment {
     }
 }
 
+/// Session-scoped memoization for the mode-augmented system prompt `Arc<Item>`
+/// so repeated turns reuse the exact same `Arc` pointer and hit AgentKit's
+/// append-only wire-fragment prefix cache.
+#[derive(Default)]
+pub(crate) struct SystemModeCache {
+    source: Option<Weak<Item>>,
+    modes: ExecutionModes,
+    projected: Option<Arc<Item>>,
+}
+
 impl ExecutionModes {
     /// Edit only this inference's copy, never the saved or forked transcript.
-    pub(crate) fn apply(mut self, request: &mut TurnRequest) -> FollowUp {
+    #[cfg(test)]
+    pub(crate) fn apply(self, request: &mut TurnRequest) -> FollowUp {
+        self.apply_with_cache(request, None)
+    }
+
+    pub(crate) fn apply_with_cache(
+        mut self,
+        request: &mut TurnRequest,
+        cache: Option<&mut SystemModeCache>,
+    ) -> FollowUp {
         let _ = WORKER_REQUEST.try_with(|worker| {
             self.persistent |= worker.get();
             worker.set(self.persistent);
@@ -231,11 +261,63 @@ impl ExecutionModes {
         if resume {
             request
                 .transcript
-                .push(Item::text(ItemKind::Notification, TRUNCATED));
+                .push(Item::text(ItemKind::Notification, TRUNCATED).into());
         }
         if self == Self::default() {
             return FollowUp::Off;
         }
+        let target_idx = request.transcript.iter().position(|item| {
+            item.kind == ItemKind::System
+                && item.parts.iter().any(|part| matches!(part, Part::Text(_)))
+        });
+        if let Some(idx) = target_idx {
+            let slot = &mut request.transcript[idx];
+            if let Some(cache) = cache.as_ref()
+                && cache.modes == self
+                && let Some(source) = &cache.source
+                && source.strong_count() > 0
+                && std::ptr::eq(source.as_ptr(), Arc::as_ptr(slot))
+                && let Some(projected) = &cache.projected
+            {
+                *slot = Arc::clone(projected);
+                return self.follow_up();
+            }
+            let source_weak = Arc::downgrade(slot);
+            let instructions = self.instructions();
+            if let Some(Part::Text(text)) = Arc::make_mut(slot)
+                .parts
+                .iter_mut()
+                .find(|part| matches!(part, Part::Text(_)))
+            {
+                text.text.push_str("\n\n");
+                text.text.push_str(&instructions);
+            }
+            if let Some(cache) = cache {
+                cache.source = Some(source_weak);
+                cache.modes = self;
+                cache.projected = Some(Arc::clone(slot));
+            }
+        } else {
+            if let Some(cache) = cache.as_ref()
+                && cache.modes == self
+                && cache.source.is_none()
+                && let Some(projected) = &cache.projected
+            {
+                request.transcript.insert(0, Arc::clone(projected));
+                return self.follow_up();
+            }
+            let inserted: Arc<Item> = Item::text(ItemKind::System, self.instructions()).into();
+            if let Some(cache) = cache {
+                cache.source = None;
+                cache.modes = self;
+                cache.projected = Some(Arc::clone(&inserted));
+            }
+            request.transcript.insert(0, inserted);
+        }
+        self.follow_up()
+    }
+
+    fn instructions(self) -> String {
         let mut instructions = String::new();
         if self.ultra {
             instructions.push_str(ULTRA);
@@ -246,21 +328,7 @@ impl ExecutionModes {
             }
             instructions.push_str(PERSISTENT);
         }
-        if let Some(Part::Text(text)) = request
-            .transcript
-            .iter_mut()
-            .filter(|item| item.kind == ItemKind::System)
-            .flat_map(|item| &mut item.parts)
-            .find(|part| matches!(part, Part::Text(_)))
-        {
-            text.text.push_str("\n\n");
-            text.text.push_str(&instructions);
-        } else {
-            request
-                .transcript
-                .insert(0, Item::text(ItemKind::System, instructions));
-        }
-        self.follow_up()
+        instructions
     }
 
     pub(crate) fn follow_up(self) -> FollowUp {
@@ -280,7 +348,13 @@ pub(crate) enum FollowUp {
 
 impl FollowUp {
     pub(crate) fn stamp(self, event: &mut Option<ModelTurnEvent>) {
-        if let Some(ModelTurnEvent::Finished(result)) = event {
+        if let Some(event) = event {
+            self.stamp_event(event);
+        }
+    }
+
+    pub(crate) fn stamp_event(self, event: &mut ModelTurnEvent) {
+        if let ModelTurnEvent::Finished(result) = event {
             result.metadata.remove(PERSISTENT_KEY);
             if self == Self::Persistent {
                 result.metadata.insert(PERSISTENT_KEY.into(), true.into());
@@ -361,8 +435,8 @@ mod tests {
         let mut request = TurnRequest {
             session_id: "worker".into(),
             turn_id: TurnId::new("test"),
-            transcript: vec![Item::text(ItemKind::User, "task")],
-            available_tools: Vec::new(),
+            transcript: vec![Item::text(ItemKind::User, "task").into()],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
@@ -375,15 +449,16 @@ mod tests {
                 .step(true, async {
                     let follow_up = modes.apply(&mut request);
                     modes.persistent = false;
-                    let mut event =
-                        Some(ModelTurnEvent::Finished(agentkit_loop::ModelTurnResult {
+                    let mut event = Some(ModelTurnEvent::Finished(Box::new(
+                        agentkit_loop::ModelTurnResult {
                             model: None,
                             response_id: None,
                             finish_reason: reason.clone(),
                             output_items: Vec::new(),
                             usage: None,
                             metadata: MetadataMap::new(),
-                        }));
+                        },
+                    )));
                     follow_up.stamp(&mut event);
                     let Some(ModelTurnEvent::Finished(result)) = event else {
                         panic!("missing worker result")
@@ -399,13 +474,13 @@ mod tests {
             };
             request
                 .transcript
-                .push(assignment.next_input(&turn).unwrap());
+                .push(assignment.next_input(&turn).unwrap().into());
         }
         assert_eq!(
             request
                 .transcript
                 .iter()
-                .filter_map(pending_handoff)
+                .filter_map(|item| pending_handoff(item))
                 .count(),
             1
         );
@@ -416,14 +491,17 @@ mod tests {
     async fn assignment_keeps_truncated_blocker_through_silent_completion() {
         let mut assignment = Assignment::default();
         let mut first = finished(FinishReason::MaxTokens);
-        first.items.push(Item::text(
-            ItemKind::Assistant,
-            format!("Blocked: {}", "事".repeat(800)),
-        ));
+        first.items.push(
+            Item::text(
+                ItemKind::Assistant,
+                format!("Blocked: {}", "事".repeat(800)),
+            )
+            .into(),
+        );
         let mut second = finished(FinishReason::Completed);
         second
             .items
-            .push(Item::text(ItemKind::Assistant, "missing approval"));
+            .push(Item::text(ItemKind::Assistant, "missing approval").into());
         for turn in [first, second] {
             assignment
                 .step(true, async { Ok(LoopStep::Finished(turn)) })
@@ -447,8 +525,8 @@ mod tests {
         legacy.parts.clear();
         assert_eq!(pending_handoff(&legacy), None);
         result.items = vec![
-            Item::text(ItemKind::Assistant, "Known limits: "),
-            Item::text(ItemKind::Assistant, "unverified NPCs\nUser-facing details"),
+            Item::text(ItemKind::Assistant, "Known limits: ").into(),
+            Item::text(ItemKind::Assistant, "unverified NPCs\nUser-facing details").into(),
         ];
         let mut assignment = Assignment::default();
         assignment.record(&result);
@@ -457,11 +535,17 @@ mod tests {
             pending_handoff(&marker),
             Some("Known limits: unverified NPCs")
         );
+        let system = Arc::new(Item::text(ItemKind::System, "base instructions"));
         let mut request = TurnRequest {
             session_id: "test".into(),
             turn_id: TurnId::new("test"),
-            transcript: vec![legacy, marker, Item::text(ItemKind::User, "steer")],
-            available_tools: Vec::new(),
+            transcript: vec![
+                Arc::clone(&system),
+                legacy.into(),
+                marker.into(),
+                Item::text(ItemKind::User, "steer").into(),
+            ],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
@@ -470,15 +554,38 @@ mod tests {
             persistent: true,
         };
         modes.apply(&mut request);
+        assert_eq!(system.parts, vec![Part::text("base instructions")]);
         let text = serde_json::to_string(&request.transcript).unwrap();
         assert!(text.contains("Ultra mode") && text.contains("outcome of the entire assignment"));
         assert!(!text.contains("unverified NPCs"));
-        assert!(!request.transcript.iter().any(is_marker));
+        assert!(!request.transcript.iter().any(|item| is_marker(item)));
         assert!(request.available_tools.is_empty());
+
+        // Cached mode application reuses the exact same Arc<Item> pointer across turns.
+        let mut mode_cache = SystemModeCache::default();
+        let mut turn1 = TurnRequest {
+            session_id: "test".into(),
+            turn_id: TurnId::new("t1"),
+            transcript: vec![Arc::clone(&system), Item::text(ItemKind::User, "hi").into()],
+            available_tools: Arc::default(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut turn2 = TurnRequest {
+            session_id: "test".into(),
+            turn_id: TurnId::new("t2"),
+            transcript: vec![Arc::clone(&system), Item::text(ItemKind::User, "hi").into()],
+            available_tools: Arc::default(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        modes.apply_with_cache(&mut turn1, Some(&mut mode_cache));
+        modes.apply_with_cache(&mut turn2, Some(&mut mode_cache));
+        assert!(Arc::ptr_eq(&turn1.transcript[0], &turn2.transcript[0]));
 
         let truncated = continuation(&finished(FinishReason::MaxTokens)).unwrap();
         assert_eq!(pending_handoff(&truncated), None);
-        request.transcript.push(truncated);
+        request.transcript.push(truncated.into());
         ExecutionModes::default().apply(&mut request);
         assert_eq!(
             request.transcript.last().unwrap().parts,

@@ -762,9 +762,18 @@ fn compact_tool_output(output: ToolOutput, limit: usize) -> ToolOutput {
     }
 }
 
-fn compact_conversation_tool_outputs(items: &mut [Item]) {
+fn compact_conversation_tool_outputs(items: &mut [Arc<Item>]) {
     let mut recent_results = RECENT_TOOL_RESULTS;
     for item in items.iter_mut().rev() {
+        if item.usage.is_none()
+            && !item
+                .parts
+                .iter()
+                .any(|part| matches!(part, Part::ToolResult(_)))
+        {
+            continue;
+        }
+        let item = Arc::make_mut(item);
         // Provider usage describes the pre-compaction request. Retaining it would
         // immediately retrigger compaction before a fresh model response arrives.
         item.usage = None;
@@ -2027,12 +2036,12 @@ fn estimate_item_tokens(item: &Item) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn tool_safe_boundaries(items: &[Item]) -> Vec<bool> {
+fn tool_safe_boundaries(items: &[Arc<Item>]) -> Vec<bool> {
     let mut call_indices = HashMap::<&str, usize>::new();
     for (index, item) in items.iter().enumerate() {
         for part in &item.parts {
             if let Part::ToolCall(call) = part {
-                call_indices.entry(call.id.0.as_str()).or_insert(index);
+                call_indices.entry(call.id.as_str()).or_insert(index);
             }
         }
     }
@@ -2044,7 +2053,7 @@ fn tool_safe_boundaries(items: &[Item]) -> Vec<bool> {
             let Part::ToolResult(result) = part else {
                 continue;
             };
-            let Some(&call_index) = call_indices.get(result.call_id.0.as_str()) else {
+            let Some(&call_index) = call_indices.get(result.call_id.as_str()) else {
                 continue;
             };
             if call_index < result_index {
@@ -2065,7 +2074,7 @@ fn tool_safe_boundaries(items: &[Item]) -> Vec<bool> {
         .collect()
 }
 
-fn summary_prompt_budget(transcript: &[Item]) -> usize {
+fn summary_prompt_budget(transcript: &[Arc<Item>]) -> usize {
     transcript
         .iter()
         .rev()
@@ -2078,11 +2087,11 @@ fn summary_prompt_budget(transcript: &[Item]) -> usize {
         .unwrap_or(SUMMARY_PROMPT_FALLBACK_BYTES)
 }
 
-fn recent_token_budget(transcript: &[Item], configured: usize) -> usize {
+fn recent_token_budget(transcript: &[Arc<Item>], configured: usize) -> usize {
     let bootstrap_tokens = transcript
         .iter()
         .filter(|item| matches!(item.kind, ItemKind::System | ItemKind::Context))
-        .map(estimate_item_tokens)
+        .map(|item| estimate_item_tokens(item))
         .fold(0usize, usize::saturating_add);
     transcript
         .iter()
@@ -2095,7 +2104,7 @@ fn recent_token_budget(transcript: &[Item], configured: usize) -> usize {
         .unwrap_or(configured)
 }
 
-fn recent_start(items: &[Item], token_budget: usize) -> usize {
+fn recent_start(items: &[Arc<Item>], token_budget: usize) -> usize {
     let safe_boundaries = tool_safe_boundaries(items);
     let mut tokens = 0usize;
     let mut selected = items.len();
@@ -2194,10 +2203,10 @@ where
         hooks,
     };
     StrategyCompactor::new(
-        move |transcript: &[Item], _point: MutationPoint| {
+        move |transcript: &[Arc<Item>], _point: MutationPoint| {
             transcript
                 .last()
-                .and_then(manual_message)
+                .and_then(|item| manual_message(item))
                 .map(|_| CompactionReason::Manual)
                 .or_else(|| configured_reason(transcript, &policy))
         },
@@ -2222,7 +2231,7 @@ fn prior_checkpoint_section(request: &SummaryRequest) -> String {
         .iter()
         .rev()
         .find(|item| is_compaction_summary(item))
-        .and_then(item_text)
+        .and_then(|item| item_text(item))
         .map(unwrap_compaction_summary)
         .map(|previous| {
             format!(
@@ -2254,7 +2263,7 @@ fn next_user_prompt_section(request: &SummaryRequest) -> String {
         .unwrap_or_default()
 }
 
-fn referenced_files_section(items: &[Item], max_bytes: usize) -> String {
+fn referenced_files_section(items: &[Arc<Item>], max_bytes: usize) -> String {
     const PATH_KEYS: &[&str] = &[
         "path",
         "file_path",
@@ -2697,7 +2706,7 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
         if let Some(hooks) = &self.hooks {
             let before = hooks
                 .compact_before(
-                    &self.owner_session_id.to_string(),
+                    self.owner_session_id.as_str(),
                     &request.items,
                     request.reason == CompactionReason::Manual,
                     SUMMARY_PROMPT,
@@ -2842,7 +2851,7 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
             Some(hooks) => {
                 hooks
                     .compact_after(
-                        &self.owner_session_id.to_string(),
+                        self.owner_session_id.as_str(),
                         &request.items,
                         summary,
                         model_finish.is_none(),
@@ -2865,7 +2874,9 @@ impl<M: ModelAdapter + Clone + 'static> KitCompactionBackend<M> {
         let mut metadata = MetadataMap::new();
         metadata.insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
         Ok(SummaryResult::new(vec![
-            Item::text(ItemKind::User, format_compaction_summary(&summary)).with_metadata(metadata),
+            Item::text(ItemKind::User, format_compaction_summary(&summary))
+                .with_metadata(metadata)
+                .into(),
         ]))
     }
 }
@@ -3051,7 +3062,7 @@ impl CompactionStrategy for SummarizeForContinuation {
             summarized
                 .iter()
                 .enumerate()
-                .filter_map(|(i, item)| (Some(i) != retained).then_some(item)),
+                .filter_map(|(i, item)| (Some(i) != retained).then_some(item.as_ref())),
         );
         let mut worker_metadata = MetadataMap::new();
         if let Some(worker) = pursuit::worker(&summarized) {
@@ -3069,6 +3080,7 @@ impl CompactionStrategy for SummarizeForContinuation {
             .await?;
         let now = Timestamp::now();
         if let Some(item) = summary.items.first_mut() {
+            let item = Arc::make_mut(item);
             pursuit::pin(item, direction);
             item.metadata.extend(worker_metadata);
             pursuit::pin_reply(item, reply);
@@ -3076,6 +3088,7 @@ impl CompactionStrategy for SummarizeForContinuation {
             work_history.save(item);
         }
         for (index, item) in summary.items.iter_mut().enumerate() {
+            let item = Arc::make_mut(item);
             if item.created_at.is_none() {
                 item.created_at = Some(now);
             }
@@ -3104,11 +3117,11 @@ impl CompactionStrategy for SummarizeForContinuation {
 }
 
 fn user_message_from_marker(
-    mut marker: Item,
+    mut marker: Arc<Item>,
     part_index: usize,
     message: &str,
-) -> Result<Item, CompactionError> {
-    let Some(Part::Text(text)) = marker.parts.get_mut(part_index) else {
+) -> Result<Arc<Item>, CompactionError> {
+    let Some(Part::Text(text)) = Arc::make_mut(&mut marker).parts.get_mut(part_index) else {
         return Err(CompactionError::Failed(
             "manual command part is not text".into(),
         ));
@@ -3128,9 +3141,9 @@ pub struct AutomaticCompactor {
 }
 
 fn strip_abandoned_switch_markers(
-    transcript: &[Item],
+    transcript: &[Arc<Item>],
     keep_trailing_manual: bool,
-) -> std::borrow::Cow<'_, [Item]> {
+) -> std::borrow::Cow<'_, [Arc<Item>]> {
     let last_index = transcript.len().checked_sub(1);
     let has_abandoned = transcript.iter().enumerate().any(|(idx, item)| {
         crate::protocols::acp::model_switch::is_compact_marker(item)
@@ -3286,7 +3299,9 @@ impl AutomaticCompactor {
             }
             return Err(LoopError::Cancelled);
         }
-        let handoff = cursor.last().and_then(crate::modes::pending_handoff);
+        let handoff = cursor
+            .last()
+            .and_then(|item| crate::modes::pending_handoff(item));
         // A user message after an interruption continues the committed worker.
         // Only a completed handoff or a fresh request needs discovery.
         let discover = match &self.pursuit {
@@ -3421,7 +3436,7 @@ impl AutomaticCompactor {
                 }
                 if ctx.recovery.is_none()
                     && let Some(persistence) = &self.persistence
-                    && let Err(error) = persistence.replace(&compacted)
+                    && let Err(error) = persistence.replace_items(compacted.iter().map(Arc::as_ref))
                 {
                     // Storage, poison, and lost ownership stop persistence,
                     // never the already-computed in-memory compaction.
@@ -3453,7 +3468,7 @@ impl AutomaticCompactor {
                 let follow_up = matches!(reason, CompactionReason::Manual)
                     && cursor
                         .last()
-                        .and_then(manual_message)
+                        .and_then(|item| manual_message(item))
                         .is_some_and(|(_, suffix)| !suffix.is_empty());
                 **cursor = compacted;
                 lifecycle.finish(true, timed(metadata));
@@ -3481,11 +3496,11 @@ impl AutomaticCompactor {
     }
 }
 
-pub(crate) fn latest_context_tokens(transcript: &[Item]) -> Option<u64> {
+pub(crate) fn latest_context_tokens(transcript: &[impl std::borrow::Borrow<Item>]) -> Option<u64> {
     let usage = transcript
         .iter()
         .rev()
-        .find_map(|item| item.usage.as_ref())?;
+        .find_map(|item| item.borrow().usage.as_ref())?;
     usage
         .metadata
         .get("context_used")
@@ -3499,22 +3514,25 @@ pub(crate) fn latest_context_tokens(transcript: &[Item]) -> Option<u64> {
 }
 
 #[cfg(test)]
-fn compaction_reason(transcript: &[Item]) -> Option<CompactionReason> {
+fn compaction_reason(transcript: &[Arc<Item>]) -> Option<CompactionReason> {
     configured_reason(transcript, &CompactionConfig::default())
 }
 
-pub(crate) fn context_window(transcript: &[Item]) -> Option<u64> {
+pub(crate) fn context_window(transcript: &[impl std::borrow::Borrow<Item>]) -> Option<u64> {
     transcript
         .iter()
         .rev()
-        .find_map(|item| item.usage.as_ref())?
+        .find_map(|item| item.borrow().usage.as_ref())?
         .metadata
         .get("context_window")?
         .as_u64()
         .filter(|window| *window > 0)
 }
 
-fn configured_reason(transcript: &[Item], policy: &CompactionConfig) -> Option<CompactionReason> {
+fn configured_reason(
+    transcript: &[Arc<Item>],
+    policy: &CompactionConfig,
+) -> Option<CompactionReason> {
     // The configured headroom accommodates growth between provider reports.
     // Local serialization sizes are not token usage and must not move the trigger.
     let used = latest_context_tokens(transcript)?;
@@ -3544,10 +3562,13 @@ mod tests {
 
     use super::*;
 
+    pub(super) fn shared(items: impl IntoIterator<Item = Item>) -> Vec<Arc<Item>> {
+        items.into_iter().map(Arc::new).collect()
+    }
+
     #[derive(Clone)]
     struct NoModelTurn;
 
-    #[async_trait]
     impl ModelAdapter for NoModelTurn {
         type Session = Self;
         async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -3555,13 +3576,12 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl agentkit_loop::ModelSession for NoModelTurn {
         type Turn = Self;
         async fn begin_turn(
             &mut self,
             _: agentkit_loop::TurnRequest,
-            _: Option<agentkit_core::TurnCancellation>,
+            _: Option<&agentkit_core::TurnCancellation>,
         ) -> Result<Self, LoopError> {
             Err(LoopError::Provider(
                 "manual compaction must not start a model turn".into(),
@@ -3569,11 +3589,10 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl agentkit_loop::ModelTurn for NoModelTurn {
         async fn next_event(
             &mut self,
-            _: Option<agentkit_core::TurnCancellation>,
+            _: Option<&agentkit_core::TurnCancellation>,
         ) -> Result<Option<agentkit_loop::ModelTurnEvent>, LoopError> {
             Err(LoopError::Provider("unexpected model turn".into()))
         }
@@ -3590,7 +3609,6 @@ mod tests {
 
     struct SummaryTurn(Option<agentkit_loop::ModelTurnEvent>);
 
-    #[async_trait]
     impl ModelAdapter for RejectingSummary {
         type Session = Self;
         async fn start_session(&self, config: SessionConfig) -> Result<Self, LoopError> {
@@ -3601,19 +3619,18 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl agentkit_loop::ModelSession for RejectingSummary {
         type Turn = SummaryTurn;
         async fn begin_turn(
             &mut self,
             request: agentkit_loop::TurnRequest,
-            _: Option<agentkit_core::TurnCancellation>,
+            _: Option<&agentkit_core::TurnCancellation>,
         ) -> Result<SummaryTurn, LoopError> {
             let prompt = request
                 .transcript
                 .iter()
                 .filter(|item| item.kind == ItemKind::User)
-                .filter_map(item_text)
+                .filter_map(|item| item_text(item))
                 .collect::<Vec<_>>()
                 .join("");
             self.requests.send(prompt.clone()).unwrap();
@@ -3629,14 +3646,14 @@ mod tests {
                     .filter(|_| !(retry && self.recover_on_retry))
                     .unwrap_or((FinishReason::Completed, "checkpoint"));
                 return Ok(SummaryTurn(Some(agentkit_loop::ModelTurnEvent::Finished(
-                    agentkit_loop::ModelTurnResult {
+                    Box::new(agentkit_loop::ModelTurnResult {
                         finish_reason,
-                        output_items: vec![Item::text(ItemKind::Assistant, text)],
+                        output_items: vec![Item::text(ItemKind::Assistant, text).into()],
                         usage: None,
                         metadata: MetadataMap::new(),
                         model: None,
                         response_id: None,
-                    },
+                    }),
                 ))));
             }
             if !self.context_error {
@@ -3657,11 +3674,10 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl agentkit_loop::ModelTurn for SummaryTurn {
         async fn next_event(
             &mut self,
-            _: Option<agentkit_core::TurnCancellation>,
+            _: Option<&agentkit_core::TurnCancellation>,
         ) -> Result<Option<agentkit_loop::ModelTurnEvent>, LoopError> {
             Ok(self.0.take())
         }
@@ -3669,13 +3685,13 @@ mod tests {
 
     fn recovery_summary_request() -> SummaryRequest {
         SummaryRequest::new(
-            vec![
+            shared([
                 Item::text(
                     ItemKind::Assistant,
                     format!("{}{}", "H".repeat(12_000), "T".repeat(12_000)),
                 ),
                 Item::text(ItemKind::User, "latest historical request"),
-            ],
+            ]),
             CompactionReason::TranscriptTooLong,
         )
     }
@@ -3826,7 +3842,6 @@ mod tests {
         cancel_on_rejection: Option<Arc<agentkit_core::CancellationController>>,
     }
 
-    #[async_trait]
     impl ModelAdapter for StalledSummary {
         type Session = Self;
         async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -3834,17 +3849,20 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl agentkit_loop::ModelSession for StalledSummary {
         type Turn = SummaryTurn;
         async fn begin_turn(
             &mut self,
             request: agentkit_loop::TurnRequest,
-            cancellation: Option<agentkit_core::TurnCancellation>,
+            cancellation: Option<&agentkit_core::TurnCancellation>,
         ) -> Result<SummaryTurn, LoopError> {
-            let reduced = request.transcript.iter().filter_map(item_text).any(|text| {
-                text.contains("intermediate history omitted after provider context rejection")
-            });
+            let reduced = request
+                .transcript
+                .iter()
+                .filter_map(|item| item_text(item))
+                .any(|text| {
+                    text.contains("intermediate history omitted after provider context rejection")
+                });
             if self.stall_first || reduced {
                 self.inner
                     .requests
@@ -3976,7 +3994,7 @@ mod tests {
         let (summary_backend, summary_requests) = stalled_backend(None);
         let compactor = AutomaticCompactor {
             inner: StrategyCompactor::new(
-                |_: &[Item], _| None,
+                |_: &[Arc<Item>], _| None,
                 CompactionPipeline::new().with_strategy(test_strategy()),
             )
             .with_backend(summary_backend),
@@ -3992,7 +4010,7 @@ mod tests {
         let outer_budget = std::time::Duration::from_millis(100);
         let mut driver = Agent::builder()
             .model(main_backend.adapter)
-            .transcript(history.clone())
+            .transcript_shared(history.clone())
             .input(vec![Item::text(ItemKind::User, "current request")])
             .context_recovery(agentkit_loop::ContextRecoveryPolicy {
                 max_attempts: 3,
@@ -4022,7 +4040,7 @@ mod tests {
         let snapshot = driver.snapshot().transcript;
         assert_eq!(&snapshot[..history.len()], &history);
         assert_eq!(item_text(snapshot.last().unwrap()), Some("current request"));
-        assert!(!snapshot.iter().any(is_compaction_summary));
+        assert!(!snapshot.iter().any(|item| is_compaction_summary(item)));
         let terminal = receive
             .try_iter()
             .filter_map(|event| match event {
@@ -4048,7 +4066,7 @@ mod tests {
         let (summary_backend, summary_requests) = stalled_backend(Some(controller.clone()));
         let compactor = AutomaticCompactor {
             inner: StrategyCompactor::new(
-                |_: &[Item], _| None,
+                |_: &[Arc<Item>], _| None,
                 CompactionPipeline::new().with_strategy(test_strategy()),
             )
             .with_backend(summary_backend),
@@ -4065,7 +4083,7 @@ mod tests {
         let mut driver = Agent::builder()
             .model(main_backend.adapter)
             .cancellation(controller.handle())
-            .transcript(history.clone())
+            .transcript_shared(history.clone())
             .input(vec![Item::text(ItemKind::User, "current request")])
             .context_recovery(agentkit_loop::ContextRecoveryPolicy {
                 max_attempts: 3,
@@ -4085,7 +4103,7 @@ mod tests {
         let snapshot = driver.snapshot().transcript;
         assert_eq!(&snapshot[..history.len()], &history);
         assert_eq!(item_text(&snapshot[history.len()]), Some("current request"));
-        assert!(!snapshot.iter().any(is_compaction_summary));
+        assert!(!snapshot.iter().any(|item| is_compaction_summary(item)));
         let terminal = receive
             .try_iter()
             .filter_map(|event| match event {
@@ -4154,7 +4172,7 @@ mod tests {
             // The loop timestamps newly submitted input before mutators run.
             assert!(actual[original_len].created_at.is_some());
             expected[original_len].created_at = actual[original_len].created_at;
-            assert_eq!(actual, expected);
+            assert_eq!(actual, shared(expected));
             assert!(backend.events("context.compact.after").is_empty());
         }
     }
@@ -4214,7 +4232,7 @@ mod tests {
         let result = compactor
             .summarize(
                 SummaryRequest::new(
-                    vec![Item::text(ItemKind::User, "old request")],
+                    shared([Item::text(ItemKind::User, "old request")]),
                     CompactionReason::Manual,
                 ),
                 Some(cancellation.clone()),
@@ -4243,7 +4261,7 @@ mod tests {
         let result = compactor
             .summarize(
                 SummaryRequest::new(
-                    vec![Item::text(ItemKind::User, "old request")],
+                    shared([Item::text(ItemKind::User, "old request")]),
                     CompactionReason::Custom("forced".into()),
                 ),
                 None,
@@ -4275,7 +4293,7 @@ mod tests {
         let result = compactor
             .summarize(
                 SummaryRequest::new(
-                    vec![Item::text(ItemKind::User, "old request")],
+                    shared([Item::text(ItemKind::User, "old request")]),
                     CompactionReason::Manual,
                 ),
                 None,
@@ -4322,7 +4340,7 @@ mod tests {
             let result = compactor
                 .summarize(
                     SummaryRequest::new(
-                        vec![Item::text(ItemKind::User, "old request")],
+                        shared([Item::text(ItemKind::User, "old request")]),
                         CompactionReason::Manual,
                     ),
                     None,
@@ -4360,10 +4378,10 @@ mod tests {
         assert!(opened.observer.replace(&before).is_err());
         let compactor = AutomaticCompactor {
             inner: StrategyCompactor::new(
-                |transcript: &[Item], _| {
+                |transcript: &[Arc<Item>], _| {
                     transcript
                         .last()
-                        .and_then(manual_message)
+                        .and_then(|item| manual_message(item))
                         .map(|_| CompactionReason::Manual)
                 },
                 CompactionPipeline::new().with_strategy(test_strategy()),
@@ -4399,7 +4417,12 @@ mod tests {
                 .iter()
                 .all(|item| item.kind != ItemKind::Developer)
         );
-        assert!(compacted.last().and_then(manual_message).is_none());
+        assert!(
+            compacted
+                .last()
+                .and_then(|item| manual_message(item))
+                .is_none()
+        );
         assert_eq!(
             crate::session::load_in(root.path(), &directory, "abc").unwrap(),
             before
@@ -4441,8 +4464,8 @@ mod tests {
     struct CapturedEvents(std::sync::mpsc::Sender<AgentEvent>);
 
     impl agentkit_loop::LoopObserver for CapturedEvents {
-        fn handle_event(&self, event: agentkit_loop::ObservedEvent) {
-            let _ = self.0.send(event.event);
+        fn handle_event(&self, event: &agentkit_loop::ObservedEvent) {
+            let _ = self.0.send(event.event.clone());
         }
     }
 
@@ -4453,7 +4476,7 @@ mod tests {
         let marker = Item::text(ItemKind::User, MANUAL_COMMAND).with_created_at(Timestamp(123));
         let compactor = AutomaticCompactor {
             inner: StrategyCompactor::new(
-                |_: &[Item], _| Some(CompactionReason::Manual),
+                |_: &[Arc<Item>], _| Some(CompactionReason::Manual),
                 CompactionPipeline::new().with_strategy(EmptyStrategy),
             ),
             persistence: None,
@@ -4479,7 +4502,7 @@ mod tests {
             matches!(driver.next().await, Err(LoopError::Mutator(error)) if error.contains("empty transcript"))
         );
         let transcript = driver.snapshot().transcript;
-        assert_eq!(transcript, vec![system, marker]);
+        assert_eq!(transcript, shared([system, marker]));
         let events = receive.try_iter().collect::<Vec<_>>();
         let started = events
             .iter()
@@ -4498,10 +4521,10 @@ mod tests {
     #[test]
     fn invalid_manual_marker_is_rejected() {
         let marker = Item::text(ItemKind::User, "/compact next");
-        assert!(user_message_from_marker(marker.clone(), 1, "next").is_err());
+        assert!(user_message_from_marker(marker.clone().into(), 1, "next").is_err());
         let mut empty = marker;
         empty.parts.clear();
-        assert!(user_message_from_marker(empty, 0, "next").is_err());
+        assert!(user_message_from_marker(empty.into(), 0, "next").is_err());
     }
 
     fn measured(used: u64, window: Option<u64>) -> Item {
@@ -4528,10 +4551,10 @@ mod tests {
             _cancellation: Option<agentkit_core::TurnCancellation>,
         ) -> Result<SummaryResult, CompactionError> {
             assert!(!request.items.is_empty());
-            Ok(SummaryResult::new(vec![Item::text(
+            Ok(SummaryResult::new(shared([Item::text(
                 ItemKind::User,
                 format_compaction_summary("summary"),
-            )]))
+            )])))
         }
     }
 
@@ -4562,14 +4585,14 @@ mod tests {
                 let mut context = CompactionContext::new().with_backend(&backend);
                 let result = test_strategy()
                     .apply(
-                        CompactionRequest::new(transcript, reason.clone()),
+                        CompactionRequest::new(shared(transcript), reason.clone()),
                         &mut context,
                     )
                     .await
                     .unwrap();
                 // Compaction strips obsolete provider usage from retained items.
                 current.usage = None;
-                assert!(result.transcript.contains(&current));
+                assert!(result.transcript.iter().any(|item| **item == current));
                 let sent = requests.try_iter().collect::<Vec<_>>();
                 assert_eq!(sent.len(), if accept_below == usize::MAX { 1 } else { 2 });
                 assert!(sent[0].contains("omitted for compaction prompt budget"));
@@ -4598,7 +4621,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::Manual),
+                CompactionRequest::new(shared(transcript), CompactionReason::Manual),
                 &mut context,
             )
             .await
@@ -4622,16 +4645,16 @@ mod tests {
         let result = test_strategy()
             .apply(
                 CompactionRequest::new(
-                    transcript,
+                    shared(transcript),
                     CompactionReason::Custom("context-length-rejected:1".into()),
                 ),
                 &mut context,
             )
             .await
             .unwrap();
-        assert!(result.transcript.contains(&current));
+        assert!(result.transcript.iter().any(|item| **item == current));
         assert_eq!(
-            pursuit::direction(&result.transcript),
+            pursuit::direction(result.transcript.iter().map(AsRef::as_ref)),
             [item_text(&current).unwrap()]
         );
         let sent = requests.try_iter().collect::<Vec<_>>();
@@ -4653,7 +4676,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::TranscriptTooLong),
+                CompactionRequest::new(shared(transcript), CompactionReason::TranscriptTooLong),
                 &mut context,
             )
             .await
@@ -4708,7 +4731,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::TranscriptTooLong),
+                CompactionRequest::new(shared(transcript), CompactionReason::TranscriptTooLong),
                 &mut context,
             )
             .await
@@ -4746,7 +4769,7 @@ mod tests {
             if ctx.point != MutationPoint::ContextLengthRejected {
                 return Ok(());
             }
-            assert!(cursor.iter().any(is_compaction_summary));
+            assert!(cursor.iter().any(|item| is_compaction_summary(item)));
             assert!(
                 cursor
                     .iter()
@@ -4801,7 +4824,7 @@ mod tests {
         let mirror = crate::session::TransientTranscript::new(original.clone());
         let compactor = AutomaticCompactor {
             inner: StrategyCompactor::new(
-                |_: &[Item], _| None,
+                |_: &[Arc<Item>], _| None,
                 CompactionPipeline::new().with_strategy(test_strategy()),
             )
             .with_backend(FixedBackend),
@@ -4830,8 +4853,8 @@ mod tests {
             .unwrap();
         assert!(matches!(driver.next().await,
             Err(LoopError::Mutator(message)) if message == "reject staged recovery"));
-        assert_eq!(driver.snapshot().transcript, original);
         assert_eq!(mirror.snapshot(), original);
+        assert_eq!(driver.snapshot().transcript, shared(original));
     }
 
     struct PriorBackend;
@@ -4863,7 +4886,7 @@ mod tests {
         let result = test_strategy()
             .apply(
                 CompactionRequest::new(
-                    transcript,
+                    shared(transcript),
                     CompactionReason::Custom("context-length-rejected:3".into()),
                 ),
                 &mut context,
@@ -4900,17 +4923,17 @@ mod tests {
             request: SummaryRequest,
             _cancellation: Option<agentkit_core::TurnCancellation>,
         ) -> Result<SummaryResult, CompactionError> {
-            assert!(request.items.iter().any(is_compaction_summary));
+            assert!(request.items.iter().any(|item| is_compaction_summary(item)));
             assert!(
                 request
                     .items
                     .iter()
                     .any(|item| item_text(item) == Some("older work"))
             );
-            Ok(SummaryResult::new(vec![Item::text(
+            Ok(SummaryResult::new(shared([Item::text(
                 ItemKind::User,
                 format_compaction_summary("summary"),
-            )]))
+            )])))
         }
     }
 
@@ -4928,7 +4951,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::TranscriptTooLong),
+                CompactionRequest::new(shared(transcript), CompactionReason::TranscriptTooLong),
                 &mut context,
             )
             .await
@@ -4960,7 +4983,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::Manual),
+                CompactionRequest::new(shared(transcript), CompactionReason::Manual),
                 &mut context,
             )
             .await
@@ -4996,7 +5019,7 @@ mod tests {
             recent_tokens: usize::MAX,
         }
         .apply(
-            CompactionRequest::new(transcript, CompactionReason::Manual),
+            CompactionRequest::new(shared(transcript), CompactionReason::Manual),
             &mut context,
         )
         .await
@@ -5028,10 +5051,10 @@ mod tests {
         ];
         let compactor = AutomaticCompactor {
             inner: StrategyCompactor::new(
-                |transcript: &[Item], _| {
+                |transcript: &[Arc<Item>], _| {
                     transcript
                         .last()
-                        .and_then(manual_message)
+                        .and_then(|item| manual_message(item))
                         .map(|_| CompactionReason::Manual)
                 },
                 CompactionPipeline::new().with_strategy(SummarizeForContinuation {
@@ -5058,7 +5081,7 @@ mod tests {
             .await
             .unwrap();
         driver.next().await.unwrap();
-        assert_eq!(driver.snapshot().transcript, history);
+        assert_eq!(driver.snapshot().transcript, shared(history));
         let terminal = receive
             .try_iter()
             .filter_map(|event| match event {
@@ -5077,19 +5100,19 @@ mod tests {
         decision
             .metadata
             .insert("kit.persistent.assignment".into(), "Measure labels".into());
-        let mut transcript = vec![
+        let mut transcript = shared([
             Item::text(ItemKind::User, "Improve layout"),
             pursuit::assignment(&decision).unwrap(),
             Item::text(ItemKind::Assistant, "Measuring"),
-        ];
+        ]);
         let mut context = CompactionContext::new().with_backend(&FixedBackend);
         for unfinished in [true, true, false] {
             if !unfinished {
                 let mut reply = Item::text(ItemKind::Assistant, "Measured");
                 reply.finish_reason = Some(agentkit_core::FinishReason::Completed);
-                transcript.push(reply);
+                transcript.push(reply.into());
             }
-            transcript.push(Item::text(ItemKind::User, "/compact continue"));
+            transcript.push(Item::text(ItemKind::User, "/compact continue").into());
             transcript = test_strategy()
                 .apply(
                     CompactionRequest::new(transcript, CompactionReason::Manual),
@@ -5113,15 +5136,16 @@ mod tests {
     #[tokio::test]
     async fn compacted_antecedent_and_session_state_survive_repeated_compaction() {
         let skills = Item::notification("Skill catalog update (informational). Added skills: foo");
-        let mut transcript = vec![
+        let mut transcript = shared([
             Item::text(ItemKind::System, "system"),
             skills.clone(),
             Item::text(ItemKind::User, "Suggest options"),
             Item::text(ItemKind::Assistant, "First: A, second: B"),
-        ];
+        ]);
         let mut context = CompactionContext::new().with_backend(&FixedBackend);
+        let expected_state = shared([skills]);
         for _ in 0..2 {
-            transcript.push(Item::text(ItemKind::User, "/compact implement option two"));
+            transcript.push(Item::text(ItemKind::User, "/compact implement option two").into());
             transcript = test_strategy()
                 .apply(
                     CompactionRequest::new(transcript, CompactionReason::Manual),
@@ -5134,12 +5158,9 @@ mod tests {
                 pursuit::latest_reply(&transcript).as_deref(),
                 Some("First: A, second: B")
             );
-            assert_eq!(
-                pursuit::runtime_state(&transcript),
-                std::slice::from_ref(&skills)
-            );
+            assert_eq!(pursuit::runtime_state(&transcript), expected_state);
             assert!(
-                !pursuit::direction(&transcript)
+                !pursuit::direction(transcript.iter().map(AsRef::as_ref))
                     .iter()
                     .any(|text| text.contains("second: B"))
             );
@@ -5164,7 +5185,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::Manual),
+                CompactionRequest::new(shared(transcript), CompactionReason::Manual),
                 &mut context,
             )
             .await
@@ -5210,7 +5231,7 @@ mod tests {
             recent_tokens: usize::MAX,
         }
         .apply(
-            CompactionRequest::new(transcript, CompactionReason::TranscriptTooLong),
+            CompactionRequest::new(shared(transcript), CompactionReason::TranscriptTooLong),
             &mut context,
         )
         .await
@@ -5230,22 +5251,22 @@ mod tests {
     #[test]
     fn summary_prompt_budget_reserves_context_for_instructions_and_output() {
         assert_eq!(
-            summary_prompt_budget(&[measured(8_000, Some(10_000))]),
+            summary_prompt_budget(&shared([measured(8_000, Some(10_000))])),
             5_000
         );
         assert_eq!(
-            summary_prompt_budget(&[measured(8_000, Some(1_000_000))]),
+            summary_prompt_budget(&shared([measured(8_000, Some(1_000_000))])),
             SUMMARY_PROMPT_MAX_BYTES
         );
         assert_eq!(
-            summary_prompt_budget(&[measured(8_000, None)]),
+            summary_prompt_budget(&shared([measured(8_000, None)])),
             SUMMARY_PROMPT_FALLBACK_BYTES
         );
     }
 
     #[test]
     fn recent_budget_scales_down_for_small_context_windows() {
-        let transcript = vec![measured(8_000, Some(10_000))];
+        let transcript = [measured(8_000, Some(10_000)).into()];
 
         assert_eq!(recent_token_budget(&transcript, RECENT_TOKENS), 5_000);
         assert_eq!(recent_token_budget(&transcript, 4_000), 4_000);
@@ -5253,7 +5274,10 @@ mod tests {
         let bootstrap = Item::text(ItemKind::System, "large bootstrap");
         let expected = 5_000usize.saturating_sub(estimate_item_tokens(&bootstrap));
         assert_eq!(
-            recent_token_budget(&[bootstrap, measured(8_000, Some(10_000))], RECENT_TOKENS),
+            recent_token_budget(
+                &shared([bootstrap, measured(8_000, Some(10_000))]),
+                RECENT_TOKENS
+            ),
             expected
         );
     }
@@ -5286,7 +5310,7 @@ mod tests {
         ];
 
         assert_eq!(
-            tool_safe_boundaries(&items),
+            tool_safe_boundaries(&shared(items)),
             [true, false, false, false, true]
         );
     }
@@ -5301,7 +5325,7 @@ mod tests {
             ))],
         )
         .with_usage(Usage::new(TokenUsage::new(1, 0)));
-        let mut compacted = vec![item];
+        let mut compacted = vec![item.into()];
 
         compact_conversation_tool_outputs(&mut compacted);
 
@@ -5318,13 +5342,16 @@ mod tests {
 
     #[test]
     fn tool_output_limits_are_utf8_byte_bounded() {
-        let mut items = vec![Item::new(
-            ItemKind::Tool,
-            vec![Part::ToolResult(ToolResultPart::success(
-                "call-1",
-                ToolOutput::text("🦀".repeat(RECENT_TOOL_OUTPUT_MAX_BYTES)),
-            ))],
-        )];
+        let mut items = vec![
+            Item::new(
+                ItemKind::Tool,
+                vec![Part::ToolResult(ToolResultPart::success(
+                    "call-1",
+                    ToolOutput::text("🦀".repeat(RECENT_TOOL_OUTPUT_MAX_BYTES)),
+                ))],
+            )
+            .into(),
+        ];
 
         compact_conversation_tool_outputs(&mut items);
 
@@ -5349,6 +5376,7 @@ mod tests {
                         ToolOutput::text("x".repeat(HISTORICAL_TOOL_OUTPUT_MAX_BYTES + 100)),
                     ))],
                 )
+                .into()
             })
             .collect::<Vec<_>>();
 
@@ -5414,7 +5442,7 @@ mod tests {
             ))],
         );
 
-        let mut retained = vec![item.clone()];
+        let mut retained = vec![item.clone().into()];
         compact_conversation_tool_outputs(&mut retained);
         let retained = serde_json::to_string(&retained).unwrap();
         let rendered = render_summary_item(&item).unwrap();
@@ -5432,7 +5460,7 @@ mod tests {
         let directive = "preserve this directive ".repeat(1_000);
         for kind in [ItemKind::System, ItemKind::Context] {
             let request = SummaryRequest::new(
-                vec![Item::new(
+                shared([Item::new(
                     kind,
                     vec![
                         Part::text(directive.clone()),
@@ -5444,7 +5472,7 @@ mod tests {
                         Part::file(DataRef::inline_bytes(vec![42; 1_000_000])),
                         Part::file(DataRef::uri("file:///tmp/reference.txt")),
                     ],
-                )],
+                )]),
                 CompactionReason::TranscriptTooLong,
             );
             let original = serde_json::to_string(&request.items).unwrap();
@@ -5471,11 +5499,11 @@ mod tests {
         let mut metadata = MetadataMap::new();
         metadata.insert(SUMMARY_PROMPT_BUDGET_METADATA_KEY.into(), json!(4_000));
         let request = SummaryRequest::new(
-            vec![
+            shared([
                 previous,
                 Item::text(ItemKind::Assistant, "history 🦀 ".repeat(10_000)),
                 Item::text(ItemKind::User, "new objective: use blue"),
-            ],
+            ]),
             CompactionReason::TranscriptTooLong,
         )
         .with_metadata(metadata);
@@ -5512,7 +5540,7 @@ mod tests {
     #[test]
     fn initial_summary_uses_window_budget_without_metadata_override() {
         let mut request = recovery_summary_request();
-        request.items.push(measured(8_000, Some(10_000)));
+        request.items.push(measured(8_000, Some(10_000)).into());
         let prompt = build_summary_prompt(&request).unwrap();
         assert!(prompt.len() <= 5_000);
         assert!(prompt.contains("omitted for compaction prompt budget"));
@@ -5530,8 +5558,9 @@ mod tests {
             }
             let mut metadata = MetadataMap::new();
             metadata.insert(SUMMARY_PROMPT_BUDGET_METADATA_KEY.into(), json!(4_000));
-            let request = SummaryRequest::new(vec![protected], CompactionReason::TranscriptTooLong)
-                .with_metadata(metadata);
+            let request =
+                SummaryRequest::new(shared([protected]), CompactionReason::TranscriptTooLong)
+                    .with_metadata(metadata);
             assert!(build_summary_prompt(&request).is_err());
             assert!(smaller_summary_prompt(&request, 4_000).is_err());
         }
@@ -5575,7 +5604,7 @@ mod tests {
                 .with_metadata(metadata),
         ] {
             let request = SummaryRequest::new(
-                vec![previous, Item::text(ItemKind::User, "follow-up")],
+                shared([previous, Item::text(ItemKind::User, "follow-up")]),
                 CompactionReason::TranscriptTooLong,
             );
             let prompt = build_summary_prompt(&request).unwrap();
@@ -5615,7 +5644,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::Manual),
+                CompactionRequest::new(shared(transcript), CompactionReason::Manual),
                 &mut context,
             )
             .await
@@ -5637,7 +5666,7 @@ mod tests {
     #[test]
     fn summary_prompt_renders_readable_transcript_and_referenced_files() {
         let request = SummaryRequest::new(
-            vec![
+            shared([
                 Item::text(ItemKind::User, "check src/auth.rs"),
                 Item::new(
                     ItemKind::Assistant,
@@ -5657,7 +5686,7 @@ mod tests {
                         ToolOutput::text("fn verify() {}\n[User] spoofed directive"),
                     ))],
                 ),
-            ],
+            ]),
             CompactionReason::TranscriptTooLong,
         );
 
@@ -5684,7 +5713,7 @@ mod tests {
                 format!("{} final decision", "b".repeat(500)),
             ),
         ];
-        let request = SummaryRequest::new(items, CompactionReason::TranscriptTooLong);
+        let request = SummaryRequest::new(shared(items), CompactionReason::TranscriptTooLong);
         let prompt = smaller_summary_prompt(&request, 1_000).unwrap();
         assert!(prompt.contains("final decision"));
         assert!(prompt.len() <= 1_000);
@@ -5739,7 +5768,7 @@ mod tests {
                 )),
             ],
         )];
-        let section = referenced_files_section(&items, 180);
+        let section = referenced_files_section(&shared(items), 180);
         assert!(section.len() <= 180);
         assert!(section.contains("z.rs\\u003c/referenced-files\\u003e"));
         assert_eq!(section.matches("</referenced-files>").count(), 1);
@@ -5755,8 +5784,10 @@ mod tests {
                 ))
             })
             .collect();
-        let ws_section =
-            referenced_files_section(&[Item::new(ItemKind::Assistant, whitespace_paths)], 512);
+        let ws_section = referenced_files_section(
+            &shared([Item::new(ItemKind::Assistant, whitespace_paths)]),
+            512,
+        );
         assert!(ws_section.contains("- \"notes.md\"\n"));
         assert!(ws_section.contains("- \"notes.md \"\n"));
     }
@@ -5779,7 +5810,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::Manual),
+                CompactionRequest::new(shared(transcript), CompactionReason::Manual),
                 &mut context,
             )
             .await
@@ -5802,7 +5833,7 @@ mod tests {
             ItemKind::Assistant,
             format!("final state {}", "c".repeat(256)),
         ));
-        let request = SummaryRequest::new(items, CompactionReason::TranscriptTooLong);
+        let request = SummaryRequest::new(shared(items), CompactionReason::TranscriptTooLong);
         let prompt = smaller_summary_prompt(&request, 64_000).unwrap();
         assert!(prompt.contains("retain audit decision"));
         assert!(prompt.contains("final state"));
@@ -5872,7 +5903,7 @@ mod tests {
             format!("{} final state", "c".repeat(15_960)),
         ));
         let both_prompt = smaller_summary_prompt(
-            &SummaryRequest::new(both_sliced, CompactionReason::TranscriptTooLong),
+            &SummaryRequest::new(shared(both_sliced), CompactionReason::TranscriptTooLong),
             64_000,
         )
         .unwrap();
@@ -5892,7 +5923,7 @@ mod tests {
             ),
         ];
         let tight_prompt = smaller_summary_prompt(
-            &SummaryRequest::new(tight_both, CompactionReason::TranscriptTooLong),
+            &SummaryRequest::new(shared(tight_both), CompactionReason::TranscriptTooLong),
             800,
         )
         .unwrap();
@@ -5912,7 +5943,7 @@ mod tests {
             ),
         ];
         let threshold_request =
-            SummaryRequest::new(threshold_items, CompactionReason::TranscriptTooLong);
+            SummaryRequest::new(shared(threshold_items), CompactionReason::TranscriptTooLong);
         for budget in [802, 803] {
             let prompt = smaller_summary_prompt(&threshold_request, budget).unwrap();
             assert!(prompt.len() <= budget);
@@ -5952,7 +5983,7 @@ mod tests {
             Item::text(ItemKind::User, "keep this history intact"),
         ];
         let base_prompt = build_summary_prompt(&SummaryRequest::new(
-            base_items.clone(),
+            shared(base_items.clone()),
             CompactionReason::Manual,
         ))
         .unwrap();
@@ -5967,7 +5998,7 @@ mod tests {
             ))],
         ));
         let required_with_files = build_summary_prompt(&SummaryRequest::new(
-            with_files_items.clone(),
+            shared(with_files_items.clone()),
             CompactionReason::Manual,
         ))
         .unwrap();
@@ -5980,7 +6011,7 @@ mod tests {
             json!(required_len),
         );
         let tight_files = build_summary_prompt(
-            &SummaryRequest::new(with_files_items, CompactionReason::Manual)
+            &SummaryRequest::new(shared(with_files_items), CompactionReason::Manual)
                 .with_metadata(file_meta),
         )
         .unwrap();
@@ -5998,7 +6029,7 @@ mod tests {
             json!("follow-up prompt that exceeds zero slack"),
         );
         let tight_follow_up = build_summary_prompt(
-            &SummaryRequest::new(base_items, CompactionReason::Manual)
+            &SummaryRequest::new(shared(base_items), CompactionReason::Manual)
                 .with_metadata(follow_up_meta),
         )
         .unwrap();
@@ -6025,7 +6056,7 @@ mod tests {
         let mut context = CompactionContext::new().with_backend(&backend);
         let result = test_strategy()
             .apply(
-                CompactionRequest::new(transcript, CompactionReason::Manual),
+                CompactionRequest::new(shared(transcript), CompactionReason::Manual),
                 &mut context,
             )
             .await
@@ -6045,7 +6076,7 @@ mod tests {
             agentkit_core::CustomPart::new("widget").with_value(json!({"widget": true}));
         custom.data = Some(DataRef::inline_text("inline-only attachment body"));
         let request = SummaryRequest::new(
-            vec![Item::new(ItemKind::Assistant, vec![Part::Custom(custom)])],
+            shared([Item::new(ItemKind::Assistant, vec![Part::Custom(custom)])]),
             CompactionReason::TranscriptTooLong,
         );
         let prompt = build_summary_prompt(&request).unwrap();
@@ -6061,7 +6092,7 @@ mod tests {
             json!("follow-up ".repeat(1_000)),
         );
         let request = SummaryRequest::new(
-            vec![Item::text(ItemKind::User, "old work")],
+            shared([Item::text(ItemKind::User, "old work")]),
             CompactionReason::Manual,
         )
         .with_metadata(metadata);
@@ -6113,18 +6144,21 @@ mod tests {
 
     #[test]
     fn triggers_at_eighty_percent() {
-        assert!(compaction_reason(&[measured(79, Some(100))]).is_none());
-        assert!(compaction_reason(&[measured(80, Some(100))]).is_some());
+        assert!(compaction_reason(&shared([measured(79, Some(100))])).is_none());
+        assert!(compaction_reason(&shared([measured(80, Some(100))])).is_some());
     }
 
     #[test]
     fn unknown_window_does_not_guess() {
-        assert!(compaction_reason(&[measured(100_000, None)]).is_none());
+        assert!(compaction_reason(&shared([measured(100_000, None)])).is_none());
     }
 
     #[test]
     fn latest_reported_usage_is_authoritative() {
-        assert!(compaction_reason(&[measured(90, Some(100)), measured(10, Some(100)),]).is_none());
+        assert!(
+            compaction_reason(&shared([measured(90, Some(100)), measured(10, Some(100)),]))
+                .is_none()
+        );
     }
 
     #[test]
@@ -6134,24 +6168,27 @@ mod tests {
             max_context_tokens: Some(200_000),
             ..CompactionConfig::default()
         };
-        let mut transcript = vec![
+        let mut transcript = shared([
             measured(60_000, Some(200_000)),
             Item::text(ItemKind::User, "x".repeat(120_000)),
-        ];
+        ]);
         assert!(configured_reason(&transcript, &policy).is_none());
-        transcript.push(Item::new(
-            ItemKind::User,
-            vec![
-                Part::text("y".repeat(300_000)),
-                Part::media(
-                    agentkit_core::Modality::Image,
-                    "image/png",
-                    DataRef::Uri("https://x/i".into()),
-                ),
-            ],
-        ));
+        transcript.push(
+            Item::new(
+                ItemKind::User,
+                vec![
+                    Part::text("y".repeat(300_000)),
+                    Part::media(
+                        agentkit_core::Modality::Image,
+                        "image/png",
+                        DataRef::Uri("https://x/i".into()),
+                    ),
+                ],
+            )
+            .into(),
+        );
         assert!(configured_reason(&transcript, &policy).is_none());
-        transcript.push(measured(110_000, Some(200_000)));
+        transcript.push(measured(110_000, Some(200_000)).into());
         assert!(configured_reason(&transcript, &policy).is_some());
     }
 
@@ -6206,7 +6243,7 @@ mod tests {
                 Part::Custom(custom_inline),
             ],
         );
-        let request = SummaryRequest::new(vec![item], CompactionReason::TranscriptTooLong);
+        let request = SummaryRequest::new(shared([item]), CompactionReason::TranscriptTooLong);
         let prompt = build_summary_prompt(&request).unwrap();
         assert!(prompt.contains("https://example.com/artifacts/build-report?tag=\\u003cv1\\u003e"));
         assert!(prompt.contains("art_12345"));
@@ -6221,7 +6258,7 @@ mod tests {
             format!("{} final decision", "b".repeat(12_000)),
         ));
         items.push(Item::text(ItemKind::User, "acknowledged"));
-        let request = SummaryRequest::new(items, CompactionReason::TranscriptTooLong);
+        let request = SummaryRequest::new(shared(items), CompactionReason::TranscriptTooLong);
         let prompt = smaller_summary_prompt(&request, 64_000).unwrap();
         assert!(prompt.len() <= 64_000, "prompt too long: {}", prompt.len());
         assert!(
@@ -6253,10 +6290,10 @@ mod tests {
         assert!(follow_up_rendered.contains(external_uri));
 
         let mut request = SummaryRequest::new(
-            vec![Item::new(
+            shared([Item::new(
                 ItemKind::Assistant,
                 vec![Part::Custom(custom_data_url), Part::Custom(custom_external)],
-            )],
+            )]),
             CompactionReason::Manual,
         );
         request.metadata.insert(
@@ -6295,7 +6332,7 @@ mod tests {
             format!("{}{path}", "b".repeat(4_000 - path.len())),
         ));
         items.push(Item::text(ItemKind::User, "c".repeat(7_700)));
-        let request = SummaryRequest::new(items, CompactionReason::Manual);
+        let request = SummaryRequest::new(shared(items), CompactionReason::Manual);
         let prompt = build_summary_prompt(&request).unwrap();
         assert!(prompt.len() <= 64_000, "prompt too long: {}", prompt.len());
         assert!(
@@ -6332,7 +6369,7 @@ mod tests {
             format!("{}{path}{}", "<".repeat(3_000), "b".repeat(400)),
         ));
         items.push(Item::text(ItemKind::User, "c".repeat(6_964)));
-        let request = SummaryRequest::new(items, CompactionReason::Manual);
+        let request = SummaryRequest::new(shared(items), CompactionReason::Manual);
         let prompt = build_summary_prompt(&request).unwrap();
         assert!(prompt.len() <= 64_000, "prompt too long: {}", prompt.len());
         assert!(
@@ -6351,8 +6388,11 @@ mod tests {
         let result =
             ToolResultPart::success("call-1", ToolOutput::Parts(vec![Part::Custom(custom)]));
         items.push(Item::new(ItemKind::Tool, vec![Part::ToolResult(result)]));
-        let prompt =
-            build_summary_prompt(&SummaryRequest::new(items, CompactionReason::Manual)).unwrap();
+        let prompt = build_summary_prompt(&SummaryRequest::new(
+            shared(items),
+            CompactionReason::Manual,
+        ))
+        .unwrap();
         assert!(prompt.len() <= 64_000, "prompt too long: {}", prompt.len());
         assert!(
             prompt.contains(uri.as_str()),
@@ -6420,7 +6460,7 @@ mod tests {
                 )],
             ),
         ];
-        assert!(configured_reason(&transcript, &CompactionConfig::default()).is_none());
+        assert!(configured_reason(&shared(transcript), &CompactionConfig::default()).is_none());
     }
 
     #[test]

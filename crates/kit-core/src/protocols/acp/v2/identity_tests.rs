@@ -18,7 +18,7 @@ async fn confirmed_tool_call_still_precedes_finished() {
                 session_id: SessionId::new("tools"),
                 turn_id: agentkit_core::TurnId::new("turn"),
                 transcript: vec![],
-                available_tools: vec![],
+                available_tools: Default::default(),
                 cache: None,
                 metadata: MetadataMap::new(),
             },
@@ -37,20 +37,18 @@ async fn confirmed_tool_call_still_precedes_finished() {
 struct Model(bool, bool);
 struct Session(bool, bool);
 struct Turn(VecDeque<ModelTurnEvent>, bool);
-#[async_trait]
 impl ModelAdapter for Model {
     type Session = Session;
     async fn start_session(&self, _: SessionConfig) -> Result<Session, LoopError> {
         Ok(Session(self.0, self.1))
     }
 }
-#[async_trait]
 impl ModelSession for Session {
     type Turn = Turn;
     async fn begin_turn(
         &mut self,
         _: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         let mut events = VecDeque::new();
         let mut parts = Vec::new();
@@ -89,7 +87,7 @@ impl ModelSession for Session {
                     chunk: text.into(),
                 }));
                 events.push_back(ModelTurnEvent::Delta(Delta::CommitPart {
-                    part: part.clone(),
+                    part: Box::new(part.clone()),
                 }));
                 parts.push(part);
             }
@@ -101,28 +99,27 @@ impl ModelSession for Session {
             .metadata
             .insert("provider.continuation".into(), json!("opaque-token"));
         parts.splice(0..2, [Part::Reasoning(aggregated)]);
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::Finished(Box::new(ModelTurnResult {
             finish_reason: FinishReason::Completed,
             output_items: parts
                 .into_iter()
-                .map(|part| Item::new(ItemKind::Assistant, vec![part]))
+                .map(|part| Item::new(ItemKind::Assistant, vec![part]).into())
                 .collect(),
             usage: None,
             metadata: MetadataMap::new(),
             model: None,
             response_id: None,
-        }));
+        })));
         if self.1 {
             events.pop_back();
         }
         Ok(Turn(events, self.1))
     }
 }
-#[async_trait]
 impl ModelTurn for Turn {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         match self.0.pop_front() {
             None if self.1 => Err(LoopError::Cancelled),

@@ -1000,7 +1000,6 @@ impl OpenAiSubscriptionAdapter {
     }
 }
 
-#[async_trait]
 impl ModelAdapter for OpenAiSubscriptionAdapter {
     type Session = OpenAiSubscriptionSession;
 
@@ -1033,6 +1032,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
                 context_window: ContextWindowDiscovery::start_proxy(self.clone(), proxy.clone()),
                 authentication_binding,
                 image_cache: ImageNormalizationCache::default(),
+                system_prompt_cache: super::adapter::SystemPromptProjectionCache::default(),
             });
         }
         let credentials = load_credentials(
@@ -1070,6 +1070,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
             context_window: ContextWindowDiscovery::start(self.clone(), credentials, binding),
             authentication_binding,
             image_cache: ImageNormalizationCache::default(),
+            system_prompt_cache: super::adapter::SystemPromptProjectionCache::default(),
         })
     }
 
@@ -1247,13 +1248,129 @@ enum CachedNormalizedImage {
     Jpeg(Arc<[u8]>),
 }
 
+enum CachedNormalizedItem {
+    /// Validation/normalization left the item untouched; reuse the caller's
+    /// canonical `Arc<Item>` directly without retaining a strong copy.
+    Unchanged,
+    /// Normalized projection retained within `MAX_IMAGE_CACHE_BYTES`.
+    Projected {
+        item: Arc<agentkit_core::Item>,
+        bytes: usize,
+    },
+}
+
+impl CachedNormalizedItem {
+    fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Unchanged => 0,
+            Self::Projected { bytes, .. } => *bytes,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ImageNormalizationCache {
     entries: Vec<(ImageCacheKey, CachedNormalizedImage)>,
     total_bytes: usize,
+    items: Vec<(std::sync::Weak<agentkit_core::Item>, CachedNormalizedItem)>,
+    items_bytes: usize,
 }
 
 impl ImageNormalizationCache {
+    fn prune_dead_items(&mut self) {
+        let mut retained_bytes = 0usize;
+        self.items.retain(|(weak, entry)| {
+            if weak.strong_count() > 0 {
+                retained_bytes = retained_bytes.saturating_add(entry.retained_bytes());
+                true
+            } else {
+                false
+            }
+        });
+        self.items_bytes = retained_bytes;
+    }
+
+    fn has_item(&mut self, item: &Arc<agentkit_core::Item>) -> bool {
+        self.prune_dead_items();
+        self.items
+            .iter()
+            .any(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(item)))
+    }
+
+    fn get_item(&mut self, item: &Arc<agentkit_core::Item>) -> Option<Arc<agentkit_core::Item>> {
+        self.prune_dead_items();
+        let index = self
+            .items
+            .iter()
+            .position(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(item)))?;
+        let entry = self.items.remove(index);
+        let value = match &entry.1 {
+            CachedNormalizedItem::Unchanged => Arc::clone(item),
+            CachedNormalizedItem::Projected {
+                item: projected, ..
+            } => Arc::clone(projected),
+        };
+        self.items.push(entry);
+        Some(value)
+    }
+
+    fn evict_oldest_item(&mut self) -> bool {
+        if self.items.is_empty() {
+            return false;
+        }
+        let (_, evicted) = self.items.remove(0);
+        self.items_bytes = self.items_bytes.saturating_sub(evicted.retained_bytes());
+        true
+    }
+
+    fn evict_oldest_entry(&mut self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        let (_, evicted) = self.entries.remove(0);
+        if let CachedNormalizedImage::Jpeg(bytes) = evicted {
+            self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+        }
+        true
+    }
+
+    fn insert_item(
+        &mut self,
+        source: std::sync::Weak<agentkit_core::Item>,
+        value: CachedNormalizedItem,
+    ) {
+        self.prune_dead_items();
+        let entry_bytes = value.retained_bytes();
+        if entry_bytes > MAX_IMAGE_CACHE_BYTES {
+            return;
+        }
+        if let Some(existing) = self
+            .items
+            .iter()
+            .position(|(weak, _)| std::ptr::eq(weak.as_ptr(), source.as_ptr()))
+        {
+            let (_, removed) = self.items.remove(existing);
+            self.items_bytes = self.items_bytes.saturating_sub(removed.retained_bytes());
+        }
+        while self.items.len() >= MAX_IMAGE_CACHE_ENTRIES {
+            if !self.evict_oldest_item() {
+                break;
+            }
+        }
+        while self
+            .total_bytes
+            .saturating_add(self.items_bytes)
+            .saturating_add(entry_bytes)
+            > MAX_IMAGE_CACHE_BYTES
+        {
+            if !self.evict_oldest_item() && !self.evict_oldest_entry() {
+                break;
+            }
+        }
+        self.items_bytes = self.items_bytes.saturating_add(entry_bytes);
+        self.items.push((source, value));
+    }
+
     fn get(&mut self, key: &ImageCacheKey) -> Option<CachedNormalizedImage> {
         let index = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(index);
@@ -1263,6 +1380,7 @@ impl ImageNormalizationCache {
     }
 
     fn insert(&mut self, key: ImageCacheKey, value: CachedNormalizedImage) {
+        self.prune_dead_items();
         let entry_bytes = match &value {
             CachedNormalizedImage::Unchanged => 0,
             CachedNormalizedImage::Jpeg(bytes) => bytes.len(),
@@ -1276,20 +1394,136 @@ impl ImageNormalizationCache {
                 self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
             }
         }
-        while self.entries.len() >= MAX_IMAGE_CACHE_ENTRIES
-            || self.total_bytes.saturating_add(entry_bytes) > MAX_IMAGE_CACHE_BYTES
-        {
-            if self.entries.is_empty() {
+        while self.entries.len() >= MAX_IMAGE_CACHE_ENTRIES {
+            if !self.evict_oldest_entry() {
                 break;
             }
-            let (_, evicted) = self.entries.remove(0);
-            if let CachedNormalizedImage::Jpeg(bytes) = evicted {
-                self.total_bytes = self.total_bytes.saturating_sub(bytes.len());
+        }
+        while self
+            .total_bytes
+            .saturating_add(self.items_bytes)
+            .saturating_add(entry_bytes)
+            > MAX_IMAGE_CACHE_BYTES
+        {
+            if !self.evict_oldest_entry() && !self.evict_oldest_item() {
+                break;
             }
         }
         self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
         self.entries.push((key, value));
     }
+}
+
+fn estimated_json_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => 16,
+        Value::String(text) => text.len().saturating_add(24),
+        Value::Array(items) => items.iter().fold(24usize, |acc, item| {
+            acc.saturating_add(estimated_json_bytes(item))
+        }),
+        Value::Object(map) => map.iter().fold(32usize, |acc, (k, v)| {
+            acc.saturating_add(k.len())
+                .saturating_add(estimated_json_bytes(v))
+                .saturating_add(24)
+        }),
+    }
+}
+
+fn estimated_metadata_bytes(metadata: &agentkit_core::MetadataMap) -> usize {
+    metadata.iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.len())
+            .saturating_add(estimated_json_bytes(v))
+            .saturating_add(24)
+    })
+}
+
+fn estimated_data_ref_bytes(data: &DataRef) -> usize {
+    match data {
+        DataRef::InlineBytes(bytes) => bytes.len().saturating_add(24),
+        DataRef::InlineText(text) | DataRef::Uri(text) => text.len().saturating_add(24),
+        DataRef::Handle(handle) => handle.0.len().saturating_add(32),
+    }
+}
+
+fn estimated_part_bytes(part: &Part, depth: usize) -> usize {
+    if depth > MAX_TOOL_RESULT_DEPTH {
+        return 64;
+    }
+    match part {
+        Part::Text(text) => text
+            .text
+            .len()
+            .saturating_add(estimated_metadata_bytes(&text.metadata))
+            .saturating_add(48),
+        Part::Media(media) => media
+            .mime_type
+            .len()
+            .saturating_add(estimated_data_ref_bytes(&media.data))
+            .saturating_add(estimated_metadata_bytes(&media.metadata))
+            .saturating_add(64),
+        Part::File(file) => file
+            .name
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(file.mime_type.as_ref().map_or(0, String::len))
+            .saturating_add(estimated_data_ref_bytes(&file.data))
+            .saturating_add(estimated_metadata_bytes(&file.metadata))
+            .saturating_add(64),
+        Part::Structured(structured) => estimated_json_bytes(&structured.value)
+            .saturating_add(estimated_metadata_bytes(&structured.metadata))
+            .saturating_add(48),
+        Part::Reasoning(reasoning) => reasoning
+            .summary
+            .as_ref()
+            .map_or(0, String::len)
+            .saturating_add(reasoning.data.as_ref().map_or(0, estimated_data_ref_bytes))
+            .saturating_add(estimated_metadata_bytes(&reasoning.metadata))
+            .saturating_add(64),
+        Part::ToolCall(call) => call
+            .id
+            .len()
+            .saturating_add(call.name.len())
+            .saturating_add(estimated_json_bytes(&call.input))
+            .saturating_add(estimated_metadata_bytes(&call.metadata))
+            .saturating_add(64),
+        Part::ToolResult(result) => {
+            let output_bytes = match &result.output {
+                ToolOutput::Text(text) => text.len().saturating_add(24),
+                ToolOutput::Structured(value) => estimated_json_bytes(value),
+                ToolOutput::Parts(parts) => parts.iter().fold(24usize, |acc, nested| {
+                    acc.saturating_add(estimated_part_bytes(nested, depth + 1))
+                }),
+                ToolOutput::Files(files) => files.iter().fold(24usize, |acc, file| {
+                    acc.saturating_add(file.name.as_ref().map_or(0, String::len))
+                        .saturating_add(file.mime_type.as_ref().map_or(0, String::len))
+                        .saturating_add(estimated_data_ref_bytes(&file.data))
+                        .saturating_add(estimated_metadata_bytes(&file.metadata))
+                        .saturating_add(64)
+                }),
+            };
+            result
+                .call_id
+                .len()
+                .saturating_add(output_bytes)
+                .saturating_add(estimated_metadata_bytes(&result.metadata))
+                .saturating_add(64)
+        }
+        Part::Custom(custom) => custom
+            .kind
+            .len()
+            .saturating_add(custom.value.as_ref().map_or(0, estimated_json_bytes))
+            .saturating_add(estimated_metadata_bytes(&custom.metadata))
+            .saturating_add(64),
+    }
+}
+
+fn estimated_item_bytes(item: &agentkit_core::Item) -> usize {
+    let parts_bytes = item.parts.iter().fold(0usize, |acc, part| {
+        acc.saturating_add(estimated_part_bytes(part, 0))
+    });
+    256usize
+        .saturating_add(parts_bytes)
+        .saturating_add(estimated_metadata_bytes(&item.metadata))
 }
 
 mod recovery;
@@ -1301,15 +1535,21 @@ pub struct OpenAiSubscriptionSession {
     context_window: Arc<ContextWindowDiscovery>,
     authentication_binding: String,
     image_cache: ImageNormalizationCache,
+    system_prompt_cache: super::adapter::SystemPromptProjectionCache,
 }
 
 impl OpenAiSubscriptionSession {
     pub(super) fn authentication_binding(&self) -> &str {
         &self.authentication_binding
     }
+
+    pub(super) fn system_prompt_cache_mut(
+        &mut self,
+    ) -> &mut super::adapter::SystemPromptProjectionCache {
+        &mut self.system_prompt_cache
+    }
 }
 
-#[async_trait]
 impl ModelSession for OpenAiSubscriptionSession {
     type Turn = OpenAiSubscriptionTurn;
 
@@ -1322,7 +1562,7 @@ impl ModelSession for OpenAiSubscriptionSession {
     async fn begin_turn(
         &mut self,
         mut request: TurnRequest,
-        cancellation: Option<agentkit_core::TurnCancellation>,
+        cancellation: Option<&agentkit_core::TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         if let Some(pending) = &self.pending_hint
             && let Some(discovered) = self.context_window.value.get()
@@ -1345,8 +1585,33 @@ impl ModelSession for OpenAiSubscriptionSession {
             supports_tool_output_images(model),
         )?;
         migrate_legacy_continuations(&mut request, &self.authentication_binding)?;
-        let request = if transcript_needs_image_normalization(&request.transcript) {
-            let normalization_cancellation = cancellation.clone();
+        check_image_cancellation(cancellation)?;
+        let has_images = request
+            .transcript
+            .iter()
+            .any(|item| item_needs_image_normalization(item));
+        let all_images_cached = has_images
+            && request
+                .transcript
+                .iter()
+                .filter(|item| item_needs_image_normalization(item))
+                .all(|item| self.image_cache.has_item(item));
+        let request = if !has_images {
+            request
+        } else if all_images_cached {
+            for item in &mut request.transcript {
+                if item_needs_image_normalization(item)
+                    && let Some(cached) = self.image_cache.get_item(item)
+                {
+                    *item = cached;
+                }
+            }
+            request
+        } else {
+            // Leave canonical `Arc<Item>` pointers in place for mixed hit/miss
+            // requests so the worker hits previously cached items by canonical
+            // pointer and only normalizes new uncached items.
+            let normalization_cancellation = cancellation.cloned();
             let mut image_cache = std::mem::take(&mut self.image_cache);
             let (returned_cache, normalized) = tokio::task::spawn_blocking(move || {
                 let result = normalize_openai_images_cached(
@@ -1364,9 +1629,6 @@ impl ModelSession for OpenAiSubscriptionSession {
             })?;
             self.image_cache = returned_cache;
             normalized?
-        } else {
-            check_image_cancellation(cancellation.as_ref())?;
-            request
         };
         self.inner
             .begin(request, cancellation)
@@ -1391,7 +1653,7 @@ fn supports_tool_output_images(model: &str) -> bool {
     model == "gpt-5.4"
 }
 
-fn transcript_needs_image_normalization(transcript: &[agentkit_core::Item]) -> bool {
+fn item_needs_image_normalization(item: &agentkit_core::Item) -> bool {
     fn parts_need_normalization(parts: &[Part], depth: usize) -> bool {
         if depth > MAX_TOOL_RESULT_DEPTH {
             return true;
@@ -1405,12 +1667,10 @@ fn transcript_needs_image_normalization(transcript: &[agentkit_core::Item]) -> b
             _ => false,
         })
     }
-    transcript.iter().any(|item| {
-        matches!(
-            item.kind,
-            ItemKind::User | ItemKind::Context | ItemKind::Tool
-        ) && parts_need_normalization(&item.parts, 0)
-    })
+    matches!(
+        item.kind,
+        ItemKind::User | ItemKind::Context | ItemKind::Tool
+    ) && parts_need_normalization(&item.parts, 0)
 }
 
 #[cfg(test)]
@@ -1432,30 +1692,55 @@ fn normalize_openai_images_cached(
 ) -> Result<TurnRequest, LoopError> {
     for item in &mut request.transcript {
         check_image_cancellation(cancellation)?;
-        if matches!(
-            item.kind,
-            ItemKind::User | ItemKind::Context | ItemKind::Tool
-        ) {
-            let result = normalize_openai_parts(&mut item.parts, cancellation, cache, 0);
-            if item.metadata.get("kit.projected_tool_images") == Some(&Value::Bool(true)) {
-                result.map_err(tool_image_normalization_error)?;
+        if item_needs_image_normalization(item) {
+            if let Some(cached) = cache.get_item(item) {
+                *item = cached;
+                continue;
+            }
+            let source_weak = Arc::downgrade(item);
+            let mut replacements = std::collections::VecDeque::new();
+            let result = collect_openai_part_replacements(
+                &item.parts,
+                cancellation,
+                cache,
+                0,
+                &mut replacements,
+            );
+            let changed =
+                if item.metadata.get("kit.projected_tool_images") == Some(&Value::Bool(true)) {
+                    result.map_err(tool_image_normalization_error)?
+                } else {
+                    result?
+                };
+            if changed {
+                apply_openai_part_replacements(&mut Arc::make_mut(item).parts, &mut replacements);
+                let bytes = estimated_item_bytes(item);
+                cache.insert_item(
+                    source_weak,
+                    CachedNormalizedItem::Projected {
+                        item: Arc::clone(item),
+                        bytes,
+                    },
+                );
             } else {
-                result?;
+                cache.insert_item(source_weak, CachedNormalizedItem::Unchanged);
             }
         }
     }
     Ok(request)
 }
 
-fn normalize_openai_parts(
-    parts: &mut [Part],
+fn collect_openai_part_replacements(
+    parts: &[Part],
     cancellation: Option<&agentkit_core::TurnCancellation>,
     cache: &mut ImageNormalizationCache,
     depth: usize,
-) -> Result<(), LoopError> {
+    replacements: &mut std::collections::VecDeque<Option<Arc<[u8]>>>,
+) -> Result<bool, LoopError> {
     if depth > MAX_TOOL_RESULT_DEPTH {
         return Err(protocol("Responses tool-result media nesting is too deep"));
     }
+    let mut changed = false;
     for part in parts {
         check_image_cancellation(cancellation)?;
         match part {
@@ -1463,6 +1748,7 @@ fn normalize_openai_parts(
                 let exceeds_wire_budget = serialized_image_bytes(&media.data, &media.mime_type)
                     .is_some_and(|bytes| bytes > MAX_FIELD_BYTES);
                 let Some(source) = prepare_inline_image(&media.data, &media.mime_type)? else {
+                    replacements.push_back(None);
                     continue;
                 };
                 let key = ImageCacheKey {
@@ -1472,9 +1758,14 @@ fn normalize_openai_parts(
                     exceeds_wire_budget,
                 };
                 if let Some(cached) = cache.get(&key) {
-                    if let CachedNormalizedImage::Jpeg(bytes) = cached {
-                        media.mime_type = "image/jpeg".into();
-                        media.data = DataRef::InlineBytes(bytes.to_vec());
+                    match cached {
+                        CachedNormalizedImage::Jpeg(bytes) => {
+                            changed = true;
+                            replacements.push_back(Some(bytes));
+                        }
+                        CachedNormalizedImage::Unchanged => {
+                            replacements.push_back(None);
+                        }
                     }
                     continue;
                 }
@@ -1485,26 +1776,69 @@ fn normalize_openai_parts(
                     exceeds_wire_budget,
                     cancellation,
                 )? {
-                    cache.insert(
-                        key,
-                        CachedNormalizedImage::Jpeg(Arc::from(normalized.as_slice())),
-                    );
-                    media.mime_type = "image/jpeg".into();
-                    media.data = DataRef::InlineBytes(normalized);
+                    let shared: Arc<[u8]> = Arc::from(normalized);
+                    cache.insert(key, CachedNormalizedImage::Jpeg(Arc::clone(&shared)));
+                    changed = true;
+                    replacements.push_back(Some(shared));
                 } else {
                     cache.insert(key, CachedNormalizedImage::Unchanged);
+                    replacements.push_back(None);
                 }
             }
             Part::ToolResult(result) => {
-                if let ToolOutput::Parts(parts) = &mut result.output {
-                    normalize_openai_parts(parts, cancellation, cache, depth + 1)
-                        .map_err(tool_image_normalization_error)?;
+                if let ToolOutput::Parts(parts) = &result.output
+                    && collect_openai_part_replacements(
+                        parts,
+                        cancellation,
+                        cache,
+                        depth + 1,
+                        replacements,
+                    )
+                    .map_err(tool_image_normalization_error)?
+                {
+                    changed = true;
                 }
             }
             _ => {}
         }
     }
+    Ok(changed)
+}
+
+#[cfg(test)]
+fn normalize_openai_parts(
+    parts: &mut [Part],
+    cancellation: Option<&agentkit_core::TurnCancellation>,
+    cache: &mut ImageNormalizationCache,
+    depth: usize,
+) -> Result<(), LoopError> {
+    let mut replacements = std::collections::VecDeque::new();
+    if collect_openai_part_replacements(parts, cancellation, cache, depth, &mut replacements)? {
+        apply_openai_part_replacements(parts, &mut replacements);
+    }
     Ok(())
+}
+
+fn apply_openai_part_replacements(
+    parts: &mut [Part],
+    replacements: &mut std::collections::VecDeque<Option<Arc<[u8]>>>,
+) {
+    for part in parts {
+        match part {
+            Part::Media(media) if media.modality == Modality::Image => {
+                if let Some(Some(bytes)) = replacements.pop_front() {
+                    media.mime_type = "image/jpeg".into();
+                    media.data = DataRef::InlineBytes(bytes.to_vec());
+                }
+            }
+            Part::ToolResult(result) => {
+                if let ToolOutput::Parts(parts) = &mut result.output {
+                    apply_openai_part_replacements(parts, replacements);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 fn tool_image_normalization_error(error: LoopError) -> LoopError {
@@ -1736,7 +2070,6 @@ pub struct OpenAiSubscriptionTurn {
     context_window: Arc<ContextWindowDiscovery>,
 }
 
-#[async_trait]
 impl ModelTurn for OpenAiSubscriptionTurn {
     fn on_cancelled(&mut self) {
         self.inner.on_cancelled();
@@ -1744,7 +2077,7 @@ impl ModelTurn for OpenAiSubscriptionTurn {
 
     async fn next_event(
         &mut self,
-        cancellation: Option<agentkit_core::TurnCancellation>,
+        cancellation: Option<&agentkit_core::TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         let mut event = self.inner.next_event(cancellation).await?;
         if let Some(context_window) = self
@@ -1760,6 +2093,25 @@ impl ModelTurn for OpenAiSubscriptionTurn {
             );
         }
         Ok(event)
+    }
+
+    fn drain_ready(&mut self, out: &mut std::collections::VecDeque<ModelTurnEvent>) {
+        let start = out.len();
+        self.inner.drain_ready(out);
+        if let Some(context_window) = self
+            .context_window
+            .value
+            .get()
+            .and_then(|model| model.window)
+        {
+            for event in out.range_mut(start..) {
+                super::adapter::stamp_context_window_event(
+                    event,
+                    context_window,
+                    "openai.subscription.context_window",
+                );
+            }
+        }
     }
 }
 
@@ -1872,7 +2224,17 @@ fn migrate_legacy_continuations(
 ) -> Result<(), LoopError> {
     let session_id = request.session_id.to_string();
     for item in &mut request.transcript {
-        for part in &mut item.parts {
+        if !item.parts.iter().any(|part| match part {
+            Part::ToolCall(call) => call.metadata.contains_key(LEGACY_CONTINUATION_METADATA),
+            Part::Reasoning(reasoning) => reasoning
+                .metadata
+                .contains_key(LEGACY_CONTINUATION_METADATA),
+            Part::Media(media) => media.metadata.contains_key(LEGACY_CONTINUATION_METADATA),
+            _ => false,
+        }) {
+            continue;
+        }
+        for part in &mut Arc::make_mut(item).parts {
             let Some((metadata, expected_kind, encrypted_required)) =
                 continuation_metadata_mut(part)
             else {
@@ -2275,7 +2637,7 @@ mod tests {
         TurnRequest {
             session_id: SessionId::new("image-session"),
             turn_id: TurnId::new("image-turn"),
-            transcript: vec![Item::new(
+            transcript: vec![Arc::new(Item::new(
                 ItemKind::Tool,
                 vec![Part::ToolResult(ToolResultPart::success(
                     "image-call",
@@ -2288,8 +2650,8 @@ mod tests {
                         ),
                     ]),
                 ))],
-            )],
-            available_tools: Vec::new(),
+            ))],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         }
@@ -2327,7 +2689,7 @@ mod tests {
         use agentkit_core::{Item, ToolResultPart};
         let mut request = image_tool_request();
         request.transcript = vec![
-            Item::new(
+            Arc::new(Item::new(
                 ItemKind::User,
                 vec![
                     Part::text("Look at this"),
@@ -2337,14 +2699,14 @@ mod tests {
                         DataRef::InlineBytes(vec![1, 2, 3]),
                     ),
                 ],
-            ),
-            Item::new(
+            )),
+            Arc::new(Item::new(
                 ItemKind::Tool,
                 vec![Part::ToolResult(ToolResultPart::success(
                     "text-call",
                     ToolOutput::Text("done".into()),
                 ))],
-            ),
+            )),
         ];
         // An unverified model is not blocked for ordinary user images or text.
         let request = super::super::adapter::project_tool_output_images(request, false).unwrap();
@@ -2366,7 +2728,8 @@ mod tests {
         let mut request = image_tool_request();
         let png = noisy_png(10, 10);
         let expected_url = format!("data:image/png;base64,{}", BASE64.encode(&png));
-        let Part::ToolResult(result) = &mut request.transcript[0].parts[0] else {
+        let Part::ToolResult(result) = &mut Arc::make_mut(&mut request.transcript[0]).parts[0]
+        else {
             panic!("expected tool result");
         };
         result.output = ToolOutput::Parts(vec![
@@ -2443,16 +2806,17 @@ mod tests {
             let url = format!("data:image/png;base64,{}", BASE64.encode(&png));
             assert_eq!(url.len() > MAX_FIELD_BYTES, noisy);
             let mut request = image_tool_request();
-            request.transcript = vec![Item::new(
+            request.transcript = vec![Arc::new(Item::new(
                 ItemKind::User,
                 vec![Part::media(Modality::Image, "image/png", DataRef::Uri(url))],
-            )];
+            ))];
             let original = serde_json::to_value(&request.transcript).unwrap();
             for retained in [false, true] {
                 if retained {
-                    request
-                        .transcript
-                        .push(Item::new(ItemKind::User, vec![Part::text("Continue")]));
+                    request.transcript.push(Arc::new(Item::new(
+                        ItemKind::User,
+                        vec![Part::text("Continue")],
+                    )));
                 }
                 let normalized = normalize_openai_images(request.clone(), None).unwrap();
                 let config = OpenAIResponsesConfig::chatgpt_private(
@@ -2510,14 +2874,14 @@ mod tests {
             bytes.extend(chunks);
             assert!(validate_webp_ranges(&bytes).is_err());
             let mut request = image_tool_request();
-            request.transcript = vec![agentkit_core::Item::new(
+            request.transcript = vec![Arc::new(agentkit_core::Item::new(
                 ItemKind::User,
                 vec![Part::media(
                     Modality::Image,
                     "image/webp",
                     DataRef::InlineBytes(bytes),
                 )],
-            )];
+            ))];
             assert!(
                 matches!(normalize_openai_images(request, None), Err(LoopError::Provider(message))
                 if message == IMAGE_DECODE_ERROR)
@@ -2563,14 +2927,14 @@ mod tests {
             .unwrap();
         assert!(bytes.get_ref().len() < MAX_NORMALIZED_IMAGE_BYTES);
         let mut request = image_tool_request();
-        request.transcript = vec![agentkit_core::Item::new(
+        request.transcript = vec![Arc::new(agentkit_core::Item::new(
             ItemKind::User,
             vec![Part::media(
                 Modality::Image,
                 "image/png",
                 DataRef::InlineBytes(bytes.into_inner()),
             )],
-        )];
+        ))];
         assert!(
             matches!(normalize_openai_images(request, None), Err(LoopError::Provider(message))
             if message == IMAGE_DIMENSIONS_ERROR)
@@ -2581,14 +2945,14 @@ mod tests {
     fn fitting_inline_images_keep_original_encoding_and_metadata() {
         let png = noisy_png(10, 10);
         let mut request = image_tool_request();
-        request.transcript = vec![agentkit_core::Item::new(
+        request.transcript = vec![Arc::new(agentkit_core::Item::new(
             ItemKind::User,
             vec![Part::media(
                 Modality::Image,
                 "image/png",
                 DataRef::InlineBytes(png),
             )],
-        )];
+        ))];
         let original = serde_json::to_value(&request.transcript).unwrap();
         let normalized = normalize_openai_images(request, None).unwrap();
         assert_eq!(
@@ -2632,7 +2996,8 @@ mod tests {
     #[test]
     fn projected_image_failure_retains_no_rerun_guidance() {
         let mut request = image_tool_request();
-        let Part::ToolResult(result) = &mut request.transcript[0].parts[0] else {
+        let Part::ToolResult(result) = &mut Arc::make_mut(&mut request.transcript[0]).parts[0]
+        else {
             panic!("expected tool result");
         };
         result.output = ToolOutput::Parts(vec![Part::media(
@@ -2651,7 +3016,8 @@ mod tests {
         let png = noisy_png(600, 600);
         assert!(png.len() > MAX_NORMALIZED_IMAGE_BYTES);
         let mut request = image_tool_request();
-        let Part::ToolResult(result) = &mut request.transcript[0].parts[0] else {
+        let Part::ToolResult(result) = &mut Arc::make_mut(&mut request.transcript[0]).parts[0]
+        else {
             panic!("expected tool result");
         };
         result.output = ToolOutput::Parts(vec![
@@ -2714,7 +3080,8 @@ mod tests {
         assert!(jpeg.len() > MAX_NORMALIZED_IMAGE_BYTES);
         assert!(jpeg.len() <= 8 * 1024 * 1024);
         let mut request = image_tool_request();
-        let Part::ToolResult(result) = &mut request.transcript[0].parts[0] else {
+        let Part::ToolResult(result) = &mut Arc::make_mut(&mut request.transcript[0]).parts[0]
+        else {
             panic!("expected tool result");
         };
         result.output = ToolOutput::Parts(vec![
@@ -2767,9 +3134,11 @@ mod tests {
             context_window: tests::context_window(None),
             authentication_binding: "unused".into(),
             image_cache: ImageNormalizationCache::default(),
+            system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
         };
         let mut request = image_tool_request();
-        let Part::ToolResult(result) = &mut request.transcript[0].parts[0] else {
+        let Part::ToolResult(result) = &mut Arc::make_mut(&mut request.transcript[0]).parts[0]
+        else {
             panic!("expected tool result");
         };
         result.output = ToolOutput::Parts(vec![Part::media(
@@ -3127,15 +3496,15 @@ mod tests {
         let make_request = || TurnRequest {
             session_id: SessionId::new("img-cache"),
             turn_id: TurnId::new("turn-1"),
-            transcript: vec![Item::new(
+            transcript: vec![Arc::new(Item::new(
                 ItemKind::User,
                 vec![Part::media(
                     Modality::Image,
                     "image/png",
                     DataRef::InlineBytes(png.clone()),
                 )],
-            )],
-            available_tools: Vec::new(),
+            ))],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
@@ -3151,15 +3520,23 @@ mod tests {
         let text_only = TurnRequest {
             session_id: SessionId::new("text-only"),
             turn_id: TurnId::new("turn-1"),
-            transcript: vec![Item::text(ItemKind::User, "hello")],
-            available_tools: Vec::new(),
+            transcript: vec![Arc::new(Item::text(ItemKind::User, "hello"))],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };
-        assert!(!transcript_needs_image_normalization(&text_only.transcript));
-        assert!(transcript_needs_image_normalization(
-            &make_request().transcript
-        ));
+        assert!(
+            !text_only
+                .transcript
+                .iter()
+                .any(|item| item_needs_image_normalization(item))
+        );
+        assert!(
+            make_request()
+                .transcript
+                .iter()
+                .any(|item| item_needs_image_normalization(item))
+        );
 
         // Eviction respects MAX_IMAGE_CACHE_ENTRIES.
         for idx in 0..(MAX_IMAGE_CACHE_ENTRIES + 4) {
@@ -3174,6 +3551,107 @@ mod tests {
             );
         }
         assert_eq!(cache.entries.len(), MAX_IMAGE_CACHE_ENTRIES);
+
+        // Mixed hit/miss requests preserve the cached projected Arc<Item> pointer
+        // for previously normalized items instead of reprocessing them.
+        let mut mixed_cache = ImageNormalizationCache::default();
+        let old_item = Arc::new(Item::new(
+            ItemKind::User,
+            vec![Part::media(
+                Modality::Image,
+                "image/png",
+                DataRef::InlineBytes(png.clone()),
+            )],
+        ));
+        let new_item = Arc::new(Item::new(
+            ItemKind::User,
+            vec![Part::media(
+                Modality::Image,
+                "image/png",
+                DataRef::InlineBytes(png.clone()),
+            )],
+        ));
+        let turn1 = normalize_openai_images_cached(
+            TurnRequest {
+                session_id: SessionId::new("mixed"),
+                turn_id: TurnId::new("t1"),
+                transcript: vec![Arc::clone(&old_item)],
+                available_tools: Arc::default(),
+                cache: None,
+                metadata: MetadataMap::new(),
+            },
+            None,
+            &mut mixed_cache,
+        )
+        .unwrap();
+        assert!(mixed_cache.has_item(&old_item));
+        assert!(!mixed_cache.has_item(&new_item));
+        let turn2 = normalize_openai_images_cached(
+            TurnRequest {
+                session_id: SessionId::new("mixed"),
+                turn_id: TurnId::new("t2"),
+                transcript: vec![Arc::clone(&old_item), Arc::clone(&new_item)],
+                available_tools: Arc::default(),
+                cache: None,
+                metadata: MetadataMap::new(),
+            },
+            None,
+            &mut mixed_cache,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&turn1.transcript[0], &turn2.transcript[0]));
+
+        // Unchanged fitting images reuse the canonical Arc<Item> with zero retained bytes.
+        let small_png = noisy_png(10, 10);
+        let unchanged_item = Arc::new(Item::new(
+            ItemKind::User,
+            vec![Part::media(
+                Modality::Image,
+                "image/png",
+                DataRef::InlineBytes(small_png),
+            )],
+        ));
+        let mut unchanged_cache = ImageNormalizationCache::default();
+        let unchanged_out = normalize_openai_images_cached(
+            TurnRequest {
+                session_id: SessionId::new("unchanged"),
+                turn_id: TurnId::new("t1"),
+                transcript: vec![Arc::clone(&unchanged_item)],
+                available_tools: Arc::default(),
+                cache: None,
+                metadata: MetadataMap::new(),
+            },
+            None,
+            &mut unchanged_cache,
+        )
+        .unwrap();
+        assert!(Arc::ptr_eq(&unchanged_item, &unchanged_out.transcript[0]));
+        assert_eq!(unchanged_cache.items_bytes, 0);
+
+        // A projected item whose retained payload exceeds MAX_IMAGE_CACHE_BYTES is skipped.
+        let mut oversized_cache = ImageNormalizationCache::default();
+        let oversized_item = Arc::new(Item::new(
+            ItemKind::User,
+            vec![
+                Part::media(Modality::Image, "image/png", DataRef::InlineBytes(png)),
+                Part::text("x".repeat(MAX_IMAGE_CACHE_BYTES + 1)),
+            ],
+        ));
+        normalize_openai_images_cached(
+            TurnRequest {
+                session_id: SessionId::new("oversized"),
+                turn_id: TurnId::new("t1"),
+                transcript: vec![Arc::clone(&oversized_item)],
+                available_tools: Arc::default(),
+                cache: None,
+                metadata: MetadataMap::new(),
+            },
+            None,
+            &mut oversized_cache,
+        )
+        .unwrap();
+        assert!(oversized_cache.get_item(&oversized_item).is_none());
+        assert_eq!(oversized_cache.items_bytes, 0);
     }
 }
 

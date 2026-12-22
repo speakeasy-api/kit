@@ -70,7 +70,7 @@ impl HttpClient for ContinuationHttp {
 async fn collect_output(
     session: &mut OpenAiSubscriptionSession,
     request: TurnRequest,
-) -> Vec<Item> {
+) -> Vec<Arc<Item>> {
     let mut turn = session.begin_turn(request, None).await.unwrap();
     while let Some(event) = turn.next_event(None).await.unwrap() {
         if let ModelTurnEvent::Finished(result) = event {
@@ -101,12 +101,13 @@ async fn authenticated_continuation_replays_parallel_results_with_fallback_image
         // its current authentication-bound continuation metadata.
         authentication_binding: "unused-legacy-binding".into(),
         image_cache: ImageNormalizationCache::default(),
+        system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
     };
     let mut canonical = TurnRequest {
         session_id: SessionId::new("image-replay"),
         turn_id: TurnId::new("initial"),
-        transcript: vec![Item::text(ItemKind::User, "Inspect both results")],
-        available_tools: Vec::new(),
+        transcript: vec![Arc::new(Item::text(ItemKind::User, "Inspect both results"))],
+        available_tools: Arc::default(),
         cache: None,
         metadata: MetadataMap::new(),
     };
@@ -136,7 +137,7 @@ async fn authenticated_continuation_replays_parallel_results_with_fallback_image
         .write_to(&mut png, ImageFormat::Png)
         .unwrap();
     let expected_url = format!("data:image/png;base64,{}", BASE64.encode(png.get_ref()));
-    canonical.transcript.push(Item::new(
+    canonical.transcript.push(Arc::new(Item::new(
         ItemKind::Tool,
         vec![Part::ToolResult(ToolResultPart::success(
             "call-image",
@@ -149,14 +150,14 @@ async fn authenticated_continuation_replays_parallel_results_with_fallback_image
                 ),
             ]),
         ))],
-    ));
-    canonical.transcript.push(Item::new(
+    )));
+    canonical.transcript.push(Arc::new(Item::new(
         ItemKind::Tool,
         vec![Part::ToolResult(ToolResultPart::success(
             "call-text",
             ToolOutput::Text("Second parallel result".into()),
         ))],
-    ));
+    )));
     let original = serde_json::to_value(&canonical.transcript).unwrap();
     let mut encoded = Vec::new();
     for turn_id in ["continuation", "replay"] {

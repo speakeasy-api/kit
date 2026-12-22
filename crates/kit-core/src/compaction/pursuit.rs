@@ -11,7 +11,7 @@ use crate::{
 use agentkit_acp::v2::delivery::PendingPrompts;
 use agentkit_core::{Delta, FinishReason, Item, ItemKind, Part, PartId, PartKind, Timestamp};
 use agentkit_loop::{AgentEvent, LoopCtx, LoopError, LoopStep, TurnResult};
-use std::{cell::Cell, collections::BTreeSet};
+use std::{cell::Cell, collections::BTreeSet, sync::Arc};
 
 // Keep the initial direction and the latest corrections when the full source
 // history would itself exhaust the fresh model context.
@@ -29,7 +29,7 @@ const DECISION: &str = "kit.persistent.decision";
 // Only the driver polling this exact step can receive its decision. No task
 // outlives the step and neither a later prompt nor replay can claim the work.
 tokio::task_local! {
-    static STEP: Option<Cell<Option<Item>>>;
+    static STEP: Option<Cell<Option<Arc<Item>>>>;
     static STEERS: Option<PendingPrompts>;
 }
 
@@ -128,7 +128,7 @@ pub(super) fn pin(summary: &mut Item, messages: Vec<String>) {
 
 // The last reply before a user turn can be its antecedent (e.g. “do option
 // two”). Never replay tool calls without their results, or selector statuses.
-fn evidence(history: &[Item]) -> Option<String> {
+fn evidence(history: &[Arc<Item>]) -> Option<String> {
     let user = history
         .iter()
         .rposition(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
@@ -136,7 +136,7 @@ fn evidence(history: &[Item]) -> Option<String> {
     latest_reply(&history[..user])
 }
 
-pub(super) fn latest_reply(items: &[Item]) -> Option<String> {
+pub(super) fn latest_reply(items: &[Arc<Item>]) -> Option<String> {
     items.iter().rev().find_map(|item| {
         let text = if is_compaction_summary(item) {
             // Older checkpoints may be the only surviving conversational evidence.
@@ -164,7 +164,7 @@ pub(crate) const SKILL_SNAPSHOT: &str = "kit.skills.from_bootstrap";
 
 // The skill monitor advances on delivery, not inference. Older transcripts only
 // have ordered skill deltas; a snapshot supersedes those and earlier snapshots.
-pub(crate) fn runtime_state(items: &[Item]) -> Vec<Item> {
+pub(crate) fn runtime_state(items: &[Arc<Item>]) -> Vec<Arc<Item>> {
     let mut state = Vec::new();
     for item in items
         .iter()
@@ -182,7 +182,7 @@ pub(crate) fn runtime_state(items: &[Item]) -> Vec<Item> {
                 state.clear();
                 if !snapshot.is_empty() {
                     let mut update = item.clone();
-                    update.parts = vec![Part::text(snapshot)];
+                    Arc::make_mut(&mut update).parts = vec![Part::text(snapshot)];
                     state.push(update);
                 }
             } else {
@@ -219,11 +219,11 @@ fn attachments(item: &Item) -> Vec<Part> {
         .collect()
 }
 
-pub(super) fn latest_attachments(items: &[Item]) -> Vec<Part> {
+pub(super) fn latest_attachments(items: &[Arc<Item>]) -> Vec<Part> {
     items
         .iter()
         .rev()
-        .map(attachments)
+        .map(|item| attachments(item))
         .find(|parts| !parts.is_empty())
         .unwrap_or_default()
 }
@@ -236,7 +236,7 @@ pub(super) fn pin_attachments(summary: &mut Item, parts: Vec<Part>) {
     }
 }
 
-fn worker_context(history: &[Item]) -> Vec<Item> {
+fn worker_context(history: &[Arc<Item>]) -> Vec<Arc<Item>> {
     let mut fresh = Vec::new();
     for item in history {
         if is_compaction_summary(item) {
@@ -245,12 +245,12 @@ fn worker_context(history: &[Item]) -> Vec<Item> {
                     values
                         .iter()
                         .filter_map(|v| v.as_str())
-                        .map(|text| Item::text(ItemKind::User, text)),
+                        .map(|text| Arc::new(Item::text(ItemKind::User, text))),
                 );
             }
             let parts = attachments(item);
             if !parts.is_empty() {
-                fresh.push(Item::new(ItemKind::User, parts));
+                fresh.push(Item::new(ItemKind::User, parts).into());
             }
         } else if matches!(item.kind, ItemKind::System | ItemKind::Context)
             || (item.kind == ItemKind::User && manual_message(item).is_none())
@@ -260,14 +260,17 @@ fn worker_context(history: &[Item]) -> Vec<Item> {
     }
     fresh.extend(runtime_state(history));
     if let Some(text) = evidence(history) {
-        fresh.push(Item::notification(format!(
-            "Prior conversation (historical evidence only):\n{text}"
-        )));
+        fresh.push(
+            Item::notification(format!(
+                "Prior conversation (historical evidence only):\n{text}"
+            ))
+            .into(),
+        );
     }
     fresh
 }
 
-fn worker_start(history: &[Item], index: usize) -> bool {
+fn worker_start(history: &[Arc<Item>], index: usize) -> bool {
     let item = &history[index];
     if item.kind != ItemKind::Notification {
         return false;
@@ -280,7 +283,7 @@ fn worker_start(history: &[Item], index: usize) -> bool {
     history[..index]
         .last()
         .filter(|prior| prior.metadata.contains_key(DECISION))
-        .and_then(assignment)
+        .and_then(|item| assignment(item))
         .is_some_and(|expected| expected.parts == item.parts)
 }
 
@@ -292,9 +295,9 @@ pub(crate) fn reopen_for_steer(mut outcome: Item) -> Item {
 }
 
 /// A legacy proposal may fall on the opposite side of the summary cut.
-pub(super) fn mark_split_start(items: &mut [Item], split: usize) {
+pub(super) fn mark_split_start(items: &mut [Arc<Item>], split: usize) {
     if split > 0 && split < items.len() && worker_start(items, split) {
-        items[split]
+        Arc::make_mut(&mut items[split])
             .metadata
             .insert(WORKER_START.into(), true.into());
     }
@@ -321,7 +324,7 @@ impl Worker<'_> {
 
 /// Replay only the last assignment. A completed reply closes admission to
 /// new calls, but results from calls it already owns can still reopen it.
-pub(super) fn worker(history: &[Item]) -> Option<Worker<'_>> {
+pub(super) fn worker(history: &[Arc<Item>]) -> Option<Worker<'_>> {
     let index = (0..history.len()).rev().find(|&i| {
         let item = &history[i];
         worker_start(history, i)
@@ -373,7 +376,7 @@ pub(super) fn worker(history: &[Item]) -> Option<Worker<'_>> {
         } else if item.kind == ItemKind::Assistant {
             for part in &item.parts {
                 if let Part::ToolCall(call) = part {
-                    worker.pending.insert(call.id.0.as_str());
+                    worker.pending.insert(call.id.as_str());
                 }
             }
             if item.finish_reason == Some(FinishReason::Completed)
@@ -386,7 +389,7 @@ pub(super) fn worker(history: &[Item]) -> Option<Worker<'_>> {
                 if let Part::ToolResult(result) = part
                     && !crate::transcript::is_detach_placeholder(result)
                 {
-                    worker.pending.remove(result.call_id.0.as_str());
+                    worker.pending.remove(result.call_id.as_str());
                 }
             }
         }
@@ -394,13 +397,13 @@ pub(super) fn worker(history: &[Item]) -> Option<Worker<'_>> {
     Some(worker)
 }
 
-pub(super) fn unfinished_worker(history: &[Item]) -> bool {
+pub(super) fn unfinished_worker(history: &[Arc<Item>]) -> bool {
     worker(history).is_some_and(|worker| worker.open)
 }
 
 /// Project only the inference copy. Keep every part of the current worker's
 /// conversation, including calls, results, steers and detached continuations.
-pub(crate) fn project(transcript: &mut Vec<Item>) {
+pub(crate) fn project(transcript: &mut Vec<Arc<Item>>) {
     // A proposal may be superseded by a steer or disabled before admission.
     // Only the committed notification starts a fresh worker.
     if let Some(index) = (0..transcript.len())
@@ -410,11 +413,13 @@ pub(crate) fn project(transcript: &mut Vec<Item>) {
         let mut fresh = worker_context(&transcript[..index]);
         fresh.extend(transcript.drain(index..));
         *transcript = fresh;
-    } else if let Some(index) = transcript.iter().rposition(is_compaction_summary)
+    } else if let Some(index) = transcript
+        .iter()
+        .rposition(|item| is_compaction_summary(item))
         && let Some(worker) = worker(&transcript[index..]).filter(|worker| worker.open)
     {
         let instruction = Item::notification(worker.instruction);
-        transcript.insert(index + 1, instruction);
+        transcript.insert(index + 1, instruction.into());
     }
     transcript.retain(|item| !item.metadata.contains_key(DECISION));
 }
@@ -431,21 +436,21 @@ fn display(ctx: &LoopCtx<'_>, text: &str) {
             chunk: text.to_owned(),
         },
         Delta::CommitPart {
-            part: Part::text(text),
+            part: Box::new(Part::text(text)),
         },
     ] {
         ctx.emitter.emit(AgentEvent::ContentDelta(delta));
     }
 }
 
-pub(super) fn history_window(items: &[Item]) -> usize {
+pub(super) fn history_window(items: &[Arc<Item>]) -> usize {
     super::context_window(items)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(128_000)
 }
 
 impl Discovery {
-    pub(super) fn starts_round(&self, history: &[Item]) -> Result<bool, LoopError> {
+    pub(super) fn starts_round(&self, history: &[Arc<Item>]) -> Result<bool, LoopError> {
         let Some((item, prior)) = history.split_last() else {
             return Ok(false);
         };
@@ -464,8 +469,12 @@ impl Discovery {
             && !unfinished_worker(prior))
     }
 
-    pub(super) async fn run(&self, history: &[Item], ctx: &LoopCtx<'_>) -> Result<Item, LoopError> {
-        let direction = direction(history);
+    pub(super) async fn run(
+        &self,
+        history: &[Arc<Item>],
+        ctx: &LoopCtx<'_>,
+    ) -> Result<Arc<Item>, LoopError> {
+        let direction = direction(history.iter().map(AsRef::as_ref));
         let window = history_window(history);
         let work_history = history::load(history, window);
         const FINDING: &str = "Finding the next improvement…\n\n";
@@ -511,6 +520,7 @@ impl Discovery {
         if let Some(directive) = assignment {
             item.metadata.insert(ASSIGNMENT.into(), directive.into());
         }
+        let item = Arc::new(item);
         STEP.try_with(|slot| -> Result<(), LoopError> {
             let slot = slot.as_ref().ok_or_else(|| {
                 LoopError::Mutator("unexpected discovery on background wake".into())
@@ -531,7 +541,7 @@ fn is_retry(item: &Item) -> bool {
 }
 
 pub(crate) fn decision(result: &TurnResult) -> Option<&Item> {
-    result.items.last().filter(|item| {
+    result.items.last().map(AsRef::as_ref).filter(|item| {
         item.metadata
             .get(DECISION)
             .and_then(|value| value.as_bool())
@@ -551,7 +561,7 @@ pub(crate) fn assignment(item: &Item) -> Option<Item> {
 pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
     // The pending steer can be withdrawn, rejected, or deduplicated before
     // admission. Resume selection without inventing a second worker outcome.
-    if result.items.last().is_some_and(is_retry) {
+    if result.items.last().is_some_and(|item| is_retry(item)) {
         let mut retry = Item::notification("");
         retry.metadata.insert(DECISION.into(), false.into());
         return Some(retry);
@@ -568,6 +578,7 @@ pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
 mod tests {
     use super::*;
     use crate::compaction::COMPACTION_SUMMARY_METADATA_KEY;
+    use crate::compaction::tests::shared;
 
     #[test]
     fn completed_worker_requires_an_explicit_reopen() {
@@ -575,10 +586,10 @@ mod tests {
         start.metadata.insert(WORKER_START.into(), true.into());
         let mut reply = Item::text(ItemKind::Assistant, "Measured");
         reply.finish_reason = Some(FinishReason::Completed);
-        let completed = vec![start, reply.clone()];
+        let completed = shared([start, reply.clone()]);
         let mut cancelled = completed.clone();
-        cancelled.push(Item::text(ItemKind::User, "New task"));
-        cancelled.push(Item::text(ItemKind::Assistant, "Interrupted"));
+        cancelled.push(Item::text(ItemKind::User, "New task").into());
+        cancelled.push(Item::text(ItemKind::Assistant, "Interrupted").into());
         assert!(!unfinished_worker(&cancelled));
 
         let mut steered = completed.clone();
@@ -587,13 +598,13 @@ mod tests {
             "kit.persistent.reminder".into(),
             serde_json::json!({"review":true}),
         );
-        steered.push(reopen_for_steer(handoff));
-        steered.push(Item::text(ItemKind::User, "Use the compact viewport"));
+        steered.push(reopen_for_steer(handoff).into());
+        steered.push(Item::text(ItemKind::User, "Use the compact viewport").into());
         let mut call = Item::text(ItemKind::Assistant, "Checking");
         call.finish_reason = Some(FinishReason::ToolCall);
-        steered.push(call);
+        steered.push(call.into());
         assert!(unfinished_worker(&steered));
-        steered.push(reply.clone());
+        steered.push(reply.clone().into());
         assert!(!unfinished_worker(&steered));
 
         let detached = |id: &str| {
@@ -615,7 +626,7 @@ mod tests {
                         ),
                     ))],
                 ),
-            ]
+            ].map(Arc::new)
         };
         let result = Item::new(
             ItemKind::Notification,
@@ -627,22 +638,25 @@ mod tests {
             ],
         );
         let mut unrelated = completed.clone();
-        unrelated.push(Item::new(
-            ItemKind::User,
-            vec![Part::structured(serde_json::json!({"request":"other"}))],
-        ));
+        unrelated.push(
+            Item::new(
+                ItemKind::User,
+                vec![Part::structured(serde_json::json!({"request":"other"}))],
+            )
+            .into(),
+        );
         unrelated.extend(detached("job"));
-        unrelated.push(reply.clone());
-        unrelated.push(result.clone());
+        unrelated.push(reply.clone().into());
+        unrelated.push(result.clone().into());
         assert!(!unfinished_worker(&unrelated));
         let mut different = vec![completed[0].clone()];
         different.extend(detached("other"));
-        different.push(reply.clone());
-        different.push(result.clone());
+        different.push(reply.clone().into());
+        different.push(result.clone().into());
         assert!(!unfinished_worker(&different));
         let mut completed = vec![completed[0].clone()];
         completed.extend(detached("job"));
-        completed.push(reply.clone());
+        completed.push(reply.clone().into());
         let mut checkpoint = Item::text(ItemKind::User, "Summary");
         checkpoint
             .metadata
@@ -650,9 +664,9 @@ mod tests {
         worker(&completed)
             .expect("worker")
             .pin(&mut checkpoint.metadata);
-        for mut history in [completed, vec![checkpoint]] {
+        for mut history in [completed, vec![checkpoint.into()]] {
             assert!(!unfinished_worker(&history));
-            history.push(result.clone());
+            history.push(result.clone().into());
             assert!(unfinished_worker(&history));
             let mut projected = history.clone();
             project(&mut projected);
@@ -663,8 +677,8 @@ mod tests {
                     .count(),
                 1
             );
-            history.push(reply.clone());
-            history.push(result.clone());
+            history.push(reply.clone().into());
+            history.push(result.clone().into());
             assert!(!unfinished_worker(&history));
         }
     }
@@ -678,13 +692,13 @@ mod tests {
             .insert(ASSIGNMENT.into(), "Measure labels".into());
         let mut start = assignment(&proposal).expect("assignment");
         start.metadata.remove(WORKER_START);
-        let mut history = vec![proposal, Item::notification("unrelated")];
+        let mut history = shared([proposal, Item::notification("unrelated")]);
         assert!(!unfinished_worker(&history));
-        history[1] = start;
+        history[1] = start.into();
         assert!(unfinished_worker(&history));
         mark_split_start(&mut history, 1);
         assert!(unfinished_worker(&history[1..]));
-        history[1]
+        Arc::make_mut(&mut history[1])
             .metadata
             .insert(WORKER_START.into(), false.into());
         assert!(!unfinished_worker(&history));
@@ -697,27 +711,27 @@ mod tests {
         proposal
             .metadata
             .insert(ASSIGNMENT.into(), "Measure labels".into());
-        let mut history = vec![
+        let mut history = shared([
             Item::text(ItemKind::User, "Improve layout"),
             proposal.clone(),
-        ];
+        ]);
         assert!(!unfinished_worker(&history));
-        history.push(assignment(&proposal).expect("assignment"));
+        history.push(assignment(&proposal).expect("assignment").into());
         assert!(unfinished_worker(&history)); // Closed before the first response.
 
         let mut reply = Item::text(ItemKind::Assistant, "Measuring");
         reply.finish_reason = Some(FinishReason::ToolCall);
-        history.push(reply.clone());
-        history.push(Item::text(ItemKind::Tool, "Width: 42"));
+        history.push(reply.clone().into());
+        history.push(Item::text(ItemKind::Tool, "Width: 42").into());
         assert!(unfinished_worker(&history));
-        history.push(Item::text(ItemKind::User, "Use the compact layout"));
+        history.push(Item::text(ItemKind::User, "Use the compact layout").into());
         for reason in [
             None,
             Some(FinishReason::Cancelled),
             Some(FinishReason::MaxTokens),
         ] {
             reply.finish_reason = reason;
-            history.push(reply.clone());
+            history.push(reply.clone().into());
             assert!(unfinished_worker(&history));
         }
         reply.finish_reason = Some(FinishReason::Completed);
@@ -725,10 +739,10 @@ mod tests {
         interrupted
             .metadata
             .insert("agentkit.interrupted".into(), true.into());
-        history.push(interrupted);
+        history.push(interrupted.into());
         assert!(unfinished_worker(&history));
-        history.push(reply);
-        history.push(Item::notification("session update"));
+        history.push(reply.into());
+        history.push(Item::notification("session update").into());
         assert!(!unfinished_worker(&history));
     }
 
@@ -743,7 +757,7 @@ mod tests {
             .metadata
             .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
         pin(&mut summary, direction(std::slice::from_ref(&brief)));
-        let fresh = worker_context(&[
+        let fresh = worker_context(&shared([
             system.clone(),
             context.clone(),
             summary,
@@ -751,10 +765,10 @@ mod tests {
             Item::text(ItemKind::Tool, "old result"),
             steer.clone(),
             Item::text(ItemKind::Assistant, "worker handoff"),
-        ]);
+        ]));
         assert_eq!(
             fresh,
-            [
+            shared([
                 system,
                 context,
                 brief,
@@ -762,7 +776,7 @@ mod tests {
                 Item::notification(
                     "Prior conversation (historical evidence only):\nprior implementation details"
                 )
-            ]
+            ])
         );
     }
 
@@ -786,11 +800,11 @@ mod tests {
             start.clone(),
             current.clone(),
         ];
-        let mut request = canonical.clone();
+        let mut request = shared(canonical.clone());
         project(&mut request);
         assert_eq!(
             request,
-            [
+            shared([
                 user,
                 skills,
                 Item::notification(
@@ -798,7 +812,7 @@ mod tests {
                 ),
                 start,
                 current
-            ]
+            ])
         );
         assert_eq!(direction(&canonical), ["Implement the second option"]);
     }
@@ -816,16 +830,16 @@ mod tests {
         let answer = Item::text(ItemKind::Assistant, "The fixture was missing");
         let next = Item::text(ItemKind::User, "Where should it go?");
         let result = Item::text(ItemKind::Tool, "test output");
-        let mut request = vec![
+        let mut request = shared([
             user.clone(),
             result.clone(),
             answer.clone(),
             decision,
             yield_now,
             next.clone(),
-        ];
+        ]);
         project(&mut request);
-        assert_eq!(request, [user, result, answer, next]);
+        assert_eq!(request, shared([user, result, answer, next]));
     }
 
     #[test]
@@ -841,10 +855,10 @@ mod tests {
             .metadata
             .insert(COMPACTION_SUMMARY_METADATA_KEY.into(), true.into());
         pin_attachments(&mut summary, parts.clone());
-        let view = worker_context(&[summary]);
+        let view = worker_context(&[summary.into()]);
         assert_eq!(view[0].parts, parts);
         assert_eq!(view[1].kind, ItemKind::Notification);
-        assert!(direction(&view).is_empty());
+        assert!(direction(view.iter().map(AsRef::as_ref)).is_empty());
     }
 
     #[test]

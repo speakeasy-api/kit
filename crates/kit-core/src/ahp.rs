@@ -396,7 +396,7 @@ impl Hooks {
     pub(crate) async fn compact_before(
         &self,
         session: &str,
-        items: &[Item],
+        items: &[Arc<Item>],
         manual: bool,
         instructions: &str,
         cancellation: Option<&TurnCancellation>,
@@ -447,7 +447,7 @@ impl Hooks {
     pub(crate) async fn compact_after(
         &self,
         session: &str,
-        items: &[Item],
+        items: &[Arc<Item>],
         summary: String,
         supplied: bool,
     ) -> String {
@@ -854,7 +854,7 @@ fn object(
     )
 }
 
-fn messages(items: &[Item]) -> Vec<MessageInput<Attachment>> {
+fn messages(items: &[Arc<Item>]) -> Vec<MessageInput<Attachment>> {
     items
         .iter()
         .enumerate()

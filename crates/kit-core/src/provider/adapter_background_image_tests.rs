@@ -2,7 +2,7 @@
 //! Regression through the real loop/task manager, not a fabricated notification.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::{collections::VecDeque, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use agentkit_core::{
     DataRef, FinishReason, Item, ItemKind, MetadataMap, Modality, Part, ToolCallPart, ToolOutput,
@@ -27,7 +27,6 @@ struct Model(mpsc::UnboundedSender<TurnRequest>);
 struct Session(mpsc::UnboundedSender<TurnRequest>);
 struct Turn(VecDeque<ModelTurnEvent>);
 
-#[async_trait]
 impl ModelAdapter for Model {
     type Session = Session;
 
@@ -36,14 +35,13 @@ impl ModelAdapter for Model {
     }
 }
 
-#[async_trait]
 impl ModelSession for Session {
     type Turn = Turn;
 
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Turn, LoopError> {
         let answered = request
             .transcript
@@ -64,11 +62,11 @@ impl ModelSession for Session {
                 Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)]),
             )
         };
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             model: None,
             response_id: None,
             finish_reason,
-            output_items: vec![output],
+            output_items: vec![Arc::new(output)],
             usage: None,
             metadata: MetadataMap::new(),
         }));
@@ -76,11 +74,10 @@ impl ModelSession for Session {
     }
 }
 
-#[async_trait]
 impl ModelTurn for Turn {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.0.pop_front())
     }

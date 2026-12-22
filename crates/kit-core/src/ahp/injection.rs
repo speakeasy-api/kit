@@ -19,12 +19,12 @@ pub(super) struct Injections {
 
 #[derive(Default)]
 struct Pending {
-    items: Vec<Item>,
+    items: Vec<Arc<Item>>,
     bytes: usize,
     // Context for the current turn only (`turn.start`). It is discarded when
     // the turn ends or the next one starts, so a turn that never reaches a
     // model request cannot leave it for a later turn.
-    turn: Vec<Item>,
+    turn: Vec<Arc<Item>>,
     turn_bytes: usize,
     // Counts discards, so a delivery claimed before one cannot put back
     // context for a turn that has since ended.
@@ -170,7 +170,7 @@ impl Producer {
                     }
                     parts.push(Part::Text(TextPart::new(text.text.clone())));
                 }
-                items.push(Item::new(kind, parts));
+                items.push(Arc::new(Item::new(kind, parts)));
                 if items.len() > MAX_MESSAGES {
                     return Err("injected context exceeds message limit".into());
                 }
@@ -237,16 +237,16 @@ fn retire(queue: &Queue) {
 
 pub(super) struct Delivery {
     queue: Queue,
-    items: Vec<Item>,
+    items: Vec<Arc<Item>>,
     bytes: usize,
-    turn: Vec<Item>,
+    turn: Vec<Arc<Item>>,
     turn_bytes: usize,
     turn_generation: u64,
     committed: bool,
 }
 
 impl Delivery {
-    pub(super) fn append_to(&self, transcript: &mut Vec<Item>) {
+    pub(super) fn append_to(&self, transcript: &mut Vec<Arc<Item>>) {
         transcript.extend(self.items.iter().cloned());
         transcript.extend(self.turn.iter().cloned());
     }

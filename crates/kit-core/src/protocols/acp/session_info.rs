@@ -97,7 +97,7 @@ mod tests {
                     .observer
                     .on_transcript_event(agentkit_loop::TranscriptEvent {
                         session_id: &id,
-                        item: &item,
+                        item: &item.into(),
                     });
                 let started = std::time::Instant::now();
                 let metadata = opened.observer.metadata().unwrap();
@@ -156,7 +156,7 @@ mod tests {
             .with_created_at(Timestamp(catalog.updated_at + 10_000));
         opened
             .observer
-            .on_transcript_replaced(&"metadata-live".into(), &[item]);
+            .on_transcript_replaced(&"metadata-live".into(), &[item.into()]);
         let changed = receive.recv().await.unwrap();
         assert_eq!(changed.title.as_deref(), Some("First user prompt"));
         assert_ne!(changed.updated_at, initial.updated_at);

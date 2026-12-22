@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 
 use agenthooksprotocol::client::Permission;
@@ -81,7 +80,7 @@ impl HookedTool {
             request.tool_name.to_string(),
             ToolBeforeInputOrigin::Native,
         );
-        input.session = Some(self.hooks.session(&request.session_id.to_string()));
+        input.session = Some(self.hooks.session(request.session_id.as_str()));
         let event = super::event_id();
         input.id = Some(event.clone());
         input.turn = Some(agenthooksprotocol::ToolBeforeInputTurn::new(
@@ -114,7 +113,7 @@ impl HookedTool {
         };
         super::report(EventType::ToolBefore, &outcome.diagnostics);
         self.hooks
-            .deliver_messages(&request.session_id.to_string(), &outcome.outcome.messages);
+            .deliver_messages(request.session_id.as_str(), &outcome.outcome.messages);
         if outcome.outcome.is_denied() {
             return Before::Return(denied(super::denial(&outcome.outcome)));
         }
@@ -149,26 +148,27 @@ impl HookedTool {
     }
 
     fn validator(&self) -> Result<Arc<jsonschema::Validator>, String> {
-        let schema = match self.tool.current_spec() {
-            Some(spec) => Cow::Owned(spec.input_schema),
-            None => Cow::Borrowed(&self.tool.spec().input_schema),
-        };
+        let dynamic = self.tool.dynamic_spec().flatten();
+        let schema = &dynamic
+            .as_deref()
+            .unwrap_or_else(|| self.tool.spec())
+            .input_schema;
         {
             let cached = self
                 .validator
                 .lock()
                 .map_err(|_| "tool schema cache is poisoned".to_owned())?;
             if let Some((cached_schema, validator)) = cached.as_ref()
-                && cached_schema == schema.as_ref()
+                && cached_schema == schema
             {
                 return Ok(Arc::clone(validator));
             }
         }
         let compiled = Arc::new(
-            jsonschema::validator_for(schema.as_ref())
+            jsonschema::validator_for(schema)
                 .map_err(|error| format!("invalid tool schema: {error}"))?,
         );
-        let schema = schema.into_owned();
+        let schema = schema.clone();
         let (validator, replaced) = {
             let mut cached = self
                 .validator
@@ -239,7 +239,7 @@ impl HookedTool {
         }
         tracing::warn!(event = "tool.after", error = %message, "agent hook dispatch failed");
         self.hooks.deliver_messages(
-            &request.session_id.to_string(),
+            request.session_id.as_str(),
             &[agenthooksprotocol::generated::MessageEffect::new(
                 message.clone(),
             )],
@@ -310,7 +310,7 @@ impl HookedTool {
             request.tool_name.to_string(),
             ToolAfterInputOrigin::Native,
         );
-        input.session = Some(self.hooks.session(&request.session_id.to_string()));
+        input.session = Some(self.hooks.session(request.session_id.as_str()));
         input.turn = Some(agenthooksprotocol::ToolAfterInputTurn::new(
             request.turn_id.to_string(),
         ));
@@ -368,7 +368,7 @@ impl HookedTool {
         let edited = self.hooks.settle(
             EventType::ToolAfter,
             Ok(result),
-            &request.session_id.to_string(),
+            request.session_id.as_str(),
         );
         if let Some(edited) = &edited
             && !edited.outcome.stopped
@@ -437,8 +437,8 @@ impl Tool for HookedTool {
         self.tool.spec()
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        self.tool.current_spec()
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        self.tool.dynamic_spec()
     }
 
     fn proposed_requests(
@@ -468,10 +468,7 @@ impl Tool for HookedTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> ToolExecutionOutcome {
-        let producer = self
-            .hooks
-            .injections
-            .producer(&request.session_id.to_string());
+        let producer = self.hooks.injections.producer(request.session_id.as_str());
         let request = match self.before(request, context, producer.as_ref()).await {
             Before::Run(request) => request,
             Before::Supplied(request, outcome) => {
@@ -505,7 +502,7 @@ mod tests {
     struct DynamicSchemaTool {
         spec: ToolSpec,
         current: Mutex<Option<ToolSpec>>,
-        panic_on_current_spec: AtomicBool,
+        panic_on_dynamic_spec: AtomicBool,
     }
 
     #[async_trait]
@@ -514,11 +511,11 @@ mod tests {
             &self.spec
         }
 
-        fn current_spec(&self) -> Option<ToolSpec> {
-            if self.panic_on_current_spec.load(Ordering::SeqCst) {
-                panic!("simulated current_spec panic");
+        fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+            if self.panic_on_dynamic_spec.load(Ordering::SeqCst) {
+                panic!("simulated dynamic_spec panic");
             }
-            self.current.lock().unwrap().clone()
+            Some(self.current.lock().unwrap().clone().map(Arc::new))
         }
 
         async fn invoke(
@@ -535,7 +532,7 @@ mod tests {
         let inner = Arc::new(DynamicSchemaTool {
             spec,
             current: Mutex::new(None),
-            panic_on_current_spec: AtomicBool::new(false),
+            panic_on_dynamic_spec: AtomicBool::new(false),
         });
         let (hooks, _backend) = super::super::test_support::hooks(vec![
             super::super::test_support::observe(&["tool.before"]),
@@ -558,7 +555,7 @@ mod tests {
         });
         let (hooked, inner) = make_hooked_tool(initial_schema);
 
-        // `current_spec() == None` borrows `spec().input_schema` and caches the validator.
+        // `dynamic_spec() == Some(None)` borrows `spec().input_schema` and caches the validator.
         let v1 = hooked.validator().unwrap();
         let v2 = hooked.validator().unwrap();
         assert!(Arc::ptr_eq(&v1, &v2));
@@ -597,15 +594,15 @@ mod tests {
     }
 
     #[test]
-    fn validator_panic_in_current_spec_does_not_poison_cache() {
+    fn validator_panic_in_dynamic_spec_does_not_poison_cache() {
         let (hooked, inner) = make_hooked_tool(json!({ "type": "object" }));
         let cached = hooked.validator().unwrap();
 
-        inner.panic_on_current_spec.store(true, Ordering::SeqCst);
+        inner.panic_on_dynamic_spec.store(true, Ordering::SeqCst);
         let unwind = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| hooked.validator()));
         assert!(unwind.is_err());
 
-        inner.panic_on_current_spec.store(false, Ordering::SeqCst);
+        inner.panic_on_dynamic_spec.store(false, Ordering::SeqCst);
         let recovered = hooked.validator().unwrap();
         assert!(Arc::ptr_eq(&cached, &recovered));
     }

@@ -17,7 +17,6 @@ use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, ModelTurnResult,
     RetryObserver, SessionConfig, TurnRequest,
 };
-use async_trait::async_trait;
 
 use super::Hooks;
 
@@ -27,14 +26,15 @@ const ADMITTED_PROMPT: &str = "kit.admitted_prompt_index";
 /// An explicit null means the edit removed it. Never search earlier history.
 pub(crate) fn take_admitted_prompt(request: &mut TurnRequest) -> Option<&Item> {
     match request.metadata.remove(ADMITTED_PROMPT) {
-        None => request.transcript.last(),
+        None => request.transcript.last().map(Arc::as_ref),
         Some(index) => request
             .transcript
-            .get(usize::try_from(index.as_u64()?).ok()?),
+            .get(usize::try_from(index.as_u64()?).ok()?)
+            .map(Arc::as_ref),
     }
 }
 
-fn edited_prompt_index(originals: &[Item], messages: &[&CanonicalMessage]) -> Option<usize> {
+fn edited_prompt_index(originals: &[Arc<Item>], messages: &[&CanonicalMessage]) -> Option<usize> {
     let (current, history) = originals.split_last()?;
     if current.kind != ItemKind::User {
         return None;
@@ -119,13 +119,14 @@ impl<A> HookedAdapter<A> {
     }
 }
 
-#[async_trait]
 impl<A: ModelAdapter> ModelAdapter for HookedAdapter<A> {
     type Session = HookedSession<A::Session>;
 
     async fn start_session(&self, config: SessionConfig) -> Result<Self::Session, LoopError> {
         let session_id = config.session_id.to_string();
-        let inner = self.inner.start_session(config).await?;
+        // Keep provider futures out of the enclosing driver state machine. AgentKit's
+        // native async model traits no longer box these at the trait boundary.
+        let inner = Box::pin(self.inner.start_session(config)).await?;
         let (injection_session, session_start_guard) = if let Some(hooks) = &self.hooks {
             if self.background_session_start {
                 let (lease, guard) = hooks
@@ -252,9 +253,109 @@ impl Call {
             &self.session.id,
         );
     }
+
+    async fn response_after(
+        &self,
+        result: &mut ModelTurnResult,
+        supplied: bool,
+        latest_usage: Option<&agentkit_core::Usage>,
+        cancellation: Option<&TurnCancellation>,
+    ) -> Result<(), LoopError> {
+        let reported = super::usage::reported(result.usage.as_ref(), latest_usage);
+        let mut input = ModelResponseAfterInput::new(
+            Box::new(self.attempt.clone()),
+            Box::new(if supplied {
+                ExecutionEventExecution::SkippedSuppliedResult(
+                    agenthooksprotocol::ExecutionEventExecutionSkippedSuppliedResult::new(),
+                )
+            } else {
+                ExecutionEventExecution::Executed(ExecutionEventExecutionExecuted::new())
+            }),
+            super::finish_reason(&result.finish_reason),
+            Vec::new(),
+            Box::new(self.model.clone()),
+        );
+        let gaps: Vec<_> = self
+            .missing_model_fields
+            .iter()
+            .filter(|path| **path != "model.id" || result.model.is_none())
+            .map(|path| {
+                agenthooksprotocol::ModelResponseAfterInputGapsItem::new(
+                    *path,
+                    "adapter did not expose this required field; unknown is a placeholder",
+                )
+            })
+            .collect();
+        if !gaps.is_empty() {
+            input.gaps = Some(gaps);
+        }
+        input.session = Some(self.session.clone());
+        input.turn = Some(agenthooksprotocol::ModelResponseAfterInputTurn::new(
+            &self.turn,
+        ));
+        // SDK 0.8 model.response.after forbids usage and latencyMs
+        // whenever execution is skipped, including supplied results.
+        if !supplied {
+            input.usage = reported.as_ref().map(super::usage::attempt).map(Box::new);
+            input.latency_ms =
+                serde_json::Number::from_f64(self.started.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut extensions = agenthooksprotocol::Extensions::new();
+        if let Some(response_id) = &result.response_id {
+            extensions.additional_properties.insert(
+                "dev.kit.response".into(),
+                super::object([("id", response_id.clone().into())]),
+            );
+        }
+        if let Some(reasoning) = reported
+            .as_ref()
+            .and_then(|usage| usage.tokens.as_ref())
+            .and_then(|tokens| tokens.reasoning_tokens)
+        {
+            extensions.additional_properties.insert(
+                "dev.kit.usage".into(),
+                super::object([("reasoningTokens", reasoning.into())]),
+            );
+        }
+        if !extensions.additional_properties.is_empty() {
+            input.extensions = Some(Box::new(extensions));
+        }
+        if let Some(model) = &result.model {
+            input.model.id = model.clone();
+        }
+        let input = input
+            .with_sources()
+            .with_items(super::messages(&result.output_items));
+        let boundary = self.hooks.sdk.model_response_after(input);
+        let outcome = super::dispatch(boundary, cancellation).await?;
+        let outcome = self
+            .hooks
+            .settle(EventType::ModelResponseAfter, Ok(outcome), &self.session.id)
+            .ok_or_else(|| invalid("model response hook dispatch failed"))?;
+        if outcome.outcome.stopped || outcome.outcome.is_denied() {
+            return Err(invalid("model response stopped by agent hook"));
+        }
+        if super::has_modification(&outcome)
+            && let Event::ModelResponseAfter(edited) = outcome.event
+        {
+            result.output_items = canonical_items(
+                edited.0.items.iter().map(|item| item.0.as_ref()),
+                &result.output_items,
+            )?;
+            if result.finish_reason == FinishReason::ToolCall
+                && !result
+                    .output_items
+                    .iter()
+                    .flat_map(|item| &item.parts)
+                    .any(|part| matches!(part, Part::ToolCall(_)))
+            {
+                result.finish_reason = FinishReason::Completed;
+            }
+        }
+        Ok(())
+    }
 }
 
-#[async_trait]
 impl<S: ModelSession> ModelSession for HookedSession<S> {
     type Turn = HookedTurn<S::Turn>;
 
@@ -265,31 +366,29 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
     async fn begin_turn(
         &mut self,
         mut request: TurnRequest,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Self::Turn, LoopError> {
         let Some(hooks) = &self.hooks else {
-            let inner = self.inner.begin_turn(request, cancellation).await?;
+            let inner = Box::pin(self.inner.begin_turn(request, cancellation)).await?;
             return Ok(HookedTurn::live(inner, None));
         };
         hooks
-            .wait_session_start(&request.session_id.to_string())
+            .wait_session_start(request.session_id.as_str())
             .await
             .map_err(LoopError::InvalidState)?;
         // Resolve server subscriptions before deciding whether previews are safe.
         hooks.sdk.initialize().await.map_err(|error| {
             LoopError::InvalidState(format!("hook configuration discovery failed: {error}"))
         })?;
-        hooks
-            .drain_turn_events(&request.session_id.to_string())
-            .await;
+        hooks.drain_turn_events(request.session_id.as_str()).await;
         self.attempts += 1;
         let Some(number) = Integer::new(self.attempts.into()) else {
-            let inner = self.inner.begin_turn(request, cancellation).await?;
+            let inner = Box::pin(self.inner.begin_turn(request, cancellation)).await?;
             return Ok(HookedTurn::live(inner, None));
         };
         let mut call = Call {
             hooks: Arc::clone(hooks),
-            session: hooks.session(&request.session_id.to_string()),
+            session: hooks.session(request.session_id.as_str()),
             turn: request.turn_id.to_string(),
             started: std::time::Instant::now(),
             missing_model_fields: [
@@ -373,7 +472,7 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
             .producer(&call.session.id)
             .ok_or_else(|| invalid("injection session is closed"))?;
         let boundary = hooks.sdk.model_request_before(input);
-        let result = super::dispatch(boundary, cancellation.as_ref()).await?;
+        let result = super::dispatch(boundary, cancellation).await?;
         let outcome = call
             .hooks
             .settle(EventType::ModelRequestBefore, Ok(result), &call.session.id)
@@ -404,6 +503,7 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
                 call: Some(call),
                 latest_usage: None,
                 approved_events: VecDeque::new(),
+                deferred_raw: VecDeque::new(),
             });
         }
         let prompt_index = if super::has_modification(&outcome)
@@ -429,7 +529,7 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
                 .insert(ADMITTED_PROMPT.into(), prompt_index.into());
         }
         call.started = std::time::Instant::now();
-        match self.inner.begin_turn(request, cancellation).await {
+        match Box::pin(self.inner.begin_turn(request, cancellation)).await {
             Ok(inner) => {
                 delivery.commit().map_err(LoopError::InvalidState)?;
                 Ok(HookedTurn::live(inner, Some(call)))
@@ -461,6 +561,7 @@ pub(crate) struct HookedTurn<T> {
     call: Option<Call>,
     latest_usage: Option<agentkit_core::Usage>,
     approved_events: VecDeque<ModelTurnEvent>,
+    deferred_raw: VecDeque<ModelTurnEvent>,
 }
 
 impl<T> HookedTurn<T> {
@@ -470,14 +571,15 @@ impl<T> HookedTurn<T> {
             call,
             latest_usage: None,
             approved_events: VecDeque::new(),
+            deferred_raw: VecDeque::new(),
         }
     }
 }
 
-#[async_trait]
 impl<T: ModelTurn> ModelTurn for HookedTurn<T> {
     fn on_cancelled(&mut self) {
         self.approved_events.clear();
+        self.deferred_raw.clear();
         if let TurnSource::Live(mut inner) = std::mem::replace(&mut self.source, TurnSource::Done) {
             inner.on_cancelled();
         }
@@ -485,12 +587,9 @@ impl<T: ModelTurn> ModelTurn for HookedTurn<T> {
 
     async fn next_event(
         &mut self,
-        cancellation: Option<TurnCancellation>,
+        cancellation: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-        {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled) {
             self.on_cancelled();
             return Err(LoopError::Cancelled);
         }
@@ -501,12 +600,14 @@ impl<T: ModelTurn> ModelTurn for HookedTurn<T> {
         // edited or blocked text and tool calls must never reach observers.
         let supplied = matches!(self.source, TurnSource::Supplied(_));
         let mut event = loop {
-            let event = match &mut self.source {
-                TurnSource::Done => return Ok(None),
-                TurnSource::Live(inner) => inner.next_event(cancellation.clone()).await,
-                TurnSource::Supplied(result) => Ok(result
-                    .take()
-                    .map(|result| ModelTurnEvent::Finished(*result))),
+            let event = if let Some(deferred) = self.deferred_raw.pop_front() {
+                Ok(Some(deferred))
+            } else {
+                match &mut self.source {
+                    TurnSource::Done => return Ok(None),
+                    TurnSource::Live(inner) => inner.next_event(cancellation).await,
+                    TurnSource::Supplied(result) => Ok(result.take().map(ModelTurnEvent::Finished)),
+                }
             };
             if self
                 .call
@@ -524,104 +625,23 @@ impl<T: ModelTurn> ModelTurn for HookedTurn<T> {
         let Some(call) = &self.call else {
             return event;
         };
+        // Box only the cold per-turn hook dispatch futures (Finished / Err) so the
+        // hot per-delta next_event future stays compact without per-token boxing.
         match &mut event {
             Ok(Some(ModelTurnEvent::Usage(usage))) => self.latest_usage = Some(usage.clone()),
             Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded)) => self.latest_usage = None,
             Ok(Some(ModelTurnEvent::Finished(result))) => {
-                let reported =
-                    super::usage::reported(result.usage.as_ref(), self.latest_usage.as_ref());
-                let mut input = ModelResponseAfterInput::new(
-                    Box::new(call.attempt.clone()),
-                    Box::new(if supplied {
-                        ExecutionEventExecution::SkippedSuppliedResult(
-                            agenthooksprotocol::ExecutionEventExecutionSkippedSuppliedResult::new(),
-                        )
-                    } else {
-                        ExecutionEventExecution::Executed(ExecutionEventExecutionExecuted::new())
-                    }),
-                    super::finish_reason(&result.finish_reason),
-                    Vec::new(),
-                    Box::new(call.model.clone()),
-                );
-                let gaps: Vec<_> = call
-                    .missing_model_fields
-                    .iter()
-                    .filter(|path| **path != "model.id" || result.model.is_none())
-                    .map(|path| {
-                        agenthooksprotocol::ModelResponseAfterInputGapsItem::new(
-                            *path,
-                            "adapter did not expose this required field; unknown is a placeholder",
-                        )
-                    })
-                    .collect();
-                if !gaps.is_empty() {
-                    input.gaps = Some(gaps);
-                }
-                input.session = Some(call.session.clone());
-                input.turn = Some(agenthooksprotocol::ModelResponseAfterInputTurn::new(
-                    &call.turn,
-                ));
-                // SDK 0.8 model.response.after forbids usage and latencyMs
-                // whenever execution is skipped, including supplied results.
-                if !supplied {
-                    input.usage = reported.as_ref().map(super::usage::attempt).map(Box::new);
-                    input.latency_ms =
-                        serde_json::Number::from_f64(call.started.elapsed().as_secs_f64() * 1000.0);
-                }
-                let mut extensions = agenthooksprotocol::Extensions::new();
-                if let Some(response_id) = &result.response_id {
-                    extensions.additional_properties.insert(
-                        "dev.kit.response".into(),
-                        super::object([("id", response_id.clone().into())]),
-                    );
-                }
-                if let Some(reasoning) = reported
-                    .as_ref()
-                    .and_then(|usage| usage.tokens.as_ref())
-                    .and_then(|tokens| tokens.reasoning_tokens)
-                {
-                    extensions.additional_properties.insert(
-                        "dev.kit.usage".into(),
-                        super::object([("reasoningTokens", reasoning.into())]),
-                    );
-                }
-                if !extensions.additional_properties.is_empty() {
-                    input.extensions = Some(Box::new(extensions));
-                }
-                if let Some(model) = &result.model {
-                    input.model.id = model.clone();
-                }
-                let input = input
-                    .with_sources()
-                    .with_items(super::messages(&result.output_items));
-                let boundary = call.hooks.sdk.model_response_after(input);
-                let outcome = super::dispatch(boundary, cancellation.as_ref()).await?;
-                let outcome = call
-                    .hooks
-                    .settle(EventType::ModelResponseAfter, Ok(outcome), &call.session.id)
-                    .ok_or_else(|| invalid("model response hook dispatch failed"))?;
-                if outcome.outcome.stopped || outcome.outcome.is_denied() {
-                    return Err(invalid("model response stopped by agent hook"));
-                }
-                if super::has_modification(&outcome)
-                    && let Event::ModelResponseAfter(edited) = outcome.event
-                {
-                    result.output_items = canonical_items(
-                        edited.0.items.iter().map(|item| item.0.as_ref()),
-                        &result.output_items,
-                    )?;
-                    if result.finish_reason == FinishReason::ToolCall
-                        && !result
-                            .output_items
-                            .iter()
-                            .flat_map(|item| &item.parts)
-                            .any(|part| matches!(part, Part::ToolCall(_)))
-                    {
-                        result.finish_reason = FinishReason::Completed;
-                    }
-                }
+                Box::pin(call.response_after(
+                    result,
+                    supplied,
+                    self.latest_usage.as_ref(),
+                    cancellation,
+                ))
+                .await?;
             }
-            Err(error) => call.failed(error, self.latest_usage.as_ref()).await,
+            Err(error) => {
+                Box::pin(call.failed(error, self.latest_usage.as_ref())).await;
+            }
             _ => {}
         }
         if call.hooks.intercepts_model_response()
@@ -646,6 +666,53 @@ impl<T: ModelTurn> ModelTurn for HookedTurn<T> {
         }
         event
     }
+
+    fn drain_ready(&mut self, out: &mut VecDeque<ModelTurnEvent>) {
+        while let Some(front) = self.approved_events.front() {
+            if matches!(
+                front,
+                ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+            ) {
+                return;
+            }
+            if let Some(event) = self.approved_events.pop_front() {
+                out.push_back(event);
+            }
+        }
+        if !self.deferred_raw.is_empty() {
+            return;
+        }
+        if self
+            .call
+            .as_ref()
+            .is_some_and(|call| call.hooks.intercepts_model_response())
+        {
+            return;
+        }
+        let TurnSource::Live(inner) = &mut self.source else {
+            return;
+        };
+        if self.call.is_none() {
+            inner.drain_ready(out);
+            return;
+        }
+        let mut batch = VecDeque::new();
+        inner.drain_ready(&mut batch);
+        while let Some(event) = batch.pop_front() {
+            if matches!(
+                event,
+                ModelTurnEvent::Finished(_) | ModelTurnEvent::ResponseAttemptSuperseded
+            ) {
+                self.deferred_raw.push_back(event);
+                self.deferred_raw.extend(batch);
+                return;
+            }
+            if let ModelTurnEvent::Usage(usage) = &event {
+                self.latest_usage = Some(usage.clone());
+            }
+            out.push_back(event);
+        }
+    }
 }
 
 fn invalid(message: &str) -> LoopError {
@@ -655,13 +722,13 @@ fn invalid(message: &str) -> LoopError {
 type ProjectedPart = agenthooksprotocol::inputs::PartInput<agenthooksprotocol::Attachment>;
 
 struct OriginalMessage<'a> {
-    item: &'a Item,
+    item: &'a Arc<Item>,
     groups: Vec<Vec<ProjectedPart>>,
     part_groups: HashMap<String, usize>,
 }
 
 impl<'a> OriginalMessage<'a> {
-    fn new(item: &'a Item, id: &str) -> Self {
+    fn new(item: &'a Arc<Item>, id: &str) -> Self {
         let mut groups = Vec::with_capacity(item.parts.len());
         let mut part_groups = HashMap::new();
         for (index, part) in item.parts.iter().enumerate() {
@@ -701,8 +768,8 @@ impl<'a> OriginalMessage<'a> {
 /// transcript or re-projecting native parts for every edited part.
 fn canonical_items<'a>(
     messages: impl IntoIterator<Item = &'a CanonicalMessage>,
-    originals: &[Item],
-) -> Result<Vec<Item>, LoopError> {
+    originals: &[Arc<Item>],
+) -> Result<Vec<Arc<Item>>, LoopError> {
     canonical_items_at(messages, originals, 0)
 }
 
@@ -710,9 +777,9 @@ fn canonical_items<'a>(
 /// opaque-part authority to the supplied original message scope.
 pub(super) fn canonical_items_at<'a>(
     messages: impl IntoIterator<Item = &'a CanonicalMessage>,
-    originals: &[Item],
+    originals: &[Arc<Item>],
     offset: usize,
-) -> Result<Vec<Item>, LoopError> {
+) -> Result<Vec<Arc<Item>>, LoopError> {
     let mut by_id = HashMap::with_capacity(originals.len());
     for (index, item) in originals.iter().enumerate() {
         let id = super::item_id(item, offset + index);
@@ -736,7 +803,7 @@ pub(super) fn canonical_items_at<'a>(
 fn canonical_item(
     message: &CanonicalMessage,
     original: Option<&OriginalMessage<'_>>,
-) -> Result<Item, LoopError> {
+) -> Result<Arc<Item>, LoopError> {
     if let Some(original) = original {
         if original.unchanged(message) {
             // Includes all provider state that intentionally has no projection.
@@ -789,14 +856,14 @@ fn canonical_item(
         remaining = &remaining[1..];
     }
     if let Some(original) = original {
-        let mut item = original.item.clone();
+        let mut item = original.item.as_ref().clone();
         if super::role(item.kind) != message.role {
             item.kind = kind;
         }
         item.parts = parts;
-        Ok(item)
+        Ok(Arc::new(item))
     } else {
-        Ok(Item::new(kind, parts))
+        Ok(Arc::new(Item::new(kind, parts)))
     }
 }
 

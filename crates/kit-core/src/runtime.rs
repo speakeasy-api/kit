@@ -26,7 +26,7 @@ use agentkit_tool_compose::{
 use agentkit_tool_skills::{Skill, SkillRegistry};
 use agentkit_tools_core::{
     PermissionRequest, Tool, ToolContext, ToolError, ToolExecutionOutcome, ToolName, ToolRequest,
-    ToolResult, ToolSource, ToolSpec,
+    ToolResult, ToolSource, ToolSpec, resolve_tool_spec,
 };
 use async_trait::async_trait;
 use futures_util::future::{Either, select};
@@ -3766,7 +3766,7 @@ impl SkillTreeSnapshot {
 struct CachedSkillSpec {
     snapshot: Arc<SkillTreeSnapshot>,
     cached_at: std::time::Instant,
-    spec: Option<ToolSpec>,
+    spec: Option<Arc<ToolSpec>>,
     names: BTreeSet<String>,
 }
 
@@ -3793,8 +3793,8 @@ impl SkillSpecCache {
         &self,
         roots: &[PathBuf],
         disk_ready: &[bool],
-        compute: impl FnOnce(&[PathBuf]) -> Option<ToolSpec>,
-    ) -> (Option<ToolSpec>, BTreeSet<String>) {
+        compute: impl FnOnce(&[PathBuf]) -> Option<Arc<ToolSpec>>,
+    ) -> (Option<Arc<ToolSpec>>, BTreeSet<String>) {
         #[cfg(not(unix))]
         {
             let _ = disk_ready;
@@ -3805,7 +3805,7 @@ impl SkillSpecCache {
                 })
                 .collect();
             let spec = compute(&canonical);
-            let names = DynamicSkillTool::base_names(spec.as_ref());
+            let names = DynamicSkillTool::base_names(spec.as_deref());
             (spec, names)
         }
         #[cfg(unix)]
@@ -3846,7 +3846,7 @@ impl SkillSpecCache {
                     .collect(),
             };
             let spec = compute(&canonical_roots);
-            let names = DynamicSkillTool::base_names(spec.as_ref());
+            let names = DynamicSkillTool::base_names(spec.as_deref());
 
             // Verify nothing changed on disk or finished storage recovery during
             // discovery before publishing the snapshot.
@@ -3921,13 +3921,14 @@ impl Tool for CachedLocalSkillTool {
         &self.static_spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
         let default_roots = default_skill_roots(&self.root);
         let default_count = default_roots.len();
         let mut roots = default_roots.clone();
         roots.extend(self.skill_directories.iter().cloned());
         let disk_ready = disk_ready_for_roots(&roots);
-        self.cache
+        let (spec, _) = self
+            .cache
             .get_or_refresh(&roots, &disk_ready, |canonical_roots| {
                 build_skill_registry_with_canonical_defaults(
                     &default_roots,
@@ -3939,8 +3940,8 @@ impl Tool for CachedLocalSkillTool {
                 .tool_registry()
                 .get(&ToolName::new("skill"))
                 .and_then(|tool| tool.current_spec())
-            })
-            .0
+            });
+        Some(spec)
     }
 
     fn proposed_requests(
@@ -3967,11 +3968,28 @@ impl Tool for CachedLocalSkillTool {
     }
 }
 
+struct CachedMergedSkillSpec {
+    base_spec: Option<Arc<ToolSpec>>,
+    plugin_snapshot: Arc<crate::plugins::ResolvedPlugins>,
+    spec: Arc<ToolSpec>,
+}
+
+fn option_arc_ptr_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 struct DynamicSkillTool {
     root: PathBuf,
     plugins: crate::plugins::PluginRuntime,
     spec: ToolSpec,
     base_cache: SkillSpecCache,
+    // Leaf lock guarding a purely derived ToolSpec cache; never held across
+    // nested spec computation or `.await`.
+    merged_cache: std::sync::Mutex<Option<CachedMergedSkillSpec>>,
 }
 
 impl DynamicSkillTool {
@@ -3993,10 +4011,11 @@ impl DynamicSkillTool {
             plugins,
             spec,
             base_cache: SkillSpecCache::default(),
+            merged_cache: std::sync::Mutex::new(None),
         })
     }
 
-    fn cached_base_spec(&self) -> (Option<ToolSpec>, BTreeSet<String>) {
+    fn cached_base_spec(&self) -> (Option<Arc<ToolSpec>>, BTreeSet<String>) {
         let roots = default_skill_roots(&self.root);
         let disk_ready = disk_ready_for_roots(&roots);
         self.base_cache
@@ -4055,15 +4074,30 @@ impl DynamicSkillTool {
             .collect()
     }
 
-    fn merged_spec(&self) -> ToolSpec {
+    fn cached_merged_spec(&self) -> Arc<ToolSpec> {
         let (base_spec, mut names) = self.cached_base_spec();
         let snapshot = self.plugins.snapshot();
+        {
+            let guard = match self.merged_cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.as_ref()
+                && Arc::ptr_eq(&cached.plugin_snapshot, &snapshot)
+                && option_arc_ptr_eq(&cached.base_spec, &base_spec)
+            {
+                return Arc::clone(&cached.spec);
+            }
+        }
         let plugin_skills = snapshot
             .skills
             .iter()
             .filter(|skill| names.insert(skill.name.clone()))
             .collect::<Vec<_>>();
-        let mut spec = base_spec.unwrap_or_else(|| self.spec.clone());
+        let mut spec = base_spec
+            .as_deref()
+            .cloned()
+            .unwrap_or_else(|| self.spec.clone());
         if names.is_empty() {
             if let Some(name) = spec.input_schema["properties"]["name"].as_object_mut() {
                 name.remove("enum");
@@ -4079,6 +4113,16 @@ impl DynamicSkillTool {
                 let _ = writeln!(spec.description, "- {}: {}", skill.name, skill.description);
             }
         }
+        let spec = Arc::new(spec);
+        let mut guard = match self.merged_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(CachedMergedSkillSpec {
+            base_spec,
+            plugin_snapshot: snapshot,
+            spec: Arc::clone(&spec),
+        });
         spec
     }
 }
@@ -4096,8 +4140,8 @@ impl Tool for DynamicSkillTool {
         &self.spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        Some(self.merged_spec())
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        Some(Some(self.cached_merged_spec()))
     }
 
     fn proposed_requests(
@@ -4274,12 +4318,8 @@ pub struct ComposeOnly {
 }
 
 impl ToolSource for ComposeOnly {
-    fn specs(&self) -> Vec<ToolSpec> {
-        vec![
-            self.backgroundable
-                .current_spec()
-                .unwrap_or_else(|| self.backgroundable.spec().clone()),
-        ]
+    fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
+        self.backgroundable.cached_specs_slice()
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -4612,16 +4652,23 @@ impl Drop for BackgroundJobGuard {
     }
 }
 
+struct ResolvedComposeSpec {
+    spec: Arc<ToolSpec>,
+    slice: Arc<[Arc<ToolSpec>]>,
+}
+
 struct CachedComposeSpec {
-    inner_spec: ToolSpec,
-    hidden_specs: Vec<ToolSpec>,
-    spec: ToolSpec,
+    inner_spec: Arc<ToolSpec>,
+    hidden_specs: Arc<[Arc<ToolSpec>]>,
+    spec: Arc<ToolSpec>,
+    specs_slice: Arc<[Arc<ToolSpec>]>,
 }
 
 #[derive(Clone)]
 struct BackgroundableCompose {
     inner: ComposeTool,
     spec: ToolSpec,
+    static_specs: Arc<[Arc<ToolSpec>]>,
     background_jobs: BackgroundJobs,
     root: PathBuf,
     hidden_tools: agentkit_tools_core::ToolRegistry,
@@ -4638,14 +4685,60 @@ impl BackgroundableCompose {
         hidden_tools: agentkit_tools_core::ToolRegistry,
     ) -> Self {
         let spec = backgroundable_spec(inner.spec().clone());
+        let static_specs: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::new(spec.clone())]);
         Self {
             inner,
             spec,
+            static_specs,
             background_jobs,
             root,
             hidden_tools,
             cached_spec: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    fn resolve_cached(&self) -> Option<ResolvedComposeSpec> {
+        let inner_spec = resolve_tool_spec(&self.inner)?;
+        let hidden_specs = self.hidden_tools.specs();
+        {
+            let guard = match self.cached_spec.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.as_ref()
+                && ((Arc::ptr_eq(&cached.inner_spec, &inner_spec)
+                    && Arc::ptr_eq(&cached.hidden_specs, &hidden_specs))
+                    || (cached.inner_spec == inner_spec && cached.hidden_specs == hidden_specs))
+            {
+                return Some(ResolvedComposeSpec {
+                    spec: Arc::clone(&cached.spec),
+                    slice: Arc::clone(&cached.specs_slice),
+                });
+            }
+        }
+        let mut next = (*inner_spec).clone();
+        next.description = hidden_tool_description(hidden_specs.iter().map(AsRef::as_ref));
+        let spec = Arc::new(backgroundable_spec(next));
+        let specs_slice: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&spec)]);
+        let mut guard = match self.cached_spec.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(CachedComposeSpec {
+            inner_spec,
+            hidden_specs,
+            spec: Arc::clone(&spec),
+            specs_slice: Arc::clone(&specs_slice),
+        });
+        Some(ResolvedComposeSpec {
+            spec,
+            slice: specs_slice,
+        })
+    }
+
+    fn cached_specs_slice(&self) -> Arc<[Arc<ToolSpec>]> {
+        self.resolve_cached()
+            .map_or_else(|| Arc::clone(&self.static_specs), |resolved| resolved.slice)
     }
 
     fn sanitized(mut request: ToolRequest) -> Result<ToolRequest, ToolError> {
@@ -4679,34 +4772,8 @@ impl Tool for BackgroundableCompose {
         &self.spec
     }
 
-    fn current_spec(&self) -> Option<ToolSpec> {
-        let inner_spec = self.inner.current_spec()?;
-        let hidden_specs = self.hidden_tools.specs();
-        {
-            let guard = match self.cached_spec.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if let Some(cached) = guard.as_ref()
-                && cached.inner_spec == inner_spec
-                && cached.hidden_specs == hidden_specs
-            {
-                return Some(cached.spec.clone());
-            }
-        }
-        let mut next = inner_spec.clone();
-        next.description = hidden_tool_description(&hidden_specs);
-        let spec = backgroundable_spec(next);
-        let mut guard = match self.cached_spec.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = Some(CachedComposeSpec {
-            inner_spec,
-            hidden_specs,
-            spec: spec.clone(),
-        });
-        Some(spec)
+    fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
+        Some(self.resolve_cached().map(|resolved| resolved.spec))
     }
 
     fn proposed_requests(
@@ -4964,7 +5031,7 @@ fn open_skill_name(input_schema: &mut Value) {
     }
 }
 
-fn hidden_tool_description(catalog: &[ToolSpec]) -> String {
+fn hidden_tool_description<'a>(catalog: impl IntoIterator<Item = &'a ToolSpec>) -> String {
     let mut description = RunletBackend.description(None);
     description.push_str(
         "\n\nHidden callable tools. Each entry includes the exact compact JSON schemas \
@@ -5004,7 +5071,7 @@ impl ComposeBackend for HiddenRunletBackend {
     }
 
     async fn execute(&self, mut run: BackendRun) -> Result<Value, ComposeOutcome> {
-        run.visible_specs = self.0.specs();
+        run.visible_specs = self.0.specs().iter().map(|spec| (**spec).clone()).collect();
         if let Some(skill) = run
             .visible_specs
             .iter_mut()
@@ -5437,7 +5504,7 @@ mod additional_directory_tests {
         #[derive(Clone)]
         struct Observer;
         impl LoopObserver for Observer {
-            fn handle_event(&self, _event: agentkit_loop::ObservedEvent) {}
+            fn handle_event(&self, _event: &agentkit_loop::ObservedEvent) {}
         }
 
         let root = tempfile::tempdir().unwrap();
@@ -5667,7 +5734,8 @@ mod user_question_tests {
             Vec::new(),
         );
         assert!(
-            DynamicSkillTool::base_names(cached_tool.current_spec().as_ref()).contains("alpha")
+            DynamicSkillTool::base_names(resolve_tool_spec(&cached_tool).as_deref())
+                .contains("alpha")
         );
 
         let target_b = target_b_parent.path().join("moved-agents");
@@ -5677,7 +5745,8 @@ mod user_question_tests {
         assert!(!link_snap.validate(&link_roots, &[true], link_cutoff));
 
         assert!(
-            DynamicSkillTool::base_names(cached_tool.current_spec().as_ref()).contains("alpha")
+            DynamicSkillTool::base_names(resolve_tool_spec(&cached_tool).as_deref())
+                .contains("alpha")
         );
         let request = ToolRequest::new(
             agentkit_core::ToolCallId::new("call-alpha"),

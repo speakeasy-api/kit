@@ -4,6 +4,7 @@ use agentkit_core::{Item, ItemKind, MetadataMap, SessionId, ToolCallPart, ToolRe
 use agentkit_http::{
     HeaderMap, Http, HttpClient, HttpError, HttpRequest, HttpResponse, StatusCode,
 };
+use async_trait::async_trait;
 use serde_json::json;
 
 fn request() -> TurnRequest {
@@ -22,15 +23,15 @@ fn request() -> TurnRequest {
         session_id: SessionId::new("projection"),
         turn_id: TurnId::new("replay"),
         transcript: vec![
-            Item::new(
+            Arc::new(Item::new(
                 ItemKind::Assistant,
                 vec![Part::ToolCall(ToolCallPart::new("a", "compose", json!({})))],
-            ),
-            Item::new(
+            )),
+            Arc::new(Item::new(
                 ItemKind::Assistant,
                 vec![Part::ToolCall(ToolCallPart::new("b", "shell", json!({})))],
-            ),
-            Item::new(
+            )),
+            Arc::new(Item::new(
                 ItemKind::Tool,
                 vec![Part::ToolResult(ToolResultPart::success(
                     "a",
@@ -43,17 +44,17 @@ fn request() -> TurnRequest {
                         )),
                     ]),
                 ))],
-            ),
-            Item::new(
+            )),
+            Arc::new(Item::new(
                 ItemKind::Tool,
                 vec![Part::ToolResult(ToolResultPart::success(
                     "b",
                     ToolOutput::Text("parallel result".into()),
                 ))],
-            ),
-            Item::text(ItemKind::User, "continue"),
+            )),
+            Arc::new(Item::text(ItemKind::User, "continue")),
         ],
-        available_tools: vec![],
+        available_tools: Arc::default(),
         cache: None,
         metadata: MetadataMap::new(),
     }
@@ -95,10 +96,14 @@ fn projection_preserves_canonical_native_metadata_and_replay() {
 fn whole_item_batch_keeps_all_results_before_multiple_direct_images() {
     let mut request = request();
     let second_call = request.transcript.remove(1);
-    request.transcript[0].parts.extend(second_call.parts);
+    Arc::make_mut(&mut request.transcript[0])
+        .parts
+        .extend(Arc::unwrap_or_clone(second_call).parts);
     let second_result = request.transcript.remove(2);
-    request.transcript[1].parts.extend(second_result.parts);
-    let Part::ToolResult(result) = &mut request.transcript[1].parts[1] else {
+    Arc::make_mut(&mut request.transcript[1])
+        .parts
+        .extend(Arc::unwrap_or_clone(second_result).parts);
+    let Part::ToolResult(result) = &mut Arc::make_mut(&mut request.transcript[1]).parts[1] else {
         panic!()
     };
     result.output = ToolOutput::Parts(vec![
@@ -254,7 +259,7 @@ fn detached_request() -> TurnRequest {
         .metadata
         .insert("diagnostic".into(), json!("preserve me"));
     result.is_error = true;
-    request.transcript[2].parts = vec![Part::ToolResult(ToolResultPart::success("a", ToolOutput::Text(
+    Arc::make_mut(&mut request.transcript[2]).parts = vec![Part::ToolResult(ToolResultPart::success("a", ToolOutput::Text(
         "Tool compose is now running in the background. The result will be delivered when it completes.".into()
     )))];
     let mut notification = Item::new(
@@ -270,7 +275,7 @@ fn detached_request() -> TurnRequest {
         .metadata
         .insert("delivery".into(), json!("deferred"));
     // Another foreground call is still outstanding when notification arrives.
-    request.transcript.insert(3, notification);
+    request.transcript.insert(3, Arc::new(notification));
     request
 }
 
@@ -342,7 +347,7 @@ async fn detached_notifications_deliver_once_even_on_native_transport() {
 #[test]
 fn arbitrary_structured_results_are_not_detached_notifications() {
     let mut request = detached_request();
-    request.transcript[3].parts[0] = Part::text("Unrelated notification");
+    Arc::make_mut(&mut request.transcript[3]).parts[0] = Part::text("Unrelated notification");
     let expected = request.transcript[3].clone();
     let projected = project_tool_output_images(request, false).unwrap();
     assert_eq!(projected.transcript[3], expected);
@@ -352,7 +357,8 @@ fn arbitrary_structured_results_are_not_detached_notifications() {
 fn detached_output_traversal_is_bounded_in_both_modes() {
     for native in [false, true] {
         let mut request = detached_request();
-        let Part::Structured(result) = &mut request.transcript[3].parts[1] else {
+        let Part::Structured(result) = &mut Arc::make_mut(&mut request.transcript[3]).parts[1]
+        else {
             panic!()
         };
         let mut nested = json!({"Text": {"text": "deep", "metadata": {}}});
@@ -370,7 +376,8 @@ fn detached_output_traversal_is_bounded_in_both_modes() {
                 .contains("traversal budget")
         );
         let mut request = detached_request();
-        let Part::Structured(result) = &mut request.transcript[3].parts[1] else {
+        let Part::Structured(result) = &mut Arc::make_mut(&mut request.transcript[3]).parts[1]
+        else {
             panic!()
         };
         result.value["output"] =

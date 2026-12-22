@@ -558,7 +558,7 @@ fn canonical_code(code: &str) -> &str {
 pub(crate) struct RetryLog;
 
 impl agentkit_loop::LoopObserver for RetryLog {
-    fn handle_event(&self, event: agentkit_loop::ObservedEvent) {
+    fn handle_event(&self, event: &agentkit_loop::ObservedEvent) {
         let agentkit_loop::AgentEvent::ProviderRetry(retry) = &event.event else {
             return;
         };

@@ -70,9 +70,9 @@ pub(crate) enum PromptRecord {
 }
 
 impl PromptRecord {
-    fn replace(&self, transcript: &[agentkit_core::Item]) -> Result<(), String> {
+    fn replace(&self, transcript: &[Arc<agentkit_core::Item>]) -> Result<(), String> {
         match self {
-            Self::Session(observer) => observer.replace(transcript),
+            Self::Session(observer) => observer.replace_items(transcript.iter().map(Arc::as_ref)),
             Self::Transient(recorded) => {
                 recorded.replace(transcript);
                 Ok(())
@@ -105,7 +105,7 @@ impl PromptHook {
         admitted: bool,
     ) -> Result<bool, LoopError> {
         self.hooks
-            .wait_session_start(&ctx.session_id.to_string())
+            .wait_session_start(ctx.session_id.as_str())
             .await
             .map_err(LoopError::InvalidState)?;
         let message = index.map(|index| super::message(&cursor[index], index));
@@ -121,7 +121,7 @@ impl PromptHook {
             return Ok(true);
         };
         // Capture before dispatch so a late outcome cannot reach a resumed session.
-        let producer = self.hooks.injections.producer(&ctx.session_id.to_string());
+        let producer = self.hooks.injections.producer(ctx.session_id.as_str());
         // A new turn starts clean of any context an earlier turn left undelivered.
         if event_type == EventType::TurnStart
             && let Some(producer) = &producer
@@ -134,7 +134,7 @@ impl PromptHook {
                 Vec::new(),
                 "user",
             ));
-            input.session = Some(self.hooks.session(&ctx.session_id.to_string()));
+            input.session = Some(self.hooks.session(ctx.session_id.as_str()));
             input.turn = Some(UserMessageInboundInputTurn::new(turn_id.to_string()));
             super::dispatch(
                 self.hooks.sdk.user_message_inbound(
@@ -156,13 +156,13 @@ impl PromptHook {
                 trigger,
                 TurnStartInputTurn::new(turn_id.to_string()),
             )
-            .with_session(self.hooks.session(&ctx.session_id.to_string()));
+            .with_session(self.hooks.session(ctx.session_id.as_str()));
             // Start delivery owns the session's observation gate until the SDK
             // finishes. Dropping the admission wait must not drop a start that
             // has not reached the transport yet, or allow its end to overtake it.
             let guard = self
                 .hooks
-                .turn_delivery(&ctx.session_id.to_string())
+                .turn_delivery(ctx.session_id.as_str())
                 .lock_owned()
                 .await;
             let sdk = Arc::clone(&self.hooks.sdk);
@@ -206,7 +206,7 @@ impl PromptHook {
         }
         let mut settled = self
             .hooks
-            .settle(event_type, result, &ctx.session_id.to_string())
+            .settle(event_type, result, ctx.session_id.as_str())
             .map(Ok);
         // Injected context is request-local and turn-scoped: it waits for this
         // turn's first model request, never enters the admitted prompt, and is
@@ -270,7 +270,8 @@ impl PromptHook {
                             .rev()
                             .find(|item| item.kind == ItemKind::User)
                     {
-                        user.metadata
+                        Arc::make_mut(user)
+                            .metadata
                             .insert(ACP_MESSAGE_ID.into(), identity.clone());
                     }
                     cursor.splice(start.., replacement);
@@ -298,6 +299,7 @@ impl PromptHook {
                     return Ok(true);
                 }
                 if let Some(prompt) = cursor.get_mut(index) {
+                    let prompt = Arc::make_mut(prompt);
                     prompt.parts.retain(|part| super::part_text(part).is_none());
                     prompt.parts.insert(0, Part::text(text));
                 }
@@ -314,7 +316,7 @@ impl PromptHook {
         Ok(accepted)
     }
 
-    fn persist(&self, cursor: &[agentkit_core::Item], ctx: &LoopCtx<'_>) {
+    fn persist(&self, cursor: &[Arc<agentkit_core::Item>], ctx: &LoopCtx<'_>) {
         if let Err(error) = self.record.replace(cursor) {
             ctx.emitter.emit(AgentEvent::Warning {
                 message: format!("could not persist agent hook prompt edit: {error}"),
@@ -336,9 +338,7 @@ impl LoopMutator for PromptHook {
         ) {
             return Ok(());
         }
-        self.hooks
-            .drain_turn_events(&ctx.session_id.to_string())
-            .await;
+        self.hooks.drain_turn_events(ctx.session_id.as_str()).await;
         // Consume the append count before awaiting policy, including cancellation.
         let pending = self.batch.0.swap(0, Ordering::Relaxed);
         let start = cursor
@@ -353,7 +353,7 @@ impl LoopMutator for PromptHook {
         // CLI and ACP expose user prompts. Internal notifications are external.
         let trigger = if index.is_none_or(|index| cursor[index].kind != ItemKind::User)
             || self.channel == "a2a"
-            || self.hooks.injections.is_child(&ctx.session_id.to_string())
+            || self.hooks.injections.is_child(ctx.session_id.as_str())
         {
             TurnStartInputTrigger::External
         } else {
@@ -377,7 +377,7 @@ impl LoopMutator for PromptHook {
         };
         let new_turn = ctx.turn_id.is_some_and(|turn| {
             self.hooks
-                .claim_turn_start(&ctx.session_id.to_string(), &turn.to_string())
+                .claim_turn_start(ctx.session_id.as_str(), turn.as_str())
         });
         let accepted = matches!(arrival, Ok(true));
         let index = match arrival {
@@ -393,7 +393,7 @@ impl LoopMutator for PromptHook {
                             trigger,
                             TurnStartInputTurn::new(turn_id.to_string()),
                         )
-                        .with_session(self.hooks.session(&ctx.session_id.to_string()));
+                        .with_session(self.hooks.session(ctx.session_id.as_str()));
                         super::settle(
                             EventType::TurnStart,
                             super::dispatch(self.hooks.sdk.turn_start(input.with_sources()), None)

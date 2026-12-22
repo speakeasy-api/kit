@@ -202,7 +202,7 @@ impl Invocation {
             _ => ("Calling tool", "other"),
         };
         let mut start = Map::from_iter([
-            ("toolCallId".into(), Value::from(request.call_id.0.clone())),
+            ("toolCallId".into(), Value::from(request.call_id.as_str())),
             ("name".into(), Value::from(name)),
             ("title".into(), Value::from(title)),
             ("kind".into(), Value::from(kind)),
@@ -231,8 +231,8 @@ impl Invocation {
                 start.insert("locations".into(), locations);
             }
         }
-        let session = request.session_id.0.clone();
-        let call = request.call_id.0.clone();
+        let session = request.session_id.to_string();
+        let call = request.call_id.to_string();
         let terminal = Update {
             session: session.clone(),
             call: call.clone(),
@@ -280,11 +280,11 @@ pub(crate) fn location(request: &ToolRequest, path: &Path, line: u32) {
         return;
     };
     publish(Update {
-        session: request.session_id.0.clone(),
-        call: request.call_id.0.clone(),
+        session: request.session_id.to_string(),
+        call: request.call_id.to_string(),
         start: None,
         patch: Some(Arc::new(Value::Object(Map::from_iter([
-            ("toolCallId".into(), Value::from(request.call_id.0.clone())),
+            ("toolCallId".into(), Value::from(request.call_id.as_str())),
             ("locations".into(), locations),
         ])))),
         ok: false,
@@ -337,11 +337,11 @@ pub(crate) fn diff(request: &ToolRequest, path: &Path, old: Option<&str>, new: O
         return;
     };
     publish(Update {
-        session: request.session_id.0.clone(),
-        call: request.call_id.0.clone(),
+        session: request.session_id.to_string(),
+        call: request.call_id.to_string(),
         start: None,
         patch: Some(Arc::new(Value::Object(Map::from_iter([
-            ("toolCallId".into(), Value::from(request.call_id.0.clone())),
+            ("toolCallId".into(), Value::from(request.call_id.as_str())),
             ("content".into(), Value::Array(vec![content])),
         ])))),
         ok: false,

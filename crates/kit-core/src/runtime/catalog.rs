@@ -24,7 +24,7 @@ pub(super) struct Catalog {
 #[derive(Default)]
 pub(crate) struct Snapshot {
     pub(super) local_len: usize,
-    pub(super) spec: OnceLock<Option<agentkit_tools_core::ToolSpec>>,
+    pub(super) spec: OnceLock<Option<Arc<agentkit_tools_core::ToolSpec>>>,
     pub(super) skills: Arc<[Skill]>,
     pub(super) resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
 }

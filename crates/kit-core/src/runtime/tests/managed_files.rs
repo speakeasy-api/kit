@@ -141,14 +141,14 @@ async fn managed_files_compose_reaches_native_wire_and_survives_restart() {
         let request = TurnRequest {
             session_id: SessionId::new(fixture.session.clone()),
             turn_id: TurnId::new("wire"),
-            transcript: vec![Item::new(
+            transcript: vec![Arc::new(Item::new(
                 ItemKind::Tool,
                 vec![Part::ToolResult(ToolResultPart::success(
                     "image-call",
                     output,
                 ))],
-            )],
-            available_tools: Vec::new(),
+            ))],
+            available_tools: Arc::default(),
             cache: None,
             metadata: MetadataMap::new(),
         };

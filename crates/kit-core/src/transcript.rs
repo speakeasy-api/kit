@@ -52,7 +52,7 @@ pub fn repair_unanswered_tool_calls(transcript: &mut Vec<Item>) -> Vec<Item> {
             .parts
             .iter()
             .filter_map(|part| match part {
-                Part::ToolCall(call) if !answered.contains(call.id.0.as_str()) => {
+                Part::ToolCall(call) if !answered.contains(call.id.as_str()) => {
                     Some(missing_result_part(call.id.clone()))
                 }
                 _ => None,
@@ -292,7 +292,7 @@ pub(crate) fn fork_boundaries(
 /// invoking `visit(source, prefix_len, source_end_idx)` without computing digests
 /// up front so callers can hash selectively or reuse cached prefix digests.
 pub(crate) fn scan_fork_boundaries(
-    transcript: &[Item],
+    transcript: &[impl std::borrow::Borrow<Item>],
     message_id_key: &str,
     is_replayable_part: impl Fn(&Part) -> bool,
     mut visit: impl FnMut(ForkBoundarySource<'_>, usize, usize),
@@ -300,7 +300,7 @@ pub(crate) fn scan_fork_boundaries(
     let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
     let mut active = Vec::with_capacity(transcript.len());
     for (idx, item) in transcript.iter().enumerate() {
-        if !crate::protocols::acp::model_switch::is_compact_marker(item) {
+        if !crate::protocols::acp::model_switch::is_compact_marker(item.borrow()) {
             active.push(idx);
         }
     }
@@ -317,7 +317,7 @@ pub(crate) fn scan_fork_boundaries(
 
     let mut pos = 0;
     while pos < active.len() {
-        let item = &transcript[active[pos]];
+        let item = transcript[active[pos]].borrow();
         match item.kind {
             ItemKind::User if !crate::compaction::is_compaction_summary(item) => {
                 if let Some(id) = item
@@ -344,8 +344,10 @@ pub(crate) fn scan_fork_boundaries(
             ItemKind::Assistant => {
                 let mut first_agent_id: Option<&str> = None;
                 seen_agent_ids.clear();
-                while pos < active.len() && transcript[active[pos]].kind == ItemKind::Assistant {
-                    let run_item = &transcript[active[pos]];
+                while pos < active.len()
+                    && transcript[active[pos]].borrow().kind == ItemKind::Assistant
+                {
+                    let run_item = transcript[active[pos]].borrow();
                     for part in &run_item.parts {
                         match part {
                             Part::Text(text) if is_replayable_part(part) => {
@@ -368,7 +370,7 @@ pub(crate) fn scan_fork_boundaries(
                                 }
                             }
                             Part::ToolCall(call) if !call.id.0.is_empty() => {
-                                tool_id_counts.entry(call.id.0.as_str()).or_default().0 += 1;
+                                tool_id_counts.entry(call.id.as_str()).or_default().0 += 1;
                             }
                             _ => {}
                         }
@@ -388,10 +390,7 @@ pub(crate) fn scan_fork_boundaries(
                     if let Part::ToolResult(result) = part
                         && !result.call_id.0.is_empty()
                     {
-                        tool_id_counts
-                            .entry(result.call_id.0.as_str())
-                            .or_default()
-                            .1 += 1;
+                        tool_id_counts.entry(result.call_id.as_str()).or_default().1 += 1;
                     }
                 }
                 pos += 1;
@@ -416,7 +415,7 @@ pub(crate) fn scan_fork_boundaries(
     let mut pos = 0;
     while pos < active.len() {
         let idx = active[pos];
-        let item = &transcript[idx];
+        let item = transcript[idx].borrow();
 
         if crate::compaction::is_compaction_summary(item) {
             if let Some(ids) = item
@@ -455,7 +454,7 @@ pub(crate) fn scan_fork_boundaries(
                 {
                     let mut group_start = pos;
                     while group_start > 0 {
-                        let prev = &transcript[active[group_start - 1]];
+                        let prev = transcript[active[group_start - 1]].borrow();
                         if prev.kind == ItemKind::Context
                             && prev.metadata.get(prompt_group_key).and_then(Value::as_str)
                                 == Some(id)
@@ -482,9 +481,11 @@ pub(crate) fn scan_fork_boundaries(
                 run_items.clear();
                 let mut last_text_id: Option<&str> = None;
                 let mut run_interrupted = false;
-                while pos < active.len() && transcript[active[pos]].kind == ItemKind::Assistant {
+                while pos < active.len()
+                    && transcript[active[pos]].borrow().kind == ItemKind::Assistant
+                {
                     let run_idx = active[pos];
-                    let run_item = &transcript[run_idx];
+                    let run_item = transcript[run_idx].borrow();
                     run_items.push(run_item);
                     if is_interrupted_assistant(run_item) {
                         run_interrupted = true;
@@ -516,7 +517,7 @@ pub(crate) fn scan_fork_boundaries(
                     batch_last_displayed_call = None;
                     batch_had_synthetic_result = false;
                     for (call_item_idx, call) in calls.drain(..) {
-                        let call_id = call.id.0.as_str();
+                        let call_id = call.id.as_str();
                         if call_id.is_empty() || !open_calls.insert(call_id) {
                             prefix_tainted = true;
                         } else {
@@ -545,7 +546,7 @@ pub(crate) fn scan_fork_boundaries(
                 let mut answered_any = false;
                 for part in &item.parts {
                     if let Part::ToolResult(result) = part {
-                        let call_id = result.call_id.0.as_str();
+                        let call_id = result.call_id.as_str();
                         if open_calls.remove(call_id) {
                             answered_any = true;
                             if is_repaired_tool_result(result) {
@@ -571,7 +572,7 @@ pub(crate) fn scan_fork_boundaries(
                     visit(
                         ForkBoundarySource::AfterToolCall {
                             call_id: anchor_id,
-                            call_item: &transcript[call_item_idx],
+                            call_item: transcript[call_item_idx].borrow(),
                             call,
                             result_item: item,
                         },
@@ -610,7 +611,7 @@ pub fn has_unanswered_tool_calls(transcript: &[Item]) -> bool {
         .iter()
         .flat_map(|item| &item.parts)
         .any(|part| match part {
-            Part::ToolCall(call) => !answered.contains(call.id.0.as_str()),
+            Part::ToolCall(call) => !answered.contains(call.id.as_str()),
             _ => false,
         })
 }
@@ -627,7 +628,7 @@ fn answered_calls(transcript: &[Item]) -> HashSet<&str> {
         .iter()
         .flat_map(|item| &item.parts)
         .filter_map(|part| match part {
-            Part::ToolResult(result) => Some(result.call_id.0.as_str()),
+            Part::ToolResult(result) => Some(result.call_id.as_str()),
             _ => None,
         })
         .collect()
@@ -761,7 +762,7 @@ mod tests {
         let Part::ToolResult(repaired) = &transcript[2].parts[0] else {
             panic!("expected a tool result");
         };
-        assert_eq!(repaired.call_id.0, "call-1");
+        assert_eq!(repaired.call_id.as_str(), "call-1");
         assert!(repaired.is_error);
         assert!(!has_unanswered_tool_calls(&transcript));
     }

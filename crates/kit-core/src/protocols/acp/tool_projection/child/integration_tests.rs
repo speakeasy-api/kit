@@ -81,9 +81,12 @@ async fn successful_subagent_prompt_and_fork_project_before_completion_on_both_p
                 .map(|update| serde_json::to_value(update.v2().unwrap()).unwrap())
                 .collect::<Vec<_>>();
             for events in [&first, &second] {
-                assert_eq!(events[0]["toolCallId"], request.call_id.0);
+                assert_eq!(events[0]["toolCallId"], request.call_id.as_str());
                 assert_eq!(events.last().unwrap()["status"], "completed");
-                assert_eq!(events.last().unwrap()["toolCallId"], request.call_id.0);
+                assert_eq!(
+                    events.last().unwrap()["toolCallId"],
+                    request.call_id.as_str()
+                );
             }
             if !child_v2 {
                 let content = first

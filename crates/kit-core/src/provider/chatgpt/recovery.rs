@@ -47,7 +47,7 @@ impl ResponsesSession {
     pub(super) async fn begin(
         &self,
         request: TurnRequest,
-        cancel: Option<TurnCancellation>,
+        cancel: Option<&TurnCancellation>,
     ) -> Result<ResponsesTurn, LoopError> {
         // A non-waiting lease extends upstream's exclusive checkout across the
         // gap between a failed stream and its replacement. No callback can wait
@@ -262,7 +262,7 @@ impl ResponsesTurn {
             let checkpoint = controller.handle().checkpoint();
             self.pending = Some(Pending::Opening {
                 controller,
-                future: Box::pin(async move { live.begin_turn(request, Some(checkpoint)).await }),
+                future: Box::pin(async move { live.begin_turn(request, Some(&checkpoint)).await }),
             });
         }
         let Some(Pending::Opening { future, .. }) = &mut self.pending else {
@@ -280,18 +280,32 @@ impl ResponsesTurn {
         Ok(())
     }
 
+    pub(super) fn drain_ready(&mut self, out: &mut std::collections::VecDeque<ModelTurnEvent>) {
+        if self.done || self.pending.is_some() || self.tracker.prior.attempts > 0 {
+            return;
+        }
+        let before = out.len();
+        self.inner.drain_ready(out);
+        if out.len() > before {
+            self.emitted = true;
+            if self.replay.as_ref().is_some_and(|r| !r.replace) {
+                self.replay = None;
+            }
+        }
+    }
+
     pub(super) async fn next_event(
         &mut self,
-        cancel: Option<TurnCancellation>,
+        cancel: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         if self.done {
             return Ok(None);
         }
         loop {
             if self.pending.is_some() {
-                self.reopen(cancel.as_ref()).await?;
+                Box::pin(self.reopen(cancel)).await?;
             }
-            let next = self.inner.next_event(cancel.clone());
+            let next = self.inner.next_event(cancel);
             let result = if self.tracker.prior.attempts == 0 {
                 next.await
             } else {

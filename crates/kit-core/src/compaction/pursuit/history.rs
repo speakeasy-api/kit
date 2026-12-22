@@ -2,6 +2,7 @@
 use crate::compaction::truncate_head_tail_bytes;
 use agentkit_core::Item;
 use serde::Deserialize;
+use std::sync::Arc;
 
 const HISTORY: &str = "kit.persistent.history";
 const LINE_BYTES: usize = 512;
@@ -18,7 +19,7 @@ fn budget_bytes(context_window: usize) -> usize {
     (context_window / 20).min(16_000) * 4
 }
 
-pub(in crate::compaction) fn load(items: &[Item], context_window: usize) -> History {
+pub(in crate::compaction) fn load(items: &[Arc<Item>], context_window: usize) -> History {
     // Discovery is append-only. Count every settled round since the last
     // compaction, but only normalize the suffix that could fit the brief.
     let budget = budget_bytes(context_window);
@@ -112,6 +113,7 @@ impl History {
 #[allow(clippy::disallowed_macros, clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::compaction::tests::shared;
     use agentkit_core::ItemKind;
 
     fn outcome(text: &str) -> Item {
@@ -126,22 +128,22 @@ mod tests {
     #[test]
     fn resumes_latest_snapshot_and_recovers_unsaved_outcome_once() {
         let mut first = Item::text(ItemKind::Assistant, "decision");
-        load(&[outcome("fixed\n  build")], 4096).save(&mut first);
+        load(&shared([outcome("fixed\n  build")]), 4096).save(&mut first);
         let mut summary = Item::text(ItemKind::User, "summary");
-        load(&[first], 4096).save(&mut summary);
+        load(&shared([first]), 4096).save(&mut summary);
         let mut next = Item::text(ItemKind::Assistant, "decision");
         load(
-            &[
+            &shared([
                 summary.clone(),
                 outcome("Failed:\t tests"),
                 Item::text(ItemKind::User, "continue"),
-            ],
+            ]),
             4096,
         )
         .save(&mut next);
         let replay: Item = serde_json::from_value(serde_json::to_value(next).unwrap()).unwrap();
         assert_eq!(
-            load(&[summary, replay, outcome("")], 4096).render(),
+            load(&shared([summary, replay, outcome("")]), 4096).render(),
             "fixed build\nFailed: tests\n(no outcome reported)"
         );
     }
@@ -152,13 +154,16 @@ mod tests {
         load(&[], 4096).save(&mut legacy);
         assert!(!legacy.metadata.contains_key(HISTORY));
         let mut first = legacy.clone();
-        load(&[outcome("saved")], 4096).save(&mut first);
+        load(&shared([outcome("saved")]), 4096).save(&mut first);
         let mut broken = legacy.clone();
         broken.metadata.insert(
             HISTORY.into(),
             serde_json::json!({"total":0,"lines":["bad"]}),
         );
-        assert_eq!(load(&[first, broken, legacy], 4096).render(), "saved");
+        assert_eq!(
+            load(&shared([first, broken, legacy]), 4096).render(),
+            "saved"
+        );
     }
 
     #[test]
@@ -166,9 +171,9 @@ mod tests {
         let mut items = Vec::new();
         for n in 1..=20 {
             let mut decision = Item::text(ItemKind::Assistant, "decision");
-            items.push(outcome(&format!("worker {n}")));
+            items.push(outcome(&format!("worker {n}")).into());
             load(&items, 400).save(&mut decision);
-            items = vec![decision];
+            items = vec![decision.into()];
         }
         let text = load(&items, 400).render();
         assert!(text.len() <= 80);
@@ -181,26 +186,26 @@ mod tests {
         let items = (1..=10_000)
             .map(|i| outcome(&format!("completed {i}")))
             .collect::<Vec<_>>();
-        let history = load(&items, 4096);
+        let history = load(&shared(items), 4096);
         let text = history.render();
         assert!(text.starts_with("[10000 rounds total; earlier outcomes omitted]"));
         assert!(text.ends_with("completed 9999\ncompleted 10000"));
         assert!(text.len() <= budget_bytes(4096));
         let mut summary = Item::text(ItemKind::User, "checkpoint");
         history.save(&mut summary);
-        assert_eq!(load(&[summary], 4096).render(), text);
+        assert_eq!(load(&shared([summary]), 4096).render(), text);
     }
 
     #[test]
     fn bounds_unicode_lines_and_large_windows() {
-        let line = load(&[outcome(&"🚀".repeat(500))], 4096).render();
+        let line = load(&shared([outcome(&"🚀".repeat(500))]), 4096).render();
         assert!(line.len() <= LINE_BYTES && line.contains('…'));
         let mut item = Item::text(ItemKind::Assistant, "decision");
         item.metadata.insert(
             HISTORY.into(),
             serde_json::json!({"total":10000,"lines":vec![line;200]}),
         );
-        let text = load(&[item, outcome("latest")], usize::MAX).render();
+        let text = load(&shared([item, outcome("latest")]), usize::MAX).render();
         assert!(text.len() <= 64_000);
         assert!(text.starts_with("[10001 rounds total") && text.ends_with("latest"));
     }

@@ -2237,9 +2237,15 @@ impl SessionObserver {
     /// Existing append records remain intact, while readers treat this record as
     /// a new canonical snapshot.
     pub fn replace(&self, transcript: &[Item]) -> Result<(), String> {
+        self.replace_items(transcript.iter())
+    }
+
+    pub(crate) fn replace_items<'a>(
+        &self,
+        items: impl Iterator<Item = &'a Item>,
+    ) -> Result<(), String> {
         self.1.fetch_add(1, Ordering::AcqRel);
-        let filtered: Vec<&Item> = transcript
-            .iter()
+        let filtered: Vec<&Item> = items
             .filter(|item| !crate::protocols::acp::model_switch::is_compact_marker(item))
             .collect();
         if filtered.is_empty() {
@@ -2255,18 +2261,21 @@ impl SessionObserver {
 /// In-memory transcript of a session without durable storage, kept so its
 /// conversation can still be forked.
 #[derive(Clone)]
-pub(crate) struct TransientTranscript(Arc<Mutex<Vec<Item>>>);
+pub(crate) struct TransientTranscript(Arc<Mutex<Vec<Arc<Item>>>>);
 
 impl TransientTranscript {
     pub(crate) fn new(transcript: Vec<Item>) -> Self {
-        Self(Arc::new(Mutex::new(transcript)))
+        Self(Arc::new(Mutex::new(
+            transcript.into_iter().map(Arc::new).collect(),
+        )))
     }
 
     pub(crate) fn snapshot(&self) -> Vec<Item> {
-        self.0.lock().map(|items| items.clone()).unwrap_or_default()
+        let items = self.0.lock().map(|items| items.clone()).unwrap_or_default();
+        items.into_iter().map(Arc::unwrap_or_clone).collect()
     }
 
-    pub(crate) fn replace(&self, transcript: &[Item]) {
+    pub(crate) fn replace(&self, transcript: &[Arc<Item>]) {
         // Prepare before locking; publish one complete snapshot and drop the
         // displaced items only after releasing the guard. Poison isolates the
         // mirror, just as it does for append and snapshot operations.
@@ -2281,24 +2290,24 @@ impl TransientTranscript {
 }
 
 impl TranscriptObserver for TransientTranscript {
-    fn on_transcript_replaced(&self, _session_id: &agentkit_core::SessionId, items: &[Item]) {
+    fn on_transcript_replaced(&self, _session_id: &agentkit_core::SessionId, items: &[Arc<Item>]) {
         self.replace(items);
     }
 
     fn on_transcript_event(&self, event: TranscriptEvent<'_>) {
         if let Ok(mut items) = self.0.lock() {
-            items.push(event.item.clone());
+            items.push(Arc::clone(event.item));
         }
     }
 }
 
 impl TranscriptObserver for SessionObserver {
-    fn on_transcript_replaced(&self, session_id: &agentkit_core::SessionId, items: &[Item]) {
+    fn on_transcript_replaced(&self, session_id: &agentkit_core::SessionId, items: &[Arc<Item>]) {
         // The driver calls this only after committing its staged transcript.
         // As with appends, storage is best-effort and cannot roll back that
         // commit. Keep the existing loss-domain semantics; report rejected
         // writes rather than claiming that the replacement reached disk.
-        if let Err(error) = self.replace(items) {
+        if let Err(error) = self.replace_items(items.iter().map(Arc::as_ref)) {
             tracing::warn!(%session_id, %error, "could not persist committed transcript replacement");
         }
     }
@@ -6224,7 +6233,6 @@ mod tests {
         struct Model(bool);
         struct Turn(Option<ModelTurnEvent>);
 
-        #[async_trait]
         impl ModelAdapter for RejectOnce {
             type Session = Model;
             async fn start_session(&self, _: SessionConfig) -> Result<Model, LoopError> {
@@ -6232,13 +6240,12 @@ mod tests {
             }
         }
 
-        #[async_trait]
         impl ModelSession for Model {
             type Turn = Turn;
             async fn begin_turn(
                 &mut self,
                 _: TurnRequest,
-                _: Option<TurnCancellation>,
+                _: Option<&TurnCancellation>,
             ) -> Result<Turn, LoopError> {
                 if !self.0 {
                     self.0 = true;
@@ -6253,22 +6260,23 @@ mod tests {
                         accounting: RetryAccounting::default(),
                     })));
                 }
-                Ok(Turn(Some(ModelTurnEvent::Finished(ModelTurnResult {
-                    finish_reason: FinishReason::Completed,
-                    output_items: vec![Item::text(ItemKind::Assistant, "recovered")],
-                    usage: None,
-                    metadata: MetadataMap::new(),
-                    model: None,
-                    response_id: None,
-                }))))
+                Ok(Turn(Some(ModelTurnEvent::Finished(Box::new(
+                    ModelTurnResult {
+                        finish_reason: FinishReason::Completed,
+                        output_items: vec![Item::text(ItemKind::Assistant, "recovered").into()],
+                        usage: None,
+                        metadata: MetadataMap::new(),
+                        model: None,
+                        response_id: None,
+                    },
+                )))))
             }
         }
 
-        #[async_trait]
         impl ModelTurn for Turn {
             async fn next_event(
                 &mut self,
-                _: Option<TurnCancellation>,
+                _: Option<&TurnCancellation>,
             ) -> Result<Option<ModelTurnEvent>, LoopError> {
                 Ok(self.0.take())
             }
@@ -6292,7 +6300,10 @@ mod tests {
                 }
                 let mirrored = self.mirror.snapshot();
                 let persisted = fs::read_to_string(&self.path).unwrap();
-                cursor.insert(1, Item::text(ItemKind::Context, "replacement summary"));
+                cursor.insert(
+                    1,
+                    Item::text(ItemKind::Context, "replacement summary").into(),
+                );
                 assert_eq!(self.mirror.snapshot(), mirrored);
                 assert_eq!(fs::read_to_string(&self.path).unwrap(), persisted);
                 if self.fail {
@@ -6337,7 +6348,12 @@ mod tests {
                     .unwrap();
                 let result = driver.next().await;
                 assert_eq!(result.is_err(), fail);
-                let canonical = driver.snapshot().transcript;
+                let canonical: Vec<_> = driver
+                    .snapshot()
+                    .transcript
+                    .into_iter()
+                    .map(Arc::unwrap_or_clone)
+                    .collect();
                 assert_eq!(mirror.snapshot(), canonical);
                 assert_eq!(
                     canonical.iter().any(|item| item.kind == ItemKind::Context),
@@ -6362,7 +6378,7 @@ mod tests {
         ] {
             transcript.on_transcript_event(TranscriptEvent {
                 session_id: &session,
-                item: &item,
+                item: &Arc::new(item),
             });
         }
         assert_eq!(transcript.snapshot().len(), 3);
@@ -6380,7 +6396,7 @@ mod tests {
         let kinds = forked.iter().map(|item| item.kind).collect::<Vec<_>>();
         assert_eq!(kinds, vec![ItemKind::System, ItemKind::User]);
 
-        transcript.replace(&[system, Item::text(ItemKind::User, "summary")]);
+        transcript.replace(&[system.into(), Item::text(ItemKind::User, "summary").into()]);
         assert_eq!(transcript.snapshot().len(), 2);
     }
 
@@ -8018,7 +8034,7 @@ mod tests {
         .unwrap();
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &agentkit_core::SessionId::new("abc"),
-            item: &Item::text(ItemKind::User, "hello").with_created_at(Timestamp(123)),
+            item: &Arc::new(Item::text(ItemKind::User, "hello").with_created_at(Timestamp(123))),
         });
         drop(opened);
         let resumed = open(
@@ -8052,7 +8068,7 @@ mod tests {
 
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &agentkit_core::SessionId::new("abc"),
-            item: &Item::text(ItemKind::User, "unstamped"),
+            item: &Arc::new(Item::text(ItemKind::User, "unstamped")),
         });
         assert!(!opened.observer.0.is_poisoned());
         assert_eq!(opened.observer.0.lock().unwrap().generation, 1);
@@ -8256,7 +8272,7 @@ mod tests {
         stamp_item(&mut item, Timestamp::now());
         observer.on_transcript_event(TranscriptEvent {
             session_id: &agentkit_core::SessionId::new("abc"),
-            item: &item,
+            item: &Arc::new(item),
         });
     }
 
@@ -10466,7 +10482,7 @@ mod tests {
             .with_created_at(Timestamp(4_000_000_000_000));
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &agentkit_core::SessionId::new("live"),
-            item: &item,
+            item: &Arc::new(item),
         });
         let appended = opened.observer.metadata().unwrap();
         assert_eq!(appended.title.as_deref(), Some("Original title"));
@@ -11208,7 +11224,7 @@ mod tests {
         let id = agentkit_core::SessionId::new("abc");
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &id,
-            item: &Item::text(ItemKind::User, "unstamped"),
+            item: &Arc::new(Item::text(ItemKind::User, "unstamped")),
         });
         assert!(!opened.observer.0.is_poisoned());
         assert_eq!(opened.observer.0.lock().unwrap().generation, 1);
@@ -11226,7 +11242,7 @@ mod tests {
         let item = Item::text(ItemKind::User, "accepted").with_created_at(Timestamp(123));
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &id,
-            item: &item,
+            item: &Arc::new(item),
         });
         assert_eq!(opened.observer.0.lock().unwrap().generation, 2);
         assert_eq!(load(root.path(), "abc").unwrap().len(), 2);
@@ -11614,7 +11630,7 @@ mod tests {
         let unstamped = Item::text(ItemKind::User, "not persisted");
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &agentkit_core::SessionId::new("abc"),
-            item: &unstamped,
+            item: &Arc::new(unstamped),
         });
         assert!(
             opened
@@ -11981,7 +11997,7 @@ mod tests {
             .unwrap();
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &agentkit_core::SessionId::new("abc"),
-            item: &item,
+            item: &Arc::new(item.clone()),
         });
         assert_eq!(opened.observer.0.lock().unwrap().generation, 1);
         assert_eq!(fs::read(&path).unwrap(), original);
@@ -12101,11 +12117,12 @@ mod tests {
             opened.transcript[0].clone(),
             Item::text(ItemKind::Context, "committed replacement"),
         ];
+        let shared: Vec<_> = canonical.iter().cloned().map(Arc::new).collect();
         let session = agentkit_core::SessionId::new("abc");
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                opened.observer.on_transcript_replaced(&session, &canonical);
-                mirror.on_transcript_replaced(&session, &canonical);
+                opened.observer.on_transcript_replaced(&session, &shared);
+                mirror.on_transcript_replaced(&session, &shared);
             }))
             .is_ok()
         );
@@ -12140,7 +12157,7 @@ mod tests {
             .join()
             .is_err()
         );
-        let replacement = vec![Item::text(ItemKind::User, "replacement")];
+        let replacement = vec![Item::text(ItemKind::User, "replacement").into()];
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 mirror.on_transcript_replaced(&agentkit_core::SessionId::new("abc"), &replacement);
@@ -12153,7 +12170,10 @@ mod tests {
             "poisoned snapshots stay isolated"
         );
         // Test-only inspection proves replacement did not enter isolated state.
-        assert_eq!(*mirror.0.lock().err().unwrap().into_inner(), original);
+        assert_eq!(
+            *mirror.0.lock().err().unwrap().into_inner(),
+            original.into_iter().map(Arc::new).collect::<Vec<_>>()
+        );
         assert!(mirror.0.is_poisoned());
     }
 
@@ -12219,7 +12239,7 @@ mod tests {
         let original = fs::read(&path).unwrap();
         opened.observer.on_transcript_event(TranscriptEvent {
             session_id: &agentkit_core::SessionId::new("abc"),
-            item: &Item::text(ItemKind::User, "isolated").with_created_at(Timestamp(123)),
+            item: &Arc::new(Item::text(ItemKind::User, "isolated").with_created_at(Timestamp(123))),
         });
         assert!(opened.observer.0.is_poisoned());
         assert_eq!(fs::read(&path).unwrap(), original);
@@ -12558,7 +12578,7 @@ mod tests {
             );
             opened.observer.on_transcript_event(TranscriptEvent {
                 session_id: &agentkit_core::SessionId::new("abc"),
-                item: &item,
+                item: &Arc::new(item.clone()),
             });
             assert!(!opened.observer.0.is_poisoned());
             assert_eq!(fs::read(&path).unwrap(), original);

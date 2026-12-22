@@ -7,7 +7,6 @@ use std::collections::VecDeque;
 #[derive(Clone)]
 struct EchoModel;
 
-#[async_trait]
 impl ModelAdapter for EchoModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -15,13 +14,12 @@ impl ModelAdapter for EchoModel {
     }
 }
 
-#[async_trait]
 impl ModelSession for EchoModel {
     type Turn = Events;
     async fn begin_turn(
         &mut self,
         request: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Events, LoopError> {
         if request.metadata.contains_key("fail") {
             return Err(LoopError::Provider("provider must not be called".into()));
@@ -33,9 +31,9 @@ impl ModelSession for EchoModel {
             .filter_map(super::super::part_text)
             .collect::<Vec<_>>()
             .join("|");
-        let mut events = VecDeque::from([ModelTurnEvent::Finished(ModelTurnResult {
+        let mut events = VecDeque::from([ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: FinishReason::Completed,
-            output_items: vec![Item::text(ItemKind::Assistant, text)],
+            output_items: vec![Arc::new(Item::text(ItemKind::Assistant, text))],
             usage: None,
             metadata: Default::default(),
             model: None,
@@ -52,11 +50,10 @@ impl ModelSession for EchoModel {
 }
 
 struct Events(VecDeque<ModelTurnEvent>);
-#[async_trait]
 impl ModelTurn for Events {
     async fn next_event(
         &mut self,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Option<ModelTurnEvent>, LoopError> {
         Ok(self.0.pop_front())
     }
@@ -66,8 +63,8 @@ fn request() -> TurnRequest {
     TurnRequest {
         session_id: SessionId::new("model-effects"),
         turn_id: TurnId::new("turn"),
-        transcript: vec![Item::text(ItemKind::User, "original")],
-        available_tools: vec![],
+        transcript: vec![Arc::new(Item::text(ItemKind::User, "original"))],
+        available_tools: Arc::default(),
         cache: None,
         metadata: MetadataMap::new(),
     }
@@ -213,7 +210,7 @@ async fn observe_only_preserves_streaming() {
 
 #[test]
 fn changing_text_retains_unchanged_native_tool_call() {
-    let original = Item::new(
+    let original = Arc::new(Item::new(
         ItemKind::Assistant,
         vec![
             Part::text("original"),
@@ -223,7 +220,7 @@ fn changing_text_retains_unchanged_native_tool_call() {
                 json!({"text":"safe"}),
             )),
         ],
-    );
+    ));
     let projected = super::super::message(&original, 0);
     let mut message = projected.metadata;
     message.parts = projected
@@ -247,7 +244,7 @@ fn changing_text_retains_unchanged_native_tool_call() {
 
 #[test]
 fn opaque_reasoning_survives_noop_and_rejects_unsafe_sibling_edits() {
-    let original = Item::new(
+    let original = Arc::new(Item::new(
         ItemKind::Assistant,
         vec![
             Part::Reasoning(agentkit_core::ReasoningPart {
@@ -258,7 +255,7 @@ fn opaque_reasoning_survives_noop_and_rejects_unsafe_sibling_edits() {
             }),
             Part::text("visible"),
         ],
-    );
+    ));
     let projected = super::super::message(&original, 0);
     let mut message = projected.metadata;
     message.parts = projected
@@ -291,7 +288,6 @@ fn opaque_reasoning_survives_noop_and_rejects_unsafe_sibling_edits() {
 #[derive(Clone)]
 struct ToolModel(bool);
 
-#[async_trait]
 impl ModelAdapter for ToolModel {
     type Session = Self;
     async fn start_session(&self, _: SessionConfig) -> Result<Self, LoopError> {
@@ -299,13 +295,12 @@ impl ModelAdapter for ToolModel {
     }
 }
 
-#[async_trait]
 impl ModelSession for ToolModel {
     type Turn = Events;
     async fn begin_turn(
         &mut self,
         _: TurnRequest,
-        _: Option<TurnCancellation>,
+        _: Option<&TurnCancellation>,
     ) -> Result<Events, LoopError> {
         let mut events = VecDeque::new();
         let output_items = if self.0 {
@@ -315,11 +310,14 @@ impl ModelSession for ToolModel {
                 json!({"text":"approved"}),
             );
             events.push_back(ModelTurnEvent::ToolCall(call.clone()));
-            vec![Item::new(ItemKind::Assistant, vec![Part::ToolCall(call)])]
+            vec![Arc::new(Item::new(
+                ItemKind::Assistant,
+                vec![Part::ToolCall(call)],
+            ))]
         } else {
-            vec![Item::text(ItemKind::Assistant, "done")]
+            vec![Arc::new(Item::text(ItemKind::Assistant, "done"))]
         };
-        events.push_back(ModelTurnEvent::Finished(ModelTurnResult {
+        events.push_back(ModelTurnEvent::finished(ModelTurnResult {
             finish_reason: if self.0 {
                 FinishReason::ToolCall
             } else {
@@ -343,7 +341,7 @@ struct RecordingTool {
     calls: tokio::sync::mpsc::UnboundedSender<agentkit_tools_core::ToolRequest>,
 }
 
-#[async_trait]
+#[async_trait::async_trait]
 impl agentkit_tools_core::Tool for RecordingTool {
     fn spec(&self) -> &agentkit_tools_core::ToolSpec {
         &self.spec
@@ -452,7 +450,7 @@ async fn approved_replay_preserves_result_and_cancellation_discards_queue() {
             let token = controller.handle().checkpoint();
             controller.interrupt();
             assert!(matches!(
-                turn.next_event(Some(token)).await,
+                turn.next_event(Some(&token)).await,
                 Err(LoopError::Cancelled)
             ));
             assert!(turn.next_event(None).await.unwrap().is_none());
@@ -496,7 +494,7 @@ fn text_identity_suffixes_do_not_define_descriptor_semantics() {
 
 #[test]
 fn native_parts_cannot_be_reordered_or_repeated() {
-    let original = Item::new(
+    let original = Arc::new(Item::new(
         ItemKind::Assistant,
         vec![
             Part::ToolCall(agentkit_core::ToolCallPart::new(
@@ -510,7 +508,7 @@ fn native_parts_cannot_be_reordered_or_repeated() {
                 json!({"text":"second"}),
             )),
         ],
-    );
+    ));
     let projected = super::super::message(&original, 0);
     let mut message = projected.metadata;
     message.parts = projected
