@@ -34,7 +34,7 @@ pub(super) struct Generator {
 }
 
 impl Generator {
-    pub(super) async fn for_session(
+    pub(super) fn for_session(
         runtime: &super::Runtime,
         adapter: &SelectableAdapter,
         transcript: &[Item],
@@ -49,7 +49,7 @@ impl Generator {
             return None;
         }
         if let Some(hooks) = &runtime.hooks
-            && !hooks.allows_title_request().await
+            && !hooks.allows_title_request()
         {
             return None;
         }
@@ -169,7 +169,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
         let mut transcript = vec![Item::text(ItemKind::System, "setup")];
-        let generator = async |items: &[Item], fork| {
+        let generator = |items: &[Item], fork| {
             Generator::for_session(
                 &runtime,
                 &runtime.adapter,
@@ -177,12 +177,11 @@ mod tests {
                 fork,
                 Accounting::Disabled,
             )
-            .await
         };
-        assert!(generator(&transcript, false).await.is_some());
-        assert!(generator(&transcript, true).await.is_none());
+        assert!(generator(&transcript, false).is_some());
+        assert!(generator(&transcript, true).is_none());
         transcript.push(Item::text(ItemKind::User, "already submitted"));
-        assert!(generator(&transcript, false).await.is_none());
+        assert!(generator(&transcript, false).is_none());
     }
 
     #[tokio::test]
@@ -204,8 +203,7 @@ mod tests {
             let (hooks, _backend) = hooks(vec![subscription]);
             runtime.hooks = Some(hooks);
             let generator =
-                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled)
-                    .await;
+                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled);
             assert_eq!(generator.is_some(), allowed);
         }
     }

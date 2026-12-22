@@ -93,6 +93,7 @@ impl Drop for SessionStartGuard {
 
 /// Registered hook backends with the event grants Kit implements.
 pub struct Hooks {
+    uses_subscription_discovery: bool,
     sdk: Arc<agenthooksprotocol::Hooks>,
     preparations: Arc<auth::Preparations>,
     injections: injection::Injections,
@@ -114,8 +115,9 @@ impl Hooks {
     }
 
     /// An isolated title request cannot apply prompt or outbound request policy.
-    pub(crate) async fn allows_title_request(&self) -> bool {
-        self.sdk.initialize().await.is_ok()
+    pub(crate) fn allows_title_request(&self) -> bool {
+        // Discovery may retry and install an interceptor after a failed attempt.
+        !self.uses_subscription_discovery
             && !self.sdk.intercepts(EventType::UserMessageInbound)
             && !self.sdk.intercepts(EventType::TurnStart)
             && !self.sdk.intercepts(EventType::ModelRequestBefore)
@@ -160,9 +162,14 @@ impl Hooks {
     }
 
     fn new(registration: Registration, options: HooksOptions) -> Result<Self, String> {
+        let uses_subscription_discovery = registration
+            .hooks
+            .iter()
+            .any(|hook| matches!(hook.subscriptions, Presence::Missing));
         let sdk = agenthooksprotocol::Hooks::new(registration, options)
             .map_err(|error| error.to_string())?;
         Ok(Self {
+            uses_subscription_discovery,
             sdk: Arc::new(sdk),
             preparations: Arc::default(),
             injections: injection::Injections::default(),

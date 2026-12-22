@@ -2641,7 +2641,6 @@ impl Runtime {
                 opened.forked_from.is_some(),
                 crate::protocols::acp::usage::Accounting::Disabled,
             )
-            .await
             .map(|generator| (generator, titles::prompt_text(&input)));
             let agent = builder
                 .mutator(compactor)
@@ -3375,7 +3374,6 @@ impl Runtime {
                 opened.forked_from.is_some(),
                 crate::protocols::acp::usage::Accounting::Title(context.activity),
             )
-            .await
         {
             builder = builder.transcript_observer(generator);
         }
