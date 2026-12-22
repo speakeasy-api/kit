@@ -1458,7 +1458,14 @@ async fn assert_title_after_denial(event: &str) {
     fs::create_dir_all(&agents).unwrap();
     let script = r#"import json, sys
 req = json.loads(sys.stdin.readline())
-effects = [{'type':'deny', 'reason':'blocked'}] if 'accepted question' not in json.dumps(req) else []
+items = req['params']['event']['items']
+current = json.dumps(items[-1])
+if 'remove this prompt' in current:
+    effects = [{'type':'modify','target':'request','operation':'replace','value':[items[-2]]}]
+elif 'accepted question' in current:
+    effects = []
+else:
+    effects = [{'type':'deny','reason':'blocked'}]
 print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':effects}}))"#;
     let hooks = json!({"protocolVersion":"draft","hooks":[{
         "id":"dev.kit.policy",
@@ -1478,7 +1485,15 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
     let id = created["result"]["sessionId"].as_str().unwrap();
     client.start_prompt(3, id, "denied sentinel").await;
     client.wait_idle().await;
-    client.start_prompt(4, id, "accepted question").await;
+    if event == "model.request.before" {
+        client.start_prompt(4, id, "remove this prompt").await;
+        let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        assert_eq!(body["model"], "test/model");
+        assert!(body["messages"].to_string().contains("denied sentinel"));
+        release.send("History only").unwrap();
+        client.wait_idle().await;
+    }
+    client.start_prompt(5, id, "accepted question").await;
     let mut models = Vec::new();
     for _ in 0..2 {
         let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();

@@ -21,18 +21,40 @@ use async_trait::async_trait;
 
 use super::Hooks;
 
-const ADMITTED_TRANSCRIPT_LEN: &str = "kit.admitted_transcript_len";
+const ADMITTED_PROMPT: &str = "kit.admitted_prompt_index";
 
-/// Strip the local boundary before forwarding the full request to the provider.
-/// Hook context can have the user role but is not part of the admitted prompt.
-pub(crate) fn take_admitted_transcript(request: &mut TurnRequest) -> &[Item] {
-    let len = request
-        .metadata
-        .remove(ADMITTED_TRANSCRIPT_LEN)
-        .and_then(|value| value.as_u64())
-        .and_then(|len| usize::try_from(len).ok())
-        .unwrap_or(request.transcript.len());
-    request.transcript.get(..len).unwrap_or_default()
+/// Without a request edit or injection, the current input is the final item.
+/// An explicit null means the edit removed it. Never search earlier history.
+pub(crate) fn take_admitted_prompt(request: &mut TurnRequest) -> Option<&Item> {
+    match request.metadata.remove(ADMITTED_PROMPT) {
+        None => request.transcript.last(),
+        Some(index) => request
+            .transcript
+            .get(usize::try_from(index.as_u64()?).ok()?),
+    }
+}
+
+fn edited_prompt_index(originals: &[Item], messages: &[&CanonicalMessage]) -> Option<usize> {
+    let (current, history) = originals.split_last()?;
+    if current.kind != ItemKind::User {
+        return None;
+    }
+    let id = super::item_id(current, history.len());
+    if let Some(index) = messages.iter().position(|message| message.id == id) {
+        return Some(index);
+    }
+    // A replacement may have a new ID. Only accept an unambiguous new user
+    // message, never a retained historical ID (even if it was reordered).
+    let retained: HashSet<_> = history
+        .iter()
+        .enumerate()
+        .map(|(index, item)| super::item_id(item, index))
+        .collect();
+    let mut replacements = messages.iter().enumerate().filter(|(_, message)| {
+        message.role == CanonicalMessageRole::User && !retained.contains(&message.id)
+    });
+    let (index, _) = replacements.next()?;
+    replacements.next().is_none().then_some(index)
 }
 
 /// Model adapter that reports session start and model calls to agent hooks.
@@ -377,26 +399,27 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
                 approved_events: VecDeque::new(),
             });
         }
-        if super::has_modification(&outcome)
+        let prompt_index = if super::has_modification(&outcome)
             && let Event::ModelRequestBefore(event) = &outcome.event
         {
-            request.transcript = canonical_items(
-                event.0.items.iter().map(|item| item.0.as_ref()),
-                &request.transcript,
-            )?;
-        }
+            let messages: Vec<_> = event.0.items.iter().map(|item| item.0.as_ref()).collect();
+            let index = edited_prompt_index(&request.transcript, &messages);
+            request.transcript = canonical_items(messages, &request.transcript)?;
+            index
+        } else {
+            request.transcript.len().checked_sub(1)
+        };
         // The delivery reservation rolls back if begin_turn fails, panics, or
         // its future is cancelled. No queue guard crosses this await.
         let delivery = hooks
             .injections
             .claim(&call.session.id)
             .map_err(LoopError::InvalidState)?;
-        let admitted_len = request.transcript.len();
         delivery.append_to(&mut request.transcript);
-        if request.transcript.len() != admitted_len {
+        if prompt_index != request.transcript.len().checked_sub(1) {
             request
                 .metadata
-                .insert(ADMITTED_TRANSCRIPT_LEN.into(), admitted_len.into());
+                .insert(ADMITTED_PROMPT.into(), prompt_index.into());
         }
         call.started = std::time::Instant::now();
         match self.inner.begin_turn(request, cancellation).await {

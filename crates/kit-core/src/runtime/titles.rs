@@ -116,16 +116,10 @@ fn is_title_input(item: &Item) -> bool {
         && !crate::compaction::is_compaction_summary(item)
 }
 
-pub(crate) fn admitted_prompt(transcript: &[Item]) -> Option<String> {
-    // Earlier history may include a turn whose outbound request was denied.
-    // Use the current prompt in the first admitted foreground request.
-    transcript
-        .iter()
-        .rfind(|item| is_title_input(item))
-        .and_then(prompt_text)
-}
-
 pub(crate) fn prompt_text(item: &Item) -> Option<String> {
+    if !is_title_input(item) {
+        return None;
+    }
     item.parts.iter().find_map(|part| {
         let Part::Text(text) = part else {
             return None;

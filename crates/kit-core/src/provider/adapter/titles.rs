@@ -352,7 +352,7 @@ mod tests {
             .unwrap();
         login("second", "b");
         let mut inputs = adapter.foreground_route.subscribe();
-        session.publish_title_route(&[Item::text(ItemKind::User, "admitted")]);
+        session.publish_title_route(&Item::text(ItemKind::User, "admitted"));
         let input = inputs.try_recv().unwrap();
         assert_eq!(input.prompt, "admitted");
         let ForegroundRoute::Api(route) = &input.route else {

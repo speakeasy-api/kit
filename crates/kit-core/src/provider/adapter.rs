@@ -1267,7 +1267,9 @@ impl ModelSession for SelectableSession {
             self.replace_active(selected, replacement)?;
             self.pending_route = route;
         }
-        self.publish_title_route(crate::ahp::take_admitted_transcript(&mut request));
+        if let Some(prompt) = crate::ahp::take_admitted_prompt(&mut request) {
+            self.publish_title_route(prompt);
+        }
         request
             .transcript
             .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
@@ -1334,7 +1336,7 @@ fn stamp_usage_model(event: &mut Option<ModelTurnEvent>, model: &str) {
 }
 
 impl SelectableSession {
-    fn publish_title_route(&mut self, transcript: &[agentkit_core::Item]) {
+    fn publish_title_route(&mut self, item: &agentkit_core::Item) {
         // Only a request that passed admission can supply both the route and
         // the excerpt. A denied append cannot ride a later turn's route.
         if self
@@ -1344,7 +1346,7 @@ impl SelectableSession {
         {
             return;
         }
-        let Some(prompt) = crate::runtime::titles::admitted_prompt(transcript) else {
+        let Some(prompt) = crate::runtime::titles::prompt_text(item) else {
             return;
         };
         let Some(sender) = self.foreground_route.take() else {
