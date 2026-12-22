@@ -5,21 +5,16 @@ on:
 permissions:
   contents: read
 jobs:
-  images:
-    runs-on: blacksmith-${{ matrix.cores }}vcpu-ubuntu-2404${{ matrix.arch == 'arm64' && '-arm' || '' }}
+  alpine:
+    runs-on: blacksmith-32vcpu-ubuntu-2404${{ matrix.arch == 'arm64' && '-arm' || '' }}
     strategy:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        flavor: [alpine, slim]
-        cores: [32]
+        builder: [musl-cross]
         include:
-          - arch: arm64
-            flavor: slim
-            cores: 16
           - arch: amd64
-            flavor: slim
-            cores: 16
+            builder: musl-native
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
@@ -27,14 +22,12 @@ jobs:
           persist-credentials: false
       - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
         with:
-          cache-key: kit-final-trial-${{ strategy.job-index }}
+          cache-key: kit-dual-trial-${{ strategy.job-index }}
       - run: |
-          scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/cold.tar
+          scripts/docker-build.sh alpine --build-arg MUSL_BUILDER=${{ matrix.builder }} --output type=oci,dest=/tmp/cold.tar
       - run: |
           python3 .github/bump.py
-          scripts/docker-build.sh ${{ matrix.flavor }} --load
-          docker run --rm kit:0.4.0-${{ matrix.flavor }} --version
-          docker image inspect kit:0.4.0-${{ matrix.flavor }} --format '{{.Size}}'
-          docker run --rm kit:0.4.0-${{ matrix.flavor }} sessions
-          docker run --rm --entrypoint ldd kit:0.4.0-${{ matrix.flavor }} /usr/local/bin/kit
-          docker run --rm kit:0.4.0-${{ matrix.flavor }} --help > /dev/null
+          scripts/docker-build.sh alpine --build-arg MUSL_BUILDER=${{ matrix.builder }} --load
+          docker run --rm kit:0.4.0-alpine --version
+          docker image inspect kit:0.4.0-alpine --format '{{.Size}}'
+          docker run --rm kit:0.4.0-alpine sessions

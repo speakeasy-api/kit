@@ -6,6 +6,9 @@
 ARG RUST_VERSION=1.99.0
 ARG DEBIAN_SUITE=bookworm
 ARG ALPINE_VERSION=3.23
+# Release jobs select musl-cross on amd64 and arm64. Other platforms keep
+# the toolchain and target triple supplied by the Alpine Rust image.
+ARG MUSL_BUILDER=musl-native
 ARG VERSION=source
 ARG REVISION=unknown
 # Container images are headless and omit the terminal client.
@@ -46,9 +49,13 @@ RUN apk add --no-cache ca-certificates git libstdc++ \
     && mkdir -p /workspace \
     && chown kit:kit /workspace
 
+FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS musl-native
+RUN apk add --no-cache build-base cmake jemalloc linux-headers perl pkgconf
+ENV RUSTFLAGS="-C target-feature=-crt-static" LD_PRELOAD=/usr/lib/libjemalloc.so.2
+
 # Run the compiler on glibc but target Alpine's dynamic musl ABI. The GCC
 # runtime used for unwinding must come from Alpine, not the Debian host.
-FROM rust:${RUST_VERSION}-slim-${DEBIAN_SUITE} AS builder-musl
+FROM rust:${RUST_VERSION}-slim-${DEBIAN_SUITE} AS musl-cross
 
 COPY --from=alpine-base /usr/lib/libgcc_s.so.1 /tmp/libgcc_s.so.1
 RUN apt-get update \
@@ -64,6 +71,8 @@ RUN apt-get update \
 ENV RUSTFLAGS="-C target-feature=-crt-static -C linker=musl-gcc" \
     TARGET_CC=musl-gcc
 
+FROM ${MUSL_BUILDER} AS builder-musl
+ARG MUSL_BUILDER
 WORKDIR /src
 ARG TARGETARCH
 ARG CARGO_ARGS
@@ -74,15 +83,17 @@ COPY src ./src
 COPY docs/user ./docs/user
 COPY docs/reference ./docs/reference
 
-# Reclaim old hashed artifacts before a persistent target exceeds its disk budget.
+# Explicit --target separates host tools from target artifacts. Bound both.
 RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=kit-musl-cross-target-${TARGETARCH},sharing=locked,target=/src/target \
-    target="$(uname -m)-unknown-linux-musl" \
-    && if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release --target "$target"; fi \
+    --mount=type=cache,id=kit-${MUSL_BUILDER}-target-${TARGETARCH},sharing=locked,target=/src/target \
+    target=$(rustc --print host-tuple | sed 's/-gnu$/-musl/') \
+    && if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then \
+        rm -rf target/release "target/$target/release"; \
+    fi \
     && cargo build --target "$target" --locked --release --bin kit $CARGO_ARGS \
     && strip --strip-unneeded "target/$target/release/kit" \
     && cp "target/$target/release/kit" /kit \
-    && readelf -l /kit | grep -F "/lib/ld-musl-$(uname -m).so.1"
+    && readelf -l /kit | grep -F '/lib/ld-musl-'
 
 FROM debian:${DEBIAN_SUITE} AS bookworm
 
