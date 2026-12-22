@@ -241,11 +241,21 @@ async fn titles_use_only_the_admitted_prompt() {
         } else {
             json!({"type":"modify","target":target,"operation":"replace","value":[{"id":"edited","role":"user","parts":[{"id":"edited/0","kind":"text","mediaType":"text/plain","selection":"body","text":"redacted"}]}]})
         };
+        let mut effects = vec![effect];
+        if !deny && event == "model.request.before" {
+            effects.push(json!({
+                "type":"inject", "target":"context", "operation":"append", "deliverAt":"now",
+                "value":[{"id":"extra", "role":"user", "parts":[{
+                    "id":"extra/0", "kind":"text", "mediaType":"text/plain",
+                    "selection":"body", "text":"private context"
+                }]}]
+            }));
+        }
         let script = r#"import json,sys
 req=json.loads(sys.stdin.readline())
-print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':[json.loads(sys.argv[1])]}}))"#;
+print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':json.loads(sys.argv[1])}}))"#;
         let hooks = json!({"protocolVersion":"draft","hooks":[{"id":"dev.kit.policy",
-            "transport":{"type":"stdio","command":"python3","args":["-c",script,effect.to_string()],"lifecycle":"per_event"},
+            "transport":{"type":"stdio","command":"python3","args":["-c",script,serde_json::to_string(&effects).unwrap()],"lifecycle":"per_event"},
             "subscriptions":[{"events":[event],"mode":"intercept","timeoutMs":5000,"failurePolicy":"fail-closed","content":{"default":"body"}}]}]});
         std::fs::write(agents.join("hooks.json"), hooks.to_string()).unwrap();
         let output = run_prompt(home.path(), &url, &[]).await;
@@ -269,7 +279,11 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
             let foreground = request("test/default");
             assert!(foreground.contains("redacted"));
             assert!(!foreground.contains("\"hello\""));
+            if event == "model.request.before" {
+                assert!(foreground.contains("private context"));
+            }
             let title = request("google/gemini-2.5-flash-lite");
+            assert!(!title.contains("private context"));
             assert!(title.contains("redacted"));
             assert!(!title.contains("\"hello\""));
         }

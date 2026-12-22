@@ -1267,7 +1267,7 @@ impl ModelSession for SelectableSession {
             self.replace_active(selected, replacement)?;
             self.pending_route = route;
         }
-        self.publish_title_route(&request.transcript);
+        self.publish_title_route(crate::ahp::take_admitted_transcript(&mut request));
         request
             .transcript
             .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));

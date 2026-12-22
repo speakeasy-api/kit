@@ -42,7 +42,7 @@ Kit initially shows a prompt excerpt. For a new top-level session, Kit can send 
 
 Kit requests at most 64 output tokens where the provider supports that limit. ChatGPT subscriptions use GPT-5.4 mini with low reasoning, a timeout, and a streamed-text cutoff because the subscription endpoint does not support a token limit. On Speakeasy, Kit uses the session’s project and the public model catalog. The project can reject the model or capture the request as a separate chat.
 
-If an agent hook edits the prompt, Kit uses the edited text. A rejected prompt does not supply a title. The separate title request does not run agent hooks again.
+If an agent hook edits the prompt, Kit uses the edited text. Kit excludes rejected prompts and context added by hooks from title requests. The separate title request does not run agent hooks again.
 
 To keep the excerpt without making a title request, run `kit config set titles.enabled false` and restart Kit. The defaults in `~/.kit/config.toml` are:
 

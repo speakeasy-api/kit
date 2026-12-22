@@ -21,6 +21,20 @@ use async_trait::async_trait;
 
 use super::Hooks;
 
+const ADMITTED_TRANSCRIPT_LEN: &str = "kit.admitted_transcript_len";
+
+/// Strip the local boundary before forwarding the full request to the provider.
+/// Hook context can have the user role but is not part of the admitted prompt.
+pub(crate) fn take_admitted_transcript(request: &mut TurnRequest) -> &[Item] {
+    let len = request
+        .metadata
+        .remove(ADMITTED_TRANSCRIPT_LEN)
+        .and_then(|value| value.as_u64())
+        .and_then(|len| usize::try_from(len).ok())
+        .unwrap_or(request.transcript.len());
+    request.transcript.get(..len).unwrap_or_default()
+}
+
 /// Model adapter that reports session start and model calls to agent hooks.
 #[derive(Clone)]
 pub(crate) struct HookedAdapter<A> {
@@ -377,7 +391,13 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
             .injections
             .claim(&call.session.id)
             .map_err(LoopError::InvalidState)?;
+        let admitted_len = request.transcript.len();
         delivery.append_to(&mut request.transcript);
+        if request.transcript.len() != admitted_len {
+            request
+                .metadata
+                .insert(ADMITTED_TRANSCRIPT_LEN.into(), admitted_len.into());
+        }
         call.started = std::time::Instant::now();
         match self.inner.begin_turn(request, cancellation).await {
             Ok(inner) => {
