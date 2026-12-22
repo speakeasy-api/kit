@@ -48,11 +48,6 @@ impl Generator {
         {
             return None;
         }
-        if let Some(hooks) = &runtime.hooks
-            && !hooks.allows_title_request()
-        {
-            return None;
-        }
         Some(Self {
             adapter: Arc::new(adapter.clone()),
             accounting,
@@ -186,25 +181,35 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
-    async fn titles_allow_observers_and_unrelated_interceptors() {
+    async fn title_setting_is_independent_of_hook_subscriptions() {
         use crate::ahp::test_support::{hooks, intercept, observe};
         use std::sync::Arc;
 
         let root = tempfile::tempdir().unwrap();
-        let mut runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let agents = root.path().join(".agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::write(agents.join("hooks.json"), r#"{"protocolVersion":"draft","hooks":[{"id":"dev.kit.discovery","transport":{"type":"stdio","command":"unused","lifecycle":"persistent"}}]}"#).unwrap();
+        let runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let mut runtime = crate::Runtime::with_hooks(runtime).unwrap();
         let runtime = Arc::get_mut(&mut runtime).unwrap();
-        for (subscription, allowed) in [
-            (observe(&["turn.start"]), true),
-            (intercept(&["tool.before"]), true),
-            (intercept(&["user.message.inbound"]), false),
-            (intercept(&["turn.start"]), false),
-            (intercept(&["model.request.before"]), false),
-        ] {
-            let (hooks, _backend) = hooks(vec![subscription]);
+        let discovery = runtime.hooks.take().unwrap();
+        let (explicit, _backend) = hooks(vec![
+            observe(&["session.start"]),
+            intercept(&["user.message.inbound", "turn.start", "model.request.before"]),
+        ]);
+        for hooks in [discovery, explicit] {
             runtime.hooks = Some(hooks);
-            let generator =
-                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled);
-            assert_eq!(generator.is_some(), allowed);
+            for enabled in [true, false] {
+                runtime.titles.enabled = enabled;
+                let generator = Generator::for_session(
+                    runtime,
+                    &runtime.adapter,
+                    &[],
+                    false,
+                    Accounting::Disabled,
+                );
+                assert_eq!(generator.is_some(), enabled);
+            }
         }
     }
 
