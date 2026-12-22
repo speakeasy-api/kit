@@ -47,9 +47,13 @@ ENV RUSTFLAGS="-C target-feature=-crt-static"
 RUN apk add --no-cache \
         build-base \
         cmake \
+        jemalloc \
         linux-headers \
         perl \
         pkgconf
+
+# Avoid musl allocator contention during parallel Rust compilation.
+ENV LD_PRELOAD=/usr/lib/libjemalloc.so.2
 
 WORKDIR /src
 ARG TARGETARCH
