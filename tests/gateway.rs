@@ -1445,6 +1445,60 @@ async fn title_test_models() -> axum::Json<Value> {
 }
 
 #[tokio::test]
+async fn generated_title_skips_denied_prompt_in_persistent_session() {
+    for event in ["turn.start", "model.request.before"] {
+        assert_title_after_denial(event).await;
+    }
+}
+
+async fn assert_title_after_denial(event: &str) {
+    let (mut fixture, mut requests, provider) = controlled_provider().await;
+    fixture.provider_url = fixture.provider_url.replace("/stream", "/chat/completions");
+    let agents = fixture.root.join(".agents");
+    fs::create_dir_all(&agents).unwrap();
+    let script = r#"import json, sys
+req = json.loads(sys.stdin.readline())
+effects = [{'type':'deny', 'reason':'blocked'}] if 'accepted question' not in json.dumps(req) else []
+print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':effects}}))"#;
+    let hooks = json!({"protocolVersion":"draft","hooks":[{
+        "id":"dev.kit.policy",
+        "transport":{"type":"stdio","command":"python3","args":["-c",script],"lifecycle":"per_event"},
+        "subscriptions":[{"events":[event],"mode":"intercept","timeoutMs":5000,"failurePolicy":"fail-closed","content":{"default":"body"}}]
+    }]});
+    fs::write(agents.join("hooks.json"), hooks.to_string()).unwrap();
+    let (mut gateway, url) = fixture.gateway().await;
+    let mut client = SdkClient::connect(&url).await;
+    let created = client
+        .request(
+            2,
+            "session/new",
+            json!({"cwd":fixture.root,"mcpServers":[]}),
+        )
+        .await;
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    client.start_prompt(3, id, "denied sentinel").await;
+    client.wait_idle().await;
+    client.start_prompt(4, id, "accepted question").await;
+    let mut models = Vec::new();
+    for _ in 0..2 {
+        let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+        models.push(body["model"].as_str().unwrap().to_owned());
+        let messages = body["messages"].to_string();
+        assert!(messages.contains("accepted question"), "{messages}");
+        if body["model"] == "google/gemini-2.5-flash-lite" {
+            assert!(!messages.contains("denied sentinel"), "{event}: {messages}");
+        }
+        release.send("Answer").unwrap();
+    }
+    models.sort();
+    assert_eq!(models, ["google/gemini-2.5-flash-lite", "test/model"]);
+    client.wait_idle().await;
+    client.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
+}
+
+#[tokio::test]
 async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_listing() {
     let (mut fixture, mut requests, provider) = controlled_provider().await;
     fixture.provider_url = fixture.provider_url.replace("/stream", "/chat/completions");

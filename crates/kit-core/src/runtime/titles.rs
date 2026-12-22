@@ -1,8 +1,5 @@
 //! One title request per new, durable top-level session.
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::sync::{Arc, OnceLock};
 
 use agentkit_core::{Item, ItemKind, Part};
 use agentkit_loop::{TranscriptEvent, TranscriptObserver};
@@ -30,7 +27,7 @@ pub(super) struct Generator {
     adapter: Arc<SelectableAdapter>,
     accounting: Accounting,
     cross_provider_fallback: bool,
-    task: OnceLock<Option<JoinHandle<()>>>,
+    task: OnceLock<JoinHandle<()>>,
 }
 
 impl Generator {
@@ -56,25 +53,17 @@ impl Generator {
         })
     }
 
-    pub(super) fn submit(&self, prompt: Option<String>) {
-        self.task.get_or_init(|| self.start(prompt?));
+    // Subscribe before dispatch, but never capture the unadmitted append.
+    pub(super) fn subscribe(&self) {
+        self.task.get_or_init(|| self.start());
     }
 
-    pub(super) async fn settle(&mut self) {
-        if self.adapter.has_title_route()
-            && let Some(Some(task)) = self.task.get_mut()
-        {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-        }
-    }
-
-    fn start(&self, prompt: String) -> Option<JoinHandle<()>> {
-        // Freeze the provider now. Do not keep the writer lease alive during inference.
-        let adapter = self.adapter.title_snapshot()?;
+    fn start(&self) -> JoinHandle<()> {
+        let request = self
+            .adapter
+            .generate_title(self.cross_provider_fallback, self.accounting.clone());
         let owner = Arc::downgrade(&self.adapter);
-        let cross_provider = self.cross_provider_fallback;
-        let accounting = self.accounting.clone();
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let check = owner.clone();
             let eligible = tokio::task::spawn_blocking(move || {
                 check
@@ -86,10 +75,7 @@ impl Generator {
             if !matches!(eligible, Ok(true)) {
                 return;
             }
-            let Some(title) = adapter
-                .generate_title(&prompt, cross_provider, accounting)
-                .await
-            else {
+            let Some(title) = request.await else {
                 return;
             };
             let Some(title) = clean_title(&title).map(str::to_owned) else {
@@ -104,28 +90,39 @@ impl Generator {
             })
             .await
             .ok();
-        }))
+        })
     }
 }
 
 impl TranscriptObserver for Generator {
     fn on_transcript_event(&self, event: TranscriptEvent<'_>) {
-        if event.item.kind == ItemKind::User
-            && !crate::protocols::acp::model_switch::is_compact_marker(event.item)
-            && !crate::compaction::is_compaction_summary(event.item)
-        {
-            self.task
-                .get_or_init(|| self.start(prompt_text(event.item)?));
+        if is_title_input(event.item) {
+            self.subscribe();
         }
     }
 }
 
 impl Drop for Generator {
     fn drop(&mut self) {
-        if let Some(Some(task)) = self.task.take() {
+        if let Some(task) = self.task.take() {
             task.abort();
         }
     }
+}
+
+fn is_title_input(item: &Item) -> bool {
+    item.kind == ItemKind::User
+        && !crate::protocols::acp::model_switch::is_compact_marker(item)
+        && !crate::compaction::is_compaction_summary(item)
+}
+
+pub(crate) fn admitted_prompt(transcript: &[Item]) -> Option<String> {
+    // Earlier history may include a turn whose outbound request was denied.
+    // Use the current prompt in the first admitted foreground request.
+    transcript
+        .iter()
+        .rfind(|item| is_title_input(item))
+        .and_then(prompt_text)
 }
 
 pub(crate) fn prompt_text(item: &Item) -> Option<String> {

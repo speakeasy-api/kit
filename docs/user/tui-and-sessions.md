@@ -38,11 +38,11 @@ A session ID must be 1–128 ASCII letters, digits, `-`, or `_`. `kit prompt` us
 
 ## Automatic session titles
 
-Kit initially shows an excerpt from your first prompt. For a new top-level session, Kit can send up to 1,000 characters of that prompt to a low-cost model on the same provider. This background request can count toward usage or incur API charges. It does not change your conversation model. Kit keeps the excerpt if discovery or generation fails or the session cannot save a title. A one-shot `kit prompt` waits up to two extra seconds for a pending title after the answer finishes.
+Kit initially shows a prompt excerpt. For a new top-level session, Kit can send up to 1,000 characters of the current user message in the first foreground model request to a low-cost model on the same provider. This background request can count toward usage or incur API charges. It does not change your conversation model. Kit keeps the excerpt if discovery or generation fails or the session cannot save a title. A one-shot `kit prompt` does not wait for a title after the answer finishes.
 
 Kit requests at most 64 output tokens where the provider supports that limit. ChatGPT subscriptions use GPT-5.4 mini with low reasoning, a timeout, and a streamed-text cutoff because the subscription endpoint does not support a token limit. On Speakeasy, Kit uses the session’s project and the public model catalog. The project can reject the model or capture the request as a separate chat.
 
-Agent hooks apply to the conversation, not the separate title request. Kit can send the original prompt excerpt for a title even if a hook edits the prompt or blocks the turn.
+If an agent hook edits the prompt, Kit uses the edited text. A rejected prompt does not supply a title. The separate title request does not run agent hooks again.
 
 To keep the excerpt without making a title request, run `kit config set titles.enabled false` and restart Kit. The defaults in `~/.kit/config.toml` are:
 

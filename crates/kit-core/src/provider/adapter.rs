@@ -357,7 +357,7 @@ impl SelectableAdapter {
             return Err("catalog reasoning efforts require an OpenAI subscription model".into());
         }
         Ok(Self {
-            foreground_route: Default::default(),
+            foreground_route: tokio::sync::broadcast::Sender::new(1),
             session_observer: None,
             selection: Arc::new(Mutex::new(SessionSelection {
                 execution_modes: Default::default(),
@@ -511,7 +511,7 @@ impl SelectableAdapter {
         };
         Ok((
             Self {
-                foreground_route: Default::default(),
+                foreground_route: tokio::sync::broadcast::Sender::new(1),
                 session_observer: None,
                 selection: Arc::new(Mutex::new(selected)),
                 credential_storage: self.credential_storage.clone(),
@@ -1003,7 +1003,13 @@ impl SelectableAdapter {
 
 // The first foreground turn publishes its route once. Detached compaction
 // sessions have their own channel and cannot publish into the title job.
-type TitleRoute = tokio::sync::watch::Sender<Option<(u64, Arc<ForegroundRoute>)>>;
+type TitleRoute = tokio::sync::broadcast::Sender<Arc<TitleInput>>;
+
+struct TitleInput {
+    revision: u64,
+    route: ForegroundRoute,
+    prompt: String,
+}
 
 pub struct SelectableSession {
     foreground_route: Option<TitleRoute>,
@@ -1261,7 +1267,7 @@ impl ModelSession for SelectableSession {
             self.replace_active(selected, replacement)?;
             self.pending_route = route;
         }
-        self.publish_title_route();
+        self.publish_title_route(&request.transcript);
         request
             .transcript
             .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
@@ -1328,7 +1334,19 @@ fn stamp_usage_model(event: &mut Option<ModelTurnEvent>, model: &str) {
 }
 
 impl SelectableSession {
-    fn publish_title_route(&mut self) {
+    fn publish_title_route(&mut self, transcript: &[agentkit_core::Item]) {
+        // Only a request that passed admission can supply both the route and
+        // the excerpt. A denied append cannot ride a later turn's route.
+        if self
+            .foreground_route
+            .as_ref()
+            .is_none_or(|sender| sender.receiver_count() == 0)
+        {
+            return;
+        }
+        let Some(prompt) = crate::runtime::titles::admitted_prompt(transcript) else {
+            return;
+        };
         let Some(sender) = self.foreground_route.take() else {
             return;
         };
@@ -1346,14 +1364,11 @@ impl SelectableSession {
                 .take()
                 .map_or(ForegroundRoute::Unsupported, ForegroundRoute::Api),
         };
-        let value = (self.active.revision, Arc::new(route));
-        sender.send_if_modified(|slot| {
-            if slot.is_some() {
-                return false;
-            }
-            *slot = Some(value);
-            true
-        });
+        let _ = sender.send(Arc::new(TitleInput {
+            revision: self.active.revision,
+            route,
+            prompt,
+        }));
     }
 
     fn replace_active(
