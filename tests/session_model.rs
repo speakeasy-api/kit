@@ -18,7 +18,8 @@ struct Provider {
     listed: Mutex<Vec<&'static str>>,
     completions: Mutex<Vec<String>>,
     messages: Mutex<Vec<serde_json::Value>>,
-    foreground_sent: tokio::sync::Notify,
+    await_title_request: bool,
+    title_received: tokio::sync::Notify,
 }
 
 async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
@@ -84,17 +85,20 @@ async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
                 body.len()
             )
         };
-        if foreground {
-            stream.write_all(response.as_bytes()).await.unwrap();
-            provider.foreground_sent.notify_one();
-        } else if request.starts_with(b"GET") {
-            stream.write_all(response.as_bytes()).await.unwrap();
-        } else {
+        if foreground && provider.await_title_request {
+            // Ensure the title request is in flight before returning the answer.
             let provider = Arc::clone(&provider);
             tokio::spawn(async move {
-                provider.foreground_sent.notified().await;
-                let response = response.replace("hello", "Title");
+                provider.title_received.notified().await;
                 stream.write_all(response.as_bytes()).await.unwrap();
+            });
+        } else if foreground || request.starts_with(b"GET") {
+            stream.write_all(response.as_bytes()).await.unwrap();
+        } else {
+            // Never complete the title. The command must be able to finish first.
+            provider.title_received.notify_one();
+            tokio::spawn(async move {
+                let _ = stream.read(&mut [0; 1]).await;
             });
         }
     }
@@ -153,6 +157,7 @@ fn latest_usage_model(path: &Path) -> serde_json::Value {
 
 async fn title_fixture(
     settings: &str,
+    await_title_request: bool,
 ) -> (
     tempfile::TempDir,
     String,
@@ -171,7 +176,10 @@ async fn title_fixture(
         "http://{}/api/v1/chat/completions",
         listener.local_addr().unwrap()
     );
-    let provider = Arc::new(Provider::default());
+    let provider = Arc::new(Provider {
+        await_title_request,
+        ..Default::default()
+    });
     *provider.listed.lock().unwrap() = vec!["test/default", "google/gemini-2.5-flash-lite"];
     let server = tokio::spawn(serve(listener, Arc::clone(&provider)));
     (home, url, provider, server)
@@ -179,8 +187,11 @@ async fn title_fixture(
 
 #[tokio::test]
 async fn disabled_titles_skip_inference_even_with_an_eligible_model() {
-    let (home, url, provider, server) =
-        title_fixture("[titles]\nenabled = false\ncross_provider_fallback = true\n").await;
+    let (home, url, provider, server) = title_fixture(
+        "[titles]\nenabled = false\ncross_provider_fallback = true\n",
+        false,
+    )
+    .await;
     prompt(home.path(), &url, &[]).await;
     server.abort();
     assert_eq!(*provider.completions.lock().unwrap(), ["test/default"]);
@@ -191,8 +202,8 @@ async fn disabled_titles_skip_inference_even_with_an_eligible_model() {
 }
 
 #[tokio::test]
-async fn one_shot_title_settles_after_foreground_answer() {
-    let (home, url, provider, server) = title_fixture("").await;
+async fn one_shot_finishes_with_an_unanswered_title_request() {
+    let (home, url, provider, server) = title_fixture("", true).await;
     prompt(home.path(), &url, &[]).await;
     server.abort();
     assert_eq!(provider.completions.lock().unwrap().len(), 2);
@@ -206,7 +217,7 @@ async fn one_shot_title_settles_after_foreground_answer() {
         .unwrap();
     let listing = String::from_utf8_lossy(&output.stdout);
     assert!(
-        listing.contains("\tTitle\t"),
+        output.status.success() && listing.contains("hello"),
         "{listing}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
@@ -214,23 +225,38 @@ async fn one_shot_title_settles_after_foreground_answer() {
 
 #[cfg(unix)]
 #[tokio::test]
-async fn titles_never_bypass_prompt_denial_or_replacement() {
+async fn titles_use_only_the_admitted_prompt() {
     use serde_json::json;
-    for deny in [true, false] {
-        let (home, url, provider, server) = title_fixture("").await;
+    for (event, target, deny) in [
+        ("turn.start", "prompt", true),
+        ("turn.start", "prompt", false),
+        ("model.request.before", "request", true),
+        ("model.request.before", "request", false),
+    ] {
+        let (home, url, provider, server) = title_fixture("", !deny).await;
         let agents = home.path().join(".agents");
         std::fs::create_dir_all(&agents).unwrap();
         let effect = if deny {
             json!({"type":"deny", "reason":"blocked"})
         } else {
-            json!({"type":"modify","target":"prompt","operation":"replace","value":[{"id":"edited","role":"user","parts":[{"id":"edited/0","kind":"text","mediaType":"text/plain","selection":"body","text":"redacted"}]}]})
+            json!({"type":"modify","target":target,"operation":"replace","value":[{"id":"edited","role":"user","parts":[{"id":"edited/0","kind":"text","mediaType":"text/plain","selection":"body","text":"redacted"}]}]})
         };
+        let mut effects = vec![effect];
+        if !deny && event == "model.request.before" {
+            effects.push(json!({
+                "type":"inject", "target":"context", "operation":"append", "deliverAt":"now",
+                "value":[{"id":"extra", "role":"user", "parts":[{
+                    "id":"extra/0", "kind":"text", "mediaType":"text/plain",
+                    "selection":"body", "text":"private context"
+                }]}]
+            }));
+        }
         let script = r#"import json,sys
 req=json.loads(sys.stdin.readline())
-print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':[json.loads(sys.argv[1])]}}))"#;
+print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'draft','effects':json.loads(sys.argv[1])}}))"#;
         let hooks = json!({"protocolVersion":"draft","hooks":[{"id":"dev.kit.policy",
-            "transport":{"type":"stdio","command":"python3","args":["-c",script,effect.to_string()],"lifecycle":"per_event"},
-            "subscriptions":[{"events":["turn.start"],"mode":"intercept","timeoutMs":5000,"failurePolicy":"fail-closed","content":{"default":"body"}}]}]});
+            "transport":{"type":"stdio","command":"python3","args":["-c",script,serde_json::to_string(&effects).unwrap()],"lifecycle":"per_event"},
+            "subscriptions":[{"events":[event],"mode":"intercept","timeoutMs":5000,"failurePolicy":"fail-closed","content":{"default":"body"}}]}]});
         std::fs::write(agents.join("hooks.json"), hooks.to_string()).unwrap();
         let output = run_prompt(home.path(), &url, &[]).await;
         server.abort();
@@ -244,9 +270,22 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
         if deny {
             assert!(messages.is_empty());
         } else {
-            assert_eq!(messages.len(), 1);
-            assert!(messages[0].to_string().contains("redacted"));
-            assert!(!messages[0].to_string().contains("\"hello\""));
+            assert_eq!(messages.len(), 2);
+            let models = provider.completions.lock().unwrap();
+            let request = |model: &str| {
+                let index = models.iter().position(|name| name == model).unwrap();
+                messages[index].to_string()
+            };
+            let foreground = request("test/default");
+            assert!(foreground.contains("redacted"));
+            assert!(!foreground.contains("\"hello\""));
+            if event == "model.request.before" {
+                assert!(foreground.contains("private context"));
+            }
+            let title = request("google/gemini-2.5-flash-lite");
+            assert!(!title.contains("private context"));
+            assert!(title.contains("redacted"));
+            assert!(!title.contains("\"hello\""));
         }
     }
 }
