@@ -30,9 +30,11 @@ COPY src ./src
 COPY docs/user ./docs/user
 COPY docs/reference ./docs/reference
 
+# Reclaim old hashed artifacts before a persistent target exceeds its disk budget.
 RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kit-gnu-target-${TARGETARCH},sharing=locked,target=/src/target \
-    cargo build --locked --release --bin kit $CARGO_ARGS \
+    if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release; fi \
+    && cargo build --locked --release --bin kit $CARGO_ARGS \
     && strip --strip-unneeded target/release/kit \
     && cp target/release/kit /kit
 
@@ -61,9 +63,11 @@ COPY src ./src
 COPY docs/user ./docs/user
 COPY docs/reference ./docs/reference
 
+# Reclaim old hashed artifacts before a persistent target exceeds its disk budget.
 RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kit-musl-target-${TARGETARCH},sharing=locked,target=/src/target \
-    cargo build --locked --release --bin kit $CARGO_ARGS \
+    if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release; fi \
+    && cargo build --locked --release --bin kit $CARGO_ARGS \
     && strip --strip-unneeded target/release/kit \
     && cp target/release/kit /kit
 

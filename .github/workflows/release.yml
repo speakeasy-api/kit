@@ -639,9 +639,6 @@ jobs:
     name: Build container images (${{ matrix.arch }}, ${{ matrix.family }})
     needs: verify
     runs-on: ${{ matrix.runner }}
-    concurrency:
-      group: release-container-cache-${{ matrix.arch }}-${{ matrix.family }}
-      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -651,19 +648,19 @@ jobs:
         include:
           - arch: amd64
             platform: linux/amd64
-            runner: ubuntu-24.04
+            runner: blacksmith-16vcpu-ubuntu-2404
             family: gnu
           - arch: amd64
             platform: linux/amd64
-            runner: ubuntu-24.04
+            runner: blacksmith-16vcpu-ubuntu-2404
             family: musl
           - arch: arm64
             platform: linux/arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-16vcpu-ubuntu-2404-arm
             family: gnu
           - arch: arm64
             platform: linux/arm64
-            runner: ubuntu-24.04-arm
+            runner: blacksmith-16vcpu-ubuntu-2404-arm
             family: musl
     env:
       IMAGE: ghcr.io/${{ github.repository }}
@@ -678,8 +675,10 @@ jobs:
       - uses: ./.github/actions/checkout-release-candidate
         with:
           release-sha: ${{ needs.verify.outputs.release_sha }}
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      # Registry layer exports omit the Cargo registry and target cache mounts.
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d # v2
+        with:
+          cache-key: kit-release-${{ matrix.arch }}-${{ matrix.family }}
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
@@ -692,7 +691,6 @@ jobs:
         env:
           # Tags are applied later by docker:tag from the pushed digests.
           KIT_IMAGE: ""
-          CACHE: type=registry,ref=${{ env.IMAGE }}:buildcache-${{ matrix.arch }}-${{ matrix.family }}
         run: |
           case ${{ matrix.family }} in
             gnu) flavors=(slim bookworm) ;;
@@ -700,14 +698,8 @@ jobs:
           esac
           for flavor in "${flavors[@]}"; do
             metadata=$RUNNER_TEMP/$flavor-metadata.json
-            cache_to=()
-            # slim aliases the bookworm build, whose run also refreshes the cache.
-            if [[ $flavor != slim ]]; then
-              cache_to=(--cache-to "$CACHE,mode=max,ignore-error=true")
-            fi
             mise run docker:build "$flavor" -- \
               --platform ${{ matrix.platform }} \
-              --cache-from "$CACHE" ${cache_to[@]+"${cache_to[@]}"} \
               --output type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true \
               --provenance "mode=max,builder-id=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
               --metadata-file "$metadata"
@@ -768,8 +760,6 @@ jobs:
           else
             echo "floating=false" >> "$GITHUB_OUTPUT"
           fi
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@5e57cd118135c172c3672efd75eb46360885c0ef # v3.6.0
         with:
@@ -777,29 +767,37 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Publish slim manifest
+      - name: Publish image manifests
         shell: bash
         env:
           KIT_FLOATING_TAGS: ${{ steps.release.outputs.floating }}
         run: |
-          mapfile -t digests < <(find /tmp/digests/slim -type f -printf "${IMAGE}@sha256:%f\n")
-          mise run docker:tag slim -- "${digests[@]}"
+          shopt -s nullglob
+          publish() {
+            local flavor=$1 file
+            local -a digests=()
+            for file in /tmp/digests/"$flavor"/*; do
+              digests+=("${IMAGE}@sha256:${file##*/}")
+            done
+            if [[ ${#digests[@]} != 2 ]]; then
+              echo "::error::Expected two architecture digests for $flavor"
+              return 1
+            fi
+            mise run docker:tag "$flavor" -- "${digests[@]}" || {
+              local status=$?
+              echo "::error::Failed to publish $flavor (exit $status)"
+              return "$status"
+            }
+          }
 
-      - name: Publish Bookworm manifest
-        shell: bash
-        env:
-          KIT_FLOATING_TAGS: ${{ steps.release.outputs.floating }}
-        run: |
-          mapfile -t digests < <(find /tmp/digests/bookworm -type f -printf "${IMAGE}@sha256:%f\n")
-          mise run docker:tag bookworm -- "${digests[@]}"
-
-      - name: Publish Alpine manifest
-        shell: bash
-        env:
-          KIT_FLOATING_TAGS: ${{ steps.release.outputs.floating }}
-        run: |
-          mapfile -t digests < <(find /tmp/digests/alpine -type f -printf "${IMAGE}@sha256:%f\n")
-          mise run docker:tag alpine -- "${digests[@]}"
+          # Advance the default image before moving either variant tag.
+          publish slim
+          publish bookworm &
+          bookworm=$!
+          status=0
+          publish alpine || status=$?
+          wait "$bookworm" || status=$?
+          exit "$status"
 
       - name: Verify container package is public
         env:
