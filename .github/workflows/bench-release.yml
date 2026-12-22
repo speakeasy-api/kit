@@ -5,26 +5,36 @@ on:
 permissions:
   contents: read
 jobs:
-  macos:
-    runs-on: blacksmith-${{ matrix.cores }}vcpu-macos-15
+  images:
+    runs-on: blacksmith-${{ matrix.cores }}vcpu-ubuntu-2404${{ matrix.arch == 'arm64' && '-arm' || '' }}
     strategy:
       fail-fast: false
       matrix:
-        cores: [6,12]
-    timeout-minutes: 30
-    env:
-      KIT_RELEASE_BINARY: '1'
+        arch: [amd64, arm64]
+        flavor: [alpine, slim]
+        cores: [32]
+        include:
+          - arch: arm64
+            flavor: slim
+            cores: 16
+          - arch: amd64
+            flavor: slim
+            cores: 16
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v4
-      - uses: Swatinem/rust-cache@v2
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
         with:
-          shared-key: release-macos-arm64
-          save-if: 'false'
-      - run: mise run build:release -- --target aarch64-apple-darwin
+          cache-key: kit-final-trial-${{ strategy.job-index }}
+      - run: |
+          scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/cold.tar
       - run: |
           python3 .github/bump.py
-          mise run build:release -- --target aarch64-apple-darwin
-          target/aarch64-apple-darwin/release/kit --version
+          scripts/docker-build.sh ${{ matrix.flavor }} --load
+          docker run --rm kit:0.4.0-${{ matrix.flavor }} --version
+          docker image inspect kit:0.4.0-${{ matrix.flavor }} --format '{{.Size}}'
+          docker run --rm kit:0.4.0-${{ matrix.flavor }} sessions
+          docker run --rm --entrypoint ldd kit:0.4.0-${{ matrix.flavor }} /usr/local/bin/kit
+          docker run --rm kit:0.4.0-${{ matrix.flavor }} --help > /dev/null

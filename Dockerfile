@@ -76,13 +76,13 @@ COPY docs/reference ./docs/reference
 
 # Reclaim old hashed artifacts before a persistent target exceeds its disk budget.
 RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=kit-musl-target-${TARGETARCH},sharing=locked,target=/src/target \
+    --mount=type=cache,id=kit-musl-cross-target-${TARGETARCH},sharing=locked,target=/src/target \
     target="$(uname -m)-unknown-linux-musl" \
     && if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release --target "$target"; fi \
     && cargo build --target "$target" --locked --release --bin kit $CARGO_ARGS \
     && strip --strip-unneeded "target/$target/release/kit" \
     && cp "target/$target/release/kit" /kit \
-    && readelf -d /kit | grep NEEDED
+    && readelf -l /kit | grep -F "/lib/ld-musl-$(uname -m).so.1"
 
 FROM debian:${DEBIAN_SUITE} AS bookworm
 
