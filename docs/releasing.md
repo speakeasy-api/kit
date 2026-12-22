@@ -75,8 +75,7 @@ and authenticates to Speakeasy with the job's GitHub OIDC token:
 Both jobs pin [Run Kit](https://github.com/speakeasy-api/kit-action) by commit,
 not the CLI. Each job downloads `kit-linux-x64` from the current workflow run,
 checks the executable’s version against the release candidate and passes its
-path through a `kit-path` wrapper that adds `--reasoning-effort medium` to
-`kit prompt`. This skips release lookup and installation, even
+absolute path as `kit-path`. This skips release lookup and installation, even
 when resuming a release. Update both action pins together when changing the
 wrapper; keep `kit-path` so the smoke test exercises the build being shipped.
 

@@ -424,27 +424,19 @@ jobs:
             echo "::error::Expected kit $RELEASE_VERSION, got $actual"
             exit 1
           fi
-          # kit-action v1.0.0 invokes `kit prompt` but has no effort input.
-          cat > "$RUNNER_TEMP/kit-editor" <<'SH'
-          #!/bin/sh
-          set -eu
-          test "$1" = prompt
-          shift
-          exec "$RUNNER_TEMP/kit" prompt --reasoning-effort medium "$@"
-          SH
-          chmod +x "$RUNNER_TEMP/kit-editor"
       - name: Generate release notes with the built Kit CLI
         id: kit
-        uses: speakeasy-api/kit-action@1299d686a346f535cb6167e3e416d5ab01ae4628 # v1.0.0
+        uses: speakeasy-api/kit-action@a9b003e5dcd2608614c23b6d696d14221303cc15 # v1.1.0
         env:
           GH_TOKEN: ${{ github.token }}
           SPEAKEASY_WORKLOAD_ISSUER: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
           SPEAKEASY_INFERENCE_URL: ${{ vars.SPEAKEASY_INFERENCE_URL }}
           SPEAKEASY_PROJECT_ID: ${{ vars.SPEAKEASY_PROJECT_ID }}
         with:
-          kit-path: ${{ runner.temp }}/kit-editor
+          kit-path: ${{ runner.temp }}/kit
           provider: speakeasy
           model: ${{ env.RELEASE_NOTES_MODEL }}
+          reasoning-effort: medium
           mcp-servers: |
             {"exa": {"url": "https://mcp.exa.ai/mcp?tools=web_search_exa"}}
           prompt: >-
@@ -600,16 +592,17 @@ jobs:
       - *verify-downloaded-cli
       - name: Post and verify announcement with the released Kit CLI
         id: kit
-        uses: speakeasy-api/kit-action@1299d686a346f535cb6167e3e416d5ab01ae4628 # v1.0.0
+        uses: speakeasy-api/kit-action@a9b003e5dcd2608614c23b6d696d14221303cc15 # v1.1.0
         env:
           GH_TOKEN: ${{ github.token }}
           SPEAKEASY_WORKLOAD_ISSUER: ${{ vars.SPEAKEASY_WORKLOAD_ISSUER }}
           SPEAKEASY_INFERENCE_URL: ${{ vars.SPEAKEASY_INFERENCE_URL }}
           SPEAKEASY_PROJECT_ID: ${{ vars.SPEAKEASY_PROJECT_ID }}
         with:
-          kit-path: ${{ runner.temp }}/kit-editor
+          kit-path: ${{ runner.temp }}/kit
           provider: speakeasy
           model: ${{ env.RELEASE_NOTES_MODEL }}
+          reasoning-effort: medium
           mcp-servers: |
             {"slack": {"url": ${{ toJSON(env.SLACK_MCP_URL) }}, "auth": "github-oidc"}}
           prompt: |-
