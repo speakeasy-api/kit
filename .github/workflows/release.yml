@@ -650,7 +650,7 @@ jobs:
             family: gnu
           - arch: amd64
             platform: linux/amd64
-            runner: blacksmith-16vcpu-ubuntu-2404
+            runner: blacksmith-32vcpu-ubuntu-2404
             family: musl
           - arch: arm64
             platform: linux/arm64
@@ -658,7 +658,7 @@ jobs:
             family: gnu
           - arch: arm64
             platform: linux/arm64
-            runner: blacksmith-16vcpu-ubuntu-2404-arm
+            runner: blacksmith-32vcpu-ubuntu-2404-arm
             family: musl
     env:
       IMAGE: ghcr.io/${{ github.repository }}
