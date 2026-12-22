@@ -6,7 +6,7 @@ on:
       sign_macos:
         description: Sign and notarize macOS artifacts (requires accepted Apple agreements)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read

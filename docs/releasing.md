@@ -7,10 +7,10 @@ GitHub Actions builds and publishes release artifacts on demand.
 ## Publish a release
 
 Ordinary pull requests do not update release versions. In GitHub, open
-**Actions > release**, select **Run workflow** on `main`, and run it. Leave
-`sign_macos` disabled to publish unsigned, unnotarized macOS artifacts without
-contacting Apple. Enable it only when Apple credentials are configured and an
-admin has accepted the required Apple agreements in App Store Connect. Do not
+**Actions > release**, select **Run workflow** on `main`, and run it. `sign_macos`
+is enabled by default so macOS CLI releases are signed and notarized whenever
+Apple credentials are configured; disable `sign_macos` only to explicitly publish
+unsigned, unnotarized macOS artifacts without contacting Apple. Do not
 create or push the release tag first.
 
 The workflow verifies that the version in `Cargo.toml` matches the latest release
@@ -164,15 +164,15 @@ if posting succeeded but verification failed, a rerun can produce a duplicate.
 
 ## macOS signing and notarization
 
-By default, the release workflow publishes unsigned, unnotarized macOS artifacts,
-even when Apple credentials are configured. macOS may require users to explicitly
-allow these downloads in security settings. This default allows releases to
-proceed while an admin accepts pending Apple agreements.
-
-With `sign_macos` enabled, the workflow signs the standalone Mach-O executable with the code-signing
-identifier `com.speakeasy.kit` using the Hardened Runtime and submits it to Apple's
-notary service before archiving `kit-vVERSION-aarch64-apple-darwin.tar.gz`. This Developer
+By default (`sign_macos: true`), the release workflow signs and notarizes the
+standalone macOS Mach-O executable with the code-signing identifier
+`com.speakeasy.kit` using the Hardened Runtime and submits it to Apple's notary
+service before archiving `kit-vVERSION-aarch64-apple-darwin.tar.gz`. This Developer
 ID distribution does not require an Apple App ID or provisioning profile.
+
+If `sign_macos` is disabled (or if no Apple credentials are configured), the
+workflow publishes an unsigned, unnotarized macOS archive, which macOS may require
+users to explicitly allow in security settings.
 
 Create the credentials as follows:
 
