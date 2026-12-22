@@ -162,12 +162,23 @@ mod tests {
         assert_ne!(changed.updated_at, initial.updated_at);
         assert_eq!(changed, Metadata::from(opened.observer.metadata().unwrap()));
 
+        opened.observer.save_generated_title("Generated").unwrap();
+        let generated = receive.recv().await.unwrap();
+        assert_eq!(generated.updated_at, changed.updated_at);
+        for update in [
+            serde_json::to_value(generated.v1()).unwrap(),
+            serde_json::to_value(generated.v2()).unwrap(),
+        ] {
+            assert_eq!(update["sessionUpdate"], "session_info_update");
+            assert_eq!(update["title"], "Generated");
+        }
+
         crate::session::set_display_name(root.path(), "metadata-live", Some("Renamed")).unwrap();
         let renamed = receive.recv().await.unwrap();
         assert_eq!(renamed.title.as_deref(), Some("Renamed"));
         assert_eq!(renamed.updated_at, changed.updated_at);
         crate::session::set_display_name(root.path(), "metadata-live", None).unwrap();
-        assert_eq!(receive.recv().await.unwrap(), changed);
+        assert_eq!(receive.recv().await.unwrap(), generated);
 
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());

@@ -32,9 +32,23 @@ kit sessions rename <session-id> --clear --root /path/to/project
 kit tui --root /path/to/project --resume <session-id>
 ```
 
-The catalog requires an existing directory and is workspace-filtered and newest-first. It reports each durable top-level session ID and updated time; sessions created as subagents are omitted based on structured origin metadata in their initial transcript. Sessions created before Kit recorded that metadata remain visible. Filtering affects discovery only; a known omitted ID can still be resumed explicitly. The generated title comes from the earliest retained useful user text so compaction does not rename a session; the preview describes the current retained history. A custom display name overrides that title in CLI, TUI, and ACP listings without changing the immutable session ID or preview. Names may contain Unicode, are trimmed, may be at most 100 characters, and may not contain line breaks or terminal control characters. Use `--clear` to restore the generated title.
+The catalog requires an existing directory and is workspace-filtered and newest-first. It reports each durable top-level session ID and updated time; sessions created as subagents are omitted based on structured origin metadata in their initial transcript. Sessions created before Kit recorded that metadata remain visible. Filtering affects discovery only; a known omitted ID can still be resumed explicitly. The title stays the same through compaction. The preview describes the current retained history. A custom display name overrides that title in CLI, TUI, and ACP listings without changing the immutable session ID or preview. Names may contain Unicode, are trimmed, may be at most 100 characters, and may not contain line breaks or terminal control characters. Use `--clear` to restore the generated title.
 
 A session ID must be 1–128 ASCII letters, digits, `-`, or `_`. `kit prompt` uses the same durable sessions: it prints `session_id: <id>` after its answer, and that ID can be continued by either `kit prompt --resume <session-id>` or `kit tui --resume <session-id>`.
+
+## Automatic session titles
+
+Kit initially shows an excerpt from your first prompt. For a new top-level session, Kit can send up to 1,000 characters of that prompt to a low-cost model on the same provider. This background request can count toward usage or incur API charges. It does not change your conversation model. If no eligible model is available or the request fails, Kit keeps the excerpt.
+
+To keep the excerpt without making a title request, run `kit config set titles.enabled false` and restart Kit. The defaults in `~/.kit/config.toml` are:
+
+```toml
+[titles]
+enabled = true
+cross_provider_fallback = false
+```
+
+Set `cross_provider_fallback = true` to allow Kit to send the prompt excerpt to another signed-in provider if the session provider has no eligible model. Kit checks ChatGPT, Gemini, OpenRouter, Speakeasy, then Anthropic, skipping the session provider. Once Kit sends the title request, it does not retry with another provider.
 
 ## Recovering from full storage
 

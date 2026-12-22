@@ -1426,6 +1426,7 @@ async fn controlled_provider() -> (
     fixture.provider_url = format!("http://{}/stream", listener.local_addr().unwrap());
     let (requests, received) = tokio::sync::mpsc::channel(8);
     let router = axum::Router::new()
+        .route("/models", axum::routing::get(title_test_models))
         .fallback(axum::routing::post(inference))
         // Cumulative-output tests send genuine growing conversation history.
         // This provider fixture must not impose Axum's unrelated 2 MiB body cap.
@@ -1435,6 +1436,78 @@ async fn controlled_provider() -> (
         axum::serve(listener, router).await.unwrap();
     });
     (fixture, received, task)
+}
+
+async fn title_test_models() -> axum::Json<Value> {
+    axum::Json(
+        json!({"data":[{"id":"test/model","context_length":128000},{"id":"google/gemini-2.5-flash-lite"}]}),
+    )
+}
+
+#[tokio::test]
+async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_listing() {
+    let (mut fixture, mut requests, provider) = controlled_provider().await;
+    fixture.provider_url = fixture.provider_url.replace("/stream", "/chat/completions");
+    let (mut gateway, url) = fixture.gateway().await;
+    let mut client = SdkClient::connect(&url).await;
+    let created = client
+        .request(
+            2,
+            "session/new",
+            json!({"cwd":fixture.root,"mcpServers":[]}),
+        )
+        .await;
+    let id = created["result"]["sessionId"].as_str().unwrap();
+    client
+        .start_prompt(3, id, "Why does search fail for Unicode?")
+        .await;
+    let first = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let second = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    let (main, title) = if first.0["model"] == "test/model" {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(main.0["model"], "test/model");
+    assert_eq!(title.0["model"], "google/gemini-2.5-flash-lite");
+    assert_eq!(title.0["max_completion_tokens"], 64);
+    assert!(title.0["tools"].is_null() || title.0["tools"] == json!([]));
+    main.1.send("Foreground answer").unwrap();
+    client.wait_idle().await;
+    title.1.send("Unicode search failure").unwrap();
+    timeout(WAIT, async {
+        while let Some(TransportFrame::Single(message)) = client.channel.rx.next().await {
+            let message = serde_json::to_value(message).unwrap();
+            let update = &message["params"]["update"];
+            if update["sessionUpdate"] == "session_info_update"
+                && update["title"] == "Unicode search failure"
+            {
+                assert_eq!(message["params"]["sessionId"], id);
+                return;
+            }
+        }
+        panic!("transport closed before title update");
+    })
+    .await
+    .expect("missing generated title");
+    let list = client.request(4, "session/list", json!({})).await;
+    assert_eq!(
+        list["result"]["sessions"][0]["title"], "Unicode search failure",
+        "{list}"
+    );
+    client.start_prompt(5, id, "Next question").await;
+    let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(body["model"], "test/model");
+    assert!(
+        !body["messages"]
+            .to_string()
+            .contains("Unicode search failure")
+    );
+    release.send("Second answer").unwrap();
+    client.wait_idle().await;
+    client.detach().await;
+    stop_gateway(&mut gateway).await;
+    provider.abort();
 }
 
 impl SdkClient {

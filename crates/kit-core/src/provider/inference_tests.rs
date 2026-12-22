@@ -789,6 +789,7 @@ async fn federation_missing_assertion_fails_without_legacy_credentials() {
         Default::default(),
         Default::default(),
         &instances,
+        None,
     )
     .unwrap();
     let error = match run_turn(&adapter).await {

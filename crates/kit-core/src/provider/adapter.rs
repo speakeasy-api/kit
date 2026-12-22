@@ -34,6 +34,8 @@ use super::{
 };
 use crate::request_budget::RequestBudget;
 
+mod titles;
+
 const MAX_MODELS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 10_000;
 const OPENROUTER_AUTH_REQUIRED: &str = "openrouter_auth_required: set OPENROUTER_API_KEY or run `kit auth login openrouter` before using the OpenRouter provider";
@@ -972,6 +974,7 @@ impl SelectableAdapter {
             self.openai_model_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
+            None,
         )
     }
 
@@ -1050,6 +1053,7 @@ impl ModelAdapter for SelectableAdapter {
             self.openai_model_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
+            None,
         )
         .map_err(LoopError::InvalidState)?
         .start_session_with_modes(config.clone(), active.execution_modes)
@@ -1073,6 +1077,7 @@ impl ModelAdapter for SelectableAdapter {
                     self.openai_model_catalog.clone(),
                     self.gemini_non_thinking.clone(),
                     &self.inference,
+                    None,
                 )
                 .map_err(LoopError::InvalidState)?
                 .start_session_with_modes(config.clone(), active.execution_modes)
@@ -1235,6 +1240,7 @@ impl ModelSession for SelectableSession {
                 self.openai_model_catalog.clone(),
                 self.gemini_non_thinking.clone(),
                 &self.inference,
+                None,
             )
             .map_err(LoopError::InvalidState)?
             .start_session_with_modes(self.config.clone(), selected.execution_modes)
@@ -1483,6 +1489,7 @@ impl KitAdapter {
         catalog: SubscriptionModelCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
         instances: &super::inference::Instances,
+        max_completion_tokens: Option<u32>,
     ) -> Result<Self, String> {
         let Some(instance) = instances.get(provider) else {
             return Self::new_with_credentials_effort_and_catalog(
@@ -1493,6 +1500,7 @@ impl KitAdapter {
                 key,
                 catalog,
                 gemini_non_thinking,
+                max_completion_tokens,
             );
         };
         if provider == ProviderKind::OpenAiSubscription {
@@ -1506,6 +1514,7 @@ impl KitAdapter {
         }
         let mut config = OpenRouterConfig::new(instance.authentication.clone(), model)
             .with_base_url(&instance.endpoint);
+        config.max_completion_tokens = max_completion_tokens;
         apply_openrouter_reasoning_effort(&mut config, effort)?;
         let provider = SpeakeasyProvider {
             openrouter: OpenRouterProvider::from(config),
@@ -1552,9 +1561,11 @@ impl KitAdapter {
             openrouter_api_key,
             SubscriptionModelCatalogCache::default(),
             Arc::new(Mutex::new(GeminiThinkingCache::default())),
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_with_credentials_effort_and_catalog(
         provider: ProviderKind,
         model: String,
@@ -1563,6 +1574,7 @@ impl KitAdapter {
         openrouter_api_key: Option<&OpenRouterApiKey>,
         openai_model_catalog: SubscriptionModelCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
+        max_completion_tokens: Option<u32>,
     ) -> Result<Self, String> {
         match provider {
             ProviderKind::OpenAiSubscription => {
@@ -1582,6 +1594,11 @@ impl KitAdapter {
                     openrouter_api_key,
                     |name| std::env::var(name),
                 )?;
+                if let Some(limit) = max_completion_tokens {
+                    config.max_completion_tokens =
+                        Some(config.max_completion_tokens.unwrap_or(limit).min(limit));
+                    config.reasoning_effort = None;
+                }
                 apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let models_url = models_url(&config.base_url);
                 let http = RequestBudget::current().inference_client(
@@ -1603,8 +1620,12 @@ impl KitAdapter {
             ProviderKind::Anthropic => {
                 let credentials = super::anthropic_auth::credentials(&credential_storage)?
                     .ok_or_else(|| "anthropic_auth_required: set ANTHROPIC_API_KEY or run `kit auth login anthropic` before using Anthropic".to_string())?;
-                let config = AnthropicConfig::new(credentials.api_key(), model, 16384)
-                    .map_err(|error| error.to_string())?;
+                let config = AnthropicConfig::new(
+                    credentials.api_key(),
+                    model,
+                    max_completion_tokens.unwrap_or(16384),
+                )
+                .map_err(|error| error.to_string())?;
                 Ok(Self::Anthropic(AnthropicKitAdapter {
                     config: Box::new(config),
                     key: zeroize::Zeroizing::new(credentials.api_key().to_owned()),
@@ -1618,8 +1639,11 @@ impl KitAdapter {
                 if let Some(effort) = reasoning_effort.filter(ReasoningEffort::is_level) {
                     let _ = gemini_thinking_for_model(&model, effort)?;
                 }
-                let config = GeminiConfig::new(credentials.api_key(), model)
+                let mut config = GeminiConfig::new(credentials.api_key(), model)
                     .map_err(|error| error.to_string())?;
+                if let Some(limit) = max_completion_tokens {
+                    config.max_output_tokens = Some(limit);
+                }
                 Ok(Self::Gemini(GeminiKitAdapter {
                     config: Box::new(config),
                     key: zeroize::Zeroizing::new(credentials.api_key().to_owned()),
@@ -1633,6 +1657,7 @@ impl KitAdapter {
                     .ok_or_else(|| SPEAKEASY_AUTH_REQUIRED.to_string())?;
                 let mut config =
                     OpenRouterConfig::new("unused", model).with_base_url(SPEAKEASY_COMPLETIONS_URL);
+                config.max_completion_tokens = max_completion_tokens;
                 apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let provider = SpeakeasyProvider {
                     openrouter: OpenRouterProvider::from(config),
@@ -2967,6 +2992,13 @@ fn catalog_models_url(configured_base: Option<&str>) -> Option<String> {
     }
 }
 
+fn openrouter_catalog_url() -> Option<String> {
+    match std::env::var_os("OPENROUTER_BASE_URL") {
+        None => catalog_models_url(None),
+        Some(url) => url.to_str().and_then(|url| catalog_models_url(Some(url))),
+    }
+}
+
 const OPENROUTER_FALLBACK: &[&str] = &[
     "anthropic/claude-sonnet-4",
     "openai/gpt-5.4",
@@ -3117,10 +3149,7 @@ async fn model_catalog_with_openai(
             DiscoveredModels::default()
         }
     };
-    let openrouter_url = match std::env::var_os("OPENROUTER_BASE_URL") {
-        None => catalog_models_url(None),
-        Some(url) => url.to_str().and_then(|url| catalog_models_url(Some(url))),
-    };
+    let openrouter_url = openrouter_catalog_url();
     let public_url = OPENROUTER_MODELS_URL.to_string();
     let same_catalog = openrouter_url.as_deref() == Some(public_url.as_str());
     let other_catalogs = async move {

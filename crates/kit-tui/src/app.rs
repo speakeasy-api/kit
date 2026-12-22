@@ -70,6 +70,10 @@ pub enum Update {
         revision: u64,
         result: Result<Vec<FileMatch>, String>,
     },
+    SessionTitle {
+        session_id: String,
+        title: Option<String>,
+    },
     /// Result of changing one session's custom display name.
     SessionRenamed {
         session_id: String,
@@ -1039,6 +1043,8 @@ pub struct App {
     pub effort_choices: Vec<EffortChoice>,
     pub effort_dialog: Option<EffortDialog>,
     pub session_choices: Vec<kit_core::session::CatalogEntry>,
+    // No live patch yet, or an explicit title (including a clear).
+    live_session_title: Option<Option<String>>,
     pub(crate) session_choice_rows: Vec<SessionLineageRow>,
     pub session_dialog: Option<SessionDialog>,
     pub fork_point_dialog: Option<ForkPointDialog>,
@@ -1526,6 +1532,7 @@ impl App {
             effort_choices: Vec::new(),
             effort_dialog: None,
             session_choices: Vec::new(),
+            live_session_title: None,
             session_choice_rows: Vec::new(),
             session_dialog: None,
             fork_point_dialog: None,
@@ -2575,16 +2582,30 @@ impl App {
         self.background_calls_iter().collect()
     }
 
-    /// The session's name: its catalog title when known, else its first prompt.
+    fn set_session_title(&mut self, session_id: &str, title: Option<String>) {
+        if let Some(entry) = self
+            .session_choices
+            .iter_mut()
+            .find(|entry| entry.id == session_id)
+        {
+            entry.title.clone_from(&title);
+        }
+        if self.session_id.as_deref() == Some(session_id) {
+            self.live_session_title = Some(title);
+        }
+    }
+
+    /// Prefer the live ACP title over a catalog snapshot, then the first prompt.
     pub fn session_title(&self) -> Option<String> {
-        if let Some(id) = &self.session_id
-            && let Some(title) = self
-                .session_choices
+        let title = self.live_session_title.as_ref().or_else(|| {
+            let id = self.session_id.as_ref()?;
+            self.session_choices
                 .iter()
                 .find(|entry| &entry.id == id)
-                .and_then(|entry| entry.title.clone())
-        {
-            return Some(title);
+                .map(|entry| &entry.title)
+        });
+        if let Some(Some(title)) = title {
+            return Some(title.clone());
         }
         self.blocks.iter().find_map(|block| match block {
             Block::User(message) => {
@@ -2721,7 +2742,14 @@ impl App {
                     Ok(entries) if entries.is_empty() => {
                         self.toast("no sessions found for this workspace");
                     }
-                    Ok(entries) => {
+                    Ok(mut entries) => {
+                        // A scan may have started before the latest ACP notification.
+                        if let (Some(id), Some(title)) =
+                            (&self.session_id, &self.live_session_title)
+                            && let Some(entry) = entries.iter_mut().find(|entry| &entry.id == id)
+                        {
+                            entry.title.clone_from(title);
+                        }
                         let (ordered, rows) = arrange_session_lineage(entries);
                         self.session_choices = ordered;
                         self.session_choice_rows = rows;
@@ -2734,6 +2762,11 @@ impl App {
                     Err(error) => self.toast(format!("could not list sessions: {error}")),
                 }
             }
+            Update::SessionTitle { session_id, title } => {
+                if self.session_id.as_ref() == Some(&session_id) {
+                    self.set_session_title(&session_id, title);
+                }
+            }
             Update::SessionRenamed {
                 session_id,
                 display_name,
@@ -2743,13 +2776,7 @@ impl App {
                     if let Some(dialog) = &mut self.session_dialog {
                         dialog.rename = None;
                     }
-                    if let Some(entry) = self
-                        .session_choices
-                        .iter_mut()
-                        .find(|entry| entry.id == session_id)
-                    {
-                        entry.title = title;
-                    }
+                    self.set_session_title(&session_id, title);
                 }
                 Err(error) => {
                     if let Some(dialog) = &mut self.session_dialog {
@@ -3649,6 +3676,7 @@ impl App {
         self.queue_handoff = false;
         self.session_catalog_pending = false;
         self.session_id = None;
+        self.live_session_title = None;
         self.fork_point_dialog = None;
         self.pending_fork_checkout = None;
         self.session_cursors.clear();
@@ -10263,6 +10291,59 @@ mod tests {
     }
 
     #[test]
+    fn session_title_tracks_acp_patches_before_and_after_catalog_load() {
+        use crate::{SessionUpdate, UpdateSessionNotification, translate_for_session, wire};
+
+        let mut app = app();
+        app.start_session("saved".into());
+        app.apply(Update::UserMessage {
+            id: "first".into(),
+            text: "First prompt".into(),
+            images: Vec::new(),
+            append: false,
+        });
+        let patches = |info| {
+            translate_for_session(
+                UpdateSessionNotification::new("saved", SessionUpdate::SessionInfoUpdate(info)),
+                "saved",
+            )
+        };
+        let info = wire::SessionInfoUpdate::new();
+        assert!(patches(info.clone()).is_empty());
+        assert!(patches(info.clone().title("bad\nname")).is_empty());
+        for update in patches(info.clone().title("Generated")) {
+            app.apply(update);
+        }
+        assert_eq!(app.session_title().as_deref(), Some("Generated"));
+        app.apply(Update::SessionCatalog(Ok(vec![
+            kit_core::session::CatalogEntry {
+                id: "saved".into(),
+                title: Some("Stale".into()),
+                additional_directories: Vec::new(),
+                preview: None,
+                is_subagent: false,
+                updated_at: 0,
+                session_incarnation: None,
+                forked_from: None,
+                forked_from_incarnation: None,
+            },
+        ])));
+        assert_eq!(app.session_choices[0].title.as_deref(), Some("Generated"));
+        for update in patches(info.clone().title(None::<String>)) {
+            app.apply(update);
+        }
+        assert_eq!(app.session_title().as_deref(), Some("First prompt"));
+        assert_eq!(app.session_choices[0].title, None);
+        let delayed = patches(info.title("Late"));
+        app.start_session("another".into());
+        for update in delayed {
+            app.apply(update);
+        }
+        assert_eq!(app.session_title(), None);
+        assert_eq!(app.session_choices[0].title, None);
+    }
+
+    #[test]
     fn each_background_completion_seals_the_previous_agent_stream() {
         let mut app = app();
         app.apply(Update::ToolStarted {
@@ -11559,6 +11640,7 @@ mod tests {
     #[test]
     fn session_dialog_renames_in_place_and_preserves_selection() {
         let mut app = app();
+        app.start_session("older".into());
         app.session_choices = ["newer", "older"]
             .into_iter()
             .map(|id| kit_core::session::CatalogEntry {
@@ -11582,6 +11664,11 @@ mod tests {
             app.handle_key(press(KeyCode::Char('R'))),
             Action::None
         ));
+        app.apply(Update::SessionTitle {
+            session_id: "older".into(),
+            title: Some("Generated".into()),
+        });
+        assert_eq!(app.session_title().as_deref(), Some("Generated"));
         app.paste("OAuth bug");
         assert!(matches!(
             app.handle_key(press(KeyCode::Enter)),
@@ -11605,6 +11692,7 @@ mod tests {
         });
         assert_eq!(app.session_dialog.as_ref().unwrap().selected, 1);
         assert_eq!(app.session_choices[1].title.as_deref(), Some("OAuth bug"));
+        assert_eq!(app.session_title().as_deref(), Some("OAuth bug"));
 
         app.session_dialog.as_mut().unwrap().rename = Some(super::SessionRename::Saving);
         app.apply(Update::SessionRenamed {

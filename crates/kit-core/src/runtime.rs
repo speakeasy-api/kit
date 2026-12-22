@@ -863,6 +863,9 @@ struct SkillScanCache {
     merged: Option<MergedSkillCache>,
 }
 
+mod titles;
+pub use titles::TitleConfig;
+
 pub struct Runtime {
     ask_user_enabled: bool,
     eval: Option<crate::tools::EvalTool>,
@@ -899,6 +902,7 @@ pub struct Runtime {
     hooks: Option<Arc<crate::ahp::Hooks>>,
     hooks_enabled: bool,
     compaction: crate::compaction::policy::CompactionConfig,
+    titles: TitleConfig,
 }
 
 pub(crate) const SYSTEM_PROMPT_PREFIX: &str = "You are a coding agent using Kit version ";
@@ -1030,6 +1034,7 @@ impl Runtime {
             hooks: None,
             hooks_enabled: false,
             compaction: Default::default(),
+            titles: Default::default(),
         }))
     }
 
@@ -1239,6 +1244,13 @@ impl Runtime {
             fallback,
             unattributed_usage_applies: recorded.is_none() && !self.model_override,
         })
+    }
+
+    pub fn with_titles(runtime: Arc<Self>, titles: TitleConfig) -> Result<Arc<Self>, String> {
+        let mut runtime = Arc::try_unwrap(runtime)
+            .map_err(|_| "could not configure titles after runtime was shared".to_string())?;
+        runtime.titles = titles;
+        Ok(Arc::new(runtime))
     }
 
     pub fn with_compaction(
@@ -1877,6 +1889,7 @@ impl Runtime {
             hooks,
             hooks_enabled: self.hooks_enabled,
             compaction: self.compaction,
+            titles: self.titles,
         };
         Ok(Arc::new(runtime))
     }
@@ -2620,6 +2633,10 @@ impl Runtime {
                     crate::ahp::PromptRecord::Session(opened.observer.clone()),
                 ));
             }
+            if self.titles.enabled && self.base_depth == 0 && !request.resume {
+                builder =
+                    builder.transcript_observer(titles::Generator::new(&adapter, self.titles));
+            }
             let agent = builder
                 .mutator(compactor)
                 .transcript_observer(opened.observer)
@@ -3319,6 +3336,9 @@ impl Runtime {
                 "acp",
                 crate::ahp::PromptRecord::Session(opened.observer.clone()),
             ));
+        }
+        if self.titles.enabled && !hook_child && !is_fork && !request.resume {
+            builder = builder.transcript_observer(titles::Generator::new(&adapter, self.titles));
         }
         let session_incarnation = opened.session_incarnation.clone();
         let driver = builder

@@ -122,6 +122,32 @@ fn latest_usage_model(path: &Path) -> serde_json::Value {
 }
 
 #[tokio::test]
+async fn disabled_titles_skip_inference_even_with_an_eligible_model() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".kit")).unwrap();
+    std::fs::write(
+        home.path().join(".kit/config.toml"),
+        "provider = 'openrouter'\nmodel = 'test/default'\n[titles]\nenabled = false\ncross_provider_fallback = true\n",
+    )
+    .unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/api/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
+    let provider = Arc::new(Provider::default());
+    *provider.listed.lock().unwrap() = vec!["test/default", "google/gemini-2.5-flash-lite"];
+    let server = tokio::spawn(serve(listener, Arc::clone(&provider)));
+    prompt(home.path(), &url, &[]).await;
+    server.abort();
+    assert_eq!(*provider.completions.lock().unwrap(), ["test/default"]);
+    assert_eq!(
+        latest_usage_model(&transcript(home.path())),
+        "openrouter:test/default"
+    );
+}
+
+#[tokio::test]
 async fn resumed_prompt_restores_overrides_and_falls_back_from_the_recorded_model() {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join(".kit")).unwrap();
