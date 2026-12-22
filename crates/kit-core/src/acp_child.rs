@@ -4176,6 +4176,138 @@ for line in sys.stdin:
             .await
             .unwrap();
         }
+        pub(super) type PromptHandle = tokio::task::JoinHandle<Result<ChildOutput, ChildError>>;
+        pub(super) type StreamEvents = tokio::sync::broadcast::Receiver<(String, Value)>;
+
+        pub(super) fn spawn_prompt_with_stream(
+            child: &ChildSession,
+            text: &str,
+            cancellation: TurnCancellation,
+        ) -> (PromptHandle, StreamEvents) {
+            let owner = child.session_id();
+            let stream = Arc::new(stream::Stream::default());
+            stream.announce(
+                &owner,
+                "worker",
+                text,
+                crate::events::SubagentStatus::Working,
+                1,
+                &crate::events::SubagentRuntime::default(),
+            );
+            let rx = stream.subscribe("parent".into(), false);
+            let prompt_child = child.clone();
+            let text = text.to_owned();
+            let handle = tokio::spawn(async move {
+                prompt_child
+                    .prompt_generation(owner, 1, text.into(), cancellation, Some(stream))
+                    .await
+            });
+            (handle, rx)
+        }
+        pub(super) async fn wait_barrier(
+            rx: &mut tokio::sync::broadcast::Receiver<(String, Value)>,
+            tag: &str,
+        ) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match rx.recv().await {
+                        Ok((_, event))
+                            if event["sessionUpdate"] == "test_sync_barrier"
+                                && event["tag"] == tag =>
+                        {
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            panic!("stream closed before barrier {tag}");
+                        }
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("timed out waiting for barrier {tag}"));
+            // Let waiting prompt boundary tasks observe any watch update recorded
+            // by preceding notifications before pausing virtual time.
+            tokio::task::yield_now().await;
+        }
+        pub(super) async fn wait_cancel(log: &std::path::Path, session_id: &str) {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let contents = std::fs::read_to_string(log).unwrap_or_default();
+                    if contents
+                        .lines()
+                        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                        .any(|request| {
+                            request["method"] == "session/cancel"
+                                && request["sessionId"] == session_id
+                        })
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        /// Repeatedly yields real time for subprocess I/O while advancing
+        /// Tokio's clock in bounded steps, enforcing both the cumulative
+        /// virtual-time `virtual_budget` and a separate real-time `wall_budget`.
+        pub(super) async fn settle_with_virtual_deadline<F: std::future::Future>(
+            future: F,
+            step: Duration,
+            virtual_budget: Duration,
+            wall_budget: Duration,
+        ) -> Result<F::Output, tokio::time::error::Elapsed> {
+            let wall_deadline = std::time::Instant::now() + wall_budget;
+            let virtual_deadline = tokio::time::Instant::now() + virtual_budget;
+            let mut timed = std::pin::pin!(tokio::time::timeout_at(virtual_deadline, future));
+            loop {
+                tokio::select! {
+                    output = &mut timed => return output,
+                    () = tokio::time::sleep(Duration::from_millis(30)) => {}
+                }
+                tokio::time::pause();
+                let remaining =
+                    virtual_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let jump = step.min(remaining);
+                tokio::time::advance(jump).await;
+                let settle_grace = Duration::from_millis(10)
+                    .min(virtual_deadline.saturating_duration_since(tokio::time::Instant::now()));
+                let settled = tokio::select! {
+                    biased;
+                    output = &mut timed => Some(output),
+                    () = tokio::time::sleep(settle_grace) => None,
+                };
+                tokio::time::resume();
+                if let Some(output) = settled {
+                    return output;
+                }
+                assert!(
+                    std::time::Instant::now() < wall_deadline,
+                    "timed out waiting for virtual-time settlement"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn virtual_deadline_helper_rejects_settlement_past_budget() {
+        for late_ms in [10_100, 11_000] {
+            let late_settlement = tokio::time::sleep(Duration::from_millis(late_ms));
+            let result = steering_test_support::settle_with_virtual_deadline(
+                late_settlement,
+                UNVERIFIED_IDLE_SETTLE + Duration::from_millis(100),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "{late_ms}ms settlement exceeded 10s budget"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4277,11 +4409,15 @@ for line in sys.stdin:
 
     async fn assert_answerless_idle_keeps_siblings_alive(receipt_order: &str, cancel: bool) {
         let root = tempfile::tempdir().unwrap();
-        let child = steering_test_support::start(
-            &root,
-            vec![format!("--prompt-receipt-order={receipt_order}")],
-        )
-        .await;
+        let idle_release = root.path().join("idle-release");
+        let mut extra = vec![
+            format!("--prompt-receipt-order={receipt_order}"),
+            "--emit-sync-barriers".into(),
+        ];
+        if cancel {
+            extra.push(format!("--idle-release={}", idle_release.display()));
+        }
+        let child = steering_test_support::start(&root, extra).await;
         std::fs::write(root.path().join("release"), b"release").unwrap();
         let sibling = child
             .fork(None, None, &TurnCancellation::default())
@@ -4293,31 +4429,53 @@ for line in sys.stdin:
         assert_eq!(prompt("first answer").await.unwrap().text, "first answer");
 
         let controller = agentkit_core::CancellationController::new();
-        let result = async {
-            let choice = child.prompt(
-                child.session_id(),
-                "MOCK_ANSWERLESS_IDLE".into(),
-                controller.handle().checkpoint(),
-            );
-            let interrupt = async {
-                if cancel {
-                    // Observe the second submission, not the earlier healthy turn.
-                    let log = root.path().join("requests");
-                    while !std::fs::read_to_string(&log)
-                        .unwrap_or_default()
-                        .contains("MOCK_ANSWERLESS_IDLE")
-                    {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    controller.interrupt();
+        let (choice, mut rx) = steering_test_support::spawn_prompt_with_stream(
+            &child,
+            "MOCK_ANSWERLESS_IDLE",
+            controller.handle().checkpoint(),
+        );
+        let log = root.path().join("requests");
+        let error = if cancel {
+            // Observe the second submission, interrupt first so CANCEL_SETTLE
+            // starts before the unverified Idle's grace window, then release Idle
+            // and advance past only CANCEL_SETTLE.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains("MOCK_ANSWERLESS_IDLE")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-            };
-            tokio::join!(choice, interrupt).0
-        };
-        let error = tokio::time::timeout(Duration::from_secs(10), result)
+            })
+            .await
+            .expect("timed out waiting for MOCK_ANSWERLESS_IDLE request");
+            controller.interrupt();
+            steering_test_support::wait_cancel(&log, &child.session_id()).await;
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(1)).await;
+            tokio::time::resume();
+            std::fs::write(&idle_release, b"idle").unwrap();
+            steering_test_support::wait_barrier(&mut rx, "answerless-idle").await;
+            tokio::time::pause();
+            tokio::time::advance(CANCEL_SETTLE - Duration::from_millis(500)).await;
+            let result = tokio::time::timeout(Duration::from_millis(100), choice)
+                .await
+                .expect("cancellation timeout must quarantine after observed unverified Idle");
+            tokio::time::resume();
+            result.unwrap().unwrap_err()
+        } else {
+            steering_test_support::wait_barrier(&mut rx, "answerless-idle").await;
+            steering_test_support::settle_with_virtual_deadline(
+                choice,
+                UNVERIFIED_IDLE_SETTLE + Duration::from_millis(100),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
             .await
             .expect("ambiguous completion must be bounded")
-            .unwrap_err();
+            .unwrap()
+            .unwrap_err()
+        };
         assert!(matches!(error, ChildError::TerminalFailed(message)
             if message.contains("without a verifiable completion")));
         assert!(matches!(
@@ -4360,38 +4518,60 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn missing_echo_quarantines_only_its_session_even_when_cancelled() {
-        async fn check(receipt_order: &str, cancel: bool) {
+        for (receipt_order, cancel) in [("before-echo", false), ("after-idle", true)] {
             let root = tempfile::tempdir().unwrap();
-            let child = steering_test_support::start(
-                &root,
-                vec![format!("--prompt-receipt-order={receipt_order}")],
-            )
-            .await;
+            let idle_release = root.path().join("idle-release");
+            let mut extra = vec![
+                format!("--prompt-receipt-order={receipt_order}"),
+                "--emit-sync-barriers".into(),
+            ];
+            if cancel {
+                extra.push(format!("--idle-release={}", idle_release.display()));
+            }
+            let child = steering_test_support::start(&root, extra).await;
             std::fs::write(root.path().join("release"), b"release").unwrap();
             let sibling = child
                 .fork(None, None, &TurnCancellation::default())
                 .await
                 .unwrap();
             let controller = agentkit_core::CancellationController::new();
-            let request = child.prompt(
-                child.session_id(),
-                "MOCK_MISSING_ECHO".into(),
+            let (request, mut rx) = steering_test_support::spawn_prompt_with_stream(
+                &child,
+                "MOCK_MISSING_ECHO",
                 controller.handle().checkpoint(),
             );
-            let interrupt = async {
-                if cancel {
-                    let idle = root.path().join("requests.uncorrelated-idle");
-                    while !idle.exists() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    controller.interrupt();
-                }
+            let result = if cancel {
+                steering_test_support::wait_prompt(&root, None).await;
+                controller.interrupt();
+                steering_test_support::wait_cancel(
+                    &root.path().join("requests"),
+                    &child.session_id(),
+                )
+                .await;
+                tokio::time::pause();
+                tokio::time::advance(Duration::from_secs(1)).await;
+                tokio::time::resume();
+                std::fs::write(&idle_release, b"idle").unwrap();
+                steering_test_support::wait_barrier(&mut rx, "uncorrelated-idle").await;
+                tokio::time::pause();
+                tokio::time::advance(CANCEL_SETTLE - Duration::from_millis(500)).await;
+                let settled = tokio::time::timeout(Duration::from_millis(100), request)
+                    .await
+                    .expect("cancellation timeout must quarantine after uncorrelated Idle");
+                tokio::time::resume();
+                settled.unwrap()
+            } else {
+                steering_test_support::wait_barrier(&mut rx, "uncorrelated-idle").await;
+                steering_test_support::settle_with_virtual_deadline(
+                    request,
+                    UNVERIFIED_IDLE_SETTLE + Duration::from_millis(100),
+                    Duration::from_secs(10),
+                    Duration::from_secs(10),
+                )
+                .await
+                .expect("an uncorrelated Idle must bound settlement")
+                .unwrap()
             };
-            let result = tokio::time::timeout(Duration::from_secs(10), async {
-                tokio::join!(request, interrupt).0
-            })
-            .await
-            .expect("an uncorrelated Idle must bound settlement");
             assert!(matches!(result, Err(ChildError::TerminalFailed(_))));
             assert!(matches!(
                 child
@@ -4425,7 +4605,6 @@ for line in sys.stdin:
             assert_eq!(output.text, "healthy sibling");
             child.close().await.unwrap();
         }
-        tokio::join!(check("before-echo", false), check("after-idle", true));
     }
 
     #[tokio::test]
@@ -4450,51 +4629,100 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn correlated_prompt_ignores_stale_idle_when_foreground_activates_before_echo() {
-        async fn check(receipt_order: &str, active_state: &str) {
+        for (receipt_order, active_state) in [
+            ("before-echo", "running"),
+            ("after-echo", "requires_action"),
+        ] {
             let root = tempfile::tempdir().unwrap();
+            let active_release = root.path().join("active-release");
             let child = steering_test_support::start(
                 &root,
                 vec![
                     format!("--prompt-receipt-order={receipt_order}"),
                     format!("--repeat-idle-before={active_state}"),
+                    format!("--active-release={}", active_release.display()),
+                    "--emit-sync-barriers".into(),
                 ],
             )
             .await;
-            let result = tokio::time::timeout(
-                Duration::from_secs(10),
-                child.prompt(
-                    child.session_id(),
-                    "MOCK_ACTIVE_BEFORE_ECHO".into(),
-                    TurnCancellation::default(),
-                ),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (prompt, mut rx) = steering_test_support::spawn_prompt_with_stream(
+                &child,
+                "MOCK_ACTIVE_BEFORE_ECHO",
+                TurnCancellation::default(),
+            );
+            steering_test_support::wait_barrier(&mut rx, "active-before-echo").await;
+            tokio::time::pause();
+            tokio::time::advance(UNVERIFIED_IDLE_SETTLE + Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                !prompt.is_finished(),
+                "stale Idle expired while foreground turn was active"
+            );
+            tokio::time::resume();
+            std::fs::write(&active_release, b"release").unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(10), prompt)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert_eq!(result.text, "late echo after activation");
             child.close().await.unwrap();
         }
-        tokio::join!(
-            check("before-echo", "running"),
-            check("after-echo", "requires_action"),
-        );
     }
 
     #[tokio::test]
     async fn correlated_prompt_rearms_unmatched_idle_without_deferral_by_unrelated_turns() {
         let root = tempfile::tempdir().unwrap();
-        let child = steering_test_support::start(&root, vec![]).await;
-        let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            child.prompt(
-                child.session_id(),
-                "MOCK_UNRELATED_ROLLOVERS".into(),
-                TurnCancellation::default(),
-            ),
+        let step_dir = root.path().join("rollover-steps");
+        std::fs::create_dir_all(&step_dir).unwrap();
+        let child = steering_test_support::start(
+            &root,
+            vec![
+                format!("--rollover-step-dir={}", step_dir.display()),
+                "--emit-sync-barriers".into(),
+            ],
         )
-        .await
-        .expect("unrelated foreground rollovers must not extend the unmatched Idle deadline")
-        .unwrap_err();
+        .await;
+        let (prompt, mut rx) = steering_test_support::spawn_prompt_with_stream(
+            &child,
+            "MOCK_UNRELATED_ROLLOVERS",
+            TurnCancellation::default(),
+        );
+        let virtual_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut timed = std::pin::pin!(tokio::time::timeout_at(virtual_deadline, prompt));
+        let mut outcome = None;
+        for index in 0..12 {
+            let tag = format!("rollover-{index}");
+            tokio::select! {
+                result = &mut timed => {
+                    outcome = Some(result);
+                    break;
+                }
+                () = steering_test_support::wait_barrier(&mut rx, &tag) => {}
+            }
+            tokio::time::pause();
+            let remaining = virtual_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let jump = Duration::from_secs(1).min(remaining);
+            tokio::time::advance(jump).await;
+            let settle_grace = Duration::from_millis(10)
+                .min(virtual_deadline.saturating_duration_since(tokio::time::Instant::now()));
+            let settled = tokio::select! {
+                biased;
+                result = &mut timed => Some(result),
+                () = tokio::time::sleep(settle_grace) => None,
+            };
+            tokio::time::resume();
+            if let Some(result) = settled {
+                outcome = Some(result);
+                break;
+            }
+            std::fs::write(step_dir.join(format!("next-{index}")), b"next").unwrap();
+        }
+        let error = outcome
+            .expect("rollover loop ended before settlement")
+            .expect("unrelated foreground rollovers must not extend the unmatched Idle deadline")
+            .unwrap()
+            .unwrap_err();
         assert!(matches!(error, ChildError::TerminalFailed(_)));
         assert!(!child.is_closed());
         child.close().await.unwrap();
@@ -4502,52 +4730,74 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn correlated_prompt_keeps_reasoning_after_stale_idle_without_running() {
-        async fn check(prompt: &str) {
+        for prompt_text in [
+            "MOCK_LONG_THOUGHT_NO_RUNNING",
+            "MOCK_LONG_WHOLE_THOUGHT_NO_RUNNING",
+        ] {
             let root = tempfile::tempdir().unwrap();
+            let active_release = root.path().join("active-release");
             let child = steering_test_support::start(
                 &root,
                 vec![
                     "--initial-foreground=idle".into(),
                     "--repeat-idle-before=none".into(),
+                    format!("--active-release={}", active_release.display()),
+                    "--emit-sync-barriers".into(),
                 ],
             )
             .await;
             std::fs::write(root.path().join("release"), b"release").unwrap();
-            let result = tokio::time::timeout(
-                Duration::from_secs(10),
-                child.prompt(
-                    child.session_id(),
-                    prompt.into(),
-                    TurnCancellation::default(),
-                ),
-            )
-            .await
-            .unwrap()
-            .unwrap();
+            let (prompt, mut rx) = steering_test_support::spawn_prompt_with_stream(
+                &child,
+                prompt_text,
+                TurnCancellation::default(),
+            );
+            steering_test_support::wait_barrier(&mut rx, "thought-sent").await;
+            tokio::time::pause();
+            tokio::time::advance(UNVERIFIED_IDLE_SETTLE + Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            assert!(
+                !prompt.is_finished(),
+                "stale Idle expired while reasoning was in progress"
+            );
+            tokio::time::resume();
+            std::fs::write(&active_release, b"release").unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(10), prompt)
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
             assert_eq!(result.text, "streaming");
             child.close().await.unwrap();
         }
-        tokio::join!(
-            check("MOCK_LONG_THOUGHT_NO_RUNNING"),
-            check("MOCK_LONG_WHOLE_THOUGHT_NO_RUNNING"),
-        );
     }
 
     #[tokio::test]
     async fn thoughts_without_usable_content_do_not_clear_the_idle_deadline() {
         let root = tempfile::tempdir().unwrap();
-        let child =
-            steering_test_support::start(&root, vec!["--initial-foreground=idle".into()]).await;
-        let error = tokio::time::timeout(
+        let child = steering_test_support::start(
+            &root,
+            vec![
+                "--initial-foreground=idle".into(),
+                "--emit-sync-barriers".into(),
+            ],
+        )
+        .await;
+        let (prompt, mut rx) = steering_test_support::spawn_prompt_with_stream(
+            &child,
+            "MOCK_MALFORMED_THOUGHTS",
+            TurnCancellation::default(),
+        );
+        steering_test_support::wait_barrier(&mut rx, "answerless-idle").await;
+        let error = steering_test_support::settle_with_virtual_deadline(
+            prompt,
+            UNVERIFIED_IDLE_SETTLE + Duration::from_millis(100),
             Duration::from_secs(10),
-            child.prompt(
-                child.session_id(),
-                "MOCK_MALFORMED_THOUGHTS".into(),
-                TurnCancellation::default(),
-            ),
+            Duration::from_secs(10),
         )
         .await
         .expect("malformed thoughts must not extend the Idle deadline")
+        .unwrap()
         .unwrap_err();
         assert!(matches!(error, ChildError::TerminalFailed(_)));
         assert!(!child.is_closed());
@@ -4823,11 +5073,16 @@ for line in sys.stdin:
                 steer.abort();
                 assert!(steer.await.unwrap_err().is_cancelled());
             } else {
-                let error = tokio::time::timeout(Duration::from_secs(10), steer)
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap_err();
+                let error = steering_test_support::settle_with_virtual_deadline(
+                    steer,
+                    CANCEL_SETTLE + Duration::from_millis(100),
+                    Duration::from_secs(10),
+                    Duration::from_secs(10),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap_err();
                 assert!(
                     matches!(error, ChildError::DeliveryUnknown(ref detail) if detail.contains("delivery is unknown")),
                     "{error}"
@@ -5016,6 +5271,7 @@ for line in sys.stdin:
                     format!("{}/fixtures/mock-acp.py", crate::REPO_ROOT),
                     "--v2".into(),
                     "--models".into(),
+                    "--prompt-delay=0".into(),
                     format!(
                         "--accepted-marker={}",
                         root.path().join("accepted").display()
@@ -5508,10 +5764,17 @@ for line in sys.stdin:
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             controller.interrupt();
-            assert!(matches!(
-                held.await.unwrap(),
-                Err(ChildError::TerminalCancelled)
-            ));
+            steering_test_support::wait_cancel(&log, &base.session_id()).await;
+            let outcome = steering_test_support::settle_with_virtual_deadline(
+                held,
+                CANCEL_SETTLE + Duration::from_millis(100),
+                Duration::from_secs(10),
+                Duration::from_secs(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(matches!(outcome, Err(ChildError::TerminalCancelled)));
             let mut closed = base.closed.clone();
             closed.wait_for(|closed| *closed).await.unwrap();
             // Producers stop only because the actor shuts down, not because the

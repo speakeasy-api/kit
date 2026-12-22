@@ -44,6 +44,10 @@ repeat_idle_before = option("--repeat-idle-before")
 close_release = option("--close-release")
 close_release_session = option("--close-release-session")
 fail_close_session = option("--fail-close-session")
+active_release = option("--active-release")
+idle_release = option("--idle-release")
+rollover_step_dir = option("--rollover-step-dir")
+emit_sync_barriers = "--emit-sync-barriers" in sys.argv
 prompt_capability_names = set((option("--prompt-capabilities") or "image,audio").split(","))
 model_ids = ["mock/default", "mock/requested"]
 
@@ -137,6 +141,11 @@ def session_update(session_id, update):
     send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": update}})
 
 
+def sync_barrier(session_id, tag):
+    if emit_sync_barriers:
+        session_update(session_id, {"sessionUpdate": "test_sync_barrier", "tag": tag})
+
+
 def rollover_turn(session_id, message_id, content, started=True):
     if started:
         session_update(session_id, {"sessionUpdate": "state_update", "state": "running"})
@@ -174,9 +183,20 @@ def prompt(request):
             session_update(session_id, {"sessionUpdate": "state_update", "state": "idle", "stopReason": "refusal"})
             for index in range(12):
                 rollover_turn(session_id, f"wrong-{index}", params["prompt"])
-                time.sleep(1)
+                sync_barrier(session_id, f"rollover-{index}")
+                if rollover_step_dir is not None:
+                    next_gate = os.path.join(rollover_step_dir, f"next-{index}")
+                    while not os.path.exists(next_gate):
+                        time.sleep(0.005)
+                else:
+                    time.sleep(1)
             return
-        time.sleep(6)  # A stale Idle must not expire while this foreground turn is active.
+        if active_release is not None:
+            sync_barrier(session_id, "active-before-echo")
+            while not os.path.exists(active_release):
+                time.sleep(0.005)
+        else:
+            time.sleep(6)  # A stale Idle must not expire while this foreground turn is active.
         session_update(session_id, {"sessionUpdate": "user_message", "messageId": message_id,
                                     "content": params["prompt"]})
         session_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "active-answer",
@@ -184,6 +204,9 @@ def prompt(request):
         session_update(session_id, {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
         return
     if text in ("MOCK_MISSING_ECHO", "MOCK_LATE_ECHO"):
+        if text == "MOCK_MISSING_ECHO" and idle_release is not None:
+            while not os.path.exists(idle_release):
+                time.sleep(0.005)
         session_update(session_id, {"sessionUpdate": "state_update", "state": "running"})
         session_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "unmatched-answer",
                                     "content": {"type": "text", "text": "unmatched answer"}})
@@ -196,9 +219,11 @@ def prompt(request):
             session_update(session_id, {"sessionUpdate": "agent_message_chunk", "messageId": "matched-answer",
                                         "content": {"type": "text", "text": "matched answer"}})
             session_update(session_id, {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
-        elif request_log is not None:
-            with open(request_log + ".uncorrelated-idle", "w", encoding="utf-8"):
-                pass
+        else:
+            sync_barrier(session_id, "uncorrelated-idle")
+            if request_log is not None:
+                with open(request_log + ".uncorrelated-idle", "w", encoding="utf-8"):
+                    pass
         return
     answerless = text in ("MOCK_ANSWERLESS_IDLE", "MOCK_MALFORMED_THOUGHTS")
     if "--omit-prompt-running" not in sys.argv and not repeat_idle_before and not answerless:
@@ -235,7 +260,12 @@ def prompt(request):
         whole = text == "MOCK_LONG_WHOLE_THOUGHT_NO_RUNNING"
         session_update(session_id, {"sessionUpdate": "agent_thought" if whole else "agent_thought_chunk",
                                     "messageId": "thought-1", "content": [thought] if whole else thought})
-        time.sleep(6)  # The real Idle arrives after Kit's ambiguity window.
+        if active_release is not None:
+            sync_barrier(session_id, "thought-sent")
+            while not os.path.exists(active_release):
+                time.sleep(0.005)
+        else:
+            time.sleep(6)  # The real Idle arrives after Kit's ambiguity window.
         text = "streaming"
     answer_patches = {"MOCK_ANSWER_PATCH_OMITTED": {},
                       "MOCK_ANSWER_PATCH_NULL": {"content": None},
@@ -253,6 +283,9 @@ def prompt(request):
         session_update(session_id, {"sessionUpdate": "state_update", "state": "idle", "stopReason": "end_turn"})
         return
     if answerless:
+        if idle_release is not None:
+            while not os.path.exists(idle_release):
+                time.sleep(0.005)
         session_update(session_id, {"sessionUpdate": "state_update", "state": "idle", "stopReason": "error"})
         if text == "MOCK_MALFORMED_THOUGHTS":
             session_update(session_id, {"sessionUpdate": "agent_thought"})
@@ -273,6 +306,7 @@ def prompt(request):
                                         "content": [{**empty_extension, "_meta": {"hint": "ignored"}}]})
         if delayed_receipt:
             respond(request["id"], {"messageId": message_id})
+        sync_barrier(session_id, "answerless-idle")
         return
     if text == "MOCK_CAPTURE_IMAGE_ECHOES":
         for _ in range(5):
