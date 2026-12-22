@@ -684,6 +684,7 @@ jobs:
           for flavor in "${flavors[@]}"; do
             metadata=$RUNNER_TEMP/$flavor-metadata.json
             mise run docker:build "$flavor" -- \
+              --build-arg MUSL_BUILDER=musl-cross \
               --platform ${{ matrix.platform }} \
               --output type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true \
               --provenance "mode=max,builder-id=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT" \
