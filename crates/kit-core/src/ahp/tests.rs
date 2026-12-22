@@ -3156,6 +3156,17 @@ async fn discovered_http_hooks(
 }
 
 #[tokio::test]
+async fn titles_stay_local_before_subscription_discovery() {
+    let (hooks, server) = discovered_http_hooks(vec![intercept(&["turn.start"])]).await;
+    assert!(!hooks.allows_title_request());
+    hooks.sdk.initialize().await.unwrap();
+    assert!(hooks.sdk.intercepts(EventType::TurnStart));
+    assert!(!hooks.allows_title_request());
+    hooks.sdk.shutdown().await.unwrap();
+    server.abort();
+}
+
+#[tokio::test]
 async fn discovered_compaction_subscriptions_disable_speculative_preparation() {
     for event in ["context.compact.before", "context.compact.after"] {
         let (hooks, server) = discovered_http_hooks(vec![observe(&[event])]).await;

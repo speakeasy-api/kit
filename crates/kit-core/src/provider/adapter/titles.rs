@@ -156,6 +156,10 @@ impl SelectableAdapter {
         Some(snapshot)
     }
 
+    pub(crate) fn has_title_route(&self) -> bool {
+        self.foreground_route.borrow().is_some()
+    }
+
     pub(crate) async fn generate_title(
         &self,
         prompt: &str,
@@ -168,7 +172,30 @@ impl SelectableAdapter {
         if selected.revision != revision {
             return None;
         }
-        let primary = match route.as_ref() {
+        // Foreground admission is independent of the title inference budget.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            self.title_on_route(
+                &route,
+                selected.model.provider,
+                prompt,
+                cross_provider_fallback,
+                accounting,
+            ),
+        )
+        .await
+        .ok()?
+    }
+
+    async fn title_on_route(
+        &self,
+        route: &ForegroundRoute,
+        foreground_provider: ProviderKind,
+        prompt: &str,
+        cross_provider_fallback: bool,
+        accounting: usage::Accounting,
+    ) -> Option<String> {
+        let primary = match route {
             ForegroundRoute::Unsupported => return None,
             ForegroundRoute::ChatGpt(binding) => self.subscription_title(Some(binding)).await,
             ForegroundRoute::Api(route) => self.api_title(route).await,
@@ -177,7 +204,7 @@ impl SelectableAdapter {
         if let Some(adapter) = primary {
             return adapter.request_title(prompt, accounting).await;
         }
-        if !cross_provider_fallback || selected.model.provider == Speakeasy {
+        if !cross_provider_fallback || foreground_provider == Speakeasy {
             return None;
         }
 
@@ -185,7 +212,7 @@ impl SelectableAdapter {
         // grants don't provide catalog access; never substitute a local login.
         let mut candidates = futures_util::stream::FuturesOrdered::new();
         for provider in FALLBACK {
-            if provider == selected.model.provider || self.inference.get(provider).is_some() {
+            if provider == foreground_provider || self.inference.get(provider).is_some() {
                 continue;
             }
             candidates.push_back(async move {

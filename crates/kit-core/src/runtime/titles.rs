@@ -41,13 +41,15 @@ impl Generator {
         forked: bool,
         accounting: Accounting,
     ) -> Option<Self> {
-        // A transcript append is not hook admission. Auxiliary requests cannot
-        // safely replay inbound edits, denials or outbound policy decisions.
         if !runtime.titles.enabled
-            || runtime.hooks.is_some()
             || runtime.base_depth != 0
             || forked
             || transcript.iter().any(|item| item.kind == ItemKind::User)
+        {
+            return None;
+        }
+        if let Some(hooks) = &runtime.hooks
+            && !hooks.allows_title_request()
         {
             return None;
         }
@@ -64,7 +66,9 @@ impl Generator {
     }
 
     pub(super) async fn settle(&mut self) {
-        if let Some(Some(task)) = self.task.get_mut() {
+        if self.adapter.has_title_route()
+            && let Some(Some(task)) = self.task.get_mut()
+        {
             let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
         }
     }
@@ -87,8 +91,9 @@ impl Generator {
             if !matches!(eligible, Ok(true)) {
                 return;
             }
-            let request = adapter.generate_title(&prompt, cross_provider, accounting);
-            let Ok(Some(title)) = tokio::time::timeout(Duration::from_secs(10), request).await
+            let Some(title) = adapter
+                .generate_title(&prompt, cross_provider, accounting)
+                .await
             else {
                 return;
             };
@@ -177,6 +182,30 @@ mod tests {
         assert!(generator(&transcript, true).is_none());
         transcript.push(Item::text(ItemKind::User, "already submitted"));
         assert!(generator(&transcript, false).is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
+    async fn titles_allow_observers_and_unrelated_interceptors() {
+        use crate::ahp::test_support::{hooks, intercept, observe};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let runtime = Arc::get_mut(&mut runtime).unwrap();
+        for (subscription, allowed) in [
+            (observe(&["turn.start"]), true),
+            (intercept(&["tool.before"]), true),
+            (intercept(&["user.message.inbound"]), false),
+            (intercept(&["turn.start"]), false),
+            (intercept(&["model.request.before"]), false),
+        ] {
+            let (hooks, _backend) = hooks(vec![subscription]);
+            runtime.hooks = Some(hooks);
+            let generator =
+                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled);
+            assert_eq!(generator.is_some(), allowed);
+        }
     }
 
     #[test]
