@@ -20,13 +20,18 @@ struct Provider {
 }
 
 async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
-    loop {
+    'connections: loop {
         let (mut stream, _) = listener.accept().await.unwrap();
         let mut request = Vec::new();
         let mut buffer = [0; 4096];
         let body = loop {
             let n = stream.read(&mut buffer).await.unwrap();
-            assert!(n > 0);
+            // A short prompt can finish and cancel title discovery after TCP
+            // connect but before HTTP dispatch. Keep serving resumed prompts.
+            if n == 0 && request.is_empty() {
+                continue 'connections;
+            }
+            assert!(n > 0, "incomplete HTTP request");
             request.extend_from_slice(&buffer[..n]);
             let Some(end) = request.windows(4).position(|s| s == b"\r\n\r\n") else {
                 continue;
