@@ -26,14 +26,15 @@ const ADMITTED_PROMPT: &str = "kit.admitted_prompt_index";
 /// An explicit null means the edit removed it. Never search earlier history.
 pub(crate) fn take_admitted_prompt(request: &mut TurnRequest) -> Option<&Item> {
     match request.metadata.remove(ADMITTED_PROMPT) {
-        None => request.transcript.last(),
+        None => request.transcript.last().map(Arc::as_ref),
         Some(index) => request
             .transcript
-            .get(usize::try_from(index.as_u64()?).ok()?),
+            .get(usize::try_from(index.as_u64()?).ok()?)
+            .map(Arc::as_ref),
     }
 }
 
-fn edited_prompt_index(originals: &[Item], messages: &[&CanonicalMessage]) -> Option<usize> {
+fn edited_prompt_index(originals: &[Arc<Item>], messages: &[&CanonicalMessage]) -> Option<usize> {
     let (current, history) = originals.split_last()?;
     if current.kind != ItemKind::User {
         return None;
