@@ -269,6 +269,30 @@ class SweepCargoTargetTests(unittest.TestCase):
             self.assertFalse(ro_dir.exists())
             self.assertEqual(stats.errors, [])
 
+    def test_post_sweep_fails_if_cargo_cache_remains_over_cap(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            target.mkdir()
+            cargo_home = Path(tmp) / "cargo"
+            make_file(
+                cargo_home / "registry" / "cache" / "idx" / "stuck.crate", 40 * 1024, now - 100
+            )
+            with (
+                mock.patch.object(SWEEP, "fs_used_percent", return_value=20.0),
+                mock.patch.object(SWEEP, "remove_path", return_value=0),
+            ):
+                stats = SWEEP.run_post_sweep(
+                    target_dir=target,
+                    cargo_home=cargo_home,
+                    max_size_bytes=8 * SWEEP.GIB,
+                    max_fs_percent=70.0,
+                    incremental_days=7.0,
+                    max_cargo_home_bytes=16 * 1024,
+                    now=now,
+                )
+            self.assertFalse(stats.within_limits)
+
 
 if __name__ == "__main__":
     unittest.main()

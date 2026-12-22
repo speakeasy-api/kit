@@ -184,6 +184,18 @@ class SyncCiMtimesTests(unittest.TestCase):
             )
             self.assertFalse(artifact.exists())
 
+            artifact.parent.mkdir(parents=True)
+            artifact.write_bytes(b"rlib")
+            bad_utf8 = Path(tmp) / "bad-utf8.json"
+            bad_utf8.write_bytes(b"\xff")
+            self.assertEqual(
+                self.run_cli(
+                    "restore", str(bad_utf8), "--repo-root", str(root), "--target-dir", str(target)
+                ).returncode,
+                0,
+            )
+            self.assertFalse(artifact.exists())
+
     def test_tracked_symlink_addition_and_retargeting_invalidates_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"

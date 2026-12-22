@@ -224,7 +224,7 @@ def _load_valid_state(state_file: Path) -> tuple[dict | None, str]:
         return (None, f"no state file at {state_file}")
     try:
         state = json.loads(state_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
         return (None, f"unreadable state file ({exc})")
     if not isinstance(state, dict) or state.get("version") != SCHEMA_VERSION:
         return (None, "state schema mismatch")

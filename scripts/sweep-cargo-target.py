@@ -874,12 +874,16 @@ def run_post_sweep(
         f"items={stats.items_removed} stage={stats.stage_triggered}"
     )
 
-    if after_bytes > max_size_bytes or after_fs >= max_fs_percent:
+    cargo_over = (
+        cargo_cache_bytes is not None and cargo_cache_bytes > max_cargo_home_bytes
+    )
+    if after_bytes > max_size_bytes or after_fs >= max_fs_percent or cargo_over:
         stats.within_limits = False
         print(
             f"[sweep] ERROR: cache still over limit after sweep "
-            f"(target={after_bytes / GIB:.2f} GiB > {max_size_bytes / GIB:.2f} GiB or "
-            f"fs={after_fs:.1f}% >= {max_fs_percent:.1f}%)",
+            f"(target={after_bytes / GIB:.2f}/{max_size_bytes / GIB:.2f} GiB, "
+            f"cargo_cache={(cargo_cache_bytes or 0) / GIB:.2f}/{max_cargo_home_bytes / GIB:.2f} GiB, "
+            f"fs={after_fs:.1f}%/{max_fs_percent:.1f}%)",
             file=sys.stderr,
         )
     for err in stats.errors:
