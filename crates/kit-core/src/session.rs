@@ -5098,7 +5098,8 @@ fn cached_workspace_binding(
     Ok(workspace)
 }
 
-pub(crate) fn belongs_to_workspace(root: &Path, session_id: &str) -> Result<bool, String> {
+#[doc(hidden)]
+pub fn belongs_to_workspace(root: &Path, session_id: &str) -> Result<bool, String> {
     belongs_to_workspace_in(root, &default_directory()?, session_id)
 }
 
@@ -12614,5 +12615,49 @@ mod tests {
         assert_eq!(upper.title.as_deref(), Some("Custom Upper"));
         let plain = warm.iter().find(|e| e.id == "sess-plain").unwrap();
         assert_eq!(plain.title.as_deref(), Some("sess-plain"));
+    }
+
+    #[test]
+    fn idle_recovery_pass_preserves_prepared_session_rename() {
+        use crate::resilient_fs::{BestEffortStatus, DiskBackend, Fs};
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join(".kit/sessions");
+        std::fs::create_dir_all(&directory).unwrap();
+        let id = new_id();
+        let transcript = serde_json::json!({
+            "schema_version": 1,
+            "session_id": id,
+            "generation": 1,
+            "item": agentkit_core::Item::text(agentkit_core::ItemKind::User, "Original title"),
+        })
+        .to_string();
+        std::fs::write(directory.join(format!("{id}.jsonl")), &transcript).unwrap();
+        // Match the worker's distinct strict and best-effort services without
+        // touching process-global queues or relying on a timer/thread race.
+        let strict = Fs::new(std::sync::Arc::new(DiskBackend));
+        let optional = strict.best_effort(1024 * 1024, 1024);
+        let storage = tempfile::tempdir().unwrap();
+        let prepared =
+            prepare_display_name_in(&optional, root.path(), storage.path(), &id, Some("Renamed"))
+                .unwrap();
+        crate::resilient_fs::finish_best_effort_recovery(&optional);
+        assert_eq!(optional.best_effort_status(), Some(BestEffortStatus::Ready));
+        assert_eq!(strict.status().pending_operations, 0);
+        assert_eq!(prepared.commit().unwrap().as_deref(), Some("Renamed"));
+        let metadata_directory = std::fs::read_dir(storage.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read_to_string(metadata_directory.join(format!("{id}.metadata.json")))
+                .unwrap(),
+            "{\"display_name\":\"Renamed\"}\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(directory.join(format!("{id}.jsonl"))).unwrap(),
+            transcript
+        );
     }
 }

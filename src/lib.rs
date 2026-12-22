@@ -15,6 +15,7 @@
 )]
 
 pub use kit_core::*;
+pub use kit_gateway as gateway;
 
 #[cfg(feature = "tui")]
 pub use kit_tui as tui;

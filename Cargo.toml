@@ -1,6 +1,13 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/kit-core", "crates/kit-tui"]
+members = [
+    ".",
+    "crates/kit-fs",
+    "crates/kit-plugins",
+    "crates/kit-core",
+    "crates/kit-gateway",
+    "crates/kit-tui",
+]
 default-members = ["."]
 
 [workspace.package]
@@ -10,7 +17,10 @@ rust-version = "1.99.0"
 publish = false
 
 [workspace.dependencies]
+kit-fs = { path = "crates/kit-fs" }
+kit-plugins = { path = "crates/kit-plugins" }
 kit-core = { path = "crates/kit-core" }
+kit-gateway = { path = "crates/kit-gateway" }
 kit-tui = { path = "crates/kit-tui" }
 
 a2a-protocol-client = { version = "=0.14.1", default-features = false, features = ["tls-rustls"] }
@@ -128,6 +138,7 @@ tui = ["dep:kit-tui"]
 
 [dependencies]
 kit-core.workspace = true
+kit-gateway.workspace = true
 kit-tui = { workspace = true, optional = true }
 agentkit-acp.workspace = true
 agentkit-core.workspace = true

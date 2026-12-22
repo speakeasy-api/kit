@@ -2851,6 +2851,7 @@ dependencies = [
  "futures-util",
  "image",
  "kit-core",
+ "kit-gateway",
  "kit-tui",
  "libc",
  "reqwest",
@@ -2908,6 +2909,8 @@ dependencies = [
  "jsonschema",
  "jsonwebtoken",
  "keyring",
+ "kit-fs",
+ "kit-plugins",
  "libc",
  "neo_frizbee",
  "notify",
@@ -2922,7 +2925,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.1",
  "subtle",
- "tar",
  "tempfile",
  "tokio",
  "tokio-rustls",
@@ -2938,6 +2940,63 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "zeroize",
+]
+
+[[package]]
+name = "kit-fs"
+version = "0.3.10"
+dependencies = [
+ "getrandom 0.4.3",
+ "libc",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "windows-sys 0.61.2",
+ "zeroize",
+]
+
+[[package]]
+name = "kit-gateway"
+version = "0.3.10"
+dependencies = [
+ "agentkit-acp",
+ "agentkit-acp-http",
+ "agentkit-acp-sdk",
+ "agentkit-core",
+ "axum",
+ "clap",
+ "futures-util",
+ "getrandom 0.4.3",
+ "kit-core",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
+name = "kit-plugins"
+version = "0.3.10"
+dependencies = [
+ "agentkit-plugins",
+ "agentkit-tool-skills",
+ "blake3",
+ "flate2",
+ "getrandom 0.4.3",
+ "kit-fs",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "tar",
+ "tempfile",
+ "tokio",
+ "toml",
+ "tracing",
+ "url",
  "zip",
 ]
 
@@ -2958,6 +3017,7 @@ dependencies = [
  "ignore",
  "image",
  "kit-core",
+ "kit-gateway",
  "libc",
  "ratatui",
  "ratatui-image",

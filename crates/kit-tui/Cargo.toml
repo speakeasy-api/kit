@@ -10,6 +10,7 @@ doctest = false
 
 [dependencies]
 kit-core.workspace = true
+kit-gateway.workspace = true
 agent-client-protocol.workspace = true
 agentkit-core.workspace = true
 agentkit-tool-compose.workspace = true

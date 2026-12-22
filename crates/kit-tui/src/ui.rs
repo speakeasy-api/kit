@@ -8306,7 +8306,7 @@ mod tests {
         let mut app = sample();
         app.root = PathBuf::from("/server/team's project");
         app.session_id = Some("s-current".into());
-        let remote = kit_core::gateway::Remote {
+        let remote = kit_gateway::Remote {
             url: "https://gateway.example/kit?a=b&c=d".into(),
             credential_file: PathBuf::from("/client/team's credential"),
             session: Some("s-original".into()),

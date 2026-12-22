@@ -1,7 +1,7 @@
 use std::process::{Child, Command};
 
 /// Starts a synchronous child as the leader of an isolated process tree.
-pub(crate) fn isolate_process_tree(command: &mut Command) {
+pub fn isolate_process_tree(command: &mut Command) {
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt as _;
@@ -19,13 +19,13 @@ pub(crate) fn isolate_process_tree(command: &mut Command) {
 /// [`terminate_process_tree_with_pid`] so cleanup can still target descendants
 /// after the direct child exits.
 #[allow(dead_code)]
-pub(crate) fn terminate_process_tree(child: &mut Child) {
+pub fn terminate_process_tree(child: &mut Child) {
     let pid = child.id();
     terminate_process_tree_with_pid(child, pid);
 }
 
 /// Terminates a synchronous child using the PID captured immediately after spawn.
-pub(crate) fn terminate_process_tree_with_pid(child: &mut Child, pid: u32) {
+pub fn terminate_process_tree_with_pid(child: &mut Child, pid: u32) {
     kill_process_tree(pid);
     let _ = child.kill();
     let _ = child.wait();
@@ -35,14 +35,14 @@ pub(crate) fn terminate_process_tree_with_pid(child: &mut Child, pid: u32) {
 /// owns the child is cancelled at shutdown. `kill_on_drop` reaches only the
 /// direct child, and an isolated group misses group-directed signals sent to
 /// Kit. Disarm it once the leader is reaped: its PID may then be reused.
-pub(crate) struct ProcessTreeGuard(Option<u32>);
+pub struct ProcessTreeGuard(Option<u32>);
 
 impl ProcessTreeGuard {
-    pub(crate) fn new(pid: u32) -> Self {
+    pub fn new(pid: u32) -> Self {
         Self(Some(pid))
     }
 
-    pub(crate) fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -56,12 +56,12 @@ impl Drop for ProcessTreeGuard {
 }
 
 /// Starts an asynchronous child as the leader of an isolated process tree.
-pub(crate) fn isolate_tokio_process_tree(command: &mut tokio::process::Command) {
+pub fn isolate_tokio_process_tree(command: &mut tokio::process::Command) {
     isolate_process_tree(command.as_std_mut());
 }
 
 /// Terminates an asynchronous child and the process tree rooted at it.
-pub(crate) async fn terminate_tokio_process_tree(child: &mut tokio::process::Child, pid: u32) {
+pub async fn terminate_tokio_process_tree(child: &mut tokio::process::Child, pid: u32) {
     kill_tokio_process_tree(pid).await;
     let _ = child.kill().await;
 }

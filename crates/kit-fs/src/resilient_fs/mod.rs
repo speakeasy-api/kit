@@ -353,7 +353,8 @@ struct Entry {
 impl PreparationNamespace {
     /// Trusted crate callers must use this namespace only for read operations.
     /// Writes here would bypass the original service's ordering and admission.
-    pub(crate) fn filesystem(&self) -> &Fs {
+    #[doc(hidden)]
+    pub fn filesystem(&self) -> &Fs {
         &self.isolated
     }
 
@@ -778,7 +779,8 @@ pub fn best_effort_global() -> &'static Fs {
 
 /// Lock-free native file reader returned by [`Fs::open_clean_native_reader`]
 /// when no in-memory overlay entries, pending operations, or redirects exist.
-pub(crate) struct CleanNativeReader(Box<dyn BackendFile>);
+#[doc(hidden)]
+pub struct CleanNativeReader(Box<dyn BackendFile>);
 
 impl Read for CleanNativeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -1667,7 +1669,8 @@ impl Fs {
             let _ = self.service.backend.remove_file(temp);
         }
     }
-    pub(crate) fn has_pending_rebase(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_pending_rebase(&self) -> bool {
         let Ok(s) = lock(&self.service.state) else {
             return true;
         };
@@ -2350,7 +2353,8 @@ impl Fs {
     /// entries, pending operations, or redirects are active. Returns `Ok(None)`
     /// when callers should fall back to [`Self::read`] so dirty overlays apply
     /// buffered patches in one pass.
-    pub(crate) fn open_clean_native_reader<P: AsRef<Path>>(
+    #[doc(hidden)]
+    pub fn open_clean_native_reader<P: AsRef<Path>>(
         &self,
         path: P,
     ) -> io::Result<Option<CleanNativeReader>> {

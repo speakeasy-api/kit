@@ -1701,7 +1701,7 @@ fn client_root(root: &Path, remote: bool) -> Result<PathBuf, Failure> {
 // All other clipboard content must remain byte-for-byte unchanged.
 fn attachment_clipboard_text(
     app: &App,
-    remote: Option<&kit_core::gateway::Remote>,
+    remote: Option<&kit_gateway::Remote>,
     text: String,
 ) -> String {
     let Some(remote) = remote else {
@@ -1726,7 +1726,7 @@ fn attachment_clipboard_text(
 /// Attach the terminal client without loading local provider or model configuration.
 pub async fn run_remote(
     root: &Path,
-    remote: &kit_core::gateway::Remote,
+    remote: &kit_gateway::Remote,
     stop: &mut Stop,
 ) -> Result<(), Box<dyn std::error::Error>> {
     run_client(
@@ -1765,7 +1765,7 @@ async fn run_client(
     force: bool,
     model_override: bool,
     stop: &mut Stop,
-    remote: Option<&kit_core::gateway::Remote>,
+    remote: Option<&kit_gateway::Remote>,
     execution_modes: kit_core::ExecutionModeOverrides,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // Local agents fix themselves to a canonical root. Remote paths belong to
@@ -4564,7 +4564,7 @@ async fn bounded_graceful_close<T>(
 
 /// After the alternate screen is gone, leave the banner and the command that
 /// reopens this session, so nobody has to find the id in the session list.
-fn print_exit_message(app: &App, remote: Option<&kit_core::gateway::Remote>) {
+fn print_exit_message(app: &App, remote: Option<&kit_gateway::Remote>) {
     use std::io::Write as _;
 
     let mut stdout = std::io::stdout();
@@ -4575,7 +4575,7 @@ fn print_exit_message(app: &App, remote: Option<&kit_core::gateway::Remote>) {
 fn write_exit_message(
     output: &mut impl std::io::Write,
     app: &App,
-    remote: Option<&kit_core::gateway::Remote>,
+    remote: Option<&kit_gateway::Remote>,
 ) -> std::io::Result<()> {
     writeln!(output)?;
     for line in ui::banner_lines() {
