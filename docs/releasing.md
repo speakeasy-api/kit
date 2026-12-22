@@ -170,13 +170,8 @@ allow these downloads in security settings. This default allows releases to
 proceed while an admin accepts pending Apple agreements.
 
 With `sign_macos` enabled, the workflow signs the standalone Mach-O executable with the code-signing
-identifier `com.speakeasy.kit`. It also archives `Kit.app`, signs its bundled helper
-first with `com.speakeasy.kit`, and then signs the outer app with
-`com.speakeasy.kit.desktop`. Both signatures enable the Hardened Runtime and use
-an explicit empty entitlement set: the unsandboxed app and CLI need no Hardened
-Runtime exceptions. The workflow submits both products to Apple's notary service,
-staples and validates the app ticket, verifies nested signatures, and runs Gatekeeper
-assessment before packaging `Kit-vVERSION-aarch64-apple-darwin.zip`. This Developer
+identifier `com.speakeasy.kit` using the Hardened Runtime and submits it to Apple's
+notary service before archiving `kit-vVERSION-aarch64-apple-darwin.tar.gz`. This Developer
 ID distribution does not require an Apple App ID or provisioning profile.
 
 Create the credentials as follows:
@@ -220,11 +215,9 @@ printf %s 'issuer-uuid' | gh secret set APPLE_API_ISSUER_ID -R "$repo"
 
 With `sign_macos` enabled, the workflow fails on a partial credential configuration
 or a signing or notarization error. If none of these secrets are configured, it
-still publishes the standalone archive and Kit.app ZIP unsigned and unnotarized.
+still publishes the standalone macOS archive unsigned and unnotarized.
 With `sign_macos` disabled, credential checks and Apple signing and notarization
-are skipped. XcodeGen 2.45.4 is downloaded with a pinned
-SHA-256 before the app archive is generated; the checked-in project is independently
-regenerated and drift-checked in CI.
+are skipped.
 
 ## Verify a release
 

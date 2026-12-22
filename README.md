@@ -133,11 +133,11 @@ USER kit
 
 ### From source
 
-[mise](https://mise.jdx.dev) owns the toolchain: `mise.toml` pins Rust and every other build tool, and `mise run` exposes the build, test, and packaging tasks. Docker, Linux system development packages, and, on macOS, Xcode are not installed by `mise install`.
+[mise](https://mise.jdx.dev) owns the toolchain: `mise.toml` pins Rust and every other build tool, and `mise run` exposes the build, test, and packaging tasks. Docker and Linux system development packages are not installed by `mise install`.
 
 ```sh
 git clone https://github.com/speakeasy-api/kit && cd kit
-mise install                   # Rust 1.99 with rustfmt and clippy; Python and XcodeGen on macOS
+mise install                   # Rust 1.99 with rustfmt and clippy; Python on macOS
 mise run setup:linux           # Debian/Ubuntu only: C/C++, CMake, pkg-config (sudo)
 mise run install               # cargo install into ~/.cargo/bin
 mise run dev -- tui --root .   # cargo run; arguments pass through
@@ -147,9 +147,9 @@ mise run build:release         # target/release/kit
 mise run sign                  # macOS only: sign before using the Keychain credential store
 ```
 
-`mise tasks` lists the rest: `macos:run` builds and opens the desktop app (see [macos/README.md](macos/README.md)), and `docker:build` builds a container flavor with `docker buildx`.
+`mise tasks` lists the rest, including `docker:build` to build a container flavor with `docker buildx`.
 
-macOS release artifacts are unsigned and unnotarized by default. Maintainers can enable signing and notarization with the `sign_macos` release workflow input; the CLI uses `com.speakeasy.kit` and the outer desktop app uses `com.speakeasy.kit.desktop`. See [Releasing](docs/releasing.md).
+macOS release binaries are unsigned and unnotarized by default. Maintainers can enable signing and notarization with the `sign_macos` release workflow input; the CLI uses `com.speakeasy.kit`. See [Releasing](docs/releasing.md).
 
 ## Quick start
 
