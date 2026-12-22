@@ -110,7 +110,8 @@ impl AuthenticationProvider for WorkloadAuthentication {
         &self,
         previous: Option<&AuthenticationAttempt>,
     ) -> Result<AuthenticationAttempt, HttpError> {
-        // A 401 never replays a potentially billed inference request.
+        // Only the transport may renew a refused grant, after invalidating
+        // the acquisition used for that specific send.
         if previous.is_some() {
             return Err(HttpError::Other(
                 "workload inference authentication refused; request not replayed".into(),
@@ -320,8 +321,23 @@ fn sent(attempt: &AuthenticationAttempt, token: &str) -> bool {
         .is_some_and(|value| value.as_bytes() == bearer.as_bytes())
 }
 
+pub(super) fn workload_client(
+    client: reqwest::Client,
+    budget: crate::request_budget::RequestBudget,
+) -> agentkit_http::Http {
+    // All workload providers use the Completions wire format.
+    super::status_retry::with_budget(
+        Transport { client, budget },
+        super::ProviderKind::Speakeasy,
+        budget,
+    )
+}
+
 /// Never surface remote refusal bodies or credential-bearing transport details.
-pub(crate) struct Transport(pub reqwest::Client);
+struct Transport {
+    client: reqwest::Client,
+    budget: crate::request_budget::RequestBudget,
+}
 #[async_trait]
 impl agentkit_http::HttpClient for Transport {
     async fn execute(
@@ -349,7 +365,7 @@ impl agentkit_http::HttpClient for Transport {
             let attempt = WorkloadAuthentication(session).authenticate(None).await?;
             request.headers.extend(attempt.headers().clone());
         }
-        let response = agentkit_http::HttpClient::execute(&self.0, request)
+        let response = agentkit_http::HttpClient::execute(&self.client, request)
             .await
             .map_err(|error| {
                 let message = "workload inference transport failed";
@@ -359,13 +375,11 @@ impl agentkit_http::HttpClient for Transport {
                     HttpError::Other(message.into())
                 }
             })?;
-        if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-            return rate_limit(response).await;
-        }
-        if agentkit_http::is_retryable_status(response.status()) {
+        let status = response.status();
+        if status.is_success() {
             return Ok(response);
         }
-        if matches!(response.status().as_u16(), 401 | 403) {
+        if matches!(status.as_u16(), 401 | 403) {
             let rejected = REQUEST
                 .try_with(|state| state.borrow().acquisition.clone())
                 .ok()
@@ -374,19 +388,25 @@ impl agentkit_http::HttpClient for Transport {
                 session.invalidate_acquisition(&acquisition).await;
             }
         }
-        if !response.status().is_success() {
-            return Err(HttpError::Other(format!(
-                "workload inference refused (HTTP {})",
-                response.status().as_u16()
-            )));
+        if self.budget.resilience().is_unbounded() {
+            // The outer status policy or Completions will drop this body.
+            return Ok(response);
         }
-        Ok(response)
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            return rate_limit(response).await;
+        }
+        if agentkit_http::is_retryable_status(status) {
+            return Ok(response);
+        }
+        Err(HttpError::Other(format!(
+            "workload inference refused (HTTP {})",
+            status.as_u16()
+        )))
     }
 }
 
-// AgentKit only checks 429 bodies under unbounded resilience. Apply the same
-// limits under either policy and pass only allowlisted fields back for its
-// transient vs. unclassified throttle accounting.
+// Under a finite deadline, classify quota refusals locally: AgentKit doesn't
+// inspect 429 bodies for this policy. Never expose the original error body.
 async fn rate_limit(
     response: agentkit_http::HttpResponse,
 ) -> Result<agentkit_http::HttpResponse, HttpError> {

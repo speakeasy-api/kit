@@ -849,6 +849,69 @@ async fn discovery_respects_exhausted_owner_capacity() {
 }
 
 #[tokio::test]
+async fn discovery_retries_failed_session_and_repeated_malformed_decisions() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    // A fresh ACP process handles each attempt. Fail the first prompt like a
+    // nested provider error, then exercise the former two-decision cutoff.
+    let kit = AcpHarnessProfile {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"import json, pathlib, runpy, sys
+state = pathlib.Path('attempt')
+attempt = int(state.read_text()) if state.exists() else 0
+def requests(stream):
+    for line in stream:
+        request = json.loads(line)
+        if request.get('method') == 'session/prompt':
+            state.write_text(str(attempt + 1))
+            if attempt == 0:
+                print(json.dumps({'jsonrpc':'2.0', 'id':request['id'],
+                    'error':{'code':-32603, 'message':'nested agent turn failed'}}), flush=True)
+                continue
+            text = 'invalid' if attempt < 3 else '{"kind":"yield","reason":"done"}'
+            request['params']['prompt'] = [{'type':'text','text':text}]
+        yield json.dumps(request)
+sys.stdin = requests(sys.stdin)
+runpy.run_path(sys.argv[1])"#
+                .into(),
+            format!("{}/fixtures/mock-acp.py", crate::REPO_ROOT),
+            "--prompt-delay=0".into(),
+        ],
+        permissions: Default::default(),
+    };
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.config.harnesses =
+        AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+    manager
+        .tree_slots
+        .path
+        .set(root.path().join("slots"))
+        .unwrap();
+    let config = manager.discovery_config("parent");
+    let discovery = crate::discovery::discover(
+        crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "selected")
+            .unwrap(),
+        &config,
+        0,
+        crate::discovery::Brief {
+            user_direction: vec![],
+            prior_reply: None,
+            attachments: vec![],
+            work_history: String::new(),
+        },
+        None,
+    );
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), discovery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, crate::discovery::Outcome::Yield { reason } if reason == "done"));
+    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
+}
+
+#[tokio::test]
 async fn discovery_retry_waits_cancellably_for_the_last_slot() {
     use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
     for interrupt in [false, true] {

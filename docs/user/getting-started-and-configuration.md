@@ -549,12 +549,16 @@ The value must be a non-negative integer number of seconds. Set it to `0` to dis
 
 ### Provider request budget
 
-By default, Kit retries transient inference failures without a time limit.
-You can cancel the request. After a disconnect, the CLI and ACP v2 can replace
-partial model output in the same turn. Legacy ACP v1 stops if it has already
+By default, Kit backs off and retries failed inference requests without a time
+limit, including HTTP errors such as 401, 429, and 530. If the provider keeps
+rejecting the request, cancel it and check your credentials, quota, and model
+selection. In Persistent mode, Kit retries failed Discovery sessions and invalid
+decisions without repeating the preceding worker’s actions.
+
+After a disconnect, the CLI and ACP v2 can replace partial model output in the
+same turn. Legacy ACP v1 stops if it has already
 published visible output because it cannot retract that output. A replacement
-request can incur additional provider charges. Permanent errors such as rejected
-credentials still stop the request.
+request can incur additional provider charges.
 
 Use `kit prompt --request-budget-seconds 300 "..."` to limit each provider
 request to 300 seconds including retries, backoff, and streamed response reads.

@@ -3004,6 +3004,13 @@ async fn persistent_provider_failure_retains_private_span_context() {
         return;
     }
 
+    // This test needs a terminal 400 to exercise fatal logging. The default
+    // unbounded request would retry the loopback refusal until cancelled.
+    crate::request_budget::RequestBudget::try_from(5)
+        .unwrap()
+        .initialize()
+        .unwrap();
+
     struct ClosedBeforeLog {
         directory: std::path::PathBuf,
         names: Arc<std::sync::Mutex<Vec<&'static str>>>,

@@ -14,6 +14,7 @@ pub mod chatgpt;
 pub(crate) mod openai_auth;
 mod openrouter_auth;
 mod speakeasy_auth;
+mod status_retry;
 pub(crate) mod typesafe_auth;
 pub mod usage;
 

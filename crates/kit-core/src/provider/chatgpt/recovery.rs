@@ -1,5 +1,5 @@
-//! One protocol replay inside a subscription turn. Agentkit owns transport
-//! retries, but finalizes its tracker and releases its socket on malformed input.
+//! A subscription turn can survive repeated status failures and one protocol
+//! replay. AgentKit owns transport retries within each attempt.
 use super::*;
 use agentkit_core::{CancellationController, TurnCancellation};
 use agentkit_loop::{
@@ -64,12 +64,9 @@ impl ResponsesSession {
             stopped: OnceLock::new(),
         });
         tracker.install(&mut live);
-        let inner = live
-            .begin_turn(request.clone(), cancel)
-            .await
-            .map_err(|error| tracker.finish(error, None))?;
-        Ok(ResponsesTurn {
-            inner,
+        let result = live.begin_turn(request.clone(), cancel.clone()).await;
+        let mut turn = ResponsesTurn {
+            inner: None,
             deadline: tracker.started.checked_add(self.budget),
             tracker,
             replay: Some(Replay {
@@ -80,7 +77,16 @@ impl ResponsesSession {
             pending: None,
             emitted: false,
             done: false,
-        })
+            protocol_replayed: false,
+        };
+        match result {
+            Ok(inner) => turn.inner = Some(inner),
+            Err(error) => {
+                turn.schedule(error, false)?;
+                turn.reopen(cancel.as_ref()).await?;
+            }
+        }
+        Ok(turn)
     }
 }
 
@@ -150,6 +156,25 @@ impl RetryObserver for Attempt {
     }
 }
 
+/// A status is not a permanent verdict. Keep local stops authoritative and
+/// let the loop compact oversized context rather than replaying it unchanged.
+fn retry_status(failure: &ProviderFailure) -> bool {
+    use agentkit_loop::UpstreamErrorKind;
+    failure
+        .upstream
+        .http_status
+        .is_some_and(|status| !(200..300).contains(&status))
+        && failure.upstream.code != UpstreamErrorKind::ContextLengthExceeded
+        && !matches!(
+            failure.reason,
+            Reason::Cancelled
+                | Reason::RetryBudget
+                | Reason::ReplayUnsafe
+                | Reason::RetryDisabled
+                | Reason::RetryExhausted
+        )
+}
+
 struct Replay {
     live: OwnedMutexGuard<OpenAIResponsesSession>,
     request: TurnRequest,
@@ -163,7 +188,7 @@ enum Pending {
     },
     Opening {
         controller: CancellationController,
-        future: BoxFuture<'static, Result<UpstreamOpenAIResponsesTurn, LoopError>>,
+        future: BoxFuture<'static, (Replay, Result<UpstreamOpenAIResponsesTurn, LoopError>)>,
     },
 }
 
@@ -185,7 +210,8 @@ async fn before_deadline<F: Future>(deadline: Option<Instant>, operation: F) -> 
 }
 
 pub(super) struct ResponsesTurn {
-    inner: UpstreamOpenAIResponsesTurn,
+    inner: Option<UpstreamOpenAIResponsesTurn>,
+    protocol_replayed: bool,
     tracker: Arc<Attempt>,
     deadline: Option<Instant>,
     replay: Option<Replay>,
@@ -207,11 +233,11 @@ impl ResponsesTurn {
             // suspended operation. One synchronous poll finalizes its tracker
             // without driving the pending send or waiting inside on_cancelled.
             controller.interrupt();
-            if let Some(Ok(mut turn)) = future.now_or_never() {
+            if let Some((_, Ok(mut turn))) = future.now_or_never() {
                 turn.on_cancelled();
             }
-        } else {
-            self.inner.on_cancelled();
+        } else if let Some(inner) = &mut self.inner {
+            inner.on_cancelled();
         }
         self.stop(LoopError::Cancelled, Some(reason))
     }
@@ -222,7 +248,41 @@ impl ResponsesTurn {
         }
     }
 
+    fn schedule(&mut self, error: LoopError, streaming: bool) -> Result<(), LoopError> {
+        let Some(failure) = self.tracker.stopped.get().copied().filter(|failure| {
+            self.replay.is_some()
+                && failure.accounting.attempts > 0
+                && ((self.deadline.is_none() && retry_status(failure))
+                    || (streaming && !self.protocol_replayed && failure.reason == Reason::Protocol))
+        }) else {
+            return Err(self.stop(error, None));
+        };
+        self.protocol_replayed |= failure.reason == Reason::Protocol;
+        let delay =
+            subscription_resilience().retry_delay(self.tracker.prior.attempts as usize, None);
+        let until = Instant::now() + delay;
+        if self.deadline.is_some_and(|end| until >= end) {
+            return Err(self.stop(error, Some(Reason::RetryBudget)));
+        }
+        self.pending = Some(Pending::Backoff { until, delay });
+        self.tracker.emit(Event::Scheduled(RetryProgress {
+            route: failure.route,
+            reason: failure.reason,
+            upstream: failure.upstream,
+            accounting: failure.accounting,
+            next_delay: delay,
+        }));
+        Ok(())
+    }
+
     async fn reopen(&mut self, cancel: Option<&TurnCancellation>) -> Result<(), LoopError> {
+        while self.pending.is_some() {
+            self.open_once(cancel).await?;
+        }
+        Ok(())
+    }
+
+    async fn open_once(&mut self, cancel: Option<&TurnCancellation>) -> Result<(), LoopError> {
         let interrupted = async {
             if let Some(cancel) = cancel {
                 cancel.cancelled().await;
@@ -238,10 +298,7 @@ impl ResponsesTurn {
             if self.deadline.is_some_and(|end| Instant::now() >= end) {
                 return Err(self.interrupt(Reason::RetryBudget));
             }
-            let Some(Replay {
-                mut live, request, ..
-            }) = self.replay.take()
-            else {
+            let Some(mut replay) = self.replay.take() else {
                 return Err(self.interrupt(Reason::ReplayUnsafe));
             };
             let Some(failure) = self.tracker.stopped.get() else {
@@ -255,14 +312,20 @@ impl ResponsesTurn {
                 prior,
                 stopped: OnceLock::new(),
             });
-            self.tracker.install(&mut live);
+            self.tracker.install(&mut replay.live);
             // Keep the lease and in-flight request on the turn. Dropping one
             // next_event poll must neither lose accounting nor repeat the send.
             let controller = CancellationController::new();
             let checkpoint = controller.handle().checkpoint();
             self.pending = Some(Pending::Opening {
                 controller,
-                future: Box::pin(async move { live.begin_turn(request, Some(checkpoint)).await }),
+                future: Box::pin(async move {
+                    let result = replay
+                        .live
+                        .begin_turn(replay.request.clone(), Some(checkpoint))
+                        .await;
+                    (replay, result)
+                }),
             });
         }
         let Some(Pending::Opening { future, .. }) = &mut self.pending else {
@@ -274,9 +337,13 @@ impl ResponsesTurn {
             Either::Right((None, _)) => Err(Reason::RetryBudget),
             Either::Right((Some(result), _)) => Ok(result),
         };
-        let result = outcome.map_err(|reason| self.interrupt(reason))?;
+        let (replay, result) = outcome.map_err(|reason| self.interrupt(reason))?;
         self.pending = None;
-        self.inner = result.map_err(|error| self.stop(error, None))?;
+        self.replay = Some(replay);
+        match result {
+            Ok(inner) => self.inner = Some(inner),
+            Err(error) => self.schedule(error, false)?,
+        }
         Ok(())
     }
 
@@ -291,7 +358,11 @@ impl ResponsesTurn {
             if self.pending.is_some() {
                 self.reopen(cancel.as_ref()).await?;
             }
-            let next = self.inner.next_event(cancel.clone());
+            let inner = self
+                .inner
+                .as_mut()
+                .ok_or_else(|| protocol("Missing Responses turn"))?;
+            let next = inner.next_event(cancel.clone());
             let result = if self.tracker.prior.attempts == 0 {
                 next.await
             } else {
@@ -311,27 +382,8 @@ impl ResponsesTurn {
                     return Ok(event);
                 }
                 Err(error) => {
-                    let Some(failure) = self.tracker.stopped.get().copied().filter(|failure| {
-                        self.replay.is_some()
-                            && failure.reason == Reason::Protocol
-                            && failure.accounting.attempts > 0
-                    }) else {
-                        return Err(self.stop(error, None));
-                    };
-                    let delay = subscription_resilience().retry_delay(0, None);
-                    let until = Instant::now() + delay;
-                    if self.deadline.is_some_and(|end| until >= end) {
-                        return Err(self.stop(error, Some(Reason::RetryBudget)));
-                    }
-                    self.pending = Some(Pending::Backoff { until, delay });
-                    self.tracker.emit(Event::Scheduled(RetryProgress {
-                        route: failure.route,
-                        reason: failure.reason,
-                        upstream: failure.upstream,
-                        accounting: failure.accounting,
-                        next_delay: delay,
-                    }));
-                    if self.emitted {
+                    self.schedule(error, true)?;
+                    if std::mem::take(&mut self.emitted) {
                         return Ok(Some(ModelTurnEvent::ResponseAttemptSuperseded));
                     }
                 }

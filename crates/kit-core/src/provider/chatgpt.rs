@@ -1727,23 +1727,6 @@ struct ChatGptRetryHintsClient(reqwest::Client);
 #[async_trait]
 impl HttpClient for ChatGptRetryHintsClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        // The private Responses adapter already retries 404s under a finite
-        // budget. Under the unbounded policy allow one replay inside the
-        // adapter's cancellable attempt, preserving the body and idempotency key.
-        let policy = subscription_resilience();
-        if policy.is_unbounded() {
-            let response = HttpClient::execute(&self.0, request.clone()).await?;
-            if response.status() != agentkit_http::StatusCode::NOT_FOUND {
-                return normalize_server_delay(response);
-            }
-            let delay = policy.retry_delay(0, Some(response.headers()));
-            // A longer server wait could turn a terminal 404 into a retryable timeout.
-            if delay > policy.max_backoff {
-                return normalize_server_delay(response);
-            }
-            drop(response);
-            tokio::time::sleep(delay).await;
-        }
         HttpClient::execute(&self.0, request)
             .await
             .and_then(normalize_server_delay)

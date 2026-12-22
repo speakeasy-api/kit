@@ -65,37 +65,58 @@ pub(crate) async fn discover(
     let (model, _) = adapter
         .compaction_snapshot()
         .map_err(LoopError::InvalidState)?;
-    for suffix in [
-        "",
-        "\nReturn only the requested JSON with all fields and nonempty strings.",
-    ] {
-        let (text, released) = Box::pin(Runtime::run_discovery(
+    // Retry only the read-only discovery pass. The preceding worker may already
+    // have made changes, and a fresh worker needs a committed decision first.
+    let policy = crate::request_budget::RequestBudget::current().resilience();
+    let stop = cancellation.unwrap_or_default();
+    let shutdown = crate::resilient_fs::shutdown_token();
+    let mut retries = 0usize;
+    let mut suffix = "";
+    loop {
+        let result = Box::pin(Runtime::run_discovery(
             config.clone(),
             depth,
             format!("{INSTRUCTIONS}\n\n{brief}{suffix}"),
-            cancellation.clone(),
+            Some(stop.clone()),
             &model,
         ))
-        .await?;
-        if let Some(outcome) = Outcome::parse(&text) {
-            return Ok(outcome);
-        }
-        if suffix.is_empty() {
-            // Only a retry depends on teardown. Dropping this receiver never
-            // cancels cleanup, including when the owning turn is interrupted.
-            let stop = cancellation.clone().unwrap_or_default();
-            let shutdown = crate::resilient_fs::shutdown_token();
-            let cancelled = std::pin::pin!(stop.cancelled());
-            let shutting_down = std::pin::pin!(shutdown.cancelled());
-            let interrupted = select(cancelled, shutting_down);
-            if let Either::Left(_) = select(interrupted, released).await {
-                return Err(LoopError::Cancelled);
+        .await;
+        let released = match result {
+            Ok((text, released)) => {
+                if let Some(outcome) = Outcome::parse(&text) {
+                    return Ok(outcome);
+                }
+                if !suffix.is_empty() && !policy.is_unbounded() {
+                    return Err(LoopError::Provider(
+                        "discovery returned an invalid decision twice".into(),
+                    ));
+                }
+                suffix = "\nReturn only the requested JSON with all fields and nonempty strings.";
+                tracing::warn!("invalid discovery decision; retrying");
+                Some(released)
             }
+            // Never restart a failed child with an explicit request deadline.
+            Err(LoopError::Provider(_)) if policy.is_unbounded() => {
+                tracing::warn!("discovery session failed; retrying");
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let delay = policy.retry_delay(retries, None);
+        retries = retries.saturating_add(1);
+        let wait = std::pin::pin!(async {
+            // Cleanup is independently owned even if the parent interrupts us.
+            if let Some(released) = released {
+                let _ = released.await;
+            }
+            tokio::time::sleep(delay).await;
+        });
+        let cancelled = std::pin::pin!(stop.cancelled());
+        let shutting_down = std::pin::pin!(shutdown.cancelled());
+        if let Either::Left(_) = select(select(cancelled, shutting_down), wait).await {
+            return Err(LoopError::Cancelled);
         }
     }
-    Err(LoopError::Provider(
-        "discovery returned an invalid decision twice".into(),
-    ))
 }
 
 #[cfg(test)]
