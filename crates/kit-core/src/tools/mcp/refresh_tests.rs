@@ -2056,6 +2056,16 @@ async fn mcp_skill_inventory_publishes_partial_deadline_result_and_retries_expan
         snapshot.truncated && snapshot.skills.len() == INVENTORY_MAX_ENTRIES - 1
     })
     .await;
+    // Once the partial deadline snapshot is published, remove the artificial
+    // page delay so the retry expansion completes immediately, and record the
+    // request count under the lock so the assertion below verifies that the
+    // retry requested exactly `[None, Some("second")]` independently of how
+    // many continuation pages the expired attempt started.
+    let requests_before_retry = {
+        let mut state = peer.state.lock().await;
+        state.skills.delay = Duration::ZERO;
+        state.skills.cursor_requests.len()
+    };
     eventually(async || {
         runtime
             .skill_inventory()
@@ -2064,6 +2074,11 @@ async fn mcp_skill_inventory_publishes_partial_deadline_result_and_retries_expan
     })
     .await;
     assert_eq!(runtime.skill_inventory().len(), INVENTORY_MAX_ENTRIES);
+    let cursor_requests = peer.state.lock().await.skills.cursor_requests.clone();
+    assert_eq!(
+        &cursor_requests[requests_before_retry..],
+        &[None, Some("second".into())]
+    );
 }
 
 #[tokio::test]

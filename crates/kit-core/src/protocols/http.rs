@@ -542,8 +542,8 @@ mod tests {
         let credential = directory.path().join("token");
         std::fs::write(&credential, "secret-token").unwrap();
         let runtime = crate::Runtime::new(directory.path(), "gpt-5.4").unwrap();
-        let client = reqwest::Client::new();
         for enabled in [false, true] {
+            let client = reqwest::Client::new();
             let mut server = super::start_with_options(
                 runtime.clone(),
                 "127.0.0.1:0".into(),
@@ -675,6 +675,7 @@ mod tests {
                     .is_none()
             );
 
+            drop(client);
             server.shutdown();
             server.join().await.unwrap();
         }
