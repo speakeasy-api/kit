@@ -1,8 +1,5 @@
 //! One title request per new, durable top-level session.
-use std::{
-    sync::{Arc, OnceLock},
-    time::Duration,
-};
+use std::sync::{Arc, OnceLock};
 
 use agentkit_core::{Item, ItemKind, Part};
 use agentkit_loop::{TranscriptEvent, TranscriptObserver};
@@ -30,7 +27,7 @@ pub(super) struct Generator {
     adapter: Arc<SelectableAdapter>,
     accounting: Accounting,
     cross_provider_fallback: bool,
-    task: OnceLock<Option<JoinHandle<()>>>,
+    task: OnceLock<JoinHandle<()>>,
 }
 
 impl Generator {
@@ -48,11 +45,6 @@ impl Generator {
         {
             return None;
         }
-        if let Some(hooks) = &runtime.hooks
-            && !hooks.allows_title_request()
-        {
-            return None;
-        }
         Some(Self {
             adapter: Arc::new(adapter.clone()),
             accounting,
@@ -61,25 +53,17 @@ impl Generator {
         })
     }
 
-    pub(super) fn submit(&self, prompt: Option<String>) {
-        self.task.get_or_init(|| self.start(prompt?));
+    // Subscribe before dispatch, but never capture the unadmitted append.
+    pub(super) fn subscribe(&self) {
+        self.task.get_or_init(|| self.start());
     }
 
-    pub(super) async fn settle(&mut self) {
-        if self.adapter.has_title_route()
-            && let Some(Some(task)) = self.task.get_mut()
-        {
-            let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
-        }
-    }
-
-    fn start(&self, prompt: String) -> Option<JoinHandle<()>> {
-        // Freeze the provider now. Do not keep the writer lease alive during inference.
-        let adapter = self.adapter.title_snapshot()?;
+    fn start(&self) -> JoinHandle<()> {
+        let request = self
+            .adapter
+            .generate_title(self.cross_provider_fallback, self.accounting.clone());
         let owner = Arc::downgrade(&self.adapter);
-        let cross_provider = self.cross_provider_fallback;
-        let accounting = self.accounting.clone();
-        Some(tokio::spawn(async move {
+        tokio::spawn(async move {
             let check = owner.clone();
             let eligible = tokio::task::spawn_blocking(move || {
                 check
@@ -91,10 +75,7 @@ impl Generator {
             if !matches!(eligible, Ok(true)) {
                 return;
             }
-            let Some(title) = adapter
-                .generate_title(&prompt, cross_provider, accounting)
-                .await
-            else {
+            let Some(title) = request.await else {
                 return;
             };
             let Some(title) = clean_title(&title).map(str::to_owned) else {
@@ -109,31 +90,36 @@ impl Generator {
             })
             .await
             .ok();
-        }))
+        })
     }
 }
 
 impl TranscriptObserver for Generator {
     fn on_transcript_event(&self, event: TranscriptEvent<'_>) {
-        if event.item.kind == ItemKind::User
-            && !crate::protocols::acp::model_switch::is_compact_marker(event.item)
-            && !crate::compaction::is_compaction_summary(event.item)
-        {
-            self.task
-                .get_or_init(|| self.start(prompt_text(event.item)?));
+        if is_title_input(event.item) {
+            self.subscribe();
         }
     }
 }
 
 impl Drop for Generator {
     fn drop(&mut self) {
-        if let Some(Some(task)) = self.task.take() {
+        if let Some(task) = self.task.take() {
             task.abort();
         }
     }
 }
 
+fn is_title_input(item: &Item) -> bool {
+    item.kind == ItemKind::User
+        && !crate::protocols::acp::model_switch::is_compact_marker(item)
+        && !crate::compaction::is_compaction_summary(item)
+}
+
 pub(crate) fn prompt_text(item: &Item) -> Option<String> {
+    if !is_title_input(item) {
+        return None;
+    }
     item.parts.iter().find_map(|part| {
         let Part::Text(text) = part else {
             return None;
@@ -186,25 +172,35 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
-    async fn titles_allow_observers_and_unrelated_interceptors() {
+    async fn title_setting_is_independent_of_hook_subscriptions() {
         use crate::ahp::test_support::{hooks, intercept, observe};
         use std::sync::Arc;
 
         let root = tempfile::tempdir().unwrap();
-        let mut runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let agents = root.path().join(".agents");
+        std::fs::create_dir(&agents).unwrap();
+        std::fs::write(agents.join("hooks.json"), r#"{"protocolVersion":"draft","hooks":[{"id":"dev.kit.discovery","transport":{"type":"stdio","command":"unused","lifecycle":"persistent"}}]}"#).unwrap();
+        let runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let mut runtime = crate::Runtime::with_hooks(runtime).unwrap();
         let runtime = Arc::get_mut(&mut runtime).unwrap();
-        for (subscription, allowed) in [
-            (observe(&["turn.start"]), true),
-            (intercept(&["tool.before"]), true),
-            (intercept(&["user.message.inbound"]), false),
-            (intercept(&["turn.start"]), false),
-            (intercept(&["model.request.before"]), false),
-        ] {
-            let (hooks, _backend) = hooks(vec![subscription]);
+        let discovery = runtime.hooks.take().unwrap();
+        let (explicit, _backend) = hooks(vec![
+            observe(&["session.start"]),
+            intercept(&["user.message.inbound", "turn.start", "model.request.before"]),
+        ]);
+        for hooks in [discovery, explicit] {
             runtime.hooks = Some(hooks);
-            let generator =
-                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled);
-            assert_eq!(generator.is_some(), allowed);
+            for enabled in [true, false] {
+                runtime.titles.enabled = enabled;
+                let generator = Generator::for_session(
+                    runtime,
+                    &runtime.adapter,
+                    &[],
+                    false,
+                    Accounting::Disabled,
+                );
+                assert_eq!(generator.is_some(), enabled);
+            }
         }
     }
 

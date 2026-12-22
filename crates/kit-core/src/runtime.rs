@@ -2640,8 +2640,7 @@ impl Runtime {
                 &opened.transcript,
                 opened.forked_from.is_some(),
                 crate::protocols::acp::usage::Accounting::Disabled,
-            )
-            .map(|generator| (generator, titles::prompt_text(&input)));
+            );
             let agent = builder
                 .mutator(compactor)
                 .transcript_observer(opened.observer)
@@ -2703,11 +2702,9 @@ impl Runtime {
                 observer.set_reasoning_effort(effective_effort)?;
             }
         }
-        // Only dispatch after the new transcript is published.
-        let title = title.map(|(generator, prompt)| {
-            generator.submit(prompt);
-            generator
-        });
+        if let Some(generator) = &title {
+            generator.subscribe();
+        }
         let result = {
             let cancellation = std::pin::pin!(cancelled.cancelled());
             let run = std::pin::pin!(drive_with_tasks(
@@ -2721,13 +2718,8 @@ impl Runtime {
                 Either::Right((result, _)) => result,
             }
         };
-        if let Some(mut generator) = title
-            && result.is_ok()
-        {
-            let cancellation = std::pin::pin!(cancelled.cancelled());
-            let settle = std::pin::pin!(generator.settle());
-            let _ = select(cancellation, settle).await;
-        }
+        // One-shot titles are best effort. Never delay the foreground answer.
+        drop(title);
         // The outer cancellation select can drop the drive future before the
         // loop emits its terminal event. Retire after that borrow is released;
         // this is a no-op if the driver already finished the cancelled turn.

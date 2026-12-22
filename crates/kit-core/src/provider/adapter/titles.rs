@@ -149,41 +149,34 @@ impl SelectableAdapter {
         }))
     }
 
-    pub(crate) fn title_snapshot(&self) -> Option<Self> {
-        let (mut snapshot, _) = self.compaction_snapshot().ok()?;
-        snapshot.foreground_route = self.foreground_route.clone();
-        Some(snapshot)
-    }
-
-    pub(crate) fn has_title_route(&self) -> bool {
-        self.foreground_route.borrow().is_some()
-    }
-
-    pub(crate) async fn generate_title(
-        &self,
-        prompt: &str,
+    pub(crate) fn generate_title(
+        self: &Arc<Self>,
         cross_provider_fallback: bool,
         accounting: usage::Accounting,
-    ) -> Option<String> {
-        let selected = self.selection_snapshot().ok()?;
-        let mut routes = self.foreground_route.subscribe();
-        let (revision, route) = routes.wait_for(Option::is_some).await.ok()?.clone()?;
-        if selected.revision != revision {
-            return None;
+    ) -> impl std::future::Future<Output = Option<String>> + Send + 'static {
+        // Register synchronously so even a fast foreground dispatch is seen.
+        let mut inputs = self.foreground_route.subscribe();
+        let owner = Arc::downgrade(self);
+        async move {
+            let input = inputs.recv().await.ok()?;
+            let (snapshot, revision) = owner.upgrade()?.compaction_snapshot().ok()?;
+            if input.revision != revision {
+                return None;
+            }
+            let provider = snapshot.selection().ok()?.provider;
+            tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                snapshot.title_on_route(
+                    &input.route,
+                    provider,
+                    &input.prompt,
+                    cross_provider_fallback,
+                    accounting,
+                ),
+            )
+            .await
+            .ok()?
         }
-        // Foreground admission is independent of the title inference budget.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            self.title_on_route(
-                &route,
-                selected.model.provider,
-                prompt,
-                cross_provider_fallback,
-                accounting,
-            ),
-        )
-        .await
-        .ok()?
     }
 
     async fn title_on_route(
@@ -357,17 +350,18 @@ mod tests {
             .await
             .unwrap();
         login("second", "b");
-        let snapshot = adapter.title_snapshot().unwrap();
-        session.publish_title_route();
-        let (_, route) = snapshot.foreground_route.borrow().clone().unwrap();
-        let ForegroundRoute::Api(route) = route.as_ref() else {
+        let mut inputs = adapter.foreground_route.subscribe();
+        session.publish_title_route(&Item::text(ItemKind::User, "admitted"));
+        let input = inputs.try_recv().unwrap();
+        assert_eq!(input.prompt, "admitted");
+        let ForegroundRoute::Api(route) = &input.route else {
             panic!("missing project")
         };
         let title = route
             .adapter(
                 "google/gemini-2.5-flash-lite".into(),
                 None,
-                snapshot.gemini_non_thinking,
+                adapter.gemini_non_thinking,
                 Some(64),
             )
             .unwrap();

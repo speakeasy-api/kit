@@ -106,13 +106,15 @@ need client-defined routing and failure policies.
 | `turn.end` | That logical turn completes, fails, or is cancelled | Observe |
 | `session.end` | A prompt run finishes or an ACP session closes | Observe |
 | `user.message.inbound` | A user prompt arrives, including an interjection during a turn | Deny, replace the prompt |
-| `model.request.before` | Before each model call, with the transcript | Deny, replace messages, supply a response, inject context |
+| `model.request.before` | Before each conversation model call, with the transcript | Deny, replace messages, supply a response, inject context |
 | `model.response.after` | A model call finishes, with its output | Replace messages, block response |
 | `model.error` | A model call fails | Observe |
 | `tool.before` | Before a tool runs | Allow, deny, return a result, replace or merge input, inject context |
 | `tool.after` | A tool finishes, with its output | Replace output, block output, inject context |
 | `context.compact.before` | Before compaction summarizes the transcript | Deny, return a summary, replace summarizer instructions, inject context |
 | `context.compact.after` | Before the summary is installed | Replace the summary |
+
+[Automatic session titles](tui-and-sessions.md#automatic-session-titles) use the user message after prompt and request edits. The separate title request does not emit model events.
 
 Every event that supports interception also supports `observe` subscriptions.
 Interceptable events accept `message` effects for user-facing notices.
