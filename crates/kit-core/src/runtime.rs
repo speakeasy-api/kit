@@ -3976,11 +3976,28 @@ impl Tool for CachedLocalSkillTool {
     }
 }
 
+struct CachedMergedSkillSpec {
+    base_spec: Option<Arc<ToolSpec>>,
+    plugin_snapshot: Arc<crate::plugins::ResolvedPlugins>,
+    spec: Arc<ToolSpec>,
+}
+
+fn option_arc_ptr_eq<T: ?Sized>(left: &Option<Arc<T>>, right: &Option<Arc<T>>) -> bool {
+    match (left, right) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
 struct DynamicSkillTool {
     root: PathBuf,
     plugins: crate::plugins::PluginRuntime,
     spec: ToolSpec,
     base_cache: SkillSpecCache,
+    // Leaf lock guarding a purely derived ToolSpec cache; never held across
+    // nested spec computation or `.await`.
+    merged_cache: std::sync::Mutex<Option<CachedMergedSkillSpec>>,
 }
 
 impl DynamicSkillTool {
@@ -4002,6 +4019,7 @@ impl DynamicSkillTool {
             plugins,
             spec,
             base_cache: SkillSpecCache::default(),
+            merged_cache: std::sync::Mutex::new(None),
         })
     }
 
@@ -4064,16 +4082,29 @@ impl DynamicSkillTool {
             .collect()
     }
 
-    fn merged_spec(&self) -> ToolSpec {
+    fn cached_merged_spec(&self) -> Arc<ToolSpec> {
         let (base_spec, mut names) = self.cached_base_spec();
         let snapshot = self.plugins.snapshot();
+        {
+            let guard = match self.merged_cache.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.as_ref()
+                && Arc::ptr_eq(&cached.plugin_snapshot, &snapshot)
+                && option_arc_ptr_eq(&cached.base_spec, &base_spec)
+            {
+                return Arc::clone(&cached.spec);
+            }
+        }
         let plugin_skills = snapshot
             .skills
             .iter()
             .filter(|skill| names.insert(skill.name.clone()))
             .collect::<Vec<_>>();
         let mut spec = base_spec
-            .map(Arc::unwrap_or_clone)
+            .as_deref()
+            .cloned()
             .unwrap_or_else(|| self.spec.clone());
         if names.is_empty() {
             if let Some(name) = spec.input_schema["properties"]["name"].as_object_mut() {
@@ -4090,6 +4121,16 @@ impl DynamicSkillTool {
                 let _ = writeln!(spec.description, "- {}: {}", skill.name, skill.description);
             }
         }
+        let spec = Arc::new(spec);
+        let mut guard = match self.merged_cache.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(CachedMergedSkillSpec {
+            base_spec,
+            plugin_snapshot: snapshot,
+            spec: Arc::clone(&spec),
+        });
         spec
     }
 }
@@ -4108,7 +4149,7 @@ impl Tool for DynamicSkillTool {
     }
 
     fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
-        Some(Some(Arc::new(self.merged_spec())))
+        Some(Some(self.cached_merged_spec()))
     }
 
     fn proposed_requests(
@@ -4286,8 +4327,7 @@ pub struct ComposeOnly {
 
 impl ToolSource for ComposeOnly {
     fn specs(&self) -> Arc<[Arc<ToolSpec>]> {
-        Arc::new([resolve_tool_spec(&self.backgroundable)
-            .unwrap_or_else(|| Arc::new(self.backgroundable.spec().clone()))])
+        self.backgroundable.cached_specs_slice()
     }
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
@@ -4620,16 +4660,23 @@ impl Drop for BackgroundJobGuard {
     }
 }
 
+struct ResolvedComposeSpec {
+    spec: Arc<ToolSpec>,
+    slice: Arc<[Arc<ToolSpec>]>,
+}
+
 struct CachedComposeSpec {
     inner_spec: Arc<ToolSpec>,
     hidden_specs: Arc<[Arc<ToolSpec>]>,
     spec: Arc<ToolSpec>,
+    specs_slice: Arc<[Arc<ToolSpec>]>,
 }
 
 #[derive(Clone)]
 struct BackgroundableCompose {
     inner: ComposeTool,
     spec: ToolSpec,
+    static_specs: Arc<[Arc<ToolSpec>]>,
     background_jobs: BackgroundJobs,
     root: PathBuf,
     hidden_tools: agentkit_tools_core::ToolRegistry,
@@ -4646,14 +4693,60 @@ impl BackgroundableCompose {
         hidden_tools: agentkit_tools_core::ToolRegistry,
     ) -> Self {
         let spec = backgroundable_spec(inner.spec().clone());
+        let static_specs: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::new(spec.clone())]);
         Self {
             inner,
             spec,
+            static_specs,
             background_jobs,
             root,
             hidden_tools,
             cached_spec: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    fn resolve_cached(&self) -> Option<ResolvedComposeSpec> {
+        let inner_spec = resolve_tool_spec(&self.inner)?;
+        let hidden_specs = self.hidden_tools.specs();
+        {
+            let guard = match self.cached_spec.lock() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            if let Some(cached) = guard.as_ref()
+                && ((Arc::ptr_eq(&cached.inner_spec, &inner_spec)
+                    && Arc::ptr_eq(&cached.hidden_specs, &hidden_specs))
+                    || (cached.inner_spec == inner_spec && cached.hidden_specs == hidden_specs))
+            {
+                return Some(ResolvedComposeSpec {
+                    spec: Arc::clone(&cached.spec),
+                    slice: Arc::clone(&cached.specs_slice),
+                });
+            }
+        }
+        let mut next = (*inner_spec).clone();
+        next.description = hidden_tool_description(hidden_specs.iter().map(AsRef::as_ref));
+        let spec = Arc::new(backgroundable_spec(next));
+        let specs_slice: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::clone(&spec)]);
+        let mut guard = match self.cached_spec.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(CachedComposeSpec {
+            inner_spec,
+            hidden_specs,
+            spec: Arc::clone(&spec),
+            specs_slice: Arc::clone(&specs_slice),
+        });
+        Some(ResolvedComposeSpec {
+            spec,
+            slice: specs_slice,
+        })
+    }
+
+    fn cached_specs_slice(&self) -> Arc<[Arc<ToolSpec>]> {
+        self.resolve_cached()
+            .map_or_else(|| Arc::clone(&self.static_specs), |resolved| resolved.slice)
     }
 
     fn sanitized(mut request: ToolRequest) -> Result<ToolRequest, ToolError> {
@@ -4688,35 +4781,7 @@ impl Tool for BackgroundableCompose {
     }
 
     fn dynamic_spec(&self) -> Option<Option<Arc<ToolSpec>>> {
-        let Some(inner_spec) = resolve_tool_spec(&self.inner) else {
-            return Some(None);
-        };
-        let hidden_specs = self.hidden_tools.specs();
-        {
-            let guard = match self.cached_spec.lock() {
-                Ok(guard) => guard,
-                Err(poisoned) => poisoned.into_inner(),
-            };
-            if let Some(cached) = guard.as_ref()
-                && cached.inner_spec == inner_spec
-                && cached.hidden_specs == hidden_specs
-            {
-                return Some(Some(cached.spec.clone()));
-            }
-        }
-        let mut next = (*inner_spec).clone();
-        next.description = hidden_tool_description(hidden_specs.iter().map(AsRef::as_ref));
-        let spec = Arc::new(backgroundable_spec(next));
-        let mut guard = match self.cached_spec.lock() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard = Some(CachedComposeSpec {
-            inner_spec,
-            hidden_specs,
-            spec: spec.clone(),
-        });
-        Some(Some(spec))
+        Some(self.resolve_cached().map(|resolved| resolved.spec))
     }
 
     fn proposed_requests(

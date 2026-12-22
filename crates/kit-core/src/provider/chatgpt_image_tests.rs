@@ -101,6 +101,7 @@ async fn authenticated_continuation_replays_parallel_results_with_fallback_image
         // its current authentication-bound continuation metadata.
         authentication_binding: "unused-legacy-binding".into(),
         image_cache: ImageNormalizationCache::default(),
+        system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
     };
     let mut canonical = TurnRequest {
         session_id: SessionId::new("image-replay"),

@@ -255,19 +255,11 @@ impl<S: ModelSession> ModelSession for Session<S> {
     }
 }
 
-impl<T: ModelTurn> ModelTurn for Turn<T> {
-    fn on_cancelled(&mut self) {
-        self.inner.on_cancelled();
-    }
-
-    async fn next_event(
-        &mut self,
-        cancellation: Option<&TurnCancellation>,
-    ) -> Result<Option<ModelTurnEvent>, LoopError> {
-        let event = Box::pin(self.inner.next_event(cancellation)).await?;
-        let usage = match &event {
-            Some(ModelTurnEvent::Usage(usage)) => Some(usage),
-            Some(ModelTurnEvent::Finished(result)) => result.usage.as_ref(),
+impl<T> Turn<T> {
+    fn record_event(&mut self, event: &ModelTurnEvent) {
+        let usage = match event {
+            ModelTurnEvent::Usage(usage) => Some(usage),
+            ModelTurnEvent::Finished(result) => result.usage.as_ref(),
             _ => None,
         };
         if let Some(usage) = usage {
@@ -278,15 +270,15 @@ impl<T: ModelTurn> ModelTurn for Turn<T> {
                 activity.record_cost(usage);
             }
         }
-        match &event {
-            Some(ModelTurnEvent::Usage(usage)) => {
+        match event {
+            ModelTurnEvent::Usage(usage) => {
                 // Snapshots replace, rather than add to, the current request.
                 // A cost-only snapshot must not erase observed token counts.
                 if let Some(tokens) = &usage.tokens {
                     self.tokens = Some(tokens.clone());
                 }
             }
-            Some(ModelTurnEvent::Finished(result)) => {
+            ModelTurnEvent::Finished(result) => {
                 if let Some(tokens) = result
                     .usage
                     .as_ref()
@@ -295,13 +287,43 @@ impl<T: ModelTurn> ModelTurn for Turn<T> {
                     self.tokens = Some(tokens.clone());
                 }
             }
-            Some(ModelTurnEvent::ResponseAttemptSuperseded) => {
+            ModelTurnEvent::ResponseAttemptSuperseded => {
                 self.tokens = None;
                 self.cost = None;
             }
             _ => {}
         }
+    }
+}
+
+impl<T: ModelTurn> ModelTurn for Turn<T> {
+    fn on_cancelled(&mut self) {
+        self.inner.on_cancelled();
+    }
+
+    async fn next_event(
+        &mut self,
+        cancellation: Option<&TurnCancellation>,
+    ) -> Result<Option<ModelTurnEvent>, LoopError> {
+        // Unoptimized debug builds keep all five KitTurn provider futures live
+        // across every LoopDriver::next_event branch, overflowing 2 MiB tokio
+        // worker stacks in nested ACP sessions. Keep release builds unboxed.
+        #[cfg(debug_assertions)]
+        let event = Box::pin(self.inner.next_event(cancellation)).await?;
+        #[cfg(not(debug_assertions))]
+        let event = self.inner.next_event(cancellation).await?;
+        if let Some(event) = &event {
+            self.record_event(event);
+        }
         Ok(event)
+    }
+
+    fn drain_ready(&mut self, out: &mut std::collections::VecDeque<ModelTurnEvent>) {
+        let start = out.len();
+        self.inner.drain_ready(out);
+        for event in out.range(start..) {
+            self.record_event(event);
+        }
     }
 }
 

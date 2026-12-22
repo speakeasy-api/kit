@@ -1032,6 +1032,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
                 context_window: ContextWindowDiscovery::start_proxy(self.clone(), proxy.clone()),
                 authentication_binding,
                 image_cache: ImageNormalizationCache::default(),
+                system_prompt_cache: super::adapter::SystemPromptProjectionCache::default(),
             });
         }
         let credentials = load_credentials(
@@ -1069,6 +1070,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
             context_window: ContextWindowDiscovery::start(self.clone(), credentials, binding),
             authentication_binding,
             image_cache: ImageNormalizationCache::default(),
+            system_prompt_cache: super::adapter::SystemPromptProjectionCache::default(),
         })
     }
 
@@ -1250,9 +1252,44 @@ enum CachedNormalizedImage {
 struct ImageNormalizationCache {
     entries: Vec<(ImageCacheKey, CachedNormalizedImage)>,
     total_bytes: usize,
+    items: Vec<(
+        std::sync::Weak<agentkit_core::Item>,
+        Arc<agentkit_core::Item>,
+    )>,
 }
 
 impl ImageNormalizationCache {
+    fn get_item(&mut self, item: &Arc<agentkit_core::Item>) -> Option<Arc<agentkit_core::Item>> {
+        self.items.retain(|(weak, _)| weak.strong_count() > 0);
+        let index = self
+            .items
+            .iter()
+            .position(|(weak, _)| std::ptr::eq(weak.as_ptr(), Arc::as_ptr(item)))?;
+        let entry = self.items.remove(index);
+        let value = Arc::clone(&entry.1);
+        self.items.push(entry);
+        Some(value)
+    }
+
+    fn insert_item(
+        &mut self,
+        source: std::sync::Weak<agentkit_core::Item>,
+        normalized: Arc<agentkit_core::Item>,
+    ) {
+        self.items.retain(|(weak, _)| weak.strong_count() > 0);
+        if let Some(existing) = self
+            .items
+            .iter()
+            .position(|(weak, _)| std::ptr::eq(weak.as_ptr(), source.as_ptr()))
+        {
+            self.items.remove(existing);
+        }
+        while self.items.len() >= MAX_IMAGE_CACHE_ENTRIES {
+            self.items.remove(0);
+        }
+        self.items.push((source, normalized));
+    }
+
     fn get(&mut self, key: &ImageCacheKey) -> Option<CachedNormalizedImage> {
         let index = self.entries.iter().position(|(k, _)| k == key)?;
         let entry = self.entries.remove(index);
@@ -1300,11 +1337,18 @@ pub struct OpenAiSubscriptionSession {
     context_window: Arc<ContextWindowDiscovery>,
     authentication_binding: String,
     image_cache: ImageNormalizationCache,
+    system_prompt_cache: super::adapter::SystemPromptProjectionCache,
 }
 
 impl OpenAiSubscriptionSession {
     pub(super) fn authentication_binding(&self) -> &str {
         &self.authentication_binding
+    }
+
+    pub(super) fn system_prompt_cache_mut(
+        &mut self,
+    ) -> &mut super::adapter::SystemPromptProjectionCache {
+        &mut self.system_prompt_cache
     }
 }
 
@@ -1343,11 +1387,18 @@ impl ModelSession for OpenAiSubscriptionSession {
             supports_tool_output_images(model),
         )?;
         migrate_legacy_continuations(&mut request, &self.authentication_binding)?;
-        let request = if request
-            .transcript
-            .iter()
-            .any(|item| item_needs_image_normalization(item))
-        {
+        check_image_cancellation(cancellation)?;
+        let mut any_uncached_image = false;
+        for item in &mut request.transcript {
+            if item_needs_image_normalization(item) {
+                if let Some(cached) = self.image_cache.get_item(item) {
+                    *item = cached;
+                } else {
+                    any_uncached_image = true;
+                }
+            }
+        }
+        let request = if any_uncached_image {
             let normalization_cancellation = cancellation.cloned();
             let mut image_cache = std::mem::take(&mut self.image_cache);
             let (returned_cache, normalized) = tokio::task::spawn_blocking(move || {
@@ -1367,7 +1418,6 @@ impl ModelSession for OpenAiSubscriptionSession {
             self.image_cache = returned_cache;
             normalized?
         } else {
-            check_image_cancellation(cancellation)?;
             request
         };
         self.inner
@@ -1433,6 +1483,11 @@ fn normalize_openai_images_cached(
     for item in &mut request.transcript {
         check_image_cancellation(cancellation)?;
         if item_needs_image_normalization(item) {
+            if let Some(cached) = cache.get_item(item) {
+                *item = cached;
+                continue;
+            }
+            let source_weak = Arc::downgrade(item);
             let result =
                 normalize_openai_parts(&mut Arc::make_mut(item).parts, cancellation, cache, 0);
             if item.metadata.get("kit.projected_tool_images") == Some(&Value::Bool(true)) {
@@ -1440,6 +1495,7 @@ fn normalize_openai_images_cached(
             } else {
                 result?;
             }
+            cache.insert_item(source_weak, Arc::clone(item));
         }
     }
     Ok(request)
@@ -1757,6 +1813,25 @@ impl ModelTurn for OpenAiSubscriptionTurn {
             );
         }
         Ok(event)
+    }
+
+    fn drain_ready(&mut self, out: &mut std::collections::VecDeque<ModelTurnEvent>) {
+        let start = out.len();
+        self.inner.drain_ready(out);
+        if let Some(context_window) = self
+            .context_window
+            .value
+            .get()
+            .and_then(|model| model.window)
+        {
+            for event in out.range_mut(start..) {
+                super::adapter::stamp_context_window_event(
+                    event,
+                    context_window,
+                    "openai.subscription.context_window",
+                );
+            }
+        }
     }
 }
 
@@ -2779,6 +2854,7 @@ mod tests {
             context_window: tests::context_window(None),
             authentication_binding: "unused".into(),
             image_cache: ImageNormalizationCache::default(),
+            system_prompt_cache: crate::provider::adapter::SystemPromptProjectionCache::default(),
         };
         let mut request = image_tool_request();
         let Part::ToolResult(result) = &mut Arc::make_mut(&mut request.transcript[0]).parts[0]

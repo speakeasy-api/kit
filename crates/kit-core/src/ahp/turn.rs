@@ -176,9 +176,7 @@ impl LoopObserver for TurnHook {
         if matches!(observed.event, AgentEvent::TurnFinished(_)) {
             // Context for this turn that never reached a model request (the
             // turn failed, was cancelled or blocked) must not reach the next.
-            self.0
-                .injections
-                .discard_turn(&observed.session_id.to_string());
+            self.0.injections.discard_turn(observed.session_id.as_str());
             let event = observed.event.clone();
             lock(&self.0.turn_events)
                 .entry(observed.session_id.to_string())

@@ -280,6 +280,20 @@ impl ResponsesTurn {
         Ok(())
     }
 
+    pub(super) fn drain_ready(&mut self, out: &mut std::collections::VecDeque<ModelTurnEvent>) {
+        if self.done || self.pending.is_some() || self.tracker.prior.attempts > 0 {
+            return;
+        }
+        let before = out.len();
+        self.inner.drain_ready(out);
+        if out.len() > before {
+            self.emitted = true;
+            if self.replay.as_ref().is_some_and(|r| !r.replace) {
+                self.replay = None;
+            }
+        }
+    }
+
     pub(super) async fn next_event(
         &mut self,
         cancel: Option<&TurnCancellation>,
@@ -289,7 +303,7 @@ impl ResponsesTurn {
         }
         loop {
             if self.pending.is_some() {
-                self.reopen(cancel).await?;
+                Box::pin(self.reopen(cancel)).await?;
             }
             let next = self.inner.next_event(cancel);
             let result = if self.tracker.prior.attempts == 0 {

@@ -98,6 +98,7 @@ async fn configured_session(
         context_window: super::tests::context_window(Some(200_000)),
         authentication_binding,
         image_cache: ImageNormalizationCache::default(),
+        system_prompt_cache: super::super::adapter::SystemPromptProjectionCache::default(),
     }
 }
 

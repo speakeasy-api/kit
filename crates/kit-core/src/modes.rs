@@ -1,5 +1,8 @@
 //! Execution policies are independent of the model's reasoning effort.
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::HashSet,
+    sync::{Arc, Weak},
+};
 
 use agentkit_core::{FinishReason, Item, ItemKind, Part, ToolOutput, ToolResultPart};
 use agentkit_loop::{LoopError, LoopStep, ModelTurnEvent, TurnRequest, TurnResult};
@@ -222,9 +225,28 @@ impl Assignment {
     }
 }
 
+/// Session-scoped memoization for the mode-augmented system prompt `Arc<Item>`
+/// so repeated turns reuse the exact same `Arc` pointer and hit AgentKit's
+/// append-only wire-fragment prefix cache.
+#[derive(Default)]
+pub(crate) struct SystemModeCache {
+    source: Option<Weak<Item>>,
+    modes: ExecutionModes,
+    projected: Option<Arc<Item>>,
+}
+
 impl ExecutionModes {
     /// Edit only this inference's copy, never the saved or forked transcript.
-    pub(crate) fn apply(mut self, request: &mut TurnRequest) -> FollowUp {
+    #[cfg(test)]
+    pub(crate) fn apply(self, request: &mut TurnRequest) -> FollowUp {
+        self.apply_with_cache(request, None)
+    }
+
+    pub(crate) fn apply_with_cache(
+        mut self,
+        request: &mut TurnRequest,
+        cache: Option<&mut SystemModeCache>,
+    ) -> FollowUp {
         let _ = WORKER_REQUEST.try_with(|worker| {
             self.persistent |= worker.get();
             worker.set(self.persistent);
@@ -244,6 +266,58 @@ impl ExecutionModes {
         if self == Self::default() {
             return FollowUp::Off;
         }
+        let target_idx = request.transcript.iter().position(|item| {
+            item.kind == ItemKind::System
+                && item.parts.iter().any(|part| matches!(part, Part::Text(_)))
+        });
+        if let Some(idx) = target_idx {
+            let slot = &mut request.transcript[idx];
+            if let Some(cache) = cache.as_ref()
+                && cache.modes == self
+                && let Some(source) = &cache.source
+                && source.strong_count() > 0
+                && std::ptr::eq(source.as_ptr(), Arc::as_ptr(slot))
+                && let Some(projected) = &cache.projected
+            {
+                *slot = Arc::clone(projected);
+                return self.follow_up();
+            }
+            let source_weak = Arc::downgrade(slot);
+            let instructions = self.instructions();
+            if let Some(Part::Text(text)) = Arc::make_mut(slot)
+                .parts
+                .iter_mut()
+                .find(|part| matches!(part, Part::Text(_)))
+            {
+                text.text.push_str("\n\n");
+                text.text.push_str(&instructions);
+            }
+            if let Some(cache) = cache {
+                cache.source = Some(source_weak);
+                cache.modes = self;
+                cache.projected = Some(Arc::clone(slot));
+            }
+        } else {
+            if let Some(cache) = cache.as_ref()
+                && cache.modes == self
+                && cache.source.is_none()
+                && let Some(projected) = &cache.projected
+            {
+                request.transcript.insert(0, Arc::clone(projected));
+                return self.follow_up();
+            }
+            let inserted: Arc<Item> = Item::text(ItemKind::System, self.instructions()).into();
+            if let Some(cache) = cache {
+                cache.source = None;
+                cache.modes = self;
+                cache.projected = Some(Arc::clone(&inserted));
+            }
+            request.transcript.insert(0, inserted);
+        }
+        self.follow_up()
+    }
+
+    fn instructions(self) -> String {
         let mut instructions = String::new();
         if self.ultra {
             instructions.push_str(ULTRA);
@@ -254,21 +328,7 @@ impl ExecutionModes {
             }
             instructions.push_str(PERSISTENT);
         }
-        if let Some(Part::Text(text)) = request
-            .transcript
-            .iter_mut()
-            .filter(|item| item.kind == ItemKind::System)
-            .flat_map(|item| &mut Arc::make_mut(item).parts)
-            .find(|part| matches!(part, Part::Text(_)))
-        {
-            text.text.push_str("\n\n");
-            text.text.push_str(&instructions);
-        } else {
-            request
-                .transcript
-                .insert(0, Item::text(ItemKind::System, instructions).into());
-        }
-        self.follow_up()
+        instructions
     }
 
     pub(crate) fn follow_up(self) -> FollowUp {
@@ -288,7 +348,13 @@ pub(crate) enum FollowUp {
 
 impl FollowUp {
     pub(crate) fn stamp(self, event: &mut Option<ModelTurnEvent>) {
-        if let Some(ModelTurnEvent::Finished(result)) = event {
+        if let Some(event) = event {
+            self.stamp_event(event);
+        }
+    }
+
+    pub(crate) fn stamp_event(self, event: &mut ModelTurnEvent) {
+        if let ModelTurnEvent::Finished(result) = event {
             result.metadata.remove(PERSISTENT_KEY);
             if self == Self::Persistent {
                 result.metadata.insert(PERSISTENT_KEY.into(), true.into());
@@ -494,6 +560,28 @@ mod tests {
         assert!(!text.contains("unverified NPCs"));
         assert!(!request.transcript.iter().any(|item| is_marker(item)));
         assert!(request.available_tools.is_empty());
+
+        // Cached mode application reuses the exact same Arc<Item> pointer across turns.
+        let mut mode_cache = SystemModeCache::default();
+        let mut turn1 = TurnRequest {
+            session_id: "test".into(),
+            turn_id: TurnId::new("t1"),
+            transcript: vec![Arc::clone(&system), Item::text(ItemKind::User, "hi").into()],
+            available_tools: Arc::default(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        let mut turn2 = TurnRequest {
+            session_id: "test".into(),
+            turn_id: TurnId::new("t2"),
+            transcript: vec![Arc::clone(&system), Item::text(ItemKind::User, "hi").into()],
+            available_tools: Arc::default(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        modes.apply_with_cache(&mut turn1, Some(&mut mode_cache));
+        modes.apply_with_cache(&mut turn2, Some(&mut mode_cache));
+        assert!(Arc::ptr_eq(&turn1.transcript[0], &turn2.transcript[0]));
 
         let truncated = continuation(&finished(FinishReason::MaxTokens)).unwrap();
         assert_eq!(pending_handoff(&truncated), None);

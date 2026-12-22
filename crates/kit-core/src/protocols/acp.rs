@@ -3608,11 +3608,14 @@ async fn prompt_step<S: ModelSession>(
 ) -> Result<Option<LoopStep>, LoopError> {
     let mut failed = None;
     loop {
+        // Box the per-step driver future once per turn/tool step rather than
+        // boxing every streamed `next_event` token, keeping ACP worker stacks
+        // small in debug builds with zero per-token heap allocation.
         let step = progress
             .assignment
             .step(
                 allow_follow_up,
-                driver.next_with_cancellation(cancellation.clone()),
+                Box::pin(driver.next_with_cancellation(cancellation.clone())),
             )
             .await;
         if matches!(
