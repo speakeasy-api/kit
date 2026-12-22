@@ -5,31 +5,25 @@ on:
 permissions:
   contents: read
 jobs:
-  native:
-    runs-on: blacksmith-${{ matrix.cores }}vcpu-ubuntu-2404${{ matrix.arch == 'arm64' && '-arm' || '' }}
+  alpine:
+    runs-on: blacksmith-32vcpu-ubuntu-2404${{ matrix.arch == 'arm64' && '-arm' || '' }}
     strategy:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-        cores: [16, 32]
-        profile: [named, wildcard]
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - uses: jdx/mise-action@v4
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
+        with:
+          cache-key: kit-gnu-musl-trial-${{ matrix.arch }}
       - run: |
-          if [[ ${{ matrix.profile }} == named ]]; then
-            python3 - <<'PY'
-          from pathlib import Path
-          p=Path('Cargo.toml');s=p.read_text();s=s[:s.index('# Optimize Kit for size')]+''.join(f'[profile.release.package.{m}]\nopt-level = "s"\n\n' for m in ['kit','kit-core','kit-tui','kit-fs','kit-plugins'])+s[s.index('[profile.dev]'):];p.write_text(s)
-          PY
-          fi
-          KIT_RELEASE_BINARY=1 mise run build:release -- --target $(uname -m)-unknown-linux-gnu
+          scripts/docker-build.sh alpine --output type=oci,dest=/tmp/cold.tar
       - run: |
           python3 .github/bump.py
-          target=$(uname -m)-unknown-linux-gnu
-          KIT_RELEASE_BINARY=1 mise run build:release -- --target "$target"
-          target/$target/release/kit --version
-          stat -c %s target/$target/release/kit
+          scripts/docker-build.sh alpine --load
+          docker run --rm kit:0.4.0-alpine --version
+          docker image inspect kit:0.4.0-alpine --format '{{.Size}}'
+          docker run --rm kit:0.4.0-alpine sessions

@@ -38,16 +38,30 @@ RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/ca
     && strip --strip-unneeded target/release/kit \
     && cp target/release/kit /kit
 
-# Alpine is a separate musl build. Do not copy the glibc artifact above into
-# this stage or add a libc compatibility shim to the runtime image.
+FROM alpine:${ALPINE_VERSION} AS alpine-base
+
+RUN apk add --no-cache ca-certificates git libstdc++ \
+    && addgroup -S -g 1000 kit \
+    && adduser -S -D -u 1000 -G kit -h /home/kit -s /bin/sh kit \
+    && mkdir -p /workspace \
+    && chown kit:kit /workspace
+
+# Run the compiler on glibc but target Alpine's dynamic musl ABI. The GCC
+# runtime used for unwinding must come from Alpine, not the Debian host.
 FROM rust:${RUST_VERSION}-slim-${DEBIAN_SUITE} AS builder-musl
-RUN apt-get update && apt-get install -y --no-install-recommends musl-tools build-essential cmake pkg-config perl linux-libc-dev \
+
+COPY --from=alpine-base /usr/lib/libgcc_s.so.1 /tmp/libgcc_s.so.1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential cmake linux-libc-dev musl-tools perl pkg-config \
     && rm -rf /var/lib/apt/lists/* \
-    && rustup target add "$(uname -m)-unknown-linux-musl" \
-    && ln -s /usr/include/linux /usr/include/asm-generic /usr/include/$(uname -m)-linux-gnu/asm /usr/include/$(uname -m)-linux-musl/
-ENV RUSTFLAGS="-C target-feature=-crt-static" \
-    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
-    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+    && arch=$(uname -m) \
+    && rustup target add "$arch-unknown-linux-musl" \
+    && mv /tmp/libgcc_s.so.1 "/usr/lib/$arch-linux-musl/" \
+    && ln -s /usr/include/linux /usr/include/asm-generic \
+        "/usr/include/$arch-linux-gnu/asm" "/usr/include/$arch-linux-musl/"
+
+ENV RUSTFLAGS="-C target-feature=-crt-static -C linker=musl-gcc" \
     TARGET_CC=musl-gcc
 
 WORKDIR /src
@@ -63,11 +77,11 @@ COPY docs/reference ./docs/reference
 # Reclaim old hashed artifacts before a persistent target exceeds its disk budget.
 RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kit-musl-target-${TARGETARCH},sharing=locked,target=/src/target \
-    if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release; fi \
-    && target="$(uname -m)-unknown-linux-musl" \
+    target="$(uname -m)-unknown-linux-musl" \
+    && if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release --target "$target"; fi \
     && cargo build --target "$target" --locked --release --bin kit $CARGO_ARGS \
-    && strip --strip-unneeded target/$target/release/kit \
-    && cp target/$target/release/kit /kit \
+    && strip --strip-unneeded "target/$target/release/kit" \
+    && cp "target/$target/release/kit" /kit \
     && readelf -d /kit | grep NEEDED
 
 FROM debian:${DEBIAN_SUITE} AS bookworm
@@ -140,7 +154,7 @@ STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/kit"]
 CMD ["--help"]
 
-FROM alpine:${ALPINE_VERSION} AS alpine
+FROM alpine-base AS alpine
 
 ARG VERSION
 ARG REVISION
@@ -151,12 +165,6 @@ LABEL org.opencontainers.image.title="Kit" \
       org.opencontainers.image.documentation="https://github.com/speakeasy-api/kit#readme" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
-
-RUN apk add --no-cache ca-certificates git libstdc++ \
-    && addgroup -S -g 1000 kit \
-    && adduser -S -D -u 1000 -G kit -h /home/kit -s /bin/sh kit \
-    && mkdir -p /workspace \
-    && chown kit:kit /workspace
 
 COPY --from=builder-musl /kit /usr/local/bin/kit
 RUN /usr/local/bin/kit --version
