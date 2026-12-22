@@ -19,7 +19,9 @@ runs:
         set -euo pipefail
         protect_file=""
         cleanup() {
-          [ -n "$protect_file" ] && rm -f "$protect_file"
+          if [ -n "$protect_file" ]; then
+            rm -f "$protect_file"
+          fi
         }
         trap cleanup EXIT
 
