@@ -755,21 +755,31 @@ jobs:
         env:
           KIT_FLOATING_TAGS: ${{ steps.release.outputs.floating }}
         run: |
-          # Each flavor owns disjoint tags. Wait for every push even on failure.
           shopt -s nullglob
-          pids=()
-          for flavor in slim bookworm alpine; do
-            digests=()
+          publish() {
+            local flavor=$1 file
+            local -a digests=()
             for file in /tmp/digests/"$flavor"/*; do
               digests+=("${IMAGE}@sha256:${file##*/}")
             done
-            mise run docker:tag "$flavor" -- "${digests[@]}" &
-            pids+=("$!")
-          done
+            if [[ ${#digests[@]} != 2 ]]; then
+              echo "::error::Expected two architecture digests for $flavor"
+              return 1
+            fi
+            mise run docker:tag "$flavor" -- "${digests[@]}" || {
+              local status=$?
+              echo "::error::Failed to publish $flavor (exit $status)"
+              return "$status"
+            }
+          }
+
+          # Advance the default image before moving either variant tag.
+          publish slim
+          publish bookworm &
+          bookworm=$!
           status=0
-          for pid in "${pids[@]}"; do
-            wait "$pid" || status=1
-          done
+          publish alpine || status=$?
+          wait "$bookworm" || status=$?
           exit "$status"
 
       - name: Verify container package is public
