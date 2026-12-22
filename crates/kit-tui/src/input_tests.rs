@@ -266,6 +266,8 @@ fn run_pty(case: &str) {
     );
     let (mut master, slave) =
         unsafe { (File::from_raw_fd(master_fd), File::from_raw_fd(slave_fd)) };
+    // Exercise the case where another process keeps the slave open past exit.
+    let _extra_slave = (case == "unwind").then(|| slave.try_clone().unwrap());
     let mut command = Command::new(std::env::current_exe().unwrap());
     command
         .args(["--exact", TEST_NAME, "--nocapture"])
@@ -298,11 +300,16 @@ fn run_pty(case: &str) {
             events: libc::POLLIN,
             revents: 0,
         };
+        // Check exit before polling: DONE may still be queued, and another
+        // process holding the slave open can prevent EOF indefinitely.
+        let exited = child.0.try_wait().unwrap().is_some();
         // SAFETY: fd points to one initialized pollfd.
-        if unsafe { libc::poll(&mut fd, 1, 20) } > 0 {
+        let ready = unsafe { libc::poll(&mut fd, 1, 20) };
+        if ready == 0 && exited {
+            break;
+        }
+        if ready > 0 {
             let mut bytes = [0; 4096];
-            // The child can exit with DONE still queued. Drain the slave's
-            // output until EOF (or EIO on Linux) before checking the transcript.
             match master.read(&mut bytes) {
                 Ok(0) => break,
                 Ok(count) => output.push_str(&String::from_utf8_lossy(&bytes[..count])),
