@@ -4261,18 +4261,24 @@ for line in sys.stdin:
             wall_budget: Duration,
         ) -> Result<F::Output, tokio::time::error::Elapsed> {
             let wall_deadline = std::time::Instant::now() + wall_budget;
-            let mut timed = std::pin::pin!(tokio::time::timeout(virtual_budget, future));
+            let virtual_deadline = tokio::time::Instant::now() + virtual_budget;
+            let mut timed = std::pin::pin!(tokio::time::timeout_at(virtual_deadline, future));
             loop {
                 tokio::select! {
                     output = &mut timed => return output,
                     () = tokio::time::sleep(Duration::from_millis(30)) => {}
                 }
                 tokio::time::pause();
-                tokio::time::advance(step).await;
+                let remaining =
+                    virtual_deadline.saturating_duration_since(tokio::time::Instant::now());
+                let jump = step.min(remaining);
+                tokio::time::advance(jump).await;
+                let settle_grace = Duration::from_millis(10)
+                    .min(virtual_deadline.saturating_duration_since(tokio::time::Instant::now()));
                 let settled = tokio::select! {
                     biased;
                     output = &mut timed => Some(output),
-                    () = tokio::time::sleep(Duration::from_millis(10)) => None,
+                    () = tokio::time::sleep(settle_grace) => None,
                 };
                 tokio::time::resume();
                 if let Some(output) = settled {
@@ -4288,15 +4294,20 @@ for line in sys.stdin:
 
     #[tokio::test]
     async fn virtual_deadline_helper_rejects_settlement_past_budget() {
-        let late_settlement = tokio::time::sleep(Duration::from_secs(11));
-        let result = steering_test_support::settle_with_virtual_deadline(
-            late_settlement,
-            UNVERIFIED_IDLE_SETTLE + Duration::from_millis(100),
-            Duration::from_secs(10),
-            Duration::from_secs(5),
-        )
-        .await;
-        assert!(result.is_err());
+        for late_ms in [10_100, 11_000] {
+            let late_settlement = tokio::time::sleep(Duration::from_millis(late_ms));
+            let result = steering_test_support::settle_with_virtual_deadline(
+                late_settlement,
+                UNVERIFIED_IDLE_SETTLE + Duration::from_millis(100),
+                Duration::from_secs(10),
+                Duration::from_secs(5),
+            )
+            .await;
+            assert!(
+                result.is_err(),
+                "{late_ms}ms settlement exceeded 10s budget"
+            );
+        }
     }
 
     #[tokio::test]
@@ -4428,12 +4439,16 @@ for line in sys.stdin:
             // Observe the second submission, interrupt first so CANCEL_SETTLE
             // starts before the unverified Idle's grace window, then release Idle
             // and advance past only CANCEL_SETTLE.
-            while !std::fs::read_to_string(&log)
-                .unwrap_or_default()
-                .contains("MOCK_ANSWERLESS_IDLE")
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !std::fs::read_to_string(&log)
+                    .unwrap_or_default()
+                    .contains("MOCK_ANSWERLESS_IDLE")
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("timed out waiting for MOCK_ANSWERLESS_IDLE request");
             controller.interrupt();
             steering_test_support::wait_cancel(&log, &child.session_id()).await;
             tokio::time::pause();
@@ -4673,7 +4688,8 @@ for line in sys.stdin:
             "MOCK_UNRELATED_ROLLOVERS",
             TurnCancellation::default(),
         );
-        let mut timed = std::pin::pin!(tokio::time::timeout(Duration::from_secs(10), prompt));
+        let virtual_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut timed = std::pin::pin!(tokio::time::timeout_at(virtual_deadline, prompt));
         let mut outcome = None;
         for index in 0..12 {
             let tag = format!("rollover-{index}");
@@ -4685,11 +4701,15 @@ for line in sys.stdin:
                 () = steering_test_support::wait_barrier(&mut rx, &tag) => {}
             }
             tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(1)).await;
+            let remaining = virtual_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let jump = Duration::from_secs(1).min(remaining);
+            tokio::time::advance(jump).await;
+            let settle_grace = Duration::from_millis(10)
+                .min(virtual_deadline.saturating_duration_since(tokio::time::Instant::now()));
             let settled = tokio::select! {
                 biased;
                 result = &mut timed => Some(result),
-                () = tokio::time::sleep(Duration::from_millis(10)) => None,
+                () = tokio::time::sleep(settle_grace) => None,
             };
             tokio::time::resume();
             if let Some(result) = settled {
