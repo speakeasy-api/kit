@@ -1,0 +1,24 @@
+name: release benchmark
+on:
+  push:
+    branches: [perf/bench-release]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        flavor: [alpine]
+    runs-on: ${{ matrix.arch == 'amd64' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404-arm' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f
+      - run: scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/cold.tar
+      - run: |
+          echo '// changed source' >> src/main.rs
+          echo '// changed core' >> crates/kit-core/src/lib.rs
+          scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/warm.tar
