@@ -1,0 +1,26 @@
+name: release benchmark
+on:
+  push:
+    branches: [perf/bench-release]
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+        flavor: [slim, alpine]
+    runs-on: ${{ matrix.arch == 'amd64' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-16vcpu-ubuntu-2404-arm' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: useblacksmith/setup-docker-builder@9657a6e02ca6445e6d6ce5ffaf370f4828dea50d
+        with:
+          cache-key: kit-benchmark-${{ strategy.job-index }}
+      - run: scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/cold.tar
+      - run: |
+          echo '// changed source' >> src/main.rs
+          echo '// changed core' >> crates/kit-core/src/lib.rs
+          scripts/docker-build.sh ${{ matrix.flavor }} --output type=oci,dest=/tmp/warm.tar
