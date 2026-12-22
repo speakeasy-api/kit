@@ -180,14 +180,13 @@ mod tests {
         })));
         let tool = PublishedSkillTool::new(inner.clone(), rx, None);
         assert_eq!(tool.current_spec().as_ref(), Some(inner.spec()));
+        let mut resolved = ResolvedPlugins::default();
+        resolved.skills = vec![skill.clone()];
         tx.send_replace(Some(Arc::new(Snapshot {
             local_len: 0,
             spec: Default::default(),
-            skills: Arc::from([skill.clone()]),
-            resolved: Some(Arc::new(ResolvedPlugins {
-                skills: vec![skill],
-                ..Default::default()
-            })),
+            skills: Arc::from([skill]),
+            resolved: Some(Arc::new(resolved)),
         })));
         // A tool-driven reload retires this generation before the next poll.
         let accepted = crate::plugins::PluginRuntime::new(

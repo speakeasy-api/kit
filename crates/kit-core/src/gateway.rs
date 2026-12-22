@@ -1,20 +1,7 @@
 //! Private-network supervisor. ACP execution belongs to a gateway actor, never
 //! to an HTTP request or terminal attachment. The only durable format is Kit's
 //! existing session transcript; attachment leases and wire replay are ephemeral.
-#![cfg_attr(
-    not(test),
-    forbid(
-        clippy::unwrap_used,
-        clippy::expect_used,
-        clippy::panic,
-        clippy::unreachable,
-        clippy::todo,
-        clippy::unimplemented,
-        clippy::disallowed_methods,
-        clippy::disallowed_macros
-    )
-)]
-
+use crate::protocols::http::BearerToken;
 use axum::{
     Json, Router,
     extract::State,
@@ -23,7 +10,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::future::{Either, select};
-use kit_core::protocols::http::BearerToken;
 #[cfg(test)]
 use serde::Deserialize;
 use serde_json::Value;
@@ -413,7 +399,7 @@ impl RestoreChecks {
                     return;
                 }
                 let result = tokio::task::spawn_blocking(move || {
-                    kit_core::session::belongs_to_workspace(&root, &id)
+                    crate::session::belongs_to_workspace(&root, &id)
                 })
                 .await
                 .map_err(|error| format!("session lookup failed: {error}"))
@@ -713,8 +699,7 @@ async fn handle(
             let rows = tokio::task::spawn_blocking(move || {
                 let mut rows = Vec::new();
                 for root in roots {
-                    let catalog =
-                        kit_core::session::catalog(&root).map_err(Failure::unavailable)?;
+                    let catalog = crate::session::catalog(&root).map_err(Failure::unavailable)?;
                     for entry in catalog {
                         let state = if entries
                             .get(&entry.id)
@@ -769,7 +754,7 @@ async fn handle(
             }
             gateway.reclaim_exited().await;
             let restore = session.is_some();
-            let id = session.unwrap_or_else(kit_core::session::new_id);
+            let id = session.unwrap_or_else(crate::session::new_id);
             if restore {
                 let entries = gateway.sessions.lock().await;
                 if let Some(entry) = entries.get(&id).filter(|e| !e.sender.is_closed()) {
@@ -852,7 +837,7 @@ struct CommittedOwner {
     recovery_attempt: Option<u64>,
 }
 pub(crate) fn json_byte_len(value: &Value) -> usize {
-    kit_core::compose_output::value_json_bytes_within(value, usize::MAX).unwrap_or(usize::MAX)
+    crate::compose_output::value_json_bytes_within(value, usize::MAX).unwrap_or(usize::MAX)
 }
 
 struct Attachment {
@@ -1517,7 +1502,7 @@ impl Actor {
                     "live replay limit reached; transcript is durable but a full live reattach is unavailable",
                 ));
             }
-            let id = kit_core::session::new_id();
+            let id = crate::session::new_id();
             let mut attachment = Attachment {
                 id: id.clone(),
                 touched: Instant::now(),
@@ -1891,4 +1876,5 @@ async fn write_message(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "child stdin stalled"))?
 }
 #[cfg(test)]
+#[path = "gateway/tests.rs"]
 mod tests;

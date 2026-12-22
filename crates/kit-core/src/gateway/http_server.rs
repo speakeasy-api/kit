@@ -391,7 +391,7 @@ impl Connection {
                 .initialize
                 .clone()
                 .ok_or_else(|| Failure::bad("initialize required"))?;
-            initialize["id"] = Value::String(kit_core::session::new_id());
+            initialize["id"] = Value::String(crate::session::new_id());
             let initialize_id = initialize["id"].clone();
             control.send(initialize, initialize_charge).await?;
             // Setup is serialized before the session request; the actor, not

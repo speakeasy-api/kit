@@ -114,8 +114,7 @@ pub struct ResolvedPlugins {
     pub mcp_plugins: Vec<ResolvedPluginMcp>,
     #[doc(hidden)]
     pub package_aliases: Vec<String>,
-    #[doc(hidden)]
-    pub generation_lock: Option<Arc<std::fs::File>>,
+    generation_lock: Option<Arc<std::fs::File>>,
 }
 
 #[derive(Deserialize)]
@@ -217,11 +216,17 @@ struct BlockingResolution {
 #[derive(Debug)]
 #[doc(hidden)]
 pub struct StagedPlugins {
-    #[doc(hidden)]
-    pub resolved: Arc<ResolvedPlugins>,
+    resolved: Arc<ResolvedPlugins>,
     source_fingerprint: SourceFingerprint,
     cleaned_at: Option<std::time::Instant>,
     fingerprint_changed: bool,
+}
+
+impl StagedPlugins {
+    #[doc(hidden)]
+    pub fn resolved(&self) -> &Arc<ResolvedPlugins> {
+        &self.resolved
+    }
 }
 
 impl SourcePlan {
@@ -850,7 +855,9 @@ fn resolve_blocking(
                         cached.insert(alias.clone());
                         candidates.push((alias, (plugin, None, mcp)));
                     }
-                    Err(error) => tracing::warn!(plugin = alias.as_str(), "{error}"),
+                    Err(error) => {
+                        tracing::warn!(target: "kit_core::plugins", plugin = alias.as_str(), "{error}")
+                    }
                 }
             }
         }
@@ -975,7 +982,11 @@ fn cached_plugin(
         None if mcp.is_some() => None,
         None => return Err(missing()),
     };
-    tracing::warn!(plugin = alias, "using cached plugin generation");
+    tracing::warn!(
+        target: "kit_core::plugins",
+        plugin = alias,
+        "using cached plugin generation"
+    );
     Ok((plugin, mcp))
 }
 
@@ -2114,6 +2125,7 @@ fn log_plugin_diagnostics(alias: &str, plugin: &AgentPlugin) {
             continue;
         }
         tracing::warn!(
+            target: "kit_core::plugins",
             plugin = alias,
             kind = ?diagnostic.kind,
             path = ?diagnostic.path,
@@ -2365,6 +2377,7 @@ fn source_plan_with_cached_revisions_at(
                                         return Err(error);
                                     };
                                     tracing::warn!(
+                                        target: "kit_core::plugins",
                                         plugin = alias.as_str(),
                                         "keeping verified plugin revision: {error}"
                                     );
@@ -2409,7 +2422,7 @@ fn skip_failed_plugin(alias: &str, error: String, strict: bool) -> Result<(), St
     if strict {
         return Err(error);
     }
-    tracing::warn!(plugin = alias, "skipping plugin: {error}");
+    tracing::warn!(target: "kit_core::plugins", plugin = alias, "skipping plugin: {error}");
     Ok(())
 }
 

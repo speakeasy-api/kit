@@ -33,6 +33,7 @@ pub mod events;
 mod fatal;
 #[doc(hidden)]
 pub mod file_search;
+pub mod gateway;
 mod http_client;
 mod managed_files;
 mod modes;

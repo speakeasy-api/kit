@@ -2362,8 +2362,8 @@ fn polling_backlog_does_not_retrigger_activity_watch() {
 async fn restore_checks_coalesce_concurrent_lookups_and_clean_up_on_cancellation() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
-    let session_id = kit_core::session::new_id();
-    let opened = kit_core::session::open(
+    let session_id = crate::session::new_id();
+    let opened = crate::session::open(
         &root,
         &session_id,
         false,

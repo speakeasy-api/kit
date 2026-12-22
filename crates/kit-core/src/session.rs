@@ -5098,8 +5098,7 @@ fn cached_workspace_binding(
     Ok(workspace)
 }
 
-#[doc(hidden)]
-pub fn belongs_to_workspace(root: &Path, session_id: &str) -> Result<bool, String> {
+pub(crate) fn belongs_to_workspace(root: &Path, session_id: &str) -> Result<bool, String> {
     belongs_to_workspace_in(root, &default_directory()?, session_id)
 }
 

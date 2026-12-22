@@ -39,7 +39,7 @@ pub struct ProcessTreeGuard(Option<u32>);
 
 impl ProcessTreeGuard {
     pub fn new(pid: u32) -> Self {
-        Self(Some(pid))
+        Self((pid > 0).then_some(pid))
     }
 
     pub fn disarm(&mut self) {
@@ -68,6 +68,9 @@ pub async fn terminate_tokio_process_tree(child: &mut tokio::process::Child, pid
 
 #[cfg(unix)]
 fn kill_process_tree(pid: u32) {
+    if pid == 0 {
+        return;
+    }
     if let Ok(pid) = i32::try_from(pid) {
         // Children are created as process-group leaders, so a negative PID
         // addresses the complete group.
@@ -104,4 +107,25 @@ async fn kill_tokio_process_tree(_pid: u32) {}
 #[cfg(windows)]
 fn taskkill_args(pid: u32) -> [String; 4] {
     ["/PID".into(), pid.to_string(), "/T".into(), "/F".into()]
+}
+
+#[cfg(test)]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::unreachable,
+    clippy::disallowed_methods,
+    clippy::disallowed_macros
+)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_pid_guard_and_cleanup_are_no_ops() {
+        let guard = ProcessTreeGuard::new(0);
+        assert_eq!(guard.0, None);
+        drop(guard);
+        kill_process_tree(0);
+    }
 }

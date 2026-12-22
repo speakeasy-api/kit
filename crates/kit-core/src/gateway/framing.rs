@@ -72,12 +72,12 @@ mod tests {
 
     #[tokio::test]
     async fn oversized_unterminated_frame_is_rejected_before_parsing() {
-        let bytes = vec![b'x'; crate::MAX_REPLAY + 1];
+        let bytes = vec![b'x'; crate::gateway::MAX_REPLAY + 1];
         let mut lines = Lines::new(bytes.as_slice());
         assert_eq!(
             lines.next_line().await.unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
-        assert!(lines.partial.len() <= crate::MAX_REPLAY);
+        assert!(lines.partial.len() <= crate::gateway::MAX_REPLAY);
     }
 }

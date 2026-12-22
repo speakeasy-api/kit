@@ -2721,24 +2721,24 @@ impl McpRuntime {
             let plugins_same_snapshot = staged_plugins.as_ref().is_none_or(|staged| {
                 current_plugin_resolved
                     .upgrade()
-                    .is_some_and(|current| Arc::ptr_eq(&current, &staged.resolved))
+                    .is_some_and(|current| Arc::ptr_eq(&current, staged.resolved()))
             });
             let plugins_reusable = plugins_same_snapshot
                 && staged_plugins
                     .as_ref()
-                    .is_none_or(|staged| !has_stdio_plugin_servers(&staged.resolved.mcp_plugins));
+                    .is_none_or(|staged| !has_stdio_plugin_servers(&staged.resolved().mcp_plugins));
             let next_plugin_resolved = staged_plugins
                 .as_ref()
-                .map(|staged| Arc::downgrade(&staged.resolved))
+                .map(|staged| Arc::downgrade(staged.resolved()))
                 .unwrap_or(current_plugin_resolved);
             let (prepared_plugins_override, plugins_unchanged) = match &staged_plugins {
                 Some(_) if plugins_reusable => (None, true),
-                Some(staged) if staged.resolved.mcp_plugins.is_empty() => {
+                Some(staged) if staged.resolved().mcp_plugins.is_empty() => {
                     let unchanged = plugins_same_snapshot && current_plugin_entries_empty;
                     (Some((BTreeMap::new(), BTreeMap::new())), unchanged)
                 }
                 Some(staged) => {
-                    let plugins = staged.resolved.mcp_plugins.clone();
+                    let plugins = staged.resolved().mcp_plugins.clone();
                     let (prepared, entries) =
                         tokio::task::spawn_blocking(move || prepare_plugins(&plugins))
                             .await
@@ -9837,15 +9837,14 @@ for line in sys.stdin:
                             ),
                         )
                         .unwrap();
+                        let mut resolved_plugins = ResolvedPlugins::default();
+                        resolved_plugins.mcp_plugins = vec![resolved];
                         let plugins = PluginRuntime::new(
                             config,
                             cwd.clone(),
                             cwd.join("cache"),
                             cwd.join("data"),
-                            ResolvedPlugins {
-                                mcp_plugins: vec![resolved],
-                                ..Default::default()
-                            },
+                            resolved_plugins,
                         );
                         runtime =
                             crate::Runtime::with_plugin_runtime(runtime, Some(plugins)).unwrap();

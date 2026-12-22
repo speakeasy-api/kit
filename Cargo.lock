@@ -2851,7 +2851,6 @@ dependencies = [
  "futures-util",
  "image",
  "kit-core",
- "kit-gateway",
  "kit-tui",
  "libc",
  "reqwest",
@@ -2956,27 +2955,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kit-gateway"
-version = "0.3.10"
-dependencies = [
- "agentkit-acp",
- "agentkit-acp-http",
- "agentkit-acp-sdk",
- "agentkit-core",
- "axum",
- "clap",
- "futures-util",
- "getrandom 0.4.3",
- "kit-core",
- "reqwest",
- "serde",
- "serde_json",
- "tempfile",
- "tokio",
- "tower",
-]
-
-[[package]]
 name = "kit-plugins"
 version = "0.3.10"
 dependencies = [
@@ -3017,7 +2995,6 @@ dependencies = [
  "ignore",
  "image",
  "kit-core",
- "kit-gateway",
  "libc",
  "ratatui",
  "ratatui-image",
