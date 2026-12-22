@@ -38,24 +38,31 @@ RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/ca
     && strip --strip-unneeded target/release/kit \
     && cp target/release/kit /kit
 
-# Alpine is a separate musl build. Do not copy the glibc artifact above into
-# this stage or add a libc compatibility shim to the runtime image.
-FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder-musl
+FROM alpine:${ALPINE_VERSION} AS alpine-base
 
-# Dynamic musl matches the runtime image's shared libstdc++. Keep this scoped
-# to Alpine: this is not a fully static musl distribution.
-ENV RUSTFLAGS="-C target-feature=-crt-static"
+RUN apk add --no-cache ca-certificates git libstdc++ \
+    && addgroup -S -g 1000 kit \
+    && adduser -S -D -u 1000 -G kit -h /home/kit -s /bin/sh kit \
+    && mkdir -p /workspace \
+    && chown kit:kit /workspace
 
-RUN apk add --no-cache \
-        build-base \
-        cmake \
-        jemalloc \
-        linux-headers \
-        perl \
-        pkgconf
+# Run the compiler on glibc but target Alpine's dynamic musl ABI. The GCC
+# runtime used for unwinding must come from Alpine, not the Debian host.
+FROM rust:${RUST_VERSION}-slim-${DEBIAN_SUITE} AS builder-musl
 
-# Avoid musl allocator contention during parallel Rust compilation.
-ENV LD_PRELOAD=/usr/lib/libjemalloc.so.2
+COPY --from=alpine-base /usr/lib/libgcc_s.so.1 /tmp/libgcc_s.so.1
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        build-essential cmake linux-libc-dev musl-tools perl pkg-config \
+    && rm -rf /var/lib/apt/lists/* \
+    && arch=$(uname -m) \
+    && rustup target add "$arch-unknown-linux-musl" \
+    && mv /tmp/libgcc_s.so.1 "/usr/lib/$arch-linux-musl/" \
+    && ln -s /usr/include/linux /usr/include/asm-generic \
+        "/usr/include/$arch-linux-gnu/asm" "/usr/include/$arch-linux-musl/"
+
+ENV RUSTFLAGS="-C target-feature=-crt-static -C linker=musl-gcc" \
+    TARGET_CC=musl-gcc
 
 WORKDIR /src
 ARG TARGETARCH
@@ -69,11 +76,13 @@ COPY docs/reference ./docs/reference
 
 # Reclaim old hashed artifacts before a persistent target exceeds its disk budget.
 RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
-    --mount=type=cache,id=kit-musl-target-${TARGETARCH},sharing=locked,target=/src/target \
-    if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release; fi \
-    && cargo build --locked --release --bin kit $CARGO_ARGS \
-    && strip --strip-unneeded target/release/kit \
-    && cp target/release/kit /kit
+    --mount=type=cache,id=kit-musl-cross-target-${TARGETARCH},sharing=locked,target=/src/target \
+    target="$(uname -m)-unknown-linux-musl" \
+    && if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release --target "$target"; fi \
+    && cargo build --target "$target" --locked --release --bin kit $CARGO_ARGS \
+    && strip --strip-unneeded "target/$target/release/kit" \
+    && cp "target/$target/release/kit" /kit \
+    && readelf -l /kit | grep -F "/lib/ld-musl-$(uname -m).so.1"
 
 FROM debian:${DEBIAN_SUITE} AS bookworm
 
@@ -145,7 +154,7 @@ STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/local/bin/kit"]
 CMD ["--help"]
 
-FROM alpine:${ALPINE_VERSION} AS alpine
+FROM alpine-base AS alpine
 
 ARG VERSION
 ARG REVISION
@@ -156,12 +165,6 @@ LABEL org.opencontainers.image.title="Kit" \
       org.opencontainers.image.documentation="https://github.com/speakeasy-api/kit#readme" \
       org.opencontainers.image.version="${VERSION}" \
       org.opencontainers.image.revision="${REVISION}"
-
-RUN apk add --no-cache ca-certificates git libstdc++ \
-    && addgroup -S -g 1000 kit \
-    && adduser -S -D -u 1000 -G kit -h /home/kit -s /bin/sh kit \
-    && mkdir -p /workspace \
-    && chown kit:kit /workspace
 
 COPY --from=builder-musl /kit /usr/local/bin/kit
 RUN /usr/local/bin/kit --version
