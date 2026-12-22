@@ -13,7 +13,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  RELEASE_NOTES_MODEL: openai/gpt-5.6-terra
+  RELEASE_NOTES_MODEL: anthropic/claude-opus-5.6
 
 concurrency:
   group: release
@@ -396,6 +396,8 @@ jobs:
     environment: kit-release-notes
     permissions:
       contents: read
+      issues: read
+      pull-requests: read
       id-token: write
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
@@ -422,6 +424,15 @@ jobs:
             echo "::error::Expected kit $RELEASE_VERSION, got $actual"
             exit 1
           fi
+          # kit-action v1.0.0 invokes `kit prompt` but has no effort input.
+          cat > "$RUNNER_TEMP/kit-editor" <<'SH'
+          #!/bin/sh
+          set -eu
+          test "$1" = prompt
+          shift
+          exec "$RUNNER_TEMP/kit" prompt --reasoning-effort medium "$@"
+          SH
+          chmod +x "$RUNNER_TEMP/kit-editor"
       - name: Generate release notes with the built Kit CLI
         id: kit
         uses: speakeasy-api/kit-action@1299d686a346f535cb6167e3e416d5ab01ae4628 # v1.0.0
@@ -431,12 +442,14 @@ jobs:
           SPEAKEASY_INFERENCE_URL: ${{ vars.SPEAKEASY_INFERENCE_URL }}
           SPEAKEASY_PROJECT_ID: ${{ vars.SPEAKEASY_PROJECT_ID }}
         with:
-          kit-path: ${{ runner.temp }}/kit
+          kit-path: ${{ runner.temp }}/kit-editor
           provider: speakeasy
           model: ${{ env.RELEASE_NOTES_MODEL }}
+          mcp-servers: |
+            {"exa": {"url": "https://mcp.exa.ai/mcp?tools=web_search_exa"}}
           prompt: >-
-            use release-notes skill for ${{ needs.verify.outputs.previous_tag }}..${{ needs.verify.outputs.release_sha }};
-            respond only with release notes
+            Use the release-notes skill for ${{ needs.verify.outputs.previous_tag }}..${{ needs.verify.outputs.release_sha }};
+            read .agents/skills/release-notes/research.md and use only existing PR measurements. Never run benchmarks. Respond only with release notes.
       - name: Stage release notes
         shell: bash
         env:
@@ -552,6 +565,8 @@ jobs:
     environment: kit-release
     permissions:
       contents: read
+      issues: read
+      pull-requests: read
       id-token: write
     env:
       RELEASE_VERSION: ${{ needs.verify.outputs.version }}
@@ -592,13 +607,14 @@ jobs:
           SPEAKEASY_INFERENCE_URL: ${{ vars.SPEAKEASY_INFERENCE_URL }}
           SPEAKEASY_PROJECT_ID: ${{ vars.SPEAKEASY_PROJECT_ID }}
         with:
-          kit-path: ${{ runner.temp }}/kit
+          kit-path: ${{ runner.temp }}/kit-editor
           provider: speakeasy
           model: ${{ env.RELEASE_NOTES_MODEL }}
           mcp-servers: |
             {"slack": {"url": ${{ toJSON(env.SLACK_MCP_URL) }}, "auth": "github-oidc"}}
           prompt: |-
             Use the announce-kit-release skill to post release notes for ${{ env.PREVIOUS_TAG }}..${{ env.RELEASE_TAG }} to Slack channel ID ${{ env.SLACK_CHANNEL_ID }}, supplied by the SLACK_CHANNEL_ID environment variable. The checkout is the published release.
+            Read .agents/skills/release-notes/research.md. Use only existing PR measurements; never run benchmarks.
             Load the skill with the skill tool, discover the configured slack MCP tools with tool_search, and use only those MCP tools for Slack operations. Do not use shell, curl, or a direct Slack API client as a fallback. Use the supplied channel ID directly; do not search, list, or resolve channels by name.
             This is a noninteractive release smoke test: post directly, do not draft or request confirmation. The bot can post messages but has no channel-history access. Use the skill's restricted-bot verification: inspect the actual message returned by the successful send response, verify its channel matches ${{ env.SLACK_CHANNEL_ID }}, timestamp and formatting, then retrieve its permalink through MCP. Do not call history tools or message search.
             Do not expose credentials or read the MCP config. If any step fails, report the failing step and exact error without credentials, and do not return a success link. Only after successful posting and verification, respond with just the Slack message permalink on its own line.

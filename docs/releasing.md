@@ -48,7 +48,11 @@ default `GITHUB_TOKEN` cannot bypass the pull-request and status-check rules.
 The newly built Linux Kit CLI reviews every change since the previous release and
 writes the GitHub release notes before the workflow attaches the archives and
 checksums. Kit uses the `release-notes` skill with the `RELEASE_NOTES_MODEL` model
-through Speakeasy inference.
+through Speakeasy inference at medium reasoning effort. Both jobs read PRs
+for context and use only performance measurements reported there. The notes
+job can search public upstream announcements through keyless Exa MCP. If
+search is unavailable, it uses repository evidence. The Slack job reads the
+published notes and checks the PRs for engineering details.
 
 ## Container build cache
 
@@ -65,13 +69,14 @@ and authenticates to Speakeasy with the job's GitHub OIDC token:
 
 | Job | GitHub environment | Upstream Slack credential |
 | --- | --- | --- |
-| `release-notes` | `kit-release-notes` | None chosen; the job uses inference only. |
+| `release-notes` | `kit-release-notes` | None. Exa search does not use the Slack credential. |
 | `announce-release` | `kit-release` | The shared Slack bot credential. |
 
 Both jobs pin [Run Kit](https://github.com/speakeasy-api/kit-action) by commit,
 not the CLI. Each job downloads `kit-linux-x64` from the current workflow run,
 checks the executable’s version against the release candidate and passes its
-absolute path as `kit-path`. This skips release lookup and installation, even
+path through a `kit-path` wrapper that adds `--reasoning-effort medium` to
+`kit prompt`. This skips release lookup and installation, even
 when resuming a release. Update both action pins together when changing the
 wrapper; keep `kit-path` so the smoke test exercises the build being shipped.
 
