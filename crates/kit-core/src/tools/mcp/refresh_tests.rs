@@ -1149,6 +1149,15 @@ async fn auth_actions_replace_a_live_login_and_clear_it_across_restarts() {
     assert_eq!(elsewhere["status"], "pending");
     assert_eq!(elsewhere["owned_by_current_runtime"], false);
     assert!(elsewhere.get("url").is_none());
+    // Wait for the first flow to enter its callback loop. Otherwise replacement
+    // can invalidate the claim before the listener starts accepting requests.
+    let mut probe = callback(&pending);
+    probe.set_query(None);
+    let response = tokio::time::timeout(Duration::from_secs(10), reqwest::get(probe))
+        .await
+        .expect("first callback listener did not respond")
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
     let replacement = invoke_discovery(
         &second_auth,
         json!({"name":"alias","action":"reauthenticate"}),
