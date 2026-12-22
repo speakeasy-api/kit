@@ -946,8 +946,6 @@ async fn subscription_retries_project_real_success_and_exhaustion_without_payloa
             }
         });
         let mut session = session_with_retries(&endpoint, 3).await;
-        // Bound the outer session as well as the underlying adapter.
-        session.inner.budget = WAIT;
         let projection = Projection::default();
         let (send, receive) = std::sync::mpsc::channel();
         session.set_retry_observer(Some(Arc::new(move |event| {
@@ -1119,12 +1117,18 @@ fn http_answer(id: &str) -> String {
 }
 
 async fn http_session(endpoint: &str) -> ResponsesSession {
-    http_session_with_auth(endpoint, Authentication::bearer("loopback-only")).await
+    retry_session(
+        endpoint,
+        Authentication::bearer("loopback-only"),
+        OpenAIResponsesTransport::Http,
+    )
+    .await
 }
 
-async fn http_session_with_auth(
+async fn retry_session(
     endpoint: &str,
     authentication: Authentication,
+    transport: OpenAIResponsesTransport,
 ) -> ResponsesSession {
     let config = subscription_responses_config(
         endpoint,
@@ -1133,11 +1137,11 @@ async fn http_session_with_auth(
         subscription_resilience(),
         Some(ReasoningEffort::High),
     )
-    .with_transport(OpenAIResponsesTransport::Http);
+    .with_transport(transport);
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
     let adapter = OpenAIResponsesAdapter::with_client(
         config,
-        agentkit_http::Http::new(ChatGptRetryHintsClient(client)),
+        crate::request_budget::RequestBudget::default().inference_client(client),
     );
     ResponsesSession::start(adapter, SessionConfig::new("session"))
         .await
@@ -1164,7 +1168,12 @@ async fn subscription_failed_refresh_does_not_replay_a_historical_401() {
     let (endpoint, peer) = server(|listener| {
         http(&listener, "401 Unauthorized", "");
     });
-    let session = http_session_with_auth(&endpoint, Authentication::new(RefusedRefresh)).await;
+    let session = retry_session(
+        &endpoint,
+        Authentication::new(RefusedRefresh),
+        OpenAIResponsesTransport::Http,
+    )
+    .await;
     let error = tokio::time::timeout(WAIT, session.begin(request(false), None))
         .await
         .unwrap()
@@ -1202,13 +1211,19 @@ async fn subscription_retries_statuses_until_success() {
     .await
     .unwrap();
     peer.join().unwrap();
-    for status in [530, 404] {
-        assert!(
-            matches!(events.try_recv(), Ok(Retry::Scheduled(progress)) if progress.upstream.http_status == Some(status))
-        );
-    }
+    // Intermediate progress is rate limited; the terminal accounting is exact.
+    assert!(matches!(events.try_recv(), Ok(Retry::Scheduled(progress))
+        if progress.upstream.http_status == Some(530)));
+    let mut remaining: Vec<_> = events.try_iter().collect();
     assert!(
-        matches!(events.try_recv(), Ok(Retry::Succeeded { accounting, .. }) if accounting.attempts == 3)
+        matches!(remaining.pop(), Some(Retry::Succeeded { accounting, .. })
+        if accounting.attempts == 3)
+    );
+    assert!(
+        remaining
+            .iter()
+            .all(|event| matches!(event, Retry::Scheduled(progress)
+        if progress.upstream.http_status == Some(404)))
     );
 }
 
@@ -1242,6 +1257,39 @@ async fn subscription_does_not_replay_an_uncorrelated_reused_socket_failure() {
     let failure = error.provider_failure().unwrap();
     assert_eq!(failure.reason, Failure::ResponseFailed);
     assert_eq!(failure.accounting.attempts, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_rejected_upgrade_honors_retry_after_and_remains_cancellable() {
+    let (endpoint, peer) = server(|listener| {
+        let (headers, _) = http(&listener, "530 Origin Error\r\nRetry-After: 120", "");
+        assert!(headers.starts_with("GET "));
+    });
+    let mut session = retry_session(
+        &endpoint,
+        Authentication::bearer("loopback-only"),
+        OpenAIResponsesTransport::Auto,
+    )
+    .await;
+    let controller = agentkit_core::CancellationController::new();
+    let cancellation = controller.handle().checkpoint();
+    let (tx, events) = std::sync::mpsc::channel();
+    session.set_retry_observer(Some(Arc::new(move |event| {
+        if let Retry::Scheduled(progress) = event {
+            tx.send(progress).unwrap();
+            controller.interrupt();
+        }
+    })));
+    assert!(matches!(
+        tokio::time::timeout(WAIT, session.begin(request(false), Some(cancellation)))
+            .await
+            .unwrap(),
+        Err(LoopError::Cancelled)
+    ));
+    let progress = events.try_recv().unwrap();
+    assert_eq!(progress.upstream.http_status, Some(530));
+    assert_eq!(progress.next_delay, Duration::from_secs(120));
     peer.join().unwrap();
 }
 

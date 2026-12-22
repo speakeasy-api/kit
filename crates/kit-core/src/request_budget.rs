@@ -64,6 +64,18 @@ impl RequestBudget {
         BUDGET.get().copied().unwrap_or_default()
     }
 
+    pub(crate) fn inference_client(
+        self,
+        client: impl agentkit_http::HttpClient,
+    ) -> agentkit_http::Http {
+        let http = agentkit_http::Http::new(client);
+        if self.0.is_none() {
+            http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections)
+        } else {
+            http
+        }
+    }
+
     pub(crate) fn resilience(self) -> agentkit_http::ResilienceConfig {
         agentkit_http::ResilienceConfig {
             retry_budget: self.0.map(Duration::from_secs).unwrap_or(Duration::MAX),
@@ -90,12 +102,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_budget_changes_only_total_budget() {
+    fn finite_budget_preserves_attempt_limits_and_transient_status_policy() {
         let budget = RequestBudget::default();
         let default = budget.resilience();
         assert!(default.is_unbounded());
         for budget in [budget, RequestBudget::try_from(60).unwrap()] {
             let api = budget.resilience();
+            let client = budget.inference_client(reqwest::Client::new());
+            assert_eq!(client.retries_all_rejections(), api.is_unbounded());
             let subscription = budget.subscription_resilience();
             assert_eq!(api.retry_budget, subscription.retry_budget);
             assert_eq!(api.attempt_timeout, Some(Duration::from_secs(30)));

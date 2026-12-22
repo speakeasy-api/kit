@@ -57,7 +57,7 @@ impl Instances {
                         let session = Arc::new(crate::workload_auth::Session::new(workload)?);
                         (
                             config.endpoint,
-                            Authentication::new(WorkloadAuthentication(session)),
+                            Authentication::new(WorkloadAuthentication::new(session)),
                         )
                     }
                     ("openai-subscription", None, Some(command)) => {
@@ -103,32 +103,65 @@ impl Instances {
         self.0.get(provider.as_str())
     }
 }
-struct WorkloadAuthentication(Arc<crate::workload_auth::Session>);
+
+struct WorkloadAuthentication {
+    session: Arc<crate::workload_auth::Session>,
+    binding: Arc<str>,
+}
+
+impl WorkloadAuthentication {
+    fn new(session: Arc<crate::workload_auth::Session>) -> Self {
+        // Token rotation must not change the configured workload identity.
+        Self {
+            session,
+            binding: crate::session::new_id().into(),
+        }
+    }
+}
+
 #[async_trait]
 impl AuthenticationProvider for WorkloadAuthentication {
+    fn refresh_before_retry(&self) -> bool {
+        true
+    }
+
     async fn authenticate(
         &self,
         previous: Option<&AuthenticationAttempt>,
     ) -> Result<AuthenticationAttempt, HttpError> {
-        // Only the transport may renew a refused grant, after invalidating
-        // the acquisition used for that specific send.
-        if previous.is_some() {
+        // The transport invalidates a rejected grant before reauthentication.
+        // Never renew a token supplied outside this inference request.
+        if let Some(previous) = previous
+            && !REQUEST
+                .try_with(|state| {
+                    state
+                        .borrow()
+                        .acquisition
+                        .as_ref()
+                        .is_some_and(|(session, acquisition)| {
+                            Arc::ptr_eq(session, &self.session)
+                                && sent(previous, acquisition.token())
+                        })
+                })
+                .unwrap_or(false)
+        {
             return Err(HttpError::Other(
                 "workload inference authentication refused; request not replayed".into(),
             ));
         }
-        let token = self.0.acquisition().await.map_err(|error| {
+        let token = self.session.acquisition().await.map_err(|error| {
             let _ = REQUEST.try_with(|state| {
                 state.borrow_mut().failure = Some(LoopError::Provider(error.clone()))
             });
             HttpError::Other(error)
         })?;
         let _ = REQUEST.try_with(|state| {
-            state.borrow_mut().acquisition = Some((self.0.clone(), token.clone()));
+            state.borrow_mut().acquisition = Some((self.session.clone(), token.clone()));
         });
         Authentication::bearer(token.token())
             .authenticate(None)
             .await
+            .map(|attempt| attempt.with_binding(self.binding.clone()))
     }
 }
 
@@ -325,12 +358,7 @@ pub(super) fn workload_client(
     client: reqwest::Client,
     budget: crate::request_budget::RequestBudget,
 ) -> agentkit_http::Http {
-    // All workload providers use the Completions wire format.
-    super::status_retry::with_budget(
-        Transport { client, budget },
-        super::ProviderKind::Speakeasy,
-        budget,
-    )
+    budget.inference_client(Transport { client, budget })
 }
 
 /// Never surface remote refusal bodies or credential-bearing transport details.
@@ -342,29 +370,8 @@ struct Transport {
 impl agentkit_http::HttpClient for Transport {
     async fn execute(
         &self,
-        mut request: agentkit_http::HttpRequest,
+        request: agentkit_http::HttpRequest,
     ) -> Result<agentkit_http::HttpResponse, HttpError> {
-        // AgentKit caches the first attempt, even across stream reopens. On
-        // subsequent sends consult the session cache again, without acquiring
-        // an uncached grant twice on the first send.
-        let retry = REQUEST
-            .try_with(|state| {
-                let mut state = state.borrow_mut();
-                if !state.sent {
-                    state.sent = true;
-                    return None;
-                }
-                state
-                    .acquisition
-                    .as_ref()
-                    .map(|(session, _)| session.clone())
-            })
-            .ok()
-            .flatten();
-        if let Some(session) = retry {
-            let attempt = WorkloadAuthentication(session).authenticate(None).await?;
-            request.headers.extend(attempt.headers().clone());
-        }
         let response = agentkit_http::HttpClient::execute(&self.client, request)
             .await
             .map_err(|error| {
@@ -399,7 +406,7 @@ impl agentkit_http::HttpClient for Transport {
             }
         }
         if self.budget.resilience().is_unbounded() {
-            // The outer status policy or Completions will drop this body.
+            // Completions classifies context errors and retries other rejections.
             return Ok(response);
         }
         if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
@@ -443,8 +450,9 @@ fn invalid_bearer_token(header: &str) -> bool {
         if bearer
             && let Some((name, value)) = param.split_once('=')
             && name.trim_end().eq_ignore_ascii_case("error")
+            && matches!(value.trim(), "invalid_token" | "\"invalid_token\"")
         {
-            return matches!(value.trim(), "invalid_token" | "\"invalid_token\"");
+            return true;
         }
     }
     false
@@ -554,27 +562,10 @@ pub(super) struct RequestState {
         Arc<crate::workload_auth::Session>,
         crate::workload_auth::Acquisition,
     )>,
-    sent: bool,
     failure: Option<LoopError>,
 }
 tokio::task_local! {
     static REQUEST: std::cell::RefCell<RequestState>;
-}
-
-pub(super) fn record_context_overflow() {
-    let _ = REQUEST.try_with(|state| {
-        state.borrow_mut().failure = Some(LoopError::ProviderFailure(Box::new(ProviderFailure {
-            route: Default::default(),
-            reason: ProviderFailureReason::InvalidRequest,
-            last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
-            upstream: ProviderClassification {
-                code: UpstreamErrorKind::ContextLengthExceeded,
-                http_status: Some(400),
-                ..Default::default()
-            },
-            accounting: Default::default(),
-        })));
-    });
 }
 
 impl RequestState {
@@ -584,7 +575,6 @@ impl RequestState {
     ) -> Result<T, agentkit_loop::LoopError> {
         let state = Self {
             acquisition: self.acquisition.clone(),
-            sent: self.sent,
             failure: None,
         };
         REQUEST
@@ -630,7 +620,7 @@ pub(crate) mod test_support {
         client: reqwest::Client,
     ) -> Result<agentkit_http::Authentication, String> {
         Ok(agentkit_http::Authentication::new(
-            super::WorkloadAuthentication(std::sync::Arc::new(
+            super::WorkloadAuthentication::new(std::sync::Arc::new(
                 crate::workload_auth::test_support::session(config, client)?,
             )),
         ))

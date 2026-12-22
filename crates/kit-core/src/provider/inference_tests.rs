@@ -71,6 +71,7 @@ impl Request {
 
 struct Server {
     origin: String,
+    client_timeout: Duration,
     replies: mpsc::UnboundedSender<(Duration, Reply)>,
     requests: mpsc::UnboundedReceiver<Request>,
     task: JoinHandle<()>,
@@ -161,6 +162,7 @@ impl Server {
         });
         Self {
             origin,
+            client_timeout: Duration::from_secs(5),
             replies,
             requests,
             task,
@@ -185,7 +187,7 @@ impl Server {
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
             .no_proxy()
-            .timeout(Duration::from_secs(5))
+            .timeout(self.client_timeout)
             .build()
             .unwrap()
     }
@@ -369,7 +371,7 @@ async fn api_key_stream_reopen_retries_rejections_with_same_body() {
         .with_streaming(true);
     let adapter = CompletionsAdapter::with_client(
         OpenRouterProvider::from(config),
-        inference_client(server.client(), ProviderKind::OpenRouter),
+        RequestBudget::default().inference_client(server.client()),
     )
     .with_resilience(RequestBudget::default().resilience());
     let inner = adapter
@@ -397,37 +399,6 @@ async fn api_key_stream_reopen_retries_rejections_with_same_body() {
     let requests = server.drain();
     assert_eq!(requests.len(), 4);
     assert!(requests.iter().all(|r| r.body == requests[0].body));
-}
-
-#[tokio::test]
-async fn status_retries_leave_structured_context_rejections_to_the_adapter() {
-    for (provider, body) in [
-        (
-            ProviderKind::Anthropic,
-            serde_json::json!({"type":"error", "error":{"type":"invalid_request_error", "message":"prompt is too long: 123"}}),
-        ),
-        (
-            ProviderKind::Gemini,
-            serde_json::json!({"error":{"status":"INVALID_ARGUMENT", "message":"Request payload size exceeds the limit"}}),
-        ),
-    ] {
-        let server = Server::start().await;
-        server.enqueue(Reply::status(400));
-        server.enqueue(Reply {
-            status: 400,
-            ..Reply::json(body.clone())
-        });
-        let client = inference_client(server.client(), provider);
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            client.post(&server.origin).body("test").send(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        assert_eq!(response.status().as_u16(), 400);
-        assert_eq!(response.json::<serde_json::Value>().await.unwrap(), body);
-    }
 }
 
 #[tokio::test]
@@ -1018,6 +989,50 @@ async fn federation_policy_denials_retry_without_evicting_the_shared_grant() {
 }
 
 #[tokio::test]
+async fn federation_renewal_does_not_shorten_the_next_send_timeout() {
+    let mut server = Server::start().await;
+    server.client_timeout = Duration::from_secs(60);
+    let (_dir, path) = source();
+    let adapter = server.adapter(
+        path,
+        "https://inference.example/resource",
+        ProviderKind::Speakeasy,
+        true,
+    );
+    server.exchange("refused-secret", 3600);
+    server.enqueue(Reply::status(401));
+    server.discovery();
+    // Each response fits its own deadline (15s renewal, 30s send), but the
+    // two together exceed the send timeout. Advance only after TLS setup.
+    let renewal = Duration::from_secs(10);
+    let send = Duration::from_secs(25);
+    server
+        .replies
+        .send((renewal, Reply::token("fresh-secret", 3600)))
+        .unwrap();
+    server.replies.send((send, completion(true))).unwrap();
+    let advance = async {
+        for _ in 0..4 {
+            server.requests.recv().await.unwrap();
+        }
+        for (path, delay) in [("/token", renewal), ("/chat/completions", send)] {
+            let request = server.requests.recv().await.unwrap();
+            assert_eq!(request.path, path);
+            tokio::time::pause();
+            tokio::time::advance(delay).await;
+            tokio::time::resume();
+        }
+    };
+    let (result, ()) = tokio::time::timeout(Duration::from_secs(45), async {
+        tokio::join!(run_turn(&adapter), advance)
+    })
+    .await
+    .unwrap();
+    result.unwrap();
+    assert!(server.drain().is_empty());
+}
+
+#[tokio::test]
 async fn federation_refusal_renews_the_grant_before_replaying_in_the_same_turn() {
     for (status, streaming) in [(401, false), (403, false), (401, true)] {
         let mut server = Server::start().await;
@@ -1042,8 +1057,10 @@ async fn federation_refusal_renews_the_grant_before_replaying_in_the_same_turn()
             });
         }
         server.enqueue(Reply {
-            challenge: (status == 403)
-                .then_some(r#"Bearer realm="inference", error="invalid_token""#),
+            challenge: (status == 403).then_some(concat!(
+                r#"Bearer realm="gateway", error="insufficient_scope", "#,
+                r#"Bearer realm="inference", error="invalid_token""#,
+            )),
             ..Reply::status(status)
         });
         server.exchange("renewed-secret", 3600);
@@ -1189,8 +1206,9 @@ async fn completions_context_overflow_is_not_replayed() {
                 .with_base_url(format!("{}/chat/completions", server.origin));
             let inner = CompletionsAdapter::with_client(
                 OpenRouterProvider::from(config),
-                inference_client(server.client(), ProviderKind::OpenRouter),
+                RequestBudget::default().inference_client(server.client()),
             )
+            .with_resilience(RequestBudget::default().resilience())
             .start_session(SessionConfig::new("federation-contract"))
             .await
             .unwrap();
@@ -1211,11 +1229,7 @@ async fn completions_context_overflow_is_not_replayed() {
             .await
             .unwrap()
             .unwrap_err();
-        if workload {
-            assert!(error.is_context_length_exceeded());
-        } else {
-            assert!(error.to_string().contains("compact the session"));
-        }
+        assert!(error.is_context_length_exceeded());
         assert!(!format!("{error:?}").contains("private-input"));
         assert_eq!(
             server
@@ -1226,44 +1240,4 @@ async fn completions_context_overflow_is_not_replayed() {
             1
         );
     }
-}
-
-#[tokio::test]
-async fn gemini_retry_info_controls_native_retry_and_cancellation() {
-    let server = Server::start().await;
-    let cfg = GeminiConfig::new("test-key", "gemini-2.5-pro")
-        .unwrap()
-        .with_base_url(server.origin.clone());
-    let mut session =
-        GeminiAdapter::with_client(cfg, inference_client(server.client(), ProviderKind::Gemini))
-            .with_resilience(crate::provider::status_retry::adapter_resilience())
-            .start_session(SessionConfig::new("federation-contract"))
-            .await
-            .unwrap();
-    let controller = agentkit_core::CancellationController::new();
-    let cancellation = controller.handle().checkpoint();
-    let (tx, events) = std::sync::mpsc::channel();
-    session.set_retry_observer(Some(Arc::new(move |event| {
-        tx.send(event).unwrap();
-        if matches!(event, agentkit_loop::ProviderRetryEvent::Scheduled(_)) {
-            controller.interrupt();
-        }
-    })));
-    server.enqueue(Reply { status:429, ..Reply::json(serde_json::json!({"error":{"status":"RESOURCE_EXHAUSTED","details":[
-        {"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaValue":"0"}]},
-        {"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"120s"}
-    ]}})) });
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        session.begin_turn(request(), Some(cancellation)),
-    )
-    .await
-    .unwrap();
-    assert!(matches!(result, Err(LoopError::Cancelled)));
-    let agentkit_loop::ProviderRetryEvent::Scheduled(progress) = events.try_recv().unwrap() else {
-        panic!("missing retry")
-    };
-    assert_eq!(progress.next_delay, Duration::from_secs(120));
-    assert_eq!(progress.accounting.attempts, 1);
-    assert_eq!(progress.upstream.http_status, Some(429));
 }

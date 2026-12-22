@@ -19,8 +19,8 @@ use agentkit_provider_gemini::{
     ThinkingLevel as GeminiThinkingLevel,
 };
 use agentkit_provider_openrouter::{
-    OpenRouterConfig, OpenRouterProvider, OpenRouterRequestConfig, OpenRouterSession,
-    OpenRouterTurn, ReasoningEffort as OpenRouterReasoningEffort,
+    OpenRouterAdapter, OpenRouterConfig, OpenRouterProvider, OpenRouterRequestConfig,
+    OpenRouterSession, OpenRouterTurn, ReasoningEffort as OpenRouterReasoningEffort,
 };
 use async_trait::async_trait;
 use clap::ValueEnum;
@@ -28,11 +28,11 @@ use futures_util::StreamExt as _;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::status_retry::inference_client;
 use super::{
     OpenAiSubscriptionAdapter, OpenAiSubscriptionSession, OpenAiSubscriptionTurn, OpenRouterApiKey,
     SubscriptionConfig, chatgpt::SubscriptionModelCatalogCache, speakeasy_auth,
 };
+use crate::request_budget::RequestBudget;
 
 const MAX_MODELS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 10_000;
@@ -1348,7 +1348,7 @@ pub struct GeminiKitAdapter {
 
 #[derive(Clone)]
 pub struct OpenRouterKitAdapter {
-    inner: CompletionsAdapter<OpenRouterProvider>,
+    inner: OpenRouterAdapter,
     client: reqwest::Client,
     models_url: Option<String>,
     model: String,
@@ -1428,6 +1428,21 @@ impl CompletionsProvider for SpeakeasyProvider {
             Some(chat_id) => builder.header("Gram-Chat-ID", chat_id),
             None => builder,
         }
+    }
+
+    fn preprocess_response(
+        &self,
+        status: agentkit_http::StatusCode,
+        body: &str,
+    ) -> Result<(), LoopError> {
+        // Forward typed context errors, never gateway diagnostics containing user data.
+        if status == agentkit_http::StatusCode::BAD_REQUEST
+            && let Err(error) = self.openrouter.preprocess_response(status, body)
+            && error.is_context_length_exceeded()
+        {
+            return Err(error);
+        }
+        Ok(())
     }
 
     fn streaming(&self) -> bool {
@@ -1569,14 +1584,13 @@ impl KitAdapter {
                 )?;
                 apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let models_url = models_url(&config.base_url);
-                let http = inference_client(
+                let http = RequestBudget::current().inference_client(
                     reqwest::Client::builder()
                         .build()
                         .map_err(|error| error.to_string())?,
-                    ProviderKind::OpenRouter,
                 );
-                let inner = CompletionsAdapter::with_client(OpenRouterProvider::from(config), http)
-                    .with_resilience(super::status_retry::adapter_resilience());
+                let inner = OpenRouterAdapter::with_client(config, http)
+                    .with_resilience(RequestBudget::current().resilience());
                 let client = shared_openrouter_catalog_client()?;
                 Ok(Self::OpenRouter(OpenRouterKitAdapter {
                     inner,
@@ -1631,7 +1645,7 @@ impl KitAdapter {
                 let client = shared_speakeasy_completions_client()?;
                 Ok(Self::Speakeasy(Box::new(SpeakeasyKitAdapter {
                     provider,
-                    client: inference_client(client, ProviderKind::Speakeasy),
+                    client: RequestBudget::current().inference_client(client),
                 })))
             }
         }
@@ -1826,9 +1840,9 @@ impl KitAdapter {
                     .map_err(|error| LoopError::InvalidState(error.to_string()))?;
                 let inner = AnthropicAdapter::with_client(
                     provider_config,
-                    inference_client(client, ProviderKind::Anthropic),
+                    RequestBudget::current().inference_client(client),
                 )
-                .with_resilience(super::status_retry::adapter_resilience());
+                .with_resilience(RequestBudget::current().resilience());
                 inner
                     .start_session(config)
                     .await
@@ -1876,9 +1890,9 @@ impl KitAdapter {
                 let client = shared_gemini_transport_client().map_err(LoopError::InvalidState)?;
                 let inner = GeminiAdapter::with_client(
                     provider_config,
-                    inference_client(client, ProviderKind::Gemini),
+                    RequestBudget::current().inference_client(client),
                 )
-                .with_resilience(super::status_retry::adapter_resilience());
+                .with_resilience(RequestBudget::current().resilience());
                 inner
                     .start_session(config)
                     .await
@@ -1890,7 +1904,7 @@ impl KitAdapter {
                     provider.chat_id = Some(gram_chat_id(&config.session_id.to_string()));
                 }
                 let inner = CompletionsAdapter::with_client(provider, adapter.client.clone())
-                    .with_resilience(super::status_retry::adapter_resilience());
+                    .with_resilience(RequestBudget::current().resilience());
                 inner.start_session(config).await.map(|inner| {
                     KitSession::Speakeasy(SpeakeasyKitSession {
                         inner,

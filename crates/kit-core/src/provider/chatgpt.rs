@@ -9,7 +9,7 @@ use std::{
 use agentkit_core::{DataRef, ItemKind, MetadataMap, Modality, Part, ToolOutput};
 use agentkit_http::{
     Authentication, AuthenticationAttempt, AuthenticationProvider, HeaderMap, HeaderValue,
-    HttpClient, HttpError, HttpRequest, HttpResponse, ResilienceConfig,
+    HttpError, ResilienceConfig,
 };
 use agentkit_loop::{
     LoopError, ModelAdapter, ModelSession, ModelTurn, ModelTurnEvent, SessionConfig, TurnRequest,
@@ -56,7 +56,6 @@ pub(crate) const IMAGE_DECODE_ERROR: &str = "Responses image could not be decode
 const MAX_TOOL_RESULT_DEPTH: usize = 8;
 const JPEG_DATA_URL_PREFIX: &str = "data:image/jpeg;base64,";
 const MAX_NORMALIZED_IMAGE_BYTES: usize = ((MAX_FIELD_BYTES - JPEG_DATA_URL_PREFIX.len()) / 4) * 3;
-const MAX_SERVER_DELAY: Duration = Duration::from_secs(10 * 60);
 const MAX_SUBSCRIPTION_AUTH_TIMEOUT: Duration = Duration::from_secs(30);
 const MODEL_CATALOG_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const MODEL_CATALOG_BACKGROUND_TIMEOUT: Duration = Duration::from_secs(30);
@@ -498,7 +497,8 @@ impl OpenAiSubscriptionAdapter {
             client: client.clone(),
             endpoint: MODELS_ENDPOINT.to_owned(),
         };
-        let responses_client = agentkit_http::Http::new(ChatGptRetryHintsClient(client));
+        let responses_client =
+            crate::request_budget::RequestBudget::current().inference_client(client);
         Ok(Self {
             route: Route::Native,
             config,
@@ -1722,107 +1722,6 @@ impl ModelTurn for OpenAiSubscriptionTurn {
 }
 
 #[derive(Clone)]
-struct ChatGptRetryHintsClient(reqwest::Client);
-
-#[async_trait]
-impl HttpClient for ChatGptRetryHintsClient {
-    async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        let response = normalize_server_delay(HttpClient::execute(&self.0, request).await?)?;
-        let _ = recovery::RETRY_HINT.try_with(|hint| {
-            hint.set(agentkit_http::retry_hint(response.headers()));
-        });
-        Ok(response)
-    }
-}
-
-fn normalize_server_delay(response: HttpResponse) -> Result<HttpResponse, HttpError> {
-    let generic = agentkit_http::retry_hint(response.headers());
-    let chatgpt = (response.status() == agentkit_http::StatusCode::TOO_MANY_REQUESTS)
-        .then(|| {
-            response
-                .headers()
-                .iter()
-                .filter(|(name, _)| name.as_str().starts_with("x-ratelimit-reset"))
-                .filter_map(|(_, value)| parse_chatgpt_reset(value.to_str().ok()?))
-                .max()
-        })
-        .flatten();
-    if chatgpt.is_some() || generic.is_some_and(|delay| delay > MAX_SERVER_DELAY) {
-        let delay = chatgpt
-            .or(generic)
-            .unwrap_or_default()
-            .min(MAX_SERVER_DELAY);
-        let status = response.status();
-        let final_url = response.url().to_owned();
-        let mut headers = response.headers().clone();
-        let reset_headers = headers
-            .keys()
-            .filter(|name| name.as_str().starts_with("x-ratelimit-reset"))
-            .cloned()
-            .collect::<Vec<_>>();
-        for name in reset_headers {
-            headers.remove(name);
-        }
-        for name in ["retry-after", "ratelimit-reset", "x-rate-limit-reset"] {
-            headers.remove(name);
-        }
-        let value = HeaderValue::from_str(&delay.as_secs_f64().to_string())
-            .map_err(|_| HttpError::InvalidHeader("retry-after".into()))?;
-        headers.insert("retry-after", value);
-        return Ok(HttpResponse::new(
-            status,
-            headers,
-            final_url,
-            response.bytes_stream(),
-        ));
-    }
-    Ok(response)
-}
-
-fn parse_chatgpt_reset(value: &str) -> Option<Duration> {
-    let value = value.trim();
-    if let Ok(number) = value.parse::<f64>() {
-        if !number.is_finite() || number < 0.0 {
-            return None;
-        }
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .ok()?
-            .as_secs_f64();
-        let seconds = if number >= 1e12 {
-            number / 1000.0 - now
-        } else if number >= 1e9 {
-            number - now
-        } else {
-            number
-        };
-        return Duration::try_from_secs_f64(seconds.max(0.0)).ok();
-    }
-    let mut total = Duration::ZERO;
-    let mut rest = value;
-    while !rest.is_empty() {
-        let number_len = rest
-            .find(|character: char| !character.is_ascii_digit() && character != '.')
-            .filter(|length| *length > 0)?;
-        let number = rest[..number_len].parse::<f64>().ok()?;
-        rest = &rest[number_len..];
-        let unit_len = rest
-            .find(|character: char| character.is_ascii_digit() || character == '.')
-            .unwrap_or(rest.len());
-        let seconds = match &rest[..unit_len] {
-            "h" => 3600.0,
-            "m" => 60.0,
-            "s" => 1.0,
-            "ms" => 0.001,
-            _ => return None,
-        };
-        total = total.saturating_add(Duration::try_from_secs_f64(number * seconds).ok()?);
-        rest = &rest[unit_len..];
-    }
-    (!value.is_empty()).then_some(total)
-}
-
-#[derive(Clone)]
 struct OpenAiAuthenticationProvider {
     credential_storage: crate::credentials::CredentialStorage,
     binding: auth::CredentialBinding,
@@ -2891,47 +2790,6 @@ mod tests {
     }
 
     #[test]
-    fn subscription_caps_server_retry_hints_at_ten_minutes() {
-        let mut headers = HeaderMap::new();
-        headers.insert("retry-after", HeaderValue::from_static("3600"));
-        let response = HttpResponse::new(
-            agentkit_http::StatusCode::TOO_MANY_REQUESTS,
-            headers,
-            "https://chatgpt.com".into(),
-            Box::pin(futures_util::stream::empty()),
-        );
-        let response = normalize_server_delay(response).unwrap();
-        assert_eq!(
-            agentkit_http::retry_hint(response.headers()),
-            Some(Duration::from_secs(10 * 60))
-        );
-    }
-
-    #[test]
-    fn subscription_normalizes_chatgpt_rate_limit_resets() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-ratelimit-reset-requests",
-            HeaderValue::from_static("1.5"),
-        );
-        headers.insert(
-            "x-ratelimit-reset-tokens",
-            HeaderValue::from_static("6m30s"),
-        );
-        let response = HttpResponse::new(
-            agentkit_http::StatusCode::TOO_MANY_REQUESTS,
-            headers,
-            "https://chatgpt.com".into(),
-            Box::pin(futures_util::stream::empty()),
-        );
-        let response = normalize_server_delay(response).unwrap();
-        assert_eq!(
-            agentkit_http::retry_hint(response.headers()),
-            Some(Duration::from_secs(6 * 60 + 30))
-        );
-    }
-
-    #[test]
     fn subscription_uses_unbounded_inference_policy() {
         let config = subscription_resilience();
         assert_eq!(config.max_retries, usize::MAX);
@@ -2943,7 +2801,6 @@ mod tests {
         );
         assert_eq!(config.initial_backoff, Duration::from_secs(1));
         assert_eq!(config.max_backoff, Duration::from_secs(60));
-        assert_eq!(MAX_SERVER_DELAY, Duration::from_secs(10 * 60));
         assert_eq!(MODEL_CATALOG_AUTH_TIMEOUT, Duration::from_secs(5));
     }
 
