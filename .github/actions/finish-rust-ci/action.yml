@@ -1,0 +1,46 @@
+name: Finalize Rust CI Sticky Disk
+description: Sweeps the persistent Cargo target and cache directories (protecting artifacts used by this job) and then records updated content-addressed source mtimes before the sticky disk commits.
+
+inputs:
+  nextest-args:
+    description: Optional cargo nextest arguments (e.g. "-p kit-core") used to record active test binary paths for sweep protection.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Sweep sticky disk and save source mtimes
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+      shell: bash
+      env:
+        NEXTEST_ARGS: ${{ inputs.nextest-args }}
+      run: |
+        set -euo pipefail
+        protect_file=""
+        cleanup() {
+          [ -n "$protect_file" ] && rm -f "$protect_file"
+        }
+        trap cleanup EXIT
+
+        sweep_args=(--cargo-home "$CARGO_HOME")
+        if [ -n "$NEXTEST_ARGS" ]; then
+          protect_file="$(mktemp /tmp/kit-protect-paths.XXXXXX)"
+          # shellcheck disable=SC2086
+          scripts/isolated-home.sh cargo nextest list --locked --list-type binaries-only --message-format json $NEXTEST_ARGS \
+            | python3 -c '
+        import json, sys
+        data = json.load(sys.stdin)
+        for info in data.get("rust-binaries", {}).values():
+            path = info.get("binary-path")
+            if path:
+                print(path)
+        ' > "$protect_file"
+          sweep_args+=(--protect-paths-file "$protect_file")
+        fi
+
+        # Sweep first to reclaim disk space before writing the updated mtime manifest.
+        python3 scripts/sweep-cargo-target.py "${sweep_args[@]}" "$CARGO_TARGET_DIR"
+        python3 scripts/sync-ci-mtimes.py save \
+          --target-dir "$CARGO_TARGET_DIR" \
+          "$CI_CACHE_DIR/src-mtimes.json"
