@@ -65,6 +65,7 @@ impl Fixture {
             .env_clear()
             .env("HOME", self.home.path())
             .env("PATH", "/usr/bin:/bin")
+            .env("TOKIO_WORKER_THREADS", "2")
             .env("OPENROUTER_API_KEY", "unused-local-test-key")
             // Any accidental inference call must fail locally, not reach a paid service.
             .env("OPENROUTER_BASE_URL", &self.provider_url)
@@ -801,6 +802,10 @@ async fn exited_sessions_release_capacity_and_preserve_history_without_restart()
                 let mut client = SdkClient::connect(&url).await;
                 let created = client.request(2, "session/new", json!({"cwd": root})).await;
                 assert!(created.get("error").is_none(), "session {index}: {created}");
+                assert!(
+                    created["result"]["sessionId"].as_str().is_some(),
+                    "session {index}: missing sessionId in {created}"
+                );
                 client.detach().await;
             });
         }
