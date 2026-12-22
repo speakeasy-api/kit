@@ -3478,6 +3478,10 @@ impl McpRuntime {
             ));
         }
         let reset = if action == AuthAction::Authenticate {
+            // Discovery skips uninitialized servers. Let any in-flight restore
+            // publish its attempted generation before comparing it to the store.
+            // Release the guard before reload, which can reacquire it.
+            drop(self.inner.initialization.lock().await);
             login::Reload::Discover
         } else {
             login::Reload::Reset(name.to_owned(), action)

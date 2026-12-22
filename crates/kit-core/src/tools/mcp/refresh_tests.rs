@@ -157,7 +157,7 @@ impl Peer {
             .unwrap();
     }
 
-    async fn block_next(&self) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
+    pub(super) async fn block_next(&self) -> (oneshot::Sender<()>, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         let (closed_tx, closed_rx) = oneshot::channel();
         self.state.lock().await.gates.push_back((rx, closed_tx));
@@ -169,6 +169,14 @@ impl Peer {
             .await
             .unwrap()
             .unwrap();
+    }
+}
+
+async fn wait_for_response_gate(state: &Mutex<PeerState>) {
+    let gate = state.lock().await.gates.pop_front();
+    if let Some((release, started)) = gate {
+        let _ = started.send(());
+        let _ = release.await;
     }
 }
 
@@ -232,11 +240,7 @@ async fn serve(
             "code_challenge_methods_supported":["S256"]
         })),
         "/token" => {
-            let gate = state.lock().await.gates.pop_front();
-            if let Some((release, started)) = gate {
-                let _ = started.send(());
-                let _ = release.await;
-            }
+            wait_for_response_gate(&state).await;
             if std::mem::take(&mut state.lock().await.reject_first_token) {
                 return response(
                     &mut stream,
@@ -257,6 +261,7 @@ async fn serve(
                 .to_ascii_lowercase()
                 .contains("authorization: bearer test-login") =>
         {
+            wait_for_response_gate(&state).await;
             let challenge = format!(
                 "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer resource_metadata=\"{origin}/resource-metadata\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
             );
