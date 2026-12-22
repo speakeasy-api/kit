@@ -9,6 +9,8 @@ publish.workspace = true
 doctest = false
 
 [dependencies]
+kit-fs.workspace = true
+kit-plugins.workspace = true
 a2a-protocol-client.workspace = true
 a2a-protocol-server.workspace = true
 a2a-protocol-types.workspace = true
@@ -61,7 +63,6 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
-tar.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -74,7 +75,6 @@ tracing-subscriber.workspace = true
 url.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
-zip.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true

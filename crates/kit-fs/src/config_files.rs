@@ -102,7 +102,8 @@ fn is_directory(
 }
 
 /// Resolve links before replacing a config, allowing a new file or dangling target.
-pub(crate) fn resolve_for_write(path: &Path) -> io::Result<std::path::PathBuf> {
+#[doc(hidden)]
+pub fn resolve_for_write(path: &Path) -> io::Result<std::path::PathBuf> {
     resolve_in(crate::resilient_fs::global(), path, &mut 0, true)
 }
 
@@ -117,7 +118,7 @@ pub(crate) fn resolve_for_write(path: &Path) -> io::Result<std::path::PathBuf> {
 )]
 mod tests {
     use super::resolve_for_write;
-    use std::{fs, io::ErrorKind};
+    use std::io::ErrorKind;
 
     #[test]
     fn write_resolution_rejects_missing_directory_before_parent() {
@@ -130,37 +131,5 @@ mod tests {
         );
         assert!(!dir.path().join("missing").exists());
         assert!(!dir.path().join("config.toml").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn set_through_missing_directory_before_parent_does_not_write_destination() {
-        use std::{os::unix::fs::symlink, path::Path};
-
-        for existing in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let destination = dir.path().join("config.toml");
-            let original = "model = 'old'\n";
-            if existing {
-                fs::write(&destination, original).unwrap();
-            }
-            let link = dir.path().join("link.toml");
-            let target = Path::new("missing/../config.toml");
-            symlink(target, &link).unwrap();
-
-            assert_eq!(
-                crate::config_editor::set(&link, "model", "new")
-                    .unwrap_err()
-                    .kind(),
-                ErrorKind::NotFound
-            );
-            if existing {
-                assert_eq!(fs::read_to_string(&destination).unwrap(), original);
-            } else {
-                assert!(!destination.exists());
-            }
-            assert!(!dir.path().join("missing").exists());
-            assert_eq!(fs::read_link(&link).unwrap(), target);
-        }
     }
 }

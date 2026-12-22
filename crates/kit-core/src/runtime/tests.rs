@@ -1803,7 +1803,7 @@ async fn initially_empty_live_plugin_skill_tool_becomes_actionable_and_tracks_ch
     let generation = published.package_roots[0]
         .parent()
         .expect("snapshot package has a generation root");
-    crate::plugins::make_tree_writable_for_test(generation);
+    make_tree_writable_for_test(generation);
     std::fs::write(
         published.skill_directories[0].join("SKILL.md"),
         "poisoned cache body",
@@ -3174,4 +3174,37 @@ fn system_prompt_is_independent_of_delegation() {
     assert!(!prompt.contains("# Additional guidance"));
     assert!(!prompt.contains("compose"));
     assert!(!prompt.contains("delegat"));
+}
+
+fn make_tree_writable_for_test(root: &std::path::Path) {
+    let mut paths = vec![root.to_path_buf()];
+    let mut index = 0;
+    while index < paths.len() {
+        let path = paths[index].clone();
+        index += 1;
+        let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if metadata.file_type().is_symlink() {
+            continue;
+        }
+        let mut permissions = metadata.permissions();
+        if permissions.readonly() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                permissions.set_mode(permissions.mode() | 0o200);
+            }
+            #[cfg(not(unix))]
+            {
+                permissions.set_readonly(false);
+            }
+            let _ = std::fs::set_permissions(&path, permissions);
+        }
+        if metadata.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&path)
+        {
+            paths.extend(entries.flatten().map(|entry| entry.path()));
+        }
+    }
 }

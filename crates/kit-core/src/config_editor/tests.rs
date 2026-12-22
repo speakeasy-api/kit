@@ -486,3 +486,33 @@ fn keyed_dotted_tables_return_the_complete_selected_subtree() {
         assert_keyed_round_trip(&path, key, &expected);
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn set_through_missing_directory_before_parent_does_not_write_destination() {
+    use std::{io::ErrorKind, os::unix::fs::symlink, path::Path};
+
+    for existing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let destination = dir.path().join("config.toml");
+        let original = "model = 'old'\n";
+        if existing {
+            fs::write(&destination, original).unwrap();
+        }
+        let link = dir.path().join("link.toml");
+        let target = Path::new("missing/../config.toml");
+        symlink(target, &link).unwrap();
+
+        assert_eq!(
+            super::set(&link, "model", "new").unwrap_err().kind(),
+            ErrorKind::NotFound
+        );
+        if existing {
+            assert_eq!(fs::read_to_string(&destination).unwrap(), original);
+        } else {
+            assert!(!destination.exists());
+        }
+        assert!(!dir.path().join("missing").exists());
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+    }
+}

@@ -2389,3 +2389,86 @@ for line in sys.stdin:
     assert!(removed.records.is_empty());
     assert!(removed.tools.is_empty());
 }
+
+#[tokio::test]
+async fn live_runtime_stages_add_remove_and_retains_last_valid_generation() {
+    use std::fs;
+    const MANIFEST: &str = r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"test-plugin"}"#;
+    let directory = tempfile::tempdir().unwrap();
+    let config = directory.path().join("config.toml");
+    let package = directory.path().join("plugin");
+    let skill = package.join("skills/live-skill");
+    fs::create_dir_all(&skill).unwrap();
+    fs::write(package.join("plugin.json"), MANIFEST).unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: live-skill\ndescription: Live skill.\n---\nbody\n",
+    )
+    .unwrap();
+    fs::write(&config, "").unwrap();
+    let runtime = crate::plugins::PluginRuntime::load(
+        config.clone(),
+        directory.path().to_path_buf(),
+        directory.path().join("cache"),
+        directory.path().join("data"),
+    )
+    .await
+    .unwrap();
+    let mcp = crate::tools::mcp::connect_dynamic(
+        None::<&std::path::Path>,
+        runtime.clone(),
+        false,
+        crate::tools::mcp::CredentialStorage::Memory,
+    )
+    .await
+    .unwrap();
+    assert!(runtime.snapshot().package_roots.is_empty());
+
+    fs::write(
+        &config,
+        format!(
+            "[plugins.live]\nsource = 'path'\npath = '{}'\n",
+            package.display()
+        ),
+    )
+    .unwrap();
+    mcp.refresh().await.unwrap();
+    assert_eq!(runtime.snapshot().package_roots.len(), 1);
+    assert_eq!(runtime.snapshot().skill_directories.len(), 1);
+    let first_skill = runtime.snapshot().skill_directories[0].join("SKILL.md");
+    assert!(fs::read_to_string(&first_skill).unwrap().contains("body"));
+
+    fs::write(package.join("plugin.json"), "{").unwrap();
+    fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: live-skill\ndescription: Changed skill.\n---\nchanged body\n",
+    )
+    .unwrap();
+    mcp.refresh().await.unwrap();
+    let cached_skill =
+        fs::read_to_string(runtime.snapshot().skill_directories[0].join("SKILL.md")).unwrap();
+    assert!(cached_skill.contains("body"));
+    assert!(!cached_skill.contains("changed body"));
+
+    fs::write(package.join("plugin.json"), MANIFEST).unwrap();
+    mcp.refresh().await.unwrap();
+    assert_ne!(
+        runtime.snapshot().skill_directories[0].join("SKILL.md"),
+        first_skill
+    );
+    assert!(
+        fs::read_to_string(runtime.snapshot().skill_directories[0].join("SKILL.md"))
+            .unwrap()
+            .contains("changed body")
+    );
+
+    fs::write(&config, "[plugins.live\n").unwrap();
+    let error = mcp.refresh().await.unwrap_err();
+    assert!(error.contains("invalid plugin config"));
+    assert_eq!(runtime.snapshot().package_roots.len(), 1);
+
+    fs::write(&config, "").unwrap();
+    mcp.refresh().await.unwrap();
+    assert!(runtime.snapshot().package_roots.is_empty());
+    assert!(runtime.snapshot().skill_directories.is_empty());
+}

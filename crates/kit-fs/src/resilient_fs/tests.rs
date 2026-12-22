@@ -3175,3 +3175,26 @@ fn open_clean_native_reader_streams_clean_files_and_defers_dirty_overlays() {
     recovered.read_to_string(&mut contents).unwrap();
     assert_eq!(contents, "buffered\n");
 }
+
+#[test]
+fn preparation_namespace_filesystem_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let existing = dir.path().join("existing.txt");
+    std::fs::write(&existing, b"original").unwrap();
+    let fs = Fs::new(Arc::new(DiskBackend));
+    let namespace = fs.prepare_namespace().unwrap();
+    assert_eq!(namespace.filesystem().read(&existing).unwrap(), b"original");
+    let err = namespace
+        .filesystem()
+        .write(&existing, b"mutated")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(std::fs::read(&existing).unwrap(), b"original");
+    let new_file = dir.path().join("new.txt");
+    let err = namespace
+        .filesystem()
+        .write(&new_file, b"created")
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    assert!(!new_file.exists());
+}

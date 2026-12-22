@@ -23,7 +23,7 @@ pub mod compaction;
 pub mod compose_output;
 pub mod config_editor;
 #[doc(hidden)]
-pub mod config_files;
+pub use kit_fs::config_files;
 #[doc(hidden)]
 pub mod credentials;
 mod diagnostic_transport;
@@ -33,30 +33,22 @@ pub mod events;
 mod fatal;
 #[doc(hidden)]
 pub mod file_search;
-#[path = "resilient_fs/mod.rs"]
-mod filesystem;
 pub mod gateway;
 mod http_client;
 mod managed_files;
 mod modes;
 mod oauth;
-pub mod plugins;
-pub(crate) mod process_tree;
+pub(crate) use kit_fs::process_tree;
+pub use kit_plugins as plugins;
 pub mod protocols;
 pub mod provider;
 pub mod request_budget;
 pub mod runtime;
 mod workload_auth;
 /// Shared internal filesystem and process-lifetime recovery controls.
-pub mod resilient_fs {
-    pub use crate::filesystem::*;
-    pub use crate::storage_runtime::{
-        finish_best_effort_recovery, finish_recovery, register_allocation_failure_cleanup,
-        request_shutdown, shutdown_token, start_recovery_worker,
-    };
-}
+pub use kit_fs as resilient_fs;
+pub(crate) use kit_fs::storage_runtime;
 pub mod session;
-mod storage_runtime;
 pub mod telemetry;
 pub mod tools;
 pub mod transcript;

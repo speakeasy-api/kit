@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/kit-core", "crates/kit-tui"]
+members = [
+    ".",
+    "crates/kit-fs",
+    "crates/kit-plugins",
+    "crates/kit-core",
+    "crates/kit-tui",
+]
 default-members = ["."]
 
 [workspace.package]
@@ -10,6 +16,8 @@ rust-version = "1.99.0"
 publish = false
 
 [workspace.dependencies]
+kit-fs = { path = "crates/kit-fs" }
+kit-plugins = { path = "crates/kit-plugins" }
 kit-core = { path = "crates/kit-core" }
 kit-tui = { path = "crates/kit-tui" }
 

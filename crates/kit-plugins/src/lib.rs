@@ -1,3 +1,19 @@
+// Production policy is deliberately non-overridable. Test-only scopes below
+// retain assertions and unwrap ergonomics; placeholder lints remain denied.
+#![cfg_attr(
+    not(test),
+    forbid(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::panic,
+        clippy::unreachable,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::disallowed_methods,
+        clippy::disallowed_macros
+    )
+)]
+
 use std::{
     collections::{BTreeMap, BTreeSet},
     env,
@@ -17,8 +33,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 
-use crate::process_tree::{isolate_process_tree, terminate_process_tree_with_pid};
-use crate::resilient_fs::{self as fs, File, OpenOptions};
+use kit_fs::process_tree::{isolate_process_tree, terminate_process_tree_with_pid};
+use kit_fs::{self as fs, File, OpenOptions};
 
 const MAX_DOWNLOAD_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_ARCHIVE_ENTRIES: usize = 10_000;
@@ -78,11 +94,16 @@ pub enum PluginConfig {
 
 #[derive(Clone, Debug)]
 pub struct ResolvedPluginMcp {
-    pub(crate) alias: String,
-    pub(crate) manifest_name: String,
-    pub(crate) root: PathBuf,
-    pub(crate) data_dir: PathBuf,
-    pub(crate) servers: Vec<PluginMcpServer>,
+    #[doc(hidden)]
+    pub alias: String,
+    #[doc(hidden)]
+    pub manifest_name: String,
+    #[doc(hidden)]
+    pub root: PathBuf,
+    #[doc(hidden)]
+    pub data_dir: PathBuf,
+    #[doc(hidden)]
+    pub servers: Vec<PluginMcpServer>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -91,8 +112,9 @@ pub struct ResolvedPlugins {
     pub skill_directories: Vec<PathBuf>,
     pub skills: Vec<Skill>,
     pub mcp_plugins: Vec<ResolvedPluginMcp>,
-    pub(crate) package_aliases: Vec<String>,
-    pub(crate) generation_lock: Option<Arc<std::fs::File>>,
+    #[doc(hidden)]
+    pub package_aliases: Vec<String>,
+    generation_lock: Option<Arc<std::fs::File>>,
 }
 
 #[derive(Deserialize)]
@@ -192,11 +214,19 @@ struct BlockingResolution {
 }
 
 #[derive(Debug)]
-pub(crate) struct StagedPlugins {
-    pub(crate) resolved: Arc<ResolvedPlugins>,
+#[doc(hidden)]
+pub struct StagedPlugins {
+    resolved: Arc<ResolvedPlugins>,
     source_fingerprint: SourceFingerprint,
     cleaned_at: Option<std::time::Instant>,
     fingerprint_changed: bool,
+}
+
+impl StagedPlugins {
+    #[doc(hidden)]
+    pub fn resolved(&self) -> &Arc<ResolvedPlugins> {
+        &self.resolved
+    }
 }
 
 impl SourcePlan {
@@ -284,7 +314,8 @@ impl SourcePlan {
 impl PluginRuntime {
     /// Resolve a private plugin generation for another workspace without
     /// changing this runtime's published generation or reload coordination.
-    pub(crate) async fn for_workspace(&self, root: &Path) -> Result<Self, String> {
+    #[doc(hidden)]
+    pub async fn for_workspace(&self, root: &Path) -> Result<Self, String> {
         Self::load(
             self.inner.config_path.clone(),
             root.to_path_buf(),
@@ -337,7 +368,8 @@ impl PluginRuntime {
         }
     }
 
-    pub(crate) fn watch_paths(&self) -> (PathBuf, Vec<PathBuf>) {
+    #[doc(hidden)]
+    pub fn watch_paths(&self) -> (PathBuf, Vec<PathBuf>) {
         let fingerprint = self.published().source_fingerprint;
         let trees = fingerprint
             .and_then(|fp| fp.config_cache)
@@ -369,12 +401,14 @@ impl PluginRuntime {
         }
     }
 
-    pub(crate) async fn stage(&self) -> Result<StagedPlugins, String> {
+    #[doc(hidden)]
+    pub async fn stage(&self) -> Result<StagedPlugins, String> {
         self.stage_with_git_runner(Arc::new(SystemGitRunner::default()))
             .await
     }
 
-    pub(crate) async fn stage_for_poll(&self) -> Result<StagedPlugins, String> {
+    #[doc(hidden)]
+    pub async fn stage_for_poll(&self) -> Result<StagedPlugins, String> {
         self.stage_with_policy(Arc::new(SystemGitRunner::default()), false)
             .await
     }
@@ -396,15 +430,18 @@ impl PluginRuntime {
             .map_err(bounded_diagnostic)
     }
 
-    pub(crate) async fn generation_lease(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+    #[doc(hidden)]
+    pub async fn generation_lease(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
         self.inner.generation_barrier.clone().read_owned().await
     }
 
-    pub(crate) async fn generation_writer(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
+    #[doc(hidden)]
+    pub async fn generation_writer(&self) -> tokio::sync::OwnedRwLockWriteGuard<()> {
         self.inner.generation_barrier.clone().write_owned().await
     }
 
-    pub(crate) fn publish(&self, staged: StagedPlugins) {
+    #[doc(hidden)]
+    pub fn publish(&self, staged: StagedPlugins) {
         let mut published = match self.inner.published.write() {
             Ok(published) => published,
             Err(poisoned) => poisoned.into_inner(),
@@ -437,7 +474,8 @@ impl PluginRuntime {
     /// generation is still identical by pointer, avoiding any generation replacement
     /// or skill-directory cleanup without holding `generation_writer`. Returns `false`
     /// if another runtime already published a newer generation.
-    pub(crate) fn publish_fingerprint_only(&self, staged: StagedPlugins) -> bool {
+    #[doc(hidden)]
+    pub fn publish_fingerprint_only(&self, staged: StagedPlugins) -> bool {
         if staged.cleaned_at.is_none() && !staged.fingerprint_changed {
             let published = match self.inner.published.read() {
                 Ok(published) => published,
@@ -465,7 +503,8 @@ impl Drop for PluginRuntimeInner {
     fn drop(&mut self) {}
 }
 
-pub(crate) fn bounded_diagnostic(mut message: String) -> String {
+#[doc(hidden)]
+pub fn bounded_diagnostic(mut message: String) -> String {
     const LIMIT: usize = 2_048;
     const ELLIPSIS: &str = "...";
     if message.len() > LIMIT {
@@ -550,7 +589,7 @@ async fn stage_with_skill_cache(
     let skill_cache_root = inner.skill_cache_root.clone();
     let data_root = inner.data_root.clone();
     let staged = tokio::task::spawn_blocking(move || -> Result<BlockingStage, String> {
-        let contents = match crate::config_files::read_to_string(&config_path) {
+        let contents = match kit_fs::config_files::read_to_string(&config_path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
             Err(error) => {
@@ -816,7 +855,9 @@ fn resolve_blocking(
                         cached.insert(alias.clone());
                         candidates.push((alias, (plugin, None, mcp)));
                     }
-                    Err(error) => tracing::warn!(plugin = alias.as_str(), "{error}"),
+                    Err(error) => {
+                        tracing::warn!(target: "kit_core::plugins", plugin = alias.as_str(), "{error}")
+                    }
                 }
             }
         }
@@ -941,7 +982,11 @@ fn cached_plugin(
         None if mcp.is_some() => None,
         None => return Err(missing()),
     };
-    tracing::warn!(plugin = alias, "using cached plugin generation");
+    tracing::warn!(
+        target: "kit_core::plugins",
+        plugin = alias,
+        "using cached plugin generation"
+    );
     Ok((plugin, mcp))
 }
 
@@ -2080,6 +2125,7 @@ fn log_plugin_diagnostics(alias: &str, plugin: &AgentPlugin) {
             continue;
         }
         tracing::warn!(
+            target: "kit_core::plugins",
             plugin = alias,
             kind = ?diagnostic.kind,
             path = ?diagnostic.path,
@@ -2331,6 +2377,7 @@ fn source_plan_with_cached_revisions_at(
                                         return Err(error);
                                     };
                                     tracing::warn!(
+                                        target: "kit_core::plugins",
                                         plugin = alias.as_str(),
                                         "keeping verified plugin revision: {error}"
                                     );
@@ -2375,7 +2422,7 @@ fn skip_failed_plugin(alias: &str, error: String, strict: bool) -> Result<(), St
     if strict {
         return Err(error);
     }
-    tracing::warn!(plugin = alias, "skipping plugin: {error}");
+    tracing::warn!(target: "kit_core::plugins", plugin = alias, "skipping plugin: {error}");
     Ok(())
 }
 
@@ -4781,26 +4828,6 @@ fn select_package_root(extraction: &Path, subdir: Option<&Path>) -> Result<PathB
 }
 
 #[cfg(test)]
-pub(crate) use test_support::make_tree_writable_for_test;
-
-#[cfg(test)]
-#[allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::unreachable,
-    clippy::disallowed_methods,
-    clippy::disallowed_macros
-)]
-mod test_support {
-    use super::*;
-
-    pub(crate) fn make_tree_writable_for_test(root: &Path) {
-        make_tree_writable(root);
-    }
-}
-
-#[cfg(test)]
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -5843,87 +5870,6 @@ mod tests {
             "updated workspace skill"
         );
         assert_eq!(base.snapshot().skills[0].body.trim(), "launch skill");
-    }
-
-    #[tokio::test]
-    async fn live_runtime_stages_add_remove_and_retains_last_valid_generation() {
-        let directory = tempfile::tempdir().unwrap();
-        let config = directory.path().join("config.toml");
-        let package = directory.path().join("plugin");
-        let skill = package.join("skills/live-skill");
-        fs::create_dir_all(&skill).unwrap();
-        fs::write(package.join("plugin.json"), MANIFEST).unwrap();
-        fs::write(
-            skill.join("SKILL.md"),
-            "---\nname: live-skill\ndescription: Live skill.\n---\nbody\n",
-        )
-        .unwrap();
-        fs::write(&config, "").unwrap();
-        let runtime = PluginRuntime::load(
-            config.clone(),
-            directory.path().to_path_buf(),
-            directory.path().join("cache"),
-            directory.path().join("data"),
-        )
-        .await
-        .unwrap();
-        let mcp = crate::tools::mcp::connect_dynamic(
-            None::<&Path>,
-            runtime.clone(),
-            false,
-            crate::tools::mcp::CredentialStorage::Memory,
-        )
-        .await
-        .unwrap();
-        assert!(runtime.snapshot().package_roots.is_empty());
-
-        fs::write(
-            &config,
-            format!(
-                "[plugins.live]\nsource = 'path'\npath = '{}'\n",
-                package.display()
-            ),
-        )
-        .unwrap();
-        mcp.refresh().await.unwrap();
-        assert_eq!(runtime.snapshot().package_roots.len(), 1);
-        assert_eq!(runtime.snapshot().skill_directories.len(), 1);
-        let first_skill = runtime.snapshot().skill_directories[0].join("SKILL.md");
-        assert!(fs::read_to_string(&first_skill).unwrap().contains("body"));
-
-        fs::write(package.join("plugin.json"), "{").unwrap();
-        fs::write(
-            skill.join("SKILL.md"),
-            "---\nname: live-skill\ndescription: Changed skill.\n---\nchanged body\n",
-        )
-        .unwrap();
-        mcp.refresh().await.unwrap();
-        let cached_skill =
-            fs::read_to_string(runtime.snapshot().skill_directories[0].join("SKILL.md")).unwrap();
-        assert!(cached_skill.contains("body"));
-        assert!(!cached_skill.contains("changed body"));
-
-        fs::write(package.join("plugin.json"), MANIFEST).unwrap();
-        mcp.refresh().await.unwrap();
-        assert_ne!(
-            runtime.snapshot().skill_directories[0].join("SKILL.md"),
-            first_skill
-        );
-        assert!(
-            fs::read_to_string(runtime.snapshot().skill_directories[0].join("SKILL.md"))
-                .unwrap()
-                .contains("changed body")
-        );
-
-        fs::write(&config, "[plugins.live\n").unwrap();
-        let error = mcp.refresh().await.unwrap_err();
-        assert!(error.contains("invalid plugin config"));
-        assert_eq!(runtime.snapshot().package_roots.len(), 1);
-
-        fs::write(&config, "").unwrap();
-        mcp.refresh().await.unwrap();
-        assert!(runtime.snapshot().package_roots.is_empty());
-        assert!(runtime.snapshot().skill_directories.is_empty());
     }
 
     #[tokio::test]

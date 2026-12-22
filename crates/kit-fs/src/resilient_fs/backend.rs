@@ -61,11 +61,13 @@ pub struct DiskStat {
     pub mode: u32,
 }
 
-pub(crate) fn open_checked_beneath(root: &Path, relative: &Path) -> io::Result<File> {
+#[doc(hidden)]
+pub fn open_checked_beneath(root: &Path, relative: &Path) -> io::Result<File> {
     native::open_beneath(root, relative)
 }
 
-pub(crate) fn open_checked_regular(path: &Path) -> io::Result<File> {
+#[doc(hidden)]
+pub fn open_checked_regular(path: &Path) -> io::Result<File> {
     native::open(
         path,
         &DiskOpenOptions {

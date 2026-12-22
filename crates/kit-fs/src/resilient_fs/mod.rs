@@ -350,11 +350,109 @@ struct Entry {
     path: PathBuf,
     object: Option<Obj>,
 }
+struct ReadOnlyBackend(Arc<dyn Backend>);
+
+impl ReadOnlyBackend {
+    fn denied() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "preparation namespace is read-only",
+        )
+    }
+}
+
+impl Backend for ReadOnlyBackend {
+    fn open(&self, path: &Path, options: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+        if options.write
+            || options.append
+            || options.truncate
+            || options.create
+            || options.create_new
+        {
+            return Err(Self::denied());
+        }
+        self.0.open(path, options)
+    }
+
+    fn metadata(&self, path: &Path, follow: bool) -> io::Result<std::fs::Metadata> {
+        self.0.metadata(path, follow)
+    }
+
+    fn identity(&self, path: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+        self.0.identity(path, follow)
+    }
+
+    fn read_dir(&self, path: &Path) -> io::Result<Vec<DiskEntry>> {
+        self.0.read_dir(path)
+    }
+
+    fn read_dir_with_types(
+        &self,
+        path: &Path,
+    ) -> io::Result<Vec<(DiskEntry, Option<std::fs::FileType>)>> {
+        self.0.read_dir_with_types(path)
+    }
+
+    fn read_link(&self, path: &Path) -> io::Result<PathBuf> {
+        self.0.read_link(path)
+    }
+
+    fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+        self.0.canonicalize(path)
+    }
+
+    fn create_dir(&self, _path: &Path, _private: bool) -> io::Result<()> {
+        Err(Self::denied())
+    }
+
+    fn remove_file(&self, _path: &Path) -> io::Result<()> {
+        Err(Self::denied())
+    }
+
+    fn remove_dir(&self, _path: &Path) -> io::Result<()> {
+        Err(Self::denied())
+    }
+
+    fn rename(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(Self::denied())
+    }
+
+    fn rename_no_replace(&self, _from: &Path, _to: &Path) -> io::Result<()> {
+        Err(Self::denied())
+    }
+
+    fn set_permissions(&self, _path: &Path, _p: Permissions) -> io::Result<()> {
+        Err(Self::denied())
+    }
+
+    fn sync_directory(&self, _path: &Path) -> io::Result<()> {
+        Err(Self::denied())
+    }
+
+    fn acquire_lease(&self, _request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+        Err(Self::denied())
+    }
+
+    fn open_beneath(&self, root: &Path, relative: &Path) -> io::Result<Box<dyn BackendFile>> {
+        self.0.open_beneath(root, relative)
+    }
+
+    fn batch_stat_in_dir(
+        &self,
+        dir: &Path,
+        names: &[String],
+    ) -> Option<io::Result<Vec<io::Result<DiskStat>>>> {
+        self.0.batch_stat_in_dir(dir, names)
+    }
+}
+
 impl PreparationNamespace {
-    /// Trusted crate callers must use this namespace only for read operations.
-    /// Writes here would bypass the original service's ordering and admission.
-    pub(crate) fn filesystem(&self) -> &Fs {
-        &self.isolated
+    /// Returns a read-only isolated view of the underlying backend for
+    /// pre-commit validation. All mutating operations on this view fail with
+    /// `PermissionDenied` and cannot touch disk or bypass the original service.
+    #[doc(hidden)]
+    pub fn filesystem(&self) -> &Fs {
+        &self.read_only
     }
 
     pub fn prepare_private_replace_with_parents<P: AsRef<Path>>(
@@ -520,6 +618,7 @@ pub struct Fs {
 pub struct PreparationNamespace {
     original: Fs,
     isolated: Fs,
+    read_only: Fs,
     revision: std::sync::Weak<()>,
 }
 
@@ -778,7 +877,8 @@ pub fn best_effort_global() -> &'static Fs {
 
 /// Lock-free native file reader returned by [`Fs::open_clean_native_reader`]
 /// when no in-memory overlay entries, pending operations, or redirects exist.
-pub(crate) struct CleanNativeReader(Box<dyn BackendFile>);
+#[doc(hidden)]
+pub struct CleanNativeReader(Box<dyn BackendFile>);
 
 impl Read for CleanNativeReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -872,8 +972,8 @@ impl Fs {
     }
 
     /// Capture a quiescent revision BEFORE any normalization or backend reads.
-    /// The returned namespace shares only the backend, never the original queue,
-    /// locks, objects, or lease authority. Retry preparation on WouldBlock.
+    /// The returned namespace shares only a read-only view of the backend, never
+    /// the original queue, locks, objects, or lease authority. Retry preparation on WouldBlock.
     pub fn prepare_namespace(&self) -> io::Result<PreparationNamespace> {
         let state = self.state()?;
         self.preparation_quiescent(&state)?;
@@ -883,6 +983,12 @@ impl Fs {
             original: self.clone(),
             isolated: Self::with_policy(
                 self.service.backend.clone(),
+                self.service.max_bytes,
+                self.service.max_operations,
+                self.service.best_effort,
+            ),
+            read_only: Self::with_policy(
+                Arc::new(ReadOnlyBackend(self.service.backend.clone())),
                 self.service.max_bytes,
                 self.service.max_operations,
                 self.service.best_effort,
@@ -1667,7 +1773,8 @@ impl Fs {
             let _ = self.service.backend.remove_file(temp);
         }
     }
-    pub(crate) fn has_pending_rebase(&self) -> bool {
+    #[doc(hidden)]
+    pub fn has_pending_rebase(&self) -> bool {
         let Ok(s) = lock(&self.service.state) else {
             return true;
         };
@@ -2350,7 +2457,8 @@ impl Fs {
     /// entries, pending operations, or redirects are active. Returns `Ok(None)`
     /// when callers should fall back to [`Self::read`] so dirty overlays apply
     /// buffered patches in one pass.
-    pub(crate) fn open_clean_native_reader<P: AsRef<Path>>(
+    #[doc(hidden)]
+    pub fn open_clean_native_reader<P: AsRef<Path>>(
         &self,
         path: P,
     ) -> io::Result<Option<CleanNativeReader>> {
