@@ -8,6 +8,7 @@ use crate::{
     discovery::{self, Outcome},
     provider::SelectableAdapter,
 };
+use agentkit_acp::v2::delivery::PendingPrompts;
 use agentkit_core::{Delta, FinishReason, Item, ItemKind, Part, PartId, PartKind, Timestamp};
 use agentkit_loop::{AgentEvent, LoopCtx, LoopError, LoopStep, TurnResult};
 use std::{cell::Cell, collections::BTreeSet};
@@ -29,6 +30,23 @@ const DECISION: &str = "kit.persistent.decision";
 // outlives the step and neither a later prompt nor replay can claim the work.
 tokio::task_local! {
     static STEP: Option<Cell<Option<Item>>>;
+    static STEERS: Option<PendingPrompts>;
+}
+
+/// Only the ACP driver that owns this step may service its waiting steers.
+pub(crate) async fn with_steers<T>(
+    queue: Option<PendingPrompts>,
+    drive: impl Future<Output = T>,
+) -> T {
+    STEERS.scope(queue, drive).await
+}
+
+/// Called after the abandoned child has released its slot. Never drop a live
+/// discovery pass, or claim a prompt from outside the ACP admission path.
+pub(crate) fn steer_waiting() -> bool {
+    STEERS
+        .try_with(|queue| queue.as_ref().is_some_and(PendingPrompts::has_steers))
+        .unwrap_or(false)
 }
 
 pub(crate) fn eligible() -> bool {
@@ -431,7 +449,7 @@ impl Discovery {
         let Some((item, prior)) = history.split_last() else {
             return Ok(false);
         };
-        if item.kind != ItemKind::User
+        if (item.kind != ItemKind::User && !is_retry(item))
             || manual_message(item).is_some()
             || is_compaction_summary(item)
             || !STEP.try_with(Option::is_some).unwrap_or(false)
@@ -450,7 +468,8 @@ impl Discovery {
         let direction = direction(history);
         let window = history_window(history);
         let work_history = history::load(history, window);
-        display(ctx, "Finding the next improvement…\n\n");
+        const FINDING: &str = "Finding the next improvement…\n\n";
+        display(ctx, FINDING);
         let decision = Box::pin(discovery::discover(
             self.adapter.clone(),
             &self.config,
@@ -474,7 +493,9 @@ impl Discovery {
         if ctx.cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(LoopError::Cancelled);
         }
+        let decided = !matches!(decision, Outcome::Steer);
         let (message, assignment) = match decision {
+            Outcome::Steer => (FINDING.to_owned(), None),
             Outcome::Pursue {
                 title,
                 rationale,
@@ -486,7 +507,7 @@ impl Discovery {
         // its normal steer boundary before we commit any discovered work.
         let mut item = Item::text(ItemKind::Assistant, &message);
         item.created_at = Some(Timestamp::now());
-        item.metadata.insert(DECISION.into(), true.into());
+        item.metadata.insert(DECISION.into(), decided.into());
         if let Some(directive) = assignment {
             item.metadata.insert(ASSIGNMENT.into(), directive.into());
         }
@@ -502,11 +523,20 @@ impl Discovery {
     }
 }
 
+fn is_retry(item: &Item) -> bool {
+    item.metadata
+        .get(DECISION)
+        .and_then(|value| value.as_bool())
+        == Some(false)
+}
+
 pub(crate) fn decision(result: &TurnResult) -> Option<&Item> {
-    result
-        .items
-        .last()
-        .filter(|item| item.metadata.contains_key(DECISION))
+    result.items.last().filter(|item| {
+        item.metadata
+            .get(DECISION)
+            .and_then(|value| value.as_bool())
+            == Some(true)
+    })
 }
 
 pub(crate) fn assignment(item: &Item) -> Option<Item> {
@@ -519,6 +549,13 @@ pub(crate) fn assignment(item: &Item) -> Option<Item> {
 }
 
 pub(crate) fn next_input(result: &TurnResult) -> Option<Item> {
+    // The pending steer can be withdrawn, rejected, or deduplicated before
+    // admission. Resume selection without inventing a second worker outcome.
+    if result.items.last().is_some_and(is_retry) {
+        let mut retry = Item::notification("");
+        retry.metadata.insert(DECISION.into(), false.into());
+        return Some(retry);
+    }
     crate::modes::continuation(result).or_else(|| decision(result).and_then(assignment))
 }
 

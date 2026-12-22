@@ -452,10 +452,36 @@ fn turn_output(
     (value, updates)
 }
 
+/// A returned pass reached the prompt boundary. Startup errors never produce a
+/// pass, even if a child process had already been spawned.
+#[derive(Debug)]
+pub(crate) struct DiscoveryPass {
+    pub(crate) output: Result<String, ChildError>,
+    keep: oneshot::Sender<()>,
+    retired: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+impl DiscoveryPass {
+    pub(crate) fn accept(self) {
+        let _ = self.keep.send(());
+    }
+
+    pub(crate) async fn discard(self) -> Result<(), String> {
+        drop(self.keep);
+        self.retired
+            .await
+            .map_err(|error| format!("discovery cleanup task failed: {error}"))?
+    }
+}
+
+struct StartedDiscovery {
+    transcript: Option<String>,
+}
+
 #[derive(Default)]
-struct CreateOptions {
+struct CreateOptions<'a> {
     /// Runtime discovery owns its brief and cache lineage, without inheriting a transcript.
-    discovery: Option<Permit>,
+    discovery: Option<(Permit, &'a mut Option<StartedDiscovery>)>,
     name: Option<String>,
     harness: Option<String>,
     model: Option<String>,
@@ -600,12 +626,12 @@ impl Subagents {
         prompt: String,
         depth: usize,
         cancellation: TurnCancellation,
-    ) -> Result<(String, oneshot::Receiver<()>), ChildError> {
+    ) -> Result<DiscoveryPass, ChildError> {
         if cancellation.is_cancelled() {
             return Err(ChildError::Cancelled);
         }
         // A private manager lets us retire even a failed first turn without
-        // closing the parent's other children or deleting the child transcript.
+        // closing any of the parent's other children.
         let manager = Self {
             tree_slots: config.tree_slots,
             capacity: config.capacity,
@@ -613,11 +639,12 @@ impl Subagents {
         };
         let (release, released) = oneshot::channel();
         let permit = manager.discovery_permit(release, &cancellation).await?;
+        let mut started = None;
         let result = manager
             .create(
                 ChildPrompt::Text(prompt),
                 CreateOptions {
-                    discovery: Some(permit),
+                    discovery: Some((permit, &mut started)),
                     name: Some("Discovery".into()),
                     harness: Some(crate::acp_child::BUILTIN_HARNESS.into()),
                     ..Default::default()
@@ -627,26 +654,51 @@ impl Subagents {
                 None,
             )
             .await;
-        // The turn is settled. Retire the private child off the critical path;
-        // shutdown owns its process and permit even if session/close stalls.
-        tokio::spawn(async move {
+        // Shutdown and disposal outlive a dropped parent future. Only an
+        // accepted decision keeps its private history. A retry must observe
+        // both permit release (including the exit watcher) and disposal.
+        let (keep, accepted) = oneshot::channel();
+        let admitted = started.is_some();
+        let retired = tokio::spawn(async move {
             if let Err(error) = manager.shutdown().await {
                 tracing::warn!(%error, "discovery subagent cleanup failed");
             }
+            let _ = released.await;
+            if let Some(id) = started.and_then(|pass| pass.transcript)
+                && accepted.await.is_err()
+            {
+                let root = manager.config.root;
+                tokio::task::spawn_blocking(move || session::delete_workspace(&root, &id))
+                    .await
+                    .map_err(|error| format!("discovery transcript cleanup failed: {error}"))??;
+            }
+            Ok(())
         });
         if cancellation.is_cancelled() {
             return Err(ChildError::Cancelled);
         }
-        match result?.output {
-            Value::String(text) => Ok((text, released)),
-            _ => Err(ChildError::Failed("expected discovery text".into())),
-        }
+        let output = match result {
+            Err(error @ (ChildError::Cancelled | ChildError::TerminalCancelled)) => {
+                return Err(error);
+            }
+            Err(error) if !admitted => return Err(error),
+            Err(error) => Err(error),
+            Ok(value) => match value.output {
+                Value::String(text) => Ok(text),
+                _ => Err(ChildError::Failed("expected discovery text".into())),
+            },
+        };
+        Ok(DiscoveryPass {
+            output,
+            keep,
+            retired,
+        })
     }
 
     async fn create(
         &self,
         prompt: ChildPrompt,
-        options: CreateOptions,
+        options: CreateOptions<'_>,
         depth: usize,
         cancellation: TurnCancellation,
         contract: Option<&OutputContract>,
@@ -661,10 +713,11 @@ impl Subagents {
             inherit,
             parent_event,
         } = options;
-        let (permit, discovery) = match discovery {
-            Some(permit) => (permit, true),
-            None => (self.reserve()?, false),
+        let (permit, admission) = match discovery {
+            Some((permit, admission)) => (permit, Some(admission)),
+            None => (self.reserve()?, None),
         };
+        let discovery = admission.is_some();
         let root = self.resolve_root(cwd)?;
         let cache_key = (discovery || inherit.is_some())
             .then(|| self.config.prompt_cache_key.clone())
@@ -796,6 +849,13 @@ impl Subagents {
             self.emit_event(locked.transition(id.clone()));
         }
         self.monitor_child_exit(id.clone(), &state, &child);
+        if let Some(admission) = admission {
+            // Never use a peer-supplied ID as authority to delete history.
+            // Only a fresh Kit session acknowledging our ID is ours to retire.
+            *admission = Some(StartedDiscovery {
+                transcript: (child.session_id() == id).then(|| id.clone()),
+            });
+        }
         let output = match child
             .prompt_generation(
                 id.clone(),

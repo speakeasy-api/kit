@@ -2863,7 +2863,7 @@ impl Runtime {
         prompt: String,
         cancellation: Option<agentkit_core::TurnCancellation>,
         adapter: &SelectableAdapter,
-    ) -> Result<(String, tokio::sync::oneshot::Receiver<()>), LoopError> {
+    ) -> Result<crate::tools::subagent::DiscoveryPass, LoopError> {
         if cancellation.as_ref().is_some_and(|c| c.is_cancelled()) {
             return Err(LoopError::Cancelled);
         }
@@ -2900,7 +2900,7 @@ impl Runtime {
             .map_err(|error| match error {
                 crate::acp_child::ChildError::Cancelled
                 | crate::acp_child::ChildError::TerminalCancelled => LoopError::Cancelled,
-                other => LoopError::Provider(other.to_string()),
+                other => LoopError::InvalidState(other.to_string()),
             })
     }
 

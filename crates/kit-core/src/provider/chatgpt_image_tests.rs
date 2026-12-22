@@ -4,7 +4,7 @@
 
 use super::*;
 use agentkit_core::{Item, SessionId, ToolResultPart, TurnId};
-use agentkit_http::{Bytes, Http, StatusCode};
+use agentkit_http::{Bytes, Http, HttpClient, HttpRequest, HttpResponse, StatusCode};
 use serde_json::json;
 use tokio::sync::mpsc;
 

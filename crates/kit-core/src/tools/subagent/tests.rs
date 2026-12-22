@@ -837,15 +837,192 @@ async fn discovery_respects_exhausted_owner_capacity() {
     let _permits = (0..MAX_LIVE_SUBAGENTS)
         .map(|_| manager.reserve().unwrap())
         .collect::<Vec<_>>();
-    let error = Subagents::run_discovery(
-        manager.discovery_config("parent"),
-        "brief".into(),
+    let error = tokio::time::timeout(std::time::Duration::from_secs(11), discover_once(&manager))
+        .await
+        .expect("admission must not be retried")
+        .unwrap_err();
+    assert!(error.to_string().contains("live subagent session limit"));
+}
+
+async fn discover_once(
+    manager: &Subagents,
+) -> Result<crate::discovery::Outcome, agentkit_loop::LoopError> {
+    crate::discovery::discover(
+        crate::provider::SelectableAdapter::new(crate::ProviderKind::OpenRouter, "selected")
+            .unwrap(),
+        &manager.discovery_config("parent"),
         0,
-        TurnCancellation::default(),
+        crate::discovery::Brief {
+            user_direction: vec![],
+            prior_reply: None,
+            attachments: vec![],
+            work_history: String::new(),
+        },
+        None,
     )
     .await
-    .unwrap_err();
-    assert!(error.to_string().contains("live subagent session limit"));
+}
+
+#[tokio::test]
+async fn discovery_rejects_missing_executable_before_retrying() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    let kit = AcpHarnessProfile {
+        command: root.path().join("missing").display().to_string(),
+        args: vec![],
+        permissions: Default::default(),
+    };
+    manager.config.harnesses =
+        AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), discover_once(&manager))
+        .await
+        .expect("startup must not be retried");
+    assert!(matches!(
+        result,
+        Err(agentkit_loop::LoopError::InvalidState(_))
+    ));
+    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
+}
+
+#[tokio::test]
+async fn discovery_discards_only_abandoned_local_transcripts() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    let release = root.path().join("release-close");
+    // Have the fixture acknowledge the exact ID passed to Kit. The host writes
+    // the transcript with the real session API before settling its disposition.
+    let kit = AcpHarnessProfile {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"import json, pathlib, runpy, sys
+session = sys.argv[sys.argv.index('--session-id') + 1]
+pathlib.Path('launched').write_text(session)
+encode = json.dumps
+def dumps(message, **kwargs):
+    if message.get('result') == {'sessionId':'base'}:
+        message['result']['sessionId'] = session
+    return encode(message, **kwargs)
+json.dumps = dumps
+runpy.run_path(sys.argv[1])"#
+                .into(),
+            format!("{}/fixtures/mock-acp.py", crate::REPO_ROOT),
+            "--prompt-delay=0".into(),
+            fixture_path_arg("--close-release", &release),
+        ],
+        permissions: Default::default(),
+    };
+    manager.config.harnesses =
+        AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+    for accept in [false, true] {
+        let pass = Subagents::run_discovery(
+            manager.discovery_config("parent"),
+            "brief".into(),
+            0,
+            TurnCancellation::default(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pass.output.as_ref().unwrap(), "brief");
+        let id = std::fs::read_to_string(root.path().join("launched")).unwrap();
+        drop(
+            session::open(
+                root.path(),
+                &id,
+                false,
+                false,
+                vec![agentkit_core::Item::text(
+                    agentkit_core::ItemKind::User,
+                    "brief",
+                )],
+            )
+            .unwrap(),
+        );
+        if accept {
+            pass.accept();
+            wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
+            assert!(session::belongs_to_workspace(root.path(), &id).unwrap());
+            session::delete_workspace(root.path(), &id).unwrap();
+        } else {
+            let discard = pass.discard();
+            tokio::pin!(discard);
+            assert!(futures_util::poll!(&mut discard).is_pending());
+            assert!(session::belongs_to_workspace(root.path(), &id).unwrap());
+            std::fs::write(&release, "").unwrap();
+            discard.await.unwrap();
+            assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS);
+            assert!(!session::belongs_to_workspace(root.path(), &id).unwrap());
+        }
+    }
+}
+
+#[tokio::test]
+async fn discovery_retries_failed_session_and_repeated_malformed_decisions() {
+    use crate::acp_child::{AcpHarnessProfile, AcpHarnesses};
+    let root = tempfile::tempdir().unwrap();
+    let requests = root.path().join("requests.jsonl");
+    let release = root.path().join("release-close");
+    // A fresh ACP process handles each attempt. Fail the first prompt like a
+    // nested provider error, then exercise the former two-decision cutoff.
+    let kit = AcpHarnessProfile {
+        command: "python3".into(),
+        args: vec![
+            "-c".into(),
+            r#"import json, pathlib, runpy, sys
+state = pathlib.Path('attempt')
+attempt = int(state.read_text()) if state.exists() else 0
+def requests(stream):
+    for line in stream:
+        request = json.loads(line)
+        if request.get('method') == 'session/prompt':
+            state.write_text(str(attempt + 1))
+            if attempt == 0:
+                print(json.dumps({'jsonrpc':'2.0', 'id':request['id'],
+                    'error':{'code':-32603, 'message':'nested agent turn failed'}}), flush=True)
+                continue
+            text = 'invalid' if attempt < 3 else '{"kind":"yield","reason":"done"}'
+            request['params']['prompt'] = [{'type':'text','text':text}]
+        yield json.dumps(request)
+sys.stdin = requests(sys.stdin)
+runpy.run_path(sys.argv[1])"#
+                .into(),
+            format!("{}/fixtures/mock-acp.py", crate::REPO_ROOT),
+            "--prompt-delay=0".into(),
+            fixture_path_arg("--request-log", &requests),
+            fixture_path_arg("--close-release", &release),
+        ],
+        permissions: Default::default(),
+    };
+    let mut manager = manager_with_generic_harness(root.path(), vec![]);
+    manager.config.harnesses =
+        AcpHarnesses::new(std::collections::BTreeMap::from([("kit".into(), kit)])).unwrap();
+    manager
+        .tree_slots
+        .path
+        .set(root.path().join("slots"))
+        .unwrap();
+    let discovery = discover_once(&manager);
+    tokio::pin!(discovery);
+    tokio::select! {
+        result = &mut discovery => panic!("failed prompt did not wait for close: {result:?}"),
+        _ = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. })) => {}
+    }
+    // There is spare capacity. Even after the maximum initial backoff, no
+    // replacement can start before this failed session releases its slot.
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    assert!(futures_util::poll!(&mut discovery).is_pending());
+    tokio::time::resume();
+    assert_eq!(manager.capacity.available_permits(), MAX_LIVE_SUBAGENTS - 1);
+    std::fs::write(release, "").unwrap();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(10), discovery)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(result, crate::discovery::Outcome::Yield { reason } if reason == "done"));
+    wait_for_available_permits(&manager, MAX_LIVE_SUBAGENTS).await;
 }
 
 #[tokio::test]
@@ -1018,11 +1195,12 @@ runpy.run_path(sys.argv[1])"#
     ));
     let close = wait_for_logged(&requests, |req| matches!(req, LoggedRequest::Close { .. }));
     tokio::pin!(close);
-    let (text, _) = tokio::select! {
+    let pass = tokio::select! {
         result = discovery => result.unwrap(),
         _ = &mut close => panic!("discovery waited for session/close"),
     };
-    assert_eq!(text, "brief");
+    assert_eq!(pass.output.as_ref().unwrap(), "brief");
+    pass.accept();
     assert_eq!(
         PathBuf::from(std::fs::read_to_string(root.path().join("slots.txt")).unwrap()),
         *tree_slot_directory(&manager.tree_slots).unwrap()

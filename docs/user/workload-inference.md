@@ -121,9 +121,10 @@ Kit shares in-memory tokens across sessions for each configured provider, caches
 only until the returned `expires_in` minus a safety margin, and rereads the source
 file on renewal. An RFC 8693 response without `expires_in` is used once and not
 cached. A token may outlive its source assertion when the server permits it.
-Tokens and assertions are not saved in Kit's credential store. Kit stops on
-workload authentication refusal. For throttling, transient server errors, and
-interrupted streams, Kit uses the same [inference retry budget](getting-started-and-configuration.md#provider-request-budget)
+Tokens and assertions are not saved in Kit's credential store. Kit stops if the
+credential exchange fails. By default, Kit requests a new grant after an HTTP 401 or a 403 with an
+invalid bearer token challenge. Other 403 responses retry with the current grant.
+Inference retries use the same [inference retry budget](getting-started-and-configuration.md#provider-request-budget)
 as API-key requests. Each retry may incur provider charges.
 
 Select models explicitly: workload

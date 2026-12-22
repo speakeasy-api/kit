@@ -17,6 +17,9 @@ or {"kind":"yield","reason":"What you checked and why nothing can advance"}."#;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Outcome {
+    /// Internal yield to ACP admission, never a model decision.
+    #[serde(skip)]
+    Steer,
     Pursue {
         title: String,
         rationale: String,
@@ -38,6 +41,7 @@ impl Outcome {
             } => [title, rationale, directive]
                 .iter()
                 .all(|s| !s.trim().is_empty()),
+            Self::Steer => false,
             Self::Yield { reason } => !reason.trim().is_empty(),
         };
         valid.then_some(decision)
@@ -65,37 +69,60 @@ pub(crate) async fn discover(
     let (model, _) = adapter
         .compaction_snapshot()
         .map_err(LoopError::InvalidState)?;
-    for suffix in [
-        "",
-        "\nReturn only the requested JSON with all fields and nonempty strings.",
-    ] {
-        let (text, released) = Box::pin(Runtime::run_discovery(
+    // Retry only the read-only discovery pass. The preceding worker may already
+    // have made changes, and a fresh worker needs a committed decision first.
+    let policy = crate::request_budget::RequestBudget::current().resilience();
+    let stop = cancellation.unwrap_or_default();
+    let shutdown = crate::resilient_fs::shutdown_token();
+    let mut retries = 0usize;
+    let mut suffix = "";
+    loop {
+        let pass = Box::pin(Runtime::run_discovery(
             config.clone(),
             depth,
             format!("{INSTRUCTIONS}\n\n{brief}{suffix}"),
-            cancellation.clone(),
+            Some(stop.clone()),
             &model,
         ))
         .await?;
-        if let Some(outcome) = Outcome::parse(&text) {
-            return Ok(outcome);
-        }
-        if suffix.is_empty() {
-            // Only a retry depends on teardown. Dropping this receiver never
-            // cancels cleanup, including when the owning turn is interrupted.
-            let stop = cancellation.clone().unwrap_or_default();
-            let shutdown = crate::resilient_fs::shutdown_token();
-            let cancelled = std::pin::pin!(stop.cancelled());
-            let shutting_down = std::pin::pin!(shutdown.cancelled());
-            let interrupted = select(cancelled, shutting_down);
-            if let Either::Left(_) = select(interrupted, released).await {
-                return Err(LoopError::Cancelled);
+        match &pass.output {
+            Ok(text) => {
+                if let Some(outcome) = Outcome::parse(text) {
+                    pass.accept();
+                    return Ok(outcome);
+                }
+                if !suffix.is_empty() && !policy.is_unbounded() {
+                    return Err(LoopError::Provider(
+                        "discovery returned an invalid decision twice".into(),
+                    ));
+                }
+                suffix = "\nReturn only the requested JSON with all fields and nonempty strings.";
+                tracing::warn!("invalid discovery decision; retrying");
             }
+            // Never restart a failed child with an explicit request deadline.
+            Err(_) if policy.is_unbounded() => {
+                tracing::warn!("discovery session failed; retrying");
+            }
+            Err(error) => return Err(LoopError::Provider(error.to_string())),
+        };
+        let delay = policy.retry_delay(retries, None);
+        retries = retries.saturating_add(1);
+        let wait = std::pin::pin!(async {
+            // Cleanup is independently owned even if the parent interrupts us.
+            pass.discard().await.map_err(LoopError::InvalidState)?;
+            tokio::time::sleep(delay).await;
+            Ok::<(), LoopError>(())
+        });
+        let cancelled = std::pin::pin!(stop.cancelled());
+        let shutting_down = std::pin::pin!(shutdown.cancelled());
+        match select(select(cancelled, shutting_down), wait).await {
+            Either::Left(_) => return Err(LoopError::Cancelled),
+            Either::Right((result, _)) => result?,
+        }
+        if crate::compaction::pursuit::steer_waiting() {
+            return Ok(Outcome::Steer);
         }
     }
-    Err(LoopError::Provider(
-        "discovery returned an invalid decision twice".into(),
-    ))
 }
 
 #[cfg(test)]
@@ -116,6 +143,7 @@ mod tests {
             Some(Outcome::Pursue { .. })
         ));
         for response in [
+            r#"{"kind":"steer"}"#,
             "done",
             r#"{"kind":"yield","reason":"  "}"#,
             r#"{"kind":"yield","reason":"blocked","directive":"continue"}"#,

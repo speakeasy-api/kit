@@ -32,6 +32,7 @@ use super::{
     OpenAiSubscriptionAdapter, OpenAiSubscriptionSession, OpenAiSubscriptionTurn, OpenRouterApiKey,
     SubscriptionConfig, chatgpt::SubscriptionModelCatalogCache, speakeasy_auth,
 };
+use crate::request_budget::RequestBudget;
 
 const MAX_MODELS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 10_000;
@@ -1429,6 +1430,21 @@ impl CompletionsProvider for SpeakeasyProvider {
         }
     }
 
+    fn preprocess_response(
+        &self,
+        status: agentkit_http::StatusCode,
+        body: &str,
+    ) -> Result<(), LoopError> {
+        // Forward typed context errors, never gateway diagnostics containing user data.
+        if status == agentkit_http::StatusCode::BAD_REQUEST
+            && let Err(error) = self.openrouter.preprocess_response(status, body)
+            && error.is_context_length_exceeded()
+        {
+            return Err(error);
+        }
+        Ok(())
+    }
+
     fn streaming(&self) -> bool {
         self.openrouter.streaming()
     }
@@ -1502,7 +1518,10 @@ impl KitAdapter {
         let client = shared_speakeasy_federation_client()?;
         Ok(Self::Speakeasy(Box::new(SpeakeasyKitAdapter {
             provider,
-            client: agentkit_http::Http::new(super::inference::Transport(client)),
+            client: super::inference::workload_client(
+                client,
+                crate::request_budget::RequestBudget::current(),
+            ),
         })))
     }
 
@@ -1565,9 +1584,13 @@ impl KitAdapter {
                 )?;
                 apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let models_url = models_url(&config.base_url);
-                let inner = OpenRouterAdapter::new(config)
-                    .map_err(|error| error.to_string())?
-                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                let http = RequestBudget::current().inference_client(
+                    reqwest::Client::builder()
+                        .build()
+                        .map_err(|error| error.to_string())?,
+                );
+                let inner = OpenRouterAdapter::with_client(config, http)
+                    .with_resilience(RequestBudget::current().resilience());
                 let client = shared_openrouter_catalog_client()?;
                 Ok(Self::OpenRouter(OpenRouterKitAdapter {
                     inner,
@@ -1622,7 +1645,7 @@ impl KitAdapter {
                 let client = shared_speakeasy_completions_client()?;
                 Ok(Self::Speakeasy(Box::new(SpeakeasyKitAdapter {
                     provider,
-                    client: agentkit_http::Http::new(client),
+                    client: RequestBudget::current().inference_client(client),
                 })))
             }
         }
@@ -1812,9 +1835,14 @@ impl KitAdapter {
                     anthropic_config((*adapter.config).clone(), effort, metadata)
                 })
                 .map_err(LoopError::InvalidState)?;
-                let inner = AnthropicAdapter::new(provider_config)
-                    .map_err(|error| LoopError::InvalidState(error.to_string()))?
-                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                let client = reqwest::Client::builder()
+                    .build()
+                    .map_err(|error| LoopError::InvalidState(error.to_string()))?;
+                let inner = AnthropicAdapter::with_client(
+                    provider_config,
+                    RequestBudget::current().inference_client(client),
+                )
+                .with_resilience(RequestBudget::current().resilience());
                 inner
                     .start_session(config)
                     .await
@@ -1860,11 +1888,11 @@ impl KitAdapter {
                 .map_err(LoopError::InvalidState)?;
                 // Gemini counts transport bytes as well as decoded events.
                 let client = shared_gemini_transport_client().map_err(LoopError::InvalidState)?;
-                let inner =
-                    GeminiAdapter::with_client(provider_config, agentkit_http::Http::new(client))
-                        .with_resilience(
-                            crate::request_budget::RequestBudget::current().resilience(),
-                        );
+                let inner = GeminiAdapter::with_client(
+                    provider_config,
+                    RequestBudget::current().inference_client(client),
+                )
+                .with_resilience(RequestBudget::current().resilience());
                 inner
                     .start_session(config)
                     .await
@@ -1876,7 +1904,7 @@ impl KitAdapter {
                     provider.chat_id = Some(gram_chat_id(&config.session_id.to_string()));
                 }
                 let inner = CompletionsAdapter::with_client(provider, adapter.client.clone())
-                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                    .with_resilience(RequestBudget::current().resilience());
                 inner.start_session(config).await.map(|inner| {
                     KitSession::Speakeasy(SpeakeasyKitSession {
                         inner,
