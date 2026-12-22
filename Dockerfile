@@ -40,22 +40,15 @@ RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/ca
 
 # Alpine is a separate musl build. Do not copy the glibc artifact above into
 # this stage or add a libc compatibility shim to the runtime image.
-FROM rust:${RUST_VERSION}-alpine${ALPINE_VERSION} AS builder-musl
-
-# Dynamic musl matches the runtime image's shared libstdc++. Keep this scoped
-# to Alpine: this is not a fully static musl distribution.
-ENV RUSTFLAGS="-C target-feature=-crt-static"
-
-RUN apk add --no-cache \
-        build-base \
-        cmake \
-        jemalloc \
-        linux-headers \
-        perl \
-        pkgconf
-
-# Avoid musl allocator contention during parallel Rust compilation.
-ENV LD_PRELOAD=/usr/lib/libjemalloc.so.2
+FROM rust:${RUST_VERSION}-slim-${DEBIAN_SUITE} AS builder-musl
+RUN apt-get update && apt-get install -y --no-install-recommends musl-tools build-essential cmake pkg-config perl linux-libc-dev \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup target add "$(uname -m)-unknown-linux-musl" \
+    && ln -s /usr/include/linux /usr/include/asm-generic /usr/include/$(uname -m)-linux-gnu/asm /usr/include/$(uname -m)-linux-musl/
+ENV RUSTFLAGS="-C target-feature=-crt-static" \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+    CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+    TARGET_CC=musl-gcc
 
 WORKDIR /src
 ARG TARGETARCH
@@ -71,9 +64,11 @@ COPY docs/reference ./docs/reference
 RUN --mount=type=cache,id=kit-cargo-registry,sharing=locked,target=/usr/local/cargo/registry \
     --mount=type=cache,id=kit-musl-target-${TARGETARCH},sharing=locked,target=/src/target \
     if [ "$(du -sm target | cut -f1)" -gt 8192 ]; then cargo clean --release; fi \
-    && cargo build --locked --release --bin kit $CARGO_ARGS \
-    && strip --strip-unneeded target/release/kit \
-    && cp target/release/kit /kit
+    && target="$(uname -m)-unknown-linux-musl" \
+    && cargo build --target "$target" --locked --release --bin kit $CARGO_ARGS \
+    && strip --strip-unneeded target/$target/release/kit \
+    && cp target/$target/release/kit /kit \
+    && readelf -d /kit | grep NEEDED
 
 FROM debian:${DEBIAN_SUITE} AS bookworm
 
