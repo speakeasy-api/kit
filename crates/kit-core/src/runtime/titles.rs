@@ -41,10 +41,7 @@ impl Generator {
         forked: bool,
         accounting: Accounting,
     ) -> Option<Self> {
-        // A transcript append is not hook admission. Auxiliary requests cannot
-        // safely replay inbound edits, denials or outbound policy decisions.
         if !runtime.titles.enabled
-            || runtime.hooks.is_some()
             || runtime.base_depth != 0
             || forked
             || transcript.iter().any(|item| item.kind == ItemKind::User)
@@ -177,6 +174,25 @@ mod tests {
         assert!(generator(&transcript, true).is_none());
         transcript.push(Item::text(ItemKind::User, "already submitted"));
         assert!(generator(&transcript, false).is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::disallowed_methods)]
+    async fn title_setting_applies_with_hooks_configured() {
+        use crate::ahp::test_support::{hooks, observe};
+        use std::sync::Arc;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let (hooks, _backend) = hooks(vec![observe(&["session.start"])]);
+        let runtime = Arc::get_mut(&mut runtime).unwrap();
+        runtime.hooks = Some(hooks);
+        for enabled in [true, false] {
+            runtime.titles.enabled = enabled;
+            let generator =
+                Generator::for_session(runtime, &runtime.adapter, &[], false, Accounting::Disabled);
+            assert_eq!(generator.is_some(), enabled);
+        }
     }
 
     #[test]
