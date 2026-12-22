@@ -379,7 +379,17 @@ impl agentkit_http::HttpClient for Transport {
         if status.is_success() {
             return Ok(response);
         }
-        if matches!(status.as_u16(), 401 | 403) {
+        // A 403 can reject this prompt rather than the shared grant. Only
+        // evict on a credential refusal; the retry policy still owns the send.
+        if status == reqwest::StatusCode::UNAUTHORIZED
+            || (status == reqwest::StatusCode::FORBIDDEN
+                && response
+                    .headers()
+                    .get_all(reqwest::header::WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .any(invalid_bearer_token))
+        {
             let rejected = REQUEST
                 .try_with(|state| state.borrow().acquisition.clone())
                 .ok()
@@ -403,6 +413,41 @@ impl agentkit_http::HttpClient for Transport {
             status.as_u16()
         )))
     }
+}
+
+// RFC 6750: only invalid_token calls for a new token. Split outside
+// quoted strings so a description cannot be mistaken for another parameter.
+fn invalid_bearer_token(header: &str) -> bool {
+    let mut bearer = false;
+    let mut quoted = false;
+    let mut escaped = false;
+    for field in header.split(|ch| {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' if quoted => escaped = true,
+            '"' => quoted = !quoted,
+            ',' if !quoted => return true,
+            _ => {}
+        }
+        false
+    }) {
+        let field = field.trim();
+        let end = field.find([' ', '\t', '=']).unwrap_or(field.len());
+        let rest = field[end..].trim_start();
+        let param = if rest.starts_with('=') {
+            field
+        } else {
+            bearer = field[..end].eq_ignore_ascii_case("Bearer");
+            rest
+        };
+        if bearer
+            && let Some((name, value)) = param.split_once('=')
+            && name.trim_end().eq_ignore_ascii_case("error")
+        {
+            return matches!(value.trim(), "invalid_token" | "\"invalid_token\"");
+        }
+    }
+    false
 }
 
 // Under a finite deadline, classify quota refusals locally: AgentKit doesn't
@@ -514,6 +559,22 @@ pub(super) struct RequestState {
 }
 tokio::task_local! {
     static REQUEST: std::cell::RefCell<RequestState>;
+}
+
+pub(super) fn record_context_overflow() {
+    let _ = REQUEST.try_with(|state| {
+        state.borrow_mut().failure = Some(LoopError::ProviderFailure(Box::new(ProviderFailure {
+            route: Default::default(),
+            reason: ProviderFailureReason::InvalidRequest,
+            last_attempt_reason: Some(ProviderFailureReason::HttpStatus),
+            upstream: ProviderClassification {
+                code: UpstreamErrorKind::ContextLengthExceeded,
+                http_status: Some(400),
+                ..Default::default()
+            },
+            accounting: Default::default(),
+        })));
+    });
 }
 
 impl RequestState {

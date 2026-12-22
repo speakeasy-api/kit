@@ -1727,9 +1727,11 @@ struct ChatGptRetryHintsClient(reqwest::Client);
 #[async_trait]
 impl HttpClient for ChatGptRetryHintsClient {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
-        HttpClient::execute(&self.0, request)
-            .await
-            .and_then(normalize_server_delay)
+        let response = normalize_server_delay(HttpClient::execute(&self.0, request).await?)?;
+        let _ = recovery::RETRY_HINT.try_with(|hint| {
+            hint.set(agentkit_http::retry_hint(response.headers()));
+        });
+        Ok(response)
     }
 }
 

@@ -1576,7 +1576,7 @@ impl KitAdapter {
                     ProviderKind::OpenRouter,
                 );
                 let inner = CompletionsAdapter::with_client(OpenRouterProvider::from(config), http)
-                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                    .with_resilience(super::status_retry::adapter_resilience());
                 let client = shared_openrouter_catalog_client()?;
                 Ok(Self::OpenRouter(OpenRouterKitAdapter {
                     inner,
@@ -1828,7 +1828,7 @@ impl KitAdapter {
                     provider_config,
                     inference_client(client, ProviderKind::Anthropic),
                 )
-                .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                .with_resilience(super::status_retry::adapter_resilience());
                 inner
                     .start_session(config)
                     .await
@@ -1878,7 +1878,7 @@ impl KitAdapter {
                     provider_config,
                     inference_client(client, ProviderKind::Gemini),
                 )
-                .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                .with_resilience(super::status_retry::adapter_resilience());
                 inner
                     .start_session(config)
                     .await
@@ -1890,7 +1890,7 @@ impl KitAdapter {
                     provider.chat_id = Some(gram_chat_id(&config.session_id.to_string()));
                 }
                 let inner = CompletionsAdapter::with_client(provider, adapter.client.clone())
-                    .with_resilience(crate::request_budget::RequestBudget::current().resilience());
+                    .with_resilience(super::status_retry::adapter_resilience());
                 inner.start_session(config).await.map(|inner| {
                     KitSession::Speakeasy(SpeakeasyKitSession {
                         inner,

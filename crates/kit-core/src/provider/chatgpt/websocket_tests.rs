@@ -1118,19 +1118,18 @@ fn http_answer(id: &str) -> String {
         .collect()
 }
 
-#[tokio::test]
-async fn subscription_retries_statuses_until_success() {
-    let (endpoint, peer) = server(|listener| {
-        let (_, first) = http(&listener, "530 Origin Error", "");
-        let (_, second) = http(&listener, "404 Not Found", "");
-        let (_, third) = http(&listener, "200 OK", &http_answer("retried"));
-        assert_eq!(first, second);
-        assert_eq!(first, third);
-    });
+async fn http_session(endpoint: &str) -> ResponsesSession {
+    http_session_with_auth(endpoint, Authentication::bearer("loopback-only")).await
+}
+
+async fn http_session_with_auth(
+    endpoint: &str,
+    authentication: Authentication,
+) -> ResponsesSession {
     let config = subscription_responses_config(
-        &endpoint,
+        endpoint,
         "gpt-5.4".into(),
-        Authentication::bearer("loopback-only"),
+        authentication,
         subscription_resilience(),
         Some(ReasoningEffort::High),
     )
@@ -1140,9 +1139,54 @@ async fn subscription_retries_statuses_until_success() {
         config,
         agentkit_http::Http::new(ChatGptRetryHintsClient(client)),
     );
-    let mut session = ResponsesSession::start(adapter, SessionConfig::new("session"))
+    ResponsesSession::start(adapter, SessionConfig::new("session"))
         .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn subscription_failed_refresh_does_not_replay_a_historical_401() {
+    struct RefusedRefresh;
+    #[async_trait]
+    impl AuthenticationProvider for RefusedRefresh {
+        async fn authenticate(
+            &self,
+            previous: Option<&AuthenticationAttempt>,
+        ) -> Result<AuthenticationAttempt, HttpError> {
+            if previous.is_some() {
+                return Err(HttpError::Other("refresh refused".into()));
+            }
+            Authentication::bearer("loopback-only")
+                .authenticate(None)
+                .await
+        }
+    }
+    let (endpoint, peer) = server(|listener| {
+        http(&listener, "401 Unauthorized", "");
+    });
+    let session = http_session_with_auth(&endpoint, Authentication::new(RefusedRefresh)).await;
+    let error = tokio::time::timeout(WAIT, session.begin(request(false), None))
+        .await
+        .unwrap()
+        .err()
         .unwrap();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, Failure::Authentication);
+    assert_eq!(failure.upstream.http_status, Some(401));
+    assert_eq!(failure.accounting.attempts, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_retries_statuses_until_success() {
+    let (endpoint, peer) = server(|listener| {
+        let (_, first) = http(&listener, "530 Origin Error", "");
+        let (_, second) = http(&listener, "404 Not Found", "");
+        let (_, third) = http(&listener, "200 OK", &http_answer("retried"));
+        assert_eq!(first, second);
+        assert_eq!(first, third);
+    });
+    let mut session = http_session(&endpoint).await;
     let (tx, events) = std::sync::mpsc::channel();
     session.set_retry_observer(Some(Arc::new(move |event| tx.send(event).unwrap())));
     tokio::time::timeout(WAIT, async {
@@ -1169,39 +1213,57 @@ async fn subscription_retries_statuses_until_success() {
 }
 
 #[tokio::test]
-async fn subscription_status_backoff_cancels_and_releases_session() {
+async fn subscription_does_not_replay_an_uncorrelated_reused_socket_failure() {
     let (endpoint, peer) = server(|listener| {
         let mut socket = tungstenite::accept(accept(&listener)).unwrap();
         receive(&mut socket, false);
+        success(&mut socket, "first-response", "first answer");
+        let current = receive_wire(&mut socket);
+        assert_eq!(current["previous_response_id"], "first-response");
         socket
             .send(Message::Text(
                 json!({
-                    "type": "error",
-                    "status": 530,
-                    "error": {"type": "server_error", "status": 530}
+                    "type":"error", "status":530, "error":{"type":"server_error", "status":530}
                 })
                 .to_string()
                 .into(),
             ))
             .unwrap();
-        let mut fresh = tungstenite::accept(accept(&listener)).unwrap();
-        receive(&mut fresh, false);
-        success(&mut fresh, "next", "first answer");
     });
     let mut session = session(&endpoint).await;
+    let mut first = begin(&mut session, false).await;
+    finished(&mut first, "first-response", "first answer").await;
+    drop(first);
+    let mut turn = begin(&mut session, true).await;
+    let error = tokio::time::timeout(WAIT, turn.next_event(None))
+        .await
+        .unwrap()
+        .unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, Failure::ResponseFailed);
+    assert_eq!(failure.accounting.attempts, 1);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
+async fn subscription_honors_rejection_hint_and_releases_session_on_cancel() {
+    let (endpoint, peer) = server(|listener| {
+        http(&listener, "404 Not Found\r\nRetry-After: 30", "");
+        http(&listener, "200 OK", &http_answer("next"));
+    });
+    let mut session = http_session(&endpoint).await;
     let controller = agentkit_core::CancellationController::new();
     let cancellation = controller.handle().checkpoint();
     let (tx, events) = std::sync::mpsc::channel();
     session.set_retry_observer(Some(Arc::new(move |event| {
         tx.send(event).unwrap();
         if let Retry::Scheduled(progress) = event {
-            assert_eq!(progress.upstream.http_status, Some(530));
+            assert_eq!(progress.next_delay, Duration::from_secs(30));
             controller.interrupt();
         }
     })));
-    let mut turn = begin(&mut session, false).await;
     assert!(matches!(
-        tokio::time::timeout(WAIT, turn.next_event(Some(cancellation)))
+        tokio::time::timeout(WAIT, session.begin(request(false), Some(cancellation)))
             .await
             .unwrap(),
         Err(LoopError::Cancelled)
@@ -1210,9 +1272,7 @@ async fn subscription_status_backoff_cancels_and_releases_session() {
     assert!(
         matches!(events.try_recv(), Ok(Retry::Stopped(failure)) if failure.reason == Failure::Cancelled)
     );
-    assert!(events.try_recv().is_err());
-    let mut next = begin(&mut session, false).await;
-    finished(&mut next, "next", "first answer").await;
+    let _next = session.begin(request(false), None).await.unwrap();
     peer.join().unwrap();
 }
 

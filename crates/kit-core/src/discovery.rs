@@ -17,6 +17,9 @@ or {"kind":"yield","reason":"What you checked and why nothing can advance"}."#;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Outcome {
+    /// Internal yield to ACP admission, never a model decision.
+    #[serde(skip)]
+    Steer,
     Pursue {
         title: String,
         rationale: String,
@@ -38,6 +41,7 @@ impl Outcome {
             } => [title, rationale, directive]
                 .iter()
                 .all(|s| !s.trim().is_empty()),
+            Self::Steer => false,
             Self::Yield { reason } => !reason.trim().is_empty(),
         };
         valid.then_some(decision)
@@ -73,17 +77,18 @@ pub(crate) async fn discover(
     let mut retries = 0usize;
     let mut suffix = "";
     loop {
-        let result = Box::pin(Runtime::run_discovery(
+        let pass = Box::pin(Runtime::run_discovery(
             config.clone(),
             depth,
             format!("{INSTRUCTIONS}\n\n{brief}{suffix}"),
             Some(stop.clone()),
             &model,
         ))
-        .await;
-        let released = match result {
-            Ok((text, released)) => {
-                if let Some(outcome) = Outcome::parse(&text) {
+        .await?;
+        match &pass.output {
+            Ok(text) => {
+                if let Some(outcome) = Outcome::parse(text) {
+                    pass.accept();
                     return Ok(outcome);
                 }
                 if !suffix.is_empty() && !policy.is_unbounded() {
@@ -93,28 +98,29 @@ pub(crate) async fn discover(
                 }
                 suffix = "\nReturn only the requested JSON with all fields and nonempty strings.";
                 tracing::warn!("invalid discovery decision; retrying");
-                Some(released)
             }
             // Never restart a failed child with an explicit request deadline.
-            Err(LoopError::Provider(_)) if policy.is_unbounded() => {
+            Err(_) if policy.is_unbounded() => {
                 tracing::warn!("discovery session failed; retrying");
-                None
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(LoopError::Provider(error.to_string())),
         };
         let delay = policy.retry_delay(retries, None);
         retries = retries.saturating_add(1);
         let wait = std::pin::pin!(async {
             // Cleanup is independently owned even if the parent interrupts us.
-            if let Some(released) = released {
-                let _ = released.await;
-            }
+            pass.discard().await.map_err(LoopError::InvalidState)?;
             tokio::time::sleep(delay).await;
+            Ok::<(), LoopError>(())
         });
         let cancelled = std::pin::pin!(stop.cancelled());
         let shutting_down = std::pin::pin!(shutdown.cancelled());
-        if let Either::Left(_) = select(select(cancelled, shutting_down), wait).await {
-            return Err(LoopError::Cancelled);
+        match select(select(cancelled, shutting_down), wait).await {
+            Either::Left(_) => return Err(LoopError::Cancelled),
+            Either::Right((result, _)) => result?,
+        }
+        if crate::compaction::pursuit::steer_waiting() {
+            return Ok(Outcome::Steer);
         }
     }
 }
@@ -137,6 +143,7 @@ mod tests {
             Some(Outcome::Pursue { .. })
         ));
         for response in [
+            r#"{"kind":"steer"}"#,
             "done",
             r#"{"kind":"yield","reason":"  "}"#,
             r#"{"kind":"yield","reason":"blocked","directive":"continue"}"#,

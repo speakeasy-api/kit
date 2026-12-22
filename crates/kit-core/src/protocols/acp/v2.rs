@@ -2914,15 +2914,20 @@ where
         if cancellation.is_cancelled() {
             return Ok(FinishReason::Cancelled);
         }
-        let step = super::prompt_step(
-            driver,
-            cancellation,
-            options.allow_follow_up,
-            options
-                .delivery
-                .as_deref()
-                .map(|p| (p.tasks, p.background_jobs)),
-            &mut progress,
+        let queue = (options.allow_follow_up && options.delivery.is_some())
+            .then(|| context.handle.pending_prompts());
+        let step = crate::compaction::pursuit::with_steers(
+            queue,
+            super::prompt_step(
+                driver,
+                cancellation,
+                options.allow_follow_up,
+                options
+                    .delivery
+                    .as_deref()
+                    .map(|p| (p.tasks, p.background_jobs)),
+                &mut progress,
+            ),
         )
         .await;
         if cancellation.is_cancelled() {
@@ -6939,41 +6944,12 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn structured_prompt_waits_for_background_synthesis_and_consumes_completion() {
-        let turns = Arc::new(AtomicUsize::new(0));
-        let entered = Arc::new(AtomicBool::new(false));
-        let release = Arc::new(Notify::new());
-        let task_manager = AsyncTaskManager::new()
-            .routing(|_request: &agentkit_tools_core::ToolRequest| RoutingDecision::Foreground);
-        let tasks = task_manager.handle();
-        let tools = ToolRegistry::new().with(BlockingTool {
-            spec: ToolSpec {
-                name: ToolName::new(agentkit_tool_compose::COMPOSE_TOOL_NAME),
-                description: "controlled compose tool".into(),
-                input_schema: json!({"type": "object", "additionalProperties": false}),
-                output_schema: None,
-                annotations: ToolAnnotations::default(),
-                metadata: MetadataMap::new(),
-            },
-            entered: Arc::clone(&entered),
-            release: Arc::clone(&release),
-        });
-        let integration = AcpIntegration::default();
-        let recording = RecordingSink::default();
-        let sink = ResponseReplacementSink::new(recording.clone());
-        let session_id = wire::SessionId::new("v2-structured");
-        let activity = native_activity(session_id.clone(), sink.clone());
-        let handle = integration
-            .bind_session(AcpSessionBinding::new(
-                session_id.clone(),
-                SessionId::new("v2-structured-loop"),
-                sink.clone(),
-            ))
-            .unwrap();
-        let background_jobs = BackgroundJobs::default();
-        let pending = handle.pending_prompts();
-        let keys = Arc::new(PromptAdmission::default());
+    async fn prompt_delivery_server(
+        session_id: &wire::SessionId,
+        pending: &agentkit_acp::v2::delivery::PendingPrompts,
+        keys: &Arc<PromptAdmission>,
+        root: &std::path::Path,
+    ) -> (agent_client_protocol::Channel, tokio::task::AbortHandle) {
         let (client_io, agent_io) = agent_client_protocol::Channel::duplex();
         let agent = agent_client_protocol::Agent
             .v2()
@@ -7009,7 +6985,7 @@ mod tests {
             .on_receive_request(
                 {
                     let pending = pending.clone();
-                    let keys = Arc::clone(&keys);
+                    let keys = Arc::clone(keys);
                     async move |request: wire::PromptRequest, responder, cx| {
                         let wait = keys
                             .enqueue(&pending, request, responder.cancellation())
@@ -7021,19 +6997,6 @@ mod tests {
                 agent_client_protocol::on_receive_request!(),
             );
         let server = tokio::spawn(agent.connect_to(agent_io));
-        let root = tempfile::tempdir().unwrap();
-        let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
-        let mut skills = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
-
-        let mut preparation = PromptPreparation {
-            adapter: None,
-            prompt_keys: &keys,
-            runtime: &runtime,
-            skill_catalog: &mut skills,
-            tasks: &tasks,
-            background_jobs: &background_jobs,
-            structured_completion: true,
-        };
         let mut client_io = client_io;
         send_wire(
             &client_io,
@@ -7047,13 +7010,94 @@ mod tests {
                 .get("result")
                 .is_some()
         );
-        send_wire(&client_io, "session/new", 2, json!({"cwd": root.path()}));
+        send_wire(&client_io, "session/new", 2, json!({"cwd": root}));
         assert!(
             receive_wire(&mut client_io, "session/new")
                 .await
                 .get("result")
                 .is_some()
         );
+        (client_io, server.abort_handle())
+    }
+
+    #[tokio::test]
+    async fn discovery_retry_yields_only_while_a_steer_is_pending() {
+        use crate::compaction::pursuit::{steer_waiting, with_steers};
+        let root = tempfile::tempdir().unwrap();
+        let session_id = wire::SessionId::new("discovery-steer");
+        let pending = agentkit_acp::v2::delivery::PendingPrompts::new(session_id.clone());
+        let keys = Arc::new(PromptAdmission::default());
+        let (client, server) =
+            prompt_delivery_server(&session_id, &pending, &keys, root.path()).await;
+        send_wire(
+            &client,
+            "session/prompt",
+            3,
+            json!({
+                "sessionId": session_id, "delivery": "steer",
+                "prompt": [{"type": "text", "text": "change direction"}],
+            }),
+        );
+        timeout(Duration::from_secs(5), pending.ready())
+            .await
+            .unwrap();
+        assert!(with_steers(Some(pending.clone()), async { steer_waiting() }).await);
+        assert!(pending.has_steers());
+        pending.cancel_all();
+        assert!(!with_steers(Some(pending), async { steer_waiting() }).await);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn structured_prompt_waits_for_background_synthesis_and_consumes_completion() {
+        let turns = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(Notify::new());
+        let task_manager = AsyncTaskManager::new()
+            .routing(|_request: &agentkit_tools_core::ToolRequest| RoutingDecision::Foreground);
+        let tasks = task_manager.handle();
+        let tools = ToolRegistry::new().with(BlockingTool {
+            spec: ToolSpec {
+                name: ToolName::new(agentkit_tool_compose::COMPOSE_TOOL_NAME),
+                description: "controlled compose tool".into(),
+                input_schema: json!({"type": "object", "additionalProperties": false}),
+                output_schema: None,
+                annotations: ToolAnnotations::default(),
+                metadata: MetadataMap::new(),
+            },
+            entered: Arc::clone(&entered),
+            release: Arc::clone(&release),
+        });
+        let integration = AcpIntegration::default();
+        let recording = RecordingSink::default();
+        let sink = ResponseReplacementSink::new(recording.clone());
+        let session_id = wire::SessionId::new("v2-structured");
+        let activity = native_activity(session_id.clone(), sink.clone());
+        let handle = integration
+            .bind_session(AcpSessionBinding::new(
+                session_id.clone(),
+                SessionId::new("v2-structured-loop"),
+                sink.clone(),
+            ))
+            .unwrap();
+        let background_jobs = BackgroundJobs::default();
+        let pending = handle.pending_prompts();
+        let keys = Arc::new(PromptAdmission::default());
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
+        let mut skills = skill_catalog::SkillCatalogMonitor::new(&[]).unwrap();
+
+        let mut preparation = PromptPreparation {
+            adapter: None,
+            prompt_keys: &keys,
+            runtime: &runtime,
+            skill_catalog: &mut skills,
+            tasks: &tasks,
+            background_jobs: &background_jobs,
+            structured_completion: true,
+        };
+        let (mut client_io, server) =
+            prompt_delivery_server(&session_id, &pending, &keys, root.path()).await;
         let observer = ResponseReplacementObserver::new(
             integration.clone(),
             sink.clone(),
