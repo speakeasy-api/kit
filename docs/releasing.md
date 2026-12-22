@@ -6,10 +6,15 @@ GitHub Actions builds and publishes release artifacts on demand.
 
 ## Publish a release
 
-Ordinary pull requests do not update release versions. In GitHub, open
-**Actions > release**, select **Run workflow** on `main`, and run it. `sign_macos`
-is enabled by default so macOS CLI releases are signed and notarized whenever
-Apple credentials are configured (which requires an admin to have accepted all
+Ordinary pull requests do not update release versions.
+
+Wait for the **ci** push run on the exact `main` commit to succeed. A passing
+pull request run alone does not qualify. If the push run failed, fix the failure
+or rerun the failed jobs before dispatching the release.
+
+In GitHub, open **Actions > release**, select **Run workflow** on `main`, and run
+it. With `sign_macos` enabled by default, the workflow signs and notarizes the
+macOS CLI when Apple credentials are configured (an admin must accept all
 required Apple agreements in App Store Connect). If notarization fails because
 an Apple agreement is pending, `publish` is blocked for every platform; either
 have the Apple Account Holder accept the agreement and rerun the failed jobs,
@@ -20,9 +25,10 @@ inputs). Do not create or push the release tag first.
 The workflow verifies that the version in `Cargo.toml` matches the latest release
 tag, then examines commits since that tag. Any breaking commit advances the minor
 version; other commits advance the patch version. It prepares a release commit that
-updates `Cargo.toml` and `Cargo.lock`, then runs
-formatting, Clippy, tests, artifact builds, and release-note generation against that
-exact commit.
+updates only `Cargo.toml` and `Cargo.lock`. It reuses the source commit’s CI
+results for formatting, Clippy, and tests. Artifact builds and release notes use
+the versioned commit. On resume, the workflow checks that the tagged tree matches
+the reconstructed version bump.
 
 After every required build succeeds, the workflow atomically advances `main` to the
 release commit and creates the release tag. If `main` advances while the workflow is
@@ -43,6 +49,13 @@ The newly built Linux Kit CLI reviews every change since the previous release an
 writes the GitHub release notes before the workflow attaches the archives and
 checksums. Kit uses the `release-notes` skill with the `RELEASE_NOTES_MODEL` model
 through Speakeasy inference.
+
+## Container build cache
+
+Keep **Sticky Disk Branch Protection** enabled for this repository in Blacksmith.
+The release builders reuse compiled dependencies across releases. Only `main`
+should be able to save changes to those caches. On other branches, check the
+builder’s post-job log for a denied sticky disk commit.
 
 ## Speakeasy workload identity
 
