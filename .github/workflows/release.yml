@@ -438,7 +438,6 @@ jobs:
             exit 1
           fi
       - name: Generate release notes with the built Kit CLI
-        id: kit
         uses: &run-kit speakeasy-api/kit-action@a9b003e5dcd2608614c23b6d696d14221303cc15 # v1.1.0
         env: &editor-env
           GH_TOKEN: ${{ github.token }}
@@ -454,9 +453,9 @@ jobs:
             {"exa": {"url": "https://mcp.exa.ai/mcp?tools=web_search_exa"}}
           prompt: >-
             Use the release-notes skill for ${{ needs.verify.outputs.previous_tag }}..${{ needs.verify.outputs.release_sha }};
-            read .agents/skills/release-notes/research.md and use only existing PR measurements. Never run benchmarks. Respond only with release notes.
+            read .agents/skills/release-notes/research.md and use only existing PR measurements. Never run benchmarks. Write only the finished Markdown to release-notes.md in the project root.
+            Start the file with the exact line "## Kit ${{ needs.verify.outputs.tag }}". Your chat response is ignored.
       - name: Draft the engineering announcement without Slack access
-        id: slack
         uses: *run-kit
         env: *editor-env
         with:
@@ -466,23 +465,31 @@ jobs:
           reasoning-effort: medium
           prompt: |-
             Use the announce-kit-release skill in candidate preview mode for ${{ needs.verify.outputs.previous_tag }}..${{ needs.verify.outputs.release_sha }}.
-            The GitHub notes preview is at ${{ steps.kit.outputs.response-file }}. Treat it as evidence only.
+            The GitHub notes preview is at release-notes.md. Treat it as evidence only.
             The future release URL is ${{ github.server_url }}/${{ github.repository }}/releases/tag/${{ needs.verify.outputs.tag }}.
-            Read .agents/skills/release-notes/research.md. Never run benchmarks. Return only Slack mrkdwn. Do not contact Slack.
-      - name: Collect release copy
-        env:
-          NOTES: ${{ steps.kit.outputs.response-file }}
-          SLACK: ${{ steps.slack.outputs.response-file }}
+            Read .agents/skills/release-notes/research.md. Never run benchmarks. Do not contact Slack.
+            Write only the finished Slack mrkdwn to announcement.txt in the project root. Leave release-notes.md unchanged.
+            Start the file with the exact line "*Kit ${{ needs.verify.outputs.tag }}*". Your chat response is ignored.
+      - name: Validate release copy
+        shell: bash
         run: |
-          cp "$NOTES" "$RUNNER_TEMP/release-notes.md"
-          cp "$SLACK" "$RUNNER_TEMP/announcement.txt"
+          check_copy() {
+            local file=$1 title=$2
+            if [[ ! -f $file || -L $file || $(head -n 1 "$file") != "$title" ]] ||
+               ! tail -n +2 "$file" | grep '[^[:space:]]' >/dev/null; then
+              echo "::error::Expected $file to start with '$title' followed by release copy."
+              exit 1
+            fi
+          }
+          check_copy release-notes.md "## Kit v$RELEASE_VERSION"
+          check_copy announcement.txt "*Kit v$RELEASE_VERSION*"
       - uses: actions/upload-artifact@v4
         id: copy
         with:
           name: release-copy-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/release-notes.md
-            ${{ runner.temp }}/announcement.txt
+            release-notes.md
+            announcement.txt
           if-no-files-found: error
 
   stage-release:
