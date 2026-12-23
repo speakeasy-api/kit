@@ -385,6 +385,7 @@ pub struct SelectableAdapter {
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<OpenRouterApiKey>,
     openai_model_catalog: SubscriptionModelCatalogCache,
+    subscription_binding: Arc<Mutex<Option<String>>>,
     openrouter_catalog: OpenRouterCatalogCache,
     gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
     repair_inherited_effort: Arc<std::sync::atomic::AtomicBool>,
@@ -448,6 +449,7 @@ impl SelectableAdapter {
             credential_storage,
             openrouter_api_key,
             openai_model_catalog: SubscriptionModelCatalogCache::default(),
+            subscription_binding: Arc::new(Mutex::new(None)),
             openrouter_catalog: OpenRouterCatalogCache::default(),
             gemini_non_thinking: Arc::new(Mutex::new(GeminiThinkingCache::default())),
             repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -612,6 +614,7 @@ impl SelectableAdapter {
                 credential_storage: self.credential_storage.clone(),
                 openrouter_api_key: self.openrouter_api_key.clone(),
                 openai_model_catalog: self.openai_model_catalog.clone(),
+                subscription_binding: Arc::new(Mutex::new(None)),
                 openrouter_catalog: self.openrouter_catalog.clone(),
                 gemini_non_thinking: self.gemini_non_thinking.clone(),
                 repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -920,14 +923,54 @@ impl SelectableAdapter {
         Ok(())
     }
 
+    fn record_subscription_binding(&self, binding: &str) {
+        if let Ok(mut guard) = self.subscription_binding.lock() {
+            *guard = Some(binding.to_owned());
+        }
+    }
+
+    fn cached_subscription_catalog(
+        &self,
+    ) -> Result<Option<Arc<super::chatgpt::SubscriptionModelCatalog>>, String> {
+        if self
+            .inference
+            .get(ProviderKind::OpenAiSubscription)
+            .is_some()
+        {
+            return self.openai_model_catalog.cached();
+        }
+        let binding = self
+            .subscription_binding
+            .lock()
+            .map_err(|_| "subscription binding lock is poisoned".to_string())?
+            .clone();
+        Ok(binding.and_then(|binding| self.openai_model_catalog.cached_for_binding(&binding)))
+    }
+
     pub(crate) fn reasoning_efforts(&self) -> Vec<ReasoningEffort> {
         let Ok(model) = self.selection() else {
             return Vec::new();
         };
-        if model.provider == ProviderKind::OpenAiSubscription
-            && let Some(efforts) = self.openai_model_catalog.efforts(&model.model)
-        {
-            return efforts;
+        if model.provider == ProviderKind::OpenAiSubscription {
+            let efforts = if self
+                .inference
+                .get(ProviderKind::OpenAiSubscription)
+                .is_some()
+            {
+                self.openai_model_catalog.efforts(&model.model)
+            } else {
+                self.subscription_binding
+                    .lock()
+                    .ok()
+                    .and_then(|binding| binding.clone())
+                    .and_then(|binding| {
+                        self.openai_model_catalog
+                            .efforts_for_binding(&binding, &model.model)
+                    })
+            };
+            if let Some(efforts) = efforts {
+                return efforts;
+            }
         }
         if model.provider == ProviderKind::Gemini
             && is_gemini_thinking_vetoed(&self.gemini_non_thinking, &model.model)
@@ -944,7 +987,7 @@ impl SelectableAdapter {
         .collect()
     }
 
-    fn inherited_effort_rejected(&self, active: &SessionSelection) -> bool {
+    async fn inherited_effort_rejected(&self, active: &SessionSelection) -> bool {
         let Some(effort) = active.reasoning_effort.filter(ReasoningEffort::is_level) else {
             return false;
         };
@@ -952,12 +995,25 @@ impl SelectableAdapter {
         match active.model.provider {
             ProviderKind::Gemini => is_gemini_thinking_vetoed(&self.gemini_non_thinking, model),
             // A failed fetch is not evidence that a saved selection is obsolete.
-            ProviderKind::OpenAiSubscription => self
-                .openai_model_catalog
-                .cached()
-                .ok()
-                .flatten()
-                .is_some_and(|catalog| !catalog.supports_effort(model, effort)),
+            ProviderKind::OpenAiSubscription => {
+                if self
+                    .inference
+                    .get(ProviderKind::OpenAiSubscription)
+                    .is_some()
+                {
+                    return self
+                        .openai_model_catalog
+                        .cached()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|catalog| !catalog.supports_effort(model, effort));
+                }
+                let binding =
+                    super::chatgpt::current_native_binding(&self.credential_storage).await;
+                binding
+                    .and_then(|binding| self.openai_model_catalog.cached_for_binding(&binding))
+                    .is_some_and(|catalog| !catalog.supports_effort(model, effort))
+            }
             _ => false,
         }
     }
@@ -972,8 +1028,7 @@ impl SelectableAdapter {
         };
         let custom = matches!(effort, ReasoningEffort::Custom(_));
         let supported = if model.provider == ProviderKind::OpenAiSubscription {
-            self.openai_model_catalog
-                .cached()?
+            self.cached_subscription_catalog()?
                 .map_or(!custom, |catalog| {
                     catalog.supports_effort(&model.model, effort)
                 })
@@ -1012,10 +1067,11 @@ impl SelectableAdapter {
         if let (KitAdapter::OpenAiSubscription(adapter), Some(effort)) = (provider, level) {
             // Resolve the current credentials even on a warm cache. A setter
             // must not persist an unverified effort when discovery fails.
-            let catalog = adapter
-                .model_catalog()
+            let (catalog, binding) = adapter
+                .model_catalog_with_binding()
                 .await
                 .map_err(|error| error.to_string())?;
+            self.record_subscription_binding(&binding);
             if !catalog.supports_effort(&model.model, effort) {
                 return Err(format!(
                     "OpenAI model {} does not advertise reasoning effort {}",
@@ -1140,6 +1196,7 @@ pub struct SelectableSession {
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<OpenRouterApiKey>,
     openai_model_catalog: SubscriptionModelCatalogCache,
+    subscription_binding: Arc<Mutex<Option<String>>>,
     openrouter_catalog: OpenRouterCatalogCache,
     gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
     inference: super::inference::Instances,
@@ -1201,8 +1258,8 @@ impl ModelAdapter for SelectableAdapter {
             Ok(inner) => inner,
             Err(error)
                 if repair_inherited
-                    && (self.inherited_effort_rejected(&active)
-                        || matches!(active.reasoning_effort, Some(ReasoningEffort::Custom(_)))) =>
+                    && (matches!(active.reasoning_effort, Some(ReasoningEffort::Custom(_)))
+                        || self.inherited_effort_rejected(&active).await) =>
             {
                 // A saved catalog-only effort cannot be sent without positive
                 // discovery. Attach at default without rewriting its transcript.
@@ -1232,6 +1289,9 @@ impl ModelAdapter for SelectableAdapter {
             }
             Err(error) => return Err(error),
         };
+        if let KitSession::OpenAiSubscription(native) = &inner {
+            self.record_subscription_binding(native.authentication_binding());
+        }
         Ok(SelectableSession {
             foreground_route: Some(self.foreground_route.clone()),
             pending_route: route,
@@ -1239,6 +1299,7 @@ impl ModelAdapter for SelectableAdapter {
             credential_storage: self.credential_storage.clone(),
             openrouter_api_key: self.openrouter_api_key.clone(),
             openai_model_catalog: self.openai_model_catalog.clone(),
+            subscription_binding: Arc::clone(&self.subscription_binding),
             openrouter_catalog: self.openrouter_catalog.clone(),
             gemini_non_thinking: self.gemini_non_thinking.clone(),
             inference: self.inference.clone(),
@@ -1424,6 +1485,11 @@ impl ModelSession for SelectableSession {
             .start_session_with_modes(self.config.clone(), selected.execution_modes)
             .await;
             self.replace_active(selected, replacement)?;
+            if let KitSession::OpenAiSubscription(native) = &self.inner
+                && let Ok(mut guard) = self.subscription_binding.lock()
+            {
+                *guard = Some(native.authentication_binding().to_owned());
+            }
             self.pending_route = route;
         }
         if let Some(prompt) = crate::ahp::take_admitted_prompt(&mut request) {
@@ -3353,18 +3419,22 @@ async fn fetch_context_window(
     model: &str,
     memory_cache: &OpenRouterCatalogCache,
 ) -> Result<u64, String> {
-    if let Some(cached) = memory_cache.get(url)
-        && let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0)
-    {
-        return Ok(window);
+    if let Some(cached) = memory_cache.get(url) {
+        if let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0) {
+            return Ok(window);
+        }
+        // A fresh live catalog in memory lacks context metadata for this model:
+        // confirm live instead of falling back to an older disk snapshot.
+    } else {
+        let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
+        if let Some((cached, super::catalog_cache::CacheFreshness::Fresh)) =
+            super::catalog_cache::load::<DiscoveredModels>(url, &cache_key)
+            && let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0)
+        {
+            return Ok(window);
+        }
     }
     let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
-    if let Some((cached, super::catalog_cache::CacheFreshness::Fresh)) =
-        super::catalog_cache::load::<DiscoveredModels>(url, &cache_key)
-        && let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0)
-    {
-        return Ok(window);
-    }
     let generation = memory_cache.begin_live_fetch();
     let response = client
         .get(url)
@@ -5704,6 +5774,7 @@ mod tests {
             credential_storage: Default::default(),
             openrouter_api_key: None,
             openai_model_catalog: Default::default(),
+            subscription_binding: Arc::new(Mutex::new(None)),
             openrouter_catalog: Default::default(),
             gemini_non_thinking: Default::default(),
             inference: Default::default(),

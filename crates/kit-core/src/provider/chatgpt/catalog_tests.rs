@@ -229,6 +229,84 @@ async fn title_cache_confirms_omissions_live_and_published_reads_are_binding_sco
 }
 
 #[tokio::test]
+async fn empty_background_refresh_preserves_usable_catalog_and_retries() {
+    let (adapter, listener, _directory) = adapter().await;
+    let record = auth::test_support::token_record("loopback-only", "account", "generation");
+    let credential_binding = record.binding().unwrap();
+
+    // Seed a usable live catalog first, then mark its timestamp stale so the next
+    // lookup triggers a background refresh.
+    let (initial, ()) = tokio::join!(adapter.model_catalog(), async {
+        respond(request(&listener).await, "200 OK", CATALOG).await;
+    });
+    let initial = initial.unwrap();
+    let stale_ts = super::super::catalog_cache::now_secs()
+        .saturating_sub(super::super::catalog_cache::FRESH_TTL.as_secs() + 60);
+    adapter
+        .model_catalog
+        .publish_if_same_binding(&credential_binding, Arc::clone(&initial), stale_ts)
+        .await;
+
+    // Background refresh returns an empty listing: usable snapshot stays intact
+    // and `refreshing` is cleared so a subsequent lookup retries.
+    let (first_stale, ()) = tokio::join!(adapter.model_catalog(), async {
+        respond(request(&listener).await, "200 OK", r#"{"models":[]}"#).await;
+    });
+    assert_eq!(first_stale.unwrap().visible_models(), vec!["gpt-5.4"]);
+    for _ in 0..50 {
+        let still_refreshing = adapter
+            .model_catalog
+            .entry
+            .lock()
+            .await
+            .as_ref()
+            .is_some_and(|e| e.refreshing);
+        if !still_refreshing {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        !adapter
+            .model_catalog
+            .entry
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .refreshing
+    );
+
+    // Subsequent lookup triggers a retry and publishes the recovered catalog.
+    let recovered =
+        r#"{"models":[{"slug":"gpt-5.5","context_window":272000,"visibility":"list"}]}"#;
+    let (_second_stale, ()) = tokio::join!(adapter.model_catalog(), async {
+        respond(request(&listener).await, "200 OK", recovered).await;
+    });
+    for _ in 0..50 {
+        if adapter
+            .model_catalog
+            .cached()
+            .unwrap()
+            .is_some_and(|c| c.visible_models.iter().any(|m| m == "gpt-5.5"))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        adapter
+            .model_catalog
+            .cached()
+            .unwrap()
+            .unwrap()
+            .visible_models
+            .iter()
+            .any(|m| m == "gpt-5.5")
+    );
+}
+
+#[tokio::test]
 async fn effort_validation_on_cold_start_and_resume() {
     use crate::provider::{ModelSelection, ProviderKind, SelectableAdapter, inference};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
