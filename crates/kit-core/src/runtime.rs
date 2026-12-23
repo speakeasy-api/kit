@@ -48,7 +48,7 @@ use crate::{
     },
 };
 
-mod catalog;
+pub(crate) mod catalog;
 pub(crate) mod mcp_skills;
 mod published_skill;
 
@@ -61,8 +61,25 @@ mod published_skill;
     clippy::disallowed_methods,
     clippy::disallowed_macros
 )]
-mod test_support {
+pub(crate) mod test_support {
     use super::*;
+
+    pub(crate) fn current_skills_from_skills(skills: Arc<[Skill]>) -> CurrentSkills {
+        let local_len = skills.len();
+        let snapshot = Arc::new(catalog::Snapshot {
+            local_len,
+            skills: Arc::clone(&skills),
+            ..Default::default()
+        });
+        CurrentSkills {
+            local_len,
+            skills,
+            snapshot: Some(snapshot),
+            resolved: None,
+            _generation: None,
+            _plugin_runtime: None,
+        }
+    }
 
     #[tokio::test]
     async fn workspace_runtime_preserves_launch_relative_child_credentials() {
@@ -781,6 +798,8 @@ pub(crate) struct AcpDriver {
         >,
     >,
     pub skills: Arc<[Skill]>,
+    pub skill_snapshot: Option<Arc<catalog::Snapshot>>,
+    pub catalog_subscription: Option<tokio::sync::watch::Receiver<catalog::Inventory>>,
     pub mcp: crate::tools::mcp::McpRuntime,
     pub tasks: TaskManagerHandle,
     pub background_jobs: BackgroundJobs,
@@ -2045,7 +2064,7 @@ impl Runtime {
         cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
         cache.merged = next_merged;
-        self.catalog.publish(&current);
+        let _ = self.catalog.publish(&current);
         Ok(current.skills)
     }
 
@@ -2056,13 +2075,13 @@ impl Runtime {
         }
         let mut cache = self.skill_scan.lock().await;
         let cached_local = cache.local_snapshot.clone();
-        let (current, next_local, next_merged) = self
+        let (mut current, next_local, next_merged) = self
             .scan_skills(true, cached_local, cache.merged.as_ref())
             .await?;
         cache.polled = Some((tokio::time::Instant::now(), Arc::clone(&current.skills)));
         cache.local_snapshot = next_local;
         cache.merged = next_merged;
-        self.catalog.publish(&current);
+        current.snapshot = Some(self.catalog.publish(&current));
         Ok(current)
     }
 
@@ -2284,6 +2303,7 @@ impl Runtime {
             CurrentSkills {
                 skills,
                 resolved: snapshot,
+                snapshot: None,
                 _generation: generation,
                 local_len,
                 _plugin_runtime: self.plugin_runtime.clone(),
@@ -3258,9 +3278,11 @@ impl Runtime {
             adapter,
             override_observer,
         ) = setup_session.await?;
-        let current_skills = self.current_skills().await.map_err(AcpRuntimeError::Loop)?;
+        let (current_skills, catalog_subscription) =
+            self.session_skills().await.map_err(AcpRuntimeError::Loop)?;
         let skills = self.fresh_skills();
         let skill_catalog = current_skills.skills;
+        let skill_snapshot = current_skills.snapshot;
         let prompt_cache_key = crate::tools::subagent::prompt_cache_key(&session_id);
         let foreground = adapter.clone().with_titles(if hook_child || is_fork {
             None
@@ -3381,6 +3403,8 @@ impl Runtime {
             subagents,
             driver,
             skills: skill_catalog,
+            skill_snapshot,
+            catalog_subscription,
             mcp,
             tasks,
             background_jobs,
@@ -3425,6 +3449,7 @@ impl Runtime {
 
 pub(crate) struct CurrentSkills {
     pub(crate) skills: Arc<[Skill]>,
+    pub(crate) snapshot: Option<Arc<catalog::Snapshot>>,
     local_len: usize,
     resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
     _generation: Option<tokio::sync::OwnedRwLockReadGuard<()>>,

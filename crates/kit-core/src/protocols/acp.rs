@@ -2187,9 +2187,13 @@ impl Server {
         let background_jobs = driver.background_jobs.clone();
         let tasks = driver.tasks.clone();
         let structured_completion = driver.structured_completion;
-        let skill_catalog = skill_catalog::SkillCatalogMonitor::new(&driver.skills)
-            .map(|monitor| monitor.with_mcp(driver.mcp.clone()))
-            .map_err(|error| record_acp_runtime_failure(&session_id, "skill_catalog", error))?;
+        let skill_catalog = skill_catalog::SkillCatalogMonitor::new_from_snapshot(
+            &driver.skills,
+            driver.skill_snapshot.as_deref(),
+        )
+        .map(|monitor| monitor.with_mcp(driver.mcp.clone()))
+        .map_err(|error| record_acp_runtime_failure(&session_id, "skill_catalog", error))?;
+        let catalog_subscription = driver.catalog_subscription;
         let (tx, rx) = mpsc::channel(8);
         let (persistence, persistence_rx) = mpsc::channel(8);
         let metadata_observer = driver.adapter.session_observer();
@@ -2283,10 +2287,16 @@ impl Server {
                         metadata.v1(),
                     ))
                 },));
-                let polling = std::pin::pin!(skill_catalog::poll_commands(runtime, |commands| {
-                    let _ = connection
-                        .send_notification(available_commands_update(session_id.clone(), commands));
-                }));
+                let polling = std::pin::pin!(skill_catalog::poll_commands_with_subscription(
+                    runtime,
+                    catalog_subscription,
+                    |commands| {
+                        let _ = connection.send_notification(available_commands_update(
+                            session_id.clone(),
+                            commands,
+                        ));
+                    }
+                ));
                 // Dropping the losing future unsubscribes this session from the catalog.
                 let _ = select(actor, select(polling, info)).await;
             }
@@ -3447,7 +3457,7 @@ async fn drive_runtime_prompt<S: ModelSession>(
         .map_err(AcpRuntimeError::Loop)?;
     background_jobs.begin_turn();
     skill_catalog
-        .submit(&current.skills, items, |items| driver.submit_input(items))
+        .submit_current(&current, items, |items| driver.submit_input(items))
         .map_err(|error| match error {
             skill_catalog::SubmitError::Catalog(error) => {
                 record_acp_runtime_failure(session_id, "skill_catalog", error)

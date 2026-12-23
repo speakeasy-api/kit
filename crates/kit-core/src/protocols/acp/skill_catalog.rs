@@ -41,19 +41,35 @@ pub(super) fn commands(skills: &[Skill]) -> Vec<(String, String)> {
     commands
 }
 
+#[cfg(test)]
 pub(super) async fn poll_commands(
     runtime: std::sync::Arc<crate::runtime::Runtime>,
+    publish: impl FnMut(Vec<(String, String)>),
+) {
+    poll_commands_with_subscription(runtime, None, publish).await;
+}
+
+pub(super) async fn poll_commands_with_subscription(
+    runtime: std::sync::Arc<crate::runtime::Runtime>,
+    subscription: Option<tokio::sync::watch::Receiver<crate::runtime::catalog::Inventory>>,
     mut publish: impl FnMut(Vec<(String, String)>),
 ) {
-    let mut catalog = runtime.subscribe_catalog().await;
-    let mut previous = None;
+    let mut catalog = match subscription {
+        Some(receiver) => receiver,
+        None => runtime.subscribe_catalog().await,
+    };
+    let mut previous: Option<std::sync::Arc<[(String, String)]>> = None;
     loop {
         // Release the watch read guard before calling into the session sink.
         let snapshot = catalog.borrow_and_update().clone();
-        if let Some(skills) = snapshot {
-            let current = commands(&skills);
-            if previous.as_ref() != Some(&current) {
-                publish(current.clone());
+        if let Some(snapshot) = snapshot {
+            let current =
+                std::sync::Arc::clone(snapshot.commands.get_or_init(|| commands(&snapshot).into()));
+            let unchanged = previous
+                .as_ref()
+                .is_some_and(|prev| std::sync::Arc::ptr_eq(prev, &current) || prev == &current);
+            if !unchanged {
+                publish(current.to_vec());
                 previous = Some(current);
             }
         }
@@ -145,11 +161,12 @@ pub(super) fn expand_items(skills: &[Skill], items: &mut [Item]) {
 const MAX_NOTIFICATION_BYTES: usize = 2_048;
 const MAX_REPORTED_CHANGES: usize = 64;
 
-type Catalog = BTreeMap<String, blake3::Hash>;
+pub(crate) type LocalCatalog = BTreeMap<String, blake3::Hash>;
+type Catalog = LocalCatalog;
 
 #[derive(Debug)]
 pub(super) enum SubmitError<E> {
-    Catalog(serde_json::Error),
+    Catalog(String),
     Submit(E),
 }
 
@@ -169,45 +186,142 @@ struct FingerprintFrontmatter<'a> {
 }
 
 pub(super) struct SkillCatalogMonitor {
-    bootstrap: Catalog,
-    baseline: Catalog,
+    bootstrap: std::sync::Arc<Catalog>,
+    baseline: std::sync::Arc<Catalog>,
+    last_local_skills: Option<std::sync::Arc<[Skill]>>,
+    last_remote_empty: bool,
     mcp: Option<crate::tools::mcp::McpRuntime>,
 }
 
+fn cached_local_catalog(
+    skills: &[Skill],
+    snapshot: Option<&crate::runtime::catalog::Snapshot>,
+) -> Result<std::sync::Arc<Catalog>, String> {
+    if let Some(snapshot) = snapshot {
+        return snapshot
+            .fingerprints
+            .get_or_init(|| {
+                catalog(skills)
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .clone();
+    }
+    catalog(skills)
+        .map(std::sync::Arc::new)
+        .map_err(|error| error.to_string())
+}
+
 impl SkillCatalogMonitor {
-    pub(super) fn new(skills: &[Skill]) -> serde_json::Result<Self> {
-        let baseline = catalog(skills)?;
+    #[cfg(test)]
+    pub(super) fn new(skills: &[Skill]) -> Result<Self, String> {
+        let baseline = std::sync::Arc::new(catalog(skills).map_err(|error| error.to_string())?);
         Ok(Self {
-            bootstrap: baseline.clone(),
+            bootstrap: std::sync::Arc::clone(&baseline),
             baseline,
+            last_local_skills: None,
+            last_remote_empty: true,
+            mcp: None,
+        })
+    }
+
+    pub(super) fn new_from_snapshot(
+        skills: &std::sync::Arc<[Skill]>,
+        snapshot: Option<&crate::runtime::catalog::Snapshot>,
+    ) -> Result<Self, String> {
+        let baseline = cached_local_catalog(skills, snapshot)?;
+        Ok(Self {
+            bootstrap: std::sync::Arc::clone(&baseline),
+            baseline,
+            last_local_skills: Some(std::sync::Arc::clone(skills)),
+            last_remote_empty: true,
             mcp: None,
         })
     }
 
     pub(super) fn with_mcp(mut self, mcp: crate::tools::mcp::McpRuntime) -> Self {
-        self.baseline.extend(
-            mcp.skill_inventory()
-                .into_iter()
-                .map(|remote| (remote.selector(), remote.skill.fingerprint)),
-        );
-        self.bootstrap.clone_from(&self.baseline);
+        if !mcp.skill_inventory_is_empty() {
+            let inventory = mcp.skill_inventory();
+            if !inventory.is_empty() {
+                let mut merged = (*self.baseline).clone();
+                merged.extend(
+                    inventory
+                        .into_iter()
+                        .map(|remote| (remote.selector(), remote.skill.fingerprint)),
+                );
+                let merged = std::sync::Arc::new(merged);
+                self.bootstrap = std::sync::Arc::clone(&merged);
+                self.baseline = merged;
+                self.last_remote_empty = false;
+            }
+        }
         self.mcp = Some(mcp);
         self
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn submit<E>(
         &mut self,
         skills: &[Skill],
+        user_items: Vec<Item>,
+        submit: impl FnOnce(Vec<Item>) -> Result<(), E>,
+    ) -> Result<(), SubmitError<E>> {
+        self.submit_impl(skills, None, None, user_items, submit)
+    }
+
+    pub(super) fn submit_current<E>(
+        &mut self,
+        current: &crate::runtime::CurrentSkills,
+        user_items: Vec<Item>,
+        submit: impl FnOnce(Vec<Item>) -> Result<(), E>,
+    ) -> Result<(), SubmitError<E>> {
+        if self
+            .last_local_skills
+            .as_ref()
+            .is_some_and(|prev| std::sync::Arc::ptr_eq(prev, &current.skills))
+            && self.last_remote_empty
+            && self
+                .mcp
+                .as_ref()
+                .is_none_or(crate::tools::mcp::McpRuntime::skill_inventory_is_empty)
+        {
+            return submit(user_items).map_err(SubmitError::Submit);
+        }
+        self.submit_impl(
+            &current.skills,
+            Some(&current.skills),
+            current.snapshot.as_deref(),
+            user_items,
+            submit,
+        )
+    }
+
+    fn submit_impl<E>(
+        &mut self,
+        skills: &[Skill],
+        skills_arc: Option<&std::sync::Arc<[Skill]>>,
+        snapshot: Option<&crate::runtime::catalog::Snapshot>,
         mut user_items: Vec<Item>,
         submit: impl FnOnce(Vec<Item>) -> Result<(), E>,
     ) -> Result<(), SubmitError<E>> {
-        let mut current = catalog(skills).map_err(SubmitError::Catalog)?;
-        let remote_inventory = self.mcp.as_ref().map(|mcp| mcp.skill_inventory());
-        if let Some(inventory) = &remote_inventory {
-            for remote in inventory {
-                current.insert(remote.selector(), remote.skill.fingerprint);
+        let local = cached_local_catalog(skills, snapshot).map_err(SubmitError::Catalog)?;
+        let remote_inventory = self
+            .mcp
+            .as_ref()
+            .filter(|mcp| !mcp.skill_inventory_is_empty())
+            .map(crate::tools::mcp::McpRuntime::skill_inventory)
+            .filter(|inventory| !inventory.is_empty());
+        let remote_empty = remote_inventory.is_none();
+        let current = match &remote_inventory {
+            Some(inventory) => {
+                let mut merged = (*local).clone();
+                for remote in inventory {
+                    merged.insert(remote.selector(), remote.skill.fingerprint);
+                }
+                std::sync::Arc::new(merged)
             }
-        }
+            None => local,
+        };
         let changed = self.baseline != current;
         if changed {
             let mut descriptions = skills
@@ -236,6 +350,8 @@ impl SkillCatalogMonitor {
         if changed {
             self.baseline = current;
         }
+        self.last_local_skills = skills_arc.cloned();
+        self.last_remote_empty = remote_empty;
         Ok(())
     }
 }
@@ -540,6 +656,18 @@ mod tests {
         );
         edited.description = "Updated description".into();
         assert_ne!(commands(&[original]), commands(&[edited]));
+    }
+
+    #[tokio::test]
+    async fn empty_settled_mcp_skill_server_keeps_empty_inventory_fast_path() {
+        use crate::tools::mcp::refresh_tests::{Peer, runtime};
+
+        let peer = Peer::with_protocol(Vec::new(), true).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mcp = runtime(&directory.path().join("mcp.json"), &[("server", &peer)]).await;
+        let _ = mcp.discover_skills(None).await.unwrap();
+        assert!(mcp.skill_inventory().is_empty());
+        assert!(mcp.skill_inventory_is_empty());
     }
 
     #[tokio::test]
@@ -950,6 +1078,84 @@ mod tests {
             .submit(
                 &skills,
                 vec![Item::text(ItemKind::User, "hello")],
+                |items| {
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(items[0].kind, ItemKind::User);
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn monitor_reuses_snapshot_fingerprints_and_preserves_baseline_on_failed_submit() {
+        let unchanged =
+            crate::runtime::test_support::current_skills_from_skills(std::sync::Arc::from(vec![
+                skill("existing", "body"),
+            ]));
+        let first = SkillCatalogMonitor::new_from_snapshot(
+            &unchanged.skills,
+            unchanged.snapshot.as_deref(),
+        )
+        .unwrap();
+        let mut second = SkillCatalogMonitor::new_from_snapshot(
+            &unchanged.skills,
+            unchanged.snapshot.as_deref(),
+        )
+        .unwrap();
+        assert!(
+            unchanged
+                .snapshot
+                .as_ref()
+                .unwrap()
+                .fingerprints
+                .get()
+                .is_some()
+        );
+        assert!(std::sync::Arc::ptr_eq(&first.baseline, &second.baseline));
+
+        // Fast path with pointer-identical Arc<[Skill]> emits no notification.
+        second
+            .submit_current(
+                &unchanged,
+                vec![Item::text(ItemKind::User, "hello")],
+                |items| {
+                    assert_eq!(items.len(), 1);
+                    assert_eq!(items[0].kind, ItemKind::User);
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+
+        // Failed submission after a catalog change must not advance baseline or fast-path pointer.
+        let updated =
+            crate::runtime::test_support::current_skills_from_skills(std::sync::Arc::from(vec![
+                skill("existing", "body"),
+                skill("added", "new"),
+            ]));
+        let err =
+            second.submit_current(&updated, vec![Item::text(ItemKind::User, "try")], |items| {
+                assert_eq!(items.len(), 2);
+                Err::<(), _>("submit failed")
+            });
+        assert!(matches!(err, Err(SubmitError::Submit("submit failed"))));
+        // Retry with the same updated Arc must still emit the catalog update notification.
+        second
+            .submit_current(
+                &updated,
+                vec![Item::text(ItemKind::User, "retry")],
+                |items| {
+                    assert_eq!(items.len(), 2);
+                    assert_eq!(items[0].kind, agentkit_core::ItemKind::Notification);
+                    Ok::<_, ()>(())
+                },
+            )
+            .unwrap();
+        // Subsequent prompt with the same Arc now hits the fast path (no duplicate notification).
+        second
+            .submit_current(
+                &updated,
+                vec![Item::text(ItemKind::User, "steady")],
                 |items| {
                     assert_eq!(items.len(), 1);
                     assert_eq!(items[0].kind, ItemKind::User);
