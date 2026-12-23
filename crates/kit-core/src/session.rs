@@ -2131,7 +2131,7 @@ impl SessionObserver {
         writer
             .lock
             .filesystem()?
-            .require_disk(&writer.path)
+            .sync_file_barrier(&writer.path)
             .map_err(|error| format!("session transcript is not durable: {error}"))
     }
 
@@ -2493,10 +2493,11 @@ impl Writer {
             return Err("child checkpoint could not be persisted".into());
         }
         // Unlike ordinary best-effort transcript output, a lifecycle checkpoint
-        // must reach disk before a mutable prompt or explicit deletion proceeds.
+        // must reach disk with a full barrier before a mutable prompt or
+        // explicit deletion proceeds.
         self.lock
             .filesystem()?
-            .require_disk(&self.path)
+            .sync_file_barrier(&self.path)
             .map_err(|error| format!("child checkpoint is not durable: {error}"))
     }
 

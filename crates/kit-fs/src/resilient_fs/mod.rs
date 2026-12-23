@@ -2315,6 +2315,56 @@ impl Fs {
         }
         Ok(())
     }
+    /// Drains any pending buffered operations touching `path` under the current
+    /// lease and flushes the file with a full durability barrier (`sync_all`,
+    /// i.e. `F_FULLFSYNC` on macOS). Used by explicit checkpoints after fast
+    /// `append_durable` writes that only executed `sync_data`.
+    pub fn sync_file_barrier<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        let path = self.norm(path.as_ref())?;
+        let mut s = self.state()?;
+        let report = self.recover_locked(&mut s);
+        self.rebase(&mut s)?;
+        Self::prune(&mut s);
+        if s.pending.iter().any(|p| p.action.touches(&path)) {
+            return Err(report.blocked.unwrap_or_else(|| {
+                error(
+                    io::ErrorKind::WouldBlock,
+                    "bounded recovery has pending work",
+                )
+            }));
+        }
+        if s.lost_creates.iter().any(|lost| lost == &path) {
+            return Err(error(
+                io::ErrorKind::AlreadyExists,
+                "buffered exclusive create lost destination conflict",
+            ));
+        }
+        self.authority(&path)?;
+        self.secure_path(&s, &path, false)?;
+        let file = self.service.backend.open(
+            &path,
+            &DiskOpenOptions {
+                write: true,
+                append: true,
+                ..Default::default()
+            },
+        )?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(error(io::ErrorKind::InvalidInput, "not a regular file"));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if meta.nlink() > 1 {
+                return Err(error(
+                    io::ErrorKind::Unsupported,
+                    "hard-linked mutation unsupported",
+                ));
+            }
+        }
+        file.sync_all()
+    }
     fn secure_path_disk(&self, path: &Path, final_link: bool) -> io::Result<()> {
         let mut cur = PathBuf::new();
         for c in path.components() {

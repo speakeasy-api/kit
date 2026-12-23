@@ -8,6 +8,8 @@ enum Point {
     Open,
     Write,
     Sync,
+    SyncData,
+    SyncAll,
     Rename,
     Mkdir,
     DirectorySync,
@@ -134,10 +136,12 @@ impl BackendFile for InjectedFile {
         self.disk.set_len(n)
     }
     fn sync_data(&self) -> io::Result<()> {
+        self.faults.check(Point::SyncData)?;
         self.faults.check(Point::Sync)?;
         self.disk.sync_data()
     }
     fn sync_all(&self) -> io::Result<()> {
+        self.faults.check(Point::SyncAll)?;
         self.faults.check(Point::Sync)?;
         self.disk.sync_all()
     }
@@ -3197,4 +3201,57 @@ fn preparation_namespace_filesystem_is_read_only() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert!(!new_file.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn append_durable_uses_sync_data_while_sync_file_barrier_enforces_sync_all() {
+    let t = Fixture::new();
+    let transcript = t.path("session.jsonl");
+    t.fs.replace_private(&transcript, b"initial\n").unwrap();
+
+    let file = OpenOptions::new()
+        .read(true)
+        .append(true)
+        .open_in(&t.fs, &transcript)
+        .unwrap();
+
+    // Healthy append_durable must use sync_data and must not invoke sync_all.
+    t.faults.arm(Point::SyncAll, libc::EIO);
+    file.append_durable(b"turn-1\n").unwrap();
+    assert_eq!(native::read(&transcript).unwrap(), b"initial\nturn-1\n");
+
+    // Explicit checkpoint barrier must invoke sync_all and fail closed on error.
+    let err = t.fs.sync_file_barrier(&transcript).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+
+    // Once sync_all succeeds, sync_file_barrier completes cleanly.
+    t.faults.clear();
+    t.fs.sync_file_barrier(&transcript).unwrap();
+
+    // ENOSPC on sync_data alone triggers append_durable's atomic fallback (sync_all).
+    t.faults.arm(Point::SyncData, libc::ENOSPC);
+    file.append_durable(b"turn-1b\n").unwrap();
+    assert_eq!(t.fs.status().pending_operations, 0);
+    assert_eq!(
+        native::read(&transcript).unwrap(),
+        b"initial\nturn-1\nturn-1b\n"
+    );
+
+    // ENOSPC on sync (both fast sync_data and fallback sync_all) buffers append_durable
+    // and recovers cleanly via sync_file_barrier once storage is healthy again.
+    t.faults.arm(Point::Sync, libc::ENOSPC);
+    file.append_durable(b"turn-2\n").unwrap();
+    assert_eq!(t.fs.status().pending_operations, 1);
+    assert_eq!(
+        native::read(&transcript).unwrap(),
+        b"initial\nturn-1\nturn-1b\n"
+    );
+    t.faults.clear();
+    t.fs.sync_file_barrier(&transcript).unwrap();
+    assert_eq!(t.fs.status().pending_operations, 0);
+    assert_eq!(
+        native::read(&transcript).unwrap(),
+        b"initial\nturn-1\nturn-1b\nturn-2\n"
+    );
 }
