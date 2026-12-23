@@ -2588,6 +2588,11 @@ impl Runtime {
             let saved_reasoning_effort = opened.reasoning_effort;
             let pending_creation = (!request.resume).then(|| opened.observer.clone());
             let skills = self.fresh_skills();
+            let foreground = adapter.clone().with_titles(titles::Generator::for_session(
+                self,
+                &opened,
+                crate::protocols::acp::usage::Accounting::Disabled,
+            ));
             let subagents = self
                 .subagents
                 .fresh()
@@ -2634,7 +2639,7 @@ impl Runtime {
                 .cancellation(controller.handle())
                 .observer(crate::fatal::RetryLog)
                 .model(
-                    HookedAdapter::new(adapter.clone(), self.hooks.clone(), trigger)
+                    HookedAdapter::new(foreground, self.hooks.clone(), trigger)
                         .with_child(self.base_depth > 0),
                 )
                 .telemetry(self.agentkit_telemetry())
@@ -2654,13 +2659,6 @@ impl Runtime {
                 ));
             }
             let input = Item::text(ItemKind::User, prompt);
-            let title = titles::Generator::for_session(
-                self,
-                &adapter,
-                &opened.transcript,
-                opened.forked_from.is_some(),
-                crate::protocols::acp::usage::Accounting::Disabled,
-            );
             let agent = builder
                 .mutator(compactor)
                 .transcript_observer(opened.observer)
@@ -2690,20 +2688,13 @@ impl Runtime {
                 pending_creation,
                 pending_selection_persist,
                 saved_reasoning_effort,
-                title,
             ))
         };
         // No model tool work is launched until drive_with_tasks below. Dropping
         // async startup here must never replace the execution cleanup path.
         // Provider-owned blocking credential workers still retain their existing
         // deadline and runtime-shutdown ownership; this is not their quiescence.
-        let (
-            mut driver,
-            pending_creation,
-            pending_selection_persist,
-            saved_reasoning_effort,
-            title,
-        ) = {
+        let (mut driver, pending_creation, pending_selection_persist, saved_reasoning_effort) = {
             let startup = std::pin::pin!(startup);
             let cancellation = std::pin::pin!(cancelled.cancelled());
             match select(cancellation, startup).await {
@@ -2722,9 +2713,6 @@ impl Runtime {
                 observer.set_reasoning_effort(effective_effort)?;
             }
         }
-        if let Some(generator) = &title {
-            generator.subscribe();
-        }
         let result = {
             let cancellation = std::pin::pin!(cancelled.cancelled());
             let run = std::pin::pin!(drive_with_tasks(
@@ -2738,8 +2726,6 @@ impl Runtime {
                 Either::Right((result, _)) => result,
             }
         };
-        // One-shot titles are best effort. Never delay the foreground answer.
-        drop(title);
         // The outer cancellation select can drop the drive future before the
         // loop emits its terminal event. Retire after that borrow is released;
         // this is a no-op if the driver already finished the cancelled turn.
@@ -3311,6 +3297,15 @@ impl Runtime {
         let skill_catalog = current_skills.skills;
         let skill_snapshot = current_skills.snapshot;
         let prompt_cache_key = crate::tools::subagent::prompt_cache_key(&session_id);
+        let foreground = adapter.clone().with_titles(if hook_child || is_fork {
+            None
+        } else {
+            titles::Generator::for_session(
+                self,
+                &opened,
+                crate::protocols::acp::usage::Accounting::Title(context.activity.clone()),
+            )
+        });
         let subagents = self
             .subagents
             .fresh_for_workspace(additional_directories, parent_context)
@@ -3357,7 +3352,7 @@ impl Runtime {
                 ),
                 inner: crate::protocols::acp::v2::identity::Adapter {
                     enabled: context.response_attempt_replacement,
-                    inner: HookedAdapter::new(adapter.clone(), self.hooks.clone(), trigger)
+                    inner: HookedAdapter::new(foreground, self.hooks.clone(), trigger)
                         .with_child(hook_child)
                         .with_resumed_from(fork_source)
                         .with_parent_event(hook_parent_event)
@@ -3392,20 +3387,7 @@ impl Runtime {
                 crate::ahp::PromptRecord::Session(opened.observer.clone()),
             ));
         }
-        // Record the append before the title observer checks writer eligibility.
         builder = builder.transcript_observer(opened.observer);
-        if !hook_child
-            && !is_fork
-            && let Some(generator) = titles::Generator::for_session(
-                self,
-                &adapter,
-                &opened.transcript,
-                opened.forked_from.is_some(),
-                crate::protocols::acp::usage::Accounting::Title(context.activity),
-            )
-        {
-            builder = builder.transcript_observer(generator);
-        }
         let session_incarnation = opened.session_incarnation.clone();
         let driver = builder
             .mutator(compactor)

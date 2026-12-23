@@ -68,7 +68,13 @@ pub(super) async fn respond(mut stream: TcpStream, status: &str, body: &str) {
 
 pub(super) async fn discovered(session: &OpenAiSubscriptionSession) {
     tokio::time::timeout(WAIT, async {
-        while !session.context_window.worker.is_finished() {
+        while !session
+            .context_window
+            .worker
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
             tokio::task::yield_now().await;
         }
     })
@@ -85,114 +91,12 @@ pub(super) async fn discovered(session: &OpenAiSubscriptionSession) {
 }
 
 #[tokio::test]
-async fn title_catalog_requires_matching_login_and_advertised_low_effort() {
-    let (mut adapter, listener, _directory) = adapter().await;
-    adapter.config.model = "gpt-5.4-mini".into();
-    adapter.reasoning_effort = Some(ReasoningEffort::Low);
-    let record = auth::test_support::token_record("loopback-only", "account", "generation");
-    let binding = binding_string(&record.binding().unwrap());
-    let low = r#"{"models":[{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
-    // Mismatched foreground binding fails before touching the network.
-    assert!(adapter.title_binding(Some("another-login")).await.is_err());
-    for (expected, catalog, eligible) in [
-        (Some(binding.as_str()), low, Some(true)),
-        (None, low, Some(true)),
-        (Some(binding.as_str()), CATALOG, Some(false)),
-        (
-            None,
-            r#"{"models":[{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#,
-            Some(false),
-        ),
-        (
-            None,
-            r#"{"models":[{"slug":"gpt-5.4-mini","visibility":"list"}]}"#,
-            None,
-        ),
-    ] {
-        let (result, ()) = tokio::join!(adapter.title_binding(expected), async {
-            respond(request(&listener).await, "200 OK", catalog).await;
-        });
-        assert_eq!(
-            result.ok(),
-            eligible.map(|available| available.then(|| binding.clone()))
-        );
-    }
-}
-
-#[tokio::test]
-async fn title_catalog_reuses_fresh_live_cache_and_refreshes_disk_cache() {
-    let (adapter, listener, directory) = adapter().await;
-    let record = auth::test_support::token_record("loopback-only", "account", "generation");
-    let credential_binding = record.binding().unwrap();
-    let binding = binding_string(&credential_binding);
-    let body = r#"{"models":[{"slug":"gpt-5.4","context_window":272000,"visibility":"list"},{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
-
-    // Populate the shared catalog cache via a live foreground fetch.
-    let (catalog, ()) = tokio::join!(adapter.model_catalog(), async {
-        respond(request(&listener).await, "200 OK", body).await;
-    });
-    assert!(!catalog.unwrap().from_disk);
-
-    // Title discovery sharing the same cache reuses the fresh live catalog with no HTTP call.
-    let mut title_adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
-        SubscriptionConfig::new("gpt-5.4-mini".into())
-            .unwrap()
-            .with_credential_storage(adapter.config.credential_storage.clone()),
-        Some(ReasoningEffort::Low),
-        adapter.model_catalog.clone(),
-    )
-    .unwrap();
-    title_adapter.catalog_client.endpoint = adapter.catalog_client.endpoint.clone();
-    assert_eq!(
-        title_adapter.title_binding(Some(&binding)).await.unwrap(),
-        Some(binding.clone())
-    );
-
-    // A disk-backed (from_disk = true) cached entry must not satisfy title discovery without
-    // a live fetch; once refreshed live, the upgraded cache serves subsequent title calls.
-    let disk_catalog =
-        CachedSubscriptionCatalog::from(adapter.model_catalog.cached().unwrap().unwrap().as_ref())
-            .into_catalog();
-    assert!(disk_catalog.from_disk);
-    adapter
-        .model_catalog
-        .publish_if_same_binding(
-            &credential_binding,
-            Arc::new(disk_catalog),
-            super::super::catalog_cache::now_secs(),
-        )
-        .await;
-    let (refreshed, ()) = tokio::join!(title_adapter.title_binding(Some(&binding)), async {
-        respond(request(&listener).await, "200 OK", body).await;
-    });
-    assert_eq!(refreshed.unwrap(), Some(binding.clone()));
-    assert_eq!(
-        title_adapter.title_binding(Some(&binding)).await.unwrap(),
-        Some(binding)
-    );
-
-    // Credential replacement invalidates the previous binding's live cache.
-    let replacement =
-        auth::test_support::token_record("new-token", "new-account", "new-generation");
-    let new_binding = binding_string(&replacement.binding().unwrap());
-    crate::credentials::CredentialStorage::Filesystem(directory.path().into())
-        .entry("openai-subscription", "subscription")
-        .save(&serde_json::to_vec(&replacement).unwrap())
-        .unwrap();
-    let (replaced, ()) = tokio::join!(title_adapter.title_binding(Some(&new_binding)), async {
-        respond(request(&listener).await, "200 OK", body).await;
-    });
-    assert_eq!(replaced.unwrap(), Some(new_binding));
-}
-
-#[tokio::test]
-async fn title_cache_confirms_omissions_live_and_published_reads_are_binding_scoped() {
+async fn published_reads_are_nonblocking_and_binding_scoped() {
     let (adapter, listener, _directory) = adapter().await;
     let record = auth::test_support::token_record("loopback-only", "account", "generation");
     let credential_binding = record.binding().unwrap();
     let binding = binding_string(&credential_binding);
 
-    // Seed cache with a live catalog that omits gpt-5.4-mini.
     let (catalog, ()) = tokio::join!(adapter.model_catalog(), async {
         respond(request(&listener).await, "200 OK", CATALOG).await;
     });
@@ -210,22 +114,6 @@ async fn title_cache_confirms_omissions_live_and_published_reads_are_binding_sco
             .is_none()
     );
     drop(_held);
-
-    // Cached omission must confirm live and pick up newly advertised title model.
-    let mut title_adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
-        SubscriptionConfig::new("gpt-5.4-mini".into())
-            .unwrap()
-            .with_credential_storage(adapter.config.credential_storage.clone()),
-        Some(ReasoningEffort::Low),
-        adapter.model_catalog.clone(),
-    )
-    .unwrap();
-    title_adapter.catalog_client.endpoint = adapter.catalog_client.endpoint.clone();
-    let with_title = r#"{"models":[{"slug":"gpt-5.4","context_window":272000,"visibility":"list"},{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
-    let (result, ()) = tokio::join!(title_adapter.title_binding(Some(&binding)), async {
-        respond(request(&listener).await, "200 OK", with_title).await;
-    });
-    assert_eq!(result.unwrap(), Some(binding));
 }
 
 #[tokio::test]
@@ -559,6 +447,31 @@ async fn effort_presets_are_ordered_per_model_and_checked_at_session_start() {
 }
 
 #[tokio::test]
+async fn title_sessions_skip_catalog_discovery_and_keep_proxy_model() {
+    let (mut native, listener, _directory) = adapter().await;
+    native.reasoning_effort = Some(ReasoningEffort::High);
+    let endpoint = format!(
+        "http://{}/llm/openai/v1/responses",
+        listener.local_addr().unwrap()
+    );
+    let mut proxy = native
+        .clone()
+        .with_proxy(&endpoint, Authentication::bearer("proxy-token"))
+        .unwrap();
+    proxy.reasoning_effort = None;
+    proxy.execution_modes.persistent = true;
+    for (adapter, model) in [(native, "gpt-6-luna"), (proxy, "gpt-5.4")] {
+        let session = tokio::select! {
+            result = adapter.start_subscription(SessionConfig::new("title"), SessionPurpose::Title) => result.unwrap(),
+            _ = listener.accept() => panic!("title startup requested the model catalog"),
+        };
+        assert_eq!(session.inner.model.as_deref(), Some(model));
+        assert!(session.context_window.worker.is_none());
+        assert!(session.pending_hint.is_none());
+    }
+}
+
+#[tokio::test]
 async fn context_discovery_does_not_block_start_and_retries_failed_http() {
     let (adapter, listener, _directory) = adapter().await;
     // The peer cannot reply until startup returns: the timeout is only a
@@ -587,7 +500,12 @@ async fn context_discovery_cancellation_releases_cache_initialization() {
         .await
         .unwrap();
     let mut pending = request(&listener).await;
-    let worker = session.context_window.worker.abort_handle();
+    let worker = session
+        .context_window
+        .worker
+        .as_ref()
+        .unwrap()
+        .abort_handle();
     drop(session);
     tokio::time::timeout(WAIT, async {
         while !worker.is_finished() {
@@ -625,7 +543,13 @@ async fn context_discovery_stops_when_credentials_change() {
         .unwrap();
     respond(first, "503 Service Unavailable", "").await;
     tokio::time::timeout(WAIT, async {
-        while !session.context_window.worker.is_finished() {
+        while !session
+            .context_window
+            .worker
+            .as_ref()
+            .unwrap()
+            .is_finished()
+        {
             tokio::task::yield_now().await;
         }
     })

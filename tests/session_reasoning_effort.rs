@@ -12,6 +12,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 async fn cli_resume_restores_effort_instead_of_changed_process_default() {
     for initial_effort in ["high", "default"] {
         let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir(home.path().join(".kit")).unwrap();
+        std::fs::write(
+            home.path().join(".kit/config.toml"),
+            "[titles]\nenabled = false\n",
+        )
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/stream", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {

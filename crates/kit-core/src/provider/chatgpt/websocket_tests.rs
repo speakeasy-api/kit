@@ -486,6 +486,36 @@ async fn subscription_auto_reuses_websocket_with_authoritative_finished_output_a
 }
 
 #[tokio::test]
+async fn proxy_title_stops_on_the_first_malformed_stream() {
+    let (endpoint, peer) = server(|listener| {
+        let mut socket = tungstenite::accept(accept(&listener)).unwrap();
+        let wire: Value = serde_json::from_str(socket.read().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(wire["model"], "custom-model");
+        assert_transcript(&wire, false);
+        socket.send(Message::Text("invalid-json".into())).unwrap();
+    });
+    let adapter =
+        OpenAiSubscriptionAdapter::new(SubscriptionConfig::new("custom-model".into()).unwrap())
+            .unwrap()
+            .with_proxy(&endpoint, Authentication::bearer("proxy-token"))
+            .unwrap();
+    let mut session = adapter
+        .start_subscription(SessionConfig::new("session"), SessionPurpose::Title)
+        .await
+        .unwrap();
+    let mut turn = begin(&mut session, false).await;
+    let result = tokio::time::timeout(WAIT, turn.next_event(None))
+        .await
+        .unwrap();
+    peer.join().unwrap();
+    let Err(LoopError::ProviderFailure(failure)) = result else {
+        panic!("expected a protocol failure")
+    };
+    assert_eq!(failure.reason, Failure::Protocol);
+    assert_eq!(failure.accounting.attempts, 1);
+}
+
+#[tokio::test]
 async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_only_with_consent() {
     futures_util::future::join_all(
         [

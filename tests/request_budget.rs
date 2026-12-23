@@ -41,7 +41,7 @@ async fn assert_stream_budget_case(configured: u64, cli: Option<u64>, succeeds: 
     std::fs::create_dir(home.path().join(".kit")).unwrap();
     std::fs::write(
         home.path().join(".kit/config.toml"),
-        format!("request_budget_seconds = {configured}\n"),
+        format!("request_budget_seconds = {configured}\n[titles]\nenabled = false\n"),
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

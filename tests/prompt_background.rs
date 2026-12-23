@@ -78,6 +78,12 @@ async fn run_background_case(background: Option<serde_json::Value>, scenario: &'
     #[cfg(unix)]
     let is_signal = scenario == "TERM" || scenario == "INT";
     let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join(".kit")).unwrap();
+    std::fs::write(
+        home.path().join(".kit/config.toml"),
+        "[titles]\nenabled = false\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     let exit_pipe = if is_signal {
         Some(open_exit_pipe(&home.path().join("exit-pipe")).await)

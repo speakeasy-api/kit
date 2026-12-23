@@ -38,21 +38,13 @@ A session ID must be 1–128 ASCII letters, digits, `-`, or `_`. `kit prompt` us
 
 ## Automatic session titles
 
-Kit initially shows a prompt excerpt. For a new top-level session, Kit can send up to 1,000 characters of the current user message in the first foreground model request to a low-cost model on the same provider. This background request can count toward usage or incur API charges. It does not change your conversation model. Kit keeps the excerpt if discovery or generation fails or the session cannot save a title. A one-shot `kit prompt` does not wait for a title after the answer finishes.
+Kit initially shows a prompt excerpt for a new top-level session. By default, Kit requests a title in the background and saves it when it’s ready. ACP clients receive the title on the next metadata refresh. If the request fails or the session ends first, Kit keeps the excerpt without retrying. A one-shot `kit prompt` does not wait for a title.
 
-Kit requests at most 64 output tokens where the provider supports that limit. ChatGPT subscriptions use GPT-5.4 mini with low reasoning, a timeout, and a streamed-text cutoff because the subscription endpoint does not support a token limit. On Speakeasy, Kit uses the session’s project and the public model catalog. The project can reject the model or capture the request as a separate chat.
+Kit sends up to 1,000 characters of your first accepted prompt to the same provider. Kit prefers a low-cost model for direct connections and uses your conversation model with a [subscription proxy](subscription-proxy.md) or [workload identity](workload-inference.md). The request can count toward usage or incur API charges. On Speakeasy, the session’s project can reject the model or record the request as a separate chat.
 
 If an agent hook edits the prompt, Kit uses the edited text. Kit excludes rejected prompts and context added by hooks from title requests. The separate title request does not run agent hooks again.
 
-To keep the excerpt without making a title request, run `kit config set titles.enabled false` and restart Kit. The defaults in `~/.kit/config.toml` are:
-
-```toml
-[titles]
-enabled = true
-cross_provider_fallback = false
-```
-
-Set `cross_provider_fallback = true` to allow Kit to send the prompt excerpt to another signed-in provider if the session provider has no eligible model. Kit checks ChatGPT, Gemini, OpenRouter, then Anthropic, skipping the session provider. Speakeasy sessions stay within their original project. Once Kit sends the title request, it does not retry with another provider.
+To keep the excerpt without making a title request, run `kit config set titles.enabled false` and restart Kit. Kit accepts `titles.cross_provider_fallback` for compatibility but ignores it. Title requests always stay with the session provider.
 
 ## Recovering from full storage
 

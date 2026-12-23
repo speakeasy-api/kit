@@ -38,15 +38,10 @@ impl Fixture {
         fs::create_dir(&root).unwrap();
         let root = root.canonicalize().unwrap();
         fs::create_dir(home.path().join(".kit")).unwrap();
-        fs::write(
-            home.path().join(".kit/config.toml"),
-            "provider = \"openrouter\"\nmodel = \"test/model\"\ncredential_store = \"memory\"\n",
-        )
-        .unwrap();
         let credential = home.path().join("token");
         fs::write(&credential, TOKEN).unwrap();
         fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
-        Self {
+        let fixture = Self {
             home,
             root,
             credential,
@@ -56,7 +51,18 @@ impl Fixture {
                 .timeout(WAIT)
                 .build()
                 .unwrap(),
-        }
+        };
+        // Most gateway fixtures control each foreground request individually.
+        fixture.configure_titles(false);
+        fixture
+    }
+
+    fn configure_titles(&self, enabled: bool) {
+        fs::write(
+            self.home.path().join(".kit/config.toml"),
+            format!("provider = 'openrouter'\nmodel = 'test/model'\ncredential_store = 'memory'\n[titles]\nenabled = {enabled}\n"),
+        )
+        .unwrap();
     }
 
     fn command(&self) -> Command {
@@ -1440,7 +1446,7 @@ async fn controlled_provider() -> (
 
 async fn title_test_models() -> axum::Json<Value> {
     axum::Json(
-        json!({"data":[{"id":"test/model","context_length":128000},{"id":"test/switched","context_length":128000},{"id":"google/gemini-2.5-flash-lite"}]}),
+        json!({"data":[{"id":"test/model","context_length":128000},{"id":"test/switched","context_length":128000},{"id":"openai/gpt-5.4-nano"}]}),
     )
 }
 
@@ -1452,8 +1458,9 @@ async fn generated_title_skips_denied_prompt_in_persistent_session() {
 }
 
 async fn assert_title_after_denial(event: &str) {
-    let (mut fixture, mut requests, provider) = controlled_provider().await;
-    fixture.provider_url = fixture.provider_url.replace("/stream", "/chat/completions");
+    let (fixture, mut requests, provider) = controlled_provider().await;
+    // This endpoint has no model catalog. Titles must still use the admitted prompt.
+    fixture.configure_titles(true);
     let agents = fixture.root.join(".agents");
     fs::create_dir_all(&agents).unwrap();
     let script = r#"import json, sys
@@ -1503,19 +1510,20 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
         }
     }
     client.start_prompt(6, id, "accepted question").await;
-    let mut models = Vec::new();
+    let mut saw_title = false;
     for _ in 0..2 {
         let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-        models.push(body["model"].as_str().unwrap().to_owned());
+        assert_eq!(body["model"], "test/model");
         let messages = body["messages"].to_string();
         assert!(messages.contains("accepted question"), "{messages}");
-        if body["model"] == "google/gemini-2.5-flash-lite" {
+        if body["max_completion_tokens"] == 64 {
+            assert!(!saw_title);
+            saw_title = true;
             assert!(!messages.contains("denied sentinel"), "{event}: {messages}");
         }
         release.send("Answer").unwrap();
     }
-    models.sort();
-    assert_eq!(models, ["google/gemini-2.5-flash-lite", "test/model"]);
+    assert!(saw_title);
     client.wait_idle().await;
     client.detach().await;
     stop_gateway(&mut gateway).await;
@@ -1523,8 +1531,9 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
 }
 
 #[tokio::test]
-async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_listing() {
+async fn generated_title_arrives_over_acp_during_the_next_turn_and_survives_listing() {
     let (mut fixture, mut requests, provider) = controlled_provider().await;
+    fixture.configure_titles(true);
     fixture.provider_url = fixture.provider_url.replace("/stream", "/chat/completions");
     let (mut gateway, url) = fixture.gateway().await;
     let mut client = SdkClient::connect(&url).await;
@@ -1560,16 +1569,23 @@ async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_lis
         (second, first)
     };
     assert_eq!(main.0["model"], "test/switched");
-    assert_eq!(title.0["model"], "google/gemini-2.5-flash-lite");
+    assert_eq!(title.0["model"], "openai/gpt-5.4-nano");
     assert_eq!(title.0["max_completion_tokens"], 64);
     assert!(title.0["tools"].is_null() || title.0["tools"] == json!([]));
     main.1.send("Foreground answer").unwrap();
     client.wait_idle().await;
+    // The first turn ended; ACP should publish the title without waiting for this turn either.
+    client.start_prompt(7, id, "In-flight question").await;
+    let (pending, finish) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
+    assert_eq!(pending["model"], "test/switched");
     title.1.send("Unicode search failure").unwrap();
     timeout(WAIT, async {
         while let Some(TransportFrame::Single(message)) = client.channel.rx.next().await {
             let message = serde_json::to_value(message).unwrap();
             let update = &message["params"]["update"];
+            if message["method"] == "session/update" {
+                client.updates.push(update.clone());
+            }
             if update["sessionUpdate"] == "session_info_update"
                 && update["title"] == "Unicode search failure"
             {
@@ -1581,6 +1597,8 @@ async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_lis
     })
     .await
     .expect("missing generated title");
+    finish.send("In-flight answer").unwrap();
+    client.wait_idle().await;
     let list = client.request(4, "session/list", json!({})).await;
     assert_eq!(
         list["result"]["sessions"][0]["title"], "Unicode search failure",
@@ -1594,7 +1612,7 @@ async fn generated_title_arrives_over_acp_after_foreground_turn_and_survives_lis
             .to_string()
             .contains("Unicode search failure")
     );
-    release.send("Second answer").unwrap();
+    release.send("Final answer").unwrap();
     client.wait_idle().await;
     client.detach().await;
     let mut resumed = fixture.bridge_options(&url, Some(id), true);

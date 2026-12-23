@@ -26,7 +26,8 @@ def run(version, background, notice_support=True):
         (root / ".kit").mkdir()
         release = root / "release"
         config = ('provider = "openrouter"\nmodel = "test/model"\n'
-                  'credential_store = "memory"\n[acp.retry]\ncommand = "python3"\n'
+                  'credential_store = "memory"\n[titles]\nenabled = false\n'
+                  '[acp.retry]\ncommand = "python3"\n'
                   f'args = {json.dumps([CHILD, str(version), str(release)])}\n')
         (root / ".kit/config.toml").write_text(config)
         requests = []
