@@ -29,7 +29,7 @@ async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
         let mut buffer = [0; 4096];
         let body = loop {
             let n = stream.read(&mut buffer).await.unwrap();
-            // A short prompt can finish and cancel title discovery after TCP
+            // A short prompt can finish and cancel a title request after TCP
             // connect but before HTTP dispatch. Keep serving resumed prompts.
             if n == 0 && request.is_empty() {
                 continue 'connections;
@@ -296,7 +296,7 @@ async fn resumed_prompt_restores_overrides_and_falls_back_from_the_recorded_mode
     std::fs::create_dir_all(home.path().join(".kit")).unwrap();
     std::fs::write(
         home.path().join(".kit/config.toml"),
-        "provider = \"openrouter\"\nmodel = \"test/default\"\n",
+        "provider = \"openrouter\"\nmodel = \"test/default\"\n[titles]\nenabled = false\n",
     )
     .unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

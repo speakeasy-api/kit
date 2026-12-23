@@ -2044,11 +2044,6 @@ impl SessionObserver {
         Ok(())
     }
 
-    pub(crate) fn can_save_generated_title(&self) -> bool {
-        self.metadata_writer()
-            .is_ok_and(|writer| writer.session_incarnation.is_some())
-    }
-
     /// Only the transcript owner writes the generated title. Manual renames use
     /// a separate file and win regardless of write or buffered replay order.
     pub(crate) fn save_generated_title(&self, title: &str) -> Result<(), String> {
@@ -9373,7 +9368,6 @@ mod tests {
             assert_eq!(listed[0].title.as_deref(), Some(title));
         };
         check(&opened.observer, "Prompt excerpt");
-        assert!(opened.observer.can_save_generated_title());
         opened
             .observer
             .save_generated_title("Initial    title❤️")
@@ -11204,7 +11198,6 @@ mod tests {
             assert_eq!(writer.generation, generation);
         }
         assert!(!transcript_path(root.path(), "abc").exists());
-        assert!(!opened.observer.can_save_generated_title());
         assert!(opened.observer.save_generated_title("Stale title").is_err());
         assert!(!generated_title_path(&scoped_directory(root.path()), "abc").exists());
         drop(other);

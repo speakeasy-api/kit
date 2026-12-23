@@ -133,26 +133,6 @@ impl SubscriptionModelCatalogCache {
         )
     }
 
-    /// Returns a fresh, live-fetched (non-disk) catalog already cached for `binding`.
-    async fn cached_fresh_live(
-        &self,
-        binding: &auth::CredentialBinding,
-    ) -> Option<Arc<SubscriptionModelCatalog>> {
-        let now = super::catalog_cache::now_secs();
-        let entry = self.entry.lock().await;
-        let current = entry.as_ref()?;
-        if current.binding != *binding {
-            return None;
-        }
-        let (catalog, ts) = current.catalog.get()?;
-        if catalog.from_disk || catalog.visible_models.is_empty() {
-            return None;
-        }
-        (super::catalog_cache::classify_timestamp(*ts, now)
-            == Some(super::catalog_cache::CacheFreshness::Fresh))
-        .then(|| Arc::clone(catalog))
-    }
-
     /// Replace the cached snapshot only when the live binding still matches.
     async fn publish_if_same_binding(
         &self,
@@ -559,6 +539,12 @@ pub struct OpenAiSubscriptionAdapter {
     model_catalog: SubscriptionModelCatalogCache,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SessionPurpose {
+    Foreground,
+    Title,
+}
+
 impl OpenAiSubscriptionAdapter {
     pub fn new(config: SubscriptionConfig) -> Result<Self, String> {
         Self::new_with_reasoning_effort(config, None)
@@ -626,9 +612,11 @@ impl OpenAiSubscriptionAdapter {
         &self,
         config: OpenAIResponsesConfig,
         session: SessionConfig,
+        purpose: SessionPurpose,
     ) -> Result<(ResponsesSession, Option<Box<PendingModeHint>>), LoopError> {
         let modes = self.execution_modes;
-        let pending = (self.reasoning_effort.is_none()
+        let pending = (purpose == SessionPurpose::Foreground
+            && self.reasoning_effort.is_none()
             && config.reasoning_effort.is_none()
             && (modes.persistent || modes.ultra))
             .then(|| {
@@ -995,14 +983,7 @@ impl OpenAiSubscriptionAdapter {
                 .await;
             return Ok(arc);
         }
-        self.native_catalog_live().await.map(|(catalog, _)| catalog)
-    }
 
-    // Return the identity used for the HTTP lookup, not a second read of the
-    // credential store that may have changed while discovery was in flight.
-    async fn native_catalog_live(
-        &self,
-    ) -> Result<(Arc<SubscriptionModelCatalog>, String), LoopError> {
         let deadline = auth::checked_deadline(MODEL_CATALOG_AUTH_TIMEOUT)
             .map_err(|error| LoopError::Provider(error.to_string()))?;
         let credentials = load_credentials(
@@ -1013,23 +994,13 @@ impl OpenAiSubscriptionAdapter {
         let binding = credentials
             .binding()
             .map_err(|error| LoopError::Provider(error.to_string()))?;
-        self.native_catalog_live_with_credentials(&credentials, &binding, deadline)
-            .await
-    }
-
-    async fn native_catalog_live_with_credentials(
-        &self,
-        credentials: &auth::TokenRecord,
-        binding: &auth::CredentialBinding,
-        deadline: std::time::Instant,
-    ) -> Result<(Arc<SubscriptionModelCatalog>, String), LoopError> {
         let catalog = tokio::time::timeout_at(
             deadline.into(),
             Self::fetch_live_with_credentials(
                 &self.catalog_client,
                 &self.config.credential_storage,
-                credentials,
-                binding,
+                &credentials,
+                &binding,
                 MODEL_CATALOG_AUTH_TIMEOUT,
                 deadline,
             ),
@@ -1052,67 +1023,9 @@ impl OpenAiSubscriptionAdapter {
         }
         let arc = Arc::new(catalog);
         self.model_catalog
-            .publish_if_same_binding(binding, Arc::clone(&arc), now)
+            .publish_if_same_binding(&binding, Arc::clone(&arc), now)
             .await;
-        Ok((arc, binding_string(binding)))
-    }
-
-    pub(super) async fn title_binding(
-        &self,
-        foreground: Option<&str>,
-    ) -> Result<Option<String>, LoopError> {
-        if !matches!(self.route, Route::Native)
-            || self.reasoning_effort != Some(ReasoningEffort::Low)
-        {
-            return Err(protocol("invalid subscription title route"));
-        }
-        let deadline = auth::checked_deadline(MODEL_CATALOG_AUTH_TIMEOUT)
-            .map_err(|error| LoopError::Provider(error.to_string()))?;
-        let credentials = load_credentials(
-            self.config.credential_storage.clone(),
-            MODEL_CATALOG_AUTH_TIMEOUT,
-        )
-        .await?;
-        let credential_binding = credentials
-            .binding()
-            .map_err(|error| LoopError::Provider(error.to_string()))?;
-        let actual_binding = binding_string(&credential_binding);
-        if foreground.is_some_and(|expected| expected != actual_binding) {
-            return Err(protocol("unconfirmed subscription title catalog"));
-        }
-        // Reuse only positive hits from the fresh live cache; confirm omissions live
-        // so a newly advertised model is never suppressed or routed to fallback.
-        if let Some(cached) = self
-            .model_catalog
-            .cached_fresh_live(&credential_binding)
-            .await
-            && cached.visible_models.contains(&self.config.model)
-            && cached
-                .efforts
-                .get(&self.config.model)
-                .is_some_and(|levels| levels.presets.contains(&ReasoningEffort::Low))
-        {
-            return Ok(Some(actual_binding));
-        }
-        let (catalog, binding) = self
-            .native_catalog_live_with_credentials(&credentials, &credential_binding, deadline)
-            .await?;
-        if foreground.is_some_and(|expected| expected != binding)
-            || catalog.visible_models.is_empty()
-        {
-            return Err(protocol("unconfirmed subscription title catalog"));
-        }
-        if !catalog.visible_models.contains(&self.config.model) {
-            return Ok(None);
-        }
-        let levels = catalog
-            .efforts
-            .get(&self.config.model)
-            .ok_or_else(|| protocol("unconfirmed subscription title effort"))?;
-        Ok(levels
-            .presets
-            .contains(&ReasoningEffort::Low)
-            .then_some(binding))
+        Ok(arc)
     }
 
     /// Foreground lookup: bounded as a whole, including waiting on a background
@@ -1161,15 +1074,44 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
     type Session = OpenAiSubscriptionSession;
 
     async fn start_session(&self, session: SessionConfig) -> Result<Self::Session, LoopError> {
+        self.start_subscription(session, SessionPurpose::Foreground)
+            .await
+    }
+
+    fn provider_name(&self) -> Option<&str> {
+        Some("openai-subscription")
+    }
+}
+
+impl OpenAiSubscriptionAdapter {
+    pub(super) async fn start_title_session(
+        &self,
+        session: SessionConfig,
+    ) -> Result<OpenAiSubscriptionSession, LoopError> {
+        self.start_subscription(session, SessionPurpose::Title)
+            .await
+    }
+
+    async fn start_subscription(
+        &self,
+        session: SessionConfig,
+        purpose: SessionPurpose,
+    ) -> Result<OpenAiSubscriptionSession, LoopError> {
         let session_id = session.session_id.to_string();
         if session_id.is_empty() || session_id.len() > 256 || !session_id.is_ascii() {
             return Err(protocol("session ID is outside canonical bounds"));
         }
         let resilience = subscription_resilience();
         if let Route::Proxy(proxy) = &self.route {
-            let effort = self
-                .resolve_effort(self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT))
-                .await?;
+            let effort = match purpose {
+                SessionPurpose::Title => None,
+                SessionPurpose::Foreground => {
+                    self.resolve_effort(
+                        self.catalog_through_proxy(proxy, MODEL_CATALOG_AUTH_TIMEOUT),
+                    )
+                    .await?
+                }
+            };
             let authentication_binding = binding_string(&proxy.binding);
             let authentication = Authentication::new(ProxyAuthenticationProvider {
                 inner: proxy.authentication.clone(),
@@ -1182,11 +1124,16 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
                 resilience,
                 effort,
             );
-            let (inner, pending_hint) = self.start_responses(config, session).await?;
+            let (inner, pending_hint) = self.start_responses(config, session, purpose).await?;
             return Ok(OpenAiSubscriptionSession {
                 inner,
                 pending_hint,
-                context_window: ContextWindowDiscovery::start_proxy(self.clone(), proxy.clone()),
+                context_window: match purpose {
+                    SessionPurpose::Title => Default::default(),
+                    SessionPurpose::Foreground => {
+                        ContextWindowDiscovery::start_proxy(self.clone(), proxy.clone())
+                    }
+                },
                 authentication_binding,
                 image_cache: ImageNormalizationCache::default(),
                 system_prompt_cache: super::adapter::SystemPromptProjectionCache::default(),
@@ -1200,39 +1147,40 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
         let binding = credentials
             .binding()
             .map_err(|error| LoopError::Provider(error.to_string()))?;
-        let effort = self
-            .resolve_effort(self.catalog_with_credentials(
-                &credentials,
-                &binding,
-                MODEL_CATALOG_AUTH_TIMEOUT,
-            ))
-            .await?;
+        let (model, effort) = match purpose {
+            SessionPurpose::Title => ("gpt-5.4-mini".to_owned(), Some(ReasoningEffort::Low)),
+            SessionPurpose::Foreground => (
+                self.config.model.clone(),
+                self.resolve_effort(self.catalog_with_credentials(
+                    &credentials,
+                    &binding,
+                    MODEL_CATALOG_AUTH_TIMEOUT,
+                ))
+                .await?,
+            ),
+        };
         let authentication_binding = binding_string(&binding);
         let authentication = Authentication::new(OpenAiAuthenticationProvider {
             credential_storage: self.config.credential_storage.clone(),
             binding: binding.clone(),
             timeout: auth_timeout(&resilience),
         });
-        let config = subscription_responses_config(
-            ENDPOINT,
-            self.config.model.clone(),
-            authentication,
-            resilience,
-            effort,
-        );
-        let (inner, pending_hint) = self.start_responses(config, session).await?;
+        let config =
+            subscription_responses_config(ENDPOINT, model, authentication, resilience, effort);
+        let (inner, pending_hint) = self.start_responses(config, session, purpose).await?;
         Ok(OpenAiSubscriptionSession {
             inner,
             pending_hint,
-            context_window: ContextWindowDiscovery::start(self.clone(), credentials, binding),
+            context_window: match purpose {
+                SessionPurpose::Title => Default::default(),
+                SessionPurpose::Foreground => {
+                    ContextWindowDiscovery::start(self.clone(), credentials, binding)
+                }
+            },
             authentication_binding,
             image_cache: ImageNormalizationCache::default(),
             system_prompt_cache: super::adapter::SystemPromptProjectionCache::default(),
         })
-    }
-
-    fn provider_name(&self) -> Option<&str> {
-        Some("openai-subscription")
     }
 }
 
@@ -1279,9 +1227,10 @@ struct DiscoveredModel {
 // One worker publishes once; readers never wait for discovery. The
 // worker owns only the value, not this owner, so dropping the last session/turn
 // aborts pending HTTP, credential loading, or retry sleep without a cycle.
+#[derive(Default)]
 struct ContextWindowDiscovery {
     value: Arc<OnceLock<DiscoveredModel>>,
-    worker: tokio::task::JoinHandle<()>,
+    worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl ContextWindowDiscovery {
@@ -1338,7 +1287,10 @@ impl ContextWindowDiscovery {
                 }
             }
         });
-        Arc::new(Self { value, worker })
+        Arc::new(Self {
+            value,
+            worker: Some(worker),
+        })
     }
 }
 
@@ -1369,13 +1321,18 @@ impl ContextWindowDiscovery {
                 delay = (delay * 2).min(MODEL_CATALOG_MAX_RETRY_DELAY);
             }
         });
-        Arc::new(Self { value, worker })
+        Arc::new(Self {
+            value,
+            worker: Some(worker),
+        })
     }
 }
 
 impl Drop for ContextWindowDiscovery {
     fn drop(&mut self) {
-        self.worker.abort();
+        if let Some(worker) = &self.worker {
+            worker.abort();
+        }
     }
 }
 
@@ -2778,7 +2735,7 @@ mod tests {
         }
         Arc::new(ContextWindowDiscovery {
             value,
-            worker: tokio::spawn(async {}),
+            worker: None,
         })
     }
 

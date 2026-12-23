@@ -2,15 +2,15 @@
 use std::sync::{Arc, OnceLock};
 
 use agentkit_core::{Item, ItemKind, Part};
-use agentkit_loop::{TranscriptEvent, TranscriptObserver};
 use tokio::task::JoinHandle;
 
-use crate::{protocols::acp::usage::Accounting, provider::SelectableAdapter};
+use crate::{protocols::acp::usage::Accounting, session::SessionObserver};
 
 #[derive(Debug, Clone, Copy, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TitleConfig {
     pub enabled: bool,
+    /// Accepted for config compatibility. Titles stay on the foreground route.
     pub cross_provider_fallback: bool,
 }
 
@@ -23,71 +23,70 @@ impl Default for TitleConfig {
     }
 }
 
-pub(super) struct Generator {
-    adapter: Arc<SelectableAdapter>,
-    accounting: Accounting,
-    cross_provider_fallback: bool,
+pub(crate) struct Generator {
+    observer: SessionObserver,
+    pub(crate) accounting: Accounting,
     task: OnceLock<JoinHandle<()>>,
+}
+
+fn eligible(runtime: &super::Runtime, transcript: &[Item], forked: bool) -> bool {
+    runtime.titles.enabled
+        && runtime.base_depth == 0
+        && !forked
+        && !transcript.iter().any(|item| item.kind == ItemKind::User)
 }
 
 impl Generator {
     pub(super) fn for_session(
         runtime: &super::Runtime,
-        adapter: &SelectableAdapter,
-        transcript: &[Item],
-        forked: bool,
+        opened: &crate::session::OpenSession,
         accounting: Accounting,
-    ) -> Option<Self> {
-        if !runtime.titles.enabled
-            || runtime.base_depth != 0
-            || forked
-            || transcript.iter().any(|item| item.kind == ItemKind::User)
-        {
-            return None;
-        }
-        Some(Self {
-            adapter: Arc::new(adapter.clone()),
-            accounting,
-            cross_provider_fallback: runtime.titles.cross_provider_fallback,
-            task: OnceLock::new(),
-        })
-    }
-
-    // Subscribe before dispatch, but never capture the unadmitted append.
-    pub(super) fn subscribe(&self) {
-        self.task.get_or_init(|| self.start());
-    }
-
-    fn start(&self) -> JoinHandle<()> {
-        let request = self
-            .adapter
-            .generate_title(self.cross_provider_fallback, self.accounting.clone());
-        let owner = Arc::downgrade(&self.adapter);
-        tokio::spawn(async move {
-            let Some(title) = request.await else {
-                return;
-            };
-            let Some(title) = clean_title(&title).map(str::to_owned) else {
-                return;
-            };
-            tokio::task::spawn_blocking(move || {
-                if let Some(observer) = owner.upgrade().and_then(|a| a.session_observer())
-                    && let Err(error) = observer.save_generated_title(&title)
-                {
-                    tracing::debug!(%error, "could not save generated session title");
-                }
+    ) -> Option<Arc<Self>> {
+        eligible(runtime, &opened.transcript, opened.forked_from.is_some()).then(|| {
+            Arc::new(Self {
+                observer: opened.observer.clone(),
+                accounting,
+                task: OnceLock::new(),
             })
-            .await
-            .ok();
         })
     }
-}
 
-impl TranscriptObserver for Generator {
-    fn on_transcript_event(&self, event: TranscriptEvent<'_>) {
-        if is_title_input(event.item) {
-            self.subscribe();
-        }
+    pub(crate) fn started(&self) -> bool {
+        self.task.get().is_some()
+    }
+
+    // A slow provider must not keep the transcript writer alive after close.
+    pub(crate) fn start(
+        self: &Arc<Self>,
+        request: impl Future<Output = Option<String>> + Send + 'static,
+    ) {
+        self.task.get_or_init(|| {
+            let owner = Arc::downgrade(self);
+            tokio::spawn(async move {
+                let title =
+                    match tokio::time::timeout(std::time::Duration::from_secs(10), request).await {
+                        Ok(Some(text)) => clean_title(&text),
+                        Ok(None) => None,
+                        Err(_) => {
+                            tracing::debug!("session title request timed out");
+                            return;
+                        }
+                    };
+                let Some(title) = title else {
+                    tracing::debug!("session title request produced no usable title");
+                    return;
+                };
+                tokio::task::spawn_blocking(move || {
+                    if let Some(generator) = owner.upgrade()
+                        && let Err(error) = generator.observer.save_generated_title(&title)
+                    {
+                        tracing::debug!(%error, "could not save generated session title");
+                    }
+                })
+                .await
+                .ok();
+            })
+        });
     }
 }
 
@@ -123,10 +122,11 @@ pub(crate) fn prompt_text(item: &Item) -> Option<String> {
     })
 }
 
-fn clean_title(text: &str) -> Option<&str> {
-    let title = text.trim().trim_matches('"').trim();
+fn clean_title(text: &str) -> Option<String> {
+    let text = text.trim().trim_matches('"');
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title: String = normalized.chars().take(60).collect();
     (!title.is_empty()
-        && title.chars().count() <= 60
         && title
             .chars()
             .all(crate::session::is_safe_display_name_character))
@@ -144,19 +144,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let runtime = crate::Runtime::new(root.path(), "gpt-5.4").unwrap();
         let mut transcript = vec![Item::text(ItemKind::System, "setup")];
-        let generator = |items: &[Item], fork| {
-            Generator::for_session(
-                &runtime,
-                &runtime.adapter,
-                items,
-                fork,
-                Accounting::Disabled,
-            )
-        };
-        assert!(generator(&transcript, false).is_some());
-        assert!(generator(&transcript, true).is_none());
+        assert!(eligible(&runtime, &transcript, false));
+        assert!(!eligible(&runtime, &transcript, true));
         transcript.push(Item::text(ItemKind::User, "already submitted"));
-        assert!(generator(&transcript, false).is_none());
+        assert!(!eligible(&runtime, &transcript, false));
     }
 
     #[tokio::test]
@@ -181,14 +172,7 @@ mod tests {
             runtime.hooks = Some(hooks);
             for enabled in [true, false] {
                 runtime.titles.enabled = enabled;
-                let generator = Generator::for_session(
-                    runtime,
-                    &runtime.adapter,
-                    &[],
-                    false,
-                    Accounting::Disabled,
-                );
-                assert_eq!(generator.is_some(), enabled);
+                assert_eq!(eligible(runtime, &[], false), enabled);
             }
         }
     }
@@ -212,16 +196,11 @@ mod tests {
     fn titles_reject_invalid_responses() {
         assert_eq!(
             clean_title(" \"Fix Unicode search\"\n"),
-            Some("Fix Unicode search")
+            Some("Fix Unicode search".into())
         );
-        for invalid in [
-            "",
-            "   ",
-            "abc\ndef",
-            "\x1b[32m",
-            "abc\u{202e}",
-            &"文".repeat(61),
-        ] {
+        assert_eq!(clean_title("abc\ndef"), Some("abc def".into()));
+        assert_eq!(clean_title(&"文".repeat(61)), Some("文".repeat(60)));
+        for invalid in ["", "   ", "\x1b[32m", "abc\u{202e}"] {
             assert_eq!(clean_title(invalid), None);
         }
     }
