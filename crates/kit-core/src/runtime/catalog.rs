@@ -8,12 +8,12 @@ use futures_util::future::select;
 use tokio::sync::{Notify, watch};
 
 use super::{CurrentSkills, Runtime};
-mod events;
+pub(crate) mod events;
 #[cfg(test)]
 mod events_tests;
 use events::{Changes, Sources};
 
-type Inventory = Option<Arc<Snapshot>>;
+pub(crate) type Inventory = Option<Arc<Snapshot>>;
 
 pub(super) struct Catalog {
     published: watch::Sender<Inventory>,
@@ -21,10 +21,14 @@ pub(super) struct Catalog {
     wake: Arc<Notify>,
 }
 
+pub(crate) type SkillFingerprints = std::collections::BTreeMap<String, blake3::Hash>;
+
 #[derive(Default)]
 pub(crate) struct Snapshot {
     pub(super) local_len: usize,
     pub(super) spec: OnceLock<Option<Arc<agentkit_tools_core::ToolSpec>>>,
+    pub(crate) fingerprints: OnceLock<Arc<SkillFingerprints>>,
+    pub(crate) commands: OnceLock<Arc<[(String, String)]>>,
     pub(super) skills: Arc<[Skill]>,
     pub(super) resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
 }
@@ -71,6 +75,8 @@ impl Snapshot {
             local_len: self.local_len,
             resolved: Some(accepted),
             spec: OnceLock::new(),
+            fingerprints: OnceLock::new(),
+            commands: OnceLock::new(),
         })
     }
 }
@@ -96,23 +102,27 @@ impl Drop for Catalog {
 impl Catalog {
     // Only completed scans publish, in scan-gate order. Never hold a watch
     // borrow across await or store a plugin writer barrier in this snapshot.
-    pub(super) fn publish(&self, current: &CurrentSkills) {
-        if self.published.borrow().as_ref().is_some_and(|old| {
-            Arc::ptr_eq(&old.skills, &current.skills)
-                && match (&old.resolved, &current.resolved) {
-                    (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }) {
-            return;
+    pub(super) fn publish(&self, current: &CurrentSkills) -> Arc<Snapshot> {
+        if let Some(old) = self.published.borrow().as_ref()
+            && Arc::ptr_eq(&old.skills, &current.skills)
+            && match (&old.resolved, &current.resolved) {
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (None, None) => true,
+                _ => false,
+            }
+        {
+            return Arc::clone(old);
         }
-        self.published.send_replace(Some(Arc::new(Snapshot {
+        let snapshot = Arc::new(Snapshot {
             local_len: current.local_len,
             spec: OnceLock::new(),
+            fingerprints: OnceLock::new(),
+            commands: OnceLock::new(),
             skills: Arc::clone(&current.skills),
             resolved: current.resolved.clone(),
-        })));
+        });
+        self.published.send_replace(Some(Arc::clone(&snapshot)));
+        snapshot
     }
 
     pub(super) fn reader(&self) -> watch::Receiver<Inventory> {
@@ -151,6 +161,67 @@ impl Runtime {
         receiver
     }
 
+    pub(crate) async fn session_skills(
+        self: &Arc<Self>,
+    ) -> Result<(CurrentSkills, Option<watch::Receiver<Inventory>>), String> {
+        if self.skill_poll_interval().is_zero() {
+            let existing = self.catalog.published.borrow().clone();
+            if let Some(published) = existing {
+                let lease = match &self.plugin_runtime {
+                    Some(plugins) => Some(plugins.generation_lease().await),
+                    None => None,
+                };
+                let snapshot = published.reconcile(self.plugin_runtime.as_ref());
+                return Ok((
+                    CurrentSkills {
+                        skills: Arc::clone(&snapshot.skills),
+                        local_len: snapshot.local_len,
+                        resolved: snapshot.resolved.clone(),
+                        snapshot: Some(snapshot),
+                        _generation: lease,
+                        _plugin_runtime: self.plugin_runtime.clone(),
+                    },
+                    None,
+                ));
+            }
+            return Ok((self.current_skills().await?, None));
+        }
+        let needs_initial_mcp =
+            self.plugin_runtime.is_some() && self.catalog.published.borrow().is_none();
+        if needs_initial_mcp {
+            self.mcp.refresh().await?;
+        }
+        let mut receiver = self.subscribe_catalog().await;
+        let existing = receiver.borrow().clone();
+        let published = if let Some(existing) = existing {
+            existing
+        } else {
+            let guard = receiver
+                .wait_for(Option::is_some)
+                .await
+                .map_err(|_| "skill catalog worker stopped".to_string())?;
+            guard
+                .clone()
+                .ok_or_else(|| "skill catalog unavailable".to_string())?
+        };
+        let lease = match &self.plugin_runtime {
+            Some(plugins) => Some(plugins.generation_lease().await),
+            None => None,
+        };
+        let snapshot = published.reconcile(self.plugin_runtime.as_ref());
+        Ok((
+            CurrentSkills {
+                skills: Arc::clone(&snapshot.skills),
+                local_len: snapshot.local_len,
+                resolved: snapshot.resolved.clone(),
+                snapshot: Some(snapshot),
+                _generation: lease,
+                _plugin_runtime: self.plugin_runtime.clone(),
+            },
+            Some(receiver),
+        ))
+    }
+
     pub(crate) async fn prompt_skills(&self) -> Result<CurrentSkills, String> {
         if self.catalog.worker.get().is_some() {
             let lease = match &self.plugin_runtime {
@@ -164,6 +235,7 @@ impl Runtime {
                     skills: Arc::clone(&snapshot.skills),
                     local_len: snapshot.local_len,
                     resolved: snapshot.resolved.clone(),
+                    snapshot: Some(snapshot),
                     _generation: lease,
                     _plugin_runtime: self.plugin_runtime.clone(),
                 });
@@ -205,7 +277,17 @@ async fn local_loop(active: &Runtime, interval: Duration) {
                 files: Vec::new(),
             })
             .await;
-        report(&mut previous, active.scan_local_catalog(dirty).await.err());
+        let err = active.scan_local_catalog(dirty).await.err();
+        if err.is_some() && active.catalog.published.borrow().is_none() {
+            active.catalog.published.send_if_modified(|slot| {
+                if slot.is_some() {
+                    return false;
+                }
+                *slot = Some(Arc::default());
+                true
+            });
+        }
+        report(&mut previous, err);
         dirty = changes.wait(interval).await;
     }
 }
@@ -294,6 +376,36 @@ mod tests {
         drop(runtime);
         assert!(first.has_changed().is_err());
         assert!(second.has_changed().is_err());
+    }
+
+    #[tokio::test]
+    async fn session_skills_reuses_published_snapshot_without_scan_gate_contention() {
+        let root = tempfile::tempdir().unwrap();
+        let skill_dir = root.path().join(".agents/skills/reused");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: reused\ndescription: Reused skill\n---\nbody\n",
+        )
+        .unwrap();
+        let runtime = Runtime::new(root.path(), "test-model").unwrap();
+        let (first, first_sub) = runtime.session_skills().await.unwrap();
+        assert!(first.skills.iter().any(|s| s.name == "reused"));
+        assert!(first.snapshot.is_some());
+        let first_rx = first_sub.expect("polling runtime should hold catalog subscription");
+
+        // Second session reuses the published snapshot even while the scan gate is held.
+        let gate = runtime.skill_scan.lock().await;
+        let (second, second_sub) = futures_util::FutureExt::now_or_never(runtime.session_skills())
+            .expect("second session_skills should not block on scan gate")
+            .unwrap();
+        assert!(Arc::ptr_eq(&first.skills, &second.skills));
+        assert!(Arc::ptr_eq(
+            first.snapshot.as_ref().unwrap(),
+            second.snapshot.as_ref().unwrap()
+        ));
+        assert!(first_rx.same_channel(&second_sub.unwrap()));
+        drop(gate);
     }
 
     #[tokio::test]

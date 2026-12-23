@@ -151,6 +151,7 @@ mod tests {
             spec: Default::default(),
             skills: registry.skills().into_iter().cloned().collect(),
             resolved: None,
+            ..Default::default()
         })));
         root.close().unwrap();
         assert!(inner.current_spec().is_none());
@@ -181,6 +182,7 @@ mod tests {
             spec: Default::default(),
             skills: Arc::from([]),
             resolved: Some(Arc::new(ResolvedPlugins::default())),
+            ..Default::default()
         })));
         let tool = PublishedSkillTool::new(inner.clone(), rx, None);
         assert_eq!(resolve_tool_spec(&tool).as_deref(), Some(inner.spec()));
@@ -191,6 +193,7 @@ mod tests {
             spec: Default::default(),
             skills: Arc::from([skill]),
             resolved: Some(Arc::new(resolved)),
+            ..Default::default()
         })));
         // A tool-driven reload retires this generation before the next poll.
         let accepted = crate::plugins::PluginRuntime::new(

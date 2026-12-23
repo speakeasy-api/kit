@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use agentkit_acp::{self as v1, v2::wire as v2};
+use futures_util::future::{Either, select};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Metadata {
@@ -36,9 +37,10 @@ impl Metadata {
     }
 }
 
-/// The writer maintains the transcript summary incrementally. Polling reads
-/// that summary and filesystem metadata, including external display-name changes,
-/// without replaying the transcript or scanning the workspace.
+/// The writer maintains the transcript summary incrementally. In-process
+/// mutations wake this loop immediately via a watch channel, while external
+/// display-name sidecar edits wake via the native filesystem watcher (falling
+/// back to 1-second checks only when the watcher is degraded).
 /// The actor owns this future: activation starts it, and close/abort drops it.
 pub(super) async fn poll<E>(
     observer: Option<crate::session::SessionObserver>,
@@ -48,10 +50,29 @@ pub(super) async fn poll<E>(
         std::future::pending::<()>().await;
         return;
     };
+    let mut in_process = observer.subscribe_metadata_changes();
+    let watch_files: Vec<_> = observer.metadata_watch_path().into_iter().collect();
+    let mut external = crate::runtime::catalog::events::Changes::default();
+    if !watch_files.is_empty() {
+        external
+            .arm(crate::runtime::catalog::events::Sources {
+                trees: Vec::new(),
+                files: watch_files.clone(),
+            })
+            .await;
+    }
     let mut previous = None;
     loop {
-        let observer = observer.clone();
-        let result = tokio::task::spawn_blocking(move || observer.metadata()).await;
+        if !watch_files.is_empty() && external.needs_rearm() {
+            external
+                .arm(crate::runtime::catalog::events::Sources {
+                    trees: Vec::new(),
+                    files: watch_files.clone(),
+                })
+                .await;
+        }
+        let observer_clone = observer.clone();
+        let result = tokio::task::spawn_blocking(move || observer_clone.metadata()).await;
         if let Ok(Ok(info)) = result {
             let current = Metadata::from(info);
             if previous.as_ref() != Some(&current) {
@@ -62,7 +83,19 @@ pub(super) async fn poll<E>(
             }
         }
         // A transient incomplete append/read must not clear known metadata.
-        tokio::time::sleep(Duration::from_secs(1)).await;
+        if watch_files.is_empty() {
+            if in_process.changed().await.is_err() {
+                return;
+            }
+        } else {
+            let in_proc = std::pin::pin!(in_process.changed());
+            let ext = std::pin::pin!(
+                external.wait_bounded(Duration::from_secs(60), Duration::from_secs(1))
+            );
+            if let Either::Left((Err(_), _)) = select(in_proc, ext).await {
+                return;
+            }
+        }
     }
 }
 
@@ -197,5 +230,39 @@ mod tests {
         )
         .unwrap();
         poll(Some(opened.observer), |_| Err(())).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn session_info_wakes_immediately_on_in_process_updates_without_waiting_one_second() {
+        let root = tempfile::tempdir().unwrap();
+        let opened = crate::session::open(
+            root.path(),
+            "metadata-push",
+            false,
+            false,
+            vec![Item::text(ItemKind::System, "System")],
+        )
+        .unwrap();
+        let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(poll(Some(opened.observer.clone()), move |info| {
+            send.send(info.clone())
+        }));
+        let initial = receive.recv().await.unwrap();
+        assert_eq!(initial.title, None);
+
+        let started = tokio::time::Instant::now();
+        opened
+            .observer
+            .save_generated_title("Instant title")
+            .unwrap();
+        let updated = tokio::time::timeout(Duration::from_millis(50), receive.recv())
+            .await
+            .expect("in-process title change should wake immediately without 1s polling")
+            .unwrap();
+        assert_eq!(updated.title.as_deref(), Some("Instant title"));
+        assert!(started.elapsed() < Duration::from_millis(50));
+
+        task.abort();
+        let _ = task.await;
     }
 }
