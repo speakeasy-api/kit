@@ -64,17 +64,6 @@ impl Generator {
             .generate_title(self.cross_provider_fallback, self.accounting.clone());
         let owner = Arc::downgrade(&self.adapter);
         tokio::spawn(async move {
-            let check = owner.clone();
-            let eligible = tokio::task::spawn_blocking(move || {
-                check
-                    .upgrade()
-                    .and_then(|adapter| adapter.session_observer())
-                    .is_some_and(|observer| observer.can_save_generated_title())
-            })
-            .await;
-            if !matches!(eligible, Ok(true)) {
-                return;
-            }
             let Some(title) = request.await else {
                 return;
             };

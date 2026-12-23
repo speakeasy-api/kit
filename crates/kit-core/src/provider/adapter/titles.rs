@@ -26,14 +26,23 @@ fn title_model(provider: ProviderKind, models: &[String]) -> Option<ModelSelecti
 impl ApiRoute {
     // Only a successful, live catalog can establish absence. Picker catalogs
     // may contain stale or synthetic entries and can hide discovery errors.
-    async fn discover_title(&self) -> Result<Option<ModelSelection>, ()> {
-        tokio::time::timeout(Duration::from_secs(3), self.title_catalog())
-            .await
-            .map_err(|_| ())?
-            .map_err(|_| ())
+    async fn discover_title(
+        &self,
+        openrouter_catalog: &OpenRouterCatalogCache,
+    ) -> Result<Option<ModelSelection>, ()> {
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            self.title_catalog(openrouter_catalog),
+        )
+        .await
+        .map_err(|_| ())?
+        .map_err(|_| ())
     }
 
-    async fn title_catalog(&self) -> Result<Option<ModelSelection>, String> {
+    async fn title_catalog(
+        &self,
+        openrouter_catalog: &OpenRouterCatalogCache,
+    ) -> Result<Option<ModelSelection>, String> {
         use crate::provider::{anthropic_catalog, gemini_catalog};
         let (provider, models) = match self {
             Self::Anthropic(credentials) => (
@@ -55,13 +64,28 @@ impl ApiRoute {
             ),
             // Advisory only: the project may still refuse the model. A refusal
             // ends the request; it never authorizes a different project.
-            Self::Speakeasy(_) => (
-                Speakeasy,
-                fetch_model_ids_live(OPENROUTER_MODELS_URL).await?.models,
-            ),
+            Self::Speakeasy(_) => {
+                if let Some(cached) = openrouter_catalog.get(OPENROUTER_MODELS_URL)
+                    && let Some(selection) = title_model(Speakeasy, &cached.models)
+                {
+                    return Ok(Some(selection));
+                }
+                let generation = openrouter_catalog.begin_live_fetch();
+                let live = fetch_model_ids_live(OPENROUTER_MODELS_URL).await?;
+                openrouter_catalog.store_live(OPENROUTER_MODELS_URL, live.clone(), generation);
+                (Speakeasy, live.models)
+            }
             Self::OpenRouter(config) => {
                 let url = models_url(&config.base_url).ok_or("no catalog for endpoint")?;
-                (OpenRouter, fetch_model_ids_live(&url).await?.models)
+                if let Some(cached) = openrouter_catalog.get(&url)
+                    && let Some(selection) = title_model(OpenRouter, &cached.models)
+                {
+                    return Ok(Some(selection));
+                }
+                let generation = openrouter_catalog.begin_live_fetch();
+                let live = fetch_model_ids_live(&url).await?;
+                openrouter_catalog.store_live(&url, live.clone(), generation);
+                (OpenRouter, live.models)
             }
         };
         // A completely empty catalog cannot confirm absence for an active
@@ -111,9 +135,10 @@ impl SelectableAdapter {
             .with_credential_storage(self.credential_storage.clone());
         // Native subscriptions do not support max_output_tokens. Require low
         // effort, the outer title deadline, and the streamed text limit below.
-        let adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort(
+        let adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
             config,
             Some(ReasoningEffort::Low),
+            self.openai_model_catalog.clone(),
         )
         .map_err(|_| ())?;
         let binding =
@@ -128,7 +153,7 @@ impl SelectableAdapter {
     }
 
     async fn api_title(&self, route: &ApiRoute) -> Result<Option<TitleAdapter>, ()> {
-        let Some(model) = route.discover_title().await? else {
+        let Some(model) = route.discover_title(&self.openrouter_catalog).await? else {
             return Ok(None);
         };
         let effort = (model.model == "openai/gpt-5.4-nano").then_some(ReasoningEffort::Low);
@@ -137,6 +162,7 @@ impl SelectableAdapter {
                 model.model,
                 effort,
                 self.gemini_non_thinking.clone(),
+                self.openrouter_catalog.clone(),
                 Some(64),
             )
             .map_err(|_| ())?;
@@ -159,8 +185,22 @@ impl SelectableAdapter {
         let owner = Arc::downgrade(self);
         async move {
             let input = inputs.recv().await.ok()?;
-            let (snapshot, revision) = owner.upgrade()?.compaction_snapshot().ok()?;
+            // Drop the strong adapter reference (and its SessionObserver/writer)
+            // before eligibility I/O and title network work.
+            let (observer, snapshot, revision) = {
+                let active = owner.upgrade()?;
+                let observer = active.session_observer();
+                let (snapshot, revision) = active.compaction_snapshot().ok()?;
+                (observer, snapshot, revision)
+            };
             if input.revision != revision {
+                return None;
+            }
+            let eligible = tokio::task::spawn_blocking(move || {
+                observer.is_some_and(|observer| observer.can_save_generated_title())
+            })
+            .await;
+            if !matches!(eligible, Ok(true)) {
                 return None;
             }
             let provider = snapshot.selection().ok()?.provider;
@@ -362,6 +402,7 @@ mod tests {
                 "google/gemini-2.5-flash-lite".into(),
                 None,
                 adapter.gemini_non_thinking,
+                adapter.openrouter_catalog,
                 Some(64),
             )
             .unwrap();
@@ -397,13 +438,94 @@ mod tests {
                     .with_base_url(format!("http://{address}/{path}/chat/completions")),
             ))
         };
-        assert!(route("missing").discover_title().await.is_err());
-        assert!(route("invalid").discover_title().await.is_err());
-        assert_eq!(route("other").discover_title().await, Ok(None));
+        let empty = OpenRouterCatalogCache::default();
+        assert!(route("missing").discover_title(&empty).await.is_err());
+        assert!(route("invalid").discover_title(&empty).await.is_err());
+        assert_eq!(route("other").discover_title(&empty).await, Ok(None));
         assert_eq!(
-            route("match").discover_title().await,
+            route("match").discover_title(&empty).await,
             Ok(Some(ModelSelection::new(OpenRouter, "openai/gpt-5.4-nano")))
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn openrouter_catalog_cache_deduplicates_positive_hits_and_confirms_omissions_live() {
+        use axum::{Router, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let body = Arc::new(Mutex::new(
+            r#"{"data":[{"id":"openai/gpt-5.4-nano","context_length":128000}]}"#.to_owned(),
+        ));
+        let counter = Arc::clone(&requests);
+        let current_body = Arc::clone(&body);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                let current_body = Arc::clone(&current_body);
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    current_body.lock().unwrap().clone()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base_url = format!("http://{address}/v1/chat/completions");
+        let models = models_url(&base_url).unwrap();
+        let cache = OpenRouterCatalogCache::default();
+        let client = reqwest::Client::new();
+
+        // First context-window lookup populates live cache; positive title discovery and
+        // second-session context lookup both reuse memory without extra GET /v1/models calls.
+        let window = fetch_context_window(&client, &models, "openai/gpt-5.4-nano", &cache)
+            .await
+            .unwrap();
+        assert_eq!(window, 128_000);
+        let route = ApiRoute::OpenRouter(Box::new(
+            OpenRouterConfig::new("test", "openai/gpt-5.4-nano").with_base_url(base_url.clone()),
+        ));
+        assert_eq!(
+            route.discover_title(&cache).await,
+            Ok(Some(ModelSelection::new(OpenRouter, "openai/gpt-5.4-nano")))
+        );
+        let second_window = fetch_context_window(&client, &models, "openai/gpt-5.4-nano", &cache)
+            .await
+            .unwrap();
+        assert_eq!(second_window, 128_000);
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+
+        // A cached omission (missing model or missing title model) must confirm live so
+        // newly advertised models are discovered instead of wrongly rejected or bypassed.
+        let omission_cache = OpenRouterCatalogCache::default();
+        let generation = omission_cache.begin_live_fetch();
+        omission_cache.store_live(
+            &models,
+            DiscoveredModels {
+                models: vec!["existing/model".into()],
+                ..Default::default()
+            },
+            generation,
+        );
+        *body.lock().unwrap() =
+            r#"{"data":[{"id":"existing/model","context_length":64000},{"id":"new/model","context_length":256000},{"id":"openai/gpt-5.4-nano","context_length":128000}]}"#
+                .to_owned();
+        assert_eq!(
+            fetch_context_window(&client, &models, "new/model", &omission_cache)
+                .await
+                .unwrap(),
+            256_000
+        );
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            route.discover_title(&omission_cache).await,
+            Ok(Some(ModelSelection::new(OpenRouter, "openai/gpt-5.4-nano")))
+        );
+        // The live refresh populated the new model + title model, so discover_title hits cache.
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
         server.abort();
     }
 

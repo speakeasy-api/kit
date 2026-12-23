@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -300,6 +301,81 @@ pub(crate) struct GeminiThinkingCache {
     list: std::collections::HashMap<String, bool>,
 }
 
+const MAX_OPENROUTER_MEMORY_CATALOGS: usize = 8;
+const MAX_SHARED_INFERENCE_IDLE_PER_HOST: usize = 8;
+
+struct CachedOpenRouterCatalog {
+    models: Arc<DiscoveredModels>,
+    fetched_at: std::time::Instant,
+    generation: u64,
+}
+
+/// Runtime-scoped in-memory cache for non-empty live OpenRouter/Speakeasy
+/// model catalogs. Guarded by a leaf mutex never held across `.await` or I/O;
+/// poison degrades safely to uncached lookups.
+#[derive(Clone, Default)]
+pub(crate) struct OpenRouterCatalogCache {
+    entries: Arc<Mutex<HashMap<String, CachedOpenRouterCatalog>>>,
+    next_generation: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl OpenRouterCatalogCache {
+    fn begin_live_fetch(&self) -> u64 {
+        self.next_generation
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    fn get(&self, url: &str) -> Option<Arc<DiscoveredModels>> {
+        let guard = self.entries.lock().ok()?;
+        let entry = guard.get(url)?;
+        if entry.fetched_at.elapsed() > super::catalog_cache::FRESH_TTL {
+            return None;
+        }
+        Some(Arc::clone(&entry.models))
+    }
+
+    fn store_live(&self, url: &str, models: DiscoveredModels, generation: u64) {
+        if models.models.is_empty() {
+            return;
+        }
+        let models = Arc::new(models);
+        let now = std::time::Instant::now();
+        let evicted = {
+            let Ok(mut guard) = self.entries.lock() else {
+                return;
+            };
+            if guard
+                .get(url)
+                .is_some_and(|existing| existing.generation >= generation)
+            {
+                (None, None, Some(models))
+            } else {
+                let mut removed = None;
+                if !guard.contains_key(url)
+                    && guard.len() >= MAX_OPENROUTER_MEMORY_CATALOGS
+                    && let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.fetched_at)
+                        .map(|(key, _)| key.clone())
+                {
+                    removed = guard.remove(&oldest_key);
+                }
+                let previous = guard.insert(
+                    url.to_owned(),
+                    CachedOpenRouterCatalog {
+                        models,
+                        fetched_at: now,
+                        generation,
+                    },
+                );
+                (removed, previous, None)
+            }
+        };
+        drop(evicted);
+    }
+}
+
 /// A per-session adapter. Read model settings at dispatch, and persistence again at completion.
 #[derive(Clone)]
 pub struct SelectableAdapter {
@@ -309,6 +385,8 @@ pub struct SelectableAdapter {
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<OpenRouterApiKey>,
     openai_model_catalog: SubscriptionModelCatalogCache,
+    subscription_binding: Arc<Mutex<Option<String>>>,
+    openrouter_catalog: OpenRouterCatalogCache,
     gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
     repair_inherited_effort: Arc<std::sync::atomic::AtomicBool>,
     inference: super::inference::Instances,
@@ -371,6 +449,8 @@ impl SelectableAdapter {
             credential_storage,
             openrouter_api_key,
             openai_model_catalog: SubscriptionModelCatalogCache::default(),
+            subscription_binding: Arc::new(Mutex::new(None)),
+            openrouter_catalog: OpenRouterCatalogCache::default(),
             gemini_non_thinking: Arc::new(Mutex::new(GeminiThinkingCache::default())),
             repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inference: Default::default(),
@@ -383,6 +463,21 @@ impl SelectableAdapter {
     }
     pub(crate) fn inference(&self) -> super::inference::Instances {
         self.inference.clone()
+    }
+
+    /// Shares runtime-scoped model catalogs with a session adapter. Proxy
+    /// OpenAI subscription routes keep session-local caches because their
+    /// token command can change project scope without changing the endpoint.
+    pub(crate) fn with_shared_catalogs(mut self, source: &Self) -> Self {
+        if source
+            .inference
+            .get(ProviderKind::OpenAiSubscription)
+            .is_none()
+        {
+            self.openai_model_catalog = source.openai_model_catalog.clone();
+        }
+        self.openrouter_catalog = source.openrouter_catalog.clone();
+        self
     }
 
     pub(crate) fn with_gemini_non_thinking(
@@ -519,6 +614,8 @@ impl SelectableAdapter {
                 credential_storage: self.credential_storage.clone(),
                 openrouter_api_key: self.openrouter_api_key.clone(),
                 openai_model_catalog: self.openai_model_catalog.clone(),
+                subscription_binding: Arc::new(Mutex::new(None)),
+                openrouter_catalog: self.openrouter_catalog.clone(),
                 gemini_non_thinking: self.gemini_non_thinking.clone(),
                 repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 inference: self.inference.clone(),
@@ -582,6 +679,7 @@ impl SelectableAdapter {
             self.openrouter_api_key.as_ref(),
             &self.inference,
             Some(&self.gemini_non_thinking),
+            Some(&self.openrouter_catalog),
         )
         .await;
         // A workload grant does not imply permission to query a model catalog.
@@ -669,34 +767,53 @@ impl SelectableAdapter {
                     Some(url) => url.to_str().and_then(|url| catalog_models_url(Some(url))),
                 };
                 match url {
-                    Some(url) => match fetch_model_ids_with_provenance(&url).await {
-                        Ok((models, from_cache)) => {
-                            if listed(&models, &selection.model) {
-                                true
-                            } else if from_cache {
-                                fetch_model_ids_live(&url).await.map_or(true, |live| {
-                                    let key = super::catalog_cache::cache_key(&[
-                                        b"openrouter",
-                                        url.as_bytes(),
-                                    ]);
-                                    super::catalog_cache::store(&url, &key, &live);
-                                    listed(&live, &selection.model)
-                                })
-                            } else {
-                                false
+                    Some(url) => {
+                        match fetch_model_ids_with_provenance_cached(
+                            &url,
+                            Some(&self.openrouter_catalog),
+                        )
+                        .await
+                        {
+                            Ok((models, from_cache)) => {
+                                if listed(&models, &selection.model) {
+                                    true
+                                } else if from_cache {
+                                    let generation = self.openrouter_catalog.begin_live_fetch();
+                                    fetch_model_ids_live(&url).await.map_or(true, |live| {
+                                        let key = super::catalog_cache::cache_key(&[
+                                            b"openrouter",
+                                            url.as_bytes(),
+                                        ]);
+                                        super::catalog_cache::store(&url, &key, &live);
+                                        self.openrouter_catalog.store_live(
+                                            &url,
+                                            live.clone(),
+                                            generation,
+                                        );
+                                        listed(&live, &selection.model)
+                                    })
+                                } else {
+                                    false
+                                }
                             }
+                            Err(_) => true,
                         }
-                        Err(_) => true,
-                    },
+                    }
                     None => true,
                 }
             }
             ProviderKind::Speakeasy => {
-                match fetch_model_ids_with_provenance(OPENROUTER_MODELS_URL).await {
+                match fetch_model_ids_with_provenance_cached(
+                    OPENROUTER_MODELS_URL,
+                    Some(&self.openrouter_catalog),
+                )
+                .await
+                {
                     Ok((models, from_cache)) => {
                         if listed(&models, &selection.model) {
                             true
                         } else if from_cache {
+                            let generation = self.openrouter_catalog.begin_live_fetch();
                             fetch_model_ids_live(OPENROUTER_MODELS_URL)
                                 .await
                                 .map_or(true, |live| {
@@ -705,6 +822,11 @@ impl SelectableAdapter {
                                         OPENROUTER_MODELS_URL.as_bytes(),
                                     ]);
                                     super::catalog_cache::store(OPENROUTER_MODELS_URL, &key, &live);
+                                    self.openrouter_catalog.store_live(
+                                        OPENROUTER_MODELS_URL,
+                                        live.clone(),
+                                        generation,
+                                    );
                                     listed(&live, &selection.model)
                                 })
                         } else {
@@ -801,14 +923,54 @@ impl SelectableAdapter {
         Ok(())
     }
 
+    fn record_subscription_binding(&self, binding: &str) {
+        if let Ok(mut guard) = self.subscription_binding.lock() {
+            *guard = Some(binding.to_owned());
+        }
+    }
+
+    fn cached_subscription_catalog(
+        &self,
+    ) -> Result<Option<Arc<super::chatgpt::SubscriptionModelCatalog>>, String> {
+        if self
+            .inference
+            .get(ProviderKind::OpenAiSubscription)
+            .is_some()
+        {
+            return self.openai_model_catalog.cached();
+        }
+        let binding = self
+            .subscription_binding
+            .lock()
+            .map_err(|_| "subscription binding lock is poisoned".to_string())?
+            .clone();
+        Ok(binding.and_then(|binding| self.openai_model_catalog.cached_for_binding(&binding)))
+    }
+
     pub(crate) fn reasoning_efforts(&self) -> Vec<ReasoningEffort> {
         let Ok(model) = self.selection() else {
             return Vec::new();
         };
-        if model.provider == ProviderKind::OpenAiSubscription
-            && let Some(efforts) = self.openai_model_catalog.efforts(&model.model)
-        {
-            return efforts;
+        if model.provider == ProviderKind::OpenAiSubscription {
+            let efforts = if self
+                .inference
+                .get(ProviderKind::OpenAiSubscription)
+                .is_some()
+            {
+                self.openai_model_catalog.efforts(&model.model)
+            } else {
+                self.subscription_binding
+                    .lock()
+                    .ok()
+                    .and_then(|binding| binding.clone())
+                    .and_then(|binding| {
+                        self.openai_model_catalog
+                            .efforts_for_binding(&binding, &model.model)
+                    })
+            };
+            if let Some(efforts) = efforts {
+                return efforts;
+            }
         }
         if model.provider == ProviderKind::Gemini
             && is_gemini_thinking_vetoed(&self.gemini_non_thinking, &model.model)
@@ -825,7 +987,7 @@ impl SelectableAdapter {
         .collect()
     }
 
-    fn inherited_effort_rejected(&self, active: &SessionSelection) -> bool {
+    async fn inherited_effort_rejected(&self, active: &SessionSelection) -> bool {
         let Some(effort) = active.reasoning_effort.filter(ReasoningEffort::is_level) else {
             return false;
         };
@@ -833,12 +995,25 @@ impl SelectableAdapter {
         match active.model.provider {
             ProviderKind::Gemini => is_gemini_thinking_vetoed(&self.gemini_non_thinking, model),
             // A failed fetch is not evidence that a saved selection is obsolete.
-            ProviderKind::OpenAiSubscription => self
-                .openai_model_catalog
-                .cached()
-                .ok()
-                .flatten()
-                .is_some_and(|catalog| !catalog.supports_effort(model, effort)),
+            ProviderKind::OpenAiSubscription => {
+                if self
+                    .inference
+                    .get(ProviderKind::OpenAiSubscription)
+                    .is_some()
+                {
+                    return self
+                        .openai_model_catalog
+                        .cached()
+                        .ok()
+                        .flatten()
+                        .is_some_and(|catalog| !catalog.supports_effort(model, effort));
+                }
+                let binding =
+                    super::chatgpt::current_native_binding(&self.credential_storage).await;
+                binding
+                    .and_then(|binding| self.openai_model_catalog.cached_for_binding(&binding))
+                    .is_some_and(|catalog| !catalog.supports_effort(model, effort))
+            }
             _ => false,
         }
     }
@@ -853,8 +1028,7 @@ impl SelectableAdapter {
         };
         let custom = matches!(effort, ReasoningEffort::Custom(_));
         let supported = if model.provider == ProviderKind::OpenAiSubscription {
-            self.openai_model_catalog
-                .cached()?
+            self.cached_subscription_catalog()?
                 .map_or(!custom, |catalog| {
                     catalog.supports_effort(&model.model, effort)
                 })
@@ -893,10 +1067,11 @@ impl SelectableAdapter {
         if let (KitAdapter::OpenAiSubscription(adapter), Some(effort)) = (provider, level) {
             // Resolve the current credentials even on a warm cache. A setter
             // must not persist an unverified effort when discovery fails.
-            let catalog = adapter
-                .model_catalog()
+            let (catalog, binding) = adapter
+                .model_catalog_with_binding()
                 .await
                 .map_err(|error| error.to_string())?;
+            self.record_subscription_binding(&binding);
             if !catalog.supports_effort(&model.model, effort) {
                 return Err(format!(
                     "OpenAI model {} does not advertise reasoning effort {}",
@@ -977,6 +1152,7 @@ impl SelectableAdapter {
             reasoning_effort,
             self.openrouter_api_key.as_ref(),
             self.openai_model_catalog.clone(),
+            self.openrouter_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
             None,
@@ -1020,6 +1196,8 @@ pub struct SelectableSession {
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<OpenRouterApiKey>,
     openai_model_catalog: SubscriptionModelCatalogCache,
+    subscription_binding: Arc<Mutex<Option<String>>>,
+    openrouter_catalog: OpenRouterCatalogCache,
     gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
     inference: super::inference::Instances,
     config: SessionConfig,
@@ -1068,6 +1246,7 @@ impl ModelAdapter for SelectableAdapter {
             active.reasoning_effort,
             self.openrouter_api_key.as_ref(),
             self.openai_model_catalog.clone(),
+            self.openrouter_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
             Some(&mut route),
@@ -1079,8 +1258,8 @@ impl ModelAdapter for SelectableAdapter {
             Ok(inner) => inner,
             Err(error)
                 if repair_inherited
-                    && (self.inherited_effort_rejected(&active)
-                        || matches!(active.reasoning_effort, Some(ReasoningEffort::Custom(_)))) =>
+                    && (matches!(active.reasoning_effort, Some(ReasoningEffort::Custom(_)))
+                        || self.inherited_effort_rejected(&active).await) =>
             {
                 // A saved catalog-only effort cannot be sent without positive
                 // discovery. Attach at default without rewriting its transcript.
@@ -1092,6 +1271,7 @@ impl ModelAdapter for SelectableAdapter {
                     None,
                     self.openrouter_api_key.as_ref(),
                     self.openai_model_catalog.clone(),
+                    self.openrouter_catalog.clone(),
                     self.gemini_non_thinking.clone(),
                     &self.inference,
                     Some(&mut route),
@@ -1109,6 +1289,9 @@ impl ModelAdapter for SelectableAdapter {
             }
             Err(error) => return Err(error),
         };
+        if let KitSession::OpenAiSubscription(native) = &inner {
+            self.record_subscription_binding(native.authentication_binding());
+        }
         Ok(SelectableSession {
             foreground_route: Some(self.foreground_route.clone()),
             pending_route: route,
@@ -1116,6 +1299,8 @@ impl ModelAdapter for SelectableAdapter {
             credential_storage: self.credential_storage.clone(),
             openrouter_api_key: self.openrouter_api_key.clone(),
             openai_model_catalog: self.openai_model_catalog.clone(),
+            subscription_binding: Arc::clone(&self.subscription_binding),
+            openrouter_catalog: self.openrouter_catalog.clone(),
             gemini_non_thinking: self.gemini_non_thinking.clone(),
             inference: self.inference.clone(),
             config,
@@ -1270,10 +1455,10 @@ impl ModelSession for SelectableSession {
         if selected == self.active
             && selected.model.provider == ProviderKind::OpenAiSubscription
             && let Some(effort) = selected.reasoning_effort.filter(ReasoningEffort::is_level)
+            && let KitSession::OpenAiSubscription(native) = &self.inner
             && let Some(catalog) = self
                 .openai_model_catalog
-                .cached()
-                .map_err(LoopError::Provider)?
+                .cached_for_binding(native.authentication_binding())
             && !catalog.supports_effort(&selected.model.model, effort)
         {
             return Err(LoopError::Provider(format!(
@@ -1291,6 +1476,7 @@ impl ModelSession for SelectableSession {
                 selected.reasoning_effort,
                 self.openrouter_api_key.as_ref(),
                 self.openai_model_catalog.clone(),
+                self.openrouter_catalog.clone(),
                 self.gemini_non_thinking.clone(),
                 &self.inference,
                 self.foreground_route.as_ref().map(|_| &mut route),
@@ -1299,6 +1485,11 @@ impl ModelSession for SelectableSession {
             .start_session_with_modes(self.config.clone(), selected.execution_modes)
             .await;
             self.replace_active(selected, replacement)?;
+            if let KitSession::OpenAiSubscription(native) = &self.inner
+                && let Ok(mut guard) = self.subscription_binding.lock()
+            {
+                *guard = Some(native.authentication_binding().to_owned());
+            }
             self.pending_route = route;
         }
         if let Some(prompt) = crate::ahp::take_admitted_prompt(&mut request) {
@@ -1465,6 +1656,7 @@ pub struct OpenRouterKitAdapter {
     models_url: Option<String>,
     model: String,
     context_window: Arc<tokio::sync::OnceCell<u64>>,
+    catalog_cache: OpenRouterCatalogCache,
 }
 
 const SPEAKEASY_COMPLETIONS_URL: &str = "https://ai.speakeasy.com/chat/completions";
@@ -1589,6 +1781,7 @@ impl KitAdapter {
         effort: Option<ReasoningEffort>,
         key: Option<&OpenRouterApiKey>,
         catalog: SubscriptionModelCatalogCache,
+        openrouter_catalog: OpenRouterCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
         instances: &super::inference::Instances,
         capture: Option<&mut Option<ApiRoute>>,
@@ -1601,6 +1794,7 @@ impl KitAdapter {
                 effort,
                 key,
                 catalog,
+                openrouter_catalog,
                 gemini_non_thinking,
                 capture,
             );
@@ -1661,6 +1855,7 @@ impl KitAdapter {
             reasoning_effort,
             openrouter_api_key,
             SubscriptionModelCatalogCache::default(),
+            OpenRouterCatalogCache::default(),
             Arc::new(Mutex::new(GeminiThinkingCache::default())),
             None,
         )
@@ -1674,6 +1869,7 @@ impl KitAdapter {
         reasoning_effort: Option<ReasoningEffort>,
         openrouter_api_key: Option<&OpenRouterApiKey>,
         openai_model_catalog: SubscriptionModelCatalogCache,
+        openrouter_catalog: OpenRouterCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
         capture: Option<&mut Option<ApiRoute>>,
     ) -> Result<Self, String> {
@@ -1693,7 +1889,13 @@ impl KitAdapter {
             | ProviderKind::Gemini
             | ProviderKind::Speakeasy => {
                 let route = ApiRoute::resolve(provider, &credential_storage, openrouter_api_key)?;
-                let adapter = route.adapter(model, reasoning_effort, gemini_non_thinking, None)?;
+                let adapter = route.adapter(
+                    model,
+                    reasoning_effort,
+                    gemini_non_thinking,
+                    openrouter_catalog,
+                    None,
+                )?;
                 if let Some(capture) = capture {
                     *capture = Some(route);
                 }
@@ -1758,6 +1960,7 @@ impl ApiRoute {
         model: String,
         reasoning_effort: Option<ReasoningEffort>,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
+        openrouter_catalog: OpenRouterCatalogCache,
         max_completion_tokens: Option<u32>,
     ) -> Result<KitAdapter, String> {
         match self {
@@ -1790,11 +1993,8 @@ impl ApiRoute {
                 }
                 apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let models_url = models_url(&config.base_url);
-                let http = RequestBudget::current().inference_client(
-                    reqwest::Client::builder()
-                        .build()
-                        .map_err(|error| error.to_string())?,
-                );
+                let http = RequestBudget::current()
+                    .inference_client(shared_openrouter_inference_client()?);
                 let inner = OpenRouterAdapter::with_client(config, http)
                     .with_resilience(RequestBudget::current().resilience());
                 let client = shared_openrouter_catalog_client()?;
@@ -1804,6 +2004,7 @@ impl ApiRoute {
                     models_url,
                     model,
                     context_window: Arc::new(tokio::sync::OnceCell::new()),
+                    catalog_cache: openrouter_catalog,
                 }))
             }
             Self::Anthropic(credentials) => {
@@ -1999,7 +2200,12 @@ impl KitAdapter {
                     Some(url) => adapter
                         .context_window
                         .get_or_try_init(|| {
-                            fetch_context_window(&adapter.client, url, &adapter.model)
+                            fetch_context_window(
+                                &adapter.client,
+                                url,
+                                &adapter.model,
+                                &adapter.catalog_cache,
+                            )
                         })
                         .await
                         .ok()
@@ -2031,9 +2237,8 @@ impl KitAdapter {
                     )
                 })
                 .map_err(LoopError::InvalidState)?;
-                let client = reqwest::Client::builder()
-                    .build()
-                    .map_err(|error| LoopError::InvalidState(error.to_string()))?;
+                let client =
+                    shared_anthropic_inference_client().map_err(LoopError::InvalidState)?;
                 let (http, policy) =
                     super::anthropic_transport::transport(client, RequestBudget::current());
                 let inner =
@@ -2822,6 +3027,28 @@ fn shared_speakeasy_federation_client() -> Result<reqwest::Client, String> {
     })
 }
 
+fn shared_openrouter_inference_client() -> Result<reqwest::Client, String> {
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(MAX_SHARED_INFERENCE_IDLE_PER_HOST)
+            .build()
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn shared_anthropic_inference_client() -> Result<reqwest::Client, String> {
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .pool_max_idle_per_host(MAX_SHARED_INFERENCE_IDLE_PER_HOST)
+            .build()
+            .map_err(|error| error.to_string())
+    })
+}
+
 fn shared_openrouter_catalog_client() -> Result<reqwest::Client, String> {
     static CLIENT: crate::http_client::SharedHttpClient =
         crate::http_client::SharedHttpClient::new();
@@ -3190,14 +3417,25 @@ async fn fetch_context_window(
     client: &reqwest::Client,
     url: &str,
     model: &str,
+    memory_cache: &OpenRouterCatalogCache,
 ) -> Result<u64, String> {
-    let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
-    if let Some((cached, super::catalog_cache::CacheFreshness::Fresh)) =
-        super::catalog_cache::load::<DiscoveredModels>(url, &cache_key)
-        && let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0)
-    {
-        return Ok(window);
+    if let Some(cached) = memory_cache.get(url) {
+        if let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0) {
+            return Ok(window);
+        }
+        // A fresh live catalog in memory lacks context metadata for this model:
+        // confirm live instead of falling back to an older disk snapshot.
+    } else {
+        let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
+        if let Some((cached, super::catalog_cache::CacheFreshness::Fresh)) =
+            super::catalog_cache::load::<DiscoveredModels>(url, &cache_key)
+            && let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0)
+        {
+            return Ok(window);
+        }
     }
+    let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
+    let generation = memory_cache.begin_live_fetch();
     let response = client
         .get(url)
         .send()
@@ -3231,7 +3469,10 @@ async fn fetch_context_window(
             .flatten()
     });
     let discovered = parse_discovered_models_entries(entries);
-    super::catalog_cache::store(url, &cache_key, &discovered);
+    if !discovered.models.is_empty() {
+        super::catalog_cache::store(url, &cache_key, &discovered);
+        memory_cache.store_live(url, discovered, generation);
+    }
     window.ok_or_else(|| format!("OpenRouter model catalog omitted context length for {model:?}"))
 }
 
@@ -3334,6 +3575,7 @@ pub async fn model_catalog(current: &ModelSelection) -> Vec<ModelGroup> {
                 None,
                 &Default::default(),
                 None,
+                None,
             )
             .await
         }
@@ -3405,6 +3647,7 @@ async fn model_catalog_with_openai(
     openrouter_api_key: Option<&OpenRouterApiKey>,
     inference: &super::inference::Instances,
     gemini_non_thinking: Option<&Arc<Mutex<GeminiThinkingCache>>>,
+    openrouter_cache: Option<&OpenRouterCatalogCache>,
 ) -> Vec<ModelGroup> {
     let resolved = available_catalog_credentials(
         storage,
@@ -3441,21 +3684,23 @@ async fn model_catalog_with_openai(
     let openrouter_url = openrouter_catalog_url();
     let public_url = OPENROUTER_MODELS_URL.to_string();
     let same_catalog = openrouter_url.as_deref() == Some(public_url.as_str());
+    let openrouter_cache = openrouter_cache.cloned();
     let other_catalogs = async move {
         if !openrouter_available && !speakeasy_available {
             (DiscoveredModels::default(), DiscoveredModels::default())
         } else if same_catalog {
-            let models = fetch_model_ids(&public_url)
+            let models = fetch_model_ids_cached(&public_url, openrouter_cache.as_ref())
                 .await
                 .unwrap_or_else(|_| fallback_catalog());
             (models.clone(), models)
         } else {
+            let openrouter_cache_a = openrouter_cache.clone();
             let openrouter_catalog = async {
                 if !openrouter_available {
                     return DiscoveredModels::default();
                 }
                 match openrouter_url {
-                    Some(url) => fetch_model_ids(&url)
+                    Some(url) => fetch_model_ids_cached(&url, openrouter_cache_a.as_ref())
                         .await
                         .unwrap_or_else(|_| fallback_catalog()),
                     None => fallback_catalog(),
@@ -3465,7 +3710,7 @@ async fn model_catalog_with_openai(
                 if !speakeasy_available {
                     return DiscoveredModels::default();
                 }
-                fetch_model_ids(&public_url)
+                fetch_model_ids_cached(&public_url, openrouter_cache.as_ref())
                     .await
                     .unwrap_or_else(|_| fallback_catalog())
             };
@@ -3965,32 +4210,55 @@ fn fallback_catalog() -> DiscoveredModels {
     }
 }
 
-async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
-    fetch_model_ids_with_provenance(url)
+async fn fetch_model_ids_cached(
+    url: &str,
+    memory_cache: Option<&OpenRouterCatalogCache>,
+) -> Result<DiscoveredModels, String> {
+    fetch_model_ids_with_provenance_cached(url, memory_cache)
         .await
         .map(|(models, _)| models)
 }
 
-async fn fetch_model_ids_with_provenance(url: &str) -> Result<(DiscoveredModels, bool), String> {
+async fn fetch_model_ids_with_provenance_cached(
+    url: &str,
+    memory_cache: Option<&OpenRouterCatalogCache>,
+) -> Result<(DiscoveredModels, bool), String> {
     // Unit tests must see one deterministic catalog, never the live public listing.
     if cfg!(test) {
         return Err("model catalog discovery is disabled in unit tests".into());
+    }
+    if let Some(cache) = memory_cache
+        && let Some(cached) = cache.get(url)
+    {
+        // Keep `from_cache = true` so callers like `can_restore` confirm omissions live.
+        return Ok(((*cached).clone(), true));
     }
     let key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
     if let Some((cached, freshness)) = super::catalog_cache::load::<DiscoveredModels>(url, &key) {
         if freshness == super::catalog_cache::CacheFreshness::Stale {
             let url_owned = url.to_owned();
             let key_owned = key.clone();
+            let cache_owned = memory_cache.cloned();
             spawn_coalesced_catalog_refresh(key, async move {
+                let generation = cache_owned
+                    .as_ref()
+                    .map(OpenRouterCatalogCache::begin_live_fetch);
                 if let Ok(models) = fetch_model_ids_live(&url_owned).await {
                     super::catalog_cache::store(&url_owned, &key_owned, &models);
+                    if let (Some(cache), Some(generation)) = (cache_owned, generation) {
+                        cache.store_live(&url_owned, models, generation);
+                    }
                 }
             });
         }
         return Ok((cached, true));
     }
+    let generation = memory_cache.map(OpenRouterCatalogCache::begin_live_fetch);
     let models = fetch_model_ids_live(url).await?;
     super::catalog_cache::store(url, &key, &models);
+    if let (Some(cache), Some(generation)) = (memory_cache, generation) {
+        cache.store_live(url, models.clone(), generation);
+    }
     Ok((models, false))
 }
 
@@ -5506,6 +5774,8 @@ mod tests {
             credential_storage: Default::default(),
             openrouter_api_key: None,
             openai_model_catalog: Default::default(),
+            subscription_binding: Arc::new(Mutex::new(None)),
+            openrouter_catalog: Default::default(),
             gemini_non_thinking: Default::default(),
             inference: Default::default(),
             config: SessionConfig::new("provider-identity-test"),
@@ -5817,6 +6087,7 @@ mod tests {
             None,
             &Default::default(),
             None,
+            None,
         )
         .await;
         let openai = catalog
@@ -5849,6 +6120,7 @@ mod tests {
             &storage,
             None,
             &Default::default(),
+            None,
             None,
         )
         .await;
@@ -6192,6 +6464,131 @@ mod tests {
                 .unwrap()
                 .contains(&key)
         );
+    }
+
+    #[test]
+    fn openrouter_catalog_cache_rejects_empty_superseded_generations_bounds_entries_and_survives_poison()
+     {
+        let cache = super::OpenRouterCatalogCache::default();
+        let entry = |id: &str| super::DiscoveredModels {
+            models: vec![id.into()],
+            ..Default::default()
+        };
+
+        // Empty catalogs are ignored and never overwrite usable entries.
+        let g0 = cache.begin_live_fetch();
+        cache.store_live(
+            "https://example.test/v1/models",
+            super::DiscoveredModels::default(),
+            g0,
+        );
+        assert!(cache.get("https://example.test/v1/models").is_none());
+
+        // Newer live generations win over slower superseded responses.
+        let older = cache.begin_live_fetch();
+        let newer = cache.begin_live_fetch();
+        cache.store_live("https://example.test/v1/models", entry("new/model"), newer);
+        cache.store_live("https://example.test/v1/models", entry("old/model"), older);
+        let empty_gen = cache.begin_live_fetch();
+        cache.store_live(
+            "https://example.test/v1/models",
+            super::DiscoveredModels::default(),
+            empty_gen,
+        );
+        let cached = cache.get("https://example.test/v1/models").unwrap();
+        assert_eq!(cached.models, vec!["new/model"]);
+
+        // Evicts oldest entries once capacity is exceeded.
+        for index in 0..(super::MAX_OPENROUTER_MEMORY_CATALOGS + 2) {
+            let generation = cache.begin_live_fetch();
+            cache.store_live(
+                &format!("https://example.test/cap-{index}/models"),
+                entry(&format!("m/{index}")),
+                generation,
+            );
+        }
+        assert_eq!(
+            cache.entries.lock().unwrap().len(),
+            super::MAX_OPENROUTER_MEMORY_CATALOGS
+        );
+
+        // Poisoning degrades safely to cache misses and no-op stores.
+        let poisoned = cache.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.entries.lock().unwrap();
+            panic!("poison openrouter catalog cache");
+        })
+        .join();
+        assert!(cache.get("https://example.test/cap-9/models").is_none());
+        let after = cache.begin_live_fetch();
+        cache.store_live("https://example.test/after-poison", entry("m/after"), after);
+    }
+
+    #[tokio::test]
+    async fn shared_catalogs_keep_proxy_subscription_sessions_isolated() {
+        use axum::{Router, routing::get};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&requests);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = Router::new().route(
+            "/models",
+            get(move || {
+                let counter = Arc::clone(&counter);
+                async move {
+                    let n = counter.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        r#"{"models":[{"slug":"model-a","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#
+                    } else {
+                        r#"{"models":[{"slug":"model-b","visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let instances = super::super::inference::test_support::subscription_proxy(format!(
+            "http://{address}/responses"
+        ));
+        let runtime =
+            super::SelectableAdapter::new(super::ProviderKind::OpenAiSubscription, "model-a")
+                .unwrap()
+                .with_inference(instances.clone());
+
+        let first = super::SelectableAdapter::new_with_credentials_and_effort(
+            super::ProviderKind::OpenAiSubscription,
+            "model-a",
+            Default::default(),
+            Some(super::ReasoningEffort::Low),
+        )
+        .unwrap()
+        .with_inference(instances.clone())
+        .with_shared_catalogs(&runtime);
+        let _s1 = super::ModelAdapter::start_session(&first, super::SessionConfig::new("s1"))
+            .await
+            .unwrap();
+
+        let second = super::SelectableAdapter::new_with_credentials_and_effort(
+            super::ProviderKind::OpenAiSubscription,
+            "model-b",
+            Default::default(),
+            Some(super::ReasoningEffort::High),
+        )
+        .unwrap()
+        .with_inference(instances)
+        .with_shared_catalogs(&runtime);
+        let _s2 = super::ModelAdapter::start_session(&second, super::SessionConfig::new("s2"))
+            .await
+            .unwrap();
+
+        assert_eq!(requests.load(Ordering::SeqCst), 2);
+        assert_eq!(first.reasoning_efforts(), vec![super::ReasoningEffort::Low]);
+        assert_eq!(
+            second.reasoning_efforts(),
+            vec![super::ReasoningEffort::High]
+        );
+        server.abort();
     }
 }
 
