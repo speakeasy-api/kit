@@ -803,22 +803,44 @@ impl CreatedTranscript {
 fn mark_creation(strict: &Fs, path: &Path) -> io::Result<()> {
     let marker = path.with_extension("creating");
     if !strict.try_exists(&marker)? {
-        strict.write_sync_data(&marker, b"")?;
+        strict.write(&marker, b"")?;
     }
     strict.require_disk(&marker)
 }
 
-fn unlink_creation_marker(strict: &Fs, marker: &Path) -> Result<(), String> {
-    match strict.remove_file_sync_data(marker) {
+fn unlink_creation_marker(
+    strict: &Fs,
+    marker: &Path,
+    sync_parent_if_missing: bool,
+) -> Result<(), String> {
+    match strict.remove_file(marker) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            // If a provisional transcript deferred its directory barrier and the
+            // marker was externally removed, still sync the parent directory so
+            // the transcript rename is durable before publication completes.
+            if sync_parent_if_missing && let Some(parent) = marker.parent() {
+                strict.sync_directory(parent).map_err(|sync_error| {
+                    format!("could not sync {}: {sync_error}", parent.display())
+                })?;
+            }
+            Ok(())
+        }
         Err(error) => Err(format!("could not remove {}: {error}", marker.display())),
     }
 }
 
 fn clear_creation_marker(strict: &Fs, path: &Path) -> Result<(), String> {
+    clear_creation_marker_with_sync(strict, path, false)
+}
+
+fn clear_creation_marker_with_sync(
+    strict: &Fs,
+    path: &Path,
+    sync_parent_if_missing: bool,
+) -> Result<(), String> {
     let marker = path.with_extension("creating");
-    unlink_creation_marker(strict, &marker)?;
+    unlink_creation_marker(strict, &marker, sync_parent_if_missing)?;
     strict
         .require_disk(&marker)
         .map_err(|error| format!("could not remove {}: {error}", marker.display()))
@@ -854,8 +876,8 @@ impl Drop for CreatedTranscript {
         {
             // Response submission cannot be undone. Retry transient failures;
             // a later successful open must reclaim any remaining marker.
-            if clear_creation_marker(strict, path).is_err() {
-                let _ = clear_creation_marker(strict, path);
+            if clear_creation_marker_with_sync(strict, path, self.keep).is_err() {
+                let _ = clear_creation_marker_with_sync(strict, path, self.keep);
             }
         }
     }
@@ -1038,6 +1060,7 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         unlink_creation_marker(
             &locks[0].strict_filesystem()?,
             &unique[0].with_extension("creating"),
+            false,
         )
     };
     let Some(authority) = select_authority_with(
@@ -1850,10 +1873,15 @@ fn open_with_initial_timestamps_in(
             let _ = clear_creation_marker(&lock.strict_filesystem()?, &path);
             None
         } else {
-            match filesystem
-                .replace_private_sync_data(&path, &encoded_batch.encoded)
-                .and_then(|()| options.open_in(&filesystem, &path))
-            {
+            let replace_result = if provisional {
+                // Provisional transcripts remain hidden by `.creating` until
+                // `clear_creation_marker` removes it and barrier-syncs the same
+                // parent directory on publication.
+                filesystem.replace_private_defer_dir_sync(&path, &encoded_batch.encoded)
+            } else {
+                filesystem.replace_private(&path, &encoded_batch.encoded)
+            };
+            match replace_result.and_then(|()| options.open_in(&filesystem, &path)) {
                 Ok(file) => Some(file),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(format!("could not open {}: {error}", path.display()));
@@ -2074,7 +2102,7 @@ impl SessionObserver {
         })
         .map_err(|error| error.to_string())?;
         filesystem
-            .replace_private_sync_data(path, &bytes)
+            .replace_private(path, &bytes)
             .map_err(|error| error.to_string())
     }
 
@@ -2131,7 +2159,7 @@ impl SessionObserver {
         writer
             .lock
             .filesystem()?
-            .require_disk(&writer.path)
+            .sync_file_barrier(&writer.path)
             .map_err(|error| format!("session transcript is not durable: {error}"))
     }
 
@@ -2493,10 +2521,11 @@ impl Writer {
             return Err("child checkpoint could not be persisted".into());
         }
         // Unlike ordinary best-effort transcript output, a lifecycle checkpoint
-        // must reach disk before a mutable prompt or explicit deletion proceeds.
+        // must reach disk with a full barrier before a mutable prompt or
+        // explicit deletion proceeds.
         self.lock
             .filesystem()?
-            .require_disk(&self.path)
+            .sync_file_barrier(&self.path)
             .map_err(|error| format!("child checkpoint is not durable: {error}"))
     }
 
@@ -4708,8 +4737,8 @@ pub(crate) fn save_fork_cursors(root: &Path, store: &DurableForkCursorStore) {
     if let Ok(output) = serde_json::to_vec(store)
         && filesystem.create_dir_all(&scoped).is_ok()
     {
-        let _ = filesystem
-            .replace_private_sync_data(fork_cursor_store_path(&scoped, &store.session_id), &output);
+        let _ =
+            filesystem.replace_private(fork_cursor_store_path(&scoped, &store.session_id), &output);
     }
 }
 

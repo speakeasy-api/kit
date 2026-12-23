@@ -120,9 +120,6 @@ pub trait Backend: Send + Sync {
     }
     fn set_permissions(&self, path: &Path, p: Permissions) -> io::Result<()>;
     fn sync_directory(&self, path: &Path) -> io::Result<()>;
-    fn sync_directory_data(&self, path: &Path) -> io::Result<()> {
-        self.sync_directory(path)
-    }
     fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>>;
     fn open_beneath(&self, root: &Path, relative: &Path) -> io::Result<Box<dyn BackendFile>>;
     fn batch_stat_in_dir(
@@ -256,9 +253,6 @@ impl Backend for DiskBackend {
     }
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
         native::sync_directory(path)
-    }
-    fn sync_directory_data(&self, path: &Path) -> io::Result<()> {
-        native::sync_directory_data(path)
     }
     fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
         acquire_lease(request)
@@ -687,10 +681,6 @@ mod native {
         let p = parent(&path.join(".kit-sync-anchor"))?;
         p.dir.sync_all()
     }
-    pub(super) fn sync_directory_data(path: &Path) -> io::Result<()> {
-        let p = parent(&path.join(".kit-sync-anchor"))?;
-        sync_data(&p.dir)
-    }
     pub(super) fn file_identity(file: &File) -> io::Result<FileIdentity> {
         file.metadata().map(|m| metadata_identity(&m))
     }
@@ -950,9 +940,6 @@ mod native {
         let _p = parent(&path.join(".kit-sync-anchor"))?;
         // Windows does not support FlushFileBuffers on directory handles.
         Ok(())
-    }
-    pub(super) fn sync_directory_data(path: &Path) -> io::Result<()> {
-        sync_directory(path)
     }
     pub(super) fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
         if relative.as_os_str().is_empty()
