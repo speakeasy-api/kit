@@ -622,7 +622,8 @@ impl OpenAiSubscriptionAdapter {
                 })
             });
         let adapter = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone());
-        let inner = ResponsesSession::start(adapter, session).await?;
+        let mut inner = ResponsesSession::start(adapter, session).await?;
+        inner.allow_replay = purpose == SessionPurpose::Foreground;
         Ok((inner, pending))
     }
 
@@ -1099,10 +1100,11 @@ impl OpenAiSubscriptionAdapter {
                 }
             };
             let authentication_binding = binding_string(&proxy.binding);
-            let authentication = Authentication::new(ProxyAuthenticationProvider {
-                inner: proxy.authentication.clone(),
-                binding: authentication_binding.clone(),
-            });
+            let authentication =
+                purpose.authentication(Authentication::new(ProxyAuthenticationProvider {
+                    inner: proxy.authentication.clone(),
+                    binding: authentication_binding.clone(),
+                }));
             let config = subscription_responses_config(
                 &proxy.endpoint,
                 self.config.model.clone(),
@@ -1133,8 +1135,25 @@ impl OpenAiSubscriptionAdapter {
         let binding = credentials
             .binding()
             .map_err(|error| LoopError::Provider(error.to_string()))?;
+        let authentication_binding = binding_string(&binding);
         let (model, effort) = match purpose {
-            SessionPurpose::Title => ("gpt-5.4-mini".to_owned(), Some(ReasoningEffort::Low)),
+            SessionPurpose::Title => {
+                let cached = self
+                    .model_catalog
+                    .cached_for_binding(&authentication_binding);
+                let model = "gpt-6-luna";
+                if cached.as_ref().is_some_and(|c| {
+                    !c.visible_models.is_empty() && !c.visible_models.iter().any(|id| id == model)
+                }) {
+                    (self.config.model.clone(), None)
+                } else {
+                    let low = ReasoningEffort::Low;
+                    let supported = cached
+                        .as_ref()
+                        .is_none_or(|c| c.supports_effort(model, low));
+                    (model.to_owned(), supported.then_some(low))
+                }
+            }
             SessionPurpose::Foreground => (
                 self.config.model.clone(),
                 self.resolve_effort(self.catalog_with_credentials(
@@ -1145,12 +1164,12 @@ impl OpenAiSubscriptionAdapter {
                 .await?,
             ),
         };
-        let authentication_binding = binding_string(&binding);
-        let authentication = Authentication::new(OpenAiAuthenticationProvider {
-            credential_storage: self.config.credential_storage.clone(),
-            binding: binding.clone(),
-            timeout: auth_timeout(&resilience),
-        });
+        let authentication =
+            purpose.authentication(Authentication::new(OpenAiAuthenticationProvider {
+                credential_storage: self.config.credential_storage.clone(),
+                binding: binding.clone(),
+                timeout: auth_timeout(&resilience),
+            }));
         let config =
             subscription_responses_config(ENDPOINT, model, authentication, resilience, effort);
         let (inner, pending_hint) = self.start_responses(config, session, purpose).await?;

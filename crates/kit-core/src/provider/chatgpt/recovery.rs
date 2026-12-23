@@ -19,6 +19,7 @@ use tokio::{
 pub(super) struct ResponsesSession {
     live: Arc<Mutex<OpenAIResponsesSession>>,
     pub(super) model: Option<String>,
+    pub(super) allow_replay: bool,
     replace: bool,
     observer: Option<Arc<dyn RetryObserver>>,
     pub(super) budget: Duration,
@@ -32,6 +33,7 @@ impl ResponsesSession {
         let replace = config.consumer_capabilities.response_attempt_supersession;
         let live = adapter.start_session(config).await?;
         Ok(Self {
+            allow_replay: true,
             model: live.model_name().map(str::to_owned),
             live: Arc::new(Mutex::new(live)),
             replace,
@@ -72,7 +74,7 @@ impl ResponsesSession {
             inner,
             deadline: tracker.started.checked_add(self.budget),
             tracker,
-            replay: Some(Replay {
+            replay: self.allow_replay.then_some(Replay {
                 live,
                 request,
                 replace: self.replace,

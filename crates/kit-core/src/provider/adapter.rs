@@ -45,7 +45,35 @@ pub(super) enum SessionPurpose {
     Title,
 }
 
+// Provider adapters can refresh a 401 outside the normal retry budget.
+struct InitialAuthentication(agentkit_http::Authentication);
+
+#[async_trait::async_trait]
+impl agentkit_http::AuthenticationProvider for InitialAuthentication {
+    async fn authenticate(
+        &self,
+        previous: Option<&agentkit_http::AuthenticationAttempt>,
+    ) -> Result<agentkit_http::AuthenticationAttempt, agentkit_http::HttpError> {
+        if previous.is_some() {
+            return Err(agentkit_http::HttpError::Other(
+                "title authentication rejected".into(),
+            ));
+        }
+        self.0.authenticate(None).await
+    }
+}
+
 impl SessionPurpose {
+    pub(super) fn authentication(
+        self,
+        auth: agentkit_http::Authentication,
+    ) -> agentkit_http::Authentication {
+        match self {
+            Self::Foreground => auth,
+            Self::Title => agentkit_http::Authentication::new(InitialAuthentication(auth)),
+        }
+    }
+
     pub(super) fn resilience(
         self,
         mut policy: agentkit_http::ResilienceConfig,
@@ -1817,6 +1845,7 @@ impl KitAdapter {
         if let Some(capture) = capture {
             let mut title = config.clone();
             title.max_completion_tokens = Some(64);
+            title.authentication = SessionPurpose::Title.authentication(title.authentication);
             *capture = Some(TitleRoute::Configured(Box::new(workload(title))));
         }
         apply_openrouter_reasoning_effort(&mut config, effort)?;
@@ -1982,6 +2011,7 @@ impl ApiRoute {
             }
             Self::OpenRouter(base) => {
                 let mut config = (**base).clone();
+                config.authentication = purpose.authentication(config.authentication);
                 config.model = model.clone();
                 if let Some(limit) = max_completion_tokens {
                     config.max_completion_tokens =
@@ -2005,13 +2035,14 @@ impl ApiRoute {
                 }))
             }
             Self::Anthropic(credentials) => {
-                let config = AnthropicConfig::new(
+                let mut config = AnthropicConfig::new(
                     credentials.api_key(),
                     model,
                     // The constructor requires a limit before model discovery.
                     max_completion_tokens.unwrap_or(16_384),
                 )
                 .map_err(|error| error.to_string())?;
+                config.authentication = purpose.authentication(config.authentication);
                 Ok(KitAdapter::Anthropic(AnthropicKitAdapter {
                     use_model_output_limit: max_completion_tokens.is_none(),
                     config: Box::new(config),
@@ -2029,6 +2060,7 @@ impl ApiRoute {
                 if let Some(limit) = max_completion_tokens {
                     config.max_output_tokens = Some(limit);
                 }
+                config.authentication = purpose.authentication(config.authentication);
                 Ok(KitAdapter::Gemini(GeminiKitAdapter {
                     config: Box::new(config),
                     key: zeroize::Zeroizing::new(credentials.api_key().to_owned()),

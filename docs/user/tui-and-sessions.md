@@ -38,7 +38,7 @@ A session ID must be 1–128 ASCII letters, digits, `-`, or `_`. `kit prompt` us
 
 ## Automatic session titles
 
-Kit initially shows a prompt excerpt for a new top-level session. By default, Kit requests a title in the background and replaces the excerpt as soon as the title is ready. If the request fails or the session ends first, Kit keeps the excerpt without retrying. A one-shot `kit prompt` does not wait for a title.
+Kit initially shows a prompt excerpt for a new top-level session. By default, Kit requests a title in the background and saves it when it’s ready. ACP clients receive the title on the next metadata refresh. If the request fails or the session ends first, Kit keeps the excerpt without retrying. A one-shot `kit prompt` does not wait for a title.
 
 Kit sends up to 1,000 characters of your first accepted prompt to the same provider. Kit prefers a low-cost model for direct connections and uses your conversation model with a [subscription proxy](subscription-proxy.md) or [workload identity](workload-inference.md). The request can count toward usage or incur API charges. On Speakeasy, the session’s project can reject the model or record the request as a separate chat.
 

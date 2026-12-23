@@ -29,17 +29,12 @@ impl SelectableSession {
         let accounting = generator.accounting.clone();
         let gemini = self.gemini_non_thinking.clone();
         let catalog = self.openrouter_catalog.clone();
+        let current = self.active.model.model.clone();
         generator.start(async move {
             let inner = match route {
                 TitleRoute::Configured(adapter) => *adapter,
                 TitleRoute::Api(route) => {
-                    let model = match route {
-                        ApiRoute::Anthropic(_) => "claude-haiku-4-5",
-                        ApiRoute::Gemini(_) => "gemini-2.5-flash-lite",
-                        ApiRoute::OpenRouter(_) | ApiRoute::Speakeasy(_) => {
-                            "google/gemini-2.5-flash-lite"
-                        }
-                    };
+                    let model = route.title_model(&catalog, &current);
                     route
                         .adapter(model.into(), None, gemini, catalog, SessionPurpose::Title)
                         .ok()?
@@ -52,6 +47,28 @@ impl SelectableSession {
             .request_title(&prompt, accounting)
             .await
         });
+    }
+}
+
+impl ApiRoute {
+    fn title_model<'a>(&self, catalog: &OpenRouterCatalogCache, current: &'a str) -> &'a str {
+        const FLASH: &str = "google/gemini-3.5-flash-lite";
+        match self {
+            Self::Anthropic(_) => "claude-haiku-4-5",
+            Self::Gemini(_) => "gemini-3.5-flash-lite",
+            Self::Speakeasy(_) => FLASH,
+            Self::OpenRouter(config) => {
+                // Consult only the foreground endpoint's existing in-memory snapshot.
+                let Some(cached) = models_url(&config.base_url).and_then(|url| catalog.get(&url))
+                else {
+                    return FLASH;
+                };
+                [FLASH, "openai/gpt-5.4-nano", "google/gemini-2.5-flash-lite"]
+                    .into_iter()
+                    .find(|id| cached.models.iter().any(|m| m == id))
+                    .unwrap_or(current)
+            }
+        }
     }
 }
 
@@ -247,7 +264,7 @@ mod tests {
         };
         let title = route
             .adapter(
-                "google/gemini-2.5-flash-lite".into(),
+                "google/gemini-3.5-flash-lite".into(),
                 None,
                 adapter.gemini_non_thinking,
                 adapter.openrouter_catalog,
@@ -267,43 +284,45 @@ mod tests {
     #[tokio::test]
     async fn rejected_title_request_is_not_retried() {
         use axum::{Router, http::StatusCode, routing::post};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let app = Router::new().route(
-            "/chat/completions",
-            post(move || async move {
-                tx.send(()).unwrap();
-                StatusCode::SERVICE_UNAVAILABLE
-            }),
-        );
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let route = ApiRoute::OpenRouter(Box::new(
-            OpenRouterConfig::new("test", "model").with_base_url(url),
-        ));
-        let inner = route
-            .adapter(
-                "model".into(),
-                None,
-                Default::default(),
-                Default::default(),
-                SessionPurpose::Title,
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::SERVICE_UNAVAILABLE] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let app = Router::new().route(
+                "/chat/completions",
+                post(move || async move {
+                    tx.send(()).unwrap();
+                    status
+                }),
+            );
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let route = ApiRoute::OpenRouter(Box::new(
+                OpenRouterConfig::new("test", "model").with_base_url(url),
+            ));
+            let inner = route
+                .adapter(
+                    "model".into(),
+                    None,
+                    Default::default(),
+                    Default::default(),
+                    SessionPurpose::Title,
+                )
+                .unwrap();
+            let title = TitleAdapter {
+                inner,
+                subscription_binding: None,
+            };
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                title.request_title("test", usage::Accounting::Disabled),
             )
+            .await
             .unwrap();
-        let title = TitleAdapter {
-            inner,
-            subscription_binding: None,
-        };
-        let result = tokio::time::timeout(
-            Duration::from_secs(5),
-            title.request_title("test", usage::Accounting::Disabled),
-        )
-        .await
-        .unwrap();
-        assert!(result.is_none());
-        assert_eq!(rx.try_recv(), Ok(()));
-        assert!(rx.try_recv().is_err());
-        server.abort();
+            assert!(result.is_none());
+            assert_eq!(rx.try_recv(), Ok(()));
+            assert!(rx.try_recv().is_err());
+            server.abort();
+        }
     }
 
     #[tokio::test]

@@ -73,7 +73,7 @@ async fn serve(listener: tokio::net::TcpListener, provider: Arc<Provider>) {
                 .lock()
                 .unwrap()
                 .push(request["messages"].clone());
-            foreground = request["model"] != "google/gemini-2.5-flash-lite";
+            foreground = request["model"] != "google/gemini-3.5-flash-lite";
             provider
                 .completions
                 .lock()
@@ -180,7 +180,7 @@ async fn title_fixture(
         await_title_request,
         ..Default::default()
     });
-    *provider.listed.lock().unwrap() = vec!["test/default", "google/gemini-2.5-flash-lite"];
+    *provider.listed.lock().unwrap() = vec!["test/default", "google/gemini-3.5-flash-lite"];
     let server = tokio::spawn(serve(listener, Arc::clone(&provider)));
     (home, url, provider, server)
 }
@@ -282,7 +282,7 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
             if event == "model.request.before" {
                 assert!(foreground.contains("private context"));
             }
-            let title = request("google/gemini-2.5-flash-lite");
+            let title = request("google/gemini-3.5-flash-lite");
             assert!(!title.contains("private context"));
             assert!(title.contains("redacted"));
             assert!(!title.contains("\"hello\""));

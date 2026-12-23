@@ -1446,7 +1446,7 @@ async fn controlled_provider() -> (
 
 async fn title_test_models() -> axum::Json<Value> {
     axum::Json(
-        json!({"data":[{"id":"test/model","context_length":128000},{"id":"test/switched","context_length":128000}]}),
+        json!({"data":[{"id":"test/model","context_length":128000},{"id":"test/switched","context_length":128000},{"id":"openai/gpt-5.4-nano"}]}),
     )
 }
 
@@ -1516,13 +1516,13 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
         models.push(body["model"].as_str().unwrap().to_owned());
         let messages = body["messages"].to_string();
         assert!(messages.contains("accepted question"), "{messages}");
-        if body["model"] == "google/gemini-2.5-flash-lite" {
+        if body["model"] == "google/gemini-3.5-flash-lite" {
             assert!(!messages.contains("denied sentinel"), "{event}: {messages}");
         }
         release.send("Answer").unwrap();
     }
     models.sort();
-    assert_eq!(models, ["google/gemini-2.5-flash-lite", "test/model"]);
+    assert_eq!(models, ["google/gemini-3.5-flash-lite", "test/model"]);
     client.wait_idle().await;
     client.detach().await;
     stop_gateway(&mut gateway).await;
@@ -1568,7 +1568,7 @@ async fn generated_title_arrives_over_acp_during_the_next_turn_and_survives_list
         (second, first)
     };
     assert_eq!(main.0["model"], "test/switched");
-    assert_eq!(title.0["model"], "google/gemini-2.5-flash-lite");
+    assert_eq!(title.0["model"], "openai/gpt-5.4-nano");
     assert_eq!(title.0["max_completion_tokens"], 64);
     assert!(title.0["tools"].is_null() || title.0["tools"] == json!([]));
     main.1.send("Foreground answer").unwrap();
