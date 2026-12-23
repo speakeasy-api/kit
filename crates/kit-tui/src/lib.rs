@@ -4633,6 +4633,42 @@ fn previous_session_for_resume(
     Ok((current != requested).then_some(current))
 }
 
+/// Strip terminal and directional controls from untrusted display text.
+fn display_character(c: &char) -> bool {
+    (!c.is_control() || matches!(c, '\n' | '\t'))
+        && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn notice_toast(notice: wire::Notice) -> Option<Update> {
+    // The footer is a single line. Bound both fields before queuing the update.
+    let line = |text: &str| {
+        text.chars()
+            .take(256)
+            .filter(display_character)
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let title = line(&notice.title);
+    if title.is_empty() {
+        return None;
+    }
+    let prefix = match notice.severity {
+        wire::NoticeSeverity::Error => "Error: ",
+        wire::NoticeSeverity::Warning => "Warning: ",
+        _ => "",
+    };
+    let mut text = format!("{prefix}{title}");
+    if let Some(detail) = notice.description.as_deref().map(line)
+        && !detail.is_empty()
+    {
+        text.push_str(" — ");
+        text.push_str(&detail);
+    }
+    Some(Update::Notice(text))
+}
+
 /// Maps one ACP session notification onto client updates.
 fn translate(notification: UpdateSessionNotification) -> (String, Vec<Update>) {
     let session_id = notification.session_id.to_string();
@@ -4822,6 +4858,7 @@ fn translate(notification: UpdateSessionNotification) -> (String, Vec<Update>) {
             size: usage.size,
             cost: usage.cost,
         }],
+        SessionUpdate::Notice(notice) => notice_toast(notice).into_iter().collect(),
         SessionUpdate::StateUpdate(state) => vec![Update::State(state)],
         SessionUpdate::CompactionUpdate(update) => match update.status {
             MaybeUndefined::Value(wire::CompactionStatus::InProgress) => {
@@ -6189,6 +6226,43 @@ mod tests {
             };
             assert_eq!(status.code(), Some(code));
         }
+    }
+
+    #[test]
+    fn session_notices_are_transient_and_scoped_to_the_current_session() {
+        let notification = UpdateSessionNotification::new(
+            "active",
+            SessionUpdate::Notice(
+                wire::Notice::new(wire::NoticeSeverity::Warning, "Retrying\nrequest\u{202e}")
+                    .description("Attempt\t2\u{1b}\u{7}"),
+            ),
+        );
+        assert!(translate_for_session(notification.clone(), "other").is_empty());
+        let mut app = App::new(
+            "/tmp".into(),
+            "provider".into(),
+            "model".into(),
+            "a2a".into(),
+        );
+        let before = app.blocks.len();
+        for update in translate_for_session(notification, "active") {
+            app.apply(update);
+        }
+        assert_eq!(
+            app.toast_text(),
+            Some("Warning: Retrying request — Attempt 2")
+        );
+        assert_eq!(app.blocks.len(), before);
+    }
+
+    #[test]
+    fn notices_bound_plain_text_and_ignore_empty_titles() {
+        let notice =
+            |title: &str| super::notice_toast(wire::Notice::new(wire::NoticeSeverity::Info, title));
+        assert!(notice("\n\u{1b}\u{202e}").is_none());
+        assert!(
+            matches!(notice(&"界".repeat(400)), Some(Update::Notice(text)) if text == "界".repeat(256))
+        );
     }
 
     #[test]

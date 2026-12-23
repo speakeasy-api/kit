@@ -51,6 +51,8 @@ pub use focus::ChildView;
 /// Everything the client learns from the agent or its own runtime channel.
 #[derive(Debug)]
 pub enum Update {
+    /// Live ACP feedback, never a transcript block.
+    Notice(String),
     SubagentSession {
         root: String,
         notification: Box<super::UpdateSessionNotification>,
@@ -963,7 +965,6 @@ impl AgentActivity {
                     tool.2 = running;
                 }
             }
-            SubagentActivity::Retry { .. } => {}
             SubagentActivity::Plan { entry } => self.plan = entry,
             SubagentActivity::Title { title } => self.title = title,
         }
@@ -2736,6 +2737,7 @@ impl App {
                 result,
             } => self.child_steer_finished(&id, generation, result),
             Update::OpenUserImage(_) => {}
+            Update::Notice(text) => self.toast(text),
             Update::A2aAddress(address) => self.a2a = address,
             Update::SessionCatalog(result) => {
                 self.session_catalog_pending = false;

@@ -3382,14 +3382,16 @@ async fn retry_notices_arrive_live_from_v1_and_v2_children_without_extra_outcome
                         value = updates.recv() => {
                             let (_, value) = value.unwrap();
                             if value["sessionUpdate"] == "notice" {
-                                let scheduled = value["_meta"]["kit/providerRetry"]["status"] == "scheduled";
+                                let scheduled = value["title"] == "Provider retry scheduled";
                                 notices.push(value);
                                 if scheduled { break; }
                             }
                         }
                     }
                 }
-            }).await.unwrap();
+            })
+            .await
+            .unwrap();
             assert_eq!(notices.len(), 2);
             std::fs::write(&release, b"go").unwrap();
             let handle = tokio::time::timeout(Duration::from_secs(10), &mut create)
@@ -3404,18 +3406,24 @@ async fn retry_notices_arrive_live_from_v1_and_v2_children_without_extra_outcome
             }
             assert_eq!(notices.len(), 3);
             assert_eq!(notices[0]["title"], "Ordinary notice");
-            assert_eq!(notices[2]["_meta"]["kit/providerRetry"]["status"], terminal);
-            // Child activity uses the process runtime-event transport, not the
-            // manager's lifecycle sink. Assert the live ACP payload here;
-            // acp_child's focused parsing test covers its activity projection.
-            let scheduled = &notices[1]["_meta"]["kit/providerRetry"];
-            assert_eq!(scheduled["status"], "scheduled");
-            assert_eq!(scheduled["attempts"], 2);
-            assert_eq!(scheduled["next_delay_ms"], 25);
-            let cleared = &notices[2]["_meta"]["kit/providerRetry"];
-            assert_eq!(cleared["attempts"], 2);
-            assert_eq!(cleared["next_delay_ms"], 0);
-            assert_eq!(cleared["completed_backoff_ms"], 25);
+            assert_eq!(
+                notices[1],
+                serde_json::json!({
+                    "sessionUpdate": "notice",
+                    "title": "Provider retry scheduled",
+                    "severity": "info",
+                    "description": "Retrying in 25 ms."
+                })
+            );
+            assert_eq!(
+                notices[2],
+                serde_json::json!({
+                    "sessionUpdate": "notice",
+                    "title": format!("Provider retry {terminal}"),
+                    "severity": if terminal == "stopped" { "warning" } else { "info" },
+                    "description": "2 attempts completed."
+                })
+            );
             let settled = emitted(&events)
                 .into_iter()
                 .filter(|event| {

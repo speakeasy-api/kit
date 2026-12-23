@@ -937,7 +937,7 @@ fn http(listener: &TcpListener, status: &str, body: &str) -> (String, Value) {
 
 #[tokio::test]
 async fn subscription_retries_project_real_success_and_exhaustion_without_payloads() {
-    use crate::protocols::acp::retry_projection::{META_KEY, Projection};
+    use crate::protocols::acp::retry_projection::Projection;
     use agentkit_loop::{AgentEvent, ProviderRetryEvent};
     for succeeds in [true, false] {
         let (endpoint, peer) = server(move |listener| {
@@ -1022,12 +1022,25 @@ async fn subscription_retries_project_real_success_and_exhaustion_without_payloa
             .into_iter()
             .map(|update| serde_json::to_value(update).unwrap())
             .collect();
-        assert_eq!(values[0]["_meta"][META_KEY]["attempts"], 1);
-        assert_eq!(values.last().unwrap()["_meta"][META_KEY]["attempts"], 4);
-        assert_eq!(
-            values.last().unwrap()["_meta"][META_KEY]["status"],
-            if succeeds { "succeeded" } else { "stopped" }
+        assert!(
+            values
+                .iter()
+                .all(|notice| notice["sessionUpdate"] == "notice" && notice.get("_meta").is_none())
         );
+        assert!(
+            values[0]["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Attempt 1:")
+        );
+        let last = values.last().unwrap();
+        assert!(
+            last["title"]
+                .as_str()
+                .unwrap()
+                .ends_with("after 4 attempts")
+        );
+        assert_eq!(last["severity"], if succeeds { "info" } else { "warning" });
         let encoded = serde_json::to_string(&values).unwrap();
         for secret in [
             "secret-provider-body",

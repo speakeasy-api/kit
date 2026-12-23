@@ -1442,6 +1442,7 @@ pub enum KitAdapter {
 
 #[derive(Clone)]
 pub struct AnthropicKitAdapter {
+    use_model_output_limit: bool,
     config: Box<AnthropicConfig>,
     key: zeroize::Zeroizing<String>,
     effort: Option<ReasoningEffort>,
@@ -1809,10 +1810,12 @@ impl ApiRoute {
                 let config = AnthropicConfig::new(
                     credentials.api_key(),
                     model,
-                    max_completion_tokens.unwrap_or(16384),
+                    // The constructor requires a limit before model discovery.
+                    max_completion_tokens.unwrap_or(16_384),
                 )
                 .map_err(|error| error.to_string())?;
                 Ok(KitAdapter::Anthropic(AnthropicKitAdapter {
+                    use_model_output_limit: max_completion_tokens.is_none(),
                     config: Box::new(config),
                     key: zeroize::Zeroizing::new(credentials.api_key().to_owned()),
                     effort: reasoning_effort,
@@ -2020,17 +2023,21 @@ impl KitAdapter {
                 let context_window =
                     metadata.and_then(super::anthropic_catalog::Model::context_window);
                 let provider_config = mode_config(modes, adapter.effort, |effort| {
-                    anthropic_config((*adapter.config).clone(), effort, metadata)
+                    anthropic_config(
+                        (*adapter.config).clone(),
+                        effort,
+                        metadata,
+                        adapter.use_model_output_limit,
+                    )
                 })
                 .map_err(LoopError::InvalidState)?;
                 let client = reqwest::Client::builder()
                     .build()
                     .map_err(|error| LoopError::InvalidState(error.to_string()))?;
-                let inner = AnthropicAdapter::with_client(
-                    provider_config,
-                    RequestBudget::current().inference_client(client),
-                )
-                .with_resilience(RequestBudget::current().resilience());
+                let (http, policy) =
+                    super::anthropic_transport::transport(client, RequestBudget::current());
+                let inner =
+                    AnthropicAdapter::with_client(provider_config, http).with_resilience(policy);
                 inner
                     .start_session(config)
                     .await
@@ -2484,10 +2491,15 @@ impl ModelSession for KitSession {
             Self::Anthropic(session, context_window) => {
                 let request = project_anthropic_reasoning(request);
                 let context_window = *context_window;
-                session
-                    .begin_turn(request, cancellation)
-                    .await
-                    .map(|turn| KitTurn::Anthropic(Box::new(turn), context_window))
+                let mut trace = super::anthropic_transport::Trace::new(
+                    request.session_id.to_string(),
+                    session.model_name(),
+                );
+                let turn = trace.run(session.begin_turn(request, cancellation)).await?;
+                Ok(KitTurn::Anthropic(
+                    Box::new(AnthropicKitTurn { turn, trace }),
+                    context_window,
+                ))
             }
             Self::Gemini(session, context_window) => {
                 let context_window = *context_window;
@@ -2544,8 +2556,13 @@ pub enum KitTurn {
     OpenAiSubscription(Box<OpenAiSubscriptionTurn>),
     OpenRouter(OpenRouterKitTurn),
     Speakeasy(OpenRouterKitTurn),
-    Anthropic(Box<AnthropicTurn>, Option<u64>),
+    Anthropic(Box<AnthropicKitTurn>, Option<u64>),
     Gemini(Box<GeminiTurn>, Option<u64>),
+}
+
+pub struct AnthropicKitTurn {
+    turn: AnthropicTurn,
+    trace: super::anthropic_transport::Trace,
 }
 
 pub struct OpenRouterKitTurn {
@@ -2560,7 +2577,7 @@ impl ModelTurn for KitTurn {
     fn on_cancelled(&mut self) {
         match self {
             Self::OpenAiSubscription(turn) => turn.on_cancelled(),
-            Self::Anthropic(turn, _) => turn.on_cancelled(),
+            Self::Anthropic(turn, _) => turn.turn.on_cancelled(),
             Self::Gemini(turn, _) => turn.on_cancelled(),
             Self::OpenRouter(turn) | Self::Speakeasy(turn) => turn.inner.on_cancelled(),
         }
@@ -2573,7 +2590,10 @@ impl ModelTurn for KitTurn {
         match self {
             Self::OpenAiSubscription(turn) => turn.next_event(cancellation).await,
             Self::Anthropic(turn, context_window) => {
-                let mut event = turn.next_event(cancellation).await?;
+                let mut event = turn.trace.run(turn.turn.next_event(cancellation)).await?;
+                if let Some(event) = &event {
+                    turn.trace.observe(event);
+                }
                 if let Some(window) = context_window {
                     stamp_context_window(&mut event, *window, "anthropic.context_length");
                 }
@@ -2607,9 +2627,10 @@ impl ModelTurn for KitTurn {
         match self {
             Self::OpenAiSubscription(turn) => turn.drain_ready(out),
             Self::Anthropic(turn, context_window) => {
-                turn.drain_ready(out);
-                if let Some(window) = context_window {
-                    for event in out.range_mut(start..) {
+                turn.turn.drain_ready(out);
+                for event in out.range_mut(start..) {
+                    turn.trace.observe(event);
+                    if let Some(window) = context_window {
                         stamp_context_window_event(event, *window, "anthropic.context_length");
                     }
                 }
@@ -3528,12 +3549,19 @@ fn anthropic_config(
     mut config: AnthropicConfig,
     effort: Option<ReasoningEffort>,
     metadata: Option<&super::anthropic_catalog::Model>,
+    use_model_output_limit: bool,
 ) -> Result<AnthropicConfig, String> {
     if let Some(limit) = metadata
         .and_then(|model| model.max_tokens)
         .filter(|limit| *limit > 0)
     {
-        config.max_tokens = config.max_tokens.min(limit);
+        // Thinking and tool inputs share the output budget. Use the catalog
+        // ceiling unless the caller explicitly capped this request (e.g. titles).
+        config.max_tokens = if use_model_output_limit {
+            limit
+        } else {
+            config.max_tokens.min(limit)
+        };
     }
     let Some(effort) = effort else {
         return Ok(config);
@@ -3981,17 +4009,40 @@ async fn read_model_catalog(response: reqwest::Response) -> Result<DiscoveredMod
 )]
 mod tests {
     #[test]
+    fn anthropic_output_limit_respects_explicit_caps_and_discovery_fallback() {
+        use super::{AnthropicConfig, anthropic_config};
+        for (advertised, cap, expected) in [
+            (Some(128_000), None, 128_000),
+            (Some(128_000), Some(16_384), 16_384),
+            (Some(128_000), Some(64), 64),
+            (Some(8192), Some(16_384), 8192),
+            (Some(0), None, 16_384),
+            (None, None, 16_384),
+        ] {
+            let model = super::super::anthropic_catalog::Model {
+                id: "custom".into(),
+                max_input_tokens: Some(1_000_000),
+                max_tokens: advertised,
+                capabilities: Default::default(),
+            };
+            let config = AnthropicConfig::new("test", "custom", cap.unwrap_or(16_384)).unwrap();
+            let resolved = anthropic_config(config, None, Some(&model), cap.is_none()).unwrap();
+            assert_eq!(resolved.max_tokens, expected);
+        }
+    }
+
+    #[test]
     fn anthropic_reasoning_uses_capabilities_not_names() {
         use super::{AnthropicConfig, ReasoningEffort, ThinkingConfig, anthropic_config};
         let config = || AnthropicConfig::new("test", "completely-custom", 16384).unwrap();
         assert!(
-            anthropic_config(config(), None, None)
+            anthropic_config(config(), None, None, true)
                 .unwrap()
                 .thinking
                 .is_none()
         );
         assert!(
-            anthropic_config(config(), Some(ReasoningEffort::High), None)
+            anthropic_config(config(), Some(ReasoningEffort::High), None, true)
                 .unwrap_err()
                 .contains("default reasoning")
         );
@@ -4004,17 +4055,17 @@ mod tests {
             persistent: true,
         };
         let fallback = super::mode_config(modes, None, |effort| {
-            anthropic_config(config(), effort, None)
+            anthropic_config(config(), effort, None, true)
         })
         .unwrap();
         assert!(fallback.thinking.is_none());
         let manual = super::mode_config(modes, None, |effort| {
-            anthropic_config(config(), effort, Some(&model))
+            anthropic_config(config(), effort, Some(&model), true)
         })
         .unwrap();
         let provider_default =
             super::mode_config(modes, Some(ReasoningEffort::ProviderDefault), |effort| {
-                anthropic_config(config(), effort, Some(&model))
+                anthropic_config(config(), effort, Some(&model), true)
             })
             .unwrap();
         assert!(provider_default.thinking.is_none());
@@ -4027,18 +4078,24 @@ mod tests {
             })
         ));
         model.max_tokens = Some(1024);
-        assert!(anthropic_config(config(), Some(ReasoningEffort::Low), Some(&model)).is_err());
+        assert!(
+            anthropic_config(config(), Some(ReasoningEffort::Low), Some(&model), true).is_err()
+        );
         model.max_tokens = None;
-        assert!(anthropic_config(config(), Some(ReasoningEffort::Low), Some(&model)).is_err());
+        assert!(
+            anthropic_config(config(), Some(ReasoningEffort::Low), Some(&model), true).is_err()
+        );
         model.capabilities = serde_json::json!({"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},
             "effort":{"supported":true,"low":{"supported":true},"medium":{"supported":true},"high":{"supported":false}}});
         for effort in [ReasoningEffort::Low, ReasoningEffort::Medium] {
-            let adaptive = anthropic_config(config(), Some(effort), Some(&model)).unwrap();
+            let adaptive = anthropic_config(config(), Some(effort), Some(&model), true).unwrap();
             assert!(matches!(adaptive.thinking, Some(ThinkingConfig::Adaptive)));
             assert!(adaptive.output_effort.is_some());
             assert_eq!(adaptive.max_tokens, 16384);
         }
-        assert!(anthropic_config(config(), Some(ReasoningEffort::High), Some(&model)).is_err());
+        assert!(
+            anthropic_config(config(), Some(ReasoningEffort::High), Some(&model), true).is_err()
+        );
         let selection =
             super::ModelSelection::new(super::ProviderKind::Anthropic, "another-custom");
         let group = super::anthropic_model_group(&selection, vec![model]);
@@ -4991,6 +5048,7 @@ mod tests {
         });
         let config = super::AnthropicConfig::new("test", "custom-id", 16384).unwrap();
         let mut provider = super::AnthropicKitAdapter {
+            use_model_output_limit: true,
             config: Box::new(config),
             key: zeroize::Zeroizing::new("test".into()),
             effort: None,
@@ -5029,7 +5087,7 @@ mod tests {
             assert!(discovery_request.starts_with("get /v1/models/custom-alias "));
             assert!(discovery_request.contains("x-api-key: test-api-key"));
             assert!(discovery_request.contains("anthropic-version: 2023-06-01"));
-            let catalog = json!({"id":"canonical-snapshot", "max_input_tokens":1000000, "max_tokens":8192,
+            let catalog = json!({"id":"canonical-snapshot", "max_input_tokens":1000000, "max_tokens":128000,
                 "capabilities":{"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},
                 "effort":{"supported":true,"high":{"supported":true}}}}).to_string();
             write!(
@@ -5086,6 +5144,7 @@ mod tests {
             .with_base_url(format!("http://{address}/v1/messages"))
             .with_streaming(false);
         let adapter = KitAdapter::Anthropic(super::AnthropicKitAdapter {
+            use_model_output_limit: true,
             config: Box::new(config),
             key: zeroize::Zeroizing::new("test-api-key".into()),
             effort: Some(super::ReasoningEffort::High),
@@ -5173,7 +5232,7 @@ mod tests {
         assert_eq!(body["model"], "custom-alias");
         assert_eq!(body["thinking"]["type"], "adaptive");
         assert_eq!(body["output_config"]["effort"], "high");
-        assert_eq!(body["max_tokens"], 8192);
+        assert_eq!(body["max_tokens"], 128000);
         assert_eq!(body["messages"][0]["role"], "user");
         let messages = body["messages"].as_array().unwrap();
         assert_eq!(

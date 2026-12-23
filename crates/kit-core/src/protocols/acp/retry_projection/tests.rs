@@ -20,24 +20,29 @@ fn accounting(attempts: u64, millis: u64) -> RetryAccounting {
         elapsed: Duration::from_millis(millis),
     }
 }
-fn progress(update: SessionUpdate) -> ProviderRetryProgress {
+fn progress(update: SessionUpdate) -> Notice {
     let SessionUpdate::Notice(notice) = update else {
         panic!("expected retry notice")
     };
-    serde_json::from_value(notice.meta.unwrap()[META_KEY].clone()).unwrap()
+    assert!(notice.meta.is_none());
+    notice
 }
 
 #[test]
 fn retry_projection_bounds_schedules_and_keeps_exact_terminal_accounting() {
     let projection = Projection::default();
     let first = progress(projection.observe(&scheduled(1, 0)).unwrap());
-    assert_eq!(first.attempts, 1);
-    assert_eq!(first.next_delay_ms, 25);
-    assert_eq!(first.completed_backoff_ms, 0);
+    assert_eq!(first.title, "Retrying ChatGPT in 25 ms");
+    assert_eq!(
+        first.description.unwrap(),
+        "Attempt 1: Connection failed. Total retry delay: 0 ms."
+    );
     assert!(projection.observe(&scheduled(2, 999)).is_none());
     let next = progress(projection.observe(&scheduled(3, 1000)).unwrap());
-    assert_eq!(next.attempts, 3);
-    assert_eq!(next.completed_backoff_ms, 1000);
+    assert_eq!(
+        next.description.unwrap(),
+        "Attempt 3: Connection failed. Total retry delay: 1000 ms."
+    );
     let further = (4..100)
         .filter_map(|attempt| projection.observe(&scheduled(attempt, attempt * 1000)))
         .count();
@@ -50,10 +55,12 @@ fn retry_projection_bounds_schedules_and_keeps_exact_terminal_accounting() {
         accounting: accounting(100, 99999),
     }));
     let last = progress(projection.observe(&terminal).unwrap());
-    assert_eq!(last.status, RetryStatus::Stopped);
-    assert_eq!(last.attempts, 100);
-    assert_eq!(last.completed_backoff_ms, 99999);
-    assert_eq!(last.next_delay_ms, 0);
+    assert_eq!(last.severity, NoticeSeverity::Warning);
+    assert_eq!(last.title, "Stopped retrying ChatGPT after 100 attempts");
+    assert_eq!(
+        last.description.unwrap(),
+        "Retry limit reached. Total retry delay: 99999 ms."
+    );
     assert!(projection.observe(&terminal).is_none());
     assert!(projection.observe(&scheduled(1, 0)).is_some());
 }
@@ -68,8 +75,8 @@ fn retry_projection_terminal_without_retry_is_silent_and_success_clears_once() {
     assert!(projection.observe(&terminal).is_none());
     projection.observe(&scheduled(1, 0)).unwrap();
     assert_eq!(
-        progress(projection.observe(&terminal).unwrap()).status,
-        RetryStatus::Succeeded
+        progress(projection.observe(&terminal).unwrap()).title,
+        "ChatGPT responded after 3 attempts"
     );
     assert!(projection.observe(&terminal).is_none());
     assert!(projection.observe(&scheduled(1, 0)).is_some());
@@ -95,11 +102,9 @@ fn retry_projection_notice_wire_is_identical_in_v1_and_v2() {
     let v2: agent_client_protocol::v2::schema::SessionUpdate =
         serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(v2).unwrap(), value);
-    assert_eq!(
-        value["_meta"][META_KEY]["route"],
-        "open_ai_chat_gpt_responses"
-    );
-    assert_eq!(value["_meta"][META_KEY]["category"], "transport");
+    assert!(value.get("_meta").is_none());
+    assert_eq!(value["sessionUpdate"], "notice");
+    assert_eq!(value["severity"], "info");
 }
 
 #[test]
