@@ -286,12 +286,13 @@ impl WatchHandle {
                 },
             );
         }
-        watcher.ensure_armed(false).await;
-        Some(Self {
-            watcher,
+        let handle = Self {
+            watcher: Arc::clone(&watcher),
             id,
             notify,
-        })
+        };
+        handle.watcher.ensure_armed(false).await;
+        Some(handle)
     }
 
     async fn wait_external(&self) {
@@ -590,5 +591,53 @@ mod tests {
         );
         drop(h2);
         assert!(!watchers_registry().lock().unwrap().contains_key(&dir));
+    }
+
+    #[tokio::test]
+    async fn canceling_watch_subscribe_during_registration_removes_subscriber() {
+        let root = tempfile::tempdir().unwrap();
+        let first = crate::session::open(
+            root.path(),
+            "cancel-watch-1",
+            false,
+            false,
+            vec![Item::text(ItemKind::System, "System")],
+        )
+        .unwrap();
+        let second = crate::session::open(
+            root.path(),
+            "cancel-watch-2",
+            false,
+            false,
+            vec![Item::text(ItemKind::System, "System")],
+        )
+        .unwrap();
+        let live = WatchHandle::subscribe(first.observer.metadata_watch_path().unwrap())
+            .await
+            .unwrap();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let watcher_for_blocker = Arc::clone(&live.watcher);
+        let blocker = std::thread::spawn(move || {
+            let _guard = watcher_for_blocker.backend.lock().unwrap();
+            let _ = locked_tx.send(());
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let second_path = second.observer.metadata_watch_path().unwrap();
+        let pending = tokio::spawn(WatchHandle::subscribe(second_path));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while live.watcher.state.lock().unwrap().subscribers.len() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        pending.abort();
+        let _ = pending.await;
+        assert_eq!(live.watcher.state.lock().unwrap().subscribers.len(), 1);
+        let _ = release_tx.send(());
+        blocker.join().unwrap();
+        drop(live);
     }
 }

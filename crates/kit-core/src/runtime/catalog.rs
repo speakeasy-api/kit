@@ -25,6 +25,7 @@ pub(super) struct Catalog {
     generation: Mutex<u64>,
     required_generation: watch::Sender<u64>,
     completed_generation: watch::Sender<(u64, Result<(), String>)>,
+    completed_plugin_generation: watch::Sender<(u64, Result<(), String>)>,
     /// Preserves the 60-second mutable Git plugin refresh deadline across idle
     /// watch restarts. Leaf mutex never held across `.await` or I/O.
     last_remote_refresh: Mutex<Option<tokio::time::Instant>>,
@@ -97,6 +98,7 @@ impl Default for Catalog {
             generation: Mutex::new(0),
             required_generation: watch::Sender::new(0),
             completed_generation: watch::Sender::new((0, Ok(()))),
+            completed_plugin_generation: watch::Sender::new((0, Ok(()))),
             last_remote_refresh: Mutex::new(None),
         }
     }
@@ -211,27 +213,46 @@ impl Runtime {
             // Polling disabled: start or resume refreshes the one-shot command menu.
             return Ok((self.current_skills().await?, None));
         }
-        let (receiver, required_gen, was_idle) = self.catalog.subscribe_with_generation();
-        if self.plugin_runtime.is_some() && was_idle && self.catalog.remote_refresh_due() {
-            self.mcp.refresh().await?;
-            self.catalog.record_remote_refresh();
-        }
+        let (receiver, required_gen, _) = self.catalog.subscribe_with_generation();
         let mut completed = self.catalog.completed_generation.subscribe();
+        let mut completed_plugin = self
+            .plugin_runtime
+            .is_some()
+            .then(|| self.catalog.completed_plugin_generation.subscribe());
         self.ensure_catalog_worker(interval);
 
-        let needs_wait = completed.borrow().0 < required_gen;
-        if needs_wait {
-            let outcome = completed
-                .wait_for(|(done_gen, _)| *done_gen >= required_gen)
-                .await
-                .map_err(|_| "skill catalog worker stopped".to_string())?
-                .1
-                .clone();
-            outcome?;
-        } else {
-            let outcome = completed.borrow().1.clone();
-            outcome?;
+        let local_outcome = {
+            let needs_wait = completed.borrow().0 < required_gen;
+            if needs_wait {
+                completed
+                    .wait_for(|(done_gen, _)| *done_gen >= required_gen)
+                    .await
+                    .map_err(|_| "skill catalog worker stopped".to_string())?
+                    .1
+                    .clone()
+            } else {
+                completed.borrow().1.clone()
+            }
+        };
+        local_outcome?;
+
+        if let Some(plugin_rx) = completed_plugin.as_mut() {
+            let plugin_outcome = {
+                let needs_wait = plugin_rx.borrow().0 < required_gen;
+                if needs_wait {
+                    plugin_rx
+                        .wait_for(|(done_gen, _)| *done_gen >= required_gen)
+                        .await
+                        .map_err(|_| "skill catalog worker stopped".to_string())?
+                        .1
+                        .clone()
+                } else {
+                    plugin_rx.borrow().1.clone()
+                }
+            };
+            plugin_outcome?;
         }
+
         let published = receiver
             .borrow()
             .clone()
@@ -352,7 +373,10 @@ async fn plugin_loop(active: &Runtime, interval: Duration) {
     }
     let mut previous = None;
     let mut changes = Changes::default();
+    let mut required = active.catalog.required_generation.subscribe();
+    let mut completed_gen = 0u64;
     loop {
+        let target_gen = *required.borrow_and_update();
         let trees = plugins
             .map(|plugins| plugins.watch_paths().1)
             .unwrap_or_default();
@@ -369,6 +393,7 @@ async fn plugin_loop(active: &Runtime, interval: Duration) {
         } else {
             active.mcp.refresh_for_skill_poll().await
         };
+        let outcome = result.as_ref().map(|_| ()).map_err(Clone::clone);
         report(&mut previous, result.err());
         if let Some(plugins) = plugins {
             let _gate = active.skill_scan.lock().await;
@@ -381,10 +406,21 @@ async fn plugin_loop(active: &Runtime, interval: Duration) {
                 }
             }
         }
+        if target_gen > completed_gen {
+            completed_gen = target_gen;
+            let _ = active
+                .catalog
+                .completed_plugin_generation
+                .send_replace((target_gen, outcome));
+        }
         // A changed plugin list needs a new watch and another pass to close
         // the gap between reading the config and registering its source paths.
         if plugins.is_none_or(|plugins| plugins.watch_paths().1 == trees) {
-            changes.wait(interval).await;
+            let _ = select(
+                std::pin::pin!(changes.wait(interval)),
+                std::pin::pin!(required.changed()),
+            )
+            .await;
         }
     }
 }
@@ -510,6 +546,93 @@ mod tests {
 
         let (second, _second_sub) = runtime.session_skills().await.unwrap();
         assert!(second.skills.iter().any(|s| s.name == "added-while-idle"));
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_skills_wait_for_shared_plugin_refresh_and_revalidate_after_idle() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        let config = path.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+        let plugins = crate::plugins::PluginRuntime::load(
+            config.clone(),
+            path.into(),
+            path.join("cache"),
+            path.join("data"),
+        )
+        .await
+        .unwrap();
+        let runtime =
+            Runtime::with_plugin_runtime(Runtime::new(path, "test-model").unwrap(), Some(plugins))
+                .unwrap();
+        let runtime = Runtime::with_mcp_config(
+            runtime,
+            None,
+            Vec::new(),
+            false,
+            crate::tools::mcp::CredentialStorage::Memory,
+        )
+        .await
+        .unwrap();
+
+        // Write a local plugin package and reference it in config before concurrent startup.
+        let pkg = path.join("local-plugin");
+        let skill_dir = pkg.join("skills/plugin-skill");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            pkg.join("plugin.json"),
+            r#"{"$schema":"https://agent-plugins.org/schemas/1.0.0/plugin.schema.json","name":"local-plugin"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: plugin-skill\ndescription: Plugin skill\n---\nbody\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &config,
+            format!(
+                "[plugins.local]\nsource = 'path'\npath = '{}'\n",
+                pkg.display()
+            ),
+        )
+        .unwrap();
+
+        let (first, second) = tokio::join!(runtime.session_skills(), runtime.session_skills());
+        let (first_skills, first_sub) = first.unwrap();
+        let (second_skills, second_sub) = second.unwrap();
+        assert!(first_skills.skills.iter().any(|s| s.name == "plugin-skill"));
+        assert!(
+            second_skills
+                .skills
+                .iter()
+                .any(|s| s.name == "plugin-skill")
+        );
+
+        // Drop all subscribers so the watcher goes idle, add a second plugin skill while idle
+        // (well inside the 60s remote clock), and verify the next session revalidates plugins.
+        drop(first_skills);
+        drop(second_skills);
+        drop(first_sub);
+        drop(second_sub);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&runtime) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let second_skill = pkg.join("skills/plugin-skill-2");
+        std::fs::create_dir_all(&second_skill).unwrap();
+        std::fs::write(
+            second_skill.join("SKILL.md"),
+            "---\nname: plugin-skill-2\ndescription: Second plugin skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let (reopened, _sub) = runtime.session_skills().await.unwrap();
+        assert!(reopened.skills.iter().any(|s| s.name == "plugin-skill-2"));
     }
 
     #[tokio::test]
