@@ -3085,6 +3085,15 @@ impl Runtime {
             .ok()
             .and_then(|mut event| event.take())
             .filter(|_| !is_fork);
+        let _catalog_prefetch = (!request.resume && !is_fork).then(|| {
+            let modes = if hook_child {
+                Default::default()
+            } else {
+                self.adapter.execution_modes().unwrap_or_default()
+            };
+            self.adapter
+                .prefetch_subscription_catalog(self.reasoning_effort, modes)
+        });
         let setup_session = async {
             let initial = if let Some(mut transcript) = forked_transcript {
                 if request.resume {
@@ -3285,15 +3294,19 @@ impl Runtime {
             ))
         };
         let (
-            opened,
-            selection,
-            model_fallback,
-            unattributed_usage_applies,
-            adapter,
-            override_observer,
-        ) = setup_session.await?;
-        let (current_skills, catalog_subscription) =
-            self.session_skills().await.map_err(AcpRuntimeError::Loop)?;
+            (
+                opened,
+                selection,
+                model_fallback,
+                unattributed_usage_applies,
+                adapter,
+                override_observer,
+            ),
+            (current_skills, catalog_subscription),
+        ) = futures_util::future::try_join(setup_session, async {
+            self.session_skills().await.map_err(AcpRuntimeError::Loop)
+        })
+        .await?;
         let skills = self.fresh_skills();
         let skill_catalog = current_skills.skills;
         let skill_snapshot = current_skills.snapshot;

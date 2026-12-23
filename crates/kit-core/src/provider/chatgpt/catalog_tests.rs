@@ -307,6 +307,63 @@ async fn empty_background_refresh_preserves_usable_catalog_and_retries() {
 }
 
 #[tokio::test]
+async fn overlapping_catalog_prefetch_coalesces_with_session_start_into_single_request() {
+    let (mut adapter, listener, _directory) = adapter().await;
+    adapter.reasoning_effort = Some(ReasoningEffort::High);
+    let body = r#"{"models":[{"slug":"gpt-5.4","context_window":272000,"visibility":"list","supported_reasoning_levels":[{"effort":"high"}]}]}"#;
+
+    // Start a prefetch task sharing the same SubscriptionModelCatalogCache, then
+    // start a session while that HTTP request is still in flight. Both must share
+    // the single OnceCell fetch (exactly one HTTP GET arrives on `listener`).
+    let prefetch_adapter = adapter.clone();
+    let prefetch = tokio::spawn(async move { prefetch_adapter.prefetch_native_catalog().await });
+    let incoming = request(&listener).await;
+    let start = tokio::spawn(async move {
+        adapter
+            .start_session(SessionConfig::new("coalesced-start"))
+            .await
+    });
+    tokio::task::yield_now().await;
+    respond(incoming, "200 OK", body).await;
+
+    assert!(prefetch.await.unwrap().is_ok());
+    assert!(start.await.unwrap().is_ok());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), listener.accept())
+            .await
+            .is_err(),
+        "no second catalog HTTP request should be sent"
+    );
+}
+
+#[tokio::test]
+async fn prefetch_subscription_catalog_triggers_for_configured_ultra_mode_without_explicit_effort()
+{
+    let adapter = crate::provider::SelectableAdapter::new_with_credentials_and_effort(
+        crate::provider::ProviderKind::OpenAiSubscription,
+        "gpt-5.4",
+        crate::credentials::CredentialStorage::Filesystem(
+            tempfile::tempdir().unwrap().path().to_path_buf(),
+        ),
+        None,
+    )
+    .unwrap();
+    assert!(
+        adapter
+            .prefetch_subscription_catalog(None, Default::default())
+            .is_none()
+    );
+    let ultra = crate::ExecutionModes {
+        ultra: true,
+        persistent: false,
+    };
+    adapter.select_execution_modes(ultra).unwrap();
+    let guard = adapter.prefetch_subscription_catalog(None, adapter.execution_modes().unwrap());
+    assert!(guard.is_some());
+    drop(guard);
+}
+
+#[tokio::test]
 async fn effort_validation_on_cold_start_and_resume() {
     use crate::provider::{ModelSelection, ProviderKind, SelectableAdapter, inference};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -1115,6 +1115,27 @@ impl OpenAiSubscriptionAdapter {
             .then_some(binding))
     }
 
+    /// Best-effort cold-start warmup matching native `start_session`'s
+    /// post-credential catalog timeout so joining the shared `OnceCell` never
+    /// shortens a foreground session's catalog budget.
+    pub(super) async fn prefetch_native_catalog(&self) -> Result<(), LoopError> {
+        if !matches!(self.route, Route::Native) {
+            return Ok(());
+        }
+        let credentials = load_credentials(
+            self.config.credential_storage.clone(),
+            MODEL_CATALOG_AUTH_TIMEOUT,
+        )
+        .await?;
+        let binding = credentials
+            .binding()
+            .map_err(|error| LoopError::Provider(error.to_string()))?;
+        let _ = self
+            .catalog_with_credentials(&credentials, &binding, MODEL_CATALOG_AUTH_TIMEOUT)
+            .await?;
+        Ok(())
+    }
+
     /// Foreground lookup: bounded as a whole, including waiting on a background
     /// discovery that is already initializing the shared cache.
     pub(crate) async fn model_catalog(&self) -> Result<Arc<SubscriptionModelCatalog>, LoopError> {

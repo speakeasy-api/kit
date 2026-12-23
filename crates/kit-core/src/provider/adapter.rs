@@ -376,6 +376,18 @@ impl OpenRouterCatalogCache {
     }
 }
 
+/// Aborts an overlapping cold-start catalog prefetch if session setup fails
+/// or is cancelled before provider startup joins the in-flight `OnceCell`.
+pub(crate) struct CatalogPrefetchGuard(Option<tokio::task::AbortHandle>);
+
+impl Drop for CatalogPrefetchGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
 /// A per-session adapter. Read model settings at dispatch, and persistence again at completion.
 #[derive(Clone)]
 pub struct SelectableAdapter {
@@ -478,6 +490,50 @@ impl SelectableAdapter {
         }
         self.openrouter_catalog = source.openrouter_catalog.clone();
         self
+    }
+
+    /// Overlaps cold native OpenAI subscription catalog discovery with local
+    /// session/skill setup when `resolve_effort` will require the catalog.
+    /// Shares `self.openai_model_catalog`'s `OnceCell` so provider startup
+    /// joins the same in-flight request with zero duplicate HTTP calls.
+    pub(crate) fn prefetch_subscription_catalog(
+        &self,
+        effort: Option<ReasoningEffort>,
+        modes: crate::ExecutionModes,
+    ) -> Option<CatalogPrefetchGuard> {
+        let selection = self.selection().ok()?;
+        if selection.provider != ProviderKind::OpenAiSubscription {
+            return None;
+        }
+        if self
+            .inference
+            .get(ProviderKind::OpenAiSubscription)
+            .is_some()
+        {
+            return None;
+        }
+        let needs_catalog = effort.as_ref().is_some_and(ReasoningEffort::is_level)
+            || (effort.is_none() && (modes.ultra || modes.persistent));
+        if !needs_catalog {
+            return None;
+        }
+        if self.openai_model_catalog.cached().ok().flatten().is_some() {
+            return None;
+        }
+        let config = SubscriptionConfig::new(selection.model)
+            .ok()?
+            .with_credential_storage(self.credential_storage.clone());
+        let adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
+            config,
+            effort,
+            self.openai_model_catalog.clone(),
+        )
+        .ok()?;
+        let handle = tokio::spawn(async move {
+            let _ = adapter.prefetch_native_catalog().await;
+        })
+        .abort_handle();
+        Some(CatalogPrefetchGuard(Some(handle)))
     }
 
     pub(crate) fn with_gemini_non_thinking(
