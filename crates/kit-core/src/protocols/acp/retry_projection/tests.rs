@@ -24,7 +24,7 @@ fn progress(update: SessionUpdate) -> Notice {
     let SessionUpdate::Notice(notice) = update else {
         panic!("expected retry notice")
     };
-    assert!(notice.meta.is_none());
+    assert!(notice.meta.as_ref().unwrap().contains_key(META_KEY));
     notice
 }
 
@@ -102,7 +102,11 @@ fn retry_projection_notice_wire_is_identical_in_v1_and_v2() {
     let v2: agent_client_protocol::v2::schema::SessionUpdate =
         serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(v2).unwrap(), value);
-    assert!(value.get("_meta").is_none());
+    assert_eq!(
+        value["_meta"][META_KEY]["route"],
+        "open_ai_chat_gpt_responses"
+    );
+    assert_eq!(value["_meta"][META_KEY]["category"], "transport");
     assert_eq!(value["sessionUpdate"], "notice");
     assert_eq!(value["severity"], "info");
 }

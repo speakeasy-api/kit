@@ -1025,7 +1025,7 @@ async fn subscription_retries_project_real_success_and_exhaustion_without_payloa
         assert!(
             values
                 .iter()
-                .all(|notice| notice["sessionUpdate"] == "notice" && notice.get("_meta").is_none())
+                .all(|notice| notice["sessionUpdate"] == "notice")
         );
         assert!(
             values[0]["description"]

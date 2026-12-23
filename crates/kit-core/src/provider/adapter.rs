@@ -2493,6 +2493,7 @@ impl ModelSession for KitSession {
                 let context_window = *context_window;
                 let mut trace = super::anthropic_transport::Trace::new(
                     request.session_id.to_string(),
+                    request.turn_id.to_string(),
                     session.model_name(),
                 );
                 let turn = trace.run(session.begin_turn(request, cancellation)).await?;
@@ -2591,11 +2592,9 @@ impl ModelTurn for KitTurn {
             Self::OpenAiSubscription(turn) => turn.next_event(cancellation).await,
             Self::Anthropic(turn, context_window) => {
                 let mut event = turn.trace.run(turn.turn.next_event(cancellation)).await?;
-                if let Some(event) = &event {
+                if let Some(event) = &mut event {
                     turn.trace.observe(event);
-                }
-                if let Some(window) = context_window {
-                    stamp_context_window(&mut event, *window, "anthropic.context_length");
+                    normalize_anthropic_event(event, *context_window);
                 }
                 Ok(event)
             }
@@ -2630,9 +2629,7 @@ impl ModelTurn for KitTurn {
                 turn.turn.drain_ready(out);
                 for event in out.range_mut(start..) {
                     turn.trace.observe(event);
-                    if let Some(window) = context_window {
-                        stamp_context_window_event(event, *window, "anthropic.context_length");
-                    }
+                    normalize_anthropic_event(event, *context_window);
                 }
             }
             Self::Gemini(turn, context_window) => {
@@ -2733,6 +2730,29 @@ fn media_label(media: &agentkit_core::MediaPart, index: usize) -> String {
 fn safe_media_uri(uri: &str) -> bool {
     uri.len() <= 2_048
         && url::Url::parse(uri).is_ok_and(|uri| matches!(uri.scheme(), "file" | "http" | "https"))
+}
+
+fn normalize_anthropic_event(event: &mut ModelTurnEvent, context_window: Option<u64>) {
+    use agentkit_core::FinishReason;
+
+    if let ModelTurnEvent::Finished(result) = event
+        && matches!(&result.finish_reason, FinishReason::Other(reason) if reason == "model_context_window_exceeded")
+    {
+        // Preserve the partial answer and native stop metadata. Persistent mode
+        // continues MaxTokens turns after the automatic compaction check.
+        result.finish_reason = FinishReason::MaxTokens;
+        if let Some(window) = context_window {
+            // The provider explicitly reported a full window. Token counters
+            // may omit usage, so mark occupancy separately from billed tokens.
+            result.usage.get_or_insert_default();
+            stamp_model_event_usage(event, |usage| {
+                usage.metadata.insert("context_used".into(), window.into());
+            });
+        }
+    }
+    if let Some(window) = context_window {
+        stamp_context_window_event(event, window, "anthropic.context_length");
+    }
 }
 
 pub(super) fn stamp_context_window(
@@ -5072,6 +5092,12 @@ mod tests {
 
     #[tokio::test]
     async fn anthropic_uses_native_messages_api_and_context_metadata() {
+        for stop in ["end_turn", "model_context_window_exceeded", "pause_turn"] {
+            anthropic_messages_response(stop).await;
+        }
+    }
+
+    async fn anthropic_messages_response(stop: &'static str) {
         use agentkit_loop::ModelTurn;
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -5129,7 +5155,7 @@ mod tests {
                 "id": "msg_test", "type": "message", "role": "assistant",
                 "model": "claude-sonnet-4-6",
                 "content": [{"type": "text", "text": "ok"}],
-                "stop_reason": "end_turn", "stop_sequence": null,
+                "stop_reason": stop, "stop_sequence": null,
                 "usage": {
                     "input_tokens": 4, "output_tokens": 1,
                     "cache_read_input_tokens": 900, "cache_creation_input_tokens": 96
@@ -5195,9 +5221,10 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut events = Vec::new();
+        let mut events = std::collections::VecDeque::new();
         while let Some(event) = turn.next_event(None).await.unwrap() {
-            events.push(event);
+            events.push_back(event);
+            turn.drain_ready(&mut events);
         }
         let result = events
             .iter()
@@ -5221,6 +5248,55 @@ mod tests {
             result.usage.as_ref().unwrap().metadata["context_window"],
             json!(1_000_000)
         );
+        assert_eq!(result.metadata["anthropic.stop_reason"], stop);
+        let metadata = &result.usage.as_ref().unwrap().metadata;
+        if stop == "model_context_window_exceeded" {
+            assert_eq!(result.finish_reason, FinishReason::MaxTokens);
+            assert_eq!(metadata["context_used"], 1_000_000);
+            // Even a partial usage report below the normal threshold must
+            // compact before the persistent worker continues the answer.
+            use agentkit_compaction::Compactor;
+            use agentkit_loop::{MutationPoint, TurnResult};
+            let mut terminal = ModelTurnEvent::Finished(result.clone());
+            crate::modes::FollowUp::Persistent.stamp_event(&mut terminal);
+            let ModelTurnEvent::Finished(finished) = terminal else {
+                unreachable!()
+            };
+            let mut turn = TurnResult {
+                turn_id: TurnId::new("turn"),
+                finish_reason: finished.finish_reason,
+                items: finished.output_items,
+                usage: finished.usage,
+                metadata: finished.metadata,
+            };
+            let reminder = crate::modes::continuation(&turn).unwrap();
+            assert!(!crate::modes::is_handoff(&turn));
+            Arc::make_mut(&mut turn.items[0]).usage = turn.usage;
+            turn.items.push(Arc::new(reminder));
+            let compactor = crate::compaction::strategy(
+                adapter,
+                Default::default(),
+                "summary",
+                "owner",
+                None,
+                Default::default(),
+            );
+            assert!(
+                compactor
+                    .should_compact(&turn.items, MutationPoint::AfterTurnEnded)
+                    .is_some()
+            );
+        } else {
+            assert!(!metadata.contains_key("context_used"));
+            assert_eq!(
+                result.finish_reason,
+                if stop == "end_turn" {
+                    FinishReason::Completed
+                } else {
+                    FinishReason::Other(stop.into())
+                }
+            );
+        }
         let request = server.join().unwrap();
         let (headers, body) = request.split_once("\r\n\r\n").unwrap();
         let headers = headers.to_ascii_lowercase();

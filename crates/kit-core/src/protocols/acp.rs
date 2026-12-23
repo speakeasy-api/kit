@@ -7051,7 +7051,7 @@ pub(super) mod tests {
                 scheduled["description"],
                 "Attempt 2: Connection failed. Total retry delay: 125 ms."
             );
-            assert!(scheduled.get("_meta").is_none());
+            assert_eq!(scheduled["_meta"]["kit/providerRetry"]["attempts"], 2);
             let terminal = serde_json::to_value(&updates[1]).unwrap();
             assert_eq!(terminal["sessionUpdate"], "notice");
             assert_eq!(
@@ -7072,7 +7072,10 @@ pub(super) mod tests {
                     .unwrap()
                     .ends_with("375 ms.")
             );
-            assert!(terminal.get("_meta").is_none());
+            assert_eq!(
+                terminal["_meta"]["kit/providerRetry"]["completed_backoff_ms"],
+                375
+            );
         }
     }
 

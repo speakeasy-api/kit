@@ -4639,8 +4639,8 @@ fn display_character(c: &char) -> bool {
         && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
-fn notice_toast(notice: wire::Notice) -> Option<Update> {
-    // The footer is a single line. Bound both fields before queuing the update.
+fn notice_update(notice: wire::Notice) -> Option<Update> {
+    // Normalize whitespace and bound both fields before queuing the update.
     let line = |text: &str| {
         text.chars()
             .take(256)
@@ -4858,7 +4858,7 @@ fn translate(notification: UpdateSessionNotification) -> (String, Vec<Update>) {
             size: usage.size,
             cost: usage.cost,
         }],
-        SessionUpdate::Notice(notice) => notice_toast(notice).into_iter().collect(),
+        SessionUpdate::Notice(notice) => notice_update(notice).into_iter().collect(),
         SessionUpdate::StateUpdate(state) => vec![Update::State(state)],
         SessionUpdate::CompactionUpdate(update) => match update.status {
             MaybeUndefined::Value(wire::CompactionStatus::InProgress) => {
@@ -6249,7 +6249,7 @@ mod tests {
             app.apply(update);
         }
         assert_eq!(
-            app.toast_text(),
+            app.live_notices().next(),
             Some("Warning: Retrying request — Attempt 2")
         );
         assert_eq!(app.blocks.len(), before);
@@ -6257,8 +6257,9 @@ mod tests {
 
     #[test]
     fn notices_bound_plain_text_and_ignore_empty_titles() {
-        let notice =
-            |title: &str| super::notice_toast(wire::Notice::new(wire::NoticeSeverity::Info, title));
+        let notice = |title: &str| {
+            super::notice_update(wire::Notice::new(wire::NoticeSeverity::Info, title))
+        };
         assert!(notice("\n\u{1b}\u{202e}").is_none());
         assert!(
             matches!(notice(&"界".repeat(400)), Some(Update::Notice(text)) if text == "界".repeat(256))

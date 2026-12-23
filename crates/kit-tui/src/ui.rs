@@ -291,6 +291,7 @@ fn draw_child(
             .wrap(ratatui::widgets::Wrap { trim: false }),
         notice,
     );
+    let body = draw_notices(frame, app, body);
     let (transcript, agents) = child_body_layout(body);
     draw_transcript(frame, app, images, transcript);
     draw_agents(frame, root, agents);
@@ -1438,8 +1439,18 @@ fn draw_start(
     prompt_rows: u16,
     prewrapped: (usize, &[(usize, usize)], (usize, usize)),
 ) -> (Rect, PromptViewport) {
-    let area = frame.area();
     let height = START_LOGO_ROWS + START_LOGO_GAP + prompt_rows + 1;
+    let area = frame.area();
+    let room = Rect {
+        height: area.height.saturating_sub(height),
+        ..area
+    };
+    let remaining = draw_notices(frame, app, room);
+    let area = Rect {
+        y: remaining.y,
+        height: remaining.height + height,
+        ..area
+    };
     let x = area.x + area.width.saturating_sub(width) / 2;
     let mut y = area.y + area.height.saturating_sub(height) / 2;
 
@@ -1466,7 +1477,29 @@ fn body_layout(area: Rect, show_agents: bool, transcript_empty: bool) -> (Rect, 
     (transcript, Some(agents))
 }
 
+/// Reserve a short, full-width strip outside transcript scrolling and hit testing.
+/// Limit each message independently so a long notice cannot hide all the others.
+fn draw_notices(frame: &mut Frame<'_>, app: &App, mut area: Rect) -> Rect {
+    if area.width == 0 {
+        return area;
+    }
+    for text in app.live_notices() {
+        if area.height <= 1 {
+            break;
+        }
+        let line = LinkedLine::plain(Line::styled(text.to_owned(), theme::accent()));
+        let rows = wrap_linked_tagged_owned([(line, ())], usize::from(area.width));
+        for (line, (), _, _) in rows.into_iter().take(usize::from((area.height - 1).min(3))) {
+            frame.render_widget(line, Rect { height: 1, ..area });
+            area.y += 1;
+            area.height -= 1;
+        }
+    }
+    area
+}
+
 fn draw_body(frame: &mut Frame<'_>, app: &mut App, images: &mut ImageRuntime, area: Rect) {
+    let area = draw_notices(frame, app, area);
     let (transcript, agents) = if app.agents_keyboard_focus {
         let (transcript, agents) = child_body_layout(area);
         (transcript, Some(agents))
@@ -6054,6 +6087,43 @@ mod tests {
                     Action::Redraw
                 ));
             }
+        }
+    }
+
+    #[test]
+    fn retry_notices_wrap_in_root_and_focused_child_outside_status() {
+        for focus in [false, true] {
+            let mut app = panel_app(1);
+            let target = if focus {
+                app.focus_child("agent-0".into());
+                let view = app.child_views.get_mut("agent-0").unwrap();
+                view.notice = "Child capability notice".into();
+                &mut *view.app
+            } else {
+                app.session_presentation = crate::app::SessionPresentation::Conversation;
+                app.toast("local feedback");
+                &mut app
+            };
+            target.phase = Phase::Working;
+            target.apply(Update::Notice("Retrying ChatGPT in 250 ms — Attempt 2: Connection failed. Total retry delay: 125 ms.".into()));
+            let mut terminal = Terminal::new(TestBackend::new(80, 25)).unwrap();
+            let mut images = ImageRuntime::disabled();
+            terminal
+                .draw(|frame| draw(frame, &mut app, &mut images))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let text = (0..25)
+                .map(|row| buffer_row(buffer, row))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let visible = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            assert!(visible.contains("Retrying ChatGPT in 250 ms"), "{visible}");
+            assert!(visible.contains("Total retry delay: 125 ms."), "{visible}");
+            assert!(visible.contains(if focus {
+                "Child capability notice"
+            } else {
+                "local feedback"
+            }));
         }
     }
 

@@ -484,9 +484,10 @@ impl Stream {
         }
         // State snapshots are replayed from `nodes`; replaying an older
         // state_update after that snapshot would resurrect completed work.
+        // ACP notices are live feedback, never transcript history.
         let keep_in_history = !matches!(
             update["sessionUpdate"].as_str(),
-            Some("subagent_update" | "state_update")
+            Some("subagent_update" | "state_update" | "notice")
         );
         let has_subscribers = state.parent.is_some() && !state.subscribers.is_empty();
         if keep_in_history {
@@ -641,6 +642,10 @@ struct Resume {
 impl Resume {
     fn record(&mut self, remote: &str, update: Value) {
         if remote != self.root && !self.positions.contains_key(remote) {
+            return;
+        }
+        // Do not reannounce stale notices when registration flushes this replay.
+        if update["sessionUpdate"] == "notice" {
             return;
         }
         // The root's new prompt lifecycle is authoritative at attachment time.
@@ -1383,6 +1388,40 @@ mod tests {
         assert!(live.try_recv().is_err());
         stream.forward("child", json!({"sessionUpdate":"plan","entries":[]}));
         assert_eq!(replay.try_recv().unwrap(), live.try_recv().unwrap());
+    }
+
+    #[test]
+    fn child_notices_are_live_only_across_resume_and_reattachment() {
+        let stream = Arc::new(Stream::default());
+        stream.announce(
+            "child",
+            "worker",
+            "task",
+            SubagentStatus::Working,
+            1,
+            &crate::events::SubagentRuntime::default(),
+        );
+        let mut live = stream.subscribe("parent".into(), false);
+        let association = live.try_recv().unwrap();
+        let routes = Routes::default();
+        let notice = json!({"sessionUpdate":"notice","title":"Retrying","severity":"info"});
+        let plan = json!({"sessionUpdate":"plan","entries":[]});
+        routes.begin_resume("remote".into());
+        routes.forward("remote", notice.clone());
+        routes.forward("remote", plan.clone());
+        routes.register("remote", "child", 1, Arc::clone(&stream));
+        assert_eq!(live.try_recv().unwrap(), ("child".into(), plan.clone()));
+        assert!(live.try_recv().is_err());
+
+        routes.forward("remote", notice.clone());
+        assert_eq!(live.try_recv().unwrap(), ("child".into(), notice.clone()));
+        let mut replay = stream.subscribe("parent".into(), true);
+        assert_eq!(replay.try_recv().unwrap(), association);
+        assert_eq!(replay.try_recv().unwrap(), ("child".into(), plan));
+        assert!(replay.try_recv().is_err());
+
+        routes.forward("remote", notice.clone());
+        assert_eq!(replay.try_recv().unwrap(), ("child".into(), notice));
     }
 
     #[test]

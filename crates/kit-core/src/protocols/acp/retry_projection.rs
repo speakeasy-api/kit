@@ -4,9 +4,11 @@ use std::{
     time::Duration,
 };
 
+use crate::events::{ProviderRetryProgress, RetryStatus};
 use agentkit_acp::{Notice, NoticeSeverity, SessionUpdate};
 use agentkit_loop::{AgentEvent, ProviderFailureReason, ProviderRetryEvent, ProviderRoute};
 
+pub(crate) const META_KEY: &str = "kit/providerRetry";
 // Per logical provider request; terminal observations reset the budget.
 const MAX_SCHEDULED: u8 = 16;
 
@@ -24,16 +26,14 @@ pub(crate) struct Projection(Arc<Mutex<State>>);
 
 impl Projection {
     pub(crate) fn observe(&self, event: &AgentEvent) -> Option<SessionUpdate> {
-        let AgentEvent::ProviderRetry(retry) = event else {
-            if matches!(event, AgentEvent::TurnStarted { .. }) {
-                *self.0.lock().ok()? = State::default();
-            }
-            return None;
-        };
-        {
+        let progress = {
             let mut state = self.0.lock().ok()?;
-            match retry {
-                ProviderRetryEvent::Scheduled(retry) => {
+            match event {
+                AgentEvent::TurnStarted { .. } => {
+                    *state = State::default();
+                    return None;
+                }
+                AgentEvent::ProviderRetry(ProviderRetryEvent::Scheduled(retry)) => {
                     if state.emitted >= MAX_SCHEDULED
                         || (state.emitted > 0
                             && retry.accounting.elapsed.saturating_sub(state.last_elapsed)
@@ -43,63 +43,90 @@ impl Projection {
                     }
                     state.emitted += 1;
                     state.last_elapsed = retry.accounting.elapsed;
+                    ProviderRetryProgress {
+                        status: RetryStatus::Scheduled,
+                        route: retry.route,
+                        attempts: retry.accounting.attempts,
+                        category: Some(retry.reason),
+                        next_delay_ms: millis(retry.next_delay),
+                        completed_backoff_ms: millis(retry.accounting.completed_backoff),
+                    }
                 }
-                ProviderRetryEvent::Succeeded { .. } | ProviderRetryEvent::Stopped(_) => {
-                    if std::mem::take(&mut *state).emitted == 0 {
+                AgentEvent::ProviderRetry(ProviderRetryEvent::Succeeded { route, accounting }) => {
+                    let active = state.emitted > 0;
+                    *state = State::default();
+                    if !active {
                         return None;
+                    }
+                    ProviderRetryProgress {
+                        status: RetryStatus::Succeeded,
+                        route: *route,
+                        attempts: accounting.attempts,
+                        category: None,
+                        next_delay_ms: 0,
+                        completed_backoff_ms: millis(accounting.completed_backoff),
+                    }
+                }
+                AgentEvent::ProviderRetry(ProviderRetryEvent::Stopped(failure)) => {
+                    let active = state.emitted > 0;
+                    *state = State::default();
+                    if !active {
+                        return None;
+                    }
+                    ProviderRetryProgress {
+                        status: RetryStatus::Stopped,
+                        route: failure.route,
+                        attempts: failure.accounting.attempts,
+                        category: Some(failure.reason),
+                        next_delay_ms: 0,
+                        completed_backoff_ms: millis(failure.accounting.completed_backoff),
                     }
                 }
                 _ => return None,
             }
-        }
-        notice(retry).map(SessionUpdate::Notice)
+        };
+        let route = provider(progress.route);
+        let delay = progress.completed_backoff_ms;
+        let attempts = progress.attempts;
+        let (severity, title, description) = match progress.status {
+            RetryStatus::Scheduled => (
+                NoticeSeverity::Info,
+                format!("Retrying {route} in {} ms", progress.next_delay_ms),
+                format!(
+                    "Attempt {attempts}: {}. Total retry delay: {delay} ms.",
+                    reason(progress.category?)
+                ),
+            ),
+            RetryStatus::Succeeded => (
+                NoticeSeverity::Info,
+                format!("{route} responded after {attempts} attempts"),
+                format!("Total retry delay: {delay} ms."),
+            ),
+            RetryStatus::Stopped => (
+                NoticeSeverity::Warning,
+                format!("Stopped retrying {route} after {attempts} attempts"),
+                format!(
+                    "{}. Total retry delay: {delay} ms.",
+                    reason(progress.category?)
+                ),
+            ),
+        };
+        // The native fields stand alone. Retain 0.3.10's optional accounting
+        // for machine consumers without requiring them to parse display text.
+        let meta: serde_json::Map<String, serde_json::Value> =
+            [(META_KEY.to_owned(), serde_json::to_value(progress).ok()?)]
+                .into_iter()
+                .collect();
+        Some(SessionUpdate::Notice(
+            Notice::new(severity, title)
+                .description(description)
+                .meta(meta),
+        ))
     }
 }
 
-fn notice(event: &ProviderRetryEvent) -> Option<Notice> {
-    let (severity, title, description) = match event {
-        ProviderRetryEvent::Scheduled(retry) => (
-            NoticeSeverity::Info,
-            format!(
-                "Retrying {} in {} ms",
-                provider(retry.route),
-                retry.next_delay.as_millis()
-            ),
-            format!(
-                "Attempt {}: {}. Total retry delay: {} ms.",
-                retry.accounting.attempts,
-                reason(retry.reason),
-                retry.accounting.completed_backoff.as_millis()
-            ),
-        ),
-        ProviderRetryEvent::Succeeded { route, accounting } => (
-            NoticeSeverity::Info,
-            format!(
-                "{} responded after {} attempts",
-                provider(*route),
-                accounting.attempts
-            ),
-            format!(
-                "Total retry delay: {} ms.",
-                accounting.completed_backoff.as_millis()
-            ),
-        ),
-        ProviderRetryEvent::Stopped(failure) => (
-            NoticeSeverity::Warning,
-            format!(
-                "Stopped retrying {} after {} attempts",
-                provider(failure.route),
-                failure.accounting.attempts
-            ),
-            format!(
-                "{}. Total retry delay: {} ms.",
-                reason(failure.reason),
-                failure.accounting.completed_backoff.as_millis()
-            ),
-        ),
-        _ => return None,
-    };
-    Some(Notice::new(severity, title).description(description))
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn provider(route: ProviderRoute) -> &'static str {

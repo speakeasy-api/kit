@@ -13,14 +13,15 @@ pub(super) fn transport(
     budget: RequestBudget,
 ) -> (agentkit_http::Http, agentkit_http::ResilienceConfig) {
     let long = budget.subscription_resilience();
-    // Keep the adapter's logical deadline and replay policy, but never run
-    // its model-progress timer in parallel with the body activity timer.
-    let policy = agentkit_http::ResilienceConfig {
-        attempt_timeout: long.attempt_timeout,
-        stream_idle_timeout: None,
-        ..budget.resilience()
-    };
-    let idle = long.stream_idle_timeout;
+    let mut policy = budget.resilience();
+    // Leave room for replay inside a short explicit deadline. The logical
+    // deadline still covers the entire request, including all retry waits.
+    let window = policy.retry_budget / 2;
+    policy.attempt_timeout = long.attempt_timeout.map(|limit| limit.min(window));
+    let idle = long.stream_idle_timeout.map(|limit| limit.min(window));
+    // Nonempty chunks reset the normal idle timer. Keep a separate backstop
+    // for abandoned streams that send only heartbeats for half an hour.
+    policy.stream_idle_timeout = Some(Duration::from_secs(30 * 60));
     (budget.inference_client(Transport { client, idle }), policy)
 }
 
@@ -95,6 +96,8 @@ tokio::task_local! {
 #[derive(Default)]
 pub(super) struct Trace {
     session: String,
+    turn_id: Option<String>,
+    request_id: String,
     model: Option<String>,
     started: Option<Instant>,
     attempt: u64,
@@ -104,7 +107,7 @@ pub(super) struct Trace {
 }
 
 impl Trace {
-    pub(super) fn new(session: String, model: Option<&str>) -> Self {
+    pub(super) fn new(session: String, turn_id: String, model: Option<&str>) -> Self {
         let model = model.filter(|name| {
             name.len() <= 128
                 && name
@@ -113,6 +116,12 @@ impl Trace {
         });
         Self {
             session,
+            turn_id: crate::session::validate_id(&turn_id)
+                .is_ok()
+                .then_some(turn_id),
+            // A single turn can issue several model calls. Generate one ID
+            // per call, shared by all of its HTTP attempts and supersessions.
+            request_id: format!("req-{}", crate::session::new_id()),
             model: model.map(str::to_owned),
             started: Some(Instant::now()),
             ..Self::default()
@@ -163,6 +172,8 @@ impl Trace {
         #[derive(serde::Serialize)]
         struct Observation<'a> {
             provider: &'static str,
+            turn_id: Option<&'a str>,
+            request_id: &'a str,
             model: Option<&'a str>,
             event: &'a str,
             attempt: u64,
@@ -172,6 +183,8 @@ impl Trace {
         }
         let observation = Observation {
             provider: "anthropic",
+            turn_id: self.turn_id.as_deref(),
+            request_id: &self.request_id,
             model: self.model.as_deref(),
             event,
             attempt,
@@ -237,67 +250,196 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn silent_stream_replays_but_keepalives_and_split_frames_extend_activity() {
-        let id = format!("anthropic-activity-{}", std::process::id());
-        let (http, mut policy) =
-            transport(Responses(AtomicUsize::new(0)), RequestBudget::default());
-        assert_eq!(policy.attempt_timeout, Some(Duration::from_secs(600)));
-        assert_eq!(policy.stream_idle_timeout, None);
+        const CHILD: &str = "KIT_TEST_ANTHROPIC_REPLAY_LOG";
+        const SESSION: &str = "anthropic-activity";
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    concat!(
+                        "provider::anthropic_transport::tests::",
+                        "silent_stream_replays_but_keepalives_and_split_frames_extend_activity"
+                    ),
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let log = std::fs::read_to_string(
+                home.path()
+                    .join(".kit/errors")
+                    .join(SESSION)
+                    .join("anthropic-retries.jsonl"),
+            )
+            .unwrap();
+            assert!(!log.contains("private"));
+            let entries: Vec<serde_json::Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(entries.len(), 8);
+            assert_ne!(
+                entries[0]["event"]["request_id"],
+                entries[4]["event"]["request_id"]
+            );
+            for entries in entries.as_chunks::<4>().0 {
+                let request_id = entries[0]["event"]["request_id"].as_str().unwrap();
+                assert!(!request_id.is_empty());
+                for entry in entries {
+                    assert_eq!(entry["event"]["turn_id"], "turn");
+                    assert_eq!(entry["event"]["request_id"], request_id);
+                }
+                assert_eq!(entries[2]["event"]["http_status"], 503);
+                assert_eq!(entries[3]["event"]["event"], "output_superseded");
+                assert_eq!(entries[3]["event"]["attempt"], 2);
+                assert_eq!(entries[0]["event"]["http_status"], 503);
+                assert_eq!(entries[0]["event"]["reason"], "http_status");
+                let idle = &entries[1]["event"];
+                assert_eq!(idle["reason"], "idle_timeout");
+                assert_eq!(idle["attempt"], 2);
+                assert_eq!(idle["model"], "claude-test");
+                assert_eq!(idle["elapsed_ms"], 300_000);
+            }
+            return;
+        }
+        for _ in 0..2 {
+            let id = SESSION.to_owned();
+            let (http, mut policy) =
+                transport(Responses(AtomicUsize::new(0)), RequestBudget::default());
+            assert_eq!(policy.attempt_timeout, Some(Duration::from_secs(600)));
+            assert_eq!(policy.stream_idle_timeout, Some(Duration::from_secs(1800)));
+            policy.max_backoff = Duration::ZERO;
+            let adapter = AnthropicAdapter::with_client(
+                AnthropicConfig::new("private-client-key", "claude-test", 1024).unwrap(),
+                http,
+            )
+            .with_resilience(policy);
+            let session = adapter
+                .start_session(SessionConfig::new(id.clone()).with_response_attempt_supersession())
+                .await
+                .unwrap();
+            let request = TurnRequest {
+                session_id: agentkit_core::SessionId::new(id.clone()),
+                turn_id: agentkit_core::TurnId::new("turn"),
+                transcript: vec![],
+                available_tools: std::sync::Arc::from([]),
+                cache: None,
+                metadata: Default::default(),
+            };
+            let mut session = crate::provider::KitSession::Anthropic(session, None);
+            let mut turn = session.begin_turn(request, None).await.unwrap();
+            assert!(matches!(
+                turn.next_event(None).await.unwrap(),
+                Some(ModelTurnEvent::Delta(_))
+            ));
+            // Dropping an event poll must not reset the pending body timer.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(250), turn.next_event(None))
+                    .await
+                    .is_err()
+            );
+            let mut finished = false;
+            while let Some(event) = turn.next_event(None).await.unwrap() {
+                finished |= matches!(event, ModelTurnEvent::Finished(_));
+            }
+            assert!(finished);
+        }
+    }
+
+    struct StalledThenHealthy(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl HttpClient for StalledThenHealthy {
+        async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let body = match self.0.fetch_add(1, Ordering::Relaxed) {
+                0 => return std::future::pending().await,
+                1 => stream::pending().boxed(),
+                2 => stream::repeat_with(|| Ok(Bytes::from_static(b"event: ping\ndata: {}\n\n")))
+                    .then(|ping| async move {
+                        tokio::task::yield_now().await;
+                        ping
+                    })
+                    .boxed(),
+                3 => stream::once(async {
+                    Ok(Bytes::from_static(b"event: message_stop\ndata: {}\n\n"))
+                })
+                .boxed(),
+                _ => panic!("unexpected replay after a healthy response"),
+            };
+            Ok(HttpResponse::new(
+                StatusCode::OK,
+                Default::default(),
+                request.url,
+                body,
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn stalled_headers_and_heartbeat_only_streams_replay_within_one_budget() {
+        let (http, mut policy) = transport(
+            StalledThenHealthy(AtomicUsize::new(0)),
+            RequestBudget::try_from(60).unwrap(),
+        );
+        assert_eq!(policy.attempt_timeout, Some(Duration::from_secs(30)));
+        // Exercise the real adapter timers on a shorter scale. The activity timer
+        // is tested separately with paused time.
+        policy.attempt_timeout = Some(Duration::from_millis(50));
+        policy.stream_idle_timeout = Some(Duration::from_millis(100));
         policy.max_backoff = Duration::ZERO;
-        let adapter = AnthropicAdapter::with_client(
-            AnthropicConfig::new("private-client-key", "claude-test", 1024).unwrap(),
+        let mut session = AnthropicAdapter::with_client(
+            AnthropicConfig::new("test", "claude-test", 1024).unwrap(),
             http,
         )
-        .with_resilience(policy);
-        let session = adapter
-            .start_session(SessionConfig::new(id.clone()).with_response_attempt_supersession())
+        .with_resilience(policy)
+        .start_session(SessionConfig::new("stalls"))
+        .await
+        .unwrap();
+        let mut turn = session
+            .begin_turn(
+                TurnRequest {
+                    session_id: agentkit_core::SessionId::new("stalls"),
+                    turn_id: agentkit_core::TurnId::new("turn"),
+                    transcript: vec![],
+                    available_tools: std::sync::Arc::from([]),
+                    cache: None,
+                    metadata: Default::default(),
+                },
+                None,
+            )
             .await
             .unwrap();
-        let request = TurnRequest {
-            session_id: agentkit_core::SessionId::new(id.clone()),
-            turn_id: agentkit_core::TurnId::new("turn"),
-            transcript: vec![],
-            available_tools: std::sync::Arc::from([]),
-            cache: None,
-            metadata: Default::default(),
-        };
-        let mut session = crate::provider::KitSession::Anthropic(session, None);
-        let mut turn = session.begin_turn(request, None).await.unwrap();
         assert!(matches!(
             turn.next_event(None).await.unwrap(),
-            Some(ModelTurnEvent::Delta(_))
+            Some(ModelTurnEvent::Finished(_))
         ));
-        // Dropping an event poll must not reset the pending body timer.
-        assert!(
-            tokio::time::timeout(Duration::from_secs(250), turn.next_event(None))
-                .await
-                .is_err()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn finite_budget_reserves_another_attempt_after_body_silence() {
+        let (http, _) = transport(
+            StalledThenHealthy(AtomicUsize::new(1)),
+            RequestBudget::try_from(60).unwrap(),
         );
-        let mut finished = false;
-        while let Some(event) = turn.next_event(None).await.unwrap() {
-            finished |= matches!(event, ModelTurnEvent::Finished(_));
-        }
-        assert!(finished);
-        let path = std::path::PathBuf::from(std::env::var_os("HOME").unwrap())
-            .join(".kit/errors")
-            .join(id)
-            .join("anthropic-retries.jsonl");
-        let log = std::fs::read_to_string(path).unwrap();
-        assert!(!log.contains("private"));
-        let entries: Vec<serde_json::Value> = log
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(entries.len(), 4);
-        assert_eq!(entries[2]["event"]["http_status"], 503);
-        assert_eq!(entries[3]["event"]["event"], "output_superseded");
-        assert_eq!(entries[3]["event"]["attempt"], 2);
-        assert_eq!(entries[0]["event"]["http_status"], 503);
-        assert_eq!(entries[0]["event"]["reason"], "http_status");
-        let idle = &entries[1]["event"];
-        assert_eq!(idle["reason"], "idle_timeout");
-        assert_eq!(idle["attempt"], 2);
-        assert_eq!(idle["model"], "claude-test");
-        assert_eq!(idle["elapsed_ms"], 300_000);
+        let mut body = http
+            .execute(HttpRequest::new(
+                agentkit_http::Method::POST,
+                "https://example.invalid",
+            ))
+            .await
+            .unwrap()
+            .bytes_stream();
+        let error = body.next().await.unwrap().unwrap_err();
+        assert!(
+            matches!(error, HttpError::Timeout { timeout, .. } if timeout == Duration::from_secs(30))
+        );
     }
 
     #[test]
@@ -306,6 +448,7 @@ mod tests {
             Responses(AtomicUsize::new(0)),
             RequestBudget::try_from(7).unwrap(),
         );
+        assert_eq!(policy.attempt_timeout, Some(Duration::from_millis(3500)));
         assert_eq!(policy.retry_budget, Duration::from_secs(7));
         assert!(policy.logical_deadline().is_some());
     }
