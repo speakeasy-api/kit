@@ -405,7 +405,7 @@ async fn title_sessions_skip_catalog_discovery_and_keep_proxy_model() {
     proxy.execution_modes.persistent = true;
     for (adapter, model) in [(native, "gpt-5.4-mini"), (proxy, "gpt-5.4")] {
         let session = tokio::select! {
-            result = adapter.start_title_session(SessionConfig::new("title")) => result.unwrap(),
+            result = adapter.start_subscription(SessionConfig::new("title"), SessionPurpose::Title) => result.unwrap(),
             _ = listener.accept() => panic!("title startup requested the model catalog"),
         };
         assert_eq!(session.inner.model.as_deref(), Some(model));

@@ -41,7 +41,7 @@ impl SelectableSession {
                         }
                     };
                     route
-                        .adapter(model.into(), None, gemini, catalog, Some(64))
+                        .adapter(model.into(), None, gemini, catalog, SessionPurpose::Title)
                         .ok()?
                 }
             };
@@ -68,7 +68,7 @@ impl ModelAdapter for TitleAdapter {
     async fn start_session(&self, config: SessionConfig) -> Result<KitSession, LoopError> {
         let session = self
             .inner
-            .start_session_inner(config, Default::default(), false)
+            .start_session_inner(config, Default::default(), SessionPurpose::Title)
             .await?;
         let actual = match &session {
             KitSession::OpenAiSubscription(native) => Some(native.authentication_binding()),
@@ -217,7 +217,7 @@ mod tests {
             panic!("wrong provider")
         };
         title
-            .start_title_session(SessionConfig::new("title"))
+            .start_subscription(SessionConfig::new("title"), SessionPurpose::Title)
             .await
             .unwrap();
     }
@@ -251,7 +251,7 @@ mod tests {
                 None,
                 adapter.gemini_non_thinking,
                 adapter.openrouter_catalog,
-                Some(64),
+                SessionPurpose::Title,
             )
             .unwrap();
         let KitAdapter::Speakeasy(title) = title else {
@@ -262,6 +262,48 @@ mod tests {
             title.provider.api_key,
             format!("gram_test_{}", "a".repeat(64))
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_title_request_is_not_retried() {
+        use axum::{Router, http::StatusCode, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/chat/completions", listener.local_addr().unwrap());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let app = Router::new().route(
+            "/chat/completions",
+            post(move || async move {
+                tx.send(()).unwrap();
+                StatusCode::SERVICE_UNAVAILABLE
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let route = ApiRoute::OpenRouter(Box::new(
+            OpenRouterConfig::new("test", "model").with_base_url(url),
+        ));
+        let inner = route
+            .adapter(
+                "model".into(),
+                None,
+                Default::default(),
+                Default::default(),
+                SessionPurpose::Title,
+            )
+            .unwrap();
+        let title = TitleAdapter {
+            inner,
+            subscription_binding: None,
+        };
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            title.request_title("test", usage::Accounting::Disabled),
+        )
+        .await
+        .unwrap();
+        assert!(result.is_none());
+        assert_eq!(rx.try_recv(), Ok(()));
+        assert!(rx.try_recv().is_err());
+        server.abort();
     }
 
     #[tokio::test]

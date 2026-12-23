@@ -29,7 +29,7 @@ use serde_json::Value;
 use zeroize::Zeroizing;
 
 use super::{
-    adapter::{ReasoningEffort, stamp_context_window, valid_model_id},
+    adapter::{ReasoningEffort, SessionPurpose, stamp_context_window, valid_model_id},
     openai_auth as auth,
 };
 
@@ -537,12 +537,6 @@ pub struct OpenAiSubscriptionAdapter {
     catalog_client: ModelCatalogClient,
     responses_client: agentkit_http::Http,
     model_catalog: SubscriptionModelCatalogCache,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SessionPurpose {
-    Foreground,
-    Title,
 }
 
 impl OpenAiSubscriptionAdapter {
@@ -1084,15 +1078,7 @@ impl ModelAdapter for OpenAiSubscriptionAdapter {
 }
 
 impl OpenAiSubscriptionAdapter {
-    pub(super) async fn start_title_session(
-        &self,
-        session: SessionConfig,
-    ) -> Result<OpenAiSubscriptionSession, LoopError> {
-        self.start_subscription(session, SessionPurpose::Title)
-            .await
-    }
-
-    async fn start_subscription(
+    pub(super) async fn start_subscription(
         &self,
         session: SessionConfig,
         purpose: SessionPurpose,
@@ -1101,7 +1087,7 @@ impl OpenAiSubscriptionAdapter {
         if session_id.is_empty() || session_id.len() > 256 || !session_id.is_ascii() {
             return Err(protocol("session ID is outside canonical bounds"));
         }
-        let resilience = subscription_resilience();
+        let resilience = purpose.resilience(subscription_resilience());
         if let Route::Proxy(proxy) = &self.route {
             let effort = match purpose {
                 SessionPurpose::Title => None,

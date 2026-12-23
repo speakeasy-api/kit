@@ -39,6 +39,24 @@ use crate::request_budget::RequestBudget;
 
 mod titles;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionPurpose {
+    Foreground,
+    Title,
+}
+
+impl SessionPurpose {
+    pub(super) fn resilience(
+        self,
+        mut policy: agentkit_http::ResilienceConfig,
+    ) -> agentkit_http::ResilienceConfig {
+        if self == Self::Title {
+            policy.max_retries = 0;
+        }
+        policy
+    }
+}
+
 const MAX_MODELS_BYTES: usize = 2 * 1024 * 1024;
 const MAX_MODELS: usize = 10_000;
 const OPENROUTER_AUTH_REQUIRED: &str = "openrouter_auth_required: set OPENROUTER_API_KEY or run `kit auth login openrouter` before using the OpenRouter provider";
@@ -1874,7 +1892,7 @@ impl KitAdapter {
                     reasoning_effort,
                     gemini_non_thinking,
                     openrouter_catalog,
-                    None,
+                    SessionPurpose::Foreground,
                 )?;
                 if let Some(capture) = capture {
                     *capture = Some(TitleRoute::Api(route));
@@ -1939,8 +1957,9 @@ impl ApiRoute {
         reasoning_effort: Option<ReasoningEffort>,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
         openrouter_catalog: OpenRouterCatalogCache,
-        max_completion_tokens: Option<u32>,
+        purpose: SessionPurpose,
     ) -> Result<KitAdapter, String> {
+        let max_completion_tokens = (purpose == SessionPurpose::Title).then_some(64);
         match self {
             Self::Speakeasy(credentials) => {
                 let mut config =
@@ -1974,7 +1993,7 @@ impl ApiRoute {
                 let http = RequestBudget::current()
                     .inference_client(shared_openrouter_inference_client()?);
                 let inner = OpenRouterAdapter::with_client(config, http)
-                    .with_resilience(RequestBudget::current().resilience());
+                    .with_resilience(purpose.resilience(RequestBudget::current().resilience()));
                 let client = shared_openrouter_catalog_client()?;
                 Ok(KitAdapter::OpenRouter(OpenRouterKitAdapter {
                     inner,
@@ -2165,24 +2184,22 @@ impl KitAdapter {
         config: SessionConfig,
         modes: crate::ExecutionModes,
     ) -> Result<KitSession, LoopError> {
-        self.start_session_inner(config, modes, true).await
+        self.start_session_inner(config, modes, SessionPurpose::Foreground)
+            .await
     }
 
     async fn start_session_inner(
         &self,
         config: SessionConfig,
         modes: crate::ExecutionModes,
-        discover: bool,
+        purpose: SessionPurpose,
     ) -> Result<KitSession, LoopError> {
+        let discover = purpose == SessionPurpose::Foreground;
         match self {
-            Self::OpenAiSubscription(adapter) if !discover => adapter
-                .start_title_session(config)
-                .await
-                .map(KitSession::OpenAiSubscription),
             Self::OpenAiSubscription(adapter) => adapter
                 .clone()
                 .with_execution_modes(modes)
-                .start_session(config)
+                .start_subscription(config, purpose)
                 .await
                 .map(KitSession::OpenAiSubscription),
             Self::OpenRouter(adapter) => {
@@ -2236,8 +2253,8 @@ impl KitAdapter {
                     shared_anthropic_inference_client().map_err(LoopError::InvalidState)?;
                 let (http, policy) =
                     super::anthropic_transport::transport(client, RequestBudget::current());
-                let inner =
-                    AnthropicAdapter::with_client(provider_config, http).with_resilience(policy);
+                let inner = AnthropicAdapter::with_client(provider_config, http)
+                    .with_resilience(purpose.resilience(policy));
                 inner
                     .start_session(config)
                     .await
@@ -2291,7 +2308,7 @@ impl KitAdapter {
                     provider_config,
                     RequestBudget::current().inference_client(client),
                 )
-                .with_resilience(RequestBudget::current().resilience());
+                .with_resilience(purpose.resilience(RequestBudget::current().resilience()));
                 inner
                     .start_session(config)
                     .await
@@ -2303,7 +2320,7 @@ impl KitAdapter {
                     provider.chat_id = Some(gram_chat_id(config.session_id.as_str()));
                 }
                 let inner = CompletionsAdapter::with_client(provider, adapter.client.clone())
-                    .with_resilience(RequestBudget::current().resilience());
+                    .with_resilience(purpose.resilience(RequestBudget::current().resilience()));
                 inner.start_session(config).await.map(|inner| {
                     KitSession::Speakeasy(SpeakeasyKitSession {
                         inner,
