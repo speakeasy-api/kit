@@ -1510,19 +1510,20 @@ print(json.dumps({'jsonrpc':'2.0','id':req['id'],'result':{'protocolVersion':'dr
         }
     }
     client.start_prompt(6, id, "accepted question").await;
-    let mut models = Vec::new();
+    let mut saw_title = false;
     for _ in 0..2 {
         let (body, release) = timeout(WAIT, requests.recv()).await.unwrap().unwrap();
-        models.push(body["model"].as_str().unwrap().to_owned());
+        assert_eq!(body["model"], "test/model");
         let messages = body["messages"].to_string();
         assert!(messages.contains("accepted question"), "{messages}");
-        if body["model"] == "google/gemini-3.5-flash-lite" {
+        if body["max_completion_tokens"] == 64 {
+            assert!(!saw_title);
+            saw_title = true;
             assert!(!messages.contains("denied sentinel"), "{event}: {messages}");
         }
         release.send("Answer").unwrap();
     }
-    models.sort();
-    assert_eq!(models, ["google/gemini-3.5-flash-lite", "test/model"]);
+    assert!(saw_title);
     client.wait_idle().await;
     client.detach().await;
     stop_gateway(&mut gateway).await;

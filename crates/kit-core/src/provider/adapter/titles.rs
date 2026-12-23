@@ -59,9 +59,15 @@ impl ApiRoute {
             Self::Speakeasy(_) => FLASH,
             Self::OpenRouter(config) => {
                 // Consult only the foreground endpoint's existing in-memory snapshot.
-                let Some(cached) = models_url(&config.base_url).and_then(|url| catalog.get(&url))
-                else {
-                    return FLASH;
+                let Some(url) = models_url(&config.base_url) else {
+                    return current;
+                };
+                let Some(cached) = catalog.get(&url) else {
+                    return if url == OPENROUTER_MODELS_URL {
+                        FLASH
+                    } else {
+                        current
+                    };
                 };
                 [FLASH, "openai/gpt-5.4-nano", "google/gemini-2.5-flash-lite"]
                     .into_iter()
