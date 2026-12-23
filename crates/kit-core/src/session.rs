@@ -703,7 +703,11 @@ impl LiveSessionInfo {
 // All summary values have inert drops; no callback or await separates generation
 // and summary assignment. Best-effort accepted buffering is not a disk guarantee.
 #[derive(Clone)]
-pub struct SessionObserver(Arc<Mutex<Writer>>, Arc<AtomicU64>);
+pub struct SessionObserver(
+    Arc<Mutex<Writer>>,
+    Arc<AtomicU64>,
+    tokio::sync::watch::Sender<u64>,
+);
 
 struct Writer {
     session_id: String,
@@ -2004,11 +2008,31 @@ fn finish_open(
         forked_from_incarnation: writer.forked_from_incarnation.clone(),
         children,
         transcript,
-        observer: SessionObserver(Arc::new(Mutex::new(writer)), Arc::new(AtomicU64::new(0))),
+        observer: SessionObserver(
+            Arc::new(Mutex::new(writer)),
+            Arc::new(AtomicU64::new(0)),
+            tokio::sync::watch::Sender::new(0),
+        ),
     })
 }
 
 impl SessionObserver {
+    fn notify_metadata_changed(&self) {
+        self.2.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
+    }
+
+    pub(crate) fn subscribe_metadata_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.2.subscribe()
+    }
+
+    pub(crate) fn metadata_watch_path(&self) -> Option<PathBuf> {
+        let writer = self.0.lock().ok()?;
+        let directory = writer.path.parent()?;
+        Some(metadata_path(directory, &writer.session_id))
+    }
+
     fn metadata_writer(&self) -> Result<std::sync::MutexGuard<'_, Writer>, String> {
         let writer = self
             .0
@@ -2075,7 +2099,9 @@ impl SessionObserver {
         .map_err(|error| error.to_string())?;
         filesystem
             .replace_private(path, &bytes)
-            .map_err(|error| error.to_string())
+            .map_err(|error| error.to_string())?;
+        self.notify_metadata_changed();
+        Ok(())
     }
 
     /// Reads only the writer summary, title sidecars, and file metadata.
@@ -2137,10 +2163,15 @@ impl SessionObserver {
 
     /// Records both execution flags with the same best-effort semantics as reasoning effort.
     pub(crate) fn set_execution_modes(&self, modes: crate::ExecutionModes) -> Result<(), String> {
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .set_execution_modes(modes)
+            .set_execution_modes(modes);
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 
     /// Best-effort records reasoning effort without changing transcript items.
@@ -2149,19 +2180,29 @@ impl SessionObserver {
         &self,
         effort: Option<crate::ReasoningEffort>,
     ) -> Result<(), String> {
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .set_reasoning_effort(effort)
+            .set_reasoning_effort(effort);
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 
     /// Records the session's model id without changing transcript items.
     /// Follows the same best-effort persistence semantics as reasoning effort.
     pub(crate) fn set_model(&self, model: &str) -> Result<(), String> {
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .set_model(model)
+            .set_model(model);
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 
     /// Atomically records the session's model id and reasoning effort in one record.
@@ -2170,10 +2211,15 @@ impl SessionObserver {
         model: &str,
         effort: Option<crate::ReasoningEffort>,
     ) -> Result<(), String> {
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .set_model_and_reasoning_effort(model, effort)
+            .set_model_and_reasoning_effort(model, effort);
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 
     /// Atomically records initial execution modes, reasoning effort, and model in one record.
@@ -2183,20 +2229,30 @@ impl SessionObserver {
         effort: Option<crate::ReasoningEffort>,
         model: &str,
     ) -> Result<(), String> {
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .set_initial_settings(modes, effort, model)
+            .set_initial_settings(modes, effort, model);
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 
     /// Appends parent-owned child state under the transcript lease and generation lock.
     /// Unlike ordinary transcript output, child lifecycle writes require disk.
     /// No registry callback runs while this writer guard is held; poison is isolation.
     pub(crate) fn persist_child(&self, child: &DurableChild) -> Result<(), String> {
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .persist_child(child)
+            .persist_child(child);
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 
     pub(crate) fn prepare_creation(&self) -> Result<PreparedCreation, String> {
@@ -2220,10 +2276,15 @@ impl SessionObserver {
         // Creation publication still requires trustworthy writer state. These
         // result-bearing APIs isolate poison; the observer trait below instead
         // skips persistence without interrupting the in-memory transcript.
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .commit_creation()
+            .commit_creation();
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 
     /// Monotonic counter incremented before every transcript replacement so
@@ -2251,10 +2312,15 @@ impl SessionObserver {
         if filtered.is_empty() {
             return Err("cannot persist an empty transcript replacement".into());
         }
-        self.0
+        let result = self
+            .0
             .lock()
             .map_err(|_| "session transcript writer poisoned".to_string())?
-            .replace(&filtered)
+            .replace(&filtered);
+        if result.is_ok() {
+            self.notify_metadata_changed();
+        }
+        result
     }
 }
 
@@ -2320,10 +2386,19 @@ impl TranscriptObserver for SessionObserver {
         // Persistence must not prevent the loop from committing its in-memory
         // transcript. Poison still isolates the writer: never recover a guard
         // whose file or lease transition may have been interrupted.
-        if let Ok(mut writer) = self.0.lock()
-            && let Err(error) = writer.append(event.item)
-        {
-            writer.persistence_error.get_or_insert(error);
+        let appended = if let Ok(mut writer) = self.0.lock() {
+            match writer.append(event.item) {
+                Ok(()) => true,
+                Err(error) => {
+                    writer.persistence_error.get_or_insert(error);
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if appended {
+            self.notify_metadata_changed();
         }
     }
 }

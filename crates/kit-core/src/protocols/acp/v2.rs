@@ -1446,9 +1446,13 @@ impl Server {
         }
         let pending_cursors = cursors.take_dirty_snapshot();
         replay_updates.extend(cursor_updates);
-        let skill_catalog = skill_catalog::SkillCatalogMonitor::new(&driver.skills)
-            .map(|monitor| monitor.with_mcp(driver.mcp.clone()))
-            .map_err(|error| AcpRuntimeError::Loop(format!("skill catalog error: {error}")))?;
+        let skill_catalog = skill_catalog::SkillCatalogMonitor::new_from_snapshot(
+            &driver.skills,
+            driver.skill_snapshot.as_deref(),
+        )
+        .map(|monitor| monitor.with_mcp(driver.mcp.clone()))
+        .map_err(|error| AcpRuntimeError::Loop(format!("skill catalog error: {error}")))?;
+        let catalog_subscription = driver.catalog_subscription;
         let background_jobs = driver.background_jobs.clone();
         let tasks = driver.tasks.clone();
         let background_stop = driver
@@ -1547,9 +1551,14 @@ impl Server {
                             metadata.v2(),
                         ))
                     },));
-                let polling = std::pin::pin!(skill_catalog::poll_commands(runtime, |commands| {
-                    let _ = sink.update(available_commands_update(session_id.clone(), commands));
-                }));
+                let polling = std::pin::pin!(skill_catalog::poll_commands_with_subscription(
+                    runtime,
+                    catalog_subscription,
+                    |commands| {
+                        let _ =
+                            sink.update(available_commands_update(session_id.clone(), commands));
+                    }
+                ));
                 // Dropping the losing future unsubscribes this session from the catalog.
                 let cost = std::pin::pin!(publish_late_title_cost(&activity, &session_id, &sink));
                 let session = select(actor, select(polling, info));
@@ -2708,7 +2717,7 @@ async fn prepare_prompt<S: ModelSession + Send + 'static>(
             driver,
             batch,
             None,
-            &current.skills,
+            &current,
             &cancellation,
         )?;
         drop(current);
@@ -2765,7 +2774,7 @@ fn insert_prompts<S: ModelSession>(
     driver: &mut LoopDriver<S>,
     batch: Vec<PendingPrompt>,
     outcome: Option<Item>,
-    skills: &[agentkit_tool_skills::Skill],
+    current: &crate::runtime::CurrentSkills,
     cancellation: &TurnCancellation,
 ) -> Result<Vec<(PendingPrompt, wire::MessageId)>, AcpRuntimeError> {
     // Record the settled worker in the same commit as the steer. Only the
@@ -2774,14 +2783,14 @@ fn insert_prompts<S: ModelSession>(
     let mut inserted = Vec::with_capacity(batch.len());
     for mut prompt in batch {
         let mut items = prompt.take_items();
-        skill_catalog::expand_items(skills, &mut items);
+        skill_catalog::expand_items(&current.skills, &mut items);
         let id = identity::stamp_prompt(&mut items, prompt.request());
         inserted.push((prompt, id));
         input.extend(items);
     }
     let result = preparation
         .skill_catalog
-        .submit(skills, input, |items| {
+        .submit_current(current, input, |items| {
             driver.commit_input(items, cancellation.clone())
         })
         .map_err(|error| match error {
@@ -2876,7 +2885,7 @@ async fn insert_steers<S: ModelSession>(
         driver,
         batch,
         outcome,
-        &current.skills,
+        &current,
         cancellation,
     )?;
     drop(current);

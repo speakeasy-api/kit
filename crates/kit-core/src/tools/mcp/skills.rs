@@ -375,6 +375,19 @@ impl McpRuntime {
         self.skill_inventory_snapshot().skills
     }
 
+    pub(crate) fn skill_inventory_is_empty(&self) -> bool {
+        self.ensure_healthy().is_err()
+            || self.inner.skills.entries.lock().map_or(true, |entries| {
+                entries.values().all(|entry| match &entry.state {
+                    EntryState::Pending => true,
+                    EntryState::Ready(catalog) => catalog.skills.is_empty(),
+                    EntryState::Retry { catalog, .. } => {
+                        catalog.as_ref().is_none_or(|c| c.skills.is_empty())
+                    }
+                })
+            })
+    }
+
     pub(crate) fn skill_inventory_snapshot(&self) -> SkillInventorySnapshot {
         if self.ensure_healthy().is_err() {
             return SkillInventorySnapshot::default();
