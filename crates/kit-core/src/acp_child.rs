@@ -2432,6 +2432,18 @@ mod tests {
     }
 
     #[test]
+    fn notices_stay_on_the_live_update_channel_without_changing_roster_or_output() {
+        let ordinary = update(json!({"sessionUpdate":"notice", "severity":"info",
+            "title":"Retrying ChatGPT in 25 ms", "description":"Delay details"}));
+        assert!(roster_activity(&ordinary).is_none());
+        let mut output = ChildOutput::default();
+        output.record(ordinary);
+        assert_eq!(output.updates.len(), 1);
+        assert_eq!(output.updates[0]["description"], "Delay details");
+        assert!(output.text.is_empty());
+    }
+
+    #[test]
     fn roster_activity_translates_partial_acp_updates() {
         use crate::events::SubagentActivity as Activity;
         let patch = update(

@@ -114,7 +114,6 @@ def run(version, background, notice_support=True):
                 session = response(2)["sessionId"]
                 send(3, "session/prompt", {"sessionId": session,
                      "prompt": [{"type": "text", "text": "Run the transport test"}]})
-                notices = []
                 child_ids = set()
                 if not notice_support:
                     release.write_text("not negotiated")
@@ -123,12 +122,10 @@ def run(version, background, notice_support=True):
                     message = receive()
                     params = message.get("params", {})
                     update = params.get("update", {})
-                    progress = update.get("_meta", {}).get("kit/providerRetry")
-                    if progress:
+                    if update.get("sessionUpdate") == "notice" and update["title"].startswith("Provider retry "):
                         assert params["sessionId"] != session, "child notice lost its owner"
                         child_ids.add(params["sessionId"])
-                        notices.append(progress)
-                        if progress["status"] == "scheduled":
+                        if update["title"] == "Provider retry scheduled":
                             assert not release.exists(), "duplicate scheduled notice"
                             release.write_text("observed")
                     if params.get("sessionId") == session and "PARENT_DONE" in json.dumps(update):
@@ -139,18 +136,22 @@ def run(version, background, notice_support=True):
                 response(4)
                 all_updates = [m.get("params", {}).get("update", {}) for m in messages]
                 all_notices = [u for u in all_updates if u.get("sessionUpdate") == "notice"]
-                retries = [u["_meta"]["kit/providerRetry"] for u in all_notices
-                           if "kit/providerRetry" in u.get("_meta", {})]
                 if not notice_support:
                     assert not all_notices, all_notices
                     assert errors.empty(), list(errors.queue)
                     return
-                assert [n["status"] for n in retries] == ["scheduled", "succeeded"], retries
+                retries = [u for u in all_notices if u["title"].startswith("Provider retry ")]
+                assert retries == [
+                    {"sessionUpdate": "notice", "severity": "info", "title": "Provider retry scheduled",
+                     "description": "Retrying in 25 ms."},
+                    {"sessionUpdate": "notice", "severity": "info", "title": "Provider retry succeeded",
+                     "description": "2 attempts completed."},
+                ], retries
                 assert len(child_ids) == 1
                 assert any(n["title"] == "Ordinary notice" for n in all_notices)
-                assert all(set(n) == {"status", "route", "attempts", "category", "next_delay_ms",
-                                      "completed_backoff_ms"} for n in retries)
-                assert retries[0]["attempts"] == 2 and retries[1]["completed_backoff_ms"] == 25
+                for update in all_updates:
+                    if update.get("sessionUpdate") == "agent_message_chunk":
+                        assert "Provider retry" not in json.dumps(update["content"]), update
                 terminals = collections.Counter(u.get("toolCallId") for u in all_updates
                             if u.get("status") in ("completed", "failed"))
                 assert terminals and all(n == 1 for n in terminals.values()), terminals

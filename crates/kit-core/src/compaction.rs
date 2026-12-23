@@ -3529,10 +3529,26 @@ pub(crate) fn context_window(transcript: &[impl std::borrow::Borrow<Item>]) -> O
         .filter(|window| *window > 0)
 }
 
+pub(crate) const CONTEXT_FULL: &str = "kit.context_full";
+
 fn configured_reason(
     transcript: &[Arc<Item>],
     policy: &CompactionConfig,
 ) -> Option<CompactionReason> {
+    // Only the latest report describes the active context. A provider may
+    // report exhaustion without publishing a numeric window or usage counts.
+    if transcript
+        .iter()
+        .rev()
+        .find_map(|item| item.usage.as_ref())
+        .and_then(|usage| usage.metadata.get(CONTEXT_FULL))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+    {
+        return Some(CompactionReason::Custom(
+            "provider reported a full context window".into(),
+        ));
+    }
     // The configured headroom accommodates growth between provider reports.
     // Local serialization sizes are not token usage and must not move the trigger.
     let used = latest_context_tokens(transcript)?;

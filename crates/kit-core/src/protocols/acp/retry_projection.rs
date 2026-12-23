@@ -6,7 +6,7 @@ use std::{
 
 use crate::events::{ProviderRetryProgress, RetryStatus};
 use agentkit_acp::{Notice, NoticeSeverity, SessionUpdate};
-use agentkit_loop::{AgentEvent, ProviderRetryEvent};
+use agentkit_loop::{AgentEvent, ProviderFailureReason, ProviderRetryEvent, ProviderRoute};
 
 pub(crate) const META_KEY: &str = "kit/providerRetry";
 // Per logical provider request; terminal observations reset the budget.
@@ -85,36 +85,76 @@ impl Projection {
                 _ => return None,
             }
         };
-        let title = match progress.status {
-            RetryStatus::Scheduled => format!(
-                "Provider retry: {:?}, attempt {}, {:?}; next delay {} ms, completed backoff {} ms",
-                progress.route,
-                progress.attempts,
-                progress.category,
-                progress.next_delay_ms,
-                progress.completed_backoff_ms
+        let route = provider(progress.route);
+        let delay = progress.completed_backoff_ms;
+        let attempts = progress.attempts;
+        let (severity, title, description) = match progress.status {
+            RetryStatus::Scheduled => (
+                NoticeSeverity::Info,
+                format!("Retrying {route} in {} ms", progress.next_delay_ms),
+                format!(
+                    "Attempt {attempts}: {}. Total retry delay: {delay} ms.",
+                    reason(progress.category?)
+                ),
             ),
-            RetryStatus::Succeeded => format!(
-                "Provider retry finished after {} attempts",
-                progress.attempts
+            RetryStatus::Succeeded => (
+                NoticeSeverity::Info,
+                format!("{route} responded after {attempts} attempts"),
+                format!("Total retry delay: {delay} ms."),
             ),
-            RetryStatus::Stopped => format!(
-                "Provider retry stopped after {} attempts",
-                progress.attempts
+            RetryStatus::Stopped => (
+                NoticeSeverity::Warning,
+                format!("Stopped retrying {route} after {attempts} attempts"),
+                format!(
+                    "{}. Total retry delay: {delay} ms.",
+                    reason(progress.category?)
+                ),
             ),
         };
+        // The native fields stand alone. Retain 0.3.10's optional accounting
+        // for machine consumers without requiring them to parse display text.
         let meta: serde_json::Map<String, serde_json::Value> =
             [(META_KEY.to_owned(), serde_json::to_value(progress).ok()?)]
                 .into_iter()
                 .collect();
         Some(SessionUpdate::Notice(
-            Notice::new(NoticeSeverity::Info, title).meta(meta),
+            Notice::new(severity, title)
+                .description(description)
+                .meta(meta),
         ))
     }
 }
 
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+fn provider(route: ProviderRoute) -> &'static str {
+    match route {
+        ProviderRoute::OpenAiResponses => "OpenAI",
+        ProviderRoute::OpenAiChatGptResponses => "ChatGPT",
+        ProviderRoute::Gemini => "Gemini",
+        _ => "the model provider",
+    }
+}
+
+fn reason(reason: ProviderFailureReason) -> &'static str {
+    use ProviderFailureReason as Reason;
+    match reason {
+        Reason::Transport => "Connection failed",
+        Reason::HttpStatus => "Provider rejected the request",
+        Reason::AttemptTimeout => "Request timed out",
+        Reason::IdleTimeout => "Stream timed out",
+        Reason::Authentication => "Authentication failed",
+        Reason::InvalidRequest => "Invalid request",
+        Reason::Protocol => "Invalid provider response",
+        Reason::RetryExhausted => "Retry limit reached",
+        Reason::RetryBudget => "Request budget exhausted",
+        Reason::RetryDisabled => "Retries disabled",
+        Reason::ReplayUnsafe => "Request cannot be replayed safely",
+        Reason::Cancelled => "Request cancelled",
+        _ => "Request failed",
+    }
 }
 
 #[cfg(test)]

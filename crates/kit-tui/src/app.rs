@@ -51,6 +51,8 @@ pub use focus::ChildView;
 /// Everything the client learns from the agent or its own runtime channel.
 #[derive(Debug)]
 pub enum Update {
+    /// Live ACP feedback, never a transcript block.
+    Notice(String),
     SubagentSession {
         root: String,
         notification: Box<super::UpdateSessionNotification>,
@@ -1169,6 +1171,7 @@ pub struct App {
     /// dismissed an older selection, while still allowing it to start a drag.
     press: Option<(usize, usize, bool)>,
     pub toast: Option<(String, Instant)>,
+    notices: VecDeque<(String, Instant)>,
     /// When the last key arrived, for telling a paste from typing.
     pub last_key: Option<Instant>,
     next_file_search_revision: u64,
@@ -1634,6 +1637,7 @@ impl App {
             transcript_bar: Rect::default(),
             scrollbar_grab: None,
             toast: None,
+            notices: VecDeque::new(),
             last_key: None,
             next_file_search_revision: 0,
         }
@@ -1879,7 +1883,15 @@ impl App {
     /// Whether periodic polling must run maintenance or advance animations.
     /// This does not mean that every poll needs a terminal frame.
     pub fn needs_redraw_tick(&self) -> bool {
-        !self.elicitations.is_empty() || self.toast.is_some() || self.has_tick_animation()
+        !self.elicitations.is_empty()
+            || self.toast.is_some()
+            || !self.notices.is_empty()
+            || self
+                .child_focus
+                .as_ref()
+                .and_then(|id| self.child_views.get(id))
+                .is_some_and(|view| !view.app.notices.is_empty())
+            || self.has_tick_animation()
     }
 
     fn has_tick_animation(&self) -> bool {
@@ -1903,11 +1915,23 @@ impl App {
         self.elicitations
             .retain(|pending| !pending.reply.is_closed());
         let forms_changed = self.elicitations.len() != pending_count;
+        let mut notices_changed = self.expire_notices();
+        if let Some(view) = self
+            .child_focus
+            .as_ref()
+            .and_then(|id| self.child_views.get_mut(id))
+        {
+            notices_changed |= view.app.expire_notices();
+        }
         let animated = self.has_tick_animation();
         let toast = self.toast.is_some();
         let agents = self.agents.len();
         self.tick_at(kit_core::events::now_millis());
-        animated || forms_changed || toast != self.toast.is_some() || agents != self.agents.len()
+        animated
+            || forms_changed
+            || notices_changed
+            || toast != self.toast.is_some()
+            || agents != self.agents.len()
     }
 
     fn tick_at(&mut self, now_unix_ms: u64) {
@@ -2166,6 +2190,20 @@ impl App {
 
     fn stop_turn_timer(&mut self) -> Option<u64> {
         observed_duration(self.turn_started.take(), self.observed_at())
+    }
+
+    pub(super) fn live_notices(&self) -> impl Iterator<Item = &str> {
+        self.notices
+            .iter()
+            .filter(|(_, at)| at.elapsed() < Duration::from_secs(4))
+            .map(|(text, _)| text.as_str())
+    }
+
+    fn expire_notices(&mut self) -> bool {
+        let before = self.notices.len();
+        self.notices
+            .retain(|(_, at)| at.elapsed() < Duration::from_secs(4));
+        before != self.notices.len()
     }
 
     pub fn toast_text(&self) -> Option<&str> {
@@ -2736,6 +2774,13 @@ impl App {
                 result,
             } => self.child_steer_finished(&id, generation, result),
             Update::OpenUserImage(_) => {}
+            Update::Notice(text) => {
+                // ACP notices have no stable identity. Refresh exact duplicates
+                // and show the newest three distinct messages, newest first.
+                self.notices.retain(|(previous, _)| previous != &text);
+                self.notices.truncate(2);
+                self.notices.push_front((text, Instant::now()));
+            }
             Update::A2aAddress(address) => self.a2a = address,
             Update::SessionCatalog(result) => {
                 self.session_catalog_pending = false;
@@ -3678,6 +3723,7 @@ impl App {
     pub fn begin_session(&mut self, presentation: SessionPresentation) {
         self.session_setup = Some(SessionSetup::Loading);
         self.session_presentation = presentation;
+        self.notices.clear();
         self.elicitations.clear();
         self.model_switch = None;
         self.selected_prompt = None;
@@ -12107,6 +12153,49 @@ mod tests {
             app.toast_text(),
             Some("no model matches \"completely unknown\"")
         );
+    }
+
+    #[test]
+    fn notices_coalesce_without_overwriting_local_toasts_or_crossing_sessions() {
+        let mut app = app();
+        app.toast("local error");
+        for text in ["old", "one", "two", "three", "one"] {
+            app.apply(Update::Notice(text.into()));
+        }
+        assert_eq!(
+            app.live_notices().collect::<Vec<_>>(),
+            ["one", "three", "two"]
+        );
+        assert_eq!(app.toast_text(), Some("local error"));
+        app.begin_session(super::SessionPresentation::Conversation);
+        assert!(app.live_notices().next().is_none());
+    }
+
+    #[test]
+    fn notices_expire_in_root_and_focused_child_when_idle() {
+        let mut root = app();
+        root.apply(Update::Runtime(agent_event(
+            "child",
+            "Scout",
+            kit_core::events::SubagentStatus::Idle,
+            Some(kit_core::events::GenerationOutcome::Success),
+            1,
+            None,
+            (10, 20, Some(30)),
+        )));
+        root.focus_child("child".into());
+        for child in [false, true] {
+            let target = if child {
+                &mut *root.child_views.get_mut("child").unwrap().app
+            } else {
+                &mut root
+            };
+            target.apply(Update::Notice("status".into()));
+            target.notices[0].1 = Instant::now() - Duration::from_secs(5);
+            assert!(root.needs_redraw_tick());
+            assert!(root.tick());
+            assert!(!root.needs_redraw_tick());
+        }
     }
 
     #[test]

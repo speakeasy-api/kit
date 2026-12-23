@@ -562,38 +562,47 @@ impl agentkit_loop::LoopObserver for RetryLog {
         let agentkit_loop::AgentEvent::ProviderRetry(retry) = &event.event else {
             return;
         };
-        let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
-            return;
-        };
-        let directory = PathBuf::from(home)
-            .join(".kit/errors")
-            .join(event.session_id.to_string());
-        if create_private_directory(&directory).is_err() {
-            return;
-        }
-        #[derive(Serialize)]
-        struct RetryLogEntry<'a> {
-            at_ms: u128,
-            event: &'a agentkit_loop::ProviderRetryEvent,
-        }
-        let entry = RetryLogEntry {
-            at_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |elapsed| elapsed.as_millis()),
-            event: retry,
-        };
-        let Ok(line) = serde_json::to_string(&entry) else {
-            return;
-        };
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join("retries.jsonl"))
-            .and_then(|mut file| {
-                use std::io::Write;
-                writeln!(file, "{line}")
-            });
+        append_retry(&event.session_id.to_string(), "retries.jsonl", retry);
     }
+}
+
+pub(crate) fn append_retry(session_id: &str, filename: &str, event: &impl Serialize) {
+    if crate::session::validate_id(session_id).is_err() {
+        return;
+    }
+    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
+        return;
+    };
+    let directory = PathBuf::from(home).join(".kit/errors").join(session_id);
+    if create_private_directory(&directory).is_err() {
+        return;
+    }
+    #[derive(Serialize)]
+    struct RetryLogEntry<'a, T> {
+        at_ms: u128,
+        event: &'a T,
+    }
+    let entry = RetryLogEntry {
+        at_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_millis()),
+        event,
+    };
+    let Ok(mut line) = serde_json::to_vec(&entry) else {
+        return;
+    };
+    line.push(b'\n');
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    use std::io::Write;
+    let _ = options
+        .open(directory.join(filename))
+        .and_then(|mut file| file.write_all(&line));
 }
 
 fn write_default(

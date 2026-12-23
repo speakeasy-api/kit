@@ -69,7 +69,7 @@ struct Choice {
 
 // Keep wire values intact; strip terminal and directional controls only at display.
 fn display(text: &str) -> String {
-    text.chars().filter(|c| (!c.is_control() || matches!(c, '\n' | '\t')) && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')).collect()
+    text.chars().filter(crate::display_character).collect()
 }
 
 fn annotation(v: &Value, key: &str) -> String {

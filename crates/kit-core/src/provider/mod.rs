@@ -1,6 +1,7 @@
 mod adapter;
 pub(crate) mod anthropic_auth;
 mod anthropic_catalog;
+mod anthropic_transport;
 mod catalog_cache;
 pub(crate) mod gemini_auth;
 mod gemini_catalog;

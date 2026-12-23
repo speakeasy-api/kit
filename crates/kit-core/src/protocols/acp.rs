@@ -7044,23 +7044,38 @@ pub(super) mod tests {
             }
             // Retry accounting is activity only: no model, usage, or idle result.
             assert_eq!(updates.len(), 2);
-            for (update, expected) in updates.iter().zip([
-                json!({
-                    "status": "scheduled", "route": "open_ai_chat_gpt_responses",
-                    "attempts": 2, "category": "transport", "next_delay_ms": 250,
-                    "completed_backoff_ms": 125
-                }),
-                json!({
-                    "status": if succeeded { "succeeded" } else { "stopped" },
-                    "route": "open_ai_chat_gpt_responses", "attempts": 3,
-                    "category": if succeeded { Value::Null } else { json!("retry_exhausted") },
-                    "next_delay_ms": 0, "completed_backoff_ms": 375
-                }),
-            ]) {
-                assert!(matches!(update, SessionUpdate::Notice(_)));
-                let value = serde_json::to_value(update).unwrap();
-                assert_eq!(value["_meta"]["kit/providerRetry"], expected);
-            }
+            let scheduled = serde_json::to_value(&updates[0]).unwrap();
+            assert_eq!(scheduled["sessionUpdate"], "notice");
+            assert_eq!(scheduled["title"], "Retrying ChatGPT in 250 ms");
+            assert_eq!(
+                scheduled["description"],
+                "Attempt 2: Connection failed. Total retry delay: 125 ms."
+            );
+            assert_eq!(scheduled["_meta"]["kit/providerRetry"]["attempts"], 2);
+            let terminal = serde_json::to_value(&updates[1]).unwrap();
+            assert_eq!(terminal["sessionUpdate"], "notice");
+            assert_eq!(
+                terminal["severity"],
+                if succeeded { "info" } else { "warning" }
+            );
+            assert_eq!(
+                terminal["title"],
+                if succeeded {
+                    "ChatGPT responded after 3 attempts"
+                } else {
+                    "Stopped retrying ChatGPT after 3 attempts"
+                }
+            );
+            assert!(
+                terminal["description"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with("375 ms.")
+            );
+            assert_eq!(
+                terminal["_meta"]["kit/providerRetry"]["completed_backoff_ms"],
+                375
+            );
         }
     }
 
