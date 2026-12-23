@@ -2236,6 +2236,17 @@ impl SessionObserver {
         // Validate/reconstruct before extracting cleanup. From this point until
         // commit, all shared writer APIs reject mutation without touching I/O.
         writer.ensure_lock()?;
+        // Deferred publication (ACP fork) sends the success response before
+        // `commit()` removes `.creating`. Sync the parent directory now so the
+        // provisional transcript rename is durable before any response is sent.
+        if writer.file.is_some()
+            && let Some(parent) = writer.path.parent()
+            && writer.lock.filesystem()?.sync_directory(parent).is_err()
+        {
+            writer.check_ownership()?;
+            let _ = fs::best_effort_global().abandon_best_effort();
+            writer.file = None;
+        }
         let created = writer
             .created
             .take()
