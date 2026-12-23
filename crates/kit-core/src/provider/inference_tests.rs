@@ -789,6 +789,7 @@ async fn federation_missing_assertion_fails_without_legacy_credentials() {
         None,
         Default::default(),
         Default::default(),
+        Default::default(),
         &instances,
         None,
     )

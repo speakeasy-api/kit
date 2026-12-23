@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -300,6 +301,75 @@ pub(crate) struct GeminiThinkingCache {
     list: std::collections::HashMap<String, bool>,
 }
 
+const MAX_OPENROUTER_MEMORY_CATALOGS: usize = 8;
+
+struct CachedOpenRouterCatalog {
+    models: Arc<DiscoveredModels>,
+    fetched_at: std::time::Instant,
+    live: bool,
+}
+
+/// Runtime-scoped in-memory OpenRouter/Speakeasy catalog cache shared across
+/// context-window lookup, model picker discovery, and title model selection.
+/// Guarded by a leaf mutex never held across `.await` or I/O; poison degrades
+/// safely to uncached network/disk lookups.
+#[derive(Clone, Default)]
+pub(crate) struct OpenRouterCatalogCache {
+    entries: Arc<Mutex<HashMap<String, CachedOpenRouterCatalog>>>,
+}
+
+impl OpenRouterCatalogCache {
+    fn get(&self, url: &str, require_live: bool) -> Option<(Arc<DiscoveredModels>, bool)> {
+        let guard = self.entries.lock().ok()?;
+        let entry = guard.get(url)?;
+        if entry.fetched_at.elapsed() > super::catalog_cache::FRESH_TTL {
+            return None;
+        }
+        if require_live && !entry.live {
+            return None;
+        }
+        Some((Arc::clone(&entry.models), entry.live))
+    }
+
+    fn store(&self, url: &str, models: DiscoveredModels, live: bool) {
+        let models = Arc::new(models);
+        let now = std::time::Instant::now();
+        let evicted = {
+            let Ok(mut guard) = self.entries.lock() else {
+                return;
+            };
+            if let Some(existing) = guard.get(url)
+                && existing.live
+                && !live
+                && existing.fetched_at.elapsed() <= super::catalog_cache::FRESH_TTL
+            {
+                (None, None, Some(models))
+            } else {
+                let mut removed = None;
+                if !guard.contains_key(url)
+                    && guard.len() >= MAX_OPENROUTER_MEMORY_CATALOGS
+                    && let Some(oldest_key) = guard
+                        .iter()
+                        .min_by_key(|(_, entry)| entry.fetched_at)
+                        .map(|(key, _)| key.clone())
+                {
+                    removed = guard.remove(&oldest_key);
+                }
+                let previous = guard.insert(
+                    url.to_owned(),
+                    CachedOpenRouterCatalog {
+                        models,
+                        fetched_at: now,
+                        live,
+                    },
+                );
+                (removed, previous, None)
+            }
+        };
+        drop(evicted);
+    }
+}
+
 /// A per-session adapter. Read model settings at dispatch, and persistence again at completion.
 #[derive(Clone)]
 pub struct SelectableAdapter {
@@ -309,6 +379,7 @@ pub struct SelectableAdapter {
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<OpenRouterApiKey>,
     openai_model_catalog: SubscriptionModelCatalogCache,
+    openrouter_catalog: OpenRouterCatalogCache,
     gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
     repair_inherited_effort: Arc<std::sync::atomic::AtomicBool>,
     inference: super::inference::Instances,
@@ -371,6 +442,7 @@ impl SelectableAdapter {
             credential_storage,
             openrouter_api_key,
             openai_model_catalog: SubscriptionModelCatalogCache::default(),
+            openrouter_catalog: OpenRouterCatalogCache::default(),
             gemini_non_thinking: Arc::new(Mutex::new(GeminiThinkingCache::default())),
             repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             inference: Default::default(),
@@ -383,6 +455,30 @@ impl SelectableAdapter {
     }
     pub(crate) fn inference(&self) -> super::inference::Instances {
         self.inference.clone()
+    }
+
+    pub(crate) fn with_openai_model_catalog(
+        mut self,
+        openai_model_catalog: SubscriptionModelCatalogCache,
+    ) -> Self {
+        self.openai_model_catalog = openai_model_catalog;
+        self
+    }
+
+    pub(crate) fn openai_model_catalog(&self) -> SubscriptionModelCatalogCache {
+        self.openai_model_catalog.clone()
+    }
+
+    pub(crate) fn with_openrouter_catalog(
+        mut self,
+        openrouter_catalog: OpenRouterCatalogCache,
+    ) -> Self {
+        self.openrouter_catalog = openrouter_catalog;
+        self
+    }
+
+    pub(crate) fn openrouter_catalog(&self) -> OpenRouterCatalogCache {
+        self.openrouter_catalog.clone()
     }
 
     pub(crate) fn with_gemini_non_thinking(
@@ -519,6 +615,7 @@ impl SelectableAdapter {
                 credential_storage: self.credential_storage.clone(),
                 openrouter_api_key: self.openrouter_api_key.clone(),
                 openai_model_catalog: self.openai_model_catalog.clone(),
+                openrouter_catalog: self.openrouter_catalog.clone(),
                 gemini_non_thinking: self.gemini_non_thinking.clone(),
                 repair_inherited_effort: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 inference: self.inference.clone(),
@@ -582,6 +679,7 @@ impl SelectableAdapter {
             self.openrouter_api_key.as_ref(),
             &self.inference,
             Some(&self.gemini_non_thinking),
+            Some(&self.openrouter_catalog),
         )
         .await;
         // A workload grant does not imply permission to query a model catalog.
@@ -669,30 +767,43 @@ impl SelectableAdapter {
                     Some(url) => url.to_str().and_then(|url| catalog_models_url(Some(url))),
                 };
                 match url {
-                    Some(url) => match fetch_model_ids_with_provenance(&url).await {
-                        Ok((models, from_cache)) => {
-                            if listed(&models, &selection.model) {
-                                true
-                            } else if from_cache {
-                                fetch_model_ids_live(&url).await.map_or(true, |live| {
-                                    let key = super::catalog_cache::cache_key(&[
-                                        b"openrouter",
-                                        url.as_bytes(),
-                                    ]);
-                                    super::catalog_cache::store(&url, &key, &live);
-                                    listed(&live, &selection.model)
-                                })
-                            } else {
-                                false
+                    Some(url) => {
+                        match fetch_model_ids_with_provenance_cached(
+                            &url,
+                            Some(&self.openrouter_catalog),
+                        )
+                        .await
+                        {
+                            Ok((models, from_cache)) => {
+                                if listed(&models, &selection.model) {
+                                    true
+                                } else if from_cache {
+                                    fetch_model_ids_live(&url).await.map_or(true, |live| {
+                                        let key = super::catalog_cache::cache_key(&[
+                                            b"openrouter",
+                                            url.as_bytes(),
+                                        ]);
+                                        super::catalog_cache::store(&url, &key, &live);
+                                        self.openrouter_catalog.store(&url, live.clone(), true);
+                                        listed(&live, &selection.model)
+                                    })
+                                } else {
+                                    false
+                                }
                             }
+                            Err(_) => true,
                         }
-                        Err(_) => true,
-                    },
+                    }
                     None => true,
                 }
             }
             ProviderKind::Speakeasy => {
-                match fetch_model_ids_with_provenance(OPENROUTER_MODELS_URL).await {
+                match fetch_model_ids_with_provenance_cached(
+                    OPENROUTER_MODELS_URL,
+                    Some(&self.openrouter_catalog),
+                )
+                .await
+                {
                     Ok((models, from_cache)) => {
                         if listed(&models, &selection.model) {
                             true
@@ -705,6 +816,11 @@ impl SelectableAdapter {
                                         OPENROUTER_MODELS_URL.as_bytes(),
                                     ]);
                                     super::catalog_cache::store(OPENROUTER_MODELS_URL, &key, &live);
+                                    self.openrouter_catalog.store(
+                                        OPENROUTER_MODELS_URL,
+                                        live.clone(),
+                                        true,
+                                    );
                                     listed(&live, &selection.model)
                                 })
                         } else {
@@ -977,6 +1093,7 @@ impl SelectableAdapter {
             reasoning_effort,
             self.openrouter_api_key.as_ref(),
             self.openai_model_catalog.clone(),
+            self.openrouter_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
             None,
@@ -1020,6 +1137,7 @@ pub struct SelectableSession {
     credential_storage: crate::credentials::CredentialStorage,
     openrouter_api_key: Option<OpenRouterApiKey>,
     openai_model_catalog: SubscriptionModelCatalogCache,
+    openrouter_catalog: OpenRouterCatalogCache,
     gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
     inference: super::inference::Instances,
     config: SessionConfig,
@@ -1068,6 +1186,7 @@ impl ModelAdapter for SelectableAdapter {
             active.reasoning_effort,
             self.openrouter_api_key.as_ref(),
             self.openai_model_catalog.clone(),
+            self.openrouter_catalog.clone(),
             self.gemini_non_thinking.clone(),
             &self.inference,
             Some(&mut route),
@@ -1092,6 +1211,7 @@ impl ModelAdapter for SelectableAdapter {
                     None,
                     self.openrouter_api_key.as_ref(),
                     self.openai_model_catalog.clone(),
+                    self.openrouter_catalog.clone(),
                     self.gemini_non_thinking.clone(),
                     &self.inference,
                     Some(&mut route),
@@ -1116,6 +1236,7 @@ impl ModelAdapter for SelectableAdapter {
             credential_storage: self.credential_storage.clone(),
             openrouter_api_key: self.openrouter_api_key.clone(),
             openai_model_catalog: self.openai_model_catalog.clone(),
+            openrouter_catalog: self.openrouter_catalog.clone(),
             gemini_non_thinking: self.gemini_non_thinking.clone(),
             inference: self.inference.clone(),
             config,
@@ -1291,6 +1412,7 @@ impl ModelSession for SelectableSession {
                 selected.reasoning_effort,
                 self.openrouter_api_key.as_ref(),
                 self.openai_model_catalog.clone(),
+                self.openrouter_catalog.clone(),
                 self.gemini_non_thinking.clone(),
                 &self.inference,
                 self.foreground_route.as_ref().map(|_| &mut route),
@@ -1465,6 +1587,7 @@ pub struct OpenRouterKitAdapter {
     models_url: Option<String>,
     model: String,
     context_window: Arc<tokio::sync::OnceCell<u64>>,
+    catalog_cache: OpenRouterCatalogCache,
 }
 
 const SPEAKEASY_COMPLETIONS_URL: &str = "https://ai.speakeasy.com/chat/completions";
@@ -1589,6 +1712,7 @@ impl KitAdapter {
         effort: Option<ReasoningEffort>,
         key: Option<&OpenRouterApiKey>,
         catalog: SubscriptionModelCatalogCache,
+        openrouter_catalog: OpenRouterCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
         instances: &super::inference::Instances,
         capture: Option<&mut Option<ApiRoute>>,
@@ -1601,6 +1725,7 @@ impl KitAdapter {
                 effort,
                 key,
                 catalog,
+                openrouter_catalog,
                 gemini_non_thinking,
                 capture,
             );
@@ -1661,6 +1786,7 @@ impl KitAdapter {
             reasoning_effort,
             openrouter_api_key,
             SubscriptionModelCatalogCache::default(),
+            OpenRouterCatalogCache::default(),
             Arc::new(Mutex::new(GeminiThinkingCache::default())),
             None,
         )
@@ -1674,6 +1800,7 @@ impl KitAdapter {
         reasoning_effort: Option<ReasoningEffort>,
         openrouter_api_key: Option<&OpenRouterApiKey>,
         openai_model_catalog: SubscriptionModelCatalogCache,
+        openrouter_catalog: OpenRouterCatalogCache,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
         capture: Option<&mut Option<ApiRoute>>,
     ) -> Result<Self, String> {
@@ -1693,7 +1820,13 @@ impl KitAdapter {
             | ProviderKind::Gemini
             | ProviderKind::Speakeasy => {
                 let route = ApiRoute::resolve(provider, &credential_storage, openrouter_api_key)?;
-                let adapter = route.adapter(model, reasoning_effort, gemini_non_thinking, None)?;
+                let adapter = route.adapter(
+                    model,
+                    reasoning_effort,
+                    gemini_non_thinking,
+                    openrouter_catalog,
+                    None,
+                )?;
                 if let Some(capture) = capture {
                     *capture = Some(route);
                 }
@@ -1758,6 +1891,7 @@ impl ApiRoute {
         model: String,
         reasoning_effort: Option<ReasoningEffort>,
         gemini_non_thinking: Arc<Mutex<GeminiThinkingCache>>,
+        openrouter_catalog: OpenRouterCatalogCache,
         max_completion_tokens: Option<u32>,
     ) -> Result<KitAdapter, String> {
         match self {
@@ -1790,11 +1924,8 @@ impl ApiRoute {
                 }
                 apply_openrouter_reasoning_effort(&mut config, reasoning_effort)?;
                 let models_url = models_url(&config.base_url);
-                let http = RequestBudget::current().inference_client(
-                    reqwest::Client::builder()
-                        .build()
-                        .map_err(|error| error.to_string())?,
-                );
+                let http = RequestBudget::current()
+                    .inference_client(shared_openrouter_inference_client()?);
                 let inner = OpenRouterAdapter::with_client(config, http)
                     .with_resilience(RequestBudget::current().resilience());
                 let client = shared_openrouter_catalog_client()?;
@@ -1804,6 +1935,7 @@ impl ApiRoute {
                     models_url,
                     model,
                     context_window: Arc::new(tokio::sync::OnceCell::new()),
+                    catalog_cache: openrouter_catalog,
                 }))
             }
             Self::Anthropic(credentials) => {
@@ -1999,7 +2131,12 @@ impl KitAdapter {
                     Some(url) => adapter
                         .context_window
                         .get_or_try_init(|| {
-                            fetch_context_window(&adapter.client, url, &adapter.model)
+                            fetch_context_window(
+                                &adapter.client,
+                                url,
+                                &adapter.model,
+                                &adapter.catalog_cache,
+                            )
                         })
                         .await
                         .ok()
@@ -2031,9 +2168,8 @@ impl KitAdapter {
                     )
                 })
                 .map_err(LoopError::InvalidState)?;
-                let client = reqwest::Client::builder()
-                    .build()
-                    .map_err(|error| LoopError::InvalidState(error.to_string()))?;
+                let client =
+                    shared_anthropic_inference_client().map_err(LoopError::InvalidState)?;
                 let (http, policy) =
                     super::anthropic_transport::transport(client, RequestBudget::current());
                 let inner =
@@ -2822,6 +2958,26 @@ fn shared_speakeasy_federation_client() -> Result<reqwest::Client, String> {
     })
 }
 
+fn shared_openrouter_inference_client() -> Result<reqwest::Client, String> {
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .build()
+            .map_err(|error| error.to_string())
+    })
+}
+
+fn shared_anthropic_inference_client() -> Result<reqwest::Client, String> {
+    static CLIENT: crate::http_client::SharedHttpClient =
+        crate::http_client::SharedHttpClient::new();
+    CLIENT.get_or_try_init(|| {
+        reqwest::Client::builder()
+            .build()
+            .map_err(|error| error.to_string())
+    })
+}
+
 fn shared_openrouter_catalog_client() -> Result<reqwest::Client, String> {
     static CLIENT: crate::http_client::SharedHttpClient =
         crate::http_client::SharedHttpClient::new();
@@ -3190,13 +3346,31 @@ async fn fetch_context_window(
     client: &reqwest::Client,
     url: &str,
     model: &str,
+    memory_cache: &OpenRouterCatalogCache,
 ) -> Result<u64, String> {
+    if let Some((cached, live)) = memory_cache.get(url, false) {
+        if let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0) {
+            return Ok(window);
+        }
+        if live {
+            return Err(format!(
+                "OpenRouter model catalog omitted context length for {model:?}"
+            ));
+        }
+    }
     let cache_key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
     if let Some((cached, super::catalog_cache::CacheFreshness::Fresh)) =
         super::catalog_cache::load::<DiscoveredModels>(url, &cache_key)
-        && let Some(&window) = cached.context_windows.get(model).filter(|&&w| w > 0)
     {
-        return Ok(window);
+        let window = cached
+            .context_windows
+            .get(model)
+            .copied()
+            .filter(|&w| w > 0);
+        memory_cache.store(url, cached, false);
+        if let Some(window) = window {
+            return Ok(window);
+        }
     }
     let response = client
         .get(url)
@@ -3231,7 +3405,10 @@ async fn fetch_context_window(
             .flatten()
     });
     let discovered = parse_discovered_models_entries(entries);
-    super::catalog_cache::store(url, &cache_key, &discovered);
+    if !discovered.models.is_empty() {
+        super::catalog_cache::store(url, &cache_key, &discovered);
+        memory_cache.store(url, discovered, true);
+    }
     window.ok_or_else(|| format!("OpenRouter model catalog omitted context length for {model:?}"))
 }
 
@@ -3334,6 +3511,7 @@ pub async fn model_catalog(current: &ModelSelection) -> Vec<ModelGroup> {
                 None,
                 &Default::default(),
                 None,
+                None,
             )
             .await
         }
@@ -3405,6 +3583,7 @@ async fn model_catalog_with_openai(
     openrouter_api_key: Option<&OpenRouterApiKey>,
     inference: &super::inference::Instances,
     gemini_non_thinking: Option<&Arc<Mutex<GeminiThinkingCache>>>,
+    openrouter_cache: Option<&OpenRouterCatalogCache>,
 ) -> Vec<ModelGroup> {
     let resolved = available_catalog_credentials(
         storage,
@@ -3441,21 +3620,23 @@ async fn model_catalog_with_openai(
     let openrouter_url = openrouter_catalog_url();
     let public_url = OPENROUTER_MODELS_URL.to_string();
     let same_catalog = openrouter_url.as_deref() == Some(public_url.as_str());
+    let openrouter_cache = openrouter_cache.cloned();
     let other_catalogs = async move {
         if !openrouter_available && !speakeasy_available {
             (DiscoveredModels::default(), DiscoveredModels::default())
         } else if same_catalog {
-            let models = fetch_model_ids(&public_url)
+            let models = fetch_model_ids_cached(&public_url, openrouter_cache.as_ref())
                 .await
                 .unwrap_or_else(|_| fallback_catalog());
             (models.clone(), models)
         } else {
+            let openrouter_cache_a = openrouter_cache.clone();
             let openrouter_catalog = async {
                 if !openrouter_available {
                     return DiscoveredModels::default();
                 }
                 match openrouter_url {
-                    Some(url) => fetch_model_ids(&url)
+                    Some(url) => fetch_model_ids_cached(&url, openrouter_cache_a.as_ref())
                         .await
                         .unwrap_or_else(|_| fallback_catalog()),
                     None => fallback_catalog(),
@@ -3465,7 +3646,7 @@ async fn model_catalog_with_openai(
                 if !speakeasy_available {
                     return DiscoveredModels::default();
                 }
-                fetch_model_ids(&public_url)
+                fetch_model_ids_cached(&public_url, openrouter_cache.as_ref())
                     .await
                     .unwrap_or_else(|_| fallback_catalog())
             };
@@ -3965,25 +4146,43 @@ fn fallback_catalog() -> DiscoveredModels {
     }
 }
 
-async fn fetch_model_ids(url: &str) -> Result<DiscoveredModels, String> {
-    fetch_model_ids_with_provenance(url)
+async fn fetch_model_ids_cached(
+    url: &str,
+    memory_cache: Option<&OpenRouterCatalogCache>,
+) -> Result<DiscoveredModels, String> {
+    fetch_model_ids_with_provenance_cached(url, memory_cache)
         .await
         .map(|(models, _)| models)
 }
 
-async fn fetch_model_ids_with_provenance(url: &str) -> Result<(DiscoveredModels, bool), String> {
+async fn fetch_model_ids_with_provenance_cached(
+    url: &str,
+    memory_cache: Option<&OpenRouterCatalogCache>,
+) -> Result<(DiscoveredModels, bool), String> {
     // Unit tests must see one deterministic catalog, never the live public listing.
     if cfg!(test) {
         return Err("model catalog discovery is disabled in unit tests".into());
     }
+    if let Some(cache) = memory_cache
+        && let Some((cached, live)) = cache.get(url, false)
+    {
+        return Ok(((*cached).clone(), !live));
+    }
     let key = super::catalog_cache::cache_key(&[b"openrouter", url.as_bytes()]);
     if let Some((cached, freshness)) = super::catalog_cache::load::<DiscoveredModels>(url, &key) {
+        if let Some(cache) = memory_cache {
+            cache.store(url, cached.clone(), false);
+        }
         if freshness == super::catalog_cache::CacheFreshness::Stale {
             let url_owned = url.to_owned();
             let key_owned = key.clone();
+            let cache_owned = memory_cache.cloned();
             spawn_coalesced_catalog_refresh(key, async move {
                 if let Ok(models) = fetch_model_ids_live(&url_owned).await {
                     super::catalog_cache::store(&url_owned, &key_owned, &models);
+                    if let Some(cache) = cache_owned {
+                        cache.store(&url_owned, models, true);
+                    }
                 }
             });
         }
@@ -3991,6 +4190,9 @@ async fn fetch_model_ids_with_provenance(url: &str) -> Result<(DiscoveredModels,
     }
     let models = fetch_model_ids_live(url).await?;
     super::catalog_cache::store(url, &key, &models);
+    if let Some(cache) = memory_cache {
+        cache.store(url, models.clone(), true);
+    }
     Ok((models, false))
 }
 
@@ -5506,6 +5708,7 @@ mod tests {
             credential_storage: Default::default(),
             openrouter_api_key: None,
             openai_model_catalog: Default::default(),
+            openrouter_catalog: Default::default(),
             gemini_non_thinking: Default::default(),
             inference: Default::default(),
             config: SessionConfig::new("provider-identity-test"),
@@ -5817,6 +6020,7 @@ mod tests {
             None,
             &Default::default(),
             None,
+            None,
         )
         .await;
         let openai = catalog
@@ -5849,6 +6053,7 @@ mod tests {
             &storage,
             None,
             &Default::default(),
+            None,
             None,
         )
         .await;
@@ -6192,6 +6397,56 @@ mod tests {
                 .unwrap()
                 .contains(&key)
         );
+    }
+
+    #[test]
+    fn openrouter_catalog_cache_bounds_entries_preserves_live_and_survives_poison() {
+        let cache = super::OpenRouterCatalogCache::default();
+        let entry = |id: &str| super::DiscoveredModels {
+            models: vec![id.into()],
+            ..Default::default()
+        };
+
+        // Disk-backed (live = false) satisfies non-live lookups, not require_live.
+        cache.store("https://example.test/v1/models", entry("disk/model"), false);
+        assert!(cache.get("https://example.test/v1/models", true).is_none());
+        let (cached, live) = cache.get("https://example.test/v1/models", false).unwrap();
+        assert!(!live);
+        assert_eq!(cached.models, vec!["disk/model"]);
+
+        // Upgrading to live = true is visible to require_live and not downgraded by live = false.
+        cache.store("https://example.test/v1/models", entry("live/model"), true);
+        cache.store("https://example.test/v1/models", entry("stale/disk"), false);
+        let (cached, live) = cache.get("https://example.test/v1/models", true).unwrap();
+        assert!(live);
+        assert_eq!(cached.models, vec!["live/model"]);
+
+        // Evicts oldest entries once capacity is exceeded.
+        for index in 0..(super::MAX_OPENROUTER_MEMORY_CATALOGS + 2) {
+            cache.store(
+                &format!("https://example.test/cap-{index}/models"),
+                entry(&format!("m/{index}")),
+                true,
+            );
+        }
+        assert_eq!(
+            cache.entries.lock().unwrap().len(),
+            super::MAX_OPENROUTER_MEMORY_CATALOGS
+        );
+
+        // Poisoning degrades safely to cache misses and no-op stores.
+        let poisoned = cache.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.entries.lock().unwrap();
+            panic!("poison openrouter catalog cache");
+        })
+        .join();
+        assert!(
+            cache
+                .get("https://example.test/cap-9/models", false)
+                .is_none()
+        );
+        cache.store("https://example.test/after-poison", entry("m/after"), true);
     }
 }
 

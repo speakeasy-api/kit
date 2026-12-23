@@ -91,6 +91,26 @@ impl SubscriptionModelCatalogCache {
         Some(self.cached().ok()??.efforts.get(model)?.presets.clone())
     }
 
+    /// Returns a fresh, live-fetched (non-disk) catalog already cached for `binding`.
+    async fn cached_fresh_live(
+        &self,
+        binding: &auth::CredentialBinding,
+    ) -> Option<Arc<SubscriptionModelCatalog>> {
+        let now = super::catalog_cache::now_secs();
+        let entry = self.entry.lock().await;
+        let current = entry.as_ref()?;
+        if current.binding != *binding {
+            return None;
+        }
+        let (catalog, ts) = current.catalog.get()?;
+        if catalog.from_disk || catalog.visible_models.is_empty() {
+            return None;
+        }
+        (super::catalog_cache::classify_timestamp(*ts, now)
+            == Some(super::catalog_cache::CacheFreshness::Fresh))
+        .then(|| Arc::clone(catalog))
+    }
+
     /// Replace the cached snapshot only when the live binding still matches.
     async fn publish_if_same_binding(
         &self,
@@ -950,7 +970,27 @@ impl OpenAiSubscriptionAdapter {
         {
             return Err(protocol("invalid subscription title route"));
         }
-        let (catalog, binding) = self.native_catalog_live().await?;
+        let credentials = load_credentials(
+            self.config.credential_storage.clone(),
+            MODEL_CATALOG_AUTH_TIMEOUT,
+        )
+        .await?;
+        let credential_binding = credentials
+            .binding()
+            .map_err(|error| LoopError::Provider(error.to_string()))?;
+        let actual_binding = binding_string(&credential_binding);
+        if foreground.is_some_and(|expected| expected != actual_binding) {
+            return Err(protocol("unconfirmed subscription title catalog"));
+        }
+        let (catalog, binding) = if let Some(cached) = self
+            .model_catalog
+            .cached_fresh_live(&credential_binding)
+            .await
+        {
+            (cached, actual_binding)
+        } else {
+            self.native_catalog_live().await?
+        };
         if foreground.is_some_and(|expected| expected != binding)
             || catalog.visible_models.is_empty()
         {
