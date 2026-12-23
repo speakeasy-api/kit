@@ -166,7 +166,7 @@ type Catalog = LocalCatalog;
 
 #[derive(Debug)]
 pub(super) enum SubmitError<E> {
-    Catalog(serde_json::Error),
+    Catalog(String),
     Submit(E),
 }
 
@@ -196,23 +196,26 @@ pub(super) struct SkillCatalogMonitor {
 fn cached_local_catalog(
     skills: &[Skill],
     snapshot: Option<&crate::runtime::catalog::Snapshot>,
-) -> serde_json::Result<std::sync::Arc<Catalog>> {
+) -> Result<std::sync::Arc<Catalog>, String> {
     if let Some(snapshot) = snapshot {
-        if let Some(existing) = snapshot.fingerprints.get() {
-            return Ok(std::sync::Arc::clone(existing));
-        }
-        let computed = std::sync::Arc::new(catalog(skills)?);
-        return Ok(std::sync::Arc::clone(
-            snapshot.fingerprints.get_or_init(|| computed),
-        ));
+        return snapshot
+            .fingerprints
+            .get_or_init(|| {
+                catalog(skills)
+                    .map(std::sync::Arc::new)
+                    .map_err(|error| error.to_string())
+            })
+            .clone();
     }
-    Ok(std::sync::Arc::new(catalog(skills)?))
+    catalog(skills)
+        .map(std::sync::Arc::new)
+        .map_err(|error| error.to_string())
 }
 
 impl SkillCatalogMonitor {
     #[cfg(test)]
-    pub(super) fn new(skills: &[Skill]) -> serde_json::Result<Self> {
-        let baseline = std::sync::Arc::new(catalog(skills)?);
+    pub(super) fn new(skills: &[Skill]) -> Result<Self, String> {
+        let baseline = std::sync::Arc::new(catalog(skills).map_err(|error| error.to_string())?);
         Ok(Self {
             bootstrap: std::sync::Arc::clone(&baseline),
             baseline,
@@ -225,7 +228,7 @@ impl SkillCatalogMonitor {
     pub(super) fn new_from_snapshot(
         skills: &std::sync::Arc<[Skill]>,
         snapshot: Option<&crate::runtime::catalog::Snapshot>,
-    ) -> serde_json::Result<Self> {
+    ) -> Result<Self, String> {
         let baseline = cached_local_catalog(skills, snapshot)?;
         Ok(Self {
             bootstrap: std::sync::Arc::clone(&baseline),
@@ -653,6 +656,18 @@ mod tests {
         );
         edited.description = "Updated description".into();
         assert_ne!(commands(&[original]), commands(&[edited]));
+    }
+
+    #[tokio::test]
+    async fn empty_settled_mcp_skill_server_keeps_empty_inventory_fast_path() {
+        use crate::tools::mcp::refresh_tests::{Peer, runtime};
+
+        let peer = Peer::with_protocol(Vec::new(), true).await;
+        let directory = tempfile::tempdir().unwrap();
+        let mcp = runtime(&directory.path().join("mcp.json"), &[("server", &peer)]).await;
+        let _ = mcp.discover_skills(None).await.unwrap();
+        assert!(mcp.skill_inventory().is_empty());
+        assert!(mcp.skill_inventory_is_empty());
     }
 
     #[tokio::test]

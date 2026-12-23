@@ -1,6 +1,6 @@
 //! One refresh worker per effective ACP runtime. Readers never acquire the scan
 //! gate: slow plugin resolution and directory traversal run off the actor path.
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
 use agentkit_tool_skills::Skill;
@@ -8,26 +8,33 @@ use futures_util::future::select;
 use tokio::sync::{Notify, watch};
 
 use super::{CurrentSkills, Runtime};
-pub(crate) mod events;
+mod events;
 #[cfg(test)]
 mod events_tests;
 use events::{Changes, Sources};
 
 pub(crate) type Inventory = Option<Arc<Snapshot>>;
+pub(crate) type SkillFingerprints = std::collections::BTreeMap<String, blake3::Hash>;
 
 pub(super) struct Catalog {
     published: watch::Sender<Inventory>,
     worker: OnceLock<tokio::task::AbortHandle>,
     wake: Arc<Notify>,
+    /// Leaf mutex coordinating idle->active watch generation bumps without
+    /// racing `published.receiver_count()`. Never held across `.await` or I/O.
+    generation: Mutex<u64>,
+    required_generation: watch::Sender<u64>,
+    completed_generation: watch::Sender<(u64, Result<(), String>)>,
+    /// Preserves the 60-second mutable Git plugin refresh deadline across idle
+    /// watch restarts. Leaf mutex never held across `.await` or I/O.
+    last_remote_refresh: Mutex<Option<tokio::time::Instant>>,
 }
-
-pub(crate) type SkillFingerprints = std::collections::BTreeMap<String, blake3::Hash>;
 
 #[derive(Default)]
 pub(crate) struct Snapshot {
     pub(super) local_len: usize,
     pub(super) spec: OnceLock<Option<Arc<agentkit_tools_core::ToolSpec>>>,
-    pub(crate) fingerprints: OnceLock<Arc<SkillFingerprints>>,
+    pub(crate) fingerprints: OnceLock<Result<Arc<SkillFingerprints>, String>>,
     pub(crate) commands: OnceLock<Arc<[(String, String)]>>,
     pub(super) skills: Arc<[Skill]>,
     pub(super) resolved: Option<Arc<crate::plugins::ResolvedPlugins>>,
@@ -87,6 +94,10 @@ impl Default for Catalog {
             published: watch::Sender::new(None),
             worker: OnceLock::new(),
             wake: Arc::new(Notify::new()),
+            generation: Mutex::new(0),
+            required_generation: watch::Sender::new(0),
+            completed_generation: watch::Sender::new((0, Ok(()))),
+            last_remote_refresh: Mutex::new(None),
         }
     }
 }
@@ -126,15 +137,53 @@ impl Catalog {
     }
 
     pub(super) fn reader(&self) -> watch::Receiver<Inventory> {
-        self.published.subscribe()
+        self.subscribe_with_generation().0
+    }
+
+    fn subscribe_with_generation(&self) -> (watch::Receiver<Inventory>, u64, bool) {
+        let Ok(mut generation) = self.generation.lock() else {
+            return (self.published.subscribe(), 0, true);
+        };
+        let was_idle = self.published.receiver_count() == 0;
+        let receiver = self.published.subscribe();
+        if was_idle || *generation == 0 {
+            *generation = generation.saturating_add(1);
+            self.required_generation.send_replace(*generation);
+        }
+        (receiver, *generation, was_idle)
+    }
+
+    fn remote_refresh_due(&self) -> bool {
+        let Ok(guard) = self.last_remote_refresh.lock() else {
+            return true;
+        };
+        guard.is_none_or(|last| last.elapsed() >= Duration::from_secs(60))
+    }
+
+    fn record_remote_refresh(&self) {
+        if let Ok(mut guard) = self.last_remote_refresh.lock() {
+            *guard = Some(tokio::time::Instant::now());
+        }
     }
 }
 
 impl Runtime {
+    fn ensure_catalog_worker(self: &Arc<Self>, interval: Duration) {
+        self.catalog.worker.get_or_init(|| {
+            tokio::spawn(refresh_loop(
+                Arc::downgrade(self),
+                Arc::clone(&self.catalog.wake),
+                interval,
+            ))
+            .abort_handle()
+        });
+        self.catalog.wake.notify_one();
+    }
+
     pub(crate) async fn subscribe_catalog(self: &Arc<Self>) -> watch::Receiver<Inventory> {
-        let receiver = self.catalog.reader();
         let interval = self.skill_poll_interval();
         if interval.is_zero() {
+            let receiver = self.catalog.published.subscribe();
             if receiver.borrow().is_none()
                 && let Err(error) = self.polled_skills().await
             {
@@ -149,61 +198,44 @@ impl Runtime {
             }
             return receiver;
         }
-        self.catalog.worker.get_or_init(|| {
-            tokio::spawn(refresh_loop(
-                Arc::downgrade(self),
-                Arc::clone(&self.catalog.wake),
-                interval,
-            ))
-            .abort_handle()
-        });
-        self.catalog.wake.notify_one();
+        let receiver = self.catalog.reader();
+        self.ensure_catalog_worker(interval);
         receiver
     }
 
     pub(crate) async fn session_skills(
         self: &Arc<Self>,
     ) -> Result<(CurrentSkills, Option<watch::Receiver<Inventory>>), String> {
-        if self.skill_poll_interval().is_zero() {
-            let existing = self.catalog.published.borrow().clone();
-            if let Some(published) = existing {
-                let lease = match &self.plugin_runtime {
-                    Some(plugins) => Some(plugins.generation_lease().await),
-                    None => None,
-                };
-                let snapshot = published.reconcile(self.plugin_runtime.as_ref());
-                return Ok((
-                    CurrentSkills {
-                        skills: Arc::clone(&snapshot.skills),
-                        local_len: snapshot.local_len,
-                        resolved: snapshot.resolved.clone(),
-                        snapshot: Some(snapshot),
-                        _generation: lease,
-                        _plugin_runtime: self.plugin_runtime.clone(),
-                    },
-                    None,
-                ));
-            }
+        let interval = self.skill_poll_interval();
+        if interval.is_zero() {
+            // Polling disabled: start or resume refreshes the one-shot command menu.
             return Ok((self.current_skills().await?, None));
         }
-        let needs_initial_mcp =
-            self.plugin_runtime.is_some() && self.catalog.published.borrow().is_none();
-        if needs_initial_mcp {
+        let (receiver, required_gen, was_idle) = self.catalog.subscribe_with_generation();
+        if self.plugin_runtime.is_some() && was_idle && self.catalog.remote_refresh_due() {
             self.mcp.refresh().await?;
+            self.catalog.record_remote_refresh();
         }
-        let mut receiver = self.subscribe_catalog().await;
-        let existing = receiver.borrow().clone();
-        let published = if let Some(existing) = existing {
-            existing
-        } else {
-            let guard = receiver
-                .wait_for(Option::is_some)
+        let mut completed = self.catalog.completed_generation.subscribe();
+        self.ensure_catalog_worker(interval);
+
+        let needs_wait = completed.borrow().0 < required_gen;
+        if needs_wait {
+            let outcome = completed
+                .wait_for(|(done_gen, _)| *done_gen >= required_gen)
                 .await
-                .map_err(|_| "skill catalog worker stopped".to_string())?;
-            guard
-                .clone()
-                .ok_or_else(|| "skill catalog unavailable".to_string())?
-        };
+                .map_err(|_| "skill catalog worker stopped".to_string())?
+                .1
+                .clone();
+            outcome?;
+        } else {
+            let outcome = completed.borrow().1.clone();
+            outcome?;
+        }
+        let published = receiver
+            .borrow()
+            .clone()
+            .ok_or_else(|| "skill catalog unavailable".to_string())?;
         let lease = match &self.plugin_runtime {
             Some(plugins) => Some(plugins.generation_lease().await),
             None => None,
@@ -269,26 +301,43 @@ async fn refresh_loop(runtime: Weak<Runtime>, wake: Arc<Notify>, interval: Durat
 async fn local_loop(active: &Runtime, interval: Duration) {
     let mut previous = None;
     let mut changes = Changes::default();
+    let mut required = active.catalog.required_generation.subscribe();
+    let mut completed_gen = 0u64;
     let mut dirty = true;
     loop {
+        let target_gen = *required.borrow_and_update();
+        if target_gen > completed_gen {
+            dirty = true;
+        }
         changes
             .arm(Sources {
                 trees: super::default_skill_roots(&active.root),
                 files: Vec::new(),
             })
             .await;
-        let err = active.scan_local_catalog(dirty).await.err();
-        if err.is_some() && active.catalog.published.borrow().is_none() {
-            active.catalog.published.send_if_modified(|slot| {
-                if slot.is_some() {
-                    return false;
-                }
-                *slot = Some(Arc::default());
-                true
-            });
+        let result = active.scan_local_catalog(dirty).await;
+        let err = result.as_ref().err().cloned();
+        if target_gen > completed_gen {
+            completed_gen = target_gen;
+            let outcome = match &result {
+                Ok(_) => Ok(()),
+                Err(error) => Err(error.clone()),
+            };
+            let _ = active
+                .catalog
+                .completed_generation
+                .send_replace((target_gen, outcome));
         }
         report(&mut previous, err);
-        dirty = changes.wait(interval).await;
+        dirty = match select(
+            std::pin::pin!(changes.wait(interval)),
+            std::pin::pin!(required.changed()),
+        )
+        .await
+        {
+            futures_util::future::Either::Left((dirty, _)) => dirty,
+            futures_util::future::Either::Right(_) => true,
+        };
     }
 }
 
@@ -301,7 +350,6 @@ async fn plugin_loop(active: &Runtime, interval: Duration) {
     if files.is_empty() {
         return;
     }
-    let mut remote = tokio::time::Instant::now();
     let mut previous = None;
     let mut changes = Changes::default();
     loop {
@@ -314,9 +362,10 @@ async fn plugin_loop(active: &Runtime, interval: Duration) {
                 files: files.clone(),
             })
             .await;
-        let result = if remote.elapsed() >= Duration::from_secs(60) {
-            remote = tokio::time::Instant::now();
-            active.mcp.refresh().await
+        let result = if active.catalog.remote_refresh_due() {
+            let refreshed = active.mcp.refresh().await;
+            active.catalog.record_remote_refresh();
+            refreshed
         } else {
             active.mcp.refresh_for_skill_poll().await
         };
@@ -406,6 +455,61 @@ mod tests {
         ));
         assert!(first_rx.same_channel(&second_sub.unwrap()));
         drop(gate);
+    }
+
+    #[tokio::test]
+    async fn zero_interval_session_skills_refreshes_on_each_session_start() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::with_skill_poll_interval(
+            Runtime::new(root.path(), "test-model").unwrap(),
+            Duration::ZERO,
+        )
+        .unwrap();
+        let (initial, initial_sub) = runtime.session_skills().await.unwrap();
+        assert!(initial_sub.is_none());
+        assert!(!initial.skills.iter().any(|s| s.name == "added"));
+
+        let skill_dir = root.path().join(".agents/skills/added");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: added\ndescription: Added skill\n---\nbody\n",
+        )
+        .unwrap();
+
+        let (refreshed, refreshed_sub) = runtime.session_skills().await.unwrap();
+        assert!(refreshed_sub.is_none());
+        assert!(refreshed.skills.iter().any(|s| s.name == "added"));
+    }
+
+    #[tokio::test]
+    async fn session_skills_revalidates_retained_catalog_after_watcher_stops() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = Runtime::new(root.path(), "test-model").unwrap();
+        let (first, first_sub) = runtime.session_skills().await.unwrap();
+        assert!(!first.skills.iter().any(|s| s.name == "added-while-idle"));
+        drop(first);
+        drop(first_sub);
+
+        // Wait for refresh_loop to drop its strong Runtime reference and go idle.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&runtime) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let skill_dir = root.path().join(".agents/skills/added-while-idle");
+        std::fs::create_dir_all(&skill_dir).unwrap();
+        std::fs::write(
+            skill_dir.join("SKILL.md"),
+            "---\nname: added-while-idle\ndescription: Added while idle\n---\nbody\n",
+        )
+        .unwrap();
+
+        let (second, _second_sub) = runtime.session_skills().await.unwrap();
+        assert!(second.skills.iter().any(|s| s.name == "added-while-idle"));
     }
 
     #[tokio::test]

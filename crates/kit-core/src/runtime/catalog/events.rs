@@ -14,9 +14,9 @@ use tokio::sync::{Notify, watch};
 mod plan;
 
 #[derive(Clone, Default, PartialEq, Eq)]
-pub(crate) struct Sources {
-    pub(crate) trees: Vec<PathBuf>,
-    pub(crate) files: Vec<PathBuf>,
+pub(super) struct Sources {
+    pub(super) trees: Vec<PathBuf>,
+    pub(super) files: Vec<PathBuf>,
 }
 
 impl Sources {
@@ -165,23 +165,16 @@ fn registrations(plan: &plan::Plan) -> std::io::Result<BTreeMap<PathBuf, Registr
 }
 
 #[derive(Default)]
-pub(crate) struct Changes {
+pub(super) struct Changes {
     backend: Option<Backend>,
     signal: Arc<Signal>,
     degraded: bool,
 }
 
 impl Changes {
-    pub(crate) fn needs_rearm(&self) -> bool {
-        self.backend.is_none()
-            || self.degraded
-            || self.signal.failed.load(Ordering::Acquire)
-            || self.signal.rebuild.load(Ordering::Acquire)
-    }
-
     // Update only changed registrations before scanning. A concurrent event
     // leaves one permit for another pass. Recursive registration may block.
-    pub(crate) async fn arm(&mut self, sources: Sources) {
+    pub(super) async fn arm(&mut self, sources: Sources) {
         let signal = self.signal.clone();
         let previous = self.backend.take();
         let result = tokio::task::spawn_blocking(move || {
@@ -213,21 +206,9 @@ impl Changes {
         self.degraded = !complete;
     }
 
-    pub(crate) async fn wait(&mut self, interval: Duration) -> bool {
-        self.wait_bounded(interval, interval.min(Duration::from_secs(5)))
-            .await
-    }
-
-    pub(crate) async fn wait_bounded(
-        &mut self,
-        interval: Duration,
-        degraded_retry: Duration,
-    ) -> bool {
-        let delay = if self.degraded {
-            degraded_retry
-        } else {
-            interval
-        };
+    pub(super) async fn wait(&mut self, interval: Duration) -> bool {
+        let retry = interval.min(Duration::from_secs(5));
+        let delay = if self.degraded { retry } else { interval };
         if tokio::time::timeout(delay, self.signal.dirty.notified())
             .await
             .is_err()
@@ -240,7 +221,7 @@ impl Changes {
                 tracing::warn!("catalog watcher failed; retrying after backoff");
             }
             self.degraded = true;
-            tokio::time::sleep(degraded_retry).await;
+            tokio::time::sleep(retry).await;
         } else {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
