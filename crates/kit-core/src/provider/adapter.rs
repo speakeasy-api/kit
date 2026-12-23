@@ -2741,14 +2741,17 @@ fn normalize_anthropic_event(event: &mut ModelTurnEvent, context_window: Option<
         // Preserve the partial answer and native stop metadata. Persistent mode
         // continues MaxTokens turns after the automatic compaction check.
         result.finish_reason = FinishReason::MaxTokens;
-        if let Some(window) = context_window {
-            // The provider explicitly reported a full window. Token counters
-            // may omit usage, so mark occupancy separately from billed tokens.
-            result.usage.get_or_insert_default();
-            stamp_model_event_usage(event, |usage| {
+        // A provider stop is authoritative even without discovery or token
+        // counters. Keep the signal separate from measured usage.
+        result.usage.get_or_insert_default();
+        stamp_model_event_usage(event, |usage| {
+            usage
+                .metadata
+                .insert(crate::compaction::CONTEXT_FULL.into(), true.into());
+            if let Some(window) = context_window {
                 usage.metadata.insert("context_used".into(), window.into());
-            });
-        }
+            }
+        });
     }
     if let Some(window) = context_window {
         stamp_context_window_event(event, window, "anthropic.context_length");
@@ -5093,11 +5096,12 @@ mod tests {
     #[tokio::test]
     async fn anthropic_uses_native_messages_api_and_context_metadata() {
         for stop in ["end_turn", "model_context_window_exceeded", "pause_turn"] {
-            anthropic_messages_response(stop).await;
+            anthropic_messages_response(stop, Some(1_000_000)).await;
         }
+        anthropic_messages_response("model_context_window_exceeded", None).await;
     }
 
-    async fn anthropic_messages_response(stop: &'static str) {
+    async fn anthropic_messages_response(stop: &'static str, window: Option<u64>) {
         use agentkit_loop::ModelTurn;
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -5113,7 +5117,7 @@ mod tests {
             assert!(discovery_request.starts_with("get /v1/models/custom-alias "));
             assert!(discovery_request.contains("x-api-key: test-api-key"));
             assert!(discovery_request.contains("anthropic-version: 2023-06-01"));
-            let catalog = json!({"id":"canonical-snapshot", "max_input_tokens":1000000, "max_tokens":128000,
+            let catalog = json!({"id":"canonical-snapshot", "max_input_tokens":window, "max_tokens":128000,
                 "capabilities":{"thinking":{"supported":true,"types":{"adaptive":{"supported":true}}},
                 "effort":{"supported":true,"high":{"supported":true}}}}).to_string();
             write!(
@@ -5241,18 +5245,36 @@ mod tests {
         for event in &events {
             if let ModelTurnEvent::Usage(usage) = event {
                 assert_eq!(usage.tokens.as_ref().unwrap(), tokens);
-                assert_eq!(usage.metadata["context_window"], json!(1_000_000));
+                assert_eq!(
+                    usage
+                        .metadata
+                        .get("context_window")
+                        .and_then(serde_json::Value::as_u64),
+                    window
+                );
             }
         }
         assert_eq!(
-            result.usage.as_ref().unwrap().metadata["context_window"],
-            json!(1_000_000)
+            result
+                .usage
+                .as_ref()
+                .unwrap()
+                .metadata
+                .get("context_window")
+                .and_then(serde_json::Value::as_u64),
+            window
         );
         assert_eq!(result.metadata["anthropic.stop_reason"], stop);
         let metadata = &result.usage.as_ref().unwrap().metadata;
         if stop == "model_context_window_exceeded" {
             assert_eq!(result.finish_reason, FinishReason::MaxTokens);
-            assert_eq!(metadata["context_used"], 1_000_000);
+            assert_eq!(
+                metadata
+                    .get("context_used")
+                    .and_then(serde_json::Value::as_u64),
+                window
+            );
+            assert_eq!(metadata[crate::compaction::CONTEXT_FULL], true);
             // Even a partial usage report below the normal threshold must
             // compact before the persistent worker continues the answer.
             use agentkit_compaction::Compactor;
