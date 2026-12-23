@@ -173,6 +173,8 @@ workspace = true
 # Optimize Kit for size to reduce release code generation and archive size.
 [profile.release]
 opt-level = "s"
+lto = "thin"
+strip = "symbols"
 
 # Keep third-party dependencies tuned for throughput.
 [profile.release.package."*"]
