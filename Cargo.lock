@@ -2836,7 +2836,7 @@ dependencies = [
 
 [[package]]
 name = "kit"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "agentkit-acp",
  "agentkit-acp-http",
@@ -2868,7 +2868,7 @@ dependencies = [
 
 [[package]]
 name = "kit-core"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "a2a-protocol-client",
  "a2a-protocol-server",
@@ -2944,7 +2944,7 @@ dependencies = [
 
 [[package]]
 name = "kit-fs"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "getrandom 0.4.3",
  "libc",
@@ -2957,7 +2957,7 @@ dependencies = [
 
 [[package]]
 name = "kit-plugins"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "agentkit-plugins",
  "agentkit-tool-skills",
@@ -2981,7 +2981,7 @@ dependencies = [
 
 [[package]]
 name = "kit-tui"
-version = "0.3.10"
+version = "0.4.0"
 dependencies = [
  "agentkit-acp-sdk",
  "agentkit-core",
