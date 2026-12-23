@@ -186,6 +186,49 @@ async fn title_catalog_reuses_fresh_live_cache_and_refreshes_disk_cache() {
 }
 
 #[tokio::test]
+async fn title_cache_confirms_omissions_live_and_published_reads_are_binding_scoped() {
+    let (adapter, listener, _directory) = adapter().await;
+    let record = auth::test_support::token_record("loopback-only", "account", "generation");
+    let credential_binding = record.binding().unwrap();
+    let binding = binding_string(&credential_binding);
+
+    // Seed cache with a live catalog that omits gpt-5.4-mini.
+    let (catalog, ()) = tokio::join!(adapter.model_catalog(), async {
+        respond(request(&listener).await, "200 OK", CATALOG).await;
+    });
+    assert!(catalog.is_ok());
+
+    // Published snapshot reads succeed even while the async entry mutex is held,
+    // and `cached_for_binding` only exposes catalogs for the matching binding.
+    let _held = adapter.model_catalog.entry.lock().await;
+    assert!(adapter.model_catalog.cached().unwrap().is_some());
+    assert!(adapter.model_catalog.cached_for_binding(&binding).is_some());
+    assert!(
+        adapter
+            .model_catalog
+            .cached_for_binding("other-account:other-generation")
+            .is_none()
+    );
+    drop(_held);
+
+    // Cached omission must confirm live and pick up newly advertised title model.
+    let mut title_adapter = OpenAiSubscriptionAdapter::new_with_reasoning_effort_and_catalog(
+        SubscriptionConfig::new("gpt-5.4-mini".into())
+            .unwrap()
+            .with_credential_storage(adapter.config.credential_storage.clone()),
+        Some(ReasoningEffort::Low),
+        adapter.model_catalog.clone(),
+    )
+    .unwrap();
+    title_adapter.catalog_client.endpoint = adapter.catalog_client.endpoint.clone();
+    let with_title = r#"{"models":[{"slug":"gpt-5.4","context_window":272000,"visibility":"list"},{"slug":"gpt-5.4-mini","visibility":"list","supported_reasoning_levels":[{"effort":"low"}]}]}"#;
+    let (result, ()) = tokio::join!(title_adapter.title_binding(Some(&binding)), async {
+        respond(request(&listener).await, "200 OK", with_title).await;
+    });
+    assert_eq!(result.unwrap(), Some(binding));
+}
+
+#[tokio::test]
 async fn effort_validation_on_cold_start_and_resume() {
     use crate::provider::{ModelSelection, ProviderKind, SelectableAdapter, inference};
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

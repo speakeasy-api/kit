@@ -65,31 +65,27 @@ impl ApiRoute {
             // Advisory only: the project may still refuse the model. A refusal
             // ends the request; it never authorizes a different project.
             Self::Speakeasy(_) => {
-                let models = if let Some((cached, _)) =
-                    openrouter_catalog.get(OPENROUTER_MODELS_URL, true)
+                if let Some(cached) = openrouter_catalog.get(OPENROUTER_MODELS_URL)
+                    && let Some(selection) = title_model(Speakeasy, &cached.models)
                 {
-                    cached.models.clone()
-                } else {
-                    let live = fetch_model_ids_live(OPENROUTER_MODELS_URL).await?;
-                    if !live.models.is_empty() {
-                        openrouter_catalog.store(OPENROUTER_MODELS_URL, live.clone(), true);
-                    }
-                    live.models
-                };
-                (Speakeasy, models)
+                    return Ok(Some(selection));
+                }
+                let generation = openrouter_catalog.begin_live_fetch();
+                let live = fetch_model_ids_live(OPENROUTER_MODELS_URL).await?;
+                openrouter_catalog.store_live(OPENROUTER_MODELS_URL, live.clone(), generation);
+                (Speakeasy, live.models)
             }
             Self::OpenRouter(config) => {
                 let url = models_url(&config.base_url).ok_or("no catalog for endpoint")?;
-                let models = if let Some((cached, _)) = openrouter_catalog.get(&url, true) {
-                    cached.models.clone()
-                } else {
-                    let live = fetch_model_ids_live(&url).await?;
-                    if !live.models.is_empty() {
-                        openrouter_catalog.store(&url, live.clone(), true);
-                    }
-                    live.models
-                };
-                (OpenRouter, models)
+                if let Some(cached) = openrouter_catalog.get(&url)
+                    && let Some(selection) = title_model(OpenRouter, &cached.models)
+                {
+                    return Ok(Some(selection));
+                }
+                let generation = openrouter_catalog.begin_live_fetch();
+                let live = fetch_model_ids_live(&url).await?;
+                openrouter_catalog.store_live(&url, live.clone(), generation);
+                (OpenRouter, live.models)
             }
         };
         // A completely empty catalog cannot confirm absence for an active
@@ -189,17 +185,22 @@ impl SelectableAdapter {
         let owner = Arc::downgrade(self);
         async move {
             let input = inputs.recv().await.ok()?;
-            let active = owner.upgrade()?;
-            let observer = active.session_observer();
+            // Drop the strong adapter reference (and its SessionObserver/writer)
+            // before eligibility I/O and title network work.
+            let (observer, snapshot, revision) = {
+                let active = owner.upgrade()?;
+                let observer = active.session_observer();
+                let (snapshot, revision) = active.compaction_snapshot().ok()?;
+                (observer, snapshot, revision)
+            };
+            if input.revision != revision {
+                return None;
+            }
             let eligible = tokio::task::spawn_blocking(move || {
                 observer.is_some_and(|observer| observer.can_save_generated_title())
             })
             .await;
             if !matches!(eligible, Ok(true)) {
-                return None;
-            }
-            let (snapshot, revision) = active.compaction_snapshot().ok()?;
-            if input.revision != revision {
                 return None;
             }
             let provider = snapshot.selection().ok()?.provider;
@@ -449,21 +450,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn openrouter_catalog_cache_deduplicates_context_window_and_title_discovery() {
+    async fn openrouter_catalog_cache_deduplicates_positive_hits_and_confirms_omissions_live() {
         use axum::{Router, routing::get};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let requests = Arc::new(AtomicUsize::new(0));
+        let body = Arc::new(Mutex::new(
+            r#"{"data":[{"id":"openai/gpt-5.4-nano","context_length":128000}]}"#.to_owned(),
+        ));
         let counter = Arc::clone(&requests);
+        let current_body = Arc::clone(&body);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let app = Router::new().route(
             "/v1/models",
             get(move || {
                 let counter = Arc::clone(&counter);
+                let current_body = Arc::clone(&current_body);
                 async move {
                     counter.fetch_add(1, Ordering::SeqCst);
-                    r#"{"data":[{"id":"openai/gpt-5.4-nano","context_length":128000}]}"#
+                    current_body.lock().unwrap().clone()
                 }
             }),
         );
@@ -473,7 +479,7 @@ mod tests {
         let cache = OpenRouterCatalogCache::default();
         let client = reqwest::Client::new();
 
-        // First context-window lookup populates live cache; subsequent title discovery and
+        // First context-window lookup populates live cache; positive title discovery and
         // second-session context lookup both reuse memory without extra GET /v1/models calls.
         let window = fetch_context_window(&client, &models, "openai/gpt-5.4-nano", &cache)
             .await
@@ -492,26 +498,33 @@ mod tests {
         assert_eq!(second_window, 128_000);
         assert_eq!(requests.load(Ordering::SeqCst), 1);
 
-        // Disk-backed (live = false) cache entry must not satisfy title discovery until
-        // refreshed live, after which subsequent title discovery reuses memory.
-        let disk_cache = OpenRouterCatalogCache::default();
-        disk_cache.store(
+        // A cached omission (missing model or missing title model) must confirm live so
+        // newly advertised models are discovered instead of wrongly rejected or bypassed.
+        let omission_cache = OpenRouterCatalogCache::default();
+        let generation = omission_cache.begin_live_fetch();
+        omission_cache.store_live(
             &models,
             DiscoveredModels {
-                models: vec!["openai/gpt-5.4-nano".into()],
+                models: vec!["existing/model".into()],
                 ..Default::default()
             },
-            false,
+            generation,
         );
+        *body.lock().unwrap() =
+            r#"{"data":[{"id":"existing/model","context_length":64000},{"id":"new/model","context_length":256000},{"id":"openai/gpt-5.4-nano","context_length":128000}]}"#
+                .to_owned();
         assert_eq!(
-            route.discover_title(&disk_cache).await,
-            Ok(Some(ModelSelection::new(OpenRouter, "openai/gpt-5.4-nano")))
+            fetch_context_window(&client, &models, "new/model", &omission_cache)
+                .await
+                .unwrap(),
+            256_000
         );
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         assert_eq!(
-            route.discover_title(&disk_cache).await,
+            route.discover_title(&omission_cache).await,
             Ok(Some(ModelSelection::new(OpenRouter, "openai/gpt-5.4-nano")))
         );
+        // The live refresh populated the new model + title model, so discover_title hits cache.
         assert_eq!(requests.load(Ordering::SeqCst), 2);
         server.abort();
     }

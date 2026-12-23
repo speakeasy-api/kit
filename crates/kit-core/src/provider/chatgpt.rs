@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, HashSet},
     future::Future,
     io::Cursor,
-    sync::{Arc, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
     time::Duration,
 };
 
@@ -64,9 +64,17 @@ const MODEL_CATALOG_MAX_RETRY_DELAY: Duration = Duration::from_secs(60);
 const LEGACY_CONTINUATION_METADATA: &str = "openai.subscription.v1";
 const CONTINUATION_METADATA: &str = "openai.responses.continuation.v1";
 
+struct PublishedSubscriptionCatalog {
+    binding: auth::CredentialBinding,
+    catalog: Arc<SubscriptionModelCatalog>,
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct SubscriptionModelCatalogCache {
     entry: Arc<tokio::sync::Mutex<Option<SubscriptionModelCatalogCacheEntry>>>,
+    /// Leaf sync snapshot mirror for nonblocking sync readers and
+    /// binding-scoped checks; never held across `.await` or I/O.
+    published: Arc<Mutex<Option<PublishedSubscriptionCatalog>>>,
 }
 
 struct SubscriptionModelCatalogCacheEntry {
@@ -76,14 +84,31 @@ struct SubscriptionModelCatalogCacheEntry {
 }
 
 impl SubscriptionModelCatalogCache {
+    fn set_published(&self, snapshot: Option<PublishedSubscriptionCatalog>) {
+        let previous = {
+            let Ok(mut guard) = self.published.lock() else {
+                return;
+            };
+            std::mem::replace(&mut *guard, snapshot)
+        };
+        drop(previous);
+    }
+
     pub(super) fn cached(&self) -> Result<Option<Arc<SubscriptionModelCatalog>>, String> {
-        let entry = self
-            .entry
-            .try_lock()
-            .map_err(|_| "model catalog is changing; retry")?;
-        Ok(entry
-            .as_ref()
-            .and_then(|entry| entry.catalog.get().map(|(cat, _)| Arc::clone(cat))))
+        let guard = self
+            .published
+            .lock()
+            .map_err(|_| "model catalog cache is poisoned".to_string())?;
+        Ok(guard.as_ref().map(|entry| Arc::clone(&entry.catalog)))
+    }
+
+    pub(super) fn cached_for_binding(
+        &self,
+        binding: &str,
+    ) -> Option<Arc<SubscriptionModelCatalog>> {
+        let guard = self.published.lock().ok()?;
+        let entry = guard.as_ref()?;
+        (binding_string(&entry.binding) == binding).then(|| Arc::clone(&entry.catalog))
     }
 
     /// Nonblocking picker snapshot. Requests recheck the authenticated binding.
@@ -118,22 +143,38 @@ impl SubscriptionModelCatalogCache {
         catalog: Arc<SubscriptionModelCatalog>,
         cached_at_secs: u64,
     ) {
+        let mut updated = None;
         let retired = {
             let mut entry = self.entry.lock().await;
-            if entry
-                .as_ref()
-                .is_some_and(|current| current.binding == *binding)
+            if let Some(current) = entry.as_ref()
+                && current.binding == *binding
             {
-                let cell = Arc::new(tokio::sync::OnceCell::from((catalog, cached_at_secs)));
-                entry.replace(SubscriptionModelCatalogCacheEntry {
-                    binding: binding.clone(),
-                    catalog: cell,
-                    refreshing: false,
-                })
+                let replacing_usable_with_empty = catalog.visible_models.is_empty()
+                    && current
+                        .catalog
+                        .get()
+                        .is_some_and(|(existing, _)| !existing.visible_models.is_empty());
+                if replacing_usable_with_empty {
+                    None
+                } else {
+                    updated = Some(PublishedSubscriptionCatalog {
+                        binding: binding.clone(),
+                        catalog: Arc::clone(&catalog),
+                    });
+                    let cell = Arc::new(tokio::sync::OnceCell::from((catalog, cached_at_secs)));
+                    entry.replace(SubscriptionModelCatalogCacheEntry {
+                        binding: binding.clone(),
+                        catalog: cell,
+                        refreshing: false,
+                    })
+                }
             } else {
                 None
             }
         };
+        if let Some(snapshot) = updated {
+            self.set_published(Some(snapshot));
+        }
         drop(retired);
     }
 
@@ -177,8 +218,11 @@ impl SubscriptionModelCatalogCache {
         // retired-value drops run outside the guard. Cancellation leaves either
         // binding's complete cell, and OnceCell retries failed or cancelled init.
         let now = super::catalog_cache::now_secs();
-        let (catalog, retired, trigger_refresh) = {
+        let (catalog, retired, trigger_refresh, clear_published) = {
             let mut entry = self.entry.lock().await;
+            let binding_changed = entry
+                .as_ref()
+                .is_some_and(|current| current.binding != *binding);
             let state = entry.as_ref().and_then(|current| {
                 if current.binding != *binding {
                     return None;
@@ -198,12 +242,12 @@ impl SubscriptionModelCatalogCache {
                         catalog: Arc::clone(&catalog),
                         refreshing: false,
                     };
-                    (catalog, entry.replace(replacement), false)
+                    (catalog, entry.replace(replacement), false, binding_changed)
                 }
                 Some((Some(Some(super::catalog_cache::CacheFreshness::Stale)), false)) => {
                     if let Some(current) = entry.as_mut() {
                         current.refreshing = true;
-                        (Arc::clone(&current.catalog), None, true)
+                        (Arc::clone(&current.catalog), None, true, false)
                     } else {
                         let catalog = Arc::new(tokio::sync::OnceCell::new());
                         let replacement = SubscriptionModelCatalogCacheEntry {
@@ -211,12 +255,12 @@ impl SubscriptionModelCatalogCache {
                             catalog: Arc::clone(&catalog),
                             refreshing: false,
                         };
-                        (catalog, entry.replace(replacement), false)
+                        (catalog, entry.replace(replacement), false, binding_changed)
                     }
                 }
                 Some(_) => {
                     if let Some(current) = entry.as_ref() {
-                        (Arc::clone(&current.catalog), None, false)
+                        (Arc::clone(&current.catalog), None, false, false)
                     } else {
                         let catalog = Arc::new(tokio::sync::OnceCell::new());
                         let replacement = SubscriptionModelCatalogCacheEntry {
@@ -224,11 +268,14 @@ impl SubscriptionModelCatalogCache {
                             catalog: Arc::clone(&catalog),
                             refreshing: false,
                         };
-                        (catalog, entry.replace(replacement), false)
+                        (catalog, entry.replace(replacement), false, binding_changed)
                     }
                 }
             }
         };
+        if clear_published {
+            self.set_published(None);
+        }
         drop(retired);
         let (cat, ts) = catalog
             .get_or_try_init(|| async {
@@ -236,24 +283,41 @@ impl SubscriptionModelCatalogCache {
                 Ok::<_, LoopError>((Arc::new(cat), ts))
             })
             .await?;
-        let should_refresh = if trigger_refresh {
-            true
-        } else if super::catalog_cache::classify_timestamp(*ts, super::catalog_cache::now_secs())
-            == Some(super::catalog_cache::CacheFreshness::Stale)
-        {
+        let (should_refresh, publish_snapshot) = {
             let mut entry = self.entry.lock().await;
-            if let Some(current) = entry.as_mut()
-                && current.binding == *binding
-                && !current.refreshing
-            {
-                current.refreshing = true;
+            let same_cell = entry.as_ref().is_some_and(|current| {
+                current.binding == *binding && Arc::ptr_eq(&current.catalog, &catalog)
+            });
+            let should_refresh = if trigger_refresh {
                 true
+            } else if super::catalog_cache::classify_timestamp(
+                *ts,
+                super::catalog_cache::now_secs(),
+            ) == Some(super::catalog_cache::CacheFreshness::Stale)
+            {
+                if let Some(current) = entry.as_mut()
+                    && current.binding == *binding
+                    && !current.refreshing
+                {
+                    current.refreshing = true;
+                    true
+                } else {
+                    false
+                }
             } else {
                 false
-            }
-        } else {
-            false
+            };
+            (
+                should_refresh,
+                same_cell.then(|| PublishedSubscriptionCatalog {
+                    binding: binding.clone(),
+                    catalog: Arc::clone(cat),
+                }),
+            )
         };
+        if let Some(snapshot) = publish_snapshot {
+            self.set_published(Some(snapshot));
+        }
         Ok((Arc::clone(cat), should_refresh))
     }
 }
@@ -929,13 +993,23 @@ impl OpenAiSubscriptionAdapter {
         let binding = credentials
             .binding()
             .map_err(|error| LoopError::Provider(error.to_string()))?;
+        self.native_catalog_live_with_credentials(&credentials, &binding, deadline)
+            .await
+    }
+
+    async fn native_catalog_live_with_credentials(
+        &self,
+        credentials: &auth::TokenRecord,
+        binding: &auth::CredentialBinding,
+        deadline: std::time::Instant,
+    ) -> Result<(Arc<SubscriptionModelCatalog>, String), LoopError> {
         let catalog = tokio::time::timeout_at(
             deadline.into(),
             Self::fetch_live_with_credentials(
                 &self.catalog_client,
                 &self.config.credential_storage,
-                &credentials,
-                &binding,
+                credentials,
+                binding,
                 MODEL_CATALOG_AUTH_TIMEOUT,
                 deadline,
             ),
@@ -956,9 +1030,9 @@ impl OpenAiSubscriptionAdapter {
         );
         let arc = Arc::new(catalog);
         self.model_catalog
-            .publish_if_same_binding(&binding, Arc::clone(&arc), now)
+            .publish_if_same_binding(binding, Arc::clone(&arc), now)
             .await;
-        Ok((arc, binding_string(&binding)))
+        Ok((arc, binding_string(binding)))
     }
 
     pub(super) async fn title_binding(
@@ -970,6 +1044,8 @@ impl OpenAiSubscriptionAdapter {
         {
             return Err(protocol("invalid subscription title route"));
         }
+        let deadline = auth::checked_deadline(MODEL_CATALOG_AUTH_TIMEOUT)
+            .map_err(|error| LoopError::Provider(error.to_string()))?;
         let credentials = load_credentials(
             self.config.credential_storage.clone(),
             MODEL_CATALOG_AUTH_TIMEOUT,
@@ -982,15 +1058,23 @@ impl OpenAiSubscriptionAdapter {
         if foreground.is_some_and(|expected| expected != actual_binding) {
             return Err(protocol("unconfirmed subscription title catalog"));
         }
-        let (catalog, binding) = if let Some(cached) = self
+        // Reuse only positive hits from the fresh live cache; confirm omissions live
+        // so a newly advertised model is never suppressed or routed to fallback.
+        if let Some(cached) = self
             .model_catalog
             .cached_fresh_live(&credential_binding)
             .await
+            && cached.visible_models.contains(&self.config.model)
+            && cached
+                .efforts
+                .get(&self.config.model)
+                .is_some_and(|levels| levels.presets.contains(&ReasoningEffort::Low))
         {
-            (cached, actual_binding)
-        } else {
-            self.native_catalog_live().await?
-        };
+            return Ok(Some(actual_binding));
+        }
+        let (catalog, binding) = self
+            .native_catalog_live_with_credentials(&credentials, &credential_binding, deadline)
+            .await?;
         if foreground.is_some_and(|expected| expected != binding)
             || catalog.visible_models.is_empty()
         {

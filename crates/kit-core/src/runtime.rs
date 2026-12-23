@@ -3148,8 +3148,7 @@ impl Runtime {
                             }
                             Ok(adapter
                                 .with_inference(self.adapter.inference())
-                                .with_openai_model_catalog(self.adapter.openai_model_catalog())
-                                .with_openrouter_catalog(self.adapter.openrouter_catalog())
+                                .with_shared_catalogs(&self.adapter)
                                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
                                 .with_repair_inherited_effort(repair_effort))
                         })
@@ -3217,8 +3216,7 @@ impl Runtime {
                             }
                             adapter
                                 .with_inference(self.adapter.inference())
-                                .with_openai_model_catalog(self.adapter.openai_model_catalog())
-                                .with_openrouter_catalog(self.adapter.openrouter_catalog())
+                                .with_shared_catalogs(&self.adapter)
                                 .with_gemini_non_thinking(self.adapter.gemini_non_thinking())
                                 .with_repair_inherited_effort(
                                     opened
