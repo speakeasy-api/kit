@@ -3206,22 +3206,9 @@ fn preparation_namespace_filesystem_is_read_only() {
 #[test]
 #[cfg(unix)]
 fn append_durable_uses_sync_data_while_sync_file_barrier_enforces_sync_all() {
-    use std::os::unix::fs::PermissionsExt;
-
     let t = Fixture::new();
     let transcript = t.path("session.jsonl");
-
-    // Deferring parent directory sync still enforces file sync_all and 0600 permissions,
-    // without issuing a redundant directory sync before publication.
-    t.faults.arm(Point::DirectorySync, libc::EIO);
-    t.fs.replace_private_defer_dir_sync(&transcript, b"initial\n")
-        .unwrap();
-    assert_eq!(native::read(&transcript).unwrap(), b"initial\n");
-    assert_eq!(
-        std::fs::metadata(&transcript).unwrap().permissions().mode() & 0o777,
-        0o600
-    );
-    t.faults.clear();
+    t.fs.replace_private(&transcript, b"initial\n").unwrap();
 
     let file = OpenOptions::new()
         .read(true)

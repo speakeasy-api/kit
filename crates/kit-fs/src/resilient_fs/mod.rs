@@ -587,7 +587,6 @@ impl PreparedPrivateReplace {
                 self.image,
                 self.permissions,
                 false,
-                true,
                 None,
             );
             fs.submit(&mut state, action)?;
@@ -782,7 +781,6 @@ enum Action {
         image: Image,
         permissions: Permissions,
         create_new: bool,
-        sync_dir: bool,
         object: Option<std::sync::Weak<Mutex<Object>>>,
         stage: u8,
     },
@@ -1671,14 +1669,12 @@ impl Fs {
         }
         Ok(None)
     }
-    #[allow(clippy::too_many_arguments)]
     fn put_action(
         s: &mut State,
         path: &Path,
         image: Image,
         permissions: Permissions,
         create_new: bool,
-        sync_dir: bool,
         object: Option<std::sync::Weak<Mutex<Object>>>,
     ) -> Action {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1704,7 +1700,6 @@ impl Fs {
             image,
             permissions,
             create_new,
-            sync_dir,
             object,
             stage: 0,
         }
@@ -2162,7 +2157,6 @@ impl Fs {
                 image,
                 permissions,
                 create_new,
-                sync_dir,
                 object: _,
                 stage,
             } => {
@@ -2242,11 +2236,7 @@ impl Fs {
                         *stage = 3;
                     }
                 }
-                if *sync_dir {
-                    b.sync_directory(directory)
-                } else {
-                    Ok(())
-                }
+                b.sync_directory(directory)
             }
             Action::Mkdir {
                 path,
@@ -2548,30 +2538,19 @@ impl Fs {
             .map_err(|e| error(io::ErrorKind::InvalidData, &e.to_string()))
     }
     pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, contents: C) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents.as_ref(), false, false, false, true)
+        self.replace_impl(path.as_ref(), contents.as_ref(), false, false, false)
     }
     pub fn replace<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true, false, true)
+        self.replace_impl(path.as_ref(), contents, false, true, false)
     }
     pub fn replace_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true, false, true)
-    }
-    /// Atomically replaces `path` with mode `0600`, flushing the temporary file
-    /// with `sync_all` before renaming, but defers the parent directory sync to
-    /// a subsequent barrier in the same directory (e.g. unlinking a provisional
-    /// creation marker on session publication).
-    pub fn replace_private_defer_dir_sync<P: AsRef<Path>>(
-        &self,
-        path: P,
-        contents: &[u8],
-    ) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true, false, false)
+        self.replace_impl(path.as_ref(), contents, true, true, false)
     }
     pub fn create_new<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true, true, true)
+        self.replace_impl(path.as_ref(), contents, false, true, true)
     }
     pub fn create_new_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true, true, true)
+        self.replace_impl(path.as_ref(), contents, true, true, true)
     }
     fn replace_impl(
         &self,
@@ -2580,7 +2559,6 @@ impl Fs {
         private: bool,
         new_object: bool,
         create_new: bool,
-        sync_dir: bool,
     ) -> io::Result<()> {
         let path = self.norm(path)?;
         let mut s = self.state()?;
@@ -2637,7 +2615,6 @@ impl Fs {
             Image::memory(data.clone()),
             perms,
             create_new,
-            sync_dir,
             None,
         );
         self.submit(&mut s, a)?;
@@ -3363,7 +3340,6 @@ impl OpenOptions {
                 Image::memory(data.clone()),
                 perms,
                 o.create_new,
-                true,
                 None,
             );
             fs.submit(&mut s, a)?;
@@ -3528,7 +3504,6 @@ impl File {
                 image.clone(),
                 perms,
                 false,
-                true,
                 Some(Arc::downgrade(&self.object)),
             );
             self.fs.submit(&mut s, action)

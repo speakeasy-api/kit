@@ -808,39 +808,17 @@ fn mark_creation(strict: &Fs, path: &Path) -> io::Result<()> {
     strict.require_disk(&marker)
 }
 
-fn unlink_creation_marker(
-    strict: &Fs,
-    marker: &Path,
-    sync_parent_if_missing: bool,
-) -> Result<(), String> {
+fn unlink_creation_marker(strict: &Fs, marker: &Path) -> Result<(), String> {
     match strict.remove_file(marker) {
         Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            // If a provisional transcript deferred its directory barrier and the
-            // marker was externally removed, still sync the parent directory so
-            // the transcript rename is durable before publication completes.
-            if sync_parent_if_missing && let Some(parent) = marker.parent() {
-                strict.sync_directory(parent).map_err(|sync_error| {
-                    format!("could not sync {}: {sync_error}", parent.display())
-                })?;
-            }
-            Ok(())
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("could not remove {}: {error}", marker.display())),
     }
 }
 
 fn clear_creation_marker(strict: &Fs, path: &Path) -> Result<(), String> {
-    clear_creation_marker_with_sync(strict, path, false)
-}
-
-fn clear_creation_marker_with_sync(
-    strict: &Fs,
-    path: &Path,
-    sync_parent_if_missing: bool,
-) -> Result<(), String> {
     let marker = path.with_extension("creating");
-    unlink_creation_marker(strict, &marker, sync_parent_if_missing)?;
+    unlink_creation_marker(strict, &marker)?;
     strict
         .require_disk(&marker)
         .map_err(|error| format!("could not remove {}: {error}", marker.display()))
@@ -876,8 +854,8 @@ impl Drop for CreatedTranscript {
         {
             // Response submission cannot be undone. Retry transient failures;
             // a later successful open must reclaim any remaining marker.
-            if clear_creation_marker_with_sync(strict, path, self.keep).is_err() {
-                let _ = clear_creation_marker_with_sync(strict, path, self.keep);
+            if clear_creation_marker(strict, path).is_err() {
+                let _ = clear_creation_marker(strict, path);
             }
         }
     }
@@ -1060,7 +1038,6 @@ pub(crate) fn delete_in(root: &Path, directory: &Path, session_id: &str) -> Resu
         unlink_creation_marker(
             &locks[0].strict_filesystem()?,
             &unique[0].with_extension("creating"),
-            false,
         )
     };
     let Some(authority) = select_authority_with(
@@ -1873,15 +1850,10 @@ fn open_with_initial_timestamps_in(
             let _ = clear_creation_marker(&lock.strict_filesystem()?, &path);
             None
         } else {
-            let replace_result = if provisional {
-                // Provisional transcripts remain hidden by `.creating` until
-                // `clear_creation_marker` removes it and barrier-syncs the same
-                // parent directory on publication.
-                filesystem.replace_private_defer_dir_sync(&path, &encoded_batch.encoded)
-            } else {
-                filesystem.replace_private(&path, &encoded_batch.encoded)
-            };
-            match replace_result.and_then(|()| options.open_in(&filesystem, &path)) {
+            match filesystem
+                .replace_private(&path, &encoded_batch.encoded)
+                .and_then(|()| options.open_in(&filesystem, &path))
+            {
                 Ok(file) => Some(file),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(format!("could not open {}: {error}", path.display()));
@@ -2236,17 +2208,6 @@ impl SessionObserver {
         // Validate/reconstruct before extracting cleanup. From this point until
         // commit, all shared writer APIs reject mutation without touching I/O.
         writer.ensure_lock()?;
-        // Deferred publication (ACP fork) sends the success response before
-        // `commit()` removes `.creating`. Sync the parent directory now so the
-        // provisional transcript rename is durable before any response is sent.
-        if writer.file.is_some()
-            && let Some(parent) = writer.path.parent()
-            && writer.lock.filesystem()?.sync_directory(parent).is_err()
-        {
-            writer.check_ownership()?;
-            let _ = fs::best_effort_global().abandon_best_effort();
-            writer.file = None;
-        }
         let created = writer
             .created
             .take()
