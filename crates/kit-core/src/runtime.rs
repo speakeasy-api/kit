@@ -3089,7 +3089,7 @@ impl Runtime {
             let modes = if hook_child {
                 Default::default()
             } else {
-                self.mode_overrides.apply(Default::default())
+                self.adapter.execution_modes().unwrap_or_default()
             };
             self.adapter
                 .prefetch_subscription_catalog(self.reasoning_effort, modes)

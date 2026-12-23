@@ -530,7 +530,7 @@ impl SelectableAdapter {
         )
         .ok()?;
         let handle = tokio::spawn(async move {
-            let _ = adapter.model_catalog().await;
+            let _ = adapter.prefetch_native_catalog().await;
         })
         .abort_handle();
         Some(CatalogPrefetchGuard(Some(handle)))
