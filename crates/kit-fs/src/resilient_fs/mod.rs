@@ -587,6 +587,7 @@ impl PreparedPrivateReplace {
                 self.image,
                 self.permissions,
                 false,
+                SyncMode::Barrier,
                 None,
             );
             fs.submit(&mut state, action)?;
@@ -772,6 +773,11 @@ impl Lease {
         self.inner.check()
     }
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncMode {
+    Barrier,
+    Data,
+}
 enum Action {
     Put {
         path: PathBuf,
@@ -781,6 +787,7 @@ enum Action {
         image: Image,
         permissions: Permissions,
         create_new: bool,
+        sync_mode: SyncMode,
         object: Option<std::sync::Weak<Mutex<Object>>>,
         stage: u8,
     },
@@ -792,6 +799,7 @@ enum Action {
     Unlink {
         path: PathBuf,
         dir: bool,
+        sync_mode: SyncMode,
         stage: u8,
     },
     Rename {
@@ -1669,12 +1677,14 @@ impl Fs {
         }
         Ok(None)
     }
+    #[allow(clippy::too_many_arguments)]
     fn put_action(
         s: &mut State,
         path: &Path,
         image: Image,
         permissions: Permissions,
         create_new: bool,
+        sync_mode: SyncMode,
         object: Option<std::sync::Weak<Mutex<Object>>>,
     ) -> Action {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1700,6 +1710,7 @@ impl Fs {
             image,
             permissions,
             create_new,
+            sync_mode,
             object,
             stage: 0,
         }
@@ -2157,6 +2168,7 @@ impl Fs {
                 image,
                 permissions,
                 create_new,
+                sync_mode,
                 object: _,
                 stage,
             } => {
@@ -2224,7 +2236,10 @@ impl Fs {
                         file.seek(SeekFrom::Start(0))?;
                         file.set_permissions(permissions.clone())?;
                         image.write_to(&mut **file)?;
-                        file.sync_all()?;
+                        match sync_mode {
+                            SyncMode::Barrier => file.sync_all()?,
+                            SyncMode::Data => file.sync_data()?,
+                        }
                         *stage = 2;
                     }
                     if *stage == 2 {
@@ -2236,7 +2251,10 @@ impl Fs {
                         *stage = 3;
                     }
                 }
-                b.sync_directory(directory)
+                match sync_mode {
+                    SyncMode::Barrier => b.sync_directory(directory),
+                    SyncMode::Data => b.sync_directory_data(directory),
+                }
             }
             Action::Mkdir {
                 path,
@@ -2252,7 +2270,12 @@ impl Fs {
                 }
                 b.sync_directory(directory)
             }
-            Action::Unlink { path, dir, stage } => {
+            Action::Unlink {
+                path,
+                dir,
+                sync_mode,
+                stage,
+            } => {
                 let directory = path.parent().ok_or_else(|| {
                     error(io::ErrorKind::InvalidInput, "removed path has no parent")
                 })?;
@@ -2267,7 +2290,10 @@ impl Fs {
                     }
                     *stage = 1;
                 }
-                b.sync_directory(directory)
+                match sync_mode {
+                    SyncMode::Barrier => b.sync_directory(directory),
+                    SyncMode::Data => b.sync_directory_data(directory),
+                }
             }
             Action::Rename { from, to, stage } => {
                 let from_parent = from.parent().ok_or_else(|| {
@@ -2488,19 +2514,74 @@ impl Fs {
             .map_err(|e| error(io::ErrorKind::InvalidData, &e.to_string()))
     }
     pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, contents: C) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents.as_ref(), false, false, false)
+        self.replace_impl(
+            path.as_ref(),
+            contents.as_ref(),
+            false,
+            false,
+            false,
+            SyncMode::Barrier,
+        )
+    }
+    /// Atomically writes `contents` using `sync_data` (POSIX `fsync` on macOS)
+    /// rather than a full NVMe cache barrier (`F_FULLFSYNC`). Preserves atomic
+    /// rename visibility and writeback error detection (`ENOSPC`/`EIO`) for
+    /// transient markers and recoverable sidecar files.
+    pub fn write_sync_data<P: AsRef<Path>, C: AsRef<[u8]>>(
+        &self,
+        path: P,
+        contents: C,
+    ) -> io::Result<()> {
+        self.replace_impl(
+            path.as_ref(),
+            contents.as_ref(),
+            false,
+            false,
+            false,
+            SyncMode::Data,
+        )
     }
     pub fn replace<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true, false)
+        self.replace_impl(
+            path.as_ref(),
+            contents,
+            false,
+            true,
+            false,
+            SyncMode::Barrier,
+        )
     }
     pub fn replace_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true, false)
+        self.replace_impl(
+            path.as_ref(),
+            contents,
+            true,
+            true,
+            false,
+            SyncMode::Barrier,
+        )
+    }
+    /// Atomically replaces `path` with mode `0600` using `sync_data` (POSIX
+    /// `fsync` on macOS) rather than a full NVMe cache barrier (`F_FULLFSYNC`).
+    pub fn replace_private_sync_data<P: AsRef<Path>>(
+        &self,
+        path: P,
+        contents: &[u8],
+    ) -> io::Result<()> {
+        self.replace_impl(path.as_ref(), contents, true, true, false, SyncMode::Data)
     }
     pub fn create_new<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true, true)
+        self.replace_impl(
+            path.as_ref(),
+            contents,
+            false,
+            true,
+            true,
+            SyncMode::Barrier,
+        )
     }
     pub fn create_new_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true, true)
+        self.replace_impl(path.as_ref(), contents, true, true, true, SyncMode::Barrier)
     }
     fn replace_impl(
         &self,
@@ -2509,6 +2590,7 @@ impl Fs {
         private: bool,
         new_object: bool,
         create_new: bool,
+        sync_mode: SyncMode,
     ) -> io::Result<()> {
         let path = self.norm(path)?;
         let mut s = self.state()?;
@@ -2565,6 +2647,7 @@ impl Fs {
             Image::memory(data.clone()),
             perms,
             create_new,
+            sync_mode,
             None,
         );
         self.submit(&mut s, a)?;
@@ -2898,12 +2981,17 @@ impl Fs {
         Ok(())
     }
     pub fn remove_file<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
-        self.unlink(path.as_ref(), false)
+        self.unlink(path.as_ref(), false, SyncMode::Barrier)
+    }
+    /// Removes `path` and flushes the parent directory via `sync_directory_data`
+    /// (POSIX `fsync` on macOS) rather than a full NVMe cache barrier.
+    pub fn remove_file_sync_data<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
+        self.unlink(path.as_ref(), false, SyncMode::Data)
     }
     pub fn remove_dir<P: AsRef<Path>>(&self, path: P) -> io::Result<()> {
-        self.unlink(path.as_ref(), true)
+        self.unlink(path.as_ref(), true, SyncMode::Barrier)
     }
-    fn unlink(&self, path: &Path, dir: bool) -> io::Result<()> {
+    fn unlink(&self, path: &Path, dir: bool, sync_mode: SyncMode) -> io::Result<()> {
         let p = self.norm(path)?;
         let mut s = self.state()?;
         self.recover_before(&mut s)?;
@@ -2925,6 +3013,7 @@ impl Fs {
             Action::Unlink {
                 path: p.clone(),
                 dir,
+                sync_mode,
                 stage: 0,
             },
         )?;
@@ -3290,6 +3379,7 @@ impl OpenOptions {
                 Image::memory(data.clone()),
                 perms,
                 o.create_new,
+                SyncMode::Barrier,
                 None,
             );
             fs.submit(&mut s, a)?;
@@ -3454,6 +3544,7 @@ impl File {
                 image.clone(),
                 perms,
                 false,
+                SyncMode::Barrier,
                 Some(Arc::downgrade(&self.object)),
             );
             self.fs.submit(&mut s, action)

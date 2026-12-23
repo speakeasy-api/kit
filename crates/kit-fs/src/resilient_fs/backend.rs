@@ -120,6 +120,9 @@ pub trait Backend: Send + Sync {
     }
     fn set_permissions(&self, path: &Path, p: Permissions) -> io::Result<()>;
     fn sync_directory(&self, path: &Path) -> io::Result<()>;
+    fn sync_directory_data(&self, path: &Path) -> io::Result<()> {
+        self.sync_directory(path)
+    }
     fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>>;
     fn open_beneath(&self, root: &Path, relative: &Path) -> io::Result<Box<dyn BackendFile>>;
     fn batch_stat_in_dir(
@@ -161,7 +164,7 @@ impl BackendFile for File {
         File::set_len(self, size)
     }
     fn sync_data(&self) -> io::Result<()> {
-        File::sync_data(self)
+        native::sync_data(self)
     }
     fn sync_all(&self) -> io::Result<()> {
         File::sync_all(self)
@@ -253,6 +256,9 @@ impl Backend for DiskBackend {
     }
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
         native::sync_directory(path)
+    }
+    fn sync_directory_data(&self, path: &Path) -> io::Result<()> {
+        native::sync_directory_data(path)
     }
     fn acquire_lease(&self, request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
         acquire_lease(request)
@@ -653,9 +659,37 @@ mod native {
         }
         file.set_permissions(permissions)
     }
+    pub(super) fn sync_data(file: &File) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        {
+            // On macOS, std::fs::File::sync_data delegates to fcntl(F_FULLFSYNC),
+            // flushing the NVMe volatile cache (~4-6 ms each). POSIX fsync flushes
+            // dirty kernel pages and surfaces writeback errors (ENOSPC/EIO) in
+            // ~0.03 ms; sync_all retains F_FULLFSYNC for strict durability barriers.
+            loop {
+                // SAFETY: `file` owns a valid open descriptor for the duration of this call.
+                let rc = unsafe { libc::fsync(file.as_raw_fd()) };
+                if rc == 0 {
+                    return Ok(());
+                }
+                let error = io::Error::last_os_error();
+                if error.kind() != io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            file.sync_data()
+        }
+    }
     pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
         let p = parent(&path.join(".kit-sync-anchor"))?;
         p.dir.sync_all()
+    }
+    pub(super) fn sync_directory_data(path: &Path) -> io::Result<()> {
+        let p = parent(&path.join(".kit-sync-anchor"))?;
+        sync_data(&p.dir)
     }
     pub(super) fn file_identity(file: &File) -> io::Result<FileIdentity> {
         file.metadata().map(|m| metadata_identity(&m))
@@ -909,10 +943,16 @@ mod native {
         }
         file.set_permissions(permissions)
     }
+    pub(super) fn sync_data(file: &File) -> io::Result<()> {
+        file.sync_data()
+    }
     pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
         let _p = parent(&path.join(".kit-sync-anchor"))?;
         // Windows does not support FlushFileBuffers on directory handles.
         Ok(())
+    }
+    pub(super) fn sync_directory_data(path: &Path) -> io::Result<()> {
+        sync_directory(path)
     }
     pub(super) fn open_beneath(root: &Path, relative: &Path) -> io::Result<File> {
         if relative.as_os_str().is_empty()
@@ -1068,9 +1108,10 @@ fn acquire_lease(request: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
         file.set_len(0)?;
         file.write_all(token)?;
         // A lease is an ephemeral, process-bound OS lock: flushing dirty pages
-        // via sync_data surfaces writeback errors (ENOSPC/EIO) without paying a
-        // full NVMe barrier (F_FULLFSYNC on macOS) on every session attach.
-        file.sync_data()
+        // via native::sync_data (POSIX fsync on macOS) surfaces writeback errors
+        // (ENOSPC/EIO) without paying a full NVMe barrier (F_FULLFSYNC) on every
+        // session attach.
+        native::sync_data(file)
     })?;
     lease.remove_on_drop = request.remove_on_drop;
     Ok(Box::new(lease))

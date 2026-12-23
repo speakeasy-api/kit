@@ -234,6 +234,10 @@ impl Backend for Injected {
         self.faults.check(Point::DirectorySync)?;
         self.disk.sync_directory(p)
     }
+    fn sync_directory_data(&self, p: &Path) -> io::Result<()> {
+        self.faults.check(Point::DirectorySync)?;
+        self.disk.sync_directory_data(p)
+    }
     fn acquire_lease(&self, r: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
         Ok(Box::new(InjectedLease {
             disk: self.disk.acquire_lease(r)?,
@@ -3197,4 +3201,54 @@ fn preparation_namespace_filesystem_is_read_only() {
         .unwrap_err();
     assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
     assert!(!new_file.exists());
+}
+
+#[test]
+#[cfg(unix)]
+fn sync_data_operations_preserve_atomicity_permissions_and_outage_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = Fixture::new();
+    let marker = t.path("session.creating");
+    let cursors = t.path("session.cursors.v1.json");
+
+    // Normal write_sync_data, replace_private_sync_data, and remove_file_sync_data.
+    t.fs.write_sync_data(&marker, b"").unwrap();
+    t.fs.require_disk(&marker).unwrap();
+    assert_eq!(native::read(&marker).unwrap(), b"");
+
+    t.fs.replace_private_sync_data(&cursors, br#"{"v":1}"#)
+        .unwrap();
+    t.fs.require_disk(&cursors).unwrap();
+    assert_eq!(native::read(&cursors).unwrap(), br#"{"v":1}"#);
+    assert_eq!(
+        std::fs::metadata(&cursors).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    t.fs.remove_file_sync_data(&marker).unwrap();
+    t.fs.require_disk(&marker).unwrap();
+    assert!(!marker.exists());
+
+    // ENOSPC during sync_data must buffer and recover without corrupting the existing file.
+    t.faults.arm(Point::Sync, libc::ENOSPC);
+    t.fs.replace_private_sync_data(&cursors, br#"{"v":2}"#)
+        .unwrap();
+    assert_eq!(t.fs.status().pending_operations, 1);
+    assert_eq!(native::read(&cursors).unwrap(), br#"{"v":1}"#);
+    assert_eq!(t.fs.read(&cursors).unwrap(), br#"{"v":2}"#);
+    t.faults.clear();
+    assert_eq!(t.fs.recover().remaining_operations, 0);
+    t.fs.require_disk(&cursors).unwrap();
+    assert_eq!(native::read(&cursors).unwrap(), br#"{"v":2}"#);
+
+    // ENOSPC during sync_directory_data on unlink must still recover cleanly.
+    t.fs.write_sync_data(&marker, b"x").unwrap();
+    t.faults.arm(Point::DirectorySync, libc::ENOSPC);
+    t.fs.remove_file_sync_data(&marker).unwrap();
+    assert_eq!(t.fs.status().pending_operations, 1);
+    t.faults.clear();
+    assert_eq!(t.fs.recover().remaining_operations, 0);
+    t.fs.require_disk(&marker).unwrap();
+    assert!(!marker.exists());
 }

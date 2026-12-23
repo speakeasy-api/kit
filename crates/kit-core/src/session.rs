@@ -803,13 +803,13 @@ impl CreatedTranscript {
 fn mark_creation(strict: &Fs, path: &Path) -> io::Result<()> {
     let marker = path.with_extension("creating");
     if !strict.try_exists(&marker)? {
-        strict.write(&marker, b"")?;
+        strict.write_sync_data(&marker, b"")?;
     }
     strict.require_disk(&marker)
 }
 
 fn unlink_creation_marker(strict: &Fs, marker: &Path) -> Result<(), String> {
-    match strict.remove_file(marker) {
+    match strict.remove_file_sync_data(marker) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("could not remove {}: {error}", marker.display())),
@@ -1851,7 +1851,7 @@ fn open_with_initial_timestamps_in(
             None
         } else {
             match filesystem
-                .replace_private(&path, &encoded_batch.encoded)
+                .replace_private_sync_data(&path, &encoded_batch.encoded)
                 .and_then(|()| options.open_in(&filesystem, &path))
             {
                 Ok(file) => Some(file),
@@ -2074,7 +2074,7 @@ impl SessionObserver {
         })
         .map_err(|error| error.to_string())?;
         filesystem
-            .replace_private(path, &bytes)
+            .replace_private_sync_data(path, &bytes)
             .map_err(|error| error.to_string())
     }
 
@@ -4708,8 +4708,8 @@ pub(crate) fn save_fork_cursors(root: &Path, store: &DurableForkCursorStore) {
     if let Ok(output) = serde_json::to_vec(store)
         && filesystem.create_dir_all(&scoped).is_ok()
     {
-        let _ =
-            filesystem.replace_private(fork_cursor_store_path(&scoped, &store.session_id), &output);
+        let _ = filesystem
+            .replace_private_sync_data(fork_cursor_store_path(&scoped, &store.session_id), &output);
     }
 }
 
