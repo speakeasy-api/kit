@@ -1,4 +1,16 @@
 use super::*;
+use std::sync::atomic::AtomicBool;
+
+impl FileStore {
+    fn import_wav(&self, session: &str, bytes: &[u8]) -> Result<FileReference> {
+        let stage = tempfile::NamedTempFile::new().unwrap();
+        disk::write(stage.path(), bytes).unwrap();
+        let pending = self.import_staged_wav(session, stage.path(), &AtomicBool::new(false))?;
+        let file = pending.reference.clone();
+        pending.commit();
+        Ok(file)
+    }
+}
 
 fn pcm16() -> Vec<u8> {
     // Ten milliseconds of stereo silence, 48 kHz.
@@ -37,18 +49,26 @@ fn wav_round_trips_privately_and_never_delivers_image_or_audio_parts() {
     let reopened = FileStore {
         base: f.store.base.clone(),
     };
+    let parts = reopened.selected_parts("session", &encoded, None).unwrap();
     assert!(
-        reopened
-            .selected_parts("session", &encoded, None)
+        matches!(parts.as_slice(),[Part::Text(label)] if label.text.contains(export.to_str().unwrap()))
+    );
+    assert_eq!(disk::read(export).unwrap(), bytes);
+    disk::write(export, b"user edit").unwrap();
+    reopened.verify_wav("session", &reference).unwrap();
+    assert_eq!(disk::read(export).unwrap(), bytes);
+    assert!(
+        disk::read_dir(export.parent().unwrap())
             .unwrap()
-            .is_empty()
+            .flatten()
+            .any(|f| disk::read(f.path()).unwrap() == b"user edit")
     );
     let mixed = f
         .select(&json!([encoded, f.import("hero.png"), encoded]))
         .unwrap();
-    assert_eq!(mixed.len(), 2);
+    assert_eq!(mixed.len(), 3);
     assert!(
-        matches!(&mixed[0], Part::Text(text) if text.text == "Image #1 at JSON Pointer \"/1\": hero.png")
+        matches!(&mixed[1], Part::Text(text) if text.text == "Image #1 at JSON Pointer \"/1\": hero.png")
     );
     let object = f.object(&reference);
     let mut payload = disk::read(&object).unwrap();
@@ -132,4 +152,108 @@ fn rejects_invalid_pcm_and_handles_padded_chunks() {
     f.store.import_wav("session", &wav).unwrap();
     wav[36..40].copy_from_slice(b"data");
     assert!(f.store.import_wav("session", &wav).is_err());
+}
+
+#[test]
+fn distinguishes_extended_pcm_from_malformed_and_unsupported_layouts() {
+    let f = Fixture::new();
+    let mut extended = pcm16();
+    extended[4] += 24;
+    extended[16] = 40;
+    extended[20..22].copy_from_slice(&0xfffe_u16.to_le_bytes());
+    extended.splice(
+        36..36,
+        [
+            22, 0, 16, 0, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 16, 0, 128, 0, 0, 170, 0, 56, 155, 113,
+        ],
+    );
+    let file = f.store.import_wav("session", &extended).unwrap();
+    assert_eq!(
+        serde_json::to_value(&file).unwrap()["audio"]["duration_ms"],
+        10
+    );
+    extended[44] = 3;
+    assert!(
+        f.store
+            .import_wav("session", &extended)
+            .unwrap_err()
+            .contains("unsupported")
+    );
+    let mut segmented = pcm16();
+    segmented.splice(36..36, *b"LIST\x8c\x07\0\0wavl");
+    segmented[4] += 12;
+    assert!(
+        f.store
+            .import_wav("session", &segmented)
+            .unwrap_err()
+            .contains("unsupported WAV layout")
+    );
+    let mut padded = pcm16();
+    padded.splice(36..36, *b"JUNK\x01\0\0\0xy");
+    padded[4] += 10;
+    assert!(
+        f.store
+            .import_wav("session", &padded)
+            .unwrap_err()
+            .contains("padding")
+    );
+}
+
+#[test]
+fn cancelled_or_invalid_staging_publishes_no_files() {
+    let f = Fixture::new();
+    let path = f.dir.path().join("staged");
+    disk::write(&path, pcm16()).unwrap();
+    assert!(
+        f.store
+            .import_staged_wav("session", &path, &AtomicBool::new(true))
+            .unwrap_err()
+            .contains("cancelled")
+    );
+    assert!(!f.store.session_directory("session").exists());
+    assert!(f.store.import_wav("session", &[0; 44]).is_err());
+    let directory = f.store.session_directory("session");
+    assert_eq!(disk::read_dir(&directory).unwrap().count(), 1);
+    assert_eq!(
+        disk::read_dir(directory.join("exports")).unwrap().count(),
+        0
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn never_follows_symlinks_to_repair_the_export() {
+    let f = Fixture::new();
+    let file = f.store.import_wav("session", &pcm16()).unwrap();
+    let export = file.path.as_ref().unwrap();
+    disk::remove_file(export).unwrap();
+    let outside = f.dir.path().join("other");
+    disk::write(&outside, b"other").unwrap();
+    std::os::unix::fs::symlink(&outside, export).unwrap();
+    assert!(f.store.verify_wav("session", &file).is_err());
+    assert_eq!(disk::read(outside).unwrap(), b"other");
+}
+
+#[tokio::test]
+async fn wav_playback_path_survives_compose_spill() {
+    use agentkit_core::ToolOutput;
+    let dir = tempfile::tempdir().unwrap();
+    let session = dir.path().to_str().unwrap();
+    let store = FileStore::new(dir.path());
+    let reference = store.import_wav(session, &pcm16()).unwrap();
+    let path = reference.path.as_ref().unwrap();
+    disk::remove_file(path).unwrap();
+    let output = ToolOutput::structured(json!(["a".repeat(16000), reference, "b".repeat(16000)]));
+    let value = crate::compose_output::finalize(dir.path(), session, dir.path(), output, None)
+        .await
+        .unwrap();
+    let ToolOutput::Parts(parts) = value else {
+        panic!("expected a spill and playback path")
+    };
+    assert_eq!(parts.len(), 2);
+    assert!(matches!(&parts[0], Part::Structured(_)));
+    assert!(matches!(&parts[1],Part::Text(text) if text.text.contains(path)));
+    assert_eq!(disk::read(path).unwrap(), pcm16());
+    assert!(dir.path().join("compose-output.json").is_file());
+    disk::remove_dir_all(store.session_directory(session)).unwrap();
 }

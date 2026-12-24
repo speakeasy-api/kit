@@ -14,6 +14,7 @@ use serde_json::Value;
 use crate::resilient_fs as fs;
 use wav::AudioMetadata;
 
+mod audio;
 mod wav;
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
@@ -100,9 +101,13 @@ struct Header {
     digest: String,
 }
 
-enum Media {
-    Image(String, ImageDimensions),
-    Audio(AudioMetadata),
+fn file_id() -> Result<String> {
+    let mut random = [0_u8; 32];
+    getrandom::fill(&mut random).map_err(display)?;
+    Ok(format!(
+        "file_{}",
+        blake3::Hash::from_bytes(random).to_hex()
+    ))
 }
 
 #[derive(Clone)]
@@ -173,12 +178,6 @@ impl FileStore {
         self.persist_bytes(session, name, bytes, None, cancellation)
     }
 
-    /// Import a complete Sound clip. Local read_file and image_gen stay image-only.
-    pub(crate) fn import_wav(&self, session: &str, bytes: &[u8]) -> Result<FileReference> {
-        let audio = wav::inspect(bytes)?;
-        self.persist(session, "sound.wav", bytes, Media::Audio(audio), None, None)
-    }
-
     fn persist_bytes(
         &self,
         session: &str,
@@ -198,37 +197,14 @@ impl FileStore {
             );
         }
         let (mime_type, image) = inspect_image(bytes)?;
-        self.persist(
-            session,
-            name,
-            bytes,
-            Media::Image(mime_type, image),
-            source,
-            cancellation,
-        )
-    }
-
-    fn persist(
-        &self,
-        session: &str,
-        name: &str,
-        bytes: &[u8],
-        media: Media,
-        source: Option<&Path>,
-        cancellation: Option<&TurnCancellation>,
-    ) -> Result<FileReference> {
         check_cancelled(cancellation)?;
         let name = name.to_owned();
-        let mut random = [0_u8; 32];
-        getrandom::fill(&mut random).map_err(display)?;
-        let id = format!("file_{}", blake3::Hash::from_bytes(random).to_hex());
+        let id = file_id()?;
         let directory = std::path::absolute(self.session_directory(session)).map_err(display)?;
-        let (mime_type, extension, image, audio) = match media {
-            Media::Image(mime, dimensions) => {
-                let extension = if mime == "image/png" { "png" } else { "jpg" };
-                (mime, extension, Some(dimensions), None)
-            }
-            Media::Audio(audio) => ("audio/wav".into(), "wav", None, Some(audio)),
+        let extension = if mime_type == "image/png" {
+            "png"
+        } else {
+            "jpg"
         };
         let export = directory.join("exports").join(format!("{id}.{extension}"));
         let path = source
@@ -244,8 +220,8 @@ impl FileStore {
             path: Some(path),
             mime_type,
             size_bytes: bytes.len() as u64,
-            image,
-            audio,
+            image: Some(image),
+            audio: None,
         };
         reference.validate()?;
         let header = serde_json::to_vec(&Header {
@@ -368,16 +344,9 @@ impl FileStore {
         let mut parts = Vec::with_capacity(selected.len() * 2);
         for (label, reference) in selected {
             check_cancelled(cancellation)?;
-            // The structured output already contains the audio path. Check the
-            // snapshot without buffering or sending any audio to the model.
             if reference.audio.is_some() {
-                let (file, digest) = self.open_payload(session, &reference)?;
-                let mut hash = blake3::Hasher::new();
-                hash.update_reader(file.take(reference.size_bytes + 1))
-                    .map_err(display)?;
-                if hash.finalize().to_hex().as_str() != digest {
-                    return Err("managed audio payload is truncated or corrupt".into());
-                }
+                self.verify_wav(session, &reference)?;
+                parts.push(Part::text(label));
                 continue;
             }
             let data = self.resolve(session, &reference)?;
@@ -429,7 +398,18 @@ pub(crate) fn collect_selected_files(
                 return Err("selected audio exceeds the 116 MB delivery budget".into());
             }
             validated.insert(reference.id.clone(), reference.clone());
-            selected.push((String::new(), reference));
+            // The ordinary JSON may spill. Deliver a byte-free playback path
+            // with the other selected parts, under their shared text budget.
+            let label = format!(
+                "WAV at JSON Pointer {}: {}",
+                serde_json::to_string(&pointer).map_err(display)?,
+                serde_json::to_string(&reference.path).map_err(display)?
+            );
+            label_bytes += label.len();
+            if label_bytes > MAX_LABEL_BYTES {
+                return Err("selected file labels exceed the 4 KiB label budget".into());
+            }
+            selected.push((label, reference));
             continue;
         }
         images += 1;

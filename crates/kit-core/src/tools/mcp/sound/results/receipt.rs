@@ -2,6 +2,7 @@
 use std::{
     io::Read as _,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use super::{failure, identifier};
@@ -38,29 +39,68 @@ impl Receipts {
         blake3::keyed_hash(self.scope.as_bytes(), task.as_bytes())
     }
 
-    // This pointer means "last seen pending", not a claim about current
-    // status. A cancelled wait can be recovered even after a process restart.
-    pub(super) fn remember_pending(&self, handle: &str) -> Result<(), ToolError> {
+    // One line per recent acknowledgement, newest first. The original
+    // single pending handle is a valid one-line index. Recovery is a history,
+    // not a claim about which tasks are still in progress on the server.
+    const LIMIT: usize = 32;
+
+    pub(super) fn acknowledge(&self, task: &str) -> Result<String, ToolError> {
+        let handle = self.save(task)?;
         let path = self.directory.join("last_pending");
-        fs::replace_private(&path, handle.as_bytes())
-            .and_then(|()| fs::require_disk(path))
-            .map_err(|_| failure("Could not save Sound recovery handle; do not resubmit"))
+        let lock = self.directory.join("recovery.lock");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let failed = || failure("Could not index Sound receipt; check Sound history");
+        // Only this blocking worker writes the index. Hold the cross-process
+        // lease across the read/replace pair; release it on every exit, even
+        // if the caller has stopped waiting. A handle already resolves before
+        // it is published and readers see either complete index.
+        let lease = loop {
+            match fs::global().acquire_lease(&lock, &path, fs::LeaseMode::ExistingOrNew) {
+                Ok(lease) => break lease,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => return Err(failed()),
+            }
+        };
+        let mut handles = self.recent()?;
+        handles.retain(|old| old != &handle);
+        handles.insert(0, handle.clone());
+        handles.truncate(Self::LIMIT);
+        let guarded = fs::global().guarded(&lease).map_err(|_| failed())?;
+        guarded
+            .replace_private(&path, handles.join("\n").as_bytes())
+            .and_then(|()| guarded.require_disk(path))
+            .map_err(|_| failed())?;
+        Ok(handle)
     }
 
-    pub(super) fn last_pending(&self) -> Result<Option<String>, ToolError> {
-        let unreadable = || failure("Cannot read Sound recovery handle");
+    pub(super) fn recent(&self) -> Result<Vec<String>, ToolError> {
+        let unreadable = || failure("Cannot read Sound recovery history");
         let path = Path::new("last_pending");
         if !fs::try_exists(self.directory.join(path)).map_err(|_| unreadable())? {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let mut handle = String::new();
+        // 70-byte handles and one line separator each.
+        let mut index = String::new();
         fs::open_beneath(&self.directory, path)
             .map_err(|_| unreadable())?
-            .take(71)
-            .read_to_string(&mut handle)
+            .take((71 * Self::LIMIT) as u64)
+            .read_to_string(&mut index)
             .map_err(|_| unreadable())?;
-        self.load(&handle)?;
-        Ok(Some(handle))
+        if index.len() >= 71 * Self::LIMIT || index.lines().count() > Self::LIMIT {
+            return Err(unreadable());
+        }
+        // A removed or corrupt receipt must neither expose a forged handle
+        // nor prevent the acknowledgement of a different clip.
+        Ok(index
+            .lines()
+            .filter(|handle| self.load(handle).is_ok())
+            .map(str::to_owned)
+            .collect())
     }
 
     pub(super) fn save(&self, task: &str) -> Result<String, ToolError> {

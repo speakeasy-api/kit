@@ -449,7 +449,7 @@ mod tests {
         assert!(!spec.description.contains("mcp:list"));
         let guide = tool.invoke(request(), &mut owned.borrowed()).await.unwrap();
         assert!(
-            matches!(guide.result.output, ToolOutput::Text(text) if text.contains("mcp_openaiapps_sound_generate_audio"))
+            matches!(guide.result.output, ToolOutput::Text(text) if text.contains("kit_sound_generate_audio"))
         );
     }
 

@@ -16,7 +16,8 @@ use std::{
     sync::Arc,
 };
 
-// A single segment avoids overlap with a configured `openai` server.
+// Configured servers always route through mcp_*. Keep built-ins distinct
+// even across a config reload between discovery and invocation.
 pub(super) const SERVER: &str = "openaiapps";
 const NAMES: &[&str] = &[
     "sound.generate_audio",
@@ -29,11 +30,11 @@ const NAMES: &[&str] = &[
 ];
 
 fn local_name(remote: &str) -> String {
-    format!("mcp_{SERVER}_{}", remote.replace('.', "_"))
+    format!("kit_{}", remote.replace('.', "_"))
 }
 
 pub(super) fn remote_name(local: &str) -> Option<&'static str> {
-    let suffix = local.strip_prefix("mcp_openaiapps_sound_")?;
+    let suffix = local.strip_prefix("kit_sound_")?;
     NAMES
         .iter()
         .copied()
@@ -42,14 +43,23 @@ pub(super) fn remote_name(local: &str) -> Option<&'static str> {
 
 type Specs = Arc<[Arc<ToolSpec>]>;
 
-// One immutable schema snapshot per MCP runtime. Cancellation or failure during
-// discovery leaves the cell empty. No token, job, or user content is cached.
+// The slot holds only the most recently selected binding. Each operation takes
+// its own Arc, so replacing the slot cannot switch an in-flight job's account.
+// No lock spans I/O. Failed or cancelled discovery leaves the cell retryable.
 #[derive(Default)]
-pub(super) struct Catalog(tokio::sync::OnceCell<Snapshot>);
+pub(super) struct Catalog(tokio::sync::Mutex<Option<Arc<Snapshot>>>);
 
 struct Snapshot {
     login: transport::Login,
-    tools: Specs,
+    tools: tokio::sync::OnceCell<Specs>,
+}
+
+impl Snapshot {
+    async fn tools(&self) -> Result<&Specs, ToolError> {
+        self.tools
+            .get_or_try_init(|| async { specs(transport::discover(&self.login).await?) })
+            .await
+    }
 }
 
 fn specs(tools: Vec<Value>) -> Result<Specs, ToolError> {
@@ -95,24 +105,38 @@ fn relevant(query: &PreparedQuery) -> bool {
                 | "voices"
                 | "ambience"
                 | "sfx"
-                | "openai"
                 | "openaiapps"
                 | "dialogue"
-                | "generations"
                 | "narration"
         )
     })
 }
 
 impl Catalog {
-    async fn load(&self, storage: &CredentialStorage) -> Result<&Snapshot, ToolError> {
-        self.0
-            .get_or_try_init(|| async {
-                let login = transport::Login::bind(storage).await?;
-                let tools = specs(transport::discover(&login).await?)?;
-                Ok(Snapshot { login, tools })
-            })
-            .await
+    async fn current(
+        &self,
+        storage: &CredentialStorage,
+    ) -> Result<Option<Arc<Snapshot>>, ToolError> {
+        if !storage.is_persistent() {
+            return Ok(None);
+        }
+        let store = storage.clone();
+        let binding = tokio::task::spawn_blocking(move || {
+            crate::provider::openai_auth::stored_binding(&store)
+        })
+        .await
+        .map_err(|_| ToolError::Unavailable("Sound login check failed".into()))?
+        .map_err(|err| ToolError::Unavailable(err.to_string()))?;
+        let mut slot = self.0.lock().await;
+        if slot.as_ref().map(|entry| entry.login.binding()) != binding.as_ref() {
+            *slot = binding.map(|binding| {
+                Arc::new(Snapshot {
+                    login: transport::Login::from_binding(storage.clone(), binding),
+                    tools: tokio::sync::OnceCell::new(),
+                })
+            });
+        }
+        Ok(slot.clone())
     }
 
     pub(super) async fn include(
@@ -121,26 +145,37 @@ impl Catalog {
         query: &PreparedQuery,
         catalog: &mut SearchCatalog,
     ) {
-        if self.0.initialized() {
-            self.include_cached(catalog);
+        let status = query.normalized == "mcp";
+        if (!status && !relevant(query)) || catalog.records.contains_key(SERVER) {
             return;
         }
-        if query.normalized == "mcp" {
+        let snapshot = match self.current(storage).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => return,
+            Err(error) => return insert(catalog, ServerStatus::Error(error.to_string())),
+        };
+        if status && !snapshot.tools.initialized() {
             insert(catalog, ServerStatus::Uninitialized);
-        } else if relevant(query) {
-            match self.load(storage).await {
-                Ok(_) => self.include_cached(catalog),
-                Err(error) => insert(catalog, ServerStatus::Error(error.to_string())),
-            }
+            return;
+        }
+        match snapshot.tools().await {
+            Ok(tools) => publish(catalog, tools),
+            Err(error) => insert(catalog, ServerStatus::Error(error.to_string())),
         }
     }
 
-    pub(super) fn include_cached(&self, catalog: &mut SearchCatalog) {
-        if let Some(snapshot) = self.0.get() {
-            insert(catalog, ServerStatus::Connected);
-            catalog
-                .tools
-                .insert(SERVER.into(), Arc::clone(&snapshot.tools));
+    pub(super) async fn include_cached(
+        &self,
+        storage: &CredentialStorage,
+        catalog: &mut SearchCatalog,
+    ) {
+        if catalog.records.contains_key(SERVER) || self.0.lock().await.is_none() {
+            return;
+        }
+        if let Ok(Some(snapshot)) = self.current(storage).await
+            && let Some(tools) = snapshot.tools.get()
+        {
+            publish(catalog, tools);
         }
     }
 
@@ -149,22 +184,50 @@ impl Catalog {
         storage: &CredentialStorage,
         root: &Path,
         remote: &'static str,
+        args: &Value,
     ) -> Result<Arc<dyn ToolExecutor>, ToolError> {
         let name = local_name(remote);
-        let snapshot = self.load(storage).await?;
-        let spec = snapshot
-            .tools
-            .iter()
-            .find(|spec| spec.name.0 == name)
-            .ok_or_else(|| ToolError::Unavailable(format!("ChatGPT did not offer {remote}")))?;
+        let snapshot = self.current(storage).await?.ok_or_else(|| {
+            ToolError::Unavailable("Run kit auth login openai to use Sound".into())
+        })?;
+        let spec = if remote == "sound.list_generations" && args["local_only"] == true {
+            // Even an expired token suffices for local, account-scoped recovery.
+            let schema = super::object([
+                ("type", "object".into()),
+                (
+                    "properties",
+                    super::object([("local_only", super::object([("const", true.into())]))]),
+                ),
+                ("required", Value::Array(vec!["local_only".into()])),
+                ("additionalProperties", false.into()),
+            ]);
+            Arc::new(ToolSpec::new(
+                ToolName::new(name),
+                "List local Sound receipts",
+                schema,
+            ))
+        } else {
+            snapshot
+                .tools()
+                .await?
+                .iter()
+                .find(|spec| spec.name.0 == name)
+                .cloned()
+                .ok_or_else(|| ToolError::Unavailable(format!("ChatGPT did not offer {remote}")))?
+        };
         let registry = ToolRegistry::new().with(SoundTool {
-            spec: Arc::clone(spec),
+            spec,
             remote,
             login: snapshot.login.clone(),
             root: root.to_owned(),
         });
         Ok(Arc::new(BasicToolExecutor::from_registry(registry)))
     }
+}
+
+fn publish(catalog: &mut SearchCatalog, tools: &Specs) {
+    insert(catalog, ServerStatus::Connected);
+    catalog.tools.insert(SERVER.into(), Arc::clone(tools));
 }
 
 fn insert(catalog: &mut SearchCatalog, status: ServerStatus) {
@@ -249,65 +312,119 @@ mod tests {
             assert_eq!(remote_name(&spec.name.0), Some(*remote));
             assert!(relevant(&PreparedQuery::new(&spec.name.0).unwrap()));
         }
-        assert_eq!(remote_name("mcp_openaiapps_sound_delete_voice"), None);
+        assert_eq!(remote_name("kit_sound_delete_voice"), None);
         assert!(!relevant(&PreparedQuery::new("search Slack").unwrap()));
         assert_eq!(remote_name("mcp_openai_apps_sound_generate_audio"), None);
-        for reserved in [SERVER, "openaiapps_sound"] {
-            assert!(super::super::validate_server_names([reserved.to_string()].iter()).is_err());
-        }
-        assert!(super::super::validate_server_names(["openai".to_string()].iter()).is_ok());
+        assert!(!relevant(&PreparedQuery::new("OpenAI docs").unwrap()));
+        assert_eq!(remote_name("mcp_openaiapps_sound_generate_audio"), None);
+    }
+
+    fn sign_in(storage: &CredentialStorage, account: &str, generation: &str) {
+        let token =
+            crate::provider::openai_auth::test_support::token_record("access", account, generation);
+        let mut record = serde_json::to_value(token).unwrap();
+        record["expires_at"] = 0.into();
+        storage
+            .entry("openai-subscription", "subscription")
+            .save(&serde_json::to_vec(&record).unwrap())
+            .unwrap();
     }
 
     #[tokio::test]
-    async fn sound_status_is_local_and_follows_workspace_login() {
+    async fn sound_status_follows_login_and_replaces_only_the_cache_slot() {
         let dir = tempfile::tempdir().unwrap();
         let storage = CredentialStorage::Filesystem(dir.path().into());
-        let base = connect(None::<&Path>, &[], false, storage.clone())
+        let runtime = connect(None::<&Path>, &[], false, storage.clone())
             .await
             .unwrap();
-        assert!(!base.sound_enabled());
-        assert_eq!(base.search("mcp").await.unwrap()["total_servers"], 0);
-        let token = crate::provider::openai_auth::test_support::token_record(
-            "access",
-            "account",
-            "generation",
-        );
-        storage
-            .entry("openai-subscription", "subscription")
-            .save(&serde_json::to_vec(&token).unwrap())
-            .unwrap();
-        let runtime = base.with_session_servers(vec![], dir.path()).await.unwrap();
-        assert!(runtime.sound_enabled());
+        assert_eq!(runtime.search("mcp").await.unwrap()["total_servers"], 0);
+        sign_in(&storage, "a", "first");
         let status = runtime.search("mcp").await.unwrap();
         assert_eq!(status["servers"][0]["name"], SERVER);
         assert_eq!(status["servers"][0]["status"], "available");
+        let slot = &runtime.inner.sound;
+        let initial = slot.current(&storage).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(
+            &initial,
+            &slot.current(&storage).await.unwrap().unwrap()
+        ));
+        sign_in(&storage, "a", "second");
+        assert!(!Arc::ptr_eq(
+            &initial,
+            &slot.current(&storage).await.unwrap().unwrap()
+        ));
+        sign_in(&storage, "b", "third");
+        assert_eq!(
+            slot.current(&storage)
+                .await
+                .unwrap()
+                .unwrap()
+                .login
+                .account(),
+            "b"
+        );
+        assert_eq!(initial.login.account(), "a");
         storage
             .entry("openai-subscription", "subscription")
             .delete()
             .unwrap();
-        let failure = runtime.search("sound").await.unwrap();
-        assert_eq!(failure["servers"][0]["status"], "error");
-        assert_eq!(
-            runtime.search("mcp").await.unwrap()["servers"][0]["status"],
-            "available"
-        );
-        assert!(!base.sound_enabled());
+        assert_eq!(runtime.search("mcp").await.unwrap()["total_servers"], 0);
+        assert!(slot.current(&storage).await.unwrap().is_none());
     }
 
     #[tokio::test]
-    #[ignore = "requires KIT_SOUND_CREDENTIAL_DIR; reads the public VoiceCaster catalog without generating audio"]
-    async fn live_sound_voicecaster() {
+    async fn configured_names_remain_available_to_their_owners() {
+        for server in [SERVER, "openaiapps_staging", "openaiapps_sound"] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("mcp.json");
+            std::fs::write(
+                &config,
+                json!({"mcpServers":{(server):{"command":"unused"}}}).to_string(),
+            )
+            .unwrap();
+            let runtime = super::super::connect_with_initialization(
+                Some(config.as_path()),
+                &[],
+                false,
+                CredentialStorage::Memory,
+                false,
+            )
+            .await
+            .unwrap();
+            assert!(runtime.inner.servers.read().await.contains_key(server));
+        }
+    }
+
+    #[tokio::test]
+    async fn local_history_works_with_cold_catalog_and_expired_access_token() {
         let dir = tempfile::tempdir().unwrap();
-        let storage = CredentialStorage::Filesystem(
-            std::env::var_os("KIT_SOUND_CREDENTIAL_DIR").unwrap().into(),
-        );
-        let runtime = connect(None::<&Path>, &[], false, storage).await.unwrap();
-        let name = "mcp_openaiapps_sound_list_voices";
-        let search = runtime.search(name).await.unwrap();
-        let server = &search["servers"][0];
-        assert_eq!(server["available_tool_count"], 7);
-        assert_eq!(server["tools"][0]["name"], name);
-        let tool = McpTool::new(runtime).with_root(dir.path().into());
+        let storage = CredentialStorage::Filesystem(dir.path().into());
+        let runtime = connect(None::<&Path>, &[], false, storage.clone())
+            .await
+            .unwrap();
+        let tool = McpTool::new(runtime.clone()).with_root(dir.path().into());
+        for account in ["first", "other"] {
+            sign_in(&storage, account, account);
+            let data = dispatch(
+                &tool,
+                "kit_sound_list_generations",
+                json!({"local_only":true}),
+            )
+            .await;
+            assert!(data["data"]["generations"].is_array());
+            let current = runtime
+                .inner
+                .sound
+                .current(&storage)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(current.login.account(), account);
+            assert!(!current.tools.initialized());
+        }
+    }
+
+    async fn dispatch(tool: &McpTool, name: &str, args: Value) -> Value {
         let scope = ToolExecutionScope {
             executor: Arc::clone(&tool.executor),
             session_id: SessionId::new("sound"),
@@ -320,7 +437,7 @@ mod tests {
         let request = ToolRequest::new(
             "call",
             "tool",
-            json!({"name":name,"args":{"source":"voicecaster"}}),
+            json!({"name":name,"args":args}),
             "sound",
             "turn",
         );
@@ -328,6 +445,24 @@ mod tests {
         let ToolOutput::Structured(data) = answer.result.output else {
             panic!("missing structured response")
         };
+        data
+    }
+
+    #[tokio::test]
+    #[ignore = "requires KIT_SOUND_CREDENTIAL_DIR; reads the public VoiceCaster catalog without generating audio"]
+    async fn live_sound_voicecaster() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = CredentialStorage::Filesystem(
+            std::env::var_os("KIT_SOUND_CREDENTIAL_DIR").unwrap().into(),
+        );
+        let runtime = connect(None::<&Path>, &[], false, storage).await.unwrap();
+        let name = "kit_sound_list_voices";
+        let search = runtime.search(name).await.unwrap();
+        let server = &search["servers"][0];
+        assert_eq!(server["available_tool_count"], 7);
+        assert_eq!(server["tools"][0]["name"], name);
+        let tool = McpTool::new(runtime).with_root(dir.path().into());
+        let data = dispatch(&tool, name, json!({"source":"voicecaster"})).await;
         assert!(
             data["data"]["voices"]
                 .as_array()

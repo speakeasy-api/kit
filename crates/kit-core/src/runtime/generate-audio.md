@@ -1,6 +1,6 @@
 # Generate audio with ChatGPT Sound
 
-Use `tool_search({query: "sound"})` and inspect the returned input schemas. Search for a specific tool by name if the list is incomplete. Only use tools from `openaiapps` with the `mcp_openaiapps_sound_` prefix. Sound uses the user's ChatGPT subscription. If unavailable, check `kit auth status openai` with the runtime's credential store and explain any access limitation.
+Use `tool_search({query: "sound"})` and inspect the returned input schemas. Search for a specific tool by name if the list is incomplete. Only use built-in `kit_sound_` tools. Sound uses the user's ChatGPT subscription. If unavailable, check `kit auth status openai` with the runtime's credential store and explain any access limitation.
 
 ## Choose a tool
 
@@ -17,12 +17,12 @@ After discovery, a five-second effect might look like this:
 
 ```runlet
 return tool({
-  name: "mcp_openaiapps_sound_generate_audio",
+  name: "kit_sound_generate_audio",
   args: {seconds: 5, caption: {description: "Two steel swords clash three times, with a final ring fading at five seconds. No speech or music."}},
   timeout_seconds: 1200
 })
 ```
 
-Never wrap generation or voice creation in a retry. A cancellation, timeout or lost response can still consume quota. For pending tasks, respect the suggested wait and use `get_audio_result` with the returned handle. After cancellation or timeout, check `list_generations` with `local_only: true` for the most recent pending handle in this session. Use `get_audio_result` to check its current status. If needed, use `list_generations` without that flag to search account history. Stop on a block or uncertain submission; do not generate a replacement.
+Never wrap generation or voice creation in a retry. A cancellation, timeout or lost response can still consume quota. For pending tasks, respect the suggested wait and use `get_audio_result` with the returned handle. After cancellation or timeout, check `list_generations` with `local_only: true` for recent acknowledged handles in this session. Use `get_audio_result` to check its current status. If needed, use `list_generations` without that flag to search account history. Stop on a block or uncertain submission; do not generate a replacement.
 
 Return the WAV File and share its local path. Keep task and continuation handles in this session. Do not expose signed URLs or private state. Check duration and report any quality warnings. Do not claim to have listened unless you did. Play the file only on request.

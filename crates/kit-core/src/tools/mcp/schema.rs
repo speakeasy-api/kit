@@ -254,9 +254,11 @@ impl Tool for ToolSchema {
             .runtime
             .discovery_catalog(false, super::login::Reload::Discover)
             .await?;
-        if let Some(sound) = &self.runtime.inner.sound {
-            sound.include_cached(&mut catalog);
-        }
+        self.runtime
+            .inner
+            .sound
+            .include_cached(&self.runtime.inner.credential_storage, &mut catalog)
+            .await;
         let output = tokio::task::spawn_blocking(move || {
             for (server, tools) in catalog.tools {
                 for spec in tools.iter() {

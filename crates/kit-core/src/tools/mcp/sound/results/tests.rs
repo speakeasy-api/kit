@@ -143,32 +143,22 @@ async fn missing_wav_keeps_a_recovery_handle_and_drops_resource_links() {
     let store = Receipts::scoped(temp.path().into(), "one", "account");
     let mut raw = reply();
     raw["content"][0]["size"] = 0.into();
-    let parsed = Reply::parse(&raw);
-    let handle = store.save("private_task").unwrap();
-    let out = finish(temp.path(), "s", store, raw, parsed, Some(handle.clone()))
-        .await
-        .unwrap();
+    let login = test_login(temp.path(), "account").await;
+    let context = Task {
+        root: temp.path(),
+        session: "one",
+        account: login.account(),
+        receipts: store.clone(),
+        submission: true,
+    };
+    let mut operation = transport::Operation::new(&login);
+    let out = settle(&mut operation, context, None, raw).await.unwrap();
+    let handle = store.recent().unwrap().remove(0);
+    assert_eq!(store.load(&handle).unwrap(), "private_task");
     assert_eq!(out["status"], "download_failed");
     assert_eq!(out["task_id"], handle);
     assert!(!out.to_string().contains("SECRET"));
     assert!(!out.to_string().contains("private_task"));
-}
-
-#[tokio::test]
-async fn rejects_truncated_oversize_and_partial_downloads() {
-    let response = |status| {
-        reqwest::Response::from(
-            axum::http::Response::builder()
-                .status(status)
-                .body("RIFF")
-                .unwrap(),
-        )
-    };
-    assert_eq!(media::read_wav(response(200), 4).await.unwrap(), b"RIFF");
-    assert!(media::read_wav(response(200), 3).await.is_err());
-    assert!(media::read_wav(response(200), 5).await.is_err());
-    assert!(media::read_wav(response(206), 4).await.is_err());
-    assert!(media::read_wav(response(307), 4).await.is_err());
 }
 
 #[tokio::test]
@@ -205,15 +195,23 @@ async fn cancelled_poll_reopens_only_the_current_accounts_last_pending_handle() 
     let login = test_login(root, "account-one").await;
     let base = root.join("receipts");
     let store = Receipts::scoped(base.clone(), "session", login.account());
-    assert_eq!(store.last_pending().unwrap(), None);
+    assert!(store.recent().unwrap().is_empty());
     let mut pending = reply();
     pending["structuredContent"] = json!({"status":"pending","retry_after_seconds":120});
-    // Keep the virtual clock paused until the private pointer exists, then
+    let context = Task {
+        root,
+        session: "session",
+        account: login.account(),
+        receipts: store.clone(),
+        submission: true,
+    };
+    let mut operation = transport::Operation::new(&login);
+    // Keep the virtual clock paused until the private index exists, then
     // cancel the result future before a read-only status check can start.
     tokio::select! {
-        result = settle(&login,root,"session", store.clone(),None,pending) => panic!("poll stopped before cancellation: {result:?}"),
+        result = settle(&mut operation,context,None,pending) => panic!("poll stopped before cancellation: {result:?}"),
         () = async {
-            while store.last_pending().unwrap().is_none() {
+            while store.recent().unwrap().is_empty() {
                 tokio::task::yield_now().await;
             }
         } => {}
@@ -236,7 +234,7 @@ async fn cancelled_poll_reopens_only_the_current_accounts_last_pending_handle() 
         Receipts::scoped(base, "another_session", login.account()),
     ] {
         assert!(foreign.load(handle).is_err());
-        assert_eq!(foreign.last_pending().unwrap(), None);
+        assert!(foreign.recent().unwrap().is_empty());
         assert_ne!(foreign.save("private_task").unwrap(), handle);
         assert!(foreign.load(handle).is_err());
     }
@@ -249,6 +247,21 @@ async fn local_history_never_submits_a_remote_query() {
     let mut schema = json!({"properties":{"limit":{"type":"integer"}}});
     adapt_schema(LIST, &mut schema);
     assert_eq!(schema["properties"]["local_only"]["type"], "boolean");
+    let validator = jsonschema::validator_for(&schema).unwrap();
+    assert!(validator.is_valid(&json!({"local_only":true})));
+    assert!(validator.is_valid(&json!({"local_only":false,"limit":1})));
+    assert!(validator.is_valid(&json!({"after":"cursor","limit":1})));
+    for args in [
+        json!({"local_only":true,"limit":1}),
+        json!({"local_only":true,"after":"cursor"}),
+    ] {
+        assert!(!validator.is_valid(&args));
+        assert!(
+            invoke(&login, temp.path(), "test", LIST, args)
+                .await
+                .is_err()
+        );
+    }
     let result = invoke(
         &login,
         temp.path(),
@@ -259,4 +272,91 @@ async fn local_history_never_submits_a_remote_query() {
     .await
     .unwrap();
     assert_eq!(result["data"]["generations"], json!([]));
+}
+
+#[test]
+fn queued_receipts_are_checked_once_and_rejections_hide_diagnostics() {
+    for raw in [
+        json!({"structuredContent":{"task_id":"job","status":"queued"}}),
+        json!({"content":[{"text":"Task ID: job\nStatus: queued"}]}),
+    ] {
+        let reply = Reply::parse(&raw);
+        assert_eq!(reply.status, "unknown");
+        assert_eq!(reply.next_check(false), Some(Duration::ZERO));
+        assert_eq!(reply.next_check(true), None);
+    }
+    let raw = json!({"isError":true,"content":[{"text":"https://example.invalid/SECRET"}]});
+    for name in [LIST, GET, "sound.get_voice", "sound.list_voices"] {
+        let error = check_response(name, &raw).unwrap_err().to_string();
+        assert!(error.contains("Check"));
+        assert!(!error.contains("SECRET"));
+        assert!(!error.contains("resubmit"));
+    }
+    assert!(check_response("sound.generate_audio", &raw).is_ok());
+}
+
+#[test]
+fn concurrent_acknowledgements_survive_and_recent_handles_are_bounded() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Receipts::scoped(dir.path().into(), "session", "account");
+    let prior = store.save("legacy").unwrap();
+    let index = store.directory.join("last_pending");
+    std::fs::write(&index, &prior).unwrap();
+    assert_eq!(store.recent().unwrap(), [prior]);
+    std::thread::scope(|scope| {
+        for id in ["first", "second"] {
+            let receipts = &store;
+            scope.spawn(move || receipts.acknowledge(id).unwrap());
+        }
+    });
+    let mut tasks: Vec<_> = store
+        .recent()
+        .unwrap()
+        .iter()
+        .map(|h| store.load(h).unwrap())
+        .collect();
+    tasks.sort();
+    assert_eq!(tasks, ["first", "legacy", "second"]);
+    for n in 0..35 {
+        store.acknowledge(&format!("task{n}")).unwrap();
+    }
+    let first = store.acknowledge("task33").unwrap();
+    let handles = store.recent().unwrap();
+    assert_eq!(handles.len(), 32);
+    assert_eq!(handles[0], first);
+    assert_eq!(store.load(&handles[1]).unwrap(), "task34");
+    assert_eq!(store.load(&handles[31]).unwrap(), "task3");
+    std::fs::remove_file(store.directory.join(&handles[0])).unwrap();
+    std::fs::write(store.directory.join(&handles[1]), "tampered").unwrap();
+    let newest = store.acknowledge("latest").unwrap();
+    let retained = store.recent().unwrap();
+    assert_eq!(retained[0], newest);
+    assert_eq!(retained[1..], handles[2..]);
+    std::fs::write(&index, "not-a-handle").unwrap();
+    assert!(store.recent().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_status_check_keeps_an_acknowledged_submission_recoverable() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let login = test_login(root, "original").await;
+    let store = Receipts::scoped(root.join("receipts"), "session", login.account());
+    let context = Task {
+        root,
+        session: "session",
+        account: login.account(),
+        receipts: store.clone(),
+        submission: true,
+    };
+    let mut operation = transport::Operation::new(&login);
+    // Change the login before the first read-only lookup. The bound operation
+    // must stop without contacting the service or losing the original handle.
+    let _other = test_login(root, "other").await;
+    let reply = json!({"structuredContent":{"task_id":"job","status":"queued"}});
+    let response = settle(&mut operation, context, None, reply).await.unwrap();
+    assert_eq!(response["status"], "unknown");
+    let handle = response["task_id"].as_str().unwrap();
+    assert_eq!(store.load(handle).unwrap(), "job");
+    assert_eq!(store.recent().unwrap(), [handle]);
 }

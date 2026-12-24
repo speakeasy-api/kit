@@ -2419,7 +2419,8 @@ impl Runtime {
             }
         });
         children.register(observe_shared(Arc::new(
-            mcp_skills::InventorySkillTool::new(local, mcp.clone()).with_sound(mcp.sound_enabled()),
+            mcp_skills::InventorySkillTool::new(local, mcp.clone())
+                .with_sound(mcp.supports_sound()),
         )));
         if let Some(hooks) = &self.hooks {
             children = crate::ahp::hooked_tools(children, hooks);

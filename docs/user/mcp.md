@@ -12,9 +12,9 @@ Use `kit config set mcp_config ~/.kit/mcp.json` to select the global MCP file, `
 
 Ask Kit, for example: “Generate a five-second sound effect of two swords clashing. Give me the WAV path.” Kit saves the WAV locally. Open it in your preferred player or ask Kit to play it. You can also request speech, dialogue, ambience or original instrumental music.
 
-If Sound is missing, check `kit auth status openai` with the same credential store and ask Kit to search for `sound`. The bundled `audiogen:generate-audio` skill guides the agent through the Sound tools on `openaiapps`. Availability depends on your account.
+If Sound is missing, check `kit auth status openai` with the same credential store and ask Kit to search for `sound`. The bundled `audiogen:generate-audio` skill guides the agent through the built-in `kit_sound_` tools. Availability depends on your account.
 
-If you cancel or a request times out, the generation may still finish and use quota. Ask Kit to check the most recent pending request in this session or search Sound history before requesting another take. To extend a clip, continue in the same Kit session so Kit can use its saved continuation handle.
+If you cancel or a request times out, the generation may still finish and use quota. Ask Kit to check recent acknowledged requests in this session or search Sound history before requesting another take. To extend a clip, continue in the same Kit session so Kit can use its saved continuation handle.
 
 ## Use a deployment-provided workload assertion
 

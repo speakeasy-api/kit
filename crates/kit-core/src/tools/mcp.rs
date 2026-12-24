@@ -178,7 +178,7 @@ pub struct McpRuntime {
 }
 
 struct Inner {
-    sound: Option<sound::Catalog>,
+    sound: sound::Catalog,
     healthy: Arc<AtomicBool>,
     manager: Mutex<McpServerManager>,
     refresh: refresh::Refresh,
@@ -1365,11 +1365,6 @@ fn prepare_config(
 fn validate_server_names<'a>(names: impl Iterator<Item = &'a String>) -> Result<(), String> {
     let names = names.collect::<Vec<_>>();
     for (index, name) in names.iter().enumerate() {
-        if name.as_str() == sound::SERVER || name.starts_with("openaiapps_") {
-            return Err(format!(
-                "MCP server name {name:?} is reserved for ChatGPT Sound"
-            ));
-        }
         for other in &names[index + 1..] {
             if name
                 .strip_prefix(other.as_str())
@@ -1967,15 +1962,14 @@ async fn connect_inner(
         plugin_source,
         interactive_oauth_enabled,
         credential_storage,
-    )
-    .await?;
+    )?;
     if eager_initialization {
         runtime.spawn_eager_initialization();
     }
     Ok(runtime)
 }
 
-async fn build_runtime(
+fn build_runtime(
     source_states: Vec<SourceState>,
     plugin_prepared: PreparedServers,
     plugin_entries: ServerFingerprints,
@@ -2014,22 +2008,12 @@ async fn build_runtime(
             credential_storage: credential_storage.clone(),
         },
     )));
-    let storage = credential_storage.clone();
-    let sound_enabled = storage.is_persistent()
-        && tokio::task::spawn_blocking(move || {
-            crate::provider::openai_auth::has_credentials(&storage).unwrap_or(false)
-        })
-        .await
-        .unwrap_or(false);
     let runtime = McpRuntime::new(
         manager,
         servers,
         challenges,
         (oauth_sessions, active_replays, healthy),
-        (
-            credential_storage,
-            sound_enabled.then(sound::Catalog::default),
-        ),
+        credential_storage,
         ReloadState {
             sources: source_states,
             entries,
@@ -2185,7 +2169,6 @@ impl McpRuntime {
             self.inner.interactive_oauth_enabled,
             self.inner.credential_storage.clone(),
         )
-        .await
     }
 
     /// Rebuild workspace sources privately. Only immutable configuration is
@@ -2247,7 +2230,6 @@ impl McpRuntime {
             self.inner.interactive_oauth_enabled,
             self.inner.credential_storage.clone(),
         )
-        .await
     }
 
     fn ensure_healthy(&self) -> Result<(), String> {
@@ -2273,7 +2255,7 @@ impl McpRuntime {
         servers: Arc<RwLock<BTreeMap<String, ServerRecord>>>,
         challenges: Arc<Mutex<BTreeMap<String, AuthRequest>>>,
         oauth: (OAuthSessions, ActiveReplays, Arc<AtomicBool>),
-        (credential_storage, sound): (CredentialStorage, Option<sound::Catalog>),
+        credential_storage: CredentialStorage,
         reload: ReloadState,
         interactive_oauth_enabled: bool,
     ) -> Self {
@@ -2282,7 +2264,7 @@ impl McpRuntime {
         let plugin_source = reload.plugin_source.clone();
         Self {
             inner: Arc::new(Inner {
-                sound,
+                sound: sound::Catalog::default(),
                 healthy,
                 manager: Mutex::new(manager),
                 refresh: refresh::Refresh::default(),
@@ -2311,8 +2293,8 @@ impl McpRuntime {
         }
     }
 
-    pub(crate) fn sound_enabled(&self) -> bool {
-        self.inner.sound.is_some()
+    pub(crate) fn supports_sound(&self) -> bool {
+        self.inner.credential_storage.is_persistent()
     }
 
     pub fn catalog(&self) -> CatalogReader {
@@ -3389,11 +3371,10 @@ impl McpRuntime {
         let mut catalog = self
             .discovery_catalog(include_events, login::Reload::Search(query.to_owned()))
             .await?;
-        if let Some(sound) = &self.inner.sound {
-            sound
-                .include(&self.inner.credential_storage, &prepared, &mut catalog)
-                .await;
-        }
+        self.inner
+            .sound
+            .include(&self.inner.credential_storage, &prepared, &mut catalog)
+            .await;
         let events = if include_events && catalog.events_incomplete {
             event_search::Matches::incomplete()
         } else {
@@ -4753,17 +4734,15 @@ impl McpTool {
         let timeout_name = name.clone();
         let call = tokio::time::timeout(timeout, async {
             if let Some(remote) = sound {
-                let catalog = self.runtime.inner.sound.as_ref().ok_or_else(|| {
-                    ToolError::Unavailable(
-                        "Run kit auth login openai and restart Kit to use Sound".into(),
-                    )
-                })?;
                 let root = self
                     .root
                     .as_deref()
                     .ok_or_else(|| ToolError::Unavailable("Sound requires a Kit session".into()))?;
-                let executor = catalog
-                    .executor(&self.runtime.inner.credential_storage, root, remote)
+                let executor = self
+                    .runtime
+                    .inner
+                    .sound
+                    .executor(&self.runtime.inner.credential_storage, root, remote, &args)
                     .await?;
                 let scope = ToolExecutionScope { executor, ..scope };
                 let child = ToolRequest::new(
@@ -4989,7 +4968,7 @@ pub fn empty() -> McpRuntime {
         servers,
         challenges,
         (oauth_sessions, active_replays, healthy),
-        (credential_storage, None),
+        credential_storage,
         ReloadState {
             sources: Vec::new(),
             entries: BTreeMap::new(),
@@ -5478,7 +5457,7 @@ fn render_search_scoped(
         }
         // Only relevant searches include a failed built-in Sound discovery.
         // Its service name need not occur in a query such as "speech".
-        if name == sound::SERVER {
+        if name == sound::SERVER && record.fingerprint == sound::SERVER.as_bytes() {
             strong_servers.push((name.as_str(), 0));
             continue;
         }

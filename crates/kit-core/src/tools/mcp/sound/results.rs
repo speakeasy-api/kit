@@ -13,7 +13,6 @@ use tokio::{
 };
 
 use super::{super::object, transport};
-use crate::managed_files::FileStore;
 use media::Link;
 use receipt::Receipts;
 
@@ -40,8 +39,16 @@ pub(super) fn adapt_schema(name: &str, schema: &mut Value) {
         if name == LIST {
             properties.insert("local_only".into(), object([
                 ("type", "boolean".into()),
-                ("description", "Return only the last task that needed polling for this account and session. It may already have finished. Do not combine with pagination.".into()),
+                ("description", "List up to 32 recently acknowledged tasks in this account and session, newest first. Check current status with get_audio_result. Do not combine with pagination.".into()),
             ]));
+            schema["if"] = object([
+                (
+                    "properties",
+                    object([("local_only", object([("const", true.into())]))]),
+                ),
+                ("required", Value::Array(vec!["local_only".into()])),
+            ]);
+            schema["then"] = object([("maxProperties", 1.into())]);
             return;
         }
         let field = match name {
@@ -58,8 +65,43 @@ pub(super) fn adapt_schema(name: &str, schema: &mut Value) {
     }
 }
 
-async fn lookup(login: &transport::Login, task: &str) -> Result<Value, ToolError> {
-    transport::call(login, GET, object([("task_id", task.into())])).await
+// MCP tool-level errors are not transport errors. Never return arbitrary
+// diagnostic text: it may include a signed link or a remote task ID.
+fn check_response(name: &str, result: &Value) -> Result<(), ToolError> {
+    if result["isError"] != true {
+        return Ok(());
+    }
+    match name {
+        LIST => Err(failure(
+            "Sound rejected the history query. Check the pagination arguments and account access.",
+        )),
+        GET => Err(failure(
+            "Sound rejected the task lookup. Check the clip in this account's history.",
+        )),
+        "sound.list_voices" => Err(failure(
+            "Sound rejected the voice query. Check the source and pagination arguments.",
+        )),
+        "sound.get_voice" => Err(failure(
+            "Sound rejected the voice lookup. Check the voice ID and preview option.",
+        )),
+        _ => Ok(()), // Retain submission receipts even on an uncertain outcome.
+    }
+}
+
+async fn lookup(operation: &mut transport::Operation<'_>, task: &str) -> Result<Value, ToolError> {
+    let result = operation
+        .call(GET, object([("task_id", task.into())]))
+        .await?;
+    check_response(GET, &result)?;
+    Ok(result)
+}
+
+struct Task<'a> {
+    root: &'a Path,
+    session: &'a str,
+    account: &'a str,
+    receipts: Receipts,
+    submission: bool,
 }
 
 pub(super) async fn invoke(
@@ -93,6 +135,7 @@ pub(super) async fn invoke(
             return local_history(receipts).await;
         }
     }
+    let mut operation = transport::Operation::new(login);
     let field = if name == GET {
         "task_id"
     } else {
@@ -110,7 +153,7 @@ pub(super) async fn invoke(
         args[field] = if name == GET {
             Value::String(id)
         } else {
-            let previous = lookup(login, &id).await?;
+            let previous = lookup(&mut operation, &id).await?;
             let prior = Reply::parse(&previous);
             Link::continuation(&previous)
                 .filter(|_| {
@@ -121,15 +164,23 @@ pub(super) async fn invoke(
         };
     }
     let task = args["task_id"].as_str().map(str::to_owned);
-    let result = transport::call(login, name, args).await?;
-    settle(login, root, session, receipts, task, result).await
+    let result = operation.call(name, args).await?;
+    check_response(name, &result)?;
+    let context = Task {
+        root,
+        session,
+        account: login.account(),
+        receipts,
+        submission: matches!(name, EXTEND | "sound.generate_audio" | "sound.create_voice"),
+    };
+    settle(&mut operation, context, task, result).await
 }
 
 async fn local_history(receipts: Receipts) -> Result<Value, ToolError> {
-    let last = spawn_blocking(move || receipts.last_pending())
+    let handles = spawn_blocking(move || receipts.recent())
         .await
         .map_err(|_| failure("Cannot open Sound recovery handle"))??;
-    let rows = last
+    let rows = handles
         .into_iter()
         .map(|handle| object([("task_id", handle.into())]))
         .collect();
@@ -140,10 +191,8 @@ async fn local_history(receipts: Receipts) -> Result<Value, ToolError> {
 }
 
 async fn settle(
-    login: &transport::Login,
-    root: &Path,
-    session: &str,
-    receipts: Receipts,
+    operation: &mut transport::Operation<'_>,
+    context: Task<'_>,
     mut task: Option<String>,
     mut result: Value,
 ) -> Result<Value, ToolError> {
@@ -154,32 +203,29 @@ async fn settle(
         let reply = Reply::parse(&result);
         if let Some(remote) = reply.task.as_ref() {
             if task.as_ref().is_some_and(|known| known != remote) {
-                return Err(failure("Sound returned a different task; do not resubmit"));
+                return Err(failure(
+                    "Sound returned a different task. Check Sound history.",
+                ));
             }
             task = Some(remote.clone());
         }
         if handle.is_none()
             && let Some(id) = task.clone()
         {
-            let store = receipts.clone();
-            let pending = reply.next_check(checked_unknown).is_some();
+            // Commit before the first poll, metadata processing, or download.
+            // spawn_blocking finishes the commit even if the waiter is dropped.
+            let store = context.receipts.clone();
             handle = Some(
-                spawn_blocking(move || {
-                    let handle = store.save(&id)?;
-                    if pending {
-                        store.remember_pending(&handle)?;
-                    }
-                    Ok::<_, ToolError>(handle)
-                })
-                .await
-                .map_err(|_| failure("Cannot save Sound receipt"))??,
+                spawn_blocking(move || store.acknowledge(&id))
+                    .await
+                    .map_err(|_| failure("Cannot save Sound receipt"))??,
             );
         }
         let Some(wait) = reply.next_check(checked_unknown) else {
-            return finish(root, session, receipts, result, reply, handle).await;
+            return finish(context, result, reply, handle).await;
         };
         let Some(task) = &task else {
-            return Err(failure("Cannot check Sound status; do not resubmit"));
+            return Err(failure("Cannot check Sound status. Check Sound history."));
         };
         checked_unknown |= reply.status == "unknown";
         // The caller's cancellation drops both wait and lookup. Only the
@@ -192,17 +238,22 @@ async fn settle(
             ]));
         }
         sleep(wait).await;
-        let Ok(Ok(next)) = timeout_at(deadline, lookup(login, task)).await else {
-            return Ok(object([
-                ("status", "unknown".into()),
-                ("task_id", handle.into()),
-                (
-                    "message",
-                    "Could not check Sound status. Do not resubmit.".into(),
-                ),
-            ]));
-        };
-        result = next;
+        match timeout_at(deadline, lookup(operation, task)).await {
+            Ok(Ok(next)) => result = next,
+            Ok(Err(error)) if !context.submission => return Err(error),
+            Ok(Err(_)) | Err(_) => {
+                // The original submission was acknowledged. A failed lookup
+                // cannot tell us whether it finished. Preserve the handle.
+                return Ok(object([
+                    ("status", "unknown".into()),
+                    ("task_id", handle.into()),
+                    (
+                        "message",
+                        "Could not check Sound status. Use get_audio_result to check again.".into(),
+                    ),
+                ]));
+            }
+        }
     }
 }
 
@@ -253,8 +304,13 @@ impl Reply {
             "unconfirmed" => "unconfirmed",
             _ if error => "failed",
             "pending" => "pending",
-            "unknown" => "unknown",
-            _ => "completed",
+            "" if metadata.get("status").is_none()
+                && !lines().any(|s| s.starts_with("Status:")) =>
+            {
+                "completed"
+            }
+            "completed" => "completed",
+            _ => "unknown",
         };
         let delay = metadata["retry_after_seconds"]
             .as_u64()
@@ -288,19 +344,26 @@ impl Reply {
 }
 
 async fn finish(
-    root: &Path,
-    session: &str,
-    store: Receipts,
+    context: Task<'_>,
     result: Value,
     reply: Reply,
     handle: Option<String>,
 ) -> Result<Value, ToolError> {
+    let Task {
+        root,
+        session,
+        account,
+        receipts: store,
+        submission,
+    } = context;
     let mut out = object([("status", reply.status.into())]);
     if let Some(handle) = &handle {
         out["task_id"] = Value::String(handle.clone());
     }
     if reply.status != "completed" {
-        out["message"] = "Do not resubmit this request.".into();
+        if submission {
+            out["message"] = "Do not resubmit this request.".into();
+        }
         return Ok(out);
     }
     let data = spawn_blocking(move || metadata(&store, &reply.metadata))
@@ -315,24 +378,11 @@ async fn finish(
     let link = Link::wav(&result);
     if handle.is_some() && !matches!(link, Ok(Some(_))) {
         out["status"] = "download_failed".into();
-        out["message"] = "No usable WAV. Check Sound history. Do not resubmit.".into();
+        out["message"] = "No usable WAV. Check Sound history.".into();
         return Ok(out);
     }
     if let Some(wav) = link? {
-        let files = FileStore::new(root);
-        let session = session.to_owned();
-        let file = async {
-            let bytes = wav.download().await?;
-            spawn_blocking(move || {
-                let file = files
-                    .import_wav(&session, &bytes)
-                    .map_err(ToolError::ExecutionFailed)?;
-                serde_json::to_value(file).map_err(|_| failure("Cannot return Sound WAV"))
-            })
-            .await
-            .map_err(|_| failure("Could not save Sound WAV"))?
-        }
-        .await;
+        let file = media::deliver(wav, root, session, account, handle.as_deref()).await;
         match file {
             Ok(file) => out["file"] = file,
             Err(_) if handle.is_some() => {
@@ -345,7 +395,9 @@ async fn finish(
             out["source_state"] = out["task_id"].clone();
         }
     } else if out.get("data").is_none() {
-        return Err(failure("Sound returned no usable result; do not resubmit"));
+        return Err(failure(
+            "Sound returned no usable result. Check Sound history.",
+        ));
     }
     Ok(out)
 }
