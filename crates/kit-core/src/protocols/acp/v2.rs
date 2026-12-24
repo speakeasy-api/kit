@@ -3880,14 +3880,23 @@ impl SessionCursorTracker {
         }
     }
 
-    fn take_dirty_snapshot(&mut self) -> Option<(PathBuf, crate::session::DurableForkCursorStore)> {
-        if !self.dirty {
+    fn take_dirty(&mut self) -> Option<(&Path, &crate::session::DurableForkCursorStore)> {
+        if !std::mem::take(&mut self.dirty) {
             return None;
         }
-        self.dirty = false;
-        self.root
-            .as_ref()
-            .map(|root| (root.clone(), self.store.clone()))
+        Some((self.root.as_deref()?, &self.store))
+    }
+
+    // Attachment defers publication until after the tracker moves into the actor.
+    fn take_dirty_snapshot(&mut self) -> Option<(PathBuf, crate::session::DurableForkCursorStore)> {
+        self.take_dirty()
+            .map(|(root, store)| (root.to_owned(), store.clone()))
+    }
+
+    fn flush_dirty(&mut self) {
+        if let Some((root, store)) = self.take_dirty() {
+            crate::session::save_fork_cursors(root, store);
+        }
     }
 
     fn ensure_issued(
@@ -3950,9 +3959,7 @@ impl SessionCursorTracker {
             && current_gen == self.cached_replace_generation
             && transcript.len() >= self.cached_transcript_len;
         if can_reuse && transcript.len() == self.cached_transcript_len {
-            if let Some((root, store)) = self.take_dirty_snapshot() {
-                crate::session::save_fork_cursors(&root, &store);
-            }
+            self.flush_dirty();
             return;
         }
         let mut old_digests = std::mem::take(&mut self.cached_digests);
@@ -4164,9 +4171,7 @@ impl SessionCursorTracker {
             self.cached_transcript_len = 0;
         }
 
-        if let Some((root, store)) = self.take_dirty_snapshot() {
-            crate::session::save_fork_cursors(&root, &store);
-        }
+        self.flush_dirty();
     }
 }
 
@@ -12162,6 +12167,10 @@ for line in sys.stdin:
             appended_updates.push(update);
         });
         assert_eq!(appended_updates.len(), 2);
+        assert_eq!(
+            crate::session::load_fork_cursors(root.path(), &session_id.to_string(), None),
+            tracker.store
+        );
 
         // Rewriting a retained item with a replace_generation bump revokes the stale cursor.
         let a1_cursor = tracker
@@ -12179,5 +12188,9 @@ for line in sys.stdin:
         });
         assert!(tracker.resolve_fork_prefix(&extended, &a1_cursor).is_err());
         assert!(rewrite_updates.len() >= 2);
+        assert_eq!(
+            crate::session::load_fork_cursors(root.path(), &session_id.to_string(), None),
+            tracker.store
+        );
     }
 }
