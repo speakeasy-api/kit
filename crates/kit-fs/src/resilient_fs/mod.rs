@@ -778,6 +778,9 @@ struct LeaseInner {
 }
 impl LeaseInner {
     fn check(&self) -> io::Result<()> {
+        self.check_inner(None)
+    }
+    fn check_inner(&self, pin: Option<&mut AppendParent>) -> io::Result<()> {
         let mut fenced = lock(&self.fenced)?;
         if let Some(kind) = *fenced {
             if kind == io::ErrorKind::NotFound {
@@ -793,7 +796,10 @@ impl LeaseInner {
             }
             return Err(kind.into());
         }
-        let result = self.native.check();
+        let result = match pin {
+            Some(parent) => self.native.check_for_append(parent),
+            None => self.native.check(),
+        };
         if let Err(e) = &result {
             *fenced = Some(e.kind());
         }
@@ -1283,8 +1289,11 @@ impl Fs {
         }
     }
     fn authority(&self, path: &Path) -> io::Result<()> {
+        self.check_authority(path, None)
+    }
+    fn check_authority(&self, path: &Path, pin: Option<&mut AppendParent>) -> io::Result<()> {
         if let Some(l) = &self.lease {
-            l.check()?;
+            l.check_inner(pin)?;
             if !path.starts_with(&l.scope) {
                 return Err(error(
                     io::ErrorKind::PermissionDenied,
@@ -1667,7 +1676,6 @@ impl Fs {
         path: &Path,
         options: DiskOpenOptions,
     ) -> io::Result<Option<Box<dyn BackendFile>>> {
-        self.authority(path)?;
         let options = DiskOpenOptions {
             write: true,
             ..options
@@ -1676,13 +1684,17 @@ impl Fs {
         // file. Creation and overlay operations use ordinary lookup directly.
         if options.append && s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
         {
-            match self.service.backend.preflight_write(path, &options)? {
+            let mut pin = AppendParent::empty();
+            self.check_authority(path, Some(&mut pin))?;
+            match self.service.backend.preflight_append(path, &options, pin)? {
                 WritePreflight::Existing(Ok(file)) => return Ok(Some(file)),
                 WritePreflight::Existing(Err(e)) if !self.bufferable(&e) => return Err(e),
                 // An open error can precede the fresh post-open walk. Never
                 // authorize buffering from a potentially detached parent.
                 WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => {}
             }
+        } else {
+            self.authority(path)?;
         }
         self.secure_path(s, path, false)?;
         self.parent(s, path)?;
