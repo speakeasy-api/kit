@@ -612,6 +612,34 @@ async fn subscription_retries_one_malformed_stream_and_replaces_partial_output_o
 }
 
 #[tokio::test]
+async fn subscription_protocol_replay_preserves_unclassified_retry_limit() {
+    let (endpoint, peer) = server(|listener| {
+        // Five opaque failures consume the allowance. A protocol replay must
+        // not grant another five retries for the same logical request.
+        for attempt in 1..=7 {
+            let mut socket = tungstenite::accept(accept(&listener)).unwrap();
+            receive(&mut socket, false);
+            let frame = if attempt == 6 {
+                "invalid-json"
+            } else {
+                r#"{"type":"error","error":{"code":"unknown_error"}}"#
+            };
+            socket.send(Message::Text(frame.into())).unwrap();
+        }
+    });
+    let mut session = session_with_retries(&endpoint, usize::MAX).await;
+    let mut turn = begin(&mut session, false).await;
+    let error = tokio::time::timeout(WAIT, turn.next_event(None))
+        .await
+        .unwrap()
+        .unwrap_err();
+    let failure = error.provider_failure().unwrap();
+    assert_eq!(failure.reason, Failure::RetryExhausted);
+    assert_eq!(failure.accounting.attempts, 7);
+    peer.join().unwrap();
+}
+
+#[tokio::test]
 async fn subscription_cancellation_during_protocol_backoff_stops_replay() {
     let (endpoint, peer) = server(|listener| {
         let mut socket = tungstenite::accept(accept(&listener)).unwrap();

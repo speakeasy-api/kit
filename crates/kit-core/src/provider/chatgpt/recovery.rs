@@ -278,7 +278,9 @@ impl ResponsesTurn {
         };
         let result = outcome.map_err(|reason| self.interrupt(reason))?;
         self.pending = None;
-        self.inner = result.map_err(|error| self.stop(error, None))?;
+        let mut replacement = result.map_err(|error| self.stop(error, None))?;
+        replacement.inherit_unclassified_retries(&self.inner);
+        self.inner = replacement;
         Ok(())
     }
 
