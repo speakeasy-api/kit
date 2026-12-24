@@ -410,12 +410,78 @@ mod native {
         name: CString,
         path: PathBuf,
     }
+    #[cfg(target_os = "macos")]
+    fn pin_directory(path: &Path) -> Option<File> {
+        // Older kernels can ignore unknown open flags. Use the single-lookup
+        // path only on Darwin 22 (macOS 13) or newer.
+        static SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            let mut info = std::mem::MaybeUninit::<libc::utsname>::uninit();
+            // SAFETY: uname initializes the structure on success, including a
+            // NUL-terminated release string.
+            unsafe {
+                if libc::uname(info.as_mut_ptr()) != 0 {
+                    return false;
+                }
+                let info = info.assume_init();
+                std::ffi::CStr::from_ptr(info.release.as_ptr())
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.split('.').next()?.parse::<u32>().ok())
+                    .is_some_and(|major| major >= 22)
+            }
+        });
+        // Bound the total work of resolving successively longer .. paths.
+        if !*SUPPORTED
+            || path.components().take(33).count() > 32
+            || path.components().any(|c| c == Component::ParentDir)
+        {
+            return None;
+        }
+        let dir = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
+            .open(path)
+            .ok()?;
+        // Name lookup checks search permission. The descriptor walk also
+        // requires read permission on every ancestor, including root. Check
+        // relative to the pinned directory, falling back to the walk on error.
+        let mut relative = Vec::new();
+        for _ in path.ancestors().skip(1) {
+            relative.extend_from_slice(b"../\0");
+            // SAFETY: dir remains open and relative is NUL-terminated.
+            if unsafe {
+                libc::faccessat(
+                    dir.as_raw_fd(),
+                    relative.as_ptr().cast(),
+                    libc::R_OK,
+                    libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW,
+                )
+            } != 0
+            {
+                return None;
+            }
+            relative.pop();
+        }
+        Some(dir)
+    }
     pub(super) fn parent(path: &Path) -> io::Result<Parent> {
         let absolute = if path.is_absolute() {
             path.to_owned()
         } else {
             std::env::current_dir()?.join(path)
         };
+        #[cfg(target_os = "macos")]
+        if let Some(name) = absolute.file_name()
+            && let Some(dir) = absolute.parent().and_then(pin_directory)
+        {
+            return Ok(Parent {
+                dir,
+                name: CString::new(name.as_bytes()).map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")
+                })?,
+                path: absolute,
+            });
+        }
         let mut dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -1401,6 +1467,30 @@ mod tests {
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(DiskBackend.read_dir(&dir).unwrap()[0].path, path);
         DiskBackend.sync_directory(&dir).unwrap();
+    }
+    #[test]
+    fn checked_open_enforces_ancestor_permissions_and_rejects_indirection() {
+        let temp = Temp::new();
+        let ancestor = temp.0.join("ancestor");
+        let parent = ancestor.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("file");
+        fs::write(&file, b"safe").unwrap();
+        open_checked_regular(&file).unwrap();
+        symlink("ancestor", temp.0.join("alias")).unwrap();
+        assert!(open_checked_regular(&temp.0.join("alias/parent/file")).is_err());
+        assert!(open_checked_regular(&ancestor.join("../ancestor/parent/file")).is_err());
+
+        fs::set_permissions(&ancestor, Permissions::from_mode(0o100)).unwrap();
+        // Privileged test runners can still open a search-only directory.
+        if File::open(&ancestor).is_err() {
+            assert_eq!(
+                open_checked_regular(&file).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        fs::set_permissions(&ancestor, Permissions::from_mode(0o700)).unwrap();
+        open_checked_regular(&file).unwrap();
     }
     #[test]
     fn secure_traversal_rejects_symlinks_and_escape() {
