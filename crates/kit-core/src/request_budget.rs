@@ -41,12 +41,17 @@ impl RequestBudget {
 
     /// Foreground compaction and context recovery must finish even for unbounded inference.
     pub(crate) fn compaction_seconds(self) -> u64 {
-        PREPARATION_SECONDS
-            .try_with(|seconds| *seconds)
-            .unwrap_or_else(|_| self.0.unwrap_or(120))
+        self.timing_seconds().unwrap_or(120)
     }
 
-    /// Override only the compaction timer. Keep provider retry eligibility unchanged.
+    fn timing_seconds(self) -> Option<u64> {
+        PREPARATION_SECONDS
+            .try_with(|seconds| *seconds)
+            .ok()
+            .or(self.0)
+    }
+
+    /// Scope compaction and provider timers without changing retry eligibility.
     pub(crate) async fn during_preparation<F: Future>(seconds: u64, operation: F) -> F::Output {
         PREPARATION_SECONDS.scope(seconds, operation).await
     }
@@ -94,7 +99,10 @@ impl RequestBudget {
 
     pub(crate) fn resilience(self) -> agentkit_http::ResilienceConfig {
         agentkit_http::ResilienceConfig {
-            retry_budget: self.0.map(Duration::from_secs).unwrap_or(Duration::MAX),
+            retry_budget: self
+                .timing_seconds()
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::MAX),
             // Keep standard API attempts and idle reads short enough to retry
             // within a one-minute request budget.
             ..agentkit_http::ResilienceConfig::default()
@@ -132,24 +140,31 @@ mod tests {
 
     #[tokio::test]
     async fn preparation_preserves_inference_retries() {
-        let original = RequestBudget::current();
-        RequestBudget::during_preparation(270, async {
-            let budget = RequestBudget::current();
-            assert_eq!(budget, original);
-            assert_eq!(budget.compaction_seconds(), 270);
-            assert_eq!(
-                budget
-                    .inference_client(reqwest::Client::new())
-                    .retries_all_rejections(),
-                original.resilience().is_unbounded()
-            );
-            assert_eq!(
-                budget.subscription_resilience().retry_budget,
-                original.subscription_resilience().retry_budget
-            );
-        })
-        .await;
-        assert_eq!(RequestBudget::current(), original);
+        for budget in [
+            RequestBudget::default(),
+            RequestBudget::try_from(30).unwrap(),
+        ] {
+            let original = budget.subscription_resilience().retry_budget;
+            let retries = budget
+                .inference_client(reqwest::Client::new())
+                .retries_all_rejections();
+            RequestBudget::during_preparation(300, async {
+                assert_eq!(budget.compaction_seconds(), 300);
+                assert_eq!(budget.resilience().retry_budget, Duration::from_secs(300));
+                assert_eq!(
+                    budget.subscription_resilience().retry_budget,
+                    Duration::from_secs(300)
+                );
+                assert_eq!(
+                    budget
+                        .inference_client(reqwest::Client::new())
+                        .retries_all_rejections(),
+                    retries
+                );
+            })
+            .await;
+            assert_eq!(budget.subscription_resilience().retry_budget, original);
+        }
     }
 
     #[test]
