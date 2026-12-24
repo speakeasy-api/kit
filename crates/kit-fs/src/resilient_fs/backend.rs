@@ -285,7 +285,7 @@ fn denied() -> io::Error {
 #[cfg(unix)]
 mod native {
     use super::*;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -297,8 +297,23 @@ mod native {
         )
     }
     fn open_at(parent: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File> {
-        let name = CString::new(name.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // Most Unix components fit in 255 bytes. Keep the terminator on the
+        // stack for the duration of openat, without imposing a new path limit.
+        let bytes = name.as_bytes();
+        let mut buffer = [0u8; 256];
+        let long_name;
+        let name = if bytes.len() < buffer.len() {
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            CStr::from_bytes_with_nul(&buffer[..=bytes.len()])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?
+        } else {
+            long_name = CString::new(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+            &long_name
+        };
+        open_named(parent, name, directory)
+    }
+    fn open_named(parent: &File, name: &CStr, directory: bool) -> io::Result<File> {
         let flags = libc::O_RDONLY
             | libc::O_CLOEXEC
             | libc::O_NOFOLLOW
@@ -410,78 +425,12 @@ mod native {
         name: CString,
         path: PathBuf,
     }
-    #[cfg(target_os = "macos")]
-    fn pin_directory(path: &Path) -> Option<File> {
-        // Older kernels can ignore unknown open flags. Use the single-lookup
-        // path only on Darwin 22 (macOS 13) or newer.
-        static SUPPORTED: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
-            let mut info = std::mem::MaybeUninit::<libc::utsname>::uninit();
-            // SAFETY: uname initializes the structure on success, including a
-            // NUL-terminated release string.
-            unsafe {
-                if libc::uname(info.as_mut_ptr()) != 0 {
-                    return false;
-                }
-                let info = info.assume_init();
-                std::ffi::CStr::from_ptr(info.release.as_ptr())
-                    .to_str()
-                    .ok()
-                    .and_then(|s| s.split('.').next()?.parse::<u32>().ok())
-                    .is_some_and(|major| major >= 22)
-            }
-        });
-        // Bound the total work of resolving successively longer .. paths.
-        if !*SUPPORTED
-            || path.components().take(33).count() > 32
-            || path.components().any(|c| c == Component::ParentDir)
-        {
-            return None;
-        }
-        let dir = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW_ANY | libc::O_NONBLOCK)
-            .open(path)
-            .ok()?;
-        // Name lookup checks search permission. The descriptor walk also
-        // requires read permission on every ancestor, including root. Check
-        // relative to the pinned directory, falling back to the walk on error.
-        let mut relative = Vec::new();
-        for _ in path.ancestors().skip(1) {
-            relative.extend_from_slice(b"../\0");
-            // SAFETY: dir remains open and relative is NUL-terminated.
-            if unsafe {
-                libc::faccessat(
-                    dir.as_raw_fd(),
-                    relative.as_ptr().cast(),
-                    libc::R_OK,
-                    libc::AT_EACCESS | libc::AT_SYMLINK_NOFOLLOW,
-                )
-            } != 0
-            {
-                return None;
-            }
-            relative.pop();
-        }
-        Some(dir)
-    }
     pub(super) fn parent(path: &Path) -> io::Result<Parent> {
         let absolute = if path.is_absolute() {
             path.to_owned()
         } else {
             std::env::current_dir()?.join(path)
         };
-        #[cfg(target_os = "macos")]
-        if let Some(name) = absolute.file_name()
-            && let Some(dir) = absolute.parent().and_then(pin_directory)
-        {
-            return Ok(Parent {
-                dir,
-                name: CString::new(name.as_bytes()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")
-                })?,
-                path: absolute,
-            });
-        }
         let mut dir = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
@@ -492,11 +441,11 @@ mod native {
                 Component::RootDir | Component::CurDir => continue,
                 Component::Normal(name) if parts.peek().is_none() => {
                     return Ok(Parent {
-                        path: absolute.clone(),
                         dir,
                         name: CString::new(name.as_bytes()).map_err(|_| {
                             io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")
                         })?,
+                        path: absolute,
                     });
                 }
                 Component::Normal(name) => dir = open_at(&dir, name, true)?,
@@ -567,11 +516,7 @@ mod native {
         }
         pub(super) fn check(&self, file: &File) -> io::Result<()> {
             let current = parent(&self.path)?;
-            let named = open_at(
-                &current.dir,
-                std::ffi::OsStr::from_bytes(current.name.as_bytes()),
-                false,
-            )?;
+            let named = open_named(&current.dir, &current.name, false)?;
             let held_dir = self.dir.metadata()?;
             let named_dir = current.dir.metadata()?;
             if held_dir.dev() != named_dir.dev() || held_dir.ino() != named_dir.ino() {
@@ -708,11 +653,7 @@ mod native {
     }
     pub(super) fn set_permissions(path: &Path, permissions: Permissions) -> io::Result<()> {
         let p = parent(path)?;
-        let file = open_at(
-            &p.dir,
-            std::ffi::OsStr::from_bytes(p.name.as_bytes()),
-            false,
-        )?;
+        let file = open_named(&p.dir, &p.name, false)?;
         let m = file.metadata()?;
         if !m.is_dir() && (!m.is_file() || m.nlink() != 1) {
             return Err(denied());
@@ -1467,6 +1408,25 @@ mod tests {
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(DiskBackend.read_dir(&dir).unwrap()[0].path, path);
         DiskBackend.sync_directory(&dir).unwrap();
+    }
+    #[test]
+    fn checked_open_preserves_literal_component_bytes_and_rejects_nuls() {
+        let temp = Temp::new();
+        let directory = temp.0.join(format!("{}x", "α".repeat(127)));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("file"), b"safe").unwrap();
+        open_checked_regular(&directory.join("file")).unwrap();
+        for suffix in ["x".repeat(10), "x".repeat(256)] {
+            let mut name = temp.0.join("raw").into_os_string();
+            name.push("\0");
+            name.push(suffix);
+            assert_eq!(
+                open_checked_regular(&PathBuf::from(name).join("file"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
     }
     #[test]
     fn checked_open_enforces_ancestor_permissions_and_rejects_indirection() {
