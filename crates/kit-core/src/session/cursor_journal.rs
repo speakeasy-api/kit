@@ -74,17 +74,14 @@ impl CursorJournal {
         observer: &super::SessionObserver,
         store: &DurableForkCursorStore,
     ) -> Option<(fs::Fs, std::path::PathBuf)> {
-        let writer = observer.0.lock().ok()?;
+        let mut writer = observer.0.lock().ok()?;
         if writer.session_id != store.session_id
             || writer.session_incarnation != store.session_incarnation
         {
             return None;
         }
-        let directory = writer.path.parent()?;
-        Some((
-            writer.lock.filesystem().ok()?,
-            super::fork_cursor_store_path(directory, &writer.session_id),
-        ))
+        let path = super::fork_cursor_store_path(writer.path.parent()?, &writer.session_id);
+        Some((writer.lock.sidecar_filesystem().ok()?, path))
     }
 
     fn persist(
@@ -274,6 +271,49 @@ mod tests {
             occurrence_digest: format!("digest-{id}"),
             forkable: true,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn warm_sidecars_cannot_publish_under_a_replacement_owner() {
+        use crate::session;
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("sessions");
+        let opened = session::open_in(
+            root.path(),
+            &directory,
+            "s",
+            false,
+            false,
+            vec![agentkit_core::Item::text(
+                agentkit_core::ItemKind::User,
+                "question",
+            )],
+        )
+        .unwrap();
+        let observer = &opened.observer;
+        let mut store = DurableForkCursorStore::empty("s", opened.session_incarnation.clone());
+        let mut journal = CursorJournal::attached(observer, &store);
+        store.entries.push(entry("first"));
+        assert!(journal.save(root.path(), &store));
+        observer.save_generated_title("Original").unwrap();
+
+        let lock = observer.0.lock().unwrap().lock.path.clone();
+        let scoped = lock.parent().unwrap();
+        let cursors = session::fork_cursor_store_path(scoped, "s");
+        let title = session::generated_title_path(scoped, "s");
+        let previous = std::fs::read(&cursors).unwrap();
+        let original = std::fs::read(&title).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+        let winner = session::SessionLock::acquire(lock, false).unwrap();
+
+        store.entries.push(entry("second"));
+        assert!(!journal.save(root.path(), &store));
+        assert!(observer.save_generated_title("Stale").is_err());
+        drop((journal, opened));
+        assert!(winner.check().is_ok());
+        assert_eq!(std::fs::read(cursors).unwrap(), previous);
+        assert_eq!(std::fs::read(title).unwrap(), original);
     }
 
     #[cfg(unix)]
