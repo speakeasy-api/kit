@@ -3461,8 +3461,14 @@ fn fenced_cache_cannot_block_an_unrelated_transcript_or_overwrite_a_new_owner() 
 
 #[cfg(unix)]
 #[test]
-fn fenced_cursor_barrier_retires_when_a_parent_is_no_longer_a_directory() {
-    for replace_with_file in [false, true] {
+fn fenced_cursor_barrier_retires_when_the_original_parent_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    enum Parent {
+        Missing,
+        File,
+        InaccessibleDirectory,
+    }
+    for replacement in [Parent::Missing, Parent::File, Parent::InaccessibleDirectory] {
         let f = Fixture::new();
         let best = f.fs.best_effort(4096, 100);
         let directory = f.path("cursors");
@@ -3489,16 +3495,30 @@ fn fenced_cursor_barrier_retires_when_a_parent_is_no_longer_a_directory() {
                 .is_none()
         );
         native::rename(&directory, f.path("moved")).unwrap();
-        if replace_with_file {
-            native::write(&directory, b"replacement").unwrap();
+        match replacement {
+            Parent::Missing => (),
+            Parent::File => native::write(&directory, b"replacement").unwrap(),
+            Parent::InaccessibleDirectory => {
+                native::create_dir(&directory).unwrap();
+                native::set_permissions(&directory, native::Permissions::from_mode(0)).unwrap();
+            }
         }
+        // Even a backend that still fails every directory sync can now drain
+        // this queue: no barrier is owed against a replacement namespace.
+        let recovered = best.recover();
+        assert!(recovered.blocked.is_none());
+        assert_eq!(recovered.remaining_operations, 0);
         f.faults.clear();
         transcript.append_durable(b"next turn\n").unwrap();
         unrelated.sync_file_barrier(&path).unwrap();
         assert_eq!(native::read(&path).unwrap(), b"next turn\n");
         assert_eq!(best.status().pending_operations, 0);
-        if replace_with_file {
-            assert_eq!(native::read(&directory).unwrap(), b"replacement");
+        match replacement {
+            Parent::Missing => assert!(!directory.exists()),
+            Parent::File => assert_eq!(native::read(&directory).unwrap(), b"replacement"),
+            Parent::InaccessibleDirectory => {
+                native::set_permissions(&directory, native::Permissions::from_mode(0o700)).unwrap()
+            }
         }
     }
 }

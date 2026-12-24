@@ -2195,6 +2195,23 @@ impl Fs {
         }
         s.pending = remaining;
     }
+    fn sync_fenced_cache_parent(
+        &self,
+        path: &Path,
+        expected: Option<FileIdentity>,
+    ) -> io::Result<()> {
+        // A barrier on a different directory cannot make the old rename
+        // durable. Retain the obligation on I/O errors or unknown identity.
+        let directory = path
+            .parent()
+            .ok_or_else(|| error(io::ErrorKind::InvalidInput, "missing cache parent"))?;
+        let backend = &self.service.backend;
+        match (expected, backend.identity(directory, false)?) {
+            (Some(original), Some(current)) if original != current => Ok(()),
+            _ => backend.sync_directory(directory),
+        }
+    }
+
     fn recover_locked(&self, s: &mut State) -> RecoveryReport {
         let mut completed = 0;
         let mut blocked = None;
@@ -2212,6 +2229,8 @@ impl Fs {
             if authority.is_err()
                 && let Action::Put {
                     discard_if_fenced: true,
+                    path,
+                    parent_identity,
                     stage,
                     object,
                     ..
@@ -2223,7 +2242,7 @@ impl Fs {
                     // is a directory barrier; never replay the file write.
                     // If the directory itself disappeared, the publication
                     // no longer exists in this namespace.
-                    if let Err(error) = self.replay(&mut p.action)
+                    if let Err(error) = self.sync_fenced_cache_parent(path, *parent_identity)
                         && !matches!(
                             error.kind(),
                             io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
