@@ -23,6 +23,7 @@ const KEY: &[u8] = include_bytes!("../../../../fixtures/workload-auth/server-key
 const ASSERTION: &str = "private-header.private-payload.private-signature";
 
 struct Reply {
+    body_delay: Duration,
     status: u16,
     body: String,
     content_type: &'static str,
@@ -33,6 +34,7 @@ impl Reply {
         Self {
             status: 200,
             challenge: None,
+            body_delay: Duration::ZERO,
             content_type: "application/json",
             body: body.to_string(),
         }
@@ -48,6 +50,7 @@ impl Reply {
         Self {
             status,
             challenge: None,
+            body_delay: Duration::ZERO,
             content_type: "application/json",
             body: format!("server echoed {ASSERTION} access-secret"),
         }
@@ -150,13 +153,17 @@ impl Server {
                     .map(|value| format!("WWW-Authenticate: {value}\r\n"))
                     .unwrap_or_default();
                 let response = format!(
-                    "HTTP/1.1 {} Test\r\n{challenge}Content-Type: {}\r\nLocation: /redirect-target\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    "HTTP/1.1 {} Test\r\n{challenge}Content-Type: {}\r\nLocation: /redirect-target\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                     reply.status,
                     reply.content_type,
                     reply.body.len(),
-                    reply.body
                 );
                 stream.write_all(response.as_bytes()).await.unwrap();
+                if !reply.body_delay.is_zero() {
+                    stream.flush().await.unwrap();
+                    tokio::time::sleep(reply.body_delay).await;
+                }
+                stream.write_all(reply.body.as_bytes()).await.unwrap();
                 let _ = stream.shutdown().await;
             }
         });
@@ -257,6 +264,7 @@ fn completion(streaming: bool) -> Reply {
         Reply {
             status: 200,
             challenge: None,
+            body_delay: Duration::ZERO,
             content_type: "text/event-stream",
             body: concat!(
                 "data: {\"id\":\"test\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"test-model\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
@@ -381,6 +389,7 @@ async fn api_key_stream_reopen_retries_rejections_with_same_body() {
     server.enqueue(Reply {
         status: 200,
         challenge: None,
+        body_delay: Duration::ZERO,
         content_type: "text/event-stream",
         body: String::new(),
     });
@@ -547,6 +556,7 @@ async fn federation_success_status_error_frames_are_redacted() {
         server.enqueue(Reply {
             status: 200,
             challenge: None,
+            body_delay: Duration::ZERO,
             content_type: if streaming {
                 "text/event-stream"
             } else {
@@ -840,7 +850,7 @@ async fn workload_finite_budget_stops_on_direct_and_nested_quota_refusals() {
     for nested in [false, true] {
         let mut server = Server::start().await;
         let (_dir, path) = source();
-        let budget = RequestBudget::try_from(60).unwrap();
+        let budget = RequestBudget::try_from(2).unwrap();
         let KitAdapter::Speakeasy(adapter) = server.adapter_with_budget(
             path,
             "https://inference.example/resource",
@@ -871,6 +881,13 @@ async fn workload_finite_budget_stops_on_direct_and_nested_quota_refusals() {
         };
         server.enqueue(Reply {
             status: 429,
+            // Headers are immediate. The nested refusal arrives after the
+            // one-second header window but within the classifier's budget.
+            body_delay: if nested {
+                Duration::from_millis(1200)
+            } else {
+                Duration::ZERO
+            },
             ..Reply::json(body)
         });
         let error = run_session(session).await.unwrap_err();
@@ -901,6 +918,7 @@ async fn federation_refreshes_expired_grants_before_retry_and_stream_reopen() {
             Reply {
                 status: 200,
                 challenge: None,
+                body_delay: Duration::ZERO,
                 content_type: "text/event-stream",
                 body: String::new(),
             }
@@ -1057,6 +1075,7 @@ async fn federation_refusal_renews_the_grant_before_replaying_in_the_same_turn()
             server.enqueue(Reply {
                 status: 200,
                 challenge: None,
+                body_delay: Duration::ZERO,
                 content_type: "text/event-stream",
                 body: String::new(),
             });

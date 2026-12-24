@@ -46,18 +46,7 @@ impl<C: agentkit_http::HttpClient> agentkit_http::HttpClient for HeaderTimeout<C
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<agentkit_http::HttpResponse, agentkit_http::HttpError> {
-        // A pooled client can serve both inference and background preparation.
-        let send = self.client.execute(request);
-        let Some(seconds) = self.budget.timing_seconds() else {
-            return send.await;
-        };
-        let timeout = Duration::from_secs(seconds) / 2;
-        tokio::time::timeout(timeout, send).await.map_err(|_| {
-            agentkit_http::HttpError::Timeout {
-                operation: "inference response headers",
-                timeout,
-            }
-        })?
+        self.budget.send(&self.client, request).await
     }
 }
 
@@ -113,14 +102,41 @@ impl RequestBudget {
         BUDGET.get().copied().unwrap_or_default()
     }
 
+    pub(crate) async fn send(
+        self,
+        client: &impl agentkit_http::HttpClient,
+        request: agentkit_http::HttpRequest,
+    ) -> Result<agentkit_http::HttpResponse, agentkit_http::HttpError> {
+        // A pooled client can serve both inference and background preparation.
+        let send = client.execute(request);
+        let Some(seconds) = self.timing_seconds() else {
+            return send.await;
+        };
+        let timeout = Duration::from_secs(seconds) / 2;
+        tokio::time::timeout(timeout, send).await.map_err(|_| {
+            agentkit_http::HttpError::Timeout {
+                operation: "inference response headers",
+                timeout,
+            }
+        })?
+    }
+
     pub(crate) fn inference_client(
         self,
         client: impl agentkit_http::HttpClient,
     ) -> agentkit_http::Http {
-        let http = agentkit_http::Http::new(HeaderTimeout {
+        self.inference_transport(HeaderTimeout {
             client,
             budget: self,
-        });
+        })
+    }
+
+    /// For transports that already call `send` before inspecting the response.
+    pub(crate) fn inference_transport(
+        self,
+        client: impl agentkit_http::HttpClient,
+    ) -> agentkit_http::Http {
+        let http = agentkit_http::Http::new(client);
         if self.0.is_none() {
             http.with_retry_policy(agentkit_http::HttpRetryPolicy::AllRejections)
         } else {

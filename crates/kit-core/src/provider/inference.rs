@@ -358,7 +358,7 @@ pub(super) fn workload_client(
     client: reqwest::Client,
     budget: crate::request_budget::RequestBudget,
 ) -> agentkit_http::Http {
-    budget.inference_client(Transport { client, budget })
+    budget.inference_transport(Transport { client, budget })
 }
 
 /// Never surface remote refusal bodies or credential-bearing transport details.
@@ -372,7 +372,10 @@ impl agentkit_http::HttpClient for Transport {
         &self,
         request: agentkit_http::HttpRequest,
     ) -> Result<agentkit_http::HttpResponse, HttpError> {
-        let response = agentkit_http::HttpClient::execute(&self.client, request)
+        // The header timer ends before inspecting an HTTP rejection body.
+        let response = self
+            .budget
+            .send(&self.client, request)
             .await
             .map_err(|error| {
                 let message = "workload inference transport failed";
