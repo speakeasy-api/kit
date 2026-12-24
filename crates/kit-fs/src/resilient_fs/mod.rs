@@ -1672,41 +1672,34 @@ impl Fs {
             write: true,
             ..options
         };
-        let probe = if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
-            match self.service.backend.preflight_write(path, &options) {
-                Ok(probe) => probe,
-                Err(e) => {
-                    // Preserve the managed symlink diagnostic when a native
-                    // directory open reports a non-directory or a loop.
-                    self.secure_path(s, path, false)?;
-                    return Err(e);
-                }
+        // Only the transcript and journal append paths expect an existing
+        // file. Creation and overlay operations use ordinary lookup directly.
+        if options.append && s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
+        {
+            match self.service.backend.preflight_write(path, &options)? {
+                WritePreflight::Existing(Ok(file)) => return Ok(Some(file)),
+                WritePreflight::Existing(Err(e)) if !self.bufferable(&e) => return Err(e),
+                // An open error can precede the fresh post-open walk. Never
+                // authorize buffering from a potentially detached parent.
+                WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => {}
             }
-        } else {
-            WritePreflight::Fallback
+        }
+        self.secure_path(s, path, false)?;
+        self.parent(s, path)?;
+        let m = match self.lookup(s, path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         };
-        let opened = match probe {
-            WritePreflight::Existing(result) => result,
-            WritePreflight::Fallback => {
-                self.secure_path(s, path, false)?;
-                self.parent(s, path)?;
-                let m = match self.lookup(s, path) {
-                    Ok(m) => m,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-                    Err(e) => return Err(e),
-                };
-                #[cfg(unix)]
-                let linked = {
-                    use std::os::unix::fs::MetadataExt;
-                    m.disk_metadata().is_some_and(|d| d.nlink() > 1)
-                };
-                #[cfg(not(unix))]
-                let linked = false;
-                validate_write_target(m.is_file(), linked, m.permissions().readonly())?;
-                self.service.backend.open(path, &options)
-            }
+        #[cfg(unix)]
+        let linked = {
+            use std::os::unix::fs::MetadataExt;
+            m.disk_metadata().is_some_and(|d| d.nlink() > 1)
         };
-        match opened {
+        #[cfg(not(unix))]
+        let linked = false;
+        validate_write_target(m.is_file(), linked, m.permissions().readonly())?;
+        match self.service.backend.open(path, &options) {
             Ok(file) => Ok(Some(file)),
             Err(e) if self.bufferable(&e) => Ok(None),
             Err(e)

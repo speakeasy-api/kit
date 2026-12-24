@@ -202,7 +202,12 @@ impl Backend for DiskBackend {
         if options.create || options.create_new || options.truncate || options.custom_flags != 0 {
             return Ok(WritePreflight::Fallback);
         }
-        native::parent(path)?.preflight_write(options)
+        // Pinning the immediate parent is speculative. A missing leaf may
+        // still be creatable through buffered replay if the pin fails.
+        let Ok(parent) = native::parent(path) else {
+            return Ok(WritePreflight::Fallback);
+        };
+        parent.preflight_write(options)
     }
     fn open(&self, path: &Path, o: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
         Ok(Box::new(native::open(path, o)?))

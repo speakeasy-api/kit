@@ -17,6 +17,8 @@ enum Point {
     Remove,
     ProbeCollision,
     ProbeSwap,
+    #[cfg(unix)]
+    PinnedOpenSwap,
     Read,
     Seek,
     Metadata,
@@ -166,6 +168,19 @@ impl BackendLease for InjectedLease {
     }
 }
 impl Backend for Injected {
+    #[cfg(unix)]
+    fn preflight_write(&self, path: &Path, _: &DiskOpenOptions) -> io::Result<WritePreflight> {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(error) = self.faults.check(Point::PinnedOpenSwap) {
+            let parent = path.parent().unwrap();
+            native::rename(parent, parent.with_extension("moved"))?;
+            native::create_dir(parent)?;
+            native::write(path, b"replacement")?;
+            native::set_permissions(path, Permissions::from_mode(0o400))?;
+            return Ok(WritePreflight::Existing(Err(error)));
+        }
+        Ok(WritePreflight::Fallback)
+    }
     fn identity(&self, path: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
         self.disk.identity(path, follow)
     }
@@ -2788,6 +2803,39 @@ fn prepared_replace_preserves_preflight_file_validation() {
         io::ErrorKind::Unsupported
     );
     assert_eq!(native::read(&path).unwrap(), b"old");
+}
+
+#[cfg(unix)]
+#[test]
+fn failed_pinned_open_rechecks_replacement_before_buffering() {
+    let t = Fixture::new();
+    native::create_dir(t.path("dir")).unwrap();
+    let path = t.path("dir/journal");
+    t.fs.replace_private(&path, b"one").unwrap();
+    let stamp = t.fs.metadata(&path).unwrap();
+    t.faults.arm(Point::PinnedOpenSwap, libc::ENOSPC);
+    let error =
+        t.fs.try_append_private(&path, &stamp, b"one", b"two")
+            .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert_eq!(native::read(&path).unwrap(), b"replacement");
+    assert_eq!(native::read(t.path("dir.moved/journal")).unwrap(), b"one");
+    assert_eq!(t.fs.status().pending_operations, 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn best_effort_missing_leaf_buffers_replay_open_failure() {
+    let t = Fixture::new();
+    let fs = t.fs.best_effort(1024 * 1024, 4);
+    let path = t.path("new");
+    t.faults.arm(Point::Open, libc::EIO);
+    fs.create_new_private(&path, b"new").unwrap();
+    assert_eq!(fs.status().pending_operations, 1);
+    assert_eq!(fs.read(&path).unwrap(), b"new");
+    t.faults.clear();
+    fs.require_disk(&path).unwrap();
+    assert_eq!(native::read(&path).unwrap(), b"new");
 }
 
 #[cfg(unix)]
