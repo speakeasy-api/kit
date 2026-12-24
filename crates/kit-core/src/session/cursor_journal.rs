@@ -135,7 +135,11 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DurableForkCursorStore> {
         let Some(frame) = line.strip_suffix(b"\n") else {
             break;
         };
-        let (payload, checksum) = parts(frame, b'\t')?;
+        // A torn write can persist its newline before earlier sectors. Only
+        // replay the verified prefix, even when more lines follow the damage.
+        let Some((payload, checksum)) = parts(frame, b'\t') else {
+            break;
+        };
         if hasher
             .clone()
             .update(payload)
@@ -144,7 +148,7 @@ pub(super) fn decode(bytes: &[u8]) -> Option<DurableForkCursorStore> {
             .as_bytes()
             != checksum
         {
-            return None;
+            break;
         }
         let batch: Vec<IssuedForkCursor> = serde_json::from_slice(payload).ok()?;
         store.entries.extend(batch);
@@ -215,6 +219,7 @@ mod tests {
         journal.persist(&fs, &path, &store);
         let base = fs.read(&path).unwrap();
         let original = fs.metadata(&path).unwrap();
+        let initial = store.clone();
         for id in ["b", "c"] {
             let previous = store.clone();
             let start = fs.read(&path).unwrap().len();
@@ -224,6 +229,9 @@ mod tests {
             journal.persist(&fs, &path, &store);
             let bytes = fs.read(&path).unwrap();
             assert!(original.same_identity(&fs.metadata(&path).unwrap()));
+            let mut torn = bytes.clone();
+            torn[start + 1] ^= 1;
+            assert_eq!(decode(&torn).as_ref(), Some(&previous));
             for end in start..bytes.len() {
                 assert_eq!(decode(&bytes[..end]).as_ref(), Some(&previous));
             }
@@ -231,7 +239,7 @@ mod tests {
         }
         let mut corrupt = fs.read(&path).unwrap();
         corrupt[base.len() + 1] ^= 1;
-        assert!(decode(&corrupt).is_none());
+        assert_eq!(decode(&corrupt), Some(initial));
         fs.replace_private(&path, &base).unwrap();
         store.entries.push(entry("d"));
         journal.persist(&fs, &path, &store);

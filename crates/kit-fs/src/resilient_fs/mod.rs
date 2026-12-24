@@ -1716,9 +1716,11 @@ impl Fs {
         };
         let meta = file.metadata()?;
         // SAFETY: geteuid has no preconditions.
-        if meta.uid() != unsafe { libc::geteuid() }
-            || meta.mode() & 0o7777 != 0o600
-            || meta.nlink() != 1
+        let owner = unsafe { libc::geteuid() };
+        let private = |m: &std::fs::Metadata| {
+            m.uid() == owner && m.mode() & 0o7777 == 0o600 && m.nlink() == 1
+        };
+        if !private(&meta)
             || meta.len() != expected.len() as u64
             || previous.unix_ctime() != Some((meta.ctime(), meta.ctime_nsec()))
             || !same_disk_identity(previous.disk_identity(), file.identity()?)
@@ -1734,8 +1736,12 @@ impl Fs {
             }
         }
         let named = self.service.backend.identity(&path, false)?;
+        self.authority(&path)?;
+        let verified = file.metadata()?;
         if !same_disk_identity(previous.disk_identity(), named)
-            || file.metadata()?.len() != meta.len()
+            || !private(&verified)
+            || previous.unix_ctime() != Some((verified.ctime(), verified.ctime_nsec()))
+            || verified.len() != meta.len()
         {
             return Ok(None);
         }
@@ -1745,8 +1751,10 @@ impl Fs {
             let _ = file.set_len(meta.len()).and_then(|()| file.sync_all());
             return Err(error);
         }
+        self.authority(&path)?;
         let after = file.metadata()?;
-        if after.len() != meta.len().saturating_add(record.len() as u64)
+        if !private(&after)
+            || after.len() != meta.len().saturating_add(record.len() as u64)
             || !same_disk_identity(named, self.service.backend.identity(&path, false)?)
         {
             return Ok(None);
