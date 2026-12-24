@@ -103,16 +103,12 @@ impl RequestBudget {
                 .timing_seconds()
                 .map(Duration::from_secs)
                 .unwrap_or(Duration::MAX),
-            // Keep standard API attempts and idle reads short enough to retry
-            // within a one-minute request budget.
             ..agentkit_http::ResilienceConfig::default()
         }
     }
 
     pub(crate) fn subscription_resilience(self) -> agentkit_http::ResilienceConfig {
         agentkit_http::ResilienceConfig {
-            attempt_timeout: Some(Duration::from_secs(600)),
-            stream_idle_timeout: Some(Duration::from_secs(300)),
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             ..self.resilience()
@@ -168,7 +164,7 @@ mod tests {
     }
 
     #[test]
-    fn finite_budget_preserves_attempt_limits_and_transient_status_policy() {
+    fn request_budget_changes_total_deadline_and_retry_policy_not_stream_limits() {
         let budget = RequestBudget::default();
         let default = budget.resilience();
         assert!(default.is_unbounded());
@@ -178,13 +174,10 @@ mod tests {
             assert_eq!(client.retries_all_rejections(), api.is_unbounded());
             let subscription = budget.subscription_resilience();
             assert_eq!(api.retry_budget, subscription.retry_budget);
-            assert_eq!(api.attempt_timeout, Some(Duration::from_secs(30)));
-            assert_eq!(api.stream_idle_timeout, Some(Duration::from_secs(30)));
-            assert_eq!(subscription.attempt_timeout, Some(Duration::from_secs(600)));
-            assert_eq!(
-                subscription.stream_idle_timeout,
-                Some(Duration::from_secs(300))
-            );
+            for policy in [api, subscription] {
+                assert_eq!(policy.attempt_timeout, None);
+                assert_eq!(policy.stream_idle_timeout, Some(Duration::from_secs(300)));
+            }
         }
         assert_eq!(budget.cli_value().parse::<RequestBudget>().unwrap(), budget);
         assert_eq!(budget.seconds(), 60);
