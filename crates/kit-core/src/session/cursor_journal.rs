@@ -44,21 +44,29 @@ impl CursorJournal {
         let scoped =
             super::workspace_storage_directory(&directory, &super::canonical_workspace(root));
         let path = super::fork_cursor_store_path(&scoped, &store.session_id);
-        // Session reconstruction can replace the lease. Capture the current
-        // authority, then release the writer before touching the journal. A
-        // queued replacement retains that authority through recovery.
+        // Snapshots (including the first turn and revocations) retain the
+        // existing replacement path. In particular, do not contend with the
+        // title writer for the observer lock when no append is possible.
+        let filesystem = fs::best_effort_global();
+        #[cfg(unix)]
         let guarded;
-        let filesystem = if let Some(observer) = &self.observer {
+        #[cfg(unix)]
+        let filesystem = if self.prefix.is_some()
+            && let Some(observer) = &self.observer
+        {
+            // Reconstruction can replace the lease. Capture current authority
+            // and release the writer before I/O. A queued fallback snapshot
+            // retains the same lease as the failed append through recovery.
             let Ok(writer) = observer.0.lock() else {
                 return;
             };
-            let Ok(filesystem) = writer.lock.filesystem() else {
+            let Ok(current) = writer.lock.filesystem() else {
                 return;
             };
-            guarded = filesystem;
+            guarded = current;
             &guarded
         } else {
-            fs::best_effort_global()
+            filesystem
         };
         if filesystem.create_dir_all(&scoped).is_ok() {
             self.persist(filesystem, &path, store);
