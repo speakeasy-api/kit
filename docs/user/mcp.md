@@ -6,6 +6,16 @@ Kit merges servers from Agent Plugins, `mcp_config` in `~/.kit/config.toml`, `.m
 
 Use `kit config set mcp_config ~/.kit/mcp.json` to select the global MCP file, `kit config get mcp_config` to inspect the saved path, or `kit config unset mcp_config` to remove the override. These commands edit `~/.kit/config.toml`, not the MCP JSON file or its server entries. See [configuration editing](getting-started-and-configuration.md#edit-configuration-from-the-command-line).
 
+## Generate audio with ChatGPT Sound
+
+[Sign in to ChatGPT with Kit](getting-started-and-configuration.md#chatgpt-subscription-with-native-openai-login) and start Kit with the same credential store. Sound uses your ChatGPT subscription and its generation quota. You do not need a separate MCP sign-in or an entry in `.mcp.json`.
+
+Ask Kit, for example: “Generate a five-second sound effect of two swords clashing. Give me the WAV path.” Kit saves the WAV locally. Open it in your preferred player or ask Kit to play it. You can also request speech, dialogue, ambience or original instrumental music.
+
+If Sound is missing, check `kit auth status openai` with the same credential store and ask Kit to search for `sound`. The bundled `audiogen:generate-audio` skill guides the agent through the built-in `kit_sound_` tools. Availability depends on your account.
+
+If you cancel or a request times out, the generation may still finish and use quota. Ask Kit to check recent acknowledged requests in this session or search Sound history before requesting another take. To extend a clip, continue in the same Kit session so Kit can use its saved continuation handle.
+
 ## Use a deployment-provided workload assertion
 
 Configure a trusted server with `auth.type: "workload_identity"` to exchange a
@@ -337,7 +347,7 @@ MCP tools are model-visible through four meta-tools rather than as an unrestrict
 2. For interactive OAuth, if the selected server has status `authentication_required`, call `auth({ name: "projects" })` with its exact server name. Give the returned `url` to the user. While the flow is active, status is `pending`; the loopback browser callback expires after 10 minutes.
 3. When the user completes OAuth, Kit stores the credentials, connects the server, and sends a notification to the originating ACP session. The agent resumes automatically and can search or call the newly available tools; no manual post-authentication search is required.
 4. If a tool has `schema_incomplete: true`, inspect its full input schema with `tool_schema` using the returned `schema_ref` before constructing arguments (see below).
-5. Invoke only a returned MCP tool name: `tool({ name: "returned_tool_name", args: { ... } })`. `args` must be an object matching that tool's advertised input schema. Calls have a 60-second deadline by default. Set the optional `timeout_seconds` field from 1 through 3600 only when the tool is expected to return after that default; for example, `tool({ name: "returned_tool_name", args: { ... }, timeout_seconds: 300 })`.
+5. Invoke only a returned MCP tool name: `tool({ name: "returned_tool_name", args: { ... } })`. `args` must be an object matching that tool's advertised input schema. By default, calls time out after 60 seconds, except ChatGPT Sound calls, which time out after 20 minutes. Set the optional `timeout_seconds` field from 1 through 3600 only when the tool is expected to return after that default; for example, `tool({ name: "returned_tool_name", args: { ... }, timeout_seconds: 300 })`.
 
 A connected server reports `authenticated`, including servers that do not need OAuth. If an already-connected OAuth server rejects a tool call with a Bearer challenge, Kit first refreshes the existing credentials and replays that tool call once. For interactive OAuth, a missing or failed refresh, a request for additional scopes, or a rejected replay falls back to the explicit `auth` workflow. For machine authentication, follow [the machine-authentication recovery steps](#recover-from-machine-authentication-errors) instead. A remote server whose HTTP response requests Bearer authentication reports `authentication_required`, whether it came from a plugin or explicit configuration and whether it has an `auth` block. Other initialization failures report `error` with a diagnostic. Calling `auth` for an unknown name reports `unknown MCP server`; calling it for a stdio server reports `is not remote`. Calling an undiscovered or unavailable tool reports `unknown MCP tool`.
 

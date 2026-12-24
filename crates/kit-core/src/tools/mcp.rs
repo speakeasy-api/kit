@@ -20,6 +20,7 @@ mod refresh;
 pub(crate) mod refresh_tests;
 mod shutdown;
 mod skills;
+mod sound;
 mod subscriptions;
 pub(crate) use skills::RemoteSkill;
 #[cfg(test)]
@@ -177,6 +178,7 @@ pub struct McpRuntime {
 }
 
 struct Inner {
+    sound: sound::Catalog,
     healthy: Arc<AtomicBool>,
     manager: Mutex<McpServerManager>,
     refresh: refresh::Refresh,
@@ -2262,6 +2264,7 @@ impl McpRuntime {
         let plugin_source = reload.plugin_source.clone();
         Self {
             inner: Arc::new(Inner {
+                sound: sound::Catalog::default(),
                 healthy,
                 manager: Mutex::new(manager),
                 refresh: refresh::Refresh::default(),
@@ -2288,6 +2291,10 @@ impl McpRuntime {
                 interactive_oauth_enabled,
             }),
         }
+    }
+
+    pub(crate) fn supports_sound(&self) -> bool {
+        self.inner.credential_storage.is_persistent()
     }
 
     pub fn catalog(&self) -> CatalogReader {
@@ -3361,9 +3368,13 @@ impl McpRuntime {
             ToolError::InvalidInput("query must contain a letter or number".into())
         })?;
         let include_events = prepared.normalized != "mcp";
-        let catalog = self
+        let mut catalog = self
             .discovery_catalog(include_events, login::Reload::Search(query.to_owned()))
             .await?;
+        self.inner
+            .sound
+            .include(&self.inner.credential_storage, &prepared, &mut catalog)
+            .await;
         let events = if include_events && catalog.events_incomplete {
             event_search::Matches::incomplete()
         } else {
@@ -4559,6 +4570,7 @@ impl Drop for ReplayCleanup {
 
 #[derive(Clone)]
 pub struct McpTool {
+    root: Option<PathBuf>,
     runtime: McpRuntime,
     catalog: CatalogReader,
     executor: Arc<dyn ToolExecutor>,
@@ -4591,11 +4603,17 @@ struct ExecutedMcpCall {
 }
 
 impl McpTool {
+    pub(crate) fn with_root(mut self, root: PathBuf) -> Self {
+        self.root = Some(root);
+        self
+    }
+
     pub fn new(runtime: McpRuntime) -> Self {
         let catalog = runtime.catalog();
         let source: Arc<dyn ToolSource> = Arc::new(catalog.clone());
         Self {
             runtime,
+            root: None,
             catalog,
             executor: Arc::new(BasicToolExecutor::new([source])),
             spec: ToolSpec::new(
@@ -4629,7 +4647,7 @@ impl McpTool {
                                     (
                                         "description".into(),
                                         Value::from(
-                                            "Overrides the default 60-second deadline for this call. Omit unless the tool is expected to return after the default timeout.",
+                                            "Overrides the default deadline (20 minutes for ChatGPT Sound, 60 seconds otherwise).",
                                         ),
                                     ),
                                 ])),
@@ -4707,8 +4725,40 @@ impl McpTool {
                 "tool requires an execution scope".into(),
             ));
         };
+        let sound = sound::remote_name(&name);
+        let timeout = if sound.is_some() && !object.contains_key("timeout_seconds") {
+            Duration::from_secs(1200)
+        } else {
+            timeout
+        };
         let timeout_name = name.clone();
         let call = tokio::time::timeout(timeout, async {
+            if let Some(remote) = sound {
+                let root = self
+                    .root
+                    .as_deref()
+                    .ok_or_else(|| ToolError::Unavailable("Sound requires a Kit session".into()))?;
+                let executor = self
+                    .runtime
+                    .inner
+                    .sound
+                    .executor(&self.runtime.inner.credential_storage, root, remote, &args)
+                    .await?;
+                let scope = ToolExecutionScope { executor, ..scope };
+                let child = ToolRequest::new(
+                    request.call_id,
+                    tool_name,
+                    args,
+                    request.session_id,
+                    request.turn_id,
+                )
+                .with_metadata(request.metadata);
+                return Ok(ExecutedMcpCall {
+                    outcome: scope.execute_child(child).await,
+                    replay: ReplayCleanup::empty(),
+                    _invocation: None,
+                });
+            }
             // A resumed conversation can invoke a previously discovered tool
             // without searching this attachment's fresh, lazily populated catalog.
             if self.catalog.get(&tool_name).is_none() {
@@ -5405,6 +5455,12 @@ fn render_search_scoped(
         if matches!(record.status, ServerStatus::Connected) {
             continue;
         }
+        // Only relevant searches include a failed built-in Sound discovery.
+        // Its service name need not occur in a query such as "speech".
+        if name.starts_with(sound::SERVER) && record.fingerprint == sound::SERVER.as_bytes() {
+            strong_servers.push((name.as_str(), 0));
+            continue;
+        }
         doc.fill(name, &record.description);
         match score_doc(query, &doc, &[]) {
             Some(scored) if scored.name_matched => {
@@ -6061,7 +6117,7 @@ mod tests {
         assert!(timeout.get("default").is_none());
         assert_eq!(
             timeout["description"],
-            "Overrides the default 60-second deadline for this call. Omit unless the tool is expected to return after the default timeout."
+            "Overrides the default deadline (20 minutes for ChatGPT Sound, 60 seconds otherwise)."
         );
         assert_eq!(tool.spec.input_schema["required"], json!(["name", "args"]));
     }

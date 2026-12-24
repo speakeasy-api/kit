@@ -1,4 +1,4 @@
-//! Durable, session-authorized immutable image snapshots. File values are JSON
+//! Durable, session-authorized image and audio snapshots. File values are JSON
 //! capabilities within their importing session; the path is a movable local copy.
 use std::{
     collections::HashMap,
@@ -12,6 +12,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::resilient_fs as fs;
+use wav::AudioMetadata;
+
+mod audio;
+mod wav;
 
 const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 8192;
@@ -36,11 +40,21 @@ pub(crate) struct FileReference {
     version: u32,
     id: String,
     name: String,
-    // Informational only: never used for authorization or durable resolution.
+    // Export path only: never opened to resolve or authorize a snapshot.
     path: Option<String>,
     pub(crate) mime_type: String,
     size_bytes: u64,
-    image: ImageDimensions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    image: Option<ImageDimensions>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio: Option<AudioMetadata>,
+}
+
+// A missing media key denotes the other format; explicit nulls are invalid.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> std::result::Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
 }
 
 // All JSON readers (including envelope headers and image_gen inputs) migrate
@@ -62,7 +76,10 @@ impl<'de> Deserialize<'de> for FileReference {
             path: Option<String>,
             mime_type: String,
             size_bytes: u64,
-            image: ImageDimensions,
+            #[serde(default, deserialize_with = "present")]
+            image: Option<ImageDimensions>,
+            #[serde(default, deserialize_with = "present")]
+            audio: Option<AudioMetadata>,
         }
         let reference = Current::deserialize(deserializer)?;
         reference.validate().map_err(serde::de::Error::custom)?;
@@ -82,6 +99,15 @@ struct ImageDimensions {
 struct Header {
     file: FileReference,
     digest: String,
+}
+
+fn file_id() -> Result<String> {
+    let mut random = [0_u8; 32];
+    getrandom::fill(&mut random).map_err(display)?;
+    Ok(format!(
+        "file_{}",
+        blake3::Hash::from_bytes(random).to_hex()
+    ))
 }
 
 #[derive(Clone)]
@@ -173,9 +199,7 @@ impl FileStore {
         let (mime_type, image) = inspect_image(bytes)?;
         check_cancelled(cancellation)?;
         let name = name.to_owned();
-        let mut random = [0_u8; 32];
-        getrandom::fill(&mut random).map_err(display)?;
-        let id = format!("file_{}", blake3::Hash::from_bytes(random).to_hex());
+        let id = file_id()?;
         let directory = std::path::absolute(self.session_directory(session)).map_err(display)?;
         let extension = if mime_type == "image/png" {
             "png"
@@ -196,7 +220,8 @@ impl FileStore {
             path: Some(path),
             mime_type,
             size_bytes: bytes.len() as u64,
-            image,
+            image: Some(image),
+            audio: None,
         };
         reference.validate()?;
         let header = serde_json::to_vec(&Header {
@@ -244,6 +269,23 @@ impl FileStore {
     }
 
     pub(crate) fn resolve(&self, session: &str, selected: &FileReference) -> Result<Vec<u8>> {
+        if selected.image.is_none() {
+            return Err("image input requires a PNG or JPEG File reference".into());
+        }
+        let (file, digest) = self.open_payload(session, selected)?;
+        let mut bytes = Vec::with_capacity(selected.size_bytes as usize);
+        file.take(selected.size_bytes + 1)
+            .read_to_end(&mut bytes)
+            .map_err(display)?;
+        if bytes.len() as u64 != selected.size_bytes
+            || blake3::hash(&bytes).to_hex().as_str() != digest
+        {
+            return Err("managed file payload is truncated or corrupt".into());
+        }
+        Ok(bytes)
+    }
+
+    fn open_payload(&self, session: &str, selected: &FileReference) -> Result<(fs::File, String)> {
         selected.validate()?;
         let directory = self.session_directory(session);
         // A reference must never resolve an import still retained only in the
@@ -253,7 +295,7 @@ impl FileStore {
             format!("managed file is missing or inaccessible in this session: {error}")
         })?;
         let length = file.metadata().map_err(display)?.len();
-        if length > MAX_FILE_BYTES + MAX_HEADER_BYTES as u64 + 12 {
+        if length > selected.size_bytes + MAX_HEADER_BYTES as u64 + 12 {
             return Err("managed file exceeds its storage budget".into());
         }
         let mut prefix = [0_u8; 12];
@@ -276,18 +318,7 @@ impl FileStore {
         if length != 12 + header_length as u64 + selected.size_bytes {
             return Err("managed file envelope length does not match its payload".into());
         }
-        let mut bytes = Vec::with_capacity(selected.size_bytes as usize);
-        file.take(MAX_FILE_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .map_err(display)?;
-        if bytes.len() as u64 != selected.size_bytes
-            || blake3::hash(&bytes).to_hex().as_str() != header.digest
-        {
-            return Err("managed file payload is truncated or corrupt".into());
-        }
-        // Digest and metadata bind the already validated immutable import. No
-        // repeated pixel decode is necessary for each selection or replay.
-        Ok(bytes)
+        Ok((file, header.digest))
     }
 
     #[cfg(test)]
@@ -313,6 +344,11 @@ impl FileStore {
         let mut parts = Vec::with_capacity(selected.len() * 2);
         for (label, reference) in selected {
             check_cancelled(cancellation)?;
+            if reference.audio.is_some() {
+                self.verify_wav(session, &reference)?;
+                parts.push(Part::text(label));
+                continue;
+            }
             let data = self.resolve(session, &reference)?;
             parts.push(Part::text(label));
             parts.push(Part::media(
@@ -345,6 +381,8 @@ pub(crate) fn collect_selected_files(
     let mut label_bytes = 0_usize;
     let mut bytes = 0_u64;
     let mut pixels = 0_u64;
+    let mut images = 0;
+    let mut audio_bytes = 0;
     for (pointer, reference) in selection.files {
         check_cancelled(cancellation)?;
         reference.validate()?;
@@ -354,19 +392,37 @@ pub(crate) fn collect_selected_files(
             }
             continue;
         }
+        if reference.audio.is_some() {
+            audio_bytes += reference.size_bytes;
+            if audio_bytes > wav::MAX_BYTES {
+                return Err("selected audio exceeds the 116 MB delivery budget".into());
+            }
+            validated.insert(reference.id.clone(), reference.clone());
+            // The ordinary JSON may spill. Deliver a byte-free playback path
+            // with the other selected parts, under their shared text budget.
+            let label = format!(
+                "WAV at JSON Pointer {}: {}",
+                serde_json::to_string(&pointer).map_err(display)?,
+                serde_json::to_string(&reference.path).map_err(display)?
+            );
+            label_bytes += label.len();
+            if label_bytes > MAX_LABEL_BYTES {
+                return Err("selected file labels exceed the 4 KiB label budget".into());
+            }
+            selected.push((label, reference));
+            continue;
+        }
+        images += 1;
         bytes += reference.size_bytes;
         pixels += reference.pixels();
-        if validated.len() >= MAX_IMAGES
-            || bytes > MAX_DELIVERY_BYTES
-            || pixels > MAX_DELIVERY_PIXELS
-        {
+        if images > MAX_IMAGES || bytes > MAX_DELIVERY_BYTES || pixels > MAX_DELIVERY_PIXELS {
             return Err(
                 "selected images exceed delivery budget (8 images, 16 MiB, 32 megapixels)".into(),
             );
         }
         let label = format!(
             "Image #{} at JSON Pointer {}: {}",
-            validated.len() + 1,
+            images,
             serde_json::to_string(&pointer).map_err(display)?,
             reference.name
         );
@@ -412,7 +468,8 @@ impl FileReference {
     }
 
     fn same_snapshot(&self, other: &Self) -> bool {
-        // Paths can disappear or differ between legacy/current descriptors.
+        // Only images have legacy descriptors without a path. Require the
+        // original audio export path even though it need not still exist.
         self.marker == other.marker
             && self.version == other.version
             && self.id == other.id
@@ -420,10 +477,27 @@ impl FileReference {
             && self.mime_type == other.mime_type
             && self.size_bytes == other.size_bytes
             && self.image == other.image
+            && self.audio == other.audio
+            && (self.audio.is_none() || self.path == other.path)
     }
 
     fn pixels(&self) -> u64 {
-        u64::from(self.image.width) * u64::from(self.image.height)
+        self.image
+            .as_ref()
+            .map_or(0, |image| u64::from(image.width) * u64::from(image.height))
+    }
+
+    fn valid_media(&self) -> bool {
+        match (&self.image, &self.audio, self.mime_type.as_str()) {
+            (Some(image), None, "image/png" | "image/jpeg") => {
+                (1..=MAX_FILE_BYTES).contains(&self.size_bytes)
+                    && (1..=MAX_DIMENSION).contains(&image.width)
+                    && (1..=MAX_DIMENSION).contains(&image.height)
+                    && self.pixels() <= MAX_PIXELS
+            }
+            (None, Some(audio), "audio/wav") => self.path.is_some() && audio.valid(self.size_bytes),
+            _ => false,
+        }
     }
 
     fn validate(&self) -> Result<()> {
@@ -440,14 +514,7 @@ impl FileReference {
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
             || self.path.as_deref().is_some_and(|path| !valid_path(path))
             || !valid_name(&self.name)
-            || !matches!(self.mime_type.as_str(), "image/png" | "image/jpeg")
-            || self.size_bytes == 0
-            || self.size_bytes > MAX_FILE_BYTES
-            || self.image.width == 0
-            || self.image.height == 0
-            || self.image.width > MAX_DIMENSION
-            || self.image.height > MAX_DIMENSION
-            || self.pixels() > MAX_PIXELS
+            || !self.valid_media()
         {
             return Err("invalid managed File reference metadata".into());
         }

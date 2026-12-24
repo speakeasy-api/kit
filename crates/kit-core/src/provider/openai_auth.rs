@@ -616,7 +616,24 @@ fn load_for_auth(
     record
 }
 
-fn access_token_from_store(
+// Reading a binding for local history must work offline, including after the
+// access token expires. Preserve the same legacy login migration as inference.
+pub(crate) fn stored_binding(
+    storage: &CredentialStorage,
+) -> Result<Option<CredentialBinding>, AuthError> {
+    let store = BackendCredentialStore::new(storage);
+    let Some(record) = store.load()? else {
+        return Ok(None);
+    };
+    if valid_generation(&record.generation) {
+        return record.binding().map(Some);
+    }
+    stored_token(&store, checked_deadline(Duration::from_secs(30))?, None)?
+        .binding()
+        .map(Some)
+}
+
+fn stored_token(
     store: &dyn CredentialStore,
     deadline: Instant,
     cancellation: Option<&CancellationToken>,
@@ -642,6 +659,15 @@ fn access_token_from_store(
             store.save(&record)?;
         }
     }
+    Ok(record)
+}
+
+fn access_token_from_store(
+    store: &dyn CredentialStore,
+    deadline: Instant,
+    cancellation: Option<&CancellationToken>,
+) -> Result<TokenRecord, AuthError> {
+    let record = stored_token(store, deadline, cancellation)?;
     refresh_if_needed(store, record, deadline, cancellation)
 }
 

@@ -55,10 +55,10 @@ fn png_and_jpeg_snapshots_survive_source_deletion_and_reopen() {
         assert_eq!(reference.mime_type, mime);
         assert_eq!(
             reference.image,
-            ImageDimensions {
+            Some(ImageDimensions {
                 width: 3,
                 height: 2
-            }
+            })
         );
         assert_eq!(reference.size_bytes, bytes.len() as u64);
         disk::remove_file(source).unwrap();
@@ -561,6 +561,7 @@ fn fresh_process_resolve_child() {
     }
 }
 
+mod audio;
 mod faults;
 
 #[test]

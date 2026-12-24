@@ -242,7 +242,7 @@ pub(crate) async fn finalize(
             .await
             .map_err(|error| delivery_failed(error.to_string()))?
             .map_err(delivery_failed)?;
-            // Keep each position label adjacent to its image, even when the
+            // Keep playback paths and image position labels visible when the
             // ordinary JSON spills. Reserve label bytes from the text budget.
             let label_bytes = selected
                 .iter()
@@ -253,7 +253,7 @@ pub(crate) async fn finalize(
                 .sum::<usize>();
             if label_bytes > MAX_MODEL_OUTPUT_BYTES / 2 {
                 return Err(delivery_failed(
-                    "selected image labels exceed the 4 KiB label budget".into(),
+                    "selected file labels exceed the 4 KiB label budget".into(),
                 ));
             }
             let text = guard_text(
