@@ -568,7 +568,7 @@ impl agentkit_loop::LoopObserver for RetryLog {
 
 pub(crate) fn append_retry(session_id: &str, filename: &str, event: &impl Serialize) {
     if let Some(directory) = diagnostic_directory(session_id) {
-        append_diagnostic(&directory, filename, event);
+        append_diagnostic(&directory, filename, event, SystemTime::now());
     }
 }
 
@@ -578,7 +578,12 @@ pub(crate) fn diagnostic_directory(session_id: &str) -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".kit/errors").join(session_id))
 }
 
-pub(crate) fn append_diagnostic(directory: &Path, filename: &str, event: &impl Serialize) {
+pub(crate) fn append_diagnostic(
+    directory: &Path,
+    filename: &str,
+    event: &impl Serialize,
+    at: SystemTime,
+) {
     if create_private_directory(directory).is_err() {
         return;
     }
@@ -588,7 +593,7 @@ pub(crate) fn append_diagnostic(directory: &Path, filename: &str, event: &impl S
         event: &'a T,
     }
     let entry = RetryLogEntry {
-        at_ms: SystemTime::now()
+        at_ms: at
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis()),
         event,

@@ -18,9 +18,45 @@ type Revision = dyn Fn() -> Result<u64, String> + Send + Sync;
 
 const MAX_ATTEMPTS: u8 = 3;
 
+// A single bounded FIFO preserves transition order without blocking the runtime
+// on the home filesystem. Diagnostics are best effort when the queue fills.
+type Write = Box<dyn FnOnce() + Send>;
+fn writer() -> Option<&'static std::sync::mpsc::SyncSender<Write>> {
+    use std::sync::{OnceLock, mpsc};
+    static WRITER: OnceLock<Option<mpsc::SyncSender<Write>>> = OnceLock::new();
+    WRITER
+        .get_or_init(|| {
+            let (sender, receiver) = mpsc::sync_channel::<Write>(256);
+            std::thread::Builder::new()
+                .name("precompaction-log".into())
+                .spawn(move || {
+                    for write in receiver {
+                        write();
+                    }
+                })
+                .ok()?;
+            Some(sender)
+        })
+        .as_ref()
+}
+
+fn enqueue(directory: &std::path::Path, event: impl serde::Serialize + Send + 'static) {
+    let at = std::time::SystemTime::now();
+    if let Some(writer) = writer() {
+        let directory = directory.to_owned();
+        let _ = writer.try_send(Box::new(move || {
+            crate::fatal::append_diagnostic(&directory, "precompaction.jsonl", &event, at);
+        }));
+    }
+}
+
 // Never include model output, provider errors or transcript contents in diagnostics.
 #[derive(Clone)]
 struct Attempt {
+    // Only the worker and its owner share this gate. Publish to the bounded
+    // queue in transition order, never under the registry lock. Poison disables
+    // further outcome reporting for this attempt, not checkpoint delivery.
+    reported: Arc<Mutex<bool>>,
     directory: Option<std::path::PathBuf>,
     number: u8,
     ticket: u64,
@@ -29,11 +65,16 @@ struct Attempt {
 }
 
 impl Attempt {
-    fn record(&self, outcome: &'static str) {
-        self.record_elapsed(outcome, self.started.elapsed());
+    fn finish(&self, outcome: &'static str) {
+        if let Ok(mut reported) = self.reported.lock()
+            && !*reported
+        {
+            *reported = true;
+            self.record(outcome);
+        }
     }
 
-    fn record_elapsed(&self, outcome: &'static str, elapsed: Duration) {
+    fn record(&self, outcome: &'static str) {
         let Some(directory) = &self.directory else {
             return;
         };
@@ -49,10 +90,10 @@ impl Attempt {
             attempt: self.number,
             ticket: self.ticket,
             timeout_seconds: self.timeout_seconds,
-            elapsed_ms: elapsed.as_millis(),
+            elapsed_ms: self.started.elapsed().as_millis(),
             outcome,
         };
-        crate::fatal::append_diagnostic(directory, "precompaction.jsonl", &event);
+        enqueue(directory, event);
     }
 }
 
@@ -103,13 +144,17 @@ struct Task {
 impl Task {
     fn discard(&self, reason: &'static str) {
         self.handle.abort();
-        self.attempt.record(reason);
+        if let Ok(mut reported) = self.attempt.reported.lock() {
+            *reported = true;
+            self.attempt.record(reason);
+        }
     }
 }
 
 impl Drop for Task {
     fn drop(&mut self) {
         self.handle.abort();
+        self.attempt.finish("aborted");
     }
 }
 
@@ -230,6 +275,7 @@ impl Preparation {
             return;
         }
         let attempt = Attempt {
+            reported: Arc::new(Mutex::new(false)),
             directory: self.directory.clone(),
             number,
             ticket,
@@ -278,30 +324,23 @@ impl Preparation {
                 Either::Left(_) => Err(CompactionError::Cancelled),
                 Either::Right((Ok(result), _)) => result,
                 Either::Right((Err(_), _)) => {
-                    worker.record("timed_out");
+                    worker.finish("timed_out");
                     return Err(CompactionError::Failed(
                         "preparation request budget expired".into(),
                     ));
                 }
             };
-            // Do not put diagnostic file I/O between a successful summary and
-            // publishing its result: the taker shares this deadline.
-            if result.as_ref().is_ok_and(|items| !items.is_empty()) {
-                completion.store(true, Ordering::Release);
-                if worker.directory.is_some() {
-                    let elapsed = worker.started.elapsed();
-                    tokio::task::spawn_blocking(move || {
-                        worker.record_elapsed("completed", elapsed)
-                    });
-                }
-                return result;
-            }
-            worker.record(match &result {
-                Ok(_) => "empty",
+            worker.finish(match &result {
+                Ok(items) if items.is_empty() => "empty",
+                Ok(_) => "completed",
                 Err(CompactionError::Cancelled) => "cancelled",
                 Err(_) if tokio::time::Instant::now() >= deadline => "timed_out",
                 Err(_) => "failed",
             });
+            completion.store(
+                result.as_ref().is_ok_and(|items| !items.is_empty()),
+                Ordering::Release,
+            );
             result
         });
         let mut task = Some(Task {
@@ -342,6 +381,7 @@ impl Preparation {
         &self,
         live: &[Arc<Item>],
         cancellation: Option<TurnCancellation>,
+        recovery: bool,
     ) -> Option<Vec<Arc<Item>>> {
         let (task, attempts) = {
             let mut state = self.state.lock().ok()?;
@@ -354,10 +394,9 @@ impl Preparation {
                 outcome: &'static str,
                 attempts: u8,
             }
-            crate::fatal::append_diagnostic(
+            enqueue(
                 self.directory.as_deref()?,
-                "precompaction.jsonl",
-                &Unavailable {
+                Unavailable {
                     outcome: "unavailable",
                     attempts,
                 },
@@ -365,6 +404,12 @@ impl Preparation {
             return None;
         };
         if !self.valid(&task, cancellation.as_ref()) {
+            return None;
+        }
+        // Forced recovery has its own shorter deadline. Preserve it for a
+        // fresh summary if a prepared checkpoint isn't immediately available.
+        if recovery && !task.handle.is_finished() {
+            task.discard("pending_at_recovery");
             return None;
         }
         if !live.starts_with(&task.snapshot) {
@@ -394,13 +439,26 @@ impl Preparation {
         if !self.valid(&task, cancellation.as_ref()) {
             return None;
         }
-        let result = merge(&task.snapshot, compacted, live);
-        task.attempt.record(if result.is_some() {
-            "merged"
-        } else {
-            "merge_failed"
-        });
-        result
+        let Some(candidate) = merge(&task.snapshot, compacted, live) else {
+            task.attempt.record("merge_failed");
+            return None;
+        };
+        if recovery {
+            let is_directive = |item: &&Arc<Item>| {
+                item.kind == agentkit_core::ItemKind::User && !super::is_compaction_summary(item)
+            };
+            if let Some(directive) = live.iter().rev().find(is_directive)
+                && !candidate
+                    .iter()
+                    .filter(is_directive)
+                    .any(|item| item.parts == directive.parts)
+            {
+                task.attempt.record("missing_directive");
+                return None;
+            }
+        }
+        task.attempt.record("reused");
+        Some(candidate)
     }
 }
 
@@ -581,6 +639,12 @@ mod tests {
     }
 
     fn diagnostics(preparation: &Preparation) -> Vec<serde_json::Value> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        writer()
+            .unwrap()
+            .send(Box::new(move || tx.send(()).unwrap()))
+            .unwrap();
+        rx.recv().unwrap();
         let file = preparation
             .directory
             .as_ref()
@@ -633,7 +697,12 @@ mod tests {
         let cancellation = CancellationController::new();
         let checkpoint = cancellation.handle().checkpoint();
         cancellation.interrupt();
-        assert!(preparation.take(&live, Some(checkpoint)).await.is_none());
+        assert!(
+            preparation
+                .take(&live, Some(checkpoint), false)
+                .await
+                .is_none()
+        );
         observed(&dropped).await;
         assert_eq!(
             diagnostics(&preparation).last().unwrap()["outcome"],
@@ -690,7 +759,7 @@ mod tests {
             tokio::task::yield_now().await;
         }
         revision.store(1, Ordering::SeqCst);
-        assert!(preparation.take(&live, None).await.is_none());
+        assert!(preparation.take(&live, None, false).await.is_none());
     }
 
     struct Gated {
@@ -744,7 +813,7 @@ mod tests {
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
         live.push(Item::text(ItemKind::User, "appended instruction").into());
-        let take = preparation.take(&live, None);
+        let take = preparation.take(&live, None, false);
         let release_work = async {
             release.notify_one();
         };
@@ -784,7 +853,7 @@ mod tests {
         cancellation.interrupt();
         assert!(
             preparation
-                .take(&live, Some(cancellation.handle().checkpoint()))
+                .take(&live, Some(cancellation.handle().checkpoint()), false)
                 .await
                 .is_none()
         );
@@ -797,7 +866,7 @@ mod tests {
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
         Arc::make_mut(&mut live[0]).parts.push(Part::text("edited"));
-        assert!(preparation.take(&live, None).await.is_none());
+        assert!(preparation.take(&live, None, false).await.is_none());
         observed(&dropped).await;
     }
 
@@ -878,16 +947,84 @@ mod tests {
 
     #[tokio::test]
     async fn dropping_take_future_aborts_owned_pending_pipeline() {
-        let (preparation, started, dropped) = pending();
+        let (mut preparation, started, dropped) = pending();
+        let _root = enable_diagnostics(&mut preparation);
         let live = [response(145_000)];
         let policy = CompactionConfig::default();
         preparation.arm(&live, &policy, None);
         observed(&started).await;
-        let mut take = Box::pin(preparation.take(&live, None));
+        let mut take = Box::pin(preparation.take(&live, None, false));
         assert!(futures_util::poll!(&mut take).is_pending());
         drop(take);
         observed(&dropped).await;
         assert!(preparation.state.lock().unwrap().task.is_none());
+        assert_eq!(
+            diagnostics(&preparation).last().unwrap()["outcome"],
+            "aborted"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forced_recovery_skips_a_stalled_preparation() {
+        let (mut preparation, started, dropped) = pending();
+        let _root = enable_diagnostics(&mut preparation);
+        let live = [response(145_000)];
+        preparation.arm(&live, &CompactionConfig::default(), None);
+        observed(&started).await;
+        tokio::time::advance(Duration::from_secs(90)).await;
+        let before = tokio::time::Instant::now();
+        assert!(preparation.take(&live, None, true).await.is_none());
+        assert_eq!(before.elapsed(), Duration::ZERO);
+        observed(&dropped).await;
+        assert_eq!(
+            diagnostics(&preparation).last().unwrap()["outcome"],
+            "pending_at_recovery"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_accepts_only_ready_candidates_preserving_the_directive() {
+        for retained in [false, true] {
+            let (mut preparation, started, release) = gated();
+            let _root = enable_diagnostics(&mut preparation);
+            let mut live = vec![
+                Item::text(ItemKind::User, "directive").into(),
+                response(145_000),
+            ];
+            preparation.arm(&live, &CompactionConfig::default(), None);
+            observed(&started).await;
+            release.notify_one();
+            while !preparation
+                .state
+                .lock()
+                .unwrap()
+                .task
+                .as_ref()
+                .unwrap()
+                .handle
+                .is_finished()
+            {
+                tokio::task::yield_now().await;
+            }
+            if retained {
+                live.push(Item::text(ItemKind::User, "new instruction").into());
+            }
+            assert_eq!(
+                preparation.take(&live, None, true).await.is_some(),
+                retained
+            );
+            let events = diagnostics(&preparation);
+            let outcomes: Vec<_> = events
+                .iter()
+                .map(|event| event["outcome"].as_str().unwrap())
+                .collect();
+            let expected = if retained {
+                "reused"
+            } else {
+                "missing_directive"
+            };
+            assert_eq!(outcomes, ["started", "completed", expected]);
+        }
     }
 
     #[tokio::test]
@@ -903,7 +1040,12 @@ mod tests {
         assert!(preparation.state.is_poisoned());
         preparation.cancel(true);
         preparation.arm(&[response(145_000)], &CompactionConfig::default(), None);
-        assert!(preparation.take(&[response(145_000)], None).await.is_none());
+        assert!(
+            preparation
+                .take(&[response(145_000)], None, false)
+                .await
+                .is_none()
+        );
         drop(preparation);
         observed(&dropped).await;
     }
@@ -938,7 +1080,7 @@ mod tests {
         let _root = enable_diagnostics(&mut preparation);
         preparation.arm(&live, &policy, None);
         observed(&started).await;
-        let mut take = Box::pin(preparation.take(&live, None));
+        let mut take = Box::pin(preparation.take(&live, None, false));
         assert!(futures_util::poll!(&mut take).is_pending());
         revision.store(1, Ordering::SeqCst);
         release.notify_one();
@@ -961,7 +1103,12 @@ mod tests {
         ))
         .await;
         observed(&dropped).await;
-        assert!(preparation.take(&[response(145_000)], None).await.is_none());
+        assert!(
+            preparation
+                .take(&[response(145_000)], None, false)
+                .await
+                .is_none()
+        );
         let events = diagnostics(&preparation);
         assert_eq!(events[0]["outcome"], "started");
         assert_eq!(events[0]["attempt"], 1);
@@ -983,7 +1130,7 @@ mod tests {
         observed(&started).await;
         let budget = Duration::from_secs(17);
         tokio::time::advance(budget - Duration::from_millis(1)).await;
-        let mut take = Box::pin(preparation.take(&live, None));
+        let mut take = Box::pin(preparation.take(&live, None, false));
         assert!(futures_util::poll!(&mut take).is_pending());
         tokio::time::advance(Duration::from_millis(1)).await;
         assert!(take.await.is_none());
@@ -1087,7 +1234,7 @@ mod tests {
         preparation.arm(&live, &CompactionConfig::default(), None);
         revision.store(1, Ordering::SeqCst);
         preparation.arm(&live, &CompactionConfig::default(), None);
-        assert!(preparation.take(&live, None).await.is_some());
+        assert!(preparation.take(&live, None, false).await.is_some());
     }
 
     #[tokio::test]
@@ -1115,7 +1262,8 @@ mod tests {
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
         let controller = CancellationController::new();
-        let mut take = Box::pin(preparation.take(&live, Some(controller.handle().checkpoint())));
+        let mut take =
+            Box::pin(preparation.take(&live, Some(controller.handle().checkpoint()), false));
         assert!(futures_util::poll!(&mut take).is_pending());
         controller.interrupt();
         assert!(take.await.is_none());
@@ -1149,11 +1297,11 @@ mod tests {
             CompactionConfig::default().precompute_timeout_seconds + 1,
         ))
         .await;
-        assert!(preparation.take(&live, None).await.is_some());
+        assert!(preparation.take(&live, None, false).await.is_some());
         assert!(
             diagnostics(&preparation)
                 .iter()
-                .any(|event| event["outcome"] == "merged")
+                .any(|event| event["outcome"] == "reused")
         );
     }
     #[tokio::test(start_paused = true)]
@@ -1181,7 +1329,7 @@ mod tests {
             live.push(response(145_000 + attempt));
         }
         preparation.arm(&live, &policy, None);
-        assert!(preparation.take(&live, None).await.is_none());
+        assert!(preparation.take(&live, None, false).await.is_none());
         assert_eq!(preparation.state.lock().unwrap().attempts, 3);
     }
     #[tokio::test]
@@ -1219,7 +1367,7 @@ mod tests {
                 live.push(response(used));
                 preparation.arm(&live, &policy, None);
             }
-            let result = preparation.take(&live, None).await.unwrap();
+            let result = preparation.take(&live, None, false).await.unwrap();
             assert_eq!(result[0].parts, vec![Part::text("prepared summary")]);
             assert_eq!(result.len(), 1 + live.len() - snapshot_len);
             for (actual, expected) in result[1..].iter().zip(&live[snapshot_len..]) {

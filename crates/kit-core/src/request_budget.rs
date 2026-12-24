@@ -30,7 +30,7 @@ impl std::str::FromStr for RequestBudget {
 static BUDGET: OnceLock<RequestBudget> = OnceLock::new();
 
 tokio::task_local! {
-    static PREPARATION_BUDGET: RequestBudget;
+    static PREPARATION_SECONDS: u64;
 }
 
 impl RequestBudget {
@@ -41,14 +41,14 @@ impl RequestBudget {
 
     /// Foreground compaction and context recovery must finish even for unbounded inference.
     pub(crate) fn compaction_seconds(self) -> u64 {
-        self.0.unwrap_or(120)
+        PREPARATION_SECONDS
+            .try_with(|seconds| *seconds)
+            .unwrap_or_else(|_| self.0.unwrap_or(120))
     }
 
-    /// Keep provider retry budgets inside preparation independent of foreground requests.
+    /// Override only the compaction timer. Keep provider retry eligibility unchanged.
     pub(crate) async fn during_preparation<F: Future>(seconds: u64, operation: F) -> F::Output {
-        PREPARATION_BUDGET
-            .scope(Self(Some(seconds)), operation)
-            .await
+        PREPARATION_SECONDS.scope(seconds, operation).await
     }
 
     pub(crate) fn cli_value(self) -> String {
@@ -77,9 +77,7 @@ impl RequestBudget {
     }
 
     pub(crate) fn current() -> Self {
-        PREPARATION_BUDGET
-            .try_with(|budget| *budget)
-            .unwrap_or_else(|_| BUDGET.get().copied().unwrap_or_default())
+        BUDGET.get().copied().unwrap_or_default()
     }
 
     pub(crate) fn inference_client(
@@ -133,14 +131,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn preparation_scopes_provider_limits_to_its_own_request() {
+    async fn preparation_preserves_inference_retries() {
         let original = RequestBudget::current();
         RequestBudget::during_preparation(270, async {
             let budget = RequestBudget::current();
-            assert_eq!(budget.resilience().retry_budget, Duration::from_secs(270));
+            assert_eq!(budget, original);
+            assert_eq!(budget.compaction_seconds(), 270);
+            assert_eq!(
+                budget
+                    .inference_client(reqwest::Client::new())
+                    .retries_all_rejections(),
+                original.resilience().is_unbounded()
+            );
             assert_eq!(
                 budget.subscription_resilience().retry_budget,
-                Duration::from_secs(270)
+                original.subscription_resilience().retry_budget
             );
         })
         .await;

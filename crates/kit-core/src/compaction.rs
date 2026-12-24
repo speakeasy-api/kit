@@ -3353,28 +3353,15 @@ impl AutomaticCompactor {
                 None
             } else {
                 let sanitized = strip_abandoned_switch_markers(cursor.as_slice(), false);
-                let taken = preparation.take(&sanitized, ctx.cancellation.clone()).await;
+                let taken = preparation
+                    .take(&sanitized, ctx.cancellation.clone(), ctx.recovery.is_some())
+                    .await;
                 sanitized_auto = Some(sanitized);
                 taken
             }
         } else {
             None
         };
-        let prepared = prepared.filter(|prepared| {
-            ctx.recovery.is_none()
-                || cursor
-                    .as_slice()
-                    .iter()
-                    .rev()
-                    .find(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
-                    .is_none_or(|directive| {
-                        prepared.iter().any(|item| {
-                            item.parts == directive.parts
-                                && item.kind == ItemKind::User
-                                && !is_compaction_summary(item)
-                        })
-                    })
-        });
         let preparation_wait_millis =
             u64::try_from(preparation_wait_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let used_prepared = prepared.is_some();
