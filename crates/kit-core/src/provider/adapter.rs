@@ -3136,6 +3136,7 @@ fn shared_openrouter_inference_client() -> Result<reqwest::Client, String> {
         crate::http_client::SharedHttpClient::new();
     CLIENT.get_or_try_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(MAX_SHARED_INFERENCE_IDLE_PER_HOST)
             .build()
             .map_err(|error| error.to_string())
@@ -3147,6 +3148,7 @@ fn shared_anthropic_inference_client() -> Result<reqwest::Client, String> {
         crate::http_client::SharedHttpClient::new();
     CLIENT.get_or_try_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .pool_max_idle_per_host(MAX_SHARED_INFERENCE_IDLE_PER_HOST)
             .build()
             .map_err(|error| error.to_string())
@@ -3184,6 +3186,7 @@ fn shared_gemini_transport_client() -> Result<reqwest::Client, String> {
         crate::http_client::SharedHttpClient::new();
     CLIENT.get_or_try_init(|| {
         reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
             .no_gzip()
             .redirect(reqwest::redirect::Policy::none())
             .build()

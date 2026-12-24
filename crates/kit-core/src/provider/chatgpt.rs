@@ -1231,11 +1231,7 @@ fn subscription_responses_config(
             max_items: MAX_ITEMS,
             max_text_bytes: MAX_FIELD_BYTES,
         })
-        .with_resilience(resilience)
-        .with_progress_timeouts(
-            Some(Duration::from_secs(60)),
-            Some(Duration::from_secs(180)),
-        );
+        .with_resilience(resilience);
     if let Some(effort) = reasoning_effort {
         config = config.with_reasoning_effort(effort.wire_id());
     }
@@ -3355,7 +3351,7 @@ mod tests {
         let config = subscription_resilience();
         assert_eq!(config.max_retries, usize::MAX);
         assert!(config.is_unbounded());
-        assert_eq!(config.attempt_timeout, Some(Duration::from_secs(10 * 60)));
+        assert_eq!(config.attempt_timeout, None);
         assert_eq!(
             config.stream_idle_timeout,
             Some(Duration::from_secs(5 * 60))

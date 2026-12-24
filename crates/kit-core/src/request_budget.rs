@@ -33,6 +33,23 @@ tokio::task_local! {
     static PREPARATION_SECONDS: u64;
 }
 
+// Only the wait for HTTP headers is timed here. The adapter owns the body
+// stream, where each incoming chunk starts a fresh inactivity window.
+struct HeaderTimeout<C> {
+    client: C,
+    budget: RequestBudget,
+}
+
+#[async_trait::async_trait]
+impl<C: agentkit_http::HttpClient> agentkit_http::HttpClient for HeaderTimeout<C> {
+    async fn execute(
+        &self,
+        request: agentkit_http::HttpRequest,
+    ) -> Result<agentkit_http::HttpResponse, agentkit_http::HttpError> {
+        self.budget.send(&self.client, request).await
+    }
+}
+
 impl RequestBudget {
     /// Legacy ACP children accept only numeric budgets.
     pub fn seconds(self) -> u64 {
@@ -85,7 +102,37 @@ impl RequestBudget {
         BUDGET.get().copied().unwrap_or_default()
     }
 
+    pub(crate) async fn send(
+        self,
+        client: &impl agentkit_http::HttpClient,
+        request: agentkit_http::HttpRequest,
+    ) -> Result<agentkit_http::HttpResponse, agentkit_http::HttpError> {
+        // A pooled client can serve both inference and background preparation.
+        let send = client.execute(request);
+        let Some(seconds) = self.timing_seconds() else {
+            return send.await;
+        };
+        let timeout = Duration::from_secs(seconds) / 2;
+        tokio::time::timeout(timeout, send).await.map_err(|_| {
+            agentkit_http::HttpError::Timeout {
+                operation: "inference response headers",
+                timeout,
+            }
+        })?
+    }
+
     pub(crate) fn inference_client(
+        self,
+        client: impl agentkit_http::HttpClient,
+    ) -> agentkit_http::Http {
+        self.inference_transport(HeaderTimeout {
+            client,
+            budget: self,
+        })
+    }
+
+    /// For transports that already call `send` before inspecting the response.
+    pub(crate) fn inference_transport(
         self,
         client: impl agentkit_http::HttpClient,
     ) -> agentkit_http::Http {
@@ -98,21 +145,19 @@ impl RequestBudget {
     }
 
     pub(crate) fn resilience(self) -> agentkit_http::ResilienceConfig {
-        agentkit_http::ResilienceConfig {
-            retry_budget: self
-                .timing_seconds()
-                .map(Duration::from_secs)
-                .unwrap_or(Duration::MAX),
-            // Keep standard API attempts and idle reads short enough to retry
-            // within a one-minute request budget.
-            ..agentkit_http::ResilienceConfig::default()
+        let mut policy = agentkit_http::ResilienceConfig::unbounded();
+        if let Some(seconds) = self.timing_seconds() {
+            policy.retry_budget = Duration::from_secs(seconds);
+            // Leave room to retry silence without cutting off an active attempt.
+            policy.stream_idle_timeout = policy
+                .stream_idle_timeout
+                .map(|idle| idle.min(policy.retry_budget / 2));
         }
+        policy
     }
 
     pub(crate) fn subscription_resilience(self) -> agentkit_http::ResilienceConfig {
         agentkit_http::ResilienceConfig {
-            attempt_timeout: Some(Duration::from_secs(600)),
-            stream_idle_timeout: Some(Duration::from_secs(300)),
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
             ..self.resilience()
@@ -168,23 +213,23 @@ mod tests {
     }
 
     #[test]
-    fn finite_budget_preserves_attempt_limits_and_transient_status_policy() {
+    fn finite_budget_reserves_time_after_silence_without_an_attempt_limit() {
         let budget = RequestBudget::default();
         let default = budget.resilience();
         assert!(default.is_unbounded());
-        for budget in [budget, RequestBudget::try_from(60).unwrap()] {
+        for (budget, idle_seconds) in [(budget, 300), (RequestBudget::try_from(60).unwrap(), 30)] {
             let api = budget.resilience();
             let client = budget.inference_client(reqwest::Client::new());
             assert_eq!(client.retries_all_rejections(), api.is_unbounded());
             let subscription = budget.subscription_resilience();
             assert_eq!(api.retry_budget, subscription.retry_budget);
-            assert_eq!(api.attempt_timeout, Some(Duration::from_secs(30)));
-            assert_eq!(api.stream_idle_timeout, Some(Duration::from_secs(30)));
-            assert_eq!(subscription.attempt_timeout, Some(Duration::from_secs(600)));
-            assert_eq!(
-                subscription.stream_idle_timeout,
-                Some(Duration::from_secs(300))
-            );
+            for policy in [api, subscription] {
+                assert_eq!(policy.attempt_timeout, None);
+                assert_eq!(
+                    policy.stream_idle_timeout,
+                    Some(Duration::from_secs(idle_seconds))
+                );
+            }
         }
         assert_eq!(budget.cli_value().parse::<RequestBudget>().unwrap(), budget);
         assert_eq!(budget.seconds(), 60);
@@ -196,6 +241,7 @@ mod tests {
         );
         let mut expected = default;
         expected.retry_budget = Duration::from_secs(300);
+        expected.stream_idle_timeout = Some(Duration::from_secs(150));
         assert_eq!(RequestBudget::try_from(300).unwrap().resilience(), expected);
         for invalid in [0, 3601, u64::MAX] {
             assert!(RequestBudget::try_from(invalid).is_err());

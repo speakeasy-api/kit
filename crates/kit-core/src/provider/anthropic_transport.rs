@@ -1,5 +1,5 @@
-//! Anthropic's adapter measures time between model events. Enforce inactivity
-//! one layer lower so SSE pings and partial frames keep a live stream open.
+//! Record Anthropic retries at the HTTP boundary, where we can distinguish
+//! inactive connections from a live stream carrying only SSE pings.
 use std::{future::poll_fn, time::Duration};
 
 use agentkit_http::{BodyStream, HttpClient, HttpError, HttpRequest, HttpResponse};
@@ -12,16 +12,9 @@ pub(super) fn transport(
     client: impl HttpClient,
     budget: RequestBudget,
 ) -> (agentkit_http::Http, agentkit_http::ResilienceConfig) {
-    let long = budget.subscription_resilience();
     let mut policy = budget.resilience();
-    // Leave room for replay inside a short explicit deadline. The logical
-    // deadline still covers the entire request, including all retry waits.
-    let window = policy.retry_budget / 2;
-    policy.attempt_timeout = long.attempt_timeout.map(|limit| limit.min(window));
-    let idle = long.stream_idle_timeout.map(|limit| limit.min(window));
-    // Nonempty chunks reset the normal idle timer. Keep a separate backstop
-    // for abandoned streams that send only heartbeats for half an hour.
-    policy.stream_idle_timeout = Some(Duration::from_secs(30 * 60));
+    // Keep one body idle timer here so we can record the cause of a replay.
+    let idle = policy.stream_idle_timeout.take();
     (budget.inference_client(Transport { client, idle }), policy)
 }
 
@@ -148,9 +141,9 @@ impl Trace {
         }
         self.attempt += 1;
         self.status = None;
-        // If execute is dropped by the adapter's attempt deadline it never
-        // returns an HTTP error. Only a subsequent send confirms a retry.
-        self.reason = "attempt_timeout";
+        // A header timeout drops execute before it can report a result.
+        // Actual transport errors override this fallback in execute.
+        self.reason = "idle_timeout";
     }
 
     pub(super) fn observe(&mut self, event: &agentkit_loop::ModelTurnEvent) {
@@ -313,8 +306,8 @@ mod tests {
             let id = SESSION.to_owned();
             let (http, mut policy) =
                 transport(Responses(AtomicUsize::new(0)), RequestBudget::default());
-            assert_eq!(policy.attempt_timeout, Some(Duration::from_secs(600)));
-            assert_eq!(policy.stream_idle_timeout, Some(Duration::from_secs(1800)));
+            assert_eq!(policy.attempt_timeout, None);
+            assert_eq!(policy.stream_idle_timeout, None);
             policy.max_backoff = Duration::ZERO;
             let adapter = AnthropicAdapter::with_client(
                 AnthropicConfig::new("private-client-key", "claude-test", 1024).unwrap(),
@@ -361,14 +354,13 @@ mod tests {
             let body = match self.0.fetch_add(1, Ordering::Relaxed) {
                 0 => return std::future::pending().await,
                 1 => stream::pending().boxed(),
-                2 => stream::repeat_with(|| Ok(Bytes::from_static(b"event: ping\ndata: {}\n\n")))
-                    .then(|ping| async move {
-                        tokio::task::yield_now().await;
-                        ping
-                    })
-                    .boxed(),
-                3 => stream::once(async {
-                    Ok(Bytes::from_static(b"event: message_stop\ndata: {}\n\n"))
+                2 => stream::iter(
+                    std::iter::repeat_n("event: ping\ndata: {}\n\n", 10)
+                        .chain(["event: message_stop\ndata: {}\n\n"]),
+                )
+                .then(|chunk| async move {
+                    tokio::time::sleep(Duration::from_secs(200)).await;
+                    Ok(Bytes::from_static(chunk.as_bytes()))
                 })
                 .boxed(),
                 _ => panic!("unexpected replay after a healthy response"),
@@ -382,17 +374,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stalled_headers_and_heartbeat_only_streams_replay_within_one_budget() {
+    #[tokio::test(start_paused = true)]
+    async fn silent_body_replays_but_heartbeats_keep_the_next_stream_alive() {
         let (http, mut policy) = transport(
-            StalledThenHealthy(AtomicUsize::new(0)),
-            RequestBudget::try_from(60).unwrap(),
+            StalledThenHealthy(AtomicUsize::new(1)),
+            RequestBudget::default(),
         );
-        assert_eq!(policy.attempt_timeout, Some(Duration::from_secs(30)));
-        // Exercise the real adapter timers on a shorter scale. The activity timer
-        // is tested separately with paused time.
-        policy.attempt_timeout = Some(Duration::from_millis(50));
-        policy.stream_idle_timeout = Some(Duration::from_millis(100));
         policy.max_backoff = Duration::ZERO;
         let mut session = AnthropicAdapter::with_client(
             AnthropicConfig::new("test", "claude-test", 1024).unwrap(),
@@ -423,10 +410,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn finite_budget_reserves_another_attempt_after_body_silence() {
+    async fn finite_budget_reserves_another_attempt_after_silent_headers_or_body() {
         let (http, _) = transport(
-            StalledThenHealthy(AtomicUsize::new(1)),
+            StalledThenHealthy(AtomicUsize::new(0)),
             RequestBudget::try_from(60).unwrap(),
+        );
+        let error = http
+            .execute(HttpRequest::new(
+                agentkit_http::Method::POST,
+                "https://example.invalid",
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HttpError::Timeout { timeout, .. } if timeout == Duration::from_secs(30))
         );
         let mut body = http
             .execute(HttpRequest::new(
@@ -448,7 +445,7 @@ mod tests {
             Responses(AtomicUsize::new(0)),
             RequestBudget::try_from(7).unwrap(),
         );
-        assert_eq!(policy.attempt_timeout, Some(Duration::from_millis(3500)));
+        assert_eq!(policy.attempt_timeout, None);
         assert_eq!(policy.retry_budget, Duration::from_secs(7));
         assert!(policy.logical_deadline().is_some());
     }
