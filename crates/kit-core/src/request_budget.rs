@@ -29,10 +29,31 @@ impl std::str::FromStr for RequestBudget {
 
 static BUDGET: OnceLock<RequestBudget> = OnceLock::new();
 
+tokio::task_local! {
+    static PREPARATION_SECONDS: u64;
+}
+
 impl RequestBudget {
-    /// Context recovery and speculative compaction always have a finite deadline.
+    /// Legacy ACP children accept only numeric budgets.
     pub fn seconds(self) -> u64 {
         self.0.unwrap_or(60)
+    }
+
+    /// Foreground compaction and context recovery must finish even for unbounded inference.
+    pub(crate) fn compaction_seconds(self) -> u64 {
+        self.timing_seconds().unwrap_or(120)
+    }
+
+    fn timing_seconds(self) -> Option<u64> {
+        PREPARATION_SECONDS
+            .try_with(|seconds| *seconds)
+            .ok()
+            .or(self.0)
+    }
+
+    /// Scope compaction and provider timers without changing retry eligibility.
+    pub(crate) async fn during_preparation<F: Future>(seconds: u64, operation: F) -> F::Output {
+        PREPARATION_SECONDS.scope(seconds, operation).await
     }
 
     pub(crate) fn cli_value(self) -> String {
@@ -78,7 +99,10 @@ impl RequestBudget {
 
     pub(crate) fn resilience(self) -> agentkit_http::ResilienceConfig {
         agentkit_http::ResilienceConfig {
-            retry_budget: self.0.map(Duration::from_secs).unwrap_or(Duration::MAX),
+            retry_budget: self
+                .timing_seconds()
+                .map(Duration::from_secs)
+                .unwrap_or(Duration::MAX),
             // Keep standard API attempts and idle reads short enough to retry
             // within a one-minute request budget.
             ..agentkit_http::ResilienceConfig::default()
@@ -100,6 +124,48 @@ impl RequestBudget {
 #[allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_compaction_respects_explicit_budgets() {
+        assert_eq!(RequestBudget::default().compaction_seconds(), 120);
+        for seconds in [1, 60, 300, 3600] {
+            assert_eq!(
+                RequestBudget::try_from(seconds)
+                    .unwrap()
+                    .compaction_seconds(),
+                seconds
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preparation_preserves_inference_retries() {
+        for budget in [
+            RequestBudget::default(),
+            RequestBudget::try_from(30).unwrap(),
+        ] {
+            let original = budget.subscription_resilience().retry_budget;
+            let retries = budget
+                .inference_client(reqwest::Client::new())
+                .retries_all_rejections();
+            RequestBudget::during_preparation(300, async {
+                assert_eq!(budget.compaction_seconds(), 300);
+                assert_eq!(budget.resilience().retry_budget, Duration::from_secs(300));
+                assert_eq!(
+                    budget.subscription_resilience().retry_budget,
+                    Duration::from_secs(300)
+                );
+                assert_eq!(
+                    budget
+                        .inference_client(reqwest::Client::new())
+                        .retries_all_rejections(),
+                    retries
+                );
+            })
+            .await;
+            assert_eq!(budget.subscription_resilience().retry_budget, original);
+        }
+    }
 
     #[test]
     fn finite_budget_preserves_attempt_limits_and_transient_status_policy() {

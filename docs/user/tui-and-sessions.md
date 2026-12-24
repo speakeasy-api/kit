@@ -247,13 +247,14 @@ The ACP server advertises `compact` for every new session. The TUI submits `/com
 
 ## Persisted transcripts and session files
 
-Kit stores durable JSONL transcripts, locks, and session-associated fatal error logs in:
+Kit stores durable JSONL transcripts, locks, and session diagnostics in:
 
 ```text
 ~/.kit/sessions/w-<workspace-hash>/<session-id>.jsonl
 ~/.kit/sessions/w-<workspace-hash>/<session-id>.lock
 ~/.kit/sessions/w-<workspace-hash>/<session-id>.metadata.json
 ~/.kit/errors/<session-id>/<event-id>.json
+~/.kit/errors/<session-id>/precompaction.jsonl
 ```
 
 The workspace hash is the BLAKE3 digest of the canonical workspace-root path. It keeps identical session IDs in different workspaces in separate storage directories. The optional metadata sidecar stores only the custom display name, is replaced atomically, and does not modify or lock the append-only transcript. Missing or malformed metadata falls back to the generated title without hiding the session.
@@ -316,7 +317,11 @@ For top-level persistent sessions, Kit can prepare a checkpoint in the backgroun
 
 For a 100,000-token window with default settings, Kit can prepare at 70,000 tokens and apply at 80,000. For a 1,000,000-token window with a 55% threshold and a 200,000-token ceiling, it can prepare at 180,000 and apply at 200,000. Background preparation does not itself replace canonical history. A prepared checkpoint must still match the captured conversation prefix and model selection. New messages, including media and file references, remain in the retained tail; their serialized size does not cause Kit to discard the checkpoint. Unavailable or invalidated preparation falls back to foreground compaction. Background preparation is disabled for delegated sessions, nonpersistent sessions, and when a `compact` hook observes or intercepts compaction. Preparation is best effort, not a guarantee of lower latency or model cost: a prepared summary can become unusable or fail, and foreground work may still be needed. See [compaction configuration](getting-started-and-configuration.md#configure-automatic-compaction) for accepted values and commands.
 
-Each background preparation has a total deadline from when it starts, using `request_budget_seconds` (60 seconds by default), including on the ChatGPT subscription backend. Reaching the apply threshold does not restart that budget. If preparation expires, Kit cancels it and uses foreground compaction; a checkpoint completed within the budget remains reusable afterward. Failed or cancelled preparation can retry after a new usage report, turn, or model selection, with at most two attempts before successful compaction resets the limit. Successful prepared checkpoints are retained rather than refreshed on each usage report.
+Each background attempt has its own timeout, set by `compaction.precompute_timeout_seconds` (300 seconds by default), independent of `request_budget_seconds`. The clock starts when preparation begins, including on the ChatGPT subscription backend. Reaching the apply threshold does not restart it. If preparation times out, Kit cancels it and falls back to foreground compaction when needed. A checkpoint completed in time remains reusable afterward.
+
+After a failed or cancelled attempt, Kit can try again on a new usage report, turn, or model selection. Kit makes at most three background attempts before successful compaction resets the limit. It keeps a successful checkpoint instead of refreshing it on each usage report.
+
+If Kit keeps compacting in the foreground, check `~/.kit/errors/<session-id>/precompaction.jsonl` for background preparation events. A `completed` outcome means Kit prepared a checkpoint; `reused` means Kit accepted it. When a provider rejects a request for exceeding the context window, Kit skips pending preparation (`pending_at_recovery`) and rejects checkpoints missing the latest user directive (`missing_directive`). Both cases leave time for a fresh summary. Kit queues diagnostics in order and can drop events if the queue fills. If you see `timed_out` or `wait_timed_out`, increase `precompute_timeout_seconds` or adjust the margins to start preparation earlier.
 
 Automatic compaction drops historical reasoning, summarizes an older prefix into a structured coding checkpoint, and preserves bootstrap `System` and `Context` items plus a recent tail targeting approximately 8,000 tokens (smaller for short context windows or large bootstrap instructions). An indivisible recent item or tool round can exceed that target so call/result pairs remain valid. The split never separates a tool call from its result. Historical tool results are aggressively truncated, while the three newest results receive a larger bounded allowance. Inline media and file payloads are replaced with bounded placeholders in the summary request; durable URI and artifact references remain available to the summarizer without embedding their bytes. Each rendered item has a fixed byte limit, and the conversation prompt has a conservative byte budget that reserves at least half of the provider's context window for instructions, framing, and output. Later checkpoints fold in the previous checkpoint while preferring newer facts. Manual `/compact` uses the same retention policy; optional text after the command becomes the next user input. A successful durable-session compaction is appended as a canonical transcript replacement, so resuming uses the compacted history. The TUI shows the lifecycle and adds `context compacted` after a real replacement.
 

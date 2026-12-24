@@ -1323,6 +1323,7 @@ impl Runtime {
         let telemetry = self.agentkit_telemetry();
         let policy = self.compaction;
         Ok(compactor.with_preparation(
+            owner_session.clone(),
             move || {
                 let (frozen, revision) = adapter.compaction_snapshot()?;
                 let strategy = crate::compaction::strategy(
@@ -2636,7 +2637,7 @@ impl Runtime {
                 .context_recovery(ContextRecoveryPolicy {
                     max_attempts: 3,
                     budget: Duration::from_secs(
-                        crate::request_budget::RequestBudget::current().seconds(),
+                        crate::request_budget::RequestBudget::current().compaction_seconds(),
                     ),
                 })
                 .cancellation(controller.handle())
@@ -2842,7 +2843,7 @@ impl Runtime {
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
-                    crate::request_budget::RequestBudget::current().seconds(),
+                    crate::request_budget::RequestBudget::current().compaction_seconds(),
                 ),
             })
             .model(
@@ -3346,7 +3347,7 @@ impl Runtime {
             .context_recovery(ContextRecoveryPolicy {
                 max_attempts: 3,
                 budget: Duration::from_secs(
-                    crate::request_budget::RequestBudget::current().seconds(),
+                    crate::request_budget::RequestBudget::current().compaction_seconds(),
                 ),
             })
             .model(crate::protocols::acp::usage::Adapter {

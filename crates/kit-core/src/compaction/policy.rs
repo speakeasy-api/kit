@@ -1,4 +1,4 @@
-//! Configurable automatic-compaction thresholds.
+//! Automatic compaction thresholds and background preparation timeout.
 
 use serde::{Deserialize, Serialize};
 
@@ -10,6 +10,7 @@ pub struct CompactionConfig {
     pub max_context_tokens: Option<u64>,
     pub precompute_margin_percent: u64,
     pub precompute_margin_tokens: u64,
+    pub precompute_timeout_seconds: u64,
 }
 
 impl Default for CompactionConfig {
@@ -19,6 +20,7 @@ impl Default for CompactionConfig {
             max_context_tokens: None,
             precompute_margin_percent: 10,
             precompute_margin_tokens: 20_000,
+            precompute_timeout_seconds: 300,
         }
     }
 }
@@ -30,6 +32,7 @@ struct RawCompactionConfig {
     max_context_tokens: Option<u64>,
     precompute_margin_percent: u64,
     precompute_margin_tokens: u64,
+    precompute_timeout_seconds: u64,
 }
 
 impl Default for RawCompactionConfig {
@@ -40,6 +43,7 @@ impl Default for RawCompactionConfig {
             max_context_tokens: config.max_context_tokens,
             precompute_margin_percent: config.precompute_margin_percent,
             precompute_margin_tokens: config.precompute_margin_tokens,
+            precompute_timeout_seconds: config.precompute_timeout_seconds,
         }
     }
 }
@@ -66,6 +70,7 @@ impl TryFrom<RawCompactionConfig> for CompactionConfig {
             max_context_tokens: raw.max_context_tokens,
             precompute_margin_percent: raw.precompute_margin_percent,
             precompute_margin_tokens: raw.precompute_margin_tokens,
+            precompute_timeout_seconds: raw.precompute_timeout_seconds,
         };
         config.validate()?;
         Ok(config)
@@ -91,6 +96,9 @@ impl CompactionConfig {
         }
         if self.precompute_margin_percent > 100 {
             return Err("compaction.precompute_margin_percent must be between 0 and 100".into());
+        }
+        if !(1..=3600).contains(&self.precompute_timeout_seconds) {
+            return Err("compaction.precompute_timeout_seconds must be between 1 and 3600".into());
         }
         Ok(())
     }
@@ -183,6 +191,22 @@ mod tests {
     }
 
     #[test]
+    fn precompute_timeout_defaults_and_roundtrips_at_both_limits() {
+        let legacy: CompactionConfig = toml::from_str("threshold_percent = 55").unwrap();
+        assert_eq!(legacy.precompute_timeout_seconds, 300);
+        for seconds in [1, 3600] {
+            let input = format!("precompute_timeout_seconds = {seconds}");
+            let config: CompactionConfig = toml::from_str(&input).unwrap();
+            assert_eq!(config.precompute_timeout_seconds, seconds);
+            let serialized = toml::to_string(&config).unwrap();
+            assert_eq!(
+                toml::from_str::<CompactionConfig>(&serialized).unwrap(),
+                config
+            );
+        }
+    }
+
+    #[test]
     fn serde_defaults_roundtrip_and_rejection() {
         let default = CompactionConfig::default();
         assert_eq!(toml::from_str::<CompactionConfig>("").unwrap(), default);
@@ -202,6 +226,11 @@ mod tests {
             "precompute_margin_percent = 101",
             "precompute_margin_percent = -1",
             "precompute_margin_tokens = -1",
+            "precompute_timeout_seconds = 0",
+            "precompute_timeout_seconds = 3601",
+            "precompute_timeout_seconds = -1",
+            "precompute_timeout_seconds = 1.5",
+            "precompute_timeout_seconds = '300'",
         ] {
             assert!(
                 toml::from_str::<CompactionConfig>(invalid).is_err(),

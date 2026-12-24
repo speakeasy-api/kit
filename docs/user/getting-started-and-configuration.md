@@ -407,6 +407,7 @@ threshold_percent = 55
 max_context_tokens = 200000
 precompute_margin_percent = 10
 precompute_margin_tokens = 20000
+precompute_timeout_seconds = 300
 ```
 
 Or save the trigger settings with:
@@ -422,6 +423,7 @@ kit config set compaction.max_context_tokens 200000
 | `max_context_tokens` | Unset (no token ceiling) | Positive integer |
 | `precompute_margin_percent` | `10` | Integer from 0 through 100; percentage points of the full context window |
 | `precompute_margin_tokens` | `20000` | Nonnegative integer |
+| `precompute_timeout_seconds` | `300` | Integer from 1 through 3600; seconds per background preparation attempt |
 
 Omitting the table keeps these defaults. Partial tables inherit omitted defaults. Use `kit config unset compaction.max_context_tokens` to remove the token ceiling. Unknown keys in this table are ignored for compatibility across Kit versions. Invalid values for known settings prevent runtime startup; the config editor saves TOML without validating the policy. Reading configuration never rewrites the file.
 
@@ -571,8 +573,10 @@ a Kit executable in `[acp.kit]`, the child inherits numeric limits. When the
 parent is unbounded, Kit passes a 60-second limit to that child because older
 Kit versions accept only numeric limits.
 
-Without a configured limit, background compaction and context recovery keep
-their own 60-second budgets.
+Foreground compaction and context recovery use the configured request budget,
+or 120 seconds when inference is unbounded. Background preparation has a
+separate timeout of 300 seconds per attempt. To change it, set
+`compaction.precompute_timeout_seconds` in [compaction configuration](#configure-automatic-compaction).
 
 ### Experimental evaluations
 

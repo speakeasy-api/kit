@@ -2665,7 +2665,7 @@ where
         // Even unbounded inference must not stall foreground compaction. One
         // timer covers the first proposal, all retries and hook installation.
         let budget = std::time::Duration::from_secs(
-            crate::request_budget::RequestBudget::current().seconds(),
+            crate::request_budget::RequestBudget::current().compaction_seconds(),
         );
         let operation = tokio::time::timeout(
             budget,
@@ -3170,10 +3170,11 @@ impl AutomaticCompactor {
     /// The factory must not attach persistence, session observers, or hooks.
     pub(crate) fn with_preparation(
         mut self,
+        session_id: String,
         factory: impl Fn() -> Result<(StrategyCompactor, u64), String> + Send + Sync + 'static,
         revision: impl Fn() -> Result<u64, String> + Send + Sync + 'static,
     ) -> Self {
-        self.preparation = Some(background::Preparation::new(factory, revision));
+        self.preparation = Some(background::Preparation::new(session_id, factory, revision));
         self
     }
 
@@ -3352,28 +3353,15 @@ impl AutomaticCompactor {
                 None
             } else {
                 let sanitized = strip_abandoned_switch_markers(cursor.as_slice(), false);
-                let taken = preparation.take(&sanitized, ctx.cancellation.clone()).await;
+                let taken = preparation
+                    .take(&sanitized, ctx.cancellation.clone(), ctx.recovery.is_some())
+                    .await;
                 sanitized_auto = Some(sanitized);
                 taken
             }
         } else {
             None
         };
-        let prepared = prepared.filter(|prepared| {
-            ctx.recovery.is_none()
-                || cursor
-                    .as_slice()
-                    .iter()
-                    .rev()
-                    .find(|item| item.kind == ItemKind::User && !is_compaction_summary(item))
-                    .is_none_or(|directive| {
-                        prepared.iter().any(|item| {
-                            item.parts == directive.parts
-                                && item.kind == ItemKind::User
-                                && !is_compaction_summary(item)
-                        })
-                    })
-        });
         let preparation_wait_millis =
             u64::try_from(preparation_wait_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let used_prepared = prepared.is_some();
@@ -3930,11 +3918,29 @@ mod tests {
             let mut request = recovery_summary_request();
             request.reason = reason;
             let guard = std::time::Duration::from_secs(
-                crate::request_budget::RequestBudget::current().seconds() + 1,
+                crate::request_budget::RequestBudget::current().compaction_seconds() + 1,
             );
             let result = tokio::time::timeout(guard, backend.summarize(request, None)).await;
             assert!(matches!(result, Ok(Err(CompactionError::Failed(message)))
                 if message == "compaction recovery deadline exceeded"));
+            assert_eq!(requests.try_iter().count(), 1);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn preparation_summary_uses_its_own_deadline() {
+        for seconds in [17, 300] {
+            let (mut backend, requests) = stalled_backend(None);
+            backend.adapter.stall_first = true;
+            let started = tokio::time::Instant::now();
+            let result = crate::request_budget::RequestBudget::during_preparation(
+                seconds,
+                backend.summarize(recovery_summary_request(), None),
+            )
+            .await;
+            assert!(matches!(result, Err(CompactionError::Failed(message))
+                if message == "compaction recovery deadline exceeded"));
+            assert_eq!(started.elapsed(), std::time::Duration::from_secs(seconds));
             assert_eq!(requests.try_iter().count(), 1);
         }
     }
@@ -4049,7 +4055,7 @@ mod tests {
         assert!(
             started.elapsed()
                 < std::time::Duration::from_secs(
-                    crate::request_budget::RequestBudget::current().seconds()
+                    crate::request_budget::RequestBudget::current().compaction_seconds()
                 )
         );
         assert_eq!(summary_requests.try_iter().count(), 2);

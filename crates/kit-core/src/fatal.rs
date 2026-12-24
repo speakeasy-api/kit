@@ -567,14 +567,24 @@ impl agentkit_loop::LoopObserver for RetryLog {
 }
 
 pub(crate) fn append_retry(session_id: &str, filename: &str, event: &impl Serialize) {
-    if crate::session::validate_id(session_id).is_err() {
-        return;
+    if let Some(directory) = diagnostic_directory(session_id) {
+        append_diagnostic(&directory, filename, event, SystemTime::now());
     }
-    let Some(home) = std::env::var_os("HOME").filter(|home| !home.is_empty()) else {
-        return;
-    };
-    let directory = PathBuf::from(home).join(".kit/errors").join(session_id);
-    if create_private_directory(&directory).is_err() {
+}
+
+pub(crate) fn diagnostic_directory(session_id: &str) -> Option<PathBuf> {
+    crate::session::validate_id(session_id).ok()?;
+    let home = std::env::var_os("HOME").filter(|home| !home.is_empty())?;
+    Some(PathBuf::from(home).join(".kit/errors").join(session_id))
+}
+
+pub(crate) fn append_diagnostic(
+    directory: &Path,
+    filename: &str,
+    event: &impl Serialize,
+    at: SystemTime,
+) {
+    if create_private_directory(directory).is_err() {
         return;
     }
     #[derive(Serialize)]
@@ -583,7 +593,7 @@ pub(crate) fn append_retry(session_id: &str, filename: &str, event: &impl Serial
         event: &'a T,
     }
     let entry = RetryLogEntry {
-        at_ms: SystemTime::now()
+        at_ms: at
             .duration_since(UNIX_EPOCH)
             .map_or(0, |elapsed| elapsed.as_millis()),
         event,
