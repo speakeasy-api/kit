@@ -777,8 +777,66 @@ mod native {
             file.sync_data()
         }
     }
+
+    #[cfg(target_os = "macos")]
+    fn supports_directory_barrier(dir: &File) -> bool {
+        // XNU can promote an unsupported F_BARRIERFSYNC to a full flush. Avoid
+        // doing that twice on volumes that don't advertise barrier support.
+        // sys/attr.h defines this bit; libc exposes the group but not the bit.
+        const VOL_CAP_INT_BARRIERFSYNC: u32 = 0x0100_0000;
+        let mut request = libc::attrlist {
+            bitmapcount: libc::ATTR_BIT_MAP_COUNT,
+            reserved: 0,
+            commonattr: 0,
+            volattr: libc::ATTR_VOL_INFO | libc::ATTR_VOL_CAPABILITIES,
+            dirattr: 0,
+            fileattr: 0,
+            forkattr: 0,
+        };
+        #[repr(C)]
+        struct Reply {
+            length: u32,
+            volume: libc::vol_capabilities_attr_t,
+        }
+        let mut reply = Reply {
+            length: 0,
+            volume: libc::vol_capabilities_attr_t {
+                capabilities: [0; 4],
+                valid: [0; 4],
+            },
+        };
+        // SAFETY: the descriptor stays open and both buffers are live. For
+        // this single attribute getattrlist(2) packs a 32-bit length followed
+        // by the four-byte-aligned volume capabilities.
+        let rc = unsafe {
+            libc::fgetattrlist(
+                dir.as_raw_fd(),
+                (&raw mut request).cast(),
+                (&raw mut reply).cast(),
+                size_of::<Reply>(),
+                0,
+            )
+        };
+        let group = libc::VOL_CAPABILITIES_INTERFACES;
+        rc == 0
+            && reply.length as usize == size_of::<Reply>()
+            && reply.volume.valid[group] & VOL_CAP_INT_BARRIERFSYNC != 0
+            && reply.volume.capabilities[group] & VOL_CAP_INT_BARRIERFSYNC != 0
+    }
+
     pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
         let p = parent(&path.join(".kit-sync-anchor"))?;
+        #[cfg(target_os = "macos")]
+        if supports_directory_barrier(&p.dir)
+            && let Err(error) = preflush(&p.dir)
+            // A volume may support the command only on regular files.
+            && !matches!(
+                error.raw_os_error(),
+                Some(libc::EISDIR | libc::EOPNOTSUPP | libc::ENOSYS)
+            )
+        {
+            return Err(error);
+        }
         p.dir.sync_all()
     }
     pub(super) fn file_identity(file: &File) -> io::Result<FileIdentity> {
