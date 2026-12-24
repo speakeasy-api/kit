@@ -3500,7 +3500,7 @@ fn fenced_cursor_barrier_retires_when_the_original_parent_is_gone() {
             Parent::File => native::write(&directory, b"replacement").unwrap(),
             Parent::InaccessibleDirectory => {
                 native::create_dir(&directory).unwrap();
-                native::set_permissions(&directory, native::Permissions::from_mode(0)).unwrap();
+                native::set_permissions(&directory, native::Permissions::from_mode(0o000)).unwrap();
             }
         }
         // Even a backend that still fails every directory sync can now drain
