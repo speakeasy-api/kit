@@ -310,6 +310,21 @@ impl Image {
         }
         Ok(n)
     }
+    fn matches_bytes(&self, contents: &[u8]) -> io::Result<bool> {
+        if self.len != contents.len() as u64 {
+            return Ok(false);
+        }
+        let mut buf = Zeroizing::new([0u8; 4096]);
+        let mut offset = 0;
+        for chunk in contents.chunks(buf.len()) {
+            let len = self.read_at(offset, &mut *buf)?;
+            if &buf[..len] != chunk {
+                return Ok(false);
+            }
+            offset += len as u64;
+        }
+        Ok(true)
+    }
     fn write_to(&self, file: &mut dyn BackendFile) -> io::Result<()> {
         let mut buf = Zeroizing::new([0u8; 64 * 1024]);
         let mut offset = 0;
@@ -775,6 +790,14 @@ impl Lease {
         self.inner.check()
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Replacement {
+    Write,
+    Replace,
+    CreateNew,
+    LeasedCache,
+}
+
 enum Action {
     Put {
         path: PathBuf,
@@ -784,6 +807,7 @@ enum Action {
         image: Image,
         permissions: Permissions,
         create_new: bool,
+        discard_if_fenced: bool,
         object: Option<std::sync::Weak<Mutex<Object>>>,
         stage: u8,
     },
@@ -1793,6 +1817,7 @@ impl Fs {
             image,
             permissions,
             create_new,
+            discard_if_fenced: false,
             object,
             stage: 0,
         }
@@ -2180,6 +2205,38 @@ impl Fs {
                 break;
             };
             let authority = p.lease.as_ref().map_or(Ok(()), |l| l.check());
+            // Only disposable private snapshots opt in. Once their owner is
+            // fenced, never publish a stale image and never make unrelated
+            // writers wait for an authority that cannot recover. Ordinary
+            // transcript and namespace operations still fail closed below.
+            if authority.is_err()
+                && let Action::Put {
+                    discard_if_fenced: true,
+                    stage,
+                    object,
+                    ..
+                } = &p.action
+            {
+                let stale = object.clone();
+                if *stage == 3 {
+                    // Rename already committed. The only remaining operation
+                    // is a directory barrier; never replay the file write.
+                    // If the directory itself disappeared, the publication
+                    // no longer exists in this namespace.
+                    if let Err(error) = self.replay(&mut p.action)
+                        && error.kind() != io::ErrorKind::NotFound
+                    {
+                        blocked = Some(error);
+                        break;
+                    }
+                }
+                if let Some(pending) = s.pending.pop_front() {
+                    self.abandon(&pending.action);
+                }
+                Self::detach_lost_object(s, stale.as_ref());
+                completed += 1;
+                continue;
+            }
             lease_blocked = authority.is_err();
             let result = authority.and_then(|_| self.replay(&mut p.action));
             match result {
@@ -2250,8 +2307,8 @@ impl Fs {
                 image,
                 permissions,
                 create_new,
-                object: _,
                 stage,
+                ..
             } => {
                 let directory = path.parent().ok_or_else(|| {
                     error(
@@ -2631,28 +2688,51 @@ impl Fs {
             .map_err(|e| error(io::ErrorKind::InvalidData, &e.to_string()))
     }
     pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, contents: C) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents.as_ref(), false, false, false)
+        self.replace_impl(path.as_ref(), contents.as_ref(), false, Replacement::Write)
     }
     pub fn replace<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true, false)
+        self.replace_impl(path.as_ref(), contents, false, Replacement::Replace)
     }
     pub fn replace_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true, false)
+        self.replace_impl(path.as_ref(), contents, true, Replacement::Replace)
     }
     pub fn create_new<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, false, true, true)
+        self.replace_impl(path.as_ref(), contents, false, Replacement::CreateNew)
     }
     pub fn create_new_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
-        self.replace_impl(path.as_ref(), contents, true, true, true)
+        self.replace_impl(path.as_ref(), contents, true, Replacement::CreateNew)
     }
+    /// Replace a disposable private sidecar. A buffered image is valid only
+    /// for this lease: on ownership loss, recovery retires it independently.
+    /// Never use this for authoritative data such as the transcript.
+    #[doc(hidden)]
+    /// Returns false if recovery still owes a write or directory barrier.
+    pub fn replace_private_cache(&self, path: &Path, contents: &[u8]) -> io::Result<bool> {
+        if !self.service.best_effort || self.lease.is_none() {
+            return Err(error(
+                io::ErrorKind::InvalidInput,
+                "cache requires a guarded best-effort filesystem",
+            ));
+        }
+        self.replace_impl(path, contents, true, Replacement::LeasedCache)?;
+        // A published rename has disk identity even when directory sync
+        // failed. Do not advertise it as durable until the barrier clears.
+        let durable = self.require_disk(path).is_ok();
+        if let Some(lease) = &self.lease {
+            lease.check()?;
+        }
+        Ok(durable)
+    }
+
     fn replace_impl(
         &self,
         path: &Path,
         contents: &[u8],
         private: bool,
-        new_object: bool,
-        create_new: bool,
+        replacement: Replacement,
     ) -> io::Result<()> {
+        let new_object = replacement != Replacement::Write;
+        let create_new = replacement == Replacement::CreateNew;
         let path = self.norm(path)?;
         let mut s = self.state()?;
         self.recover_before(&mut s)?;
@@ -2661,6 +2741,30 @@ impl Fs {
                 Ok(_) => return Err(error(io::ErrorKind::AlreadyExists, "path exists")),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
+            }
+        }
+        // An unchanged retry during a persistent outage must not consume
+        // another operation in the process-wide recovery budget. Compare the
+        // accepted image only while it is the last action for this name.
+        if replacement == Replacement::LeasedCache
+            && let Some(Pending {
+                action:
+                    Action::Put {
+                        discard_if_fenced: true,
+                        object: Some(object),
+                        ..
+                    },
+                lease: Some(lease),
+            }) = s.pending.iter().rev().find(|p| p.action.touches(&path))
+            && self
+                .lease
+                .as_ref()
+                .is_some_and(|guard| Arc::ptr_eq(&guard.authority, &lease.authority))
+            && let Some(object) = object.upgrade()
+        {
+            let object = lock(&object)?;
+            if object.path.as_ref() == Some(&path) && object.image.matches_bytes(contents)? {
+                return Ok(());
             }
         }
         self.preflight(&s, &path)?;
@@ -2732,6 +2836,7 @@ impl Fs {
                 Action::Put {
                     path: pending_path,
                     object: slot,
+                    discard_if_fenced,
                     ..
                 },
             ..
@@ -2739,6 +2844,9 @@ impl Fs {
             && pending_path == &path
         {
             *slot = Some(Arc::downgrade(&object));
+            // Mark only an accepted snapshot, under the same state guard as
+            // the overlay publication. Synchronous rejection stays an error.
+            *discard_if_fenced = replacement == Replacement::LeasedCache;
         }
         Self::entry(&mut s, path.clone(), Some(object))?;
         self.rebase(&mut s)?;

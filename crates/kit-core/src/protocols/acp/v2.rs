@@ -2462,9 +2462,7 @@ async fn run_session_actor<S: ModelSession + Send + 'static>(
                     let delivered = integration.flush_session_updates(&session_id).await;
                     let delivery = projected.and(delivered);
                     // Run after actor/child settlement, even if client delivery failed.
-                    let durable = adapter
-                        .checkpoint_transcript()
-                        .map_err(AcpRuntimeError::Loop);
+                    let durable = cursors.checkpoint_for_close(&adapter);
                     drop(binding.take());
                     let result = super::SessionCloseReport::from_outcomes(
                         cleaned && closed,
@@ -3900,11 +3898,25 @@ impl SessionCursorTracker {
             .map(|(root, store)| (root.to_owned(), store.clone()))
     }
 
+    fn checkpoint_for_close(&mut self, adapter: &SelectableAdapter) -> Result<(), AcpRuntimeError> {
+        // The transcript checkpoint can reconstruct a deleted directory under
+        // a fresh lease. Retry only a previously unsuccessful cursor save.
+        adapter
+            .checkpoint_transcript()
+            .map_err(AcpRuntimeError::Loop)?;
+        self.flush_dirty();
+        Ok(())
+    }
+
     fn flush_dirty(&mut self) {
-        if std::mem::take(&mut self.dirty)
+        if self.dirty
             && let Some(root) = self.root.as_deref()
         {
-            self.journal.save(root, &self.store);
+            self.dirty = !self.journal.save(root, &self.store);
+            if self.dirty {
+                // A rejected or buffered save has no trustworthy disk prefix.
+                self.journal.invalidate();
+            }
         }
     }
 
@@ -12109,6 +12121,71 @@ for line in sys.stdin:
                 .is_empty(),
             "delete_workspace must remove the cursor sidecar cleanly"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn close_recovers_dirty_cursor_ids_after_session_directory_loss() {
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("sessions");
+        let id = crate::session::new_id();
+        let session_id = wire::SessionId::new(id.clone());
+        let user = |name: &str| {
+            let mut item = Item::text(ItemKind::User, name);
+            item.metadata
+                .insert(identity::KEY.into(), Value::String(name.into()));
+            item
+        };
+        let mut transcript = vec![Item::text(ItemKind::System, "system"), user("first")];
+        let opened = crate::session::open_in(
+            root.path(),
+            &directory,
+            &id,
+            false,
+            false,
+            transcript.clone(),
+        )
+        .unwrap();
+        let replay = transcript_replay(&session_id, &transcript);
+        let (mut tracker, _) = SessionCursorTracker::open(
+            Some(root.path().to_owned()),
+            &session_id,
+            opened.session_incarnation.clone(),
+            &transcript,
+            &replay,
+        );
+        tracker.journal = crate::session::CursorJournal::attached(&opened.observer);
+        tracker.flush_dirty();
+        assert!(!tracker.dirty);
+        let scoped = opened
+            .observer
+            .metadata_watch_path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let path = scoped.join(format!("{id}.cursors.v1.json"));
+        assert!(path.is_file());
+        transcript.push(user("second"));
+        opened.observer.replace(&transcript).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+        tracker.sync(&session_id, &transcript, |_| {});
+        assert!(tracker.dirty);
+        assert_eq!(tracker.store.entries.len(), 2);
+        let adapter = SelectableAdapter::new(ProviderKind::OpenRouter, "test/model")
+            .unwrap()
+            .with_session_observer(opened.observer, false)
+            .unwrap();
+        tracker.checkpoint_for_close(&adapter).unwrap();
+        assert!(!tracker.dirty);
+        let restored: crate::session::DurableForkCursorStore =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(restored, tracker.store);
+        drop((tracker, adapter));
+        let resumed =
+            crate::session::open_in(root.path(), &directory, &id, true, false, vec![]).unwrap();
+        assert_eq!(resumed.session_incarnation, restored.session_incarnation);
+        assert_eq!(resumed.transcript.len(), transcript.len());
     }
 
     #[test]

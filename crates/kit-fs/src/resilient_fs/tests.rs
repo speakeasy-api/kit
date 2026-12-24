@@ -3396,3 +3396,64 @@ fn private_journal_fences_append_and_failed_snapshot_recovery_on_lease_loss() {
     assert!(best.recover().blocked.is_some());
     assert_eq!(native::read(path).unwrap(), b"base");
 }
+
+#[cfg(unix)]
+#[test]
+fn fenced_cache_cannot_block_an_unrelated_transcript_or_overwrite_a_new_owner() {
+    for fault in [
+        Point::Write,
+        Point::SyncAll,
+        Point::Rename,
+        Point::DirectorySync,
+    ] {
+        let f = Fixture::new();
+        let best = f.fs.best_effort(4096, 3);
+        let acquire = |name: &str| {
+            f.fs.acquire_lease(f.path(name), &f.root, LeaseMode::CreateNew)
+                .unwrap()
+        };
+        let cursor_owner = acquire("cursor.lock");
+        let guarded = best.guarded(&cursor_owner).unwrap();
+        let other_owner = acquire("other.lock");
+        let other = best.guarded(&other_owner).unwrap();
+        let transcript = f.path("transcript");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open_in(&other, &transcript)
+            .unwrap();
+        let path = f.path("journal");
+        guarded.replace_private(&path, b"base").unwrap();
+        let stamp = guarded.metadata(&path).unwrap();
+        f.faults.arm(Point::Write, libc::EIO);
+        assert!(
+            guarded
+                .try_append_private(&path, &stamp, b"base", b"record")
+                .is_err()
+        );
+        f.faults.arm(fault, libc::EIO);
+        for _ in 0..8 {
+            assert!(
+                !guarded
+                    .replace_private_cache(&path, b"old snapshot")
+                    .unwrap()
+            );
+        }
+        assert_eq!(best.read(&path).unwrap(), b"old snapshot");
+        native::rename(f.path("cursor.lock"), f.path("old-lock")).unwrap();
+        native::write(&path, b"replacement owner").unwrap();
+        if fault == Point::DirectorySync {
+            // A fenced post-rename image still owes its directory barrier.
+            assert!(best.recover().blocked.is_some());
+        }
+        f.faults.clear();
+        file.append_durable(b"next turn\n").unwrap();
+        other.sync_file_barrier(&transcript).unwrap();
+        assert_eq!(native::read(&transcript).unwrap(), b"next turn\n");
+        assert_eq!(best.read(&path).unwrap(), b"replacement owner");
+        assert_eq!(native::read(&path).unwrap(), b"replacement owner");
+        assert_eq!(best.status().pending_operations, 0);
+        assert!(guarded.replace_private_cache(&path, b"stale").is_err());
+        acquire("cursor.lock").check().unwrap();
+    }
+}

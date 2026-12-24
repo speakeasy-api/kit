@@ -1,6 +1,6 @@
 //! One private sidecar per incarnation. The original filename remains the
-//! single authority for cleanup and replacement. Version 1 was one JSON value;
-//! version 2 starts with a complete snapshot followed by additive batches.
+//! single authority for cleanup and replacement. Snapshots remain a single
+//! version 1 JSON value. Only a warm append adds checksummed batch lines.
 //! Revocation always replaces the snapshot, so a torn tail can never undo it.
 use super::{DurableForkCursorStore, FORK_CURSOR_STORE_VERSION, IssuedForkCursor, fs};
 use std::path::Path;
@@ -34,46 +34,43 @@ impl CursorJournal {
         }
     }
 
-    pub(crate) fn save(&mut self, root: &Path, store: &DurableForkCursorStore) {
-        if super::validate_id(&store.session_id).is_err() {
-            return;
-        }
-        let Ok(directory) = super::default_directory() else {
-            return;
+    /// True only after a clean publication. The tracker retains dirty state
+    /// on loss of authority or buffered storage, including through close.
+    pub(crate) fn save(&mut self, root: &Path, store: &DurableForkCursorStore) -> bool {
+        let Some(observer) = &self.observer else {
+            return super::save_fork_cursors(root, store);
         };
-        let scoped =
-            super::workspace_storage_directory(&directory, &super::canonical_workspace(root));
-        let path = super::fork_cursor_store_path(&scoped, &store.session_id);
-        // Snapshots (including the first turn and revocations) retain the
-        // existing replacement path. In particular, do not contend with the
-        // title writer for the observer lock when no append is possible.
-        let filesystem = fs::best_effort_global();
-        #[cfg(unix)]
-        let guarded;
-        #[cfg(unix)]
-        let filesystem = if self.prefix.is_some()
-            && let Some(observer) = &self.observer
-        {
-            // Reconstruction can replace the lease. Capture current authority
-            // and release the writer before I/O. A queued fallback snapshot
-            // retains the same lease as the failed append through recovery.
+        // Reconstruction can change the lease. Take the current path and
+        // authority together and release the writer before filesystem I/O.
+        let (filesystem, path) = {
             let Ok(writer) = observer.0.lock() else {
-                return;
+                return false;
             };
-            let Ok(current) = writer.lock.filesystem() else {
-                return;
+            if writer.session_id != store.session_id
+                || writer.session_incarnation != store.session_incarnation
+            {
+                return false;
+            }
+            let Some(directory) = writer.path.parent() else {
+                return false;
             };
-            guarded = current;
-            &guarded
-        } else {
-            filesystem
+            let Ok(filesystem) = writer.lock.filesystem() else {
+                return false;
+            };
+            (
+                filesystem,
+                super::fork_cursor_store_path(directory, &writer.session_id),
+            )
         };
-        if filesystem.create_dir_all(&scoped).is_ok() {
-            self.persist(filesystem, &path, store);
-        }
+        self.persist(&filesystem, &path, store)
     }
 
-    fn persist(&mut self, filesystem: &fs::Fs, path: &Path, store: &DurableForkCursorStore) {
+    fn persist(
+        &mut self,
+        filesystem: &fs::Fs,
+        path: &Path,
+        store: &DurableForkCursorStore,
+    ) -> bool {
         #[cfg(unix)]
         if let Some(mut prefix) = self.prefix.take()
             && let Some(entries) = store.entries.get(prefix.entries..)
@@ -94,76 +91,114 @@ impl CursorJournal {
                 prefix.metadata = metadata;
                 prefix.entries = store.entries.len();
                 self.prefix = Some(prefix);
-                return;
+                return true;
             }
         }
 
         let Ok(mut bytes) = serde_json::to_vec(store) else {
-            return;
+            return false;
         };
         bytes.push(b'\n');
-        if filesystem.replace_private(path, &bytes).is_ok() {
-            #[cfg(unix)]
-            if let Ok(metadata) = filesystem.metadata(path)
-                && metadata.disk_identity().is_some()
-            {
-                self.prefix = Some(Prefix {
-                    metadata,
-                    bytes,
-                    entries: store.entries.len(),
-                });
-            }
+        if !matches!(filesystem.replace_private_cache(path, &bytes), Ok(true)) {
+            return false;
         }
+        #[cfg(unix)]
+        {
+            let Ok(metadata) = filesystem.metadata(path) else {
+                return false;
+            };
+            if metadata.disk_identity().is_none() {
+                return false;
+            }
+            self.prefix = Some(Prefix {
+                metadata,
+                bytes,
+                entries: store.entries.len(),
+            });
+        }
+        true
     }
 }
 
 pub(super) fn decode(bytes: &[u8]) -> Option<DurableForkCursorStore> {
-    let Some((header, tail)) = parts(bytes, b'\n') else {
-        return migrate_snapshot(bytes);
-    };
-    let Ok(mut store) = serde_json::from_slice::<DurableForkCursorStore>(header) else {
-        return migrate_snapshot(bytes);
+    read_journal(bytes).map(|(store, _)| store)
+}
+
+// Return the verified prefix length. Resume tolerates a torn append; an
+// explicit downgrade must never destroy unverified bytes by overwriting them.
+fn read_journal(bytes: &[u8]) -> Option<(DurableForkCursorStore, usize)> {
+    let (header, tail) = parts(bytes, b'\n').unwrap_or((bytes, &[]));
+    let (mut store, tail) = match serde_json::from_slice::<DurableForkCursorStore>(header) {
+        Ok(store) => (store, tail),
+        // Older snapshots need not have compact JSON formatting.
+        Err(_) => (serde_json::from_slice(bytes).ok()?, &[][..]),
     };
     if store.version != FORK_CURSOR_STORE_VERSION {
-        return migrate_snapshot(bytes);
+        return None;
     }
+    let mut verified = bytes.len() - tail.len();
     let mut hasher = blake3::Hasher::new();
-    hasher.update(header).update(b"\n");
+    hasher.update(&bytes[..verified]);
     for line in tail.split_inclusive(|&byte| byte == b'\n') {
-        // A batch is visible only with its commit delimiter. Never continue
-        // past an invalid complete record or accept another session's suffix.
+        // The newline can survive before earlier sectors. Never replay past
+        // damage, even if more complete records follow it.
         let Some(frame) = line.strip_suffix(b"\n") else {
             break;
         };
-        // A torn write can persist its newline before earlier sectors. Only
-        // replay the verified prefix, even when more lines follow the damage.
         let Some((payload, checksum)) = parts(frame, b'\t') else {
             break;
         };
-        if hasher
-            .clone()
-            .update(payload)
-            .finalize()
-            .to_hex()
-            .as_bytes()
-            != checksum
-        {
+        let expected = hasher.clone().update(payload).finalize();
+        if expected.to_hex().as_bytes() != checksum {
             break;
         }
         let batch: Vec<IssuedForkCursor> = serde_json::from_slice(payload).ok()?;
         store.entries.extend(batch);
         hasher.update(line);
+        verified += line.len();
     }
-    Some(store)
+    Some((store, verified))
 }
 
-fn migrate_snapshot(bytes: &[u8]) -> Option<DurableForkCursorStore> {
-    let mut store: DurableForkCursorStore = serde_json::from_slice(bytes).ok()?;
-    if store.version != 1 {
-        return None;
+pub(super) fn prepare_downgrade_in(root: &Path, directory: &Path, id: &str) -> Result<(), String> {
+    super::validate_id(id)?;
+    let root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    let scoped = super::workspace_storage_directory(directory, &root);
+    let lock = super::SessionLock::acquire(super::lock_path(&scoped, id), true)?;
+    let filesystem = lock.filesystem()?;
+    let authority = super::select_authority_with(
+        &filesystem,
+        directory,
+        &root,
+        id,
+        false,
+        false,
+        super::HistoricalCapture::ValidateOnly,
+    )?
+    .filter(|history| history.path == super::transcript_path(&scoped, id))
+    .ok_or_else(|| format!("session {id} was not found in {}", root.display()))?;
+    let path = super::fork_cursor_store_path(&scoped, id);
+    filesystem.require_disk(&path).map_err(|e| e.to_string())?;
+    let bytes = match filesystem.read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.to_string()),
+    };
+    let (store, _) = read_journal(&bytes)
+        .filter(|(store, verified)| {
+            *verified == bytes.len()
+                && store.valid_for(id, authority.session_incarnation.as_deref())
+        })
+        .ok_or_else(|| format!("session {id} has an invalid or incomplete cursor journal"))?;
+    if serde_json::from_slice::<DurableForkCursorStore>(&bytes).is_ok() {
+        return Ok(());
     }
-    store.version = FORK_CURSOR_STORE_VERSION;
-    Some(store)
+    let snapshot = serde_json::to_vec(&store).map_err(|e| e.to_string())?;
+    filesystem
+        .replace_private_cache(&path, &snapshot)
+        .map_err(|e| e.to_string())?;
+    filesystem.require_disk(&path).map_err(|e| e.to_string())?;
+    lock.check().map_err(|e| e.to_string())
 }
 
 fn parts(bytes: &[u8], delimiter: u8) -> Option<(&[u8], &[u8])> {
@@ -191,13 +226,99 @@ mod tests {
             decode(&serde_json::to_vec_pretty(&pretty).unwrap()),
             Some(current.clone())
         );
-        assert!(decode(&serde_json::to_vec(&current).unwrap()).is_none());
+        assert_eq!(
+            decode(&serde_json::to_vec(&current).unwrap()),
+            Some(current.clone())
+        );
         assert!(decode(br#"{"version":1,"version":2,"session_id":"s","entries":[]}"#).is_none());
         assert!(decode(br#"{"version":3,"session_id":"s","entries":[]}"#).is_none());
-        assert!(decode(&[legacy.as_slice(), b"\n[]\n"].concat()).is_none());
+        assert_eq!(
+            read_journal(&[legacy.as_slice(), b"\n[]\n"].concat())
+                .unwrap()
+                .1,
+            legacy.len() + 1
+        );
         let mut snapshot = serde_json::to_vec(&current).unwrap();
         snapshot.push(b'\n');
         assert_eq!(decode(&snapshot), Some(current));
+    }
+
+    #[cfg(unix)]
+    fn entry(id: &str) -> IssuedForkCursor {
+        IssuedForkCursor {
+            cursor_id: id.into(),
+            kind: super::super::ForkCursorKind::AfterAgentMessage,
+            entity_id: format!("entity-{id}"),
+            occurrence_digest: format!("digest-{id}"),
+            forkable: true,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn downgrade_is_exclusive_strict_and_preserves_ids_through_legacy_resume() {
+        use crate::session;
+        use agentkit_core::{Item, ItemKind};
+        let root = tempfile::tempdir().unwrap();
+        let directory = root.path().join("sessions");
+        let downgrade = || prepare_downgrade_in(root.path(), &directory, "s");
+        let opened = session::open_in(
+            root.path(),
+            &directory,
+            "s",
+            false,
+            false,
+            vec![Item::text(ItemKind::User, "question")],
+        )
+        .unwrap();
+        let scoped = opened
+            .observer
+            .metadata_watch_path()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned();
+        let path = session::fork_cursor_store_path(&scoped, "s");
+        let mut store = DurableForkCursorStore::empty("s", opened.session_incarnation.clone());
+        let mut journal = CursorJournal::attached(&opened.observer);
+        store.entries.push(entry("first"));
+        assert!(journal.save(root.path(), &store));
+        let snapshot = std::fs::read(&path).unwrap();
+        let v1: DurableForkCursorStore = serde_json::from_slice(&snapshot).unwrap();
+        assert_eq!(v1.version, 1);
+        assert_eq!(v1, store);
+        store.entries.push(entry("second"));
+        assert!(journal.save(root.path(), &store));
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(serde_json::from_slice::<DurableForkCursorStore>(&bytes).is_err());
+        assert!(downgrade().is_err());
+        drop((opened, journal));
+        for broken in [
+            [bytes.as_slice(), b"garbage\n"].concat(),
+            bytes[..bytes.len() - 1].to_vec(),
+            serde_json::to_vec(&DurableForkCursorStore::empty("s", Some("wrong".into()))).unwrap(),
+        ] {
+            std::fs::write(&path, &broken).unwrap();
+            assert!(downgrade().is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), broken);
+        }
+        std::fs::write(&path, bytes).unwrap();
+        downgrade().unwrap();
+        let before = fs::metadata(&path).unwrap();
+        downgrade().unwrap();
+        assert!(before.same_identity(&fs::metadata(&path).unwrap()));
+        // The original reader requires exactly one v1 JSON value. Its next
+        // save must preserve the IDs that were in both journal batches.
+        let legacy: DurableForkCursorStore =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(legacy.version, 1);
+        assert_eq!(legacy, store);
+        fs::replace_private(&path, &serde_json::to_vec(&legacy).unwrap()).unwrap();
+        assert_eq!(decode(&fs::read(&path).unwrap()), Some(store));
+        std::fs::remove_file(&path).unwrap();
+        downgrade().unwrap();
+        assert!(!path.exists());
+        assert!(prepare_downgrade_in(root.path(), &directory, "unknown").is_err());
     }
 
     #[cfg(unix)]
@@ -205,16 +326,17 @@ mod tests {
     fn replay_only_whole_batches_and_repair_stale_prefix_by_replacement() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("s.cursors.v1.json");
-        let fs = fs::Fs::new(std::sync::Arc::new(fs::DiskBackend));
+        let owner = fs::Fs::new(std::sync::Arc::new(fs::DiskBackend));
+        let lease = owner
+            .acquire_lease(
+                dir.path().join("lock"),
+                dir.path(),
+                fs::LeaseMode::CreateNew,
+            )
+            .unwrap();
+        let fs = owner.best_effort(4096, 100).guarded(&lease).unwrap();
         let mut journal = CursorJournal::default();
         let mut store = DurableForkCursorStore::empty("s", Some("one".into()));
-        let entry = |id: &str| IssuedForkCursor {
-            cursor_id: id.into(),
-            kind: super::super::ForkCursorKind::AfterAgentMessage,
-            entity_id: format!("entity-{id}"),
-            occurrence_digest: format!("digest-{id}"),
-            forkable: true,
-        };
         store.entries.push(entry("a"));
         journal.persist(&fs, &path, &store);
         let base = fs.read(&path).unwrap();

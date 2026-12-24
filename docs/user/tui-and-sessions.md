@@ -280,6 +280,16 @@ An arbitrary ACP load or resume never applies the server process's configured `-
 
 Before the restoration response, Kit replays the canonical transcript as ordered ACP updates for representable user text and attachments, assistant text and thoughts, and tool calls and results. Internal instructions, ambient context, notifications, and provider-specific content are not replayed to the client, but remain in the model transcript. Because compaction replaces the canonical transcript, restoring a compacted session replays its canonical summary history rather than the superseded pre-compaction items. After the restoration response, Kit sends a usage update with the latest recorded context occupancy when the context window is known: the window advertised for the selected model, or otherwise the window recorded with that usage if it belongs to that model. Changing models also refreshes this update with the new model's window when it is advertised.
 
+### Preserve ACP fork cursor IDs before downgrading Kit
+
+If you need published `cursorId` values to keep working in a Kit version that predates cursor journals, close each affected durable session and run this command for it **with the newer Kit** before downgrading:
+
+```sh
+kit sessions prepare-cursor-downgrade <session-id> --root /path/to/project
+```
+
+You can repeat the command safely. If you run more turns, close the session and run it again. Snapshot-only saves already use the compatible v1 format. The command succeeds even if the session has no cursor file. It fails if the session is locked or unknown, or if a complete cursor record is malformed.
+
 ### Session locks, `--resume`, and `--force`
 
 Only one live Kit instance may mutate a session. A normal exit removes its `.lock` file. If opening a session reports:

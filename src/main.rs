@@ -718,7 +718,13 @@ impl AuthAction {
 
 impl SessionsAction {
     fn augment_command(command: clap::Command) -> clap::Command {
-        command.subcommand({
+        let session_id = clap::Arg::new("session_id")
+            .value_name("SESSION_ID")
+            .value_parser(clap::value_parser!(String))
+            .action(clap::ArgAction::Set)
+            .required(true)
+            .help("Durable session ID");
+        let command = command.subcommand({
             let command =
                 clap::Command::new("rename").about("Set or clear a session's custom display name");
             let command = command.group(clap::ArgGroup::new("Rename").multiple(true).args([
@@ -726,14 +732,7 @@ impl SessionsAction {
                 "name",
                 "clear",
             ]));
-            let command = command.arg(
-                clap::Arg::new("session_id")
-                    .value_name("SESSION_ID")
-                    .value_parser(clap::value_parser!(String))
-                    .action(clap::ArgAction::Set)
-                    .required(true)
-                    .help("Durable session ID"),
-            );
+            let command = command.arg(session_id.clone());
             let command = command.arg(
                 clap::Arg::new("name")
                     .value_name("NAME")
@@ -751,11 +750,19 @@ impl SessionsAction {
                     .action(clap::ArgAction::SetTrue)
                     .help("Clear the custom name and restore the generated title"),
             )
-        })
+        });
+        command.subcommand(
+            clap::Command::new("prepare-cursor-downgrade")
+                .about("Preserve fork cursor IDs before opening a closed session in an older Kit version")
+                .arg(session_id),
+        )
     }
     fn from_matches(matches: &clap::ArgMatches) -> Result<Self, clap::Error> {
         let (name, matches) = required_subcommand(matches)?;
         match name {
+            "prepare-cursor-downgrade" => Ok(Self::PrepareCursorDowngrade {
+                session_id: required_arg(matches, "session_id")?,
+            }),
             "rename" => Ok(Self::Rename {
                 session_id: required_arg(matches, "session_id")?,
                 name: optional_arg(matches, "name")?,
@@ -953,7 +960,7 @@ impl Command {
         });
         let command = command.subcommand({
             let command = clap::Command::new("sessions")
-                .about("List or rename durable sessions for a workspace");
+                .about("List and manage durable sessions for a workspace");
             let command = command.group(
                 clap::ArgGroup::new("Sessions")
                     .multiple(true)
@@ -1961,6 +1968,8 @@ enum SessionsAction {
         /// Clear the custom name and restore the generated title.
         clear: bool,
     },
+    /// Preserve fork cursor IDs before downgrading Kit.
+    PrepareCursorDowngrade { session_id: String },
 }
 
 enum Command {
@@ -1990,7 +1999,7 @@ enum Command {
         root: Option<PathBuf>,
         credentials: CredentialArgs,
     },
-    /// List or rename durable sessions for a workspace.
+    /// List and manage durable sessions for a workspace.
     Sessions {
         action: Option<SessionsAction>,
         /// Working directory and project context (defaults to config or `.`).
@@ -2538,6 +2547,10 @@ async fn run_cli(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             let root = config.root(root);
             match action {
                 None => print!("{}", format_sessions(&kit::session::catalog(&root)?)),
+                Some(SessionsAction::PrepareCursorDowngrade { session_id }) => {
+                    kit::session::prepare_cursor_downgrade(&root, &session_id)?;
+                    println!("Fork cursors for session {session_id} are ready for downgrade");
+                }
                 Some(SessionsAction::Rename {
                     session_id,
                     name,
@@ -3706,6 +3719,7 @@ mod tests {
             vec!["auth", "logout"],
             vec!["sessions"],
             vec!["sessions", "rename"],
+            vec!["sessions", "prepare-cursor-downgrade"],
             vec!["serve"],
             vec!["acp"],
             vec!["prompt"],
@@ -4664,6 +4678,27 @@ future_option = true
             output,
             "UPDATED\tID\tTITLE\tPREVIEW\n1970-01-01T00:00:00.000Z\tsession-1\tOAuth token bug\tFix tests in the catalog\n"
         );
+    }
+
+    #[test]
+    fn sessions_prepare_cursor_downgrade_requires_session_id_and_accepts_root() {
+        let cli = Cli::try_parse_from([
+            "kit",
+            "sessions",
+            "prepare-cursor-downgrade",
+            "s-abc123",
+            "--root",
+            "/tmp/project",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Sessions {
+                action: Some(SessionsAction::PrepareCursorDowngrade { session_id }),
+                root: Some(root),
+            } if session_id == "s-abc123" && root == std::path::Path::new("/tmp/project")
+        ));
+        assert!(Cli::try_parse_from(["kit", "sessions", "prepare-cursor-downgrade"]).is_err());
     }
 
     #[test]
