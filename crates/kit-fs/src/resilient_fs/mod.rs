@@ -1730,17 +1730,31 @@ impl Fs {
 
         let path = self.norm(path)?;
         let mut state = self.state()?;
-        self.recover_before(&mut state)?;
         // Never bypass a pending namespace operation, or change an inode
         // underneath a live object whose image and cursor would become stale.
-        if !state.pending.is_empty() || state.lost_creates.contains(&path) {
-            return Ok(None);
-        }
-        for object in state.objects.iter().filter_map(|object| object.upgrade()) {
-            let held = lock(&object)?;
-            if held.path.as_ref() == Some(&path)
-                || same_disk_identity(held.meta.disk_identity, previous.disk_identity())
-            {
+        let available = |s: &State| -> io::Result<bool> {
+            if !s.pending.is_empty() || s.lost_creates.contains(&path) {
+                return Ok(false);
+            }
+            for object in s.objects.iter().filter_map(|object| object.upgrade()) {
+                let held = lock(&object)?;
+                if held.path.as_ref() == Some(&path)
+                    || same_disk_identity(held.meta.disk_identity, previous.disk_identity())
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        if !Self::needs_rebase(&state) && available(&state)? {
+            // Under the state lock there is no replay or dirty rebase to
+            // authorize. Keep accounting and pruning; preflight_open checks
+            // the lease and scope before the first filesystem operation.
+            self.rebase(&mut state)?;
+            Self::prune(&mut state);
+        } else {
+            self.recover_before(&mut state)?;
+            if !available(&state)? {
                 return Ok(None);
             }
         }
@@ -1913,6 +1927,10 @@ impl Fs {
         if s.dropped {
             return false;
         }
+        Self::needs_rebase(&s)
+    }
+
+    fn needs_rebase(s: &State) -> bool {
         s.objects.iter().filter_map(|w| w.upgrade()).any(|obj| {
             lock(&obj).map_or(true, |object| {
                 object.dirty && object.meta.is_file() && object.path.is_some()

@@ -92,6 +92,7 @@ struct InjectedFile {
 impl Read for InjectedFile {
     fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
         let n = self.disk.read(b)?;
+        self.faults.pause_at(Point::Read);
         self.faults.panic_at(Point::Read);
         self.faults.check(Point::Read)?;
         Ok(n)
@@ -3568,6 +3569,38 @@ fn private_journal_unwind_fences_the_service_after_disk_effects() {
     assert!(f.fs.read(&path).is_err());
     assert!(f.fs.replace_private(&path, b"new").is_err());
     assert!(f.fs.recover().blocked.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_rechecks_ownership_during_clean_append() {
+    use std::sync::Barrier;
+    for (pause, expected) in [(Point::Read, "base"), (Point::Write, "basebatch")] {
+        let t = Fixture::new();
+        let (fs, lease, _, _transcript) = guarded_log(&t);
+        let guarded = fs.guarded(&lease).unwrap();
+        let path = t.path("journal");
+        guarded.replace_private(&path, b"base").unwrap();
+        let stamp = guarded.metadata(&path).unwrap();
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        *t.faults.3.lock().unwrap() = Some((pause, entered.clone(), resume.clone()));
+        std::thread::scope(|scope| {
+            let append =
+                scope.spawn(|| guarded.try_append_private(&path, &stamp, b"base", b"batch"));
+            entered.wait();
+            native::rename(t.path("lock"), t.path("old-lock")).unwrap();
+            native::write(t.path("lock"), b"new owner").unwrap();
+            resume.wait();
+            assert!(append.join().unwrap().is_err());
+        });
+        // Loss during the write can leave a complete batch, but must never
+        // return a stamp or authorize the stale owner's replacement snapshot.
+        assert!(lease.check().is_err());
+        assert!(guarded.replace_private_cache(&path, b"stale").is_err());
+        assert_eq!(native::read(&path).unwrap(), expected.as_bytes());
+        assert_eq!(fs.status().pending_operations, 0);
+    }
 }
 
 #[cfg(unix)]
