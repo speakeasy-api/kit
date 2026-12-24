@@ -2790,6 +2790,43 @@ fn prepared_replace_preserves_preflight_file_validation() {
     assert_eq!(native::read(&path).unwrap(), b"old");
 }
 
+#[cfg(unix)]
+#[test]
+fn native_preflight_checks_parent_and_leaf_on_each_mutation() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().join("dir");
+    native::create_dir(&dir).unwrap();
+    let path = dir.join("file");
+    let fs = Fs::new(Arc::new(DiskBackend));
+    fs.create_new_private(&path, b"old").unwrap();
+    let file = OpenOptions::new().append(true).open_in(&fs, &path).unwrap();
+    native::set_permissions(&dir, Permissions::from_mode(0o500)).unwrap();
+    let result = file.append_durable(b"forbidden");
+    native::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    native::set_permissions(&path, Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(
+        file.append_durable(b"forbidden").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    native::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    let alias = dir.join("alias");
+    native::hard_link(&path, &alias).unwrap();
+    assert_eq!(
+        file.append_durable(b"forbidden").unwrap_err().kind(),
+        io::ErrorKind::Unsupported
+    );
+    native::remove_file(&alias).unwrap();
+    symlink(&path, &alias).unwrap();
+    assert_eq!(
+        fs.replace_private(&alias, b"forbidden").unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    file.append_durable(b"-new").unwrap();
+    assert_eq!(native::read(&path).unwrap(), b"old-new");
+}
+
 #[test]
 #[cfg(unix)]
 fn append_durable_writes_in_place_when_healthy_and_buffers_on_outage() {
