@@ -3434,9 +3434,10 @@ fn fenced_cache_cannot_block_an_unrelated_transcript_or_overwrite_a_new_owner() 
         f.faults.arm(fault, libc::EIO);
         for _ in 0..8 {
             assert!(
-                !guarded
+                guarded
                     .replace_private_cache(&path, b"old snapshot")
                     .unwrap()
+                    .is_none()
             );
         }
         assert_eq!(best.read(&path).unwrap(), b"old snapshot");
@@ -3482,9 +3483,10 @@ fn fenced_cursor_barrier_retires_when_a_parent_is_no_longer_a_directory() {
             .unwrap();
         f.faults.arm(Point::DirectorySync, libc::EIO);
         assert!(
-            !guarded
+            guarded
                 .replace_private_cache(&directory.join("journal"), b"snapshot")
                 .unwrap()
+                .is_none()
         );
         native::rename(&directory, f.path("moved")).unwrap();
         if replace_with_file {

@@ -99,14 +99,14 @@ impl CursorJournal {
             return false;
         };
         bytes.push(b'\n');
-        if !matches!(filesystem.replace_private_cache(path, &bytes), Ok(true)) {
+        let Ok(Some(stamp)) = filesystem.replace_private_cache(path, &bytes) else {
             return false;
-        }
+        };
+        #[cfg(not(unix))]
+        drop(stamp);
         #[cfg(unix)]
         {
-            let Ok(metadata) = filesystem.metadata(path) else {
-                return false;
-            };
+            let metadata = stamp;
             if metadata.disk_identity().is_none() {
                 return false;
             }
@@ -196,8 +196,8 @@ pub(super) fn prepare_downgrade_in(root: &Path, directory: &Path, id: &str) -> R
     let snapshot = serde_json::to_vec(&store).map_err(|e| e.to_string())?;
     filesystem
         .replace_private_cache(&path, &snapshot)
-        .map_err(|e| e.to_string())?;
-    filesystem.require_disk(&path).map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("session {id} cursor snapshot is still pending"))?;
     lock.check().map_err(|e| e.to_string())
 }
 

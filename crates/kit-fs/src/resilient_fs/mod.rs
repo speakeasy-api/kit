@@ -2692,39 +2692,42 @@ impl Fs {
     }
     pub fn write<P: AsRef<Path>, C: AsRef<[u8]>>(&self, path: P, contents: C) -> io::Result<()> {
         self.replace_impl(path.as_ref(), contents.as_ref(), false, Replacement::Write)
+            .map(drop)
     }
     pub fn replace<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
         self.replace_impl(path.as_ref(), contents, false, Replacement::Replace)
+            .map(drop)
     }
     pub fn replace_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
         self.replace_impl(path.as_ref(), contents, true, Replacement::Replace)
+            .map(drop)
     }
     pub fn create_new<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
         self.replace_impl(path.as_ref(), contents, false, Replacement::CreateNew)
+            .map(drop)
     }
     pub fn create_new_private<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
         self.replace_impl(path.as_ref(), contents, true, Replacement::CreateNew)
+            .map(drop)
     }
     /// Replace a disposable private sidecar. A buffered image is valid only
     /// for this lease: on ownership loss, recovery retires it independently.
     /// Never use this for authoritative data such as the transcript.
+    /// Returns the durable stamp, or None while recovery still owes a write
+    /// or directory barrier.
     #[doc(hidden)]
-    /// Returns false if recovery still owes a write or directory barrier.
-    pub fn replace_private_cache(&self, path: &Path, contents: &[u8]) -> io::Result<bool> {
+    pub fn replace_private_cache(
+        &self,
+        path: &Path,
+        contents: &[u8],
+    ) -> io::Result<Option<Metadata>> {
         if !self.service.best_effort || self.lease.is_none() {
             return Err(error(
                 io::ErrorKind::InvalidInput,
                 "cache requires a guarded best-effort filesystem",
             ));
         }
-        self.replace_impl(path, contents, true, Replacement::LeasedCache)?;
-        // A published rename has disk identity even when directory sync
-        // failed. Do not advertise it as durable until the barrier clears.
-        let durable = self.require_disk(path).is_ok();
-        if let Some(lease) = &self.lease {
-            lease.check()?;
-        }
-        Ok(durable)
+        self.replace_impl(path, contents, true, Replacement::LeasedCache)
     }
 
     fn replace_impl(
@@ -2733,7 +2736,7 @@ impl Fs {
         contents: &[u8],
         private: bool,
         replacement: Replacement,
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Metadata>> {
         let new_object = replacement != Replacement::Write;
         let create_new = replacement == Replacement::CreateNew;
         let path = self.norm(path)?;
@@ -2767,7 +2770,7 @@ impl Fs {
         {
             let object = lock(&object)?;
             if object.path.as_ref() == Some(&path) && object.image.matches_bytes(contents)? {
-                return Ok(());
+                return Ok(None);
             }
         }
         self.preflight(&s, &path)?;
@@ -2854,7 +2857,18 @@ impl Fs {
         Self::entry(&mut s, path.clone(), Some(object))?;
         self.rebase(&mut s)?;
         Self::prune(&mut s);
-        Ok(())
+        // Capture the stamp in the same critical section as publication.
+        // A post-rename directory barrier is still pending even though the
+        // overlay may already have disk identity.
+        if replacement == Replacement::LeasedCache {
+            self.authority(&path)?;
+            if !s.pending.iter().any(|p| p.action.touches(&path)) && !s.lost_creates.contains(&path)
+            {
+                self.secure_path(&s, &path, false)?;
+                return self.lookup(&s, &path).map(Some);
+            }
+        }
+        Ok(None)
     }
     fn prune(s: &mut State) {
         s.entries
