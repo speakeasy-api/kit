@@ -780,8 +780,22 @@ mod native {
 
     #[cfg(target_os = "macos")]
     fn supports_directory_barrier(dir: &File) -> bool {
-        // XNU can promote an unsupported F_BARRIERFSYNC to a full flush. Avoid
-        // doing that twice on volumes that don't advertise barrier support.
+        // XNU can silently promote barriers to full syncs for the entire mount.
+        // Its fallback flag is private. Limit staging to local APFS, where we
+        // measured directory support, and check the volume capability too.
+        // SAFETY: statfs contains only integers and arrays of integers. The
+        // descriptor and writable output buffer stay live through fstatfs.
+        let mut mount: libc::statfs = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatfs(dir.as_raw_fd(), &mut mount) } != 0
+            || mount.f_flags & libc::MNT_LOCAL as u32 == 0
+            || !mount
+                .f_fstypename
+                .map(|byte| byte as u8)
+                .starts_with(b"apfs\0")
+        {
+            return false;
+        }
+
         // sys/attr.h defines this bit; libc exposes the group but not the bit.
         const VOL_CAP_INT_BARRIERFSYNC: u32 = 0x0100_0000;
         let mut request = libc::attrlist {
@@ -829,10 +843,10 @@ mod native {
         #[cfg(target_os = "macos")]
         if supports_directory_barrier(&p.dir)
             && let Err(error) = preflush(&p.dir)
-            // A volume may support the command only on regular files.
+            // A policy can deny staging while allowing the required full sync.
             && !matches!(
                 error.raw_os_error(),
-                Some(libc::EISDIR | libc::EOPNOTSUPP | libc::ENOSYS)
+                Some(libc::EISDIR | libc::EOPNOTSUPP | libc::ENOSYS | libc::EPERM | libc::EACCES)
             )
         {
             return Err(error);
