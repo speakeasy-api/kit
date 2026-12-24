@@ -2476,6 +2476,26 @@ fn prepared_replace_is_effect_free_until_commit_and_preserves_legacy_parents() {
 }
 
 #[test]
+fn abandoned_preparation_does_not_revalidate_an_older_commit() {
+    let t = Fixture::new();
+    let path = t.path("value");
+    let stale =
+        t.fs.prepare_private_replace_with_parents(&path, b"stale")
+            .unwrap();
+    drop(t.fs.prepare_namespace().unwrap());
+    assert_eq!(
+        stale.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert!(!path.exists());
+    t.fs.prepare_private_replace_with_parents(&path, b"fresh")
+        .unwrap()
+        .commit()
+        .unwrap();
+    assert_eq!(native::read(path).unwrap(), b"fresh");
+}
+
+#[test]
 fn prepared_replace_reads_share_ticket_and_aba_access_invalidates_it() {
     let t = Fixture::new();
     let path = t.path("value");

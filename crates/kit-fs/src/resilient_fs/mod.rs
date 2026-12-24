@@ -562,7 +562,7 @@ impl PreparedPrivateReplace {
     pub fn commit(self) -> io::Result<()> {
         let fs = &self.original;
         let (mut state, previous) = fs.service.acquire()?;
-        if !self.revision.ptr_eq(&Arc::downgrade(&previous)) {
+        if previous.is_none_or(|ticket| !self.revision.ptr_eq(&Arc::downgrade(&ticket))) {
             return Err(error(
                 io::ErrorKind::WouldBlock,
                 "stale preparation; retry the operation",
@@ -653,9 +653,11 @@ impl Service {
     // operations. Only status queries and provably idle recovery bypass this.
     // Weak tickets cannot keep an obsolete generation alive, and
     // allocation identity cannot wrap or be reused while its Weak survives.
-    fn acquire(&self) -> io::Result<(std::sync::MutexGuard<'_, State>, Arc<()>)> {
+    // Only preparation needs an identity. Taking it consumes the ticket even
+    // when this acquisition subsequently fails validation or unwinds.
+    fn acquire(&self) -> io::Result<(std::sync::MutexGuard<'_, State>, Option<Arc<()>>)> {
         let mut state = lock(&self.state)?;
-        let previous = std::mem::replace(&mut state.revision, Arc::new(()));
+        let previous = state.revision.take();
         Ok((state, previous))
     }
 }
@@ -663,7 +665,7 @@ impl Service {
 // images, budget accounting, replay stages, and retained lease authority here.
 // Disk effects cannot be rolled back generically after an unwind.
 struct State {
-    revision: Arc<()>,
+    revision: Option<Arc<()>>,
     entries: Vec<Entry>,
     redirects: Vec<(PathBuf, PathBuf)>,
     objects: Vec<std::sync::Weak<Mutex<Object>>>,
@@ -921,7 +923,7 @@ impl Fs {
             service: Arc::new(Service {
                 backend,
                 state: Mutex::new(State {
-                    revision: Arc::new(()),
+                    revision: None,
                     entries: Vec::new(),
                     redirects: Vec::new(),
                     objects: Vec::new(),
@@ -976,9 +978,9 @@ impl Fs {
     /// The returned namespace shares only a read-only view of the backend, never
     /// the original queue, locks, objects, or lease authority. Retry preparation on WouldBlock.
     pub fn prepare_namespace(&self) -> io::Result<PreparationNamespace> {
-        let state = self.state()?;
+        let mut state = self.state()?;
         self.preparation_quiescent(&state)?;
-        let revision = Arc::downgrade(&state.revision);
+        let revision = Arc::downgrade(state.revision.insert(Arc::new(())));
         drop(state);
         Ok(PreparationNamespace {
             original: self.clone(),
@@ -1974,7 +1976,7 @@ impl Fs {
         }
         // Fence before any attempted work, including failed replay/rebase and
         // rejected recovery on an abandoned scope. Never restore a generation.
-        s.revision = Arc::new(());
+        s.revision = None;
         if s.dropped {
             return RecoveryReport {
                 completed_operations: 0,
