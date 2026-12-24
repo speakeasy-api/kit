@@ -2625,7 +2625,55 @@ impl Writer {
     }
 
     fn append_snapshot_item(&mut self, item: &Item) -> Result<(), String> {
+        if self.file.is_none()
+            || !self.legacy_locks.is_empty()
+            || self
+                .publication
+                .as_ref()
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+        {
+            self.ensure_lock()?;
+            if self.file.is_none() {
+                return Ok(());
+            }
+            let (encoded, metadata, generation) = self.prepare_snapshot_item(item)?;
+            return self.write_encoded_record(encoded, metadata, generation);
+        }
+        // Encoding prepares only local values. Reconstruction can replace the
+        // lease and file but does not advance generation or change metadata.
+        let (encoded, metadata, generation) = match self.prepare_snapshot_item(item) {
+            Ok(record) => record,
+            Err(error) => {
+                self.ensure_lock()?;
+                return Err(error);
+            }
+        };
+        if let Some(file) = &self.file {
+            match file.try_append_guarded(&self.lock.lease, &self.path, &encoded) {
+                Ok(fs::GuardedAppend::Fallback) => {}
+                Ok(fs::GuardedAppend::LeaseFailed(error)) => {
+                    return self.retire_record(format!("session lock was lost: {error}"));
+                }
+                Err(error) => {
+                    return self.retire_record(format!(
+                        "could not inspect {}: {error}",
+                        self.path.display()
+                    ));
+                }
+                Ok(fs::GuardedAppend::Attempted(result)) => {
+                    self.finish_record(result.is_ok(), metadata, generation);
+                    return Ok(());
+                }
+            }
+        }
         self.ensure_lock()?;
+        self.write_encoded_record(encoded, metadata, generation)
+    }
+
+    fn prepare_snapshot_item(
+        &self,
+        item: &Item,
+    ) -> Result<(Vec<u8>, LiveSessionInfo, u64), String> {
         let generation = self
             .generation
             .checked_add(1)
@@ -2647,7 +2695,7 @@ impl Writer {
         );
         record.item = Some(item);
         let encoded = encode_record_ref(&record)?;
-        self.write_encoded_record(encoded, metadata, generation)
+        Ok((encoded, metadata, generation))
     }
 
     fn replace(&mut self, transcript: &[&Item]) -> Result<(), String> {
@@ -2725,16 +2773,21 @@ impl Writer {
         let Some(file) = self.file.as_mut() else {
             return Ok(());
         };
+        let success = file.append_durable(&encoded).is_ok();
+        self.finish_record(success, metadata, generation);
+        Ok(())
+    }
+
+    fn finish_record(&mut self, success: bool, metadata: LiveSessionInfo, generation: u64) {
         // A failed append can include a partial record. Abandon the whole loss
         // domain before allowing any later generation to reach persistence.
-        if file.append_durable(&encoded).is_err() {
+        if !success {
             let _ = fs::best_effort_global().abandon_best_effort();
             self.file = None;
-            return Ok(());
+            return;
         }
         self.generation = generation;
         self.metadata = metadata;
-        Ok(())
     }
 
     fn check_ownership(&self) -> Result<(), String> {
@@ -2781,15 +2834,17 @@ impl Writer {
             Err(LockError::Missing) => self.recover(),
             Err(error) => Err(error.to_string()),
         };
-        if let Err(error) = result {
-            // The loop can advance after a skipped append or replacement. Never
-            // resume this writer later against the old persisted transcript.
-            self.file = None;
-            if self.lock.check().is_err() {
-                return Err(error);
-            }
-            let _ = fs::best_effort_global().abandon_best_effort();
+        result.or_else(|error| self.retire_record(error))
+    }
+
+    fn retire_record(&mut self, error: String) -> Result<(), String> {
+        // The loop can advance after a skipped append or replacement. Never
+        // resume this writer later against the old persisted transcript.
+        self.file = None;
+        if self.lock.check().is_err() {
+            return Err(error);
         }
+        let _ = fs::best_effort_global().abandon_best_effort();
         Ok(())
     }
 
@@ -11393,7 +11448,8 @@ mod tests {
         deny_transcript_read: bool,
         // 0: healthy, 1: bufferable device I/O, 2: rejection, 3: directory sync,
         // 4: bufferable transcript unlink, 5: rejected transcript unlink,
-        // 6: fail directory sync only after a native creation-marker unlink.
+        // 6: fail directory sync only after a native creation-marker unlink,
+        // 7: lose ownership during a rejected transcript inspection.
         write_failure: Arc<AtomicU64>,
     }
 
@@ -11493,6 +11549,14 @@ mod tests {
             Ok(file)
         }
         fn metadata(&self, path: &Path, follow: bool) -> io::Result<std::fs::Metadata> {
+            if self.write_failure.load(Ordering::SeqCst) == 7
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "jsonl")
+            {
+                std::fs::write(path.with_extension("lock"), b"foreign owner")?;
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
             fs::DiskBackend.metadata(path, follow)
         }
         fn read_dir(&self, path: &Path) -> io::Result<Vec<fs::DiskEntry>> {
@@ -11695,6 +11759,53 @@ mod tests {
             return;
         }
         delete_fault_case(5);
+    }
+
+    #[test]
+    fn failed_append_inspection_rechecks_ownership_before_abandoning_storage() {
+        if isolated_process("failed_append_inspection_rechecks_ownership_before_abandoning_storage")
+        {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let failure = Arc::new(AtomicU64::new(0));
+        assert!(
+            fs::initialize_global(Fs::new(Arc::new(TranscriptOpenFaults {
+                deny_transcript_read: false,
+                write_failure: failure.clone(),
+            })))
+            .is_ok()
+        );
+        let opened = open(
+            root.path(),
+            "abc",
+            false,
+            false,
+            vec![Item::text(ItemKind::System, "system")],
+        )
+        .unwrap();
+        let path = transcript_path(root.path(), "abc");
+        let before = std::fs::read(&path).unwrap();
+        failure.store(7, Ordering::SeqCst);
+        write(
+            &opened.observer,
+            &Item::text(ItemKind::User, "not persisted"),
+        );
+        failure.store(0, Ordering::SeqCst);
+        let writer = opened.observer.0.lock().unwrap();
+        assert!(writer.file.is_none());
+        assert!(
+            writer
+                .persistence_error
+                .as_deref()
+                .is_some_and(|error| error.contains("could not inspect"))
+        );
+        assert!(writer.lock.check().is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(
+            fs::best_effort_global().best_effort_status(),
+            Some(fs::BestEffortStatus::Ready)
+        );
     }
 
     fn checkpoint_fault_case(mode: u64, recoverable: bool) {

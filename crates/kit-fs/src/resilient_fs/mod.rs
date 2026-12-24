@@ -2576,14 +2576,17 @@ impl Fs {
         let s = self.state()?;
         if s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty() {
             drop(s);
-            self.secure_path_disk(&path, false)?;
-            return Ok(Metadata::disk(
-                self.service.backend.metadata(&path, false)?,
-                self.service.backend.identity(&path, false)?,
-            ));
+            return self.disk_metadata(&path);
         }
         self.secure_path(&s, &path, false)?;
         self.lookup(&s, &path)
+    }
+    fn disk_metadata(&self, path: &Path) -> io::Result<Metadata> {
+        self.secure_path_disk(path, false)?;
+        Ok(Metadata::disk(
+            self.service.backend.metadata(path, false)?,
+            self.service.backend.identity(path, false)?,
+        ))
     }
     /// Try one clean-disk observation of a file's modification time and
     /// its preferred or alternate sidecar. No directory handle escapes.
@@ -3659,6 +3662,14 @@ impl OpenOptions {
         })
     }
 }
+#[doc(hidden)]
+#[derive(Debug)]
+pub enum GuardedAppend {
+    LeaseFailed(io::Error),
+    Fallback,
+    Attempted(io::Result<()>),
+}
+
 pub struct File {
     fs: Fs,
     object: Obj,
@@ -3829,9 +3840,96 @@ impl File {
         if data.is_empty() {
             return self.sync_data();
         }
+        let mut s = self.fs.state()?;
+        self.fs.recover_before(&mut s)?;
+        self.append_after_recovery(data, s)
+    }
+
+    /// Combine an owner's lease and existence checks with a clean append.
+    /// Inspection errors still need the owner's lease-loss handling. Only
+    /// Fallback permits another append attempt, after normal owner recovery.
+    #[doc(hidden)]
+    pub fn try_append_guarded(
+        &self,
+        lease: &Lease,
+        path: &Path,
+        data: &[u8],
+    ) -> io::Result<GuardedAppend> {
+        if !self.fs.service.best_effort
+            || data.is_empty()
+            || !self.write
+            || !self.append
+            || !self
+                .fs
+                .lease
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, &lease.inner))
         {
-            let mut s = self.fs.state()?;
-            self.fs.recover_before(&mut s)?;
+            return Ok(GuardedAppend::Fallback);
+        }
+        let Ok(s) = self.fs.state() else {
+            return Ok(GuardedAppend::Fallback);
+        };
+        if !s.pending.is_empty() || !s.entries.is_empty() || !s.redirects.is_empty() {
+            return Ok(GuardedAppend::Fallback);
+        }
+        drop(s);
+        // As in the owner's normal existence check, do not serialize unrelated
+        // sessions behind a potentially slow lease or metadata read.
+        if let Err(error) = lease.check() {
+            return Ok(if error.kind() == io::ErrorKind::NotFound {
+                GuardedAppend::Fallback
+            } else {
+                GuardedAppend::LeaseFailed(error)
+            });
+        }
+        let path = self.fs.norm(path)?;
+        let named = match self.fs.disk_metadata(&path) {
+            Ok(metadata) => metadata.disk_identity,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(GuardedAppend::Fallback),
+            Err(e) => return Err(e),
+        };
+        let mut s = self.fs.state()?;
+        if !s.pending.is_empty()
+            || !s.entries.is_empty()
+            || !s.redirects.is_empty()
+            || s.lost_creates.contains(&path)
+            || lock(&lease.inner.fenced)?.is_some()
+        {
+            return Ok(GuardedAppend::Fallback);
+        }
+        for object in s.objects.iter().filter_map(|object| object.upgrade()) {
+            let object = lock(&object)?;
+            if object.dirty && object.path.is_some() && object.meta.is_file() {
+                return Ok(GuardedAppend::Fallback);
+            }
+        }
+        let object = lock(&self.object)?;
+        if object.path.as_ref() != Some(&path)
+            || object.dirty
+            || !matches!(object.image.source, Source::Native(_))
+            || !same_disk_identity(named, object.meta.disk_identity)
+        {
+            return Ok(GuardedAppend::Fallback);
+        }
+        drop(object);
+        // No replay or dirty rebase can mutate storage here. Retain budget
+        // accounting and pruning. The append checks the name again after
+        // reading the held descriptor, then revalidates authority at preflight.
+        self.fs.rebase(&mut s)?;
+        Fs::prune(&mut s);
+        Ok(GuardedAppend::Attempted(
+            self.append_after_recovery(data, s),
+        ))
+    }
+
+    fn append_after_recovery(
+        &self,
+        data: &[u8],
+        state: std::sync::MutexGuard<'_, State>,
+    ) -> io::Result<()> {
+        {
+            let s = state;
             if s.pending.is_empty() {
                 let mut cursor = lock(&self.cursor)?;
                 let mut object = lock(&self.object)?;
