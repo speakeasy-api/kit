@@ -3724,3 +3724,108 @@ fn fenced_cursor_barrier_retires_when_the_original_parent_is_gone() {
         }
     }
 }
+
+fn guarded_log(t: &Fixture) -> (Fs, Lease, PathBuf, File) {
+    let fs = t.fs.best_effort(4096, 100);
+    let lease =
+        t.fs.acquire_lease(t.path("lock"), &t.root, LeaseMode::CreateNew)
+            .unwrap();
+    let guarded = fs.guarded(&lease).unwrap();
+    let path = t.path("log");
+    native::write(&path, b"old").unwrap();
+    let file = OpenOptions::new()
+        .append(true)
+        .read(true)
+        .open_in(&guarded, &path)
+        .unwrap();
+    (fs, lease, path, file)
+}
+
+#[test]
+fn guarded_append_checks_live_name_and_refreshes_external_length() {
+    let t = Fixture::new();
+    let (_fs, lease, path, file) = guarded_log(&t);
+    let append = || file.try_append_guarded(&lease, &path, b"+next");
+    native::write(&path, b"external").unwrap();
+    assert!(matches!(
+        append().unwrap(),
+        GuardedAppend::Attempted(Ok(()))
+    ));
+    assert_eq!(native::read(&path).unwrap(), b"external+next");
+    let moved = t.path("moved");
+    native::rename(&path, &moved).unwrap();
+    assert!(matches!(append().unwrap(), GuardedAppend::Fallback));
+    native::write(&path, b"other").unwrap();
+    assert!(matches!(append().unwrap(), GuardedAppend::Fallback));
+    assert_eq!(native::read(&path).unwrap(), b"other");
+    native::remove_file(&path).unwrap();
+    native::rename(&moved, &path).unwrap();
+    assert!(matches!(
+        append().unwrap(),
+        GuardedAppend::Attempted(Ok(()))
+    ));
+    assert_eq!(native::read(&path).unwrap(), b"external+next+next");
+}
+
+#[test]
+fn guarded_append_fences_lease_loss_during_path_inspection() {
+    use std::sync::Barrier;
+    let t = Fixture::new();
+    let (fs, lease, path, file) = guarded_log(&t);
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    *t.faults.3.lock().unwrap() = Some((Point::Metadata, entered.clone(), resume.clone()));
+    std::thread::scope(|scope| {
+        let append = scope.spawn(|| file.try_append_guarded(&lease, &path, b"bad"));
+        entered.wait();
+        t.faults.arm(Point::LeaseCheck, libc::EIO);
+        resume.wait();
+        assert!(matches!(
+            append.join().unwrap().unwrap(),
+            GuardedAppend::Attempted(Err(_))
+        ));
+    });
+    t.faults.clear();
+    assert!(lease.check().is_err());
+    assert_eq!(native::read(&path).unwrap(), b"old");
+    assert_eq!(fs.status().pending_operations, 0);
+}
+
+#[test]
+fn guarded_append_unwind_after_write_fences_further_records() {
+    let t = Fixture::new();
+    let (fs, lease, path, file) = guarded_log(&t);
+    t.faults.arm_panic(Point::AfterWrite);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = file.try_append_guarded(&lease, &path, b"+partial");
+        }))
+        .is_err()
+    );
+    assert_eq!(fs.best_effort_status(), Some(BestEffortStatus::Poisoned));
+    assert_poison(file.append_durable(b"more").unwrap_err());
+    assert_eq!(native::read(&path).unwrap(), b"old+partial");
+}
+
+#[test]
+fn guarded_append_rolls_back_and_defers_to_pending_replay() {
+    let t = Fixture::new();
+    let (fs, lease, path, file) = guarded_log(&t);
+    #[cfg(unix)]
+    t.faults.arm(Point::Write, libc::ENOSPC);
+    #[cfg(not(unix))]
+    t.faults.arm(Point::Write, 112);
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"+first").unwrap(),
+        GuardedAppend::Attempted(Ok(()))
+    ));
+    assert_eq!(native::read(&path).unwrap(), b"old");
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"+second").unwrap(),
+        GuardedAppend::Fallback
+    ));
+    t.faults.clear();
+    file.append_durable(b"+second").unwrap();
+    fs.require_disk(&path).unwrap();
+    assert_eq!(native::read(&path).unwrap(), b"old+first+second");
+}
