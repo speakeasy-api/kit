@@ -92,6 +92,22 @@ pub enum Sidecar {
     Missing,
 }
 
+/// The parent opened by the final, post-token lease check. Consumed by
+/// the adjacent append preflight; never retained by an open file or lease.
+#[doc(hidden)]
+pub struct AppendParent {
+    #[cfg(unix)]
+    parent: Option<native::Parent>,
+}
+impl AppendParent {
+    pub(super) fn empty() -> Self {
+        Self {
+            #[cfg(unix)]
+            parent: None,
+        }
+    }
+}
+
 pub trait Backend: Send + Sync {
     /// Optional clean-disk read. None leaves the caller on ordinary lookups.
     fn read_sidecar_snapshot(
@@ -111,6 +127,15 @@ pub trait Backend: Send + Sync {
         _options: &DiskOpenOptions,
     ) -> io::Result<WritePreflight> {
         Ok(WritePreflight::Fallback)
+    }
+    #[doc(hidden)]
+    fn preflight_append(
+        &self,
+        path: &Path,
+        options: &DiskOpenOptions,
+        _parent: AppendParent,
+    ) -> io::Result<WritePreflight> {
+        self.preflight_write(path, options)
     }
     fn open(&self, path: &Path, options: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>>;
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<fs::Metadata>;
@@ -183,6 +208,10 @@ pub trait BackendFile: Read + Write + Seek + Send {
 }
 pub trait BackendLease: Send + Sync {
     fn check(&self) -> io::Result<()>;
+    #[doc(hidden)]
+    fn check_for_append(&self, _pin: &mut AppendParent) -> io::Result<()> {
+        self.check()
+    }
 }
 impl BackendFile for File {
     fn metadata(&self) -> io::Result<fs::Metadata> {
@@ -227,8 +256,24 @@ impl Backend for DiskBackend {
         path: &Path,
         options: &DiskOpenOptions,
     ) -> io::Result<WritePreflight> {
+        self.preflight_append(path, options, AppendParent::empty())
+    }
+    #[cfg(unix)]
+    fn preflight_append(
+        &self,
+        path: &Path,
+        options: &DiskOpenOptions,
+        pin: AppendParent,
+    ) -> io::Result<WritePreflight> {
         if options.create || options.create_new || options.truncate || options.custom_flags != 0 {
             return Ok(WritePreflight::Fallback);
+        }
+        // Only reuse the final lease walk for a sibling's initial lookup.
+        // Parent::open still resolves the path from root after opening it.
+        if options.append
+            && let Some(parent) = pin.parent.and_then(|p| p.into_sibling(path))
+        {
+            return parent.preflight_write(options);
         }
         // Pinning the immediate parent is speculative. A missing leaf may
         // still be creatable through buffered replay if the pin fails.
@@ -568,6 +613,15 @@ mod native {
         ))
     }
     impl Parent {
+        pub(super) fn into_sibling(mut self, path: &Path) -> Option<Self> {
+            let name = path.file_name()?;
+            if path.parent()? != self.path.parent()? || self.path.file_name()? == name {
+                return None;
+            }
+            self.name = CString::new(name.as_bytes()).ok()?;
+            self.path = path.to_owned();
+            Some(self)
+        }
         pub(super) fn preflight_write(
             &self,
             options: &DiskOpenOptions,
@@ -661,7 +715,7 @@ mod native {
             }
             Ok(file)
         }
-        pub(super) fn check(&self, file: &File) -> io::Result<()> {
+        pub(super) fn check(&self, file: &File) -> io::Result<Self> {
             let current = parent(&self.path)?;
             let named = open_named(&current.dir, &current.name, false)?;
             self.check_directory(&current)?;
@@ -670,7 +724,7 @@ mod native {
             if !a.is_file() || a.nlink() != 1 || a.dev() != b.dev() || a.ino() != b.ino() {
                 return Err(denied());
             }
-            Ok(())
+            Ok(current)
         }
         fn check_directory(&self, current: &Self) -> io::Result<()> {
             let held_dir = self.dir.metadata()?;
@@ -1173,16 +1227,25 @@ struct DiskLease {
     remove_on_drop: bool,
 }
 impl DiskLease {
-    fn check_identity(&self) -> io::Result<()> {
+    fn check_identity(&self) -> io::Result<AppendParent> {
+        #[cfg(unix)]
+        let current = self.parent.check(&self.file)?;
+        #[cfg(not(unix))]
         self.parent.check(&self.file)?;
         if !native::private_regular(&self.file.metadata()?) {
             return Err(denied());
         }
-        Ok(())
+        Ok(AppendParent {
+            #[cfg(unix)]
+            parent: Some(current),
+        })
     }
 }
 impl BackendLease for DiskLease {
     fn check(&self) -> io::Result<()> {
+        self.check_for_append(&mut AppendParent::empty())
+    }
+    fn check_for_append(&self, pin: &mut AppendParent) -> io::Result<()> {
         self.check_identity()?;
         if self.file.metadata()?.len() != self.token.len() as u64 {
             return Err(denied());
@@ -1192,7 +1255,9 @@ impl BackendLease for DiskLease {
         if token != self.token {
             return Err(denied());
         }
-        self.check_identity()
+        // Never carry the first parent across the token read.
+        *pin = self.check_identity()?;
+        Ok(())
     }
 }
 impl Drop for DiskLease {
@@ -1211,6 +1276,7 @@ fn initialize_lease(
 ) -> io::Result<()> {
     let result = lease
         .check_identity()
+        .map(drop)
         .and_then(|()| initialize(&mut lease.file, &lease.token))
         .and_then(|()| lease.check());
     if result.is_err() && created && lease.check_identity().is_ok() {
@@ -1557,6 +1623,73 @@ mod tests {
         assert!(!service.best_effort(1024, 4).bufferable(&e));
         assert_eq!(fs::read(&path).unwrap(), b"unchanged");
     }
+    fn append_options() -> DiskOpenOptions {
+        DiskOpenOptions {
+            write: true,
+            append: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn lease_append_rechecks_ancestor_permissions_and_indirection() {
+        let temp = Temp::new();
+        let ancestor = temp.0.join("ancestor");
+        let dir = ancestor.join("dir");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log");
+        fs::write(&path, b"old").unwrap();
+        let mut request = temp.request(false);
+        request.path = dir.join("lock");
+        let lease = DiskBackend.acquire_lease(&request).unwrap();
+        let checked_parent = || {
+            let mut pin = AppendParent::empty();
+            lease.check_for_append(&mut pin).unwrap();
+            pin
+        };
+        let pin = checked_parent();
+        fs::set_permissions(&ancestor, Permissions::from_mode(0o100)).unwrap();
+        if File::open(&ancestor).is_err() {
+            assert!(matches!(
+                DiskBackend.preflight_append(&path, &append_options(), pin),
+                Ok(WritePreflight::Existing(Err(e))) if e.kind() == io::ErrorKind::PermissionDenied
+            ));
+        }
+        fs::set_permissions(&ancestor, Permissions::from_mode(0o700)).unwrap();
+        let pin = checked_parent();
+        let moved = temp.0.join("moved");
+        fs::rename(&ancestor, &moved).unwrap();
+        symlink(&moved, &ancestor).unwrap();
+        assert!(matches!(
+            DiskBackend.preflight_append(&path, &append_options(), pin),
+            Ok(WritePreflight::Existing(Err(_)))
+        ));
+        assert_eq!(fs::read(&path).unwrap(), b"old");
+    }
+
+    #[test]
+    fn lease_append_uses_the_target_directory_for_non_siblings() {
+        let temp = Temp::new();
+        let lease = DiskBackend.acquire_lease(&temp.request(false)).unwrap();
+        let mut pin = AppendParent::empty();
+        lease.check_for_append(&mut pin).unwrap();
+        let other = temp.0.join("other");
+        fs::create_dir(&other).unwrap();
+        let path = other.join("log");
+        fs::write(&path, b"target").unwrap();
+        let sibling = temp.0.join("log");
+        fs::write(&sibling, b"sibling").unwrap();
+        let WritePreflight::Existing(Ok(mut file)) = DiskBackend
+            .preflight_append(&path, &append_options(), pin)
+            .unwrap()
+        else {
+            panic!("expected ordinary preflight in other directory");
+        };
+        file.write_all(b"+").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"target+");
+        assert_eq!(fs::read(&sibling).unwrap(), b"sibling");
+    }
+
     #[test]
     fn lease_parent_replacement_fences_owner() {
         let temp = Temp::new();
