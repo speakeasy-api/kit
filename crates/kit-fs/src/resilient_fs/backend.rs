@@ -285,7 +285,7 @@ fn denied() -> io::Error {
 #[cfg(unix)]
 mod native {
     use super::*;
-    use std::ffi::CString;
+    use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
@@ -297,8 +297,23 @@ mod native {
         )
     }
     fn open_at(parent: &File, name: &std::ffi::OsStr, directory: bool) -> io::Result<File> {
-        let name = CString::new(name.as_bytes())
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+        // Most Unix components fit in 255 bytes. Keep the terminator on the
+        // stack for the duration of openat, without imposing a new path limit.
+        let bytes = name.as_bytes();
+        let mut buffer = [0u8; 256];
+        let long_name;
+        let name = if bytes.len() < buffer.len() {
+            buffer[..bytes.len()].copy_from_slice(bytes);
+            CStr::from_bytes_with_nul(&buffer[..=bytes.len()])
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?
+        } else {
+            long_name = CString::new(bytes)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
+            &long_name
+        };
+        open_named(parent, name, directory)
+    }
+    fn open_named(parent: &File, name: &CStr, directory: bool) -> io::Result<File> {
         let flags = libc::O_RDONLY
             | libc::O_CLOEXEC
             | libc::O_NOFOLLOW
@@ -426,11 +441,11 @@ mod native {
                 Component::RootDir | Component::CurDir => continue,
                 Component::Normal(name) if parts.peek().is_none() => {
                     return Ok(Parent {
-                        path: absolute.clone(),
                         dir,
                         name: CString::new(name.as_bytes()).map_err(|_| {
                             io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL")
                         })?,
+                        path: absolute,
                     });
                 }
                 Component::Normal(name) => dir = open_at(&dir, name, true)?,
@@ -501,11 +516,7 @@ mod native {
         }
         pub(super) fn check(&self, file: &File) -> io::Result<()> {
             let current = parent(&self.path)?;
-            let named = open_at(
-                &current.dir,
-                std::ffi::OsStr::from_bytes(current.name.as_bytes()),
-                false,
-            )?;
+            let named = open_named(&current.dir, &current.name, false)?;
             let held_dir = self.dir.metadata()?;
             let named_dir = current.dir.metadata()?;
             if held_dir.dev() != named_dir.dev() || held_dir.ino() != named_dir.ino() {
@@ -642,11 +653,7 @@ mod native {
     }
     pub(super) fn set_permissions(path: &Path, permissions: Permissions) -> io::Result<()> {
         let p = parent(path)?;
-        let file = open_at(
-            &p.dir,
-            std::ffi::OsStr::from_bytes(p.name.as_bytes()),
-            false,
-        )?;
+        let file = open_named(&p.dir, &p.name, false)?;
         let m = file.metadata()?;
         if !m.is_dir() && (!m.is_file() || m.nlink() != 1) {
             return Err(denied());
@@ -1401,6 +1408,49 @@ mod tests {
         assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(DiskBackend.read_dir(&dir).unwrap()[0].path, path);
         DiskBackend.sync_directory(&dir).unwrap();
+    }
+    #[test]
+    fn checked_open_preserves_literal_component_bytes_and_rejects_nuls() {
+        let temp = Temp::new();
+        let directory = temp.0.join(format!("{}x", "α".repeat(127)));
+        fs::create_dir(&directory).unwrap();
+        fs::write(directory.join("file"), b"safe").unwrap();
+        open_checked_regular(&directory.join("file")).unwrap();
+        for suffix in ["x".repeat(10), "x".repeat(256)] {
+            let mut name = temp.0.join("raw").into_os_string();
+            name.push("\0");
+            name.push(suffix);
+            assert_eq!(
+                open_checked_regular(&PathBuf::from(name).join("file"))
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidInput
+            );
+        }
+    }
+    #[test]
+    fn checked_open_enforces_ancestor_permissions_and_rejects_indirection() {
+        let temp = Temp::new();
+        let ancestor = temp.0.join("ancestor");
+        let parent = ancestor.join("parent");
+        fs::create_dir_all(&parent).unwrap();
+        let file = parent.join("file");
+        fs::write(&file, b"safe").unwrap();
+        open_checked_regular(&file).unwrap();
+        symlink("ancestor", temp.0.join("alias")).unwrap();
+        assert!(open_checked_regular(&temp.0.join("alias/parent/file")).is_err());
+        assert!(open_checked_regular(&ancestor.join("../ancestor/parent/file")).is_err());
+
+        fs::set_permissions(&ancestor, Permissions::from_mode(0o100)).unwrap();
+        // Privileged test runners can still open a search-only directory.
+        if File::open(&ancestor).is_err() {
+            assert_eq!(
+                open_checked_regular(&file).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+        }
+        fs::set_permissions(&ancestor, Permissions::from_mode(0o700)).unwrap();
+        open_checked_regular(&file).unwrap();
     }
     #[test]
     fn secure_traversal_rejects_symlinks_and_escape() {
