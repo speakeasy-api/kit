@@ -169,6 +169,16 @@ impl BackendLease for InjectedLease {
 }
 impl Backend for Injected {
     #[cfg(unix)]
+    fn read_sidecar_snapshot(
+        &self,
+        source: &Path,
+        preferred: &std::ffi::OsStr,
+        alternate: Option<&std::ffi::OsStr>,
+    ) -> Option<(Sidecar, std::time::SystemTime)> {
+        self.disk
+            .read_sidecar_snapshot(source, preferred, alternate)
+    }
+    #[cfg(unix)]
     fn preflight_write(&self, path: &Path, _: &DiskOpenOptions) -> io::Result<WritePreflight> {
         use std::os::unix::fs::PermissionsExt;
         if let Err(error) = self.faults.check(Point::PinnedOpenSwap) {
@@ -2836,6 +2846,90 @@ fn best_effort_missing_leaf_buffers_replay_open_failure() {
     t.faults.clear();
     fs.require_disk(&path).unwrap();
     assert_eq!(native::read(&path).unwrap(), b"new");
+}
+
+#[cfg(unix)]
+#[test]
+fn sidecar_snapshot_checks_each_name_and_invalidates_prepared_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let preferred = dir.path().join("preferred");
+    let alternate = dir.path().join("alternate");
+    native::write(&source, b"old").unwrap();
+    let fs = Fs::new(Arc::new(DiskBackend));
+    let read = || fs.read_sidecar_snapshot(&source, &preferred, Some(&alternate));
+    let prepared = fs
+        .prepare_private_replace_with_parents(&source, b"new")
+        .unwrap();
+    let (Sidecar::Missing, modified) = read().unwrap() else {
+        panic!()
+    };
+    assert_eq!(
+        modified,
+        native::metadata(&source).unwrap().modified().unwrap()
+    );
+    assert_eq!(
+        prepared.commit().unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(native::read(&source).unwrap(), b"old");
+    native::write(&alternate, b"generated").unwrap();
+    assert!(matches!(read(), Some((Sidecar::Alternate(v), _)) if v == b"generated"));
+    native::write(&preferred, b"manual").unwrap();
+    assert!(matches!(read(), Some((Sidecar::Preferred(v), _)) if v == b"manual"));
+    native::remove_file(&preferred).unwrap();
+    std::os::unix::fs::symlink(&source, &preferred).unwrap();
+    assert!(read().is_none());
+    native::remove_file(&preferred).unwrap();
+    native::hard_link(&alternate, &preferred).unwrap();
+    assert!(read().is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn sidecar_snapshot_defers_to_an_overlay_until_recovery() {
+    let t = Fixture::new();
+    let source = t.path("source");
+    let preferred = t.path("title");
+    native::write(&source, b"source").unwrap();
+    let read = || t.fs.read_sidecar_snapshot(&source, &preferred, None);
+    assert!(matches!(read(), Some((Sidecar::Missing, _))));
+    t.faults.arm(Point::Write, libc::ENOSPC);
+    t.fs.write(&preferred, b"buffered title").unwrap();
+    assert!(read().is_none());
+    assert_eq!(t.fs.read(&preferred).unwrap(), b"buffered title");
+    t.faults.clear();
+    assert_eq!(t.fs.recover().remaining_operations, 0);
+    assert!(matches!(read(), Some((Sidecar::Preferred(v), _)) if v == b"buffered title"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sidecar_snapshot_rejects_ambiguous_parents() {
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("other");
+    native::create_dir(&other).unwrap();
+    native::write(other.join("source"), b"unrelated").unwrap();
+    native::write(other.join("title"), b"wrong title").unwrap();
+    std::os::unix::fs::symlink(other.join("source"), dir.path().join("source")).unwrap();
+    let fs = Fs::new(Arc::new(DiskBackend));
+    assert!(
+        fs.read_sidecar_snapshot(
+            &other.join("source"),
+            &other.join("title"),
+            Some(&other.join(".."))
+        )
+        .is_none()
+    );
+    let parent = other.join("..");
+    assert!(
+        fs.read_sidecar_snapshot(&parent.join("source"), &parent.join("title"), None)
+            .is_none()
+    );
+    assert!(
+        fs.read_sidecar_snapshot(&other.join("source"), &dir.path().join("title"), None)
+            .is_none()
+    );
 }
 
 #[cfg(unix)]
