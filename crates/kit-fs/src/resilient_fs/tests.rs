@@ -2792,6 +2792,29 @@ fn prepared_replace_preserves_preflight_file_validation() {
 
 #[cfg(unix)]
 #[test]
+fn native_preflight_opens_journal_for_prefix_checks_and_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("journal");
+    let fs = Fs::new(Arc::new(DiskBackend));
+    let lease = fs
+        .acquire_lease(dir.path().join("lock"), dir.path(), LeaseMode::CreateNew)
+        .unwrap();
+    let guarded = fs.guarded(&lease).unwrap();
+    guarded.replace_private(&path, b"one").unwrap();
+    let stamp = guarded.metadata(&path).unwrap();
+    let append = |prefix| {
+        guarded
+            .try_append_private(&path, &stamp, prefix, b"two")
+            .unwrap()
+    };
+    assert!(append(b"bad").is_none());
+    assert_eq!(native::read(&path).unwrap(), b"one");
+    assert!(append(b"one").unwrap().same_identity(&stamp));
+    assert_eq!(native::read(&path).unwrap(), b"onetwo");
+}
+
+#[cfg(unix)]
+#[test]
 fn native_preflight_checks_parent_and_leaf_on_each_mutation() {
     use std::os::unix::fs::{PermissionsExt, symlink};
     let temp = tempfile::tempdir().unwrap();
