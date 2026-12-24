@@ -1443,6 +1443,7 @@ impl Server {
         );
         if let Some(observer) = &metadata_observer {
             cursors.track_replace_generation(observer.replace_generation_counter());
+            cursors.journal = crate::session::CursorJournal::attached(observer);
         }
         let pending_cursors = cursors.take_dirty_snapshot();
         replay_updates.extend(cursor_updates);
@@ -3629,6 +3630,7 @@ fn fork_cursor_kind_index(kind: crate::session::ForkCursorKind) -> usize {
 struct SessionCursorTracker {
     root: Option<PathBuf>,
     store: crate::session::DurableForkCursorStore,
+    journal: crate::session::CursorJournal,
     entry_index: HashMap<EntryIndexKey, usize>,
     dirty: bool,
     announced: std::collections::HashSet<wire::CursorId>,
@@ -3646,6 +3648,7 @@ impl Default for SessionCursorTracker {
         Self {
             root: None,
             store: crate::session::DurableForkCursorStore::empty(String::new(), None),
+            journal: Default::default(),
             entry_index: HashMap::new(),
             dirty: false,
             announced: std::collections::HashSet::new(),
@@ -3727,6 +3730,7 @@ impl SessionCursorTracker {
         let mut tracker = Self {
             root,
             store,
+            journal: Default::default(),
             entry_index: HashMap::new(),
             dirty,
             announced: std::collections::HashSet::new(),
@@ -3863,6 +3867,9 @@ impl SessionCursorTracker {
     }
 
     fn rebuild_entry_index(&mut self) {
+        // A removal invalidates the journal prefix, even if issuance later
+        // grows the store back past its previous length.
+        self.journal.invalidate();
         if self.entry_index.capacity() > self.store.entries.len().saturating_mul(2).max(16) {
             self.entry_index = HashMap::with_capacity(self.store.entries.len());
         } else {
@@ -3894,8 +3901,10 @@ impl SessionCursorTracker {
     }
 
     fn flush_dirty(&mut self) {
-        if let Some((root, store)) = self.take_dirty() {
-            crate::session::save_fork_cursors(root, store);
+        if std::mem::take(&mut self.dirty)
+            && let Some(root) = self.root.as_deref()
+        {
+            self.journal.save(root, &self.store);
         }
     }
 

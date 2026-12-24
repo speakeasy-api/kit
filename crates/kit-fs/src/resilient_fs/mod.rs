@@ -1619,13 +1619,14 @@ impl Fs {
         Ok(())
     }
     fn preflight(&self, s: &State, path: &Path) -> io::Result<()> {
-        self.preflight_open(s, path, false).map(|_| ())
+        self.preflight_open(s, path, DiskOpenOptions::default())
+            .map(|_| ())
     }
     fn preflight_open(
         &self,
         s: &State,
         path: &Path,
-        append: bool,
+        options: DiskOpenOptions,
     ) -> io::Result<Option<Box<dyn BackendFile>>> {
         self.authority(path)?;
         self.secure_path(s, path, false)?;
@@ -1656,8 +1657,7 @@ impl Fs {
                 path,
                 &DiskOpenOptions {
                     write: true,
-                    append,
-                    ..Default::default()
+                    ..options
                 },
             ) {
                 Ok(file) => return Ok(Some(file)),
@@ -1675,6 +1675,85 @@ impl Fs {
         }
         Ok(None)
     }
+    /// Extend an unchanged private journal without replacing its directory entry.
+    /// The caller owns the single-writer lease, frames crash-tolerant records,
+    /// and must replace the complete image on None or error. No write is queued
+    /// here: only a completed full file barrier returns a new append stamp.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn try_append_private(
+        &self,
+        path: &Path,
+        previous: &Metadata,
+        expected: &[u8],
+        record: &[u8],
+    ) -> io::Result<Option<Metadata>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = self.norm(path)?;
+        let mut state = self.state()?;
+        self.recover_before(&mut state)?;
+        // Never bypass a pending namespace operation, or change an inode
+        // underneath a live object whose image and cursor would become stale.
+        if !state.pending.is_empty() || state.lost_creates.contains(&path) {
+            return Ok(None);
+        }
+        for object in state.objects.iter().filter_map(|object| object.upgrade()) {
+            let held = lock(&object)?;
+            if held.path.as_ref() == Some(&path)
+                || same_disk_identity(held.meta.disk_identity, previous.disk_identity())
+            {
+                return Ok(None);
+            }
+        }
+        let options = DiskOpenOptions {
+            read: true,
+            append: true,
+            ..Default::default()
+        };
+        let Some(mut file) = self.preflight_open(&state, &path, options)? else {
+            return Ok(None);
+        };
+        let meta = file.metadata()?;
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() }
+            || meta.mode() & 0o7777 != 0o600
+            || meta.nlink() != 1
+            || meta.len() != expected.len() as u64
+            || previous.unix_ctime() != Some((meta.ctime(), meta.ctime_nsec()))
+            || !same_disk_identity(previous.disk_identity(), file.identity()?)
+        {
+            return Ok(None);
+        }
+        // Even equal timestamps and sizes do not establish equal contents.
+        let mut buffer = [0; 8192];
+        for chunk in expected.chunks(buffer.len()) {
+            file.read_exact(&mut buffer[..chunk.len()])?;
+            if &buffer[..chunk.len()] != chunk {
+                return Ok(None);
+            }
+        }
+        let named = self.service.backend.identity(&path, false)?;
+        if !same_disk_identity(previous.disk_identity(), named)
+            || file.metadata()?.len() != meta.len()
+        {
+            return Ok(None);
+        }
+        if let Err(error) = file.write_all(record).and_then(|()| file.sync_all()) {
+            // A failed rollback can leave a torn final record. Never retry an
+            // append or build an overlay on it; the caller has a full snapshot.
+            let _ = file.set_len(meta.len()).and_then(|()| file.sync_all());
+            return Err(error);
+        }
+        let after = file.metadata()?;
+        if after.len() != meta.len().saturating_add(record.len() as u64)
+            || !same_disk_identity(named, self.service.backend.identity(&path, false)?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Metadata::disk(after, named)))
+    }
+
     fn put_action(
         s: &mut State,
         path: &Path,
@@ -3601,7 +3680,14 @@ impl File {
                         object.meta = Metadata::disk(meta, disk_identity);
                         object.meta.identity = identity;
                         drop(object);
-                        let writable = self.fs.preflight_open(&s, &path, true)?;
+                        let writable = self.fs.preflight_open(
+                            &s,
+                            &path,
+                            DiskOpenOptions {
+                                append: true,
+                                ..Default::default()
+                            },
+                        )?;
                         if let Some(mut writable) = writable
                             && same_disk_identity(disk_identity, writable.identity()?)
                             && writable.metadata()?.len() == start

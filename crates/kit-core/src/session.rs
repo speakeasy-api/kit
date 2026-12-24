@@ -4680,7 +4680,9 @@ fn catalog_metadata_path(directory: &Path, id: &str) -> PathBuf {
     directory.join(format!("{id}.catalog.v2.metadata.json"))
 }
 
-const FORK_CURSOR_STORE_VERSION: u32 = 1;
+mod cursor_journal;
+pub(crate) use cursor_journal::CursorJournal;
+const FORK_CURSOR_STORE_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4746,7 +4748,7 @@ pub(crate) fn load_fork_cursors(
     else {
         return empty();
     };
-    let Ok(store) = serde_json::from_slice::<DurableForkCursorStore>(&bytes) else {
+    let Some(store) = cursor_journal::decode(&bytes) else {
         return empty();
     };
     if store.version != FORK_CURSOR_STORE_VERSION
@@ -4768,20 +4770,7 @@ pub(crate) fn load_fork_cursors(
 }
 
 pub(crate) fn save_fork_cursors(root: &Path, store: &DurableForkCursorStore) {
-    if validate_id(&store.session_id).is_err() {
-        return;
-    }
-    let Ok(directory) = default_directory() else {
-        return;
-    };
-    let scoped = workspace_storage_directory(&directory, &canonical_workspace(root));
-    let filesystem = fs::best_effort_global();
-    if let Ok(output) = serde_json::to_vec(store)
-        && filesystem.create_dir_all(&scoped).is_ok()
-    {
-        let _ =
-            filesystem.replace_private(fork_cursor_store_path(&scoped, &store.session_id), &output);
-    }
+    CursorJournal::default().save(root, store);
 }
 
 fn valid_catalog_directory(path: &Path) -> bool {

@@ -3290,3 +3290,109 @@ fn append_durable_uses_sync_data_while_sync_file_barrier_enforces_sync_all() {
         b"initial\nturn-1\nturn-1b\nturn-2\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn private_journal_requires_an_unchanged_private_file_without_live_handles() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let path = f.path("journal");
+    f.fs.replace_private(&path, b"one").unwrap();
+    let stamp = f.fs.metadata(&path).unwrap();
+    let append = |meta: &Metadata, expected: &[u8]| {
+        f.fs.try_append_private(&path, meta, expected, b"two")
+            .unwrap()
+    };
+    assert!(append(&stamp, b"bad").is_none());
+    let held = f.fs.open(&path).unwrap();
+    assert!(append(&stamp, b"one").is_none());
+    drop(held);
+    f.fs.replace_private(&path, b"one").unwrap();
+    assert!(append(&stamp, b"one").is_none());
+    native::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+    assert!(append(&f.fs.metadata(&path).unwrap(), b"one").is_none());
+    assert_eq!(native::read(&path).unwrap(), b"one");
+    native::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    let fresh = f.fs.metadata(&path).unwrap();
+    let _transcript = f.fs.create(f.path("transcript")).unwrap();
+    f.faults.arm(Point::DirectorySync, libc::ENOSPC);
+    let after = append(&fresh, b"one").unwrap();
+    assert!(after.same_identity(&fresh));
+    assert_eq!(f.fs.read(&path).unwrap(), b"onetwo");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_failure_rolls_back_and_allows_full_image_recovery() {
+    for point in [Point::Write, Point::SyncAll] {
+        let f = Fixture::new();
+        let path = f.path("journal");
+        f.fs.replace_private(&path, b"base").unwrap();
+        let stamp = f.fs.metadata(&path).unwrap();
+        f.faults.arm(point, libc::ENOSPC);
+        assert!(
+            f.fs.try_append_private(&path, &stamp, b"base", b"record")
+                .is_err()
+        );
+        assert_eq!(native::read(&path).unwrap(), b"base");
+        f.fs.replace_private(&path, b"complete").unwrap();
+        assert_eq!(f.fs.read(&path).unwrap(), b"complete");
+        assert!(
+            f.fs.try_append_private(&path, &stamp, b"base", b"record")
+                .unwrap()
+                .is_none()
+        );
+        f.settle();
+        assert_eq!(native::read(path).unwrap(), b"complete");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_unwind_fences_the_service_after_disk_effects() {
+    let f = Fixture::new();
+    let path = f.path("journal");
+    f.fs.replace_private(&path, b"base").unwrap();
+    let stamp = f.fs.metadata(&path).unwrap();
+    f.faults.arm_panic(Point::AfterWrite);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = f.fs.try_append_private(&path, &stamp, b"base", b"record");
+        }))
+        .is_err()
+    );
+    assert_eq!(native::read(&path).unwrap(), b"baserecord");
+    assert!(f.fs.read(&path).is_err());
+    assert!(f.fs.replace_private(&path, b"new").is_err());
+    assert!(f.fs.recover().blocked.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_fences_append_and_failed_snapshot_recovery_on_lease_loss() {
+    let f = Fixture::new();
+    let best = f.fs.best_effort(4096, 100);
+    let lease =
+        f.fs.acquire_lease(f.path("lock"), &f.root, LeaseMode::CreateNew)
+            .unwrap();
+    let guarded = best.guarded(&lease).unwrap();
+    let path = f.path("journal");
+    guarded.replace_private(&path, b"base").unwrap();
+    let stamp = guarded.metadata(&path).unwrap();
+    f.faults.arm(Point::Write, libc::EIO);
+    assert!(
+        guarded
+            .try_append_private(&path, &stamp, b"base", b"batch")
+            .is_err()
+    );
+    guarded.replace_private(&path, b"complete").unwrap();
+    native::rename(f.path("lock"), f.path("old-lock")).unwrap();
+    f.faults.clear();
+    assert!(
+        guarded
+            .try_append_private(&path, &stamp, b"base", b"batch")
+            .is_err()
+    );
+    assert!(best.recover().blocked.is_some());
+    assert_eq!(native::read(path).unwrap(), b"base");
+}
