@@ -2386,14 +2386,14 @@ impl TranscriptObserver for SessionObserver {
 
 impl Writer {
     fn live_title_and_modified(&self, filesystem: &Fs) -> (Option<String>, Option<SystemTime>) {
-        let modified = || {
+        let read_modified = || {
             filesystem
                 .metadata(&self.path)
                 .and_then(|m| m.modified())
                 .ok()
         };
         let Some(directory) = self.path.parent() else {
-            return (None, modified());
+            return (None, read_modified());
         };
         let generated = generated_title_path(directory, &self.session_id);
         let incarnation = self.session_incarnation.as_deref();
@@ -2409,7 +2409,10 @@ impl Writer {
         ) {
             let title = match sidecar {
                 fs::Sidecar::Preferred(bytes) => {
-                    decode_display_name(&bytes).or_else(read_generated)
+                    let Some(title) = decode_display_name(&bytes) else {
+                        return (read_generated(), read_modified());
+                    };
+                    Some(title)
                 }
                 fs::Sidecar::Alternate(bytes) => {
                     incarnation.and_then(|id| decode_generated_title(&bytes, id))
@@ -2420,7 +2423,7 @@ impl Writer {
         }
         let title =
             read_display_name_with(filesystem, directory, &self.session_id).or_else(read_generated);
-        (title, modified())
+        (title, read_modified())
     }
 
     fn set_execution_modes(&mut self, modes: crate::ExecutionModes) -> Result<(), String> {

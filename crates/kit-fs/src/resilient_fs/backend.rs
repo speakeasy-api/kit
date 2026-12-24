@@ -494,11 +494,7 @@ mod native {
         alternate: Option<&std::ffi::OsStr>,
     ) -> io::Result<(Sidecar, std::time::SystemTime)> {
         let mut pinned = parent(source)?;
-        let stat = pinned.stat(false)?;
-        if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 || stat.st_mtime < 0 {
-            return Err(denied());
-        }
-        let modified = modified_time(&stat);
+        let mut sidecar = Sidecar::Missing;
         let options = DiskOpenOptions {
             read: true,
             ..Default::default()
@@ -517,16 +513,22 @@ mod native {
                 Err(e) => return Err(e),
             };
             let bytes = super::super::Fs::read_native_to_end(&mut file)?;
-            let sidecar = if index == 0 {
+            sidecar = if index == 0 {
                 Sidecar::Preferred(bytes)
             } else {
                 Sidecar::Alternate(bytes)
             };
-            return Ok((sidecar, modified));
+            break;
         }
-        // No successful open performed the post-open directory check.
-        pinned.check_directory(&parent(source)?)?;
-        Ok((Sidecar::Missing, modified))
+        // Read the transcript timestamp after the title, through a fresh
+        // root walk. A directory swap during the read forces fallback.
+        let current = parent(source)?;
+        pinned.check_directory(&current)?;
+        let stat = current.stat(false)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 || stat.st_mtime < 0 {
+            return Err(denied());
+        }
+        Ok((sidecar, modified_time(&stat)))
     }
     pub(super) struct Parent {
         dir: File,

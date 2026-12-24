@@ -2913,6 +2913,14 @@ fn sidecar_snapshot_rejects_ambiguous_parents() {
     native::write(other.join("title"), b"wrong title").unwrap();
     std::os::unix::fs::symlink(other.join("source"), dir.path().join("source")).unwrap();
     let fs = Fs::new(Arc::new(DiskBackend));
+    assert!(
+        fs.read_sidecar_snapshot(
+            &other.join("source"),
+            &other.join("title"),
+            Some(&other.join(".."))
+        )
+        .is_none()
+    );
     let parent = other.join("..");
     assert!(
         fs.read_sidecar_snapshot(&parent.join("source"), &parent.join("title"), None)

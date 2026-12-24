@@ -2603,17 +2603,19 @@ impl Fs {
         {
             return None;
         }
+        let alternate = match alternate {
+            Some(path) => Some(path.file_name()?),
+            None => None,
+        };
         let source = self.norm(source).ok()?;
         let s = self.state().ok()?;
         if !s.entries.is_empty() || !s.pending.is_empty() || !s.redirects.is_empty() {
             return None;
         }
         drop(s);
-        self.service.backend.read_sidecar_snapshot(
-            &source,
-            preferred.file_name()?,
-            alternate.and_then(Path::file_name),
-        )
+        self.service
+            .backend
+            .read_sidecar_snapshot(&source, preferred.file_name()?, alternate)
     }
     /// Fetch metadata for multiple direct children of `dir`, amortizing
     /// directory canonicalization and ancestor symlink checks on the clean-disk
