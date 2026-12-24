@@ -3457,3 +3457,46 @@ fn fenced_cache_cannot_block_an_unrelated_transcript_or_overwrite_a_new_owner() 
         acquire("cursor.lock").check().unwrap();
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn fenced_cursor_barrier_retires_when_a_parent_is_no_longer_a_directory() {
+    for replace_with_file in [false, true] {
+        let f = Fixture::new();
+        let best = f.fs.best_effort(4096, 100);
+        let directory = f.path("cursors");
+        native::create_dir(&directory).unwrap();
+        let owner =
+            f.fs.acquire_lease(directory.join("lock"), &directory, LeaseMode::CreateNew)
+                .unwrap();
+        let guarded = best.guarded(&owner).unwrap();
+        let other =
+            f.fs.acquire_lease(f.path("other.lock"), &f.root, LeaseMode::CreateNew)
+                .unwrap();
+        let unrelated = best.guarded(&other).unwrap();
+        let path = f.path("transcript");
+        let transcript = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open_in(&unrelated, &path)
+            .unwrap();
+        f.faults.arm(Point::DirectorySync, libc::EIO);
+        assert!(
+            !guarded
+                .replace_private_cache(&directory.join("journal"), b"snapshot")
+                .unwrap()
+        );
+        native::rename(&directory, f.path("moved")).unwrap();
+        if replace_with_file {
+            native::write(&directory, b"replacement").unwrap();
+        }
+        f.faults.clear();
+        transcript.append_durable(b"next turn\n").unwrap();
+        unrelated.sync_file_barrier(&path).unwrap();
+        assert_eq!(native::read(&path).unwrap(), b"next turn\n");
+        assert_eq!(best.status().pending_operations, 0);
+        if replace_with_file {
+            assert_eq!(native::read(&directory).unwrap(), b"replacement");
+        }
+    }
+}

@@ -2224,7 +2224,10 @@ impl Fs {
                     // If the directory itself disappeared, the publication
                     // no longer exists in this namespace.
                     if let Err(error) = self.replay(&mut p.action)
-                        && error.kind() != io::ErrorKind::NotFound
+                        && !matches!(
+                            error.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                        )
                     {
                         blocked = Some(error);
                         break;
