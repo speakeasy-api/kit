@@ -1247,9 +1247,6 @@ impl Fs {
     }
     fn norm(&self, path: &Path) -> io::Result<PathBuf> {
         let _state = self.state()?;
-        self.normalize_path(path)
-    }
-    fn normalize_path(&self, path: &Path) -> io::Result<PathBuf> {
         // Canonicalize a real ancestor, never collapse `..` through a symlink.
         let absolute = if path.is_absolute() {
             Cow::Borrowed(path)
@@ -3668,6 +3665,7 @@ impl OpenOptions {
 #[doc(hidden)]
 #[derive(Debug)]
 pub enum GuardedAppend {
+    LeaseFailed(io::Error),
     Fallback,
     Attempted(io::Result<()>),
 }
@@ -3844,7 +3842,7 @@ impl File {
         }
         let mut s = self.fs.state()?;
         self.fs.recover_before(&mut s)?;
-        self.append_after_recovery(data, s, None)
+        self.append_after_recovery(data, s)
     }
 
     /// Combine an owner's lease and existence checks with a clean append.
@@ -3869,66 +3867,66 @@ impl File {
         {
             return Ok(GuardedAppend::Fallback);
         }
-        let Ok(mut s) = self.fs.state() else {
-            // The owner must still check the lease on a dropped scope.
+        let Ok(s) = self.fs.state() else {
             return Ok(GuardedAppend::Fallback);
         };
-        // No replay, overlay or dirty rebase can interpose between the
-        // writer's existence check and the append's named identity check.
+        if !s.pending.is_empty() || !s.entries.is_empty() || !s.redirects.is_empty() {
+            return Ok(GuardedAppend::Fallback);
+        }
+        drop(s);
+        // As in the owner's normal existence check, do not serialize unrelated
+        // sessions behind a potentially slow lease or metadata read.
+        if let Err(error) = lease.check() {
+            return Ok(if error.kind() == io::ErrorKind::NotFound {
+                GuardedAppend::Fallback
+            } else {
+                GuardedAppend::LeaseFailed(error)
+            });
+        }
+        let path = self.fs.norm(path)?;
+        let named = match self.fs.disk_metadata(&path) {
+            Ok(metadata) => metadata.disk_identity,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(GuardedAppend::Fallback),
+            Err(e) => return Err(e),
+        };
+        let mut s = self.fs.state()?;
         if !s.pending.is_empty()
             || !s.entries.is_empty()
             || !s.redirects.is_empty()
-            || !s.lost_creates.is_empty()
+            || s.lost_creates.contains(&path)
+            || lock(&lease.inner.fenced)?.is_some()
         {
             return Ok(GuardedAppend::Fallback);
         }
         for object in s.objects.iter().filter_map(|object| object.upgrade()) {
-            if lock(&object)?.dirty {
+            let object = lock(&object)?;
+            if object.dirty && object.path.is_some() && object.meta.is_file() {
                 return Ok(GuardedAppend::Fallback);
             }
         }
-        // This gate checks the exact writer lease first. A failed check stays
-        // fenced; the owner distinguishes missing locks from takeovers.
-        if self.fs.recover_before(&mut s).is_err() {
-            return Ok(GuardedAppend::Fallback);
-        }
-        let named = match self.inspect_append_path(path) {
-            Ok(Some(named)) => named,
-            Ok(None) => return Ok(GuardedAppend::Fallback),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(GuardedAppend::Fallback),
-            Err(e) => return Err(e),
-        };
-        Ok(GuardedAppend::Attempted(self.append_after_recovery(
-            data,
-            s,
-            Some(named),
-        )))
-    }
-
-    fn inspect_append_path(&self, path: &Path) -> io::Result<Option<FileIdentity>> {
-        let path = self.fs.normalize_path(path)?;
         let object = lock(&self.object)?;
         if object.path.as_ref() != Some(&path)
             || object.dirty
             || !matches!(object.image.source, Source::Native(_))
+            || !same_disk_identity(named, object.meta.disk_identity)
         {
-            return Ok(None);
+            return Ok(GuardedAppend::Fallback);
         }
-        let expected = object.meta.disk_identity;
         drop(object);
-        let named = self.fs.disk_metadata(&path)?.disk_identity;
-        Ok(if same_disk_identity(named, expected) {
-            named
-        } else {
-            None
-        })
+        // No replay or dirty rebase can mutate storage here. Retain budget
+        // accounting and pruning. The append checks the name again after
+        // reading the held descriptor, then revalidates authority at preflight.
+        self.fs.rebase(&mut s)?;
+        Fs::prune(&mut s);
+        Ok(GuardedAppend::Attempted(
+            self.append_after_recovery(data, s),
+        ))
     }
 
     fn append_after_recovery(
         &self,
         data: &[u8],
         state: std::sync::MutexGuard<'_, State>,
-        inspected: Option<FileIdentity>,
     ) -> io::Result<()> {
         {
             let s = state;
@@ -3949,13 +3947,7 @@ impl File {
                             "native file identity unavailable",
                         ));
                     }
-                    // Only reuse a lookup made under this state guard. The
-                    // fresh preflight still checks authority, path and inode.
-                    let named = match inspected {
-                        Some(identity) => Ok(Some(identity)),
-                        None => self.fs.service.backend.identity(&path, false),
-                    };
-                    let same_named = match named {
+                    let same_named = match self.fs.service.backend.identity(&path, false) {
                         Ok(named) if same_disk_identity(disk_identity, named) => true,
                         Ok(None) => {
                             return Err(error(

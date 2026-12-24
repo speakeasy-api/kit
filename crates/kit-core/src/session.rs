@@ -2625,7 +2625,21 @@ impl Writer {
     }
 
     fn append_snapshot_item(&mut self, item: &Item) -> Result<(), String> {
-        // Encoding only prepares local values. Reconstruction can replace the
+        if self.file.is_none()
+            || !self.legacy_locks.is_empty()
+            || self
+                .publication
+                .as_ref()
+                .is_some_and(|flag| !flag.load(Ordering::Acquire))
+        {
+            self.ensure_lock()?;
+            if self.file.is_none() {
+                return Ok(());
+            }
+            let (encoded, metadata, generation) = self.prepare_snapshot_item(item)?;
+            return self.write_encoded_record(encoded, metadata, generation);
+        }
+        // Encoding prepares only local values. Reconstruction can replace the
         // lease and file but does not advance generation or change metadata.
         let (encoded, metadata, generation) = match self.prepare_snapshot_item(item) {
             Ok(record) => record,
@@ -2634,15 +2648,12 @@ impl Writer {
                 return Err(error);
             }
         };
-        if self.legacy_locks.is_empty()
-            && self
-                .publication
-                .as_ref()
-                .is_none_or(|flag| flag.load(Ordering::Acquire))
-            && let Some(file) = &self.file
-        {
+        if let Some(file) = &self.file {
             match file.try_append_guarded(&self.lock.lease, &self.path, &encoded) {
                 Ok(fs::GuardedAppend::Fallback) => {}
+                Ok(fs::GuardedAppend::LeaseFailed(error)) => {
+                    return self.retire_record(format!("session lock was lost: {error}"));
+                }
                 Err(error) => {
                     return self.retire_record(format!(
                         "could not inspect {}: {error}",

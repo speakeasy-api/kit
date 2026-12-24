@@ -129,6 +129,7 @@ impl BackendFile for InjectedFile {
         self.disk.identity()
     }
     fn metadata(&self) -> io::Result<native::Metadata> {
+        self.faults.pause_at(Point::Identity);
         let meta = self.disk.metadata()?;
         self.faults.panic_at(Point::Metadata);
         self.faults.check(Point::Metadata)?;
@@ -3778,8 +3779,10 @@ fn guarded_append_fences_lease_loss_during_path_inspection() {
     std::thread::scope(|scope| {
         let append = scope.spawn(|| file.try_append_guarded(&lease, &path, b"bad"));
         entered.wait();
+        let unrelated = fs.metadata(t.path("lock"));
         t.faults.arm(Point::LeaseCheck, libc::EIO);
         resume.wait();
+        assert!(unrelated.unwrap().is_file());
         assert!(matches!(
             append.join().unwrap().unwrap(),
             GuardedAppend::Attempted(Err(_))
@@ -3828,4 +3831,42 @@ fn guarded_append_rolls_back_and_defers_to_pending_replay() {
     file.append_durable(b"+second").unwrap();
     fs.require_disk(&path).unwrap();
     assert_eq!(native::read(&path).unwrap(), b"old+first+second");
+}
+
+#[test]
+fn guarded_append_reports_original_lease_failure() {
+    let t = Fixture::new();
+    let (_fs, lease, path, file) = guarded_log(&t);
+    t.faults.arm(Point::LeaseCheck, libc::EIO);
+    let result = file.try_append_guarded(&lease, &path, b"bad").unwrap();
+    assert!(matches!(result, GuardedAppend::LeaseFailed(e) if e.raw_os_error() == Some(libc::EIO)));
+    t.faults.clear();
+    assert!(lease.check().is_err());
+    assert_eq!(native::read(path).unwrap(), b"old");
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_append_rechecks_name_after_descriptor_metadata() {
+    use std::sync::Barrier;
+    let t = Fixture::new();
+    let (fs, lease, path, file) = guarded_log(&t);
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    *t.faults.3.lock().unwrap() = Some((Point::Identity, entered.clone(), resume.clone()));
+    let moved = t.path("moved");
+    std::thread::scope(|scope| {
+        let append = scope.spawn(|| file.try_append_guarded(&lease, &path, b"bad"));
+        entered.wait();
+        native::rename(&path, &moved).unwrap();
+        native::create_dir(&path).unwrap();
+        resume.wait();
+        assert!(matches!(
+            append.join().unwrap().unwrap(),
+            GuardedAppend::Attempted(Ok(()))
+        ));
+    });
+    assert!(path.is_dir());
+    assert_eq!(native::read(moved).unwrap(), b"old");
+    assert_eq!(fs.best_effort_status(), Some(BestEffortStatus::Ready));
 }
