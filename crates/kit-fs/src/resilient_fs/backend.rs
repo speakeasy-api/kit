@@ -84,7 +84,25 @@ pub enum WritePreflight {
     Existing(io::Result<Box<dyn BackendFile>>),
 }
 
+/// The first present sidecar, in caller-supplied priority order.
+#[doc(hidden)]
+pub enum Sidecar {
+    Preferred(Vec<u8>),
+    Alternate(Vec<u8>),
+    Missing,
+}
+
 pub trait Backend: Send + Sync {
+    /// Optional clean-disk read. None leaves the caller on ordinary lookups.
+    fn read_sidecar_snapshot(
+        &self,
+        _source: &Path,
+        _preferred: &std::ffi::OsStr,
+        _alternate: Option<&std::ffi::OsStr>,
+    ) -> Option<(Sidecar, std::time::SystemTime)> {
+        None
+    }
+
     /// Validate the parent and leaf and open an existing file without
     /// creating or truncating it. Only used with a clean namespace.
     fn preflight_write(
@@ -193,6 +211,16 @@ impl BackendFile for File {
 #[derive(Default)]
 pub struct DiskBackend;
 impl Backend for DiskBackend {
+    #[cfg(unix)]
+    fn read_sidecar_snapshot(
+        &self,
+        source: &Path,
+        preferred: &std::ffi::OsStr,
+        alternate: Option<&std::ffi::OsStr>,
+    ) -> Option<(Sidecar, std::time::SystemTime)> {
+        native::read_sidecar_snapshot(source, preferred, alternate).ok()
+    }
+
     #[cfg(unix)]
     fn preflight_write(
         &self,
@@ -431,15 +459,7 @@ mod native {
                 )));
                 continue;
             }
-            let secs = st.st_mtime;
-            let nsecs = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
-            let modified = if secs >= 0 {
-                std::time::UNIX_EPOCH + std::time::Duration::new(secs as u64, nsecs)
-            } else {
-                std::time::UNIX_EPOCH
-                    .checked_sub(std::time::Duration::new(secs.unsigned_abs(), 0))
-                    .unwrap_or(std::time::UNIX_EPOCH)
-            };
+            let modified = modified_time(&st);
             out.push(Ok(DiskStat {
                 is_file: file_type == libc::S_IFREG,
                 is_dir: file_type == libc::S_IFDIR,
@@ -455,6 +475,58 @@ mod native {
             }));
         }
         Ok(out)
+    }
+    fn modified_time(st: &libc::stat) -> std::time::SystemTime {
+        let secs = st.st_mtime;
+        let nsecs = u32::try_from(st.st_mtime_nsec).unwrap_or(0);
+        if secs >= 0 {
+            std::time::UNIX_EPOCH + std::time::Duration::new(secs as u64, nsecs)
+        } else {
+            std::time::UNIX_EPOCH
+                .checked_sub(std::time::Duration::new(secs.unsigned_abs(), 0))
+                .unwrap_or(std::time::UNIX_EPOCH)
+        }
+    }
+
+    pub(super) fn read_sidecar_snapshot(
+        source: &Path,
+        preferred: &std::ffi::OsStr,
+        alternate: Option<&std::ffi::OsStr>,
+    ) -> io::Result<(Sidecar, std::time::SystemTime)> {
+        let mut pinned = parent(source)?;
+        let stat = pinned.stat(false)?;
+        if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 || stat.st_mtime < 0 {
+            return Err(denied());
+        }
+        let modified = modified_time(&stat);
+        let options = DiskOpenOptions {
+            read: true,
+            ..Default::default()
+        };
+        for (index, name) in std::iter::once(preferred).chain(alternate).enumerate() {
+            if Path::new(name).file_name() != Some(name) {
+                return Err(denied());
+            }
+            pinned.name = CString::new(name.as_bytes()).map_err(|_| denied())?;
+            pinned.path.set_file_name(name);
+            // The initial open uses the common parent. Parent::open still
+            // walks from root and verifies both identities before any read.
+            let mut file = match pinned.open(&options) {
+                Ok(file) => file,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            let bytes = super::super::Fs::read_native_to_end(&mut file)?;
+            let sidecar = if index == 0 {
+                Sidecar::Preferred(bytes)
+            } else {
+                Sidecar::Alternate(bytes)
+            };
+            return Ok((sidecar, modified));
+        }
+        // No successful open performed the post-open directory check.
+        pinned.check_directory(&parent(source)?)?;
+        Ok((Sidecar::Missing, modified))
     }
     pub(super) struct Parent {
         dir: File,
@@ -590,14 +662,18 @@ mod native {
         pub(super) fn check(&self, file: &File) -> io::Result<()> {
             let current = parent(&self.path)?;
             let named = open_named(&current.dir, &current.name, false)?;
-            let held_dir = self.dir.metadata()?;
-            let named_dir = current.dir.metadata()?;
-            if held_dir.dev() != named_dir.dev() || held_dir.ino() != named_dir.ino() {
-                return Err(denied());
-            }
+            self.check_directory(&current)?;
             let a = file.metadata()?;
             let b = named.metadata()?;
             if !a.is_file() || a.nlink() != 1 || a.dev() != b.dev() || a.ino() != b.ino() {
+                return Err(denied());
+            }
+            Ok(())
+        }
+        fn check_directory(&self, current: &Self) -> io::Result<()> {
+            let held_dir = self.dir.metadata()?;
+            let named_dir = current.dir.metadata()?;
+            if held_dir.dev() != named_dir.dev() || held_dir.ino() != named_dir.ino() {
                 return Err(denied());
             }
             Ok(())

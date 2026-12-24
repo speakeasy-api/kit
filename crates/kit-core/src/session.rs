@@ -2105,23 +2105,9 @@ impl SessionObserver {
         let writer = self.metadata_writer()?;
         let filesystem = fs::best_effort_global();
         let mut metadata = writer.metadata.clone();
-        if let Some(directory) = writer.path.parent() {
-            metadata.title = read_display_name_with(filesystem, directory, &writer.session_id)
-                .or_else(|| {
-                    read_generated_title(
-                        filesystem,
-                        &generated_title_path(directory, &writer.session_id),
-                        writer.session_incarnation.as_deref(),
-                    )
-                    .ok()
-                    .flatten()
-                })
-                .or(metadata.title);
-        }
-        let file_updated = filesystem
-            .metadata(&writer.path)
-            .and_then(|metadata| metadata.modified())
-            .ok()
+        let (title, modified) = writer.live_title_and_modified(filesystem);
+        metadata.title = title.or(metadata.title);
+        let file_updated = modified
             .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
@@ -2399,6 +2385,44 @@ impl TranscriptObserver for SessionObserver {
 }
 
 impl Writer {
+    fn live_title_and_modified(&self, filesystem: &Fs) -> (Option<String>, Option<SystemTime>) {
+        let modified = || {
+            filesystem
+                .metadata(&self.path)
+                .and_then(|m| m.modified())
+                .ok()
+        };
+        let Some(directory) = self.path.parent() else {
+            return (None, modified());
+        };
+        let generated = generated_title_path(directory, &self.session_id);
+        let incarnation = self.session_incarnation.as_deref();
+        let read_generated = || {
+            read_generated_title(filesystem, &generated, incarnation)
+                .ok()
+                .flatten()
+        };
+        if let Some((sidecar, modified)) = filesystem.read_sidecar_snapshot(
+            &self.path,
+            &metadata_path(directory, &self.session_id),
+            incarnation.map(|_| generated.as_path()),
+        ) {
+            let title = match sidecar {
+                fs::Sidecar::Preferred(bytes) => {
+                    decode_display_name(&bytes).or_else(read_generated)
+                }
+                fs::Sidecar::Alternate(bytes) => {
+                    incarnation.and_then(|id| decode_generated_title(&bytes, id))
+                }
+                fs::Sidecar::Missing => None,
+            };
+            return (title, Some(modified));
+        }
+        let title =
+            read_display_name_with(filesystem, directory, &self.session_id).or_else(read_generated);
+        (title, modified())
+    }
+
     fn set_execution_modes(&mut self, modes: crate::ExecutionModes) -> Result<(), String> {
         self.ensure_lock()?;
         if self.execution_modes == Some(modes) {
@@ -4110,17 +4134,26 @@ fn read_generated_title(
         return Ok(None);
     };
     let bytes = filesystem.read(path)?;
-    Ok(serde_json::from_slice::<GeneratedTitle>(&bytes)
+    Ok(decode_generated_title(&bytes, incarnation))
+}
+
+fn decode_generated_title(bytes: &[u8], incarnation: &str) -> Option<String> {
+    serde_json::from_slice::<GeneratedTitle>(bytes)
         .ok()
         .filter(|saved| saved.session_incarnation == incarnation)
-        .and_then(|saved| normalize_generated_title(&saved.title).ok()))
+        .and_then(|saved| normalize_generated_title(&saved.title).ok())
 }
 
 fn read_display_name_with(filesystem: &Fs, directory: &Path, session_id: &str) -> Option<String> {
     filesystem
         .read(metadata_path(directory, session_id))
         .ok()
-        .and_then(|input| serde_json::from_slice::<SessionMetadata>(&input).ok())
+        .and_then(|input| decode_display_name(&input))
+}
+
+fn decode_display_name(input: &[u8]) -> Option<String> {
+    serde_json::from_slice::<SessionMetadata>(input)
+        .ok()
         .and_then(|metadata| metadata.display_name)
         .and_then(|name| validate_display_name(&name).ok())
 }

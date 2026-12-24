@@ -2585,6 +2585,36 @@ impl Fs {
         self.secure_path(&s, &path, false)?;
         self.lookup(&s, &path)
     }
+    /// Try one clean-disk observation of a file's modification time and
+    /// its preferred or alternate sidecar. No directory handle escapes.
+    #[doc(hidden)]
+    pub fn read_sidecar_snapshot(
+        &self,
+        source: &Path,
+        preferred: &Path,
+        alternate: Option<&Path>,
+    ) -> Option<(Sidecar, SystemTime)> {
+        let directory = source.parent()?;
+        // With .., norm canonicalizes the entire source, including a
+        // symlink leaf. Its siblings may belong to a different directory.
+        if source.components().any(|part| part == Component::ParentDir)
+            || preferred.parent()? != directory
+            || alternate.is_some_and(|p| p.parent() != Some(directory))
+        {
+            return None;
+        }
+        let source = self.norm(source).ok()?;
+        let s = self.state().ok()?;
+        if !s.entries.is_empty() || !s.pending.is_empty() || !s.redirects.is_empty() {
+            return None;
+        }
+        drop(s);
+        self.service.backend.read_sidecar_snapshot(
+            &source,
+            preferred.file_name()?,
+            alternate.and_then(Path::file_name),
+        )
+    }
     /// Fetch metadata for multiple direct children of `dir`, amortizing
     /// directory canonicalization and ancestor symlink checks on the clean-disk
     /// fast path. Falls back to per-path `metadata` when overlay/pending state exists.
