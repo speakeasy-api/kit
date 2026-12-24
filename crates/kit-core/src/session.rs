@@ -4680,6 +4680,8 @@ fn catalog_metadata_path(directory: &Path, id: &str) -> PathBuf {
     directory.join(format!("{id}.catalog.v2.metadata.json"))
 }
 
+mod cursor_journal;
+pub(crate) use cursor_journal::CursorJournal;
 const FORK_CURSOR_STORE_VERSION: u32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -4746,42 +4748,56 @@ pub(crate) fn load_fork_cursors(
     else {
         return empty();
     };
-    let Ok(store) = serde_json::from_slice::<DurableForkCursorStore>(&bytes) else {
+    let Some(store) = cursor_journal::decode(&bytes) else {
         return empty();
     };
-    if store.version != FORK_CURSOR_STORE_VERSION
-        || store.session_id != session_id
-        || store.session_incarnation.as_deref() != expected_incarnation
-    {
-        return empty();
+    if store.valid_for(session_id, expected_incarnation) {
+        store
+    } else {
+        empty()
     }
-    let mut seen = std::collections::HashSet::with_capacity(store.entries.len());
-    if store.entries.iter().any(|entry| {
-        entry.cursor_id.is_empty()
-            || entry.entity_id.is_empty()
-            || entry.occurrence_digest.is_empty()
-            || !seen.insert(entry.cursor_id.as_str())
-    }) {
-        return empty();
-    }
-    store
 }
 
-pub(crate) fn save_fork_cursors(root: &Path, store: &DurableForkCursorStore) {
+impl DurableForkCursorStore {
+    fn valid_for(&self, session_id: &str, incarnation: Option<&str>) -> bool {
+        if self.version != FORK_CURSOR_STORE_VERSION
+            || self.session_id != session_id
+            || self.session_incarnation.as_deref() != incarnation
+        {
+            return false;
+        }
+        let mut seen = std::collections::HashSet::with_capacity(self.entries.len());
+        self.entries.iter().all(|entry| {
+            !entry.cursor_id.is_empty()
+                && !entry.entity_id.is_empty()
+                && !entry.occurrence_digest.is_empty()
+                && seen.insert(entry.cursor_id.as_str())
+        })
+    }
+}
+
+pub(crate) fn save_fork_cursors(root: &Path, store: &DurableForkCursorStore) -> bool {
     if validate_id(&store.session_id).is_err() {
-        return;
+        return false;
     }
     let Ok(directory) = default_directory() else {
-        return;
+        return false;
     };
     let scoped = workspace_storage_directory(&directory, &canonical_workspace(root));
     let filesystem = fs::best_effort_global();
-    if let Ok(output) = serde_json::to_vec(store)
-        && filesystem.create_dir_all(&scoped).is_ok()
-    {
-        let _ =
-            filesystem.replace_private(fork_cursor_store_path(&scoped, &store.session_id), &output);
-    }
+    let Ok(output) = serde_json::to_vec(store) else {
+        return false;
+    };
+    filesystem.create_dir_all(&scoped).is_ok()
+        && filesystem
+            .replace_private(fork_cursor_store_path(&scoped, &store.session_id), &output)
+            .is_ok()
+}
+
+/// Materialize a closed session's cursor journal for a pre-journal reader.
+#[doc(hidden)]
+pub fn prepare_cursor_downgrade(root: &Path, session_id: &str) -> Result<(), String> {
+    cursor_journal::prepare_downgrade_in(root, &default_directory()?, session_id)
 }
 
 fn valid_catalog_directory(path: &Path) -> bool {

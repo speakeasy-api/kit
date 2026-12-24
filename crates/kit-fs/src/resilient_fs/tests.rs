@@ -3290,3 +3290,235 @@ fn append_durable_uses_sync_data_while_sync_file_barrier_enforces_sync_all() {
         b"initial\nturn-1\nturn-1b\nturn-2\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn private_journal_requires_an_unchanged_private_file_without_live_handles() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    let path = f.path("journal");
+    f.fs.replace_private(&path, b"one").unwrap();
+    let stamp = f.fs.metadata(&path).unwrap();
+    let append = |meta: &Metadata, expected: &[u8]| {
+        f.fs.try_append_private(&path, meta, expected, b"two")
+            .unwrap()
+    };
+    assert!(append(&stamp, b"bad").is_none());
+    let held = f.fs.open(&path).unwrap();
+    assert!(append(&stamp, b"one").is_none());
+    drop(held);
+    f.fs.replace_private(&path, b"one").unwrap();
+    assert!(append(&stamp, b"one").is_none());
+    native::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+    assert!(append(&f.fs.metadata(&path).unwrap(), b"one").is_none());
+    assert_eq!(native::read(&path).unwrap(), b"one");
+    native::set_permissions(&path, Permissions::from_mode(0o600)).unwrap();
+    let fresh = f.fs.metadata(&path).unwrap();
+    let _transcript = f.fs.create(f.path("transcript")).unwrap();
+    f.faults.arm(Point::DirectorySync, libc::ENOSPC);
+    let after = append(&fresh, b"one").unwrap();
+    assert!(after.same_identity(&fresh));
+    assert_eq!(f.fs.read(&path).unwrap(), b"onetwo");
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_failure_rolls_back_and_allows_full_image_recovery() {
+    for point in [Point::Write, Point::SyncAll] {
+        let f = Fixture::new();
+        let path = f.path("journal");
+        f.fs.replace_private(&path, b"base").unwrap();
+        let stamp = f.fs.metadata(&path).unwrap();
+        f.faults.arm(point, libc::ENOSPC);
+        assert!(
+            f.fs.try_append_private(&path, &stamp, b"base", b"record")
+                .is_err()
+        );
+        assert_eq!(native::read(&path).unwrap(), b"base");
+        f.fs.replace_private(&path, b"complete").unwrap();
+        assert_eq!(f.fs.read(&path).unwrap(), b"complete");
+        assert!(
+            f.fs.try_append_private(&path, &stamp, b"base", b"record")
+                .unwrap()
+                .is_none()
+        );
+        f.settle();
+        assert_eq!(native::read(path).unwrap(), b"complete");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_unwind_fences_the_service_after_disk_effects() {
+    let f = Fixture::new();
+    let path = f.path("journal");
+    f.fs.replace_private(&path, b"base").unwrap();
+    let stamp = f.fs.metadata(&path).unwrap();
+    f.faults.arm_panic(Point::AfterWrite);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = f.fs.try_append_private(&path, &stamp, b"base", b"record");
+        }))
+        .is_err()
+    );
+    assert_eq!(native::read(&path).unwrap(), b"baserecord");
+    assert!(f.fs.read(&path).is_err());
+    assert!(f.fs.replace_private(&path, b"new").is_err());
+    assert!(f.fs.recover().blocked.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn private_journal_fences_append_and_failed_snapshot_recovery_on_lease_loss() {
+    let f = Fixture::new();
+    let best = f.fs.best_effort(4096, 100);
+    let lease =
+        f.fs.acquire_lease(f.path("lock"), &f.root, LeaseMode::CreateNew)
+            .unwrap();
+    let guarded = best.guarded(&lease).unwrap();
+    let path = f.path("journal");
+    guarded.replace_private(&path, b"base").unwrap();
+    let stamp = guarded.metadata(&path).unwrap();
+    f.faults.arm(Point::Write, libc::EIO);
+    assert!(
+        guarded
+            .try_append_private(&path, &stamp, b"base", b"batch")
+            .is_err()
+    );
+    guarded.replace_private(&path, b"complete").unwrap();
+    native::rename(f.path("lock"), f.path("old-lock")).unwrap();
+    f.faults.clear();
+    assert!(
+        guarded
+            .try_append_private(&path, &stamp, b"base", b"batch")
+            .is_err()
+    );
+    assert!(best.recover().blocked.is_some());
+    assert_eq!(native::read(path).unwrap(), b"base");
+}
+
+#[cfg(unix)]
+#[test]
+fn fenced_cache_cannot_block_an_unrelated_transcript_or_overwrite_a_new_owner() {
+    for fault in [
+        Point::Write,
+        Point::SyncAll,
+        Point::Rename,
+        Point::DirectorySync,
+    ] {
+        let f = Fixture::new();
+        let best = f.fs.best_effort(4096, 3);
+        let acquire = |name: &str| {
+            f.fs.acquire_lease(f.path(name), &f.root, LeaseMode::CreateNew)
+                .unwrap()
+        };
+        let cursor_owner = acquire("cursor.lock");
+        let guarded = best.guarded(&cursor_owner).unwrap();
+        let other_owner = acquire("other.lock");
+        let other = best.guarded(&other_owner).unwrap();
+        let transcript = f.path("transcript");
+        let file = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open_in(&other, &transcript)
+            .unwrap();
+        let path = f.path("journal");
+        guarded.replace_private(&path, b"base").unwrap();
+        let stamp = guarded.metadata(&path).unwrap();
+        f.faults.arm(Point::Write, libc::EIO);
+        assert!(
+            guarded
+                .try_append_private(&path, &stamp, b"base", b"record")
+                .is_err()
+        );
+        f.faults.arm(fault, libc::EIO);
+        for _ in 0..8 {
+            assert!(
+                guarded
+                    .replace_private_cache(&path, b"old snapshot")
+                    .unwrap()
+                    .is_none()
+            );
+        }
+        assert_eq!(best.read(&path).unwrap(), b"old snapshot");
+        native::rename(f.path("cursor.lock"), f.path("old-lock")).unwrap();
+        native::write(&path, b"replacement owner").unwrap();
+        if fault == Point::DirectorySync {
+            // A fenced post-rename image still owes its directory barrier.
+            assert!(best.recover().blocked.is_some());
+        }
+        f.faults.clear();
+        file.append_durable(b"next turn\n").unwrap();
+        other.sync_file_barrier(&transcript).unwrap();
+        assert_eq!(native::read(&transcript).unwrap(), b"next turn\n");
+        assert_eq!(best.read(&path).unwrap(), b"replacement owner");
+        assert_eq!(native::read(&path).unwrap(), b"replacement owner");
+        assert_eq!(best.status().pending_operations, 0);
+        assert!(guarded.replace_private_cache(&path, b"stale").is_err());
+        acquire("cursor.lock").check().unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn fenced_cursor_barrier_retires_when_the_original_parent_is_gone() {
+    use std::os::unix::fs::PermissionsExt;
+    enum Parent {
+        Missing,
+        File,
+        InaccessibleDirectory,
+    }
+    for replacement in [Parent::Missing, Parent::File, Parent::InaccessibleDirectory] {
+        let f = Fixture::new();
+        let best = f.fs.best_effort(4096, 100);
+        let directory = f.path("cursors");
+        native::create_dir(&directory).unwrap();
+        let owner =
+            f.fs.acquire_lease(directory.join("lock"), &directory, LeaseMode::CreateNew)
+                .unwrap();
+        let guarded = best.guarded(&owner).unwrap();
+        let other =
+            f.fs.acquire_lease(f.path("other.lock"), &f.root, LeaseMode::CreateNew)
+                .unwrap();
+        let unrelated = best.guarded(&other).unwrap();
+        let path = f.path("transcript");
+        let transcript = OpenOptions::new()
+            .create_new(true)
+            .append(true)
+            .open_in(&unrelated, &path)
+            .unwrap();
+        f.faults.arm(Point::DirectorySync, libc::EIO);
+        assert!(
+            guarded
+                .replace_private_cache(&directory.join("journal"), b"snapshot")
+                .unwrap()
+                .is_none()
+        );
+        native::rename(&directory, f.path("moved")).unwrap();
+        match replacement {
+            Parent::Missing => (),
+            Parent::File => native::write(&directory, b"replacement").unwrap(),
+            Parent::InaccessibleDirectory => {
+                native::create_dir(&directory).unwrap();
+                native::set_permissions(&directory, native::Permissions::from_mode(0o000)).unwrap();
+            }
+        }
+        // Even a backend that still fails every directory sync can now drain
+        // this queue: no barrier is owed against a replacement namespace.
+        let recovered = best.recover();
+        assert!(recovered.blocked.is_none());
+        assert_eq!(recovered.remaining_operations, 0);
+        f.faults.clear();
+        transcript.append_durable(b"next turn\n").unwrap();
+        unrelated.sync_file_barrier(&path).unwrap();
+        assert_eq!(native::read(&path).unwrap(), b"next turn\n");
+        assert_eq!(best.status().pending_operations, 0);
+        match replacement {
+            Parent::Missing => assert!(!directory.exists()),
+            Parent::File => assert_eq!(native::read(&directory).unwrap(), b"replacement"),
+            Parent::InaccessibleDirectory => {
+                native::set_permissions(&directory, native::Permissions::from_mode(0o700)).unwrap()
+            }
+        }
+    }
+}
