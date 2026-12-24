@@ -8,6 +8,7 @@ use std::path::Path;
 #[derive(Default)]
 pub(crate) struct CursorJournal {
     observer: Option<super::SessionObserver>,
+    initial: Option<(fs::Fs, std::path::PathBuf)>,
     #[cfg(unix)]
     prefix: Option<Prefix>,
 }
@@ -20,8 +21,15 @@ struct Prefix {
 }
 
 impl CursorJournal {
-    pub(crate) fn attached(observer: &super::SessionObserver) -> Self {
+    pub(crate) fn attached(
+        observer: &super::SessionObserver,
+        store: &DurableForkCursorStore,
+    ) -> Self {
         Self {
+            // The first turn can race automatic title persistence. Capture
+            // the guarded handle before the actor starts; the filesystem
+            // still validates its lease on every mutation.
+            initial: Self::target(observer, store),
             observer: Some(observer.clone()),
             ..Self::default()
         }
@@ -40,29 +48,43 @@ impl CursorJournal {
         let Some(observer) = &self.observer else {
             return super::save_fork_cursors(root, store);
         };
-        // Reconstruction can change the lease. Take the current path and
-        // authority together and release the writer before filesystem I/O.
-        let (filesystem, path) = {
-            let Ok(writer) = observer.0.lock() else {
-                return false;
-            };
-            if writer.session_id != store.session_id
-                || writer.session_incarnation != store.session_incarnation
-            {
+        if observer.0.is_poisoned() {
+            return false;
+        }
+        if let Some((filesystem, path)) = self.initial.take() {
+            if self.persist(&filesystem, &path, store) {
+                return true;
+            }
+            // The transcript may have reconstructed under a new lease.
+            // Avoid a duplicate write when the original lease is still live.
+            if filesystem.require_disk(&path).is_err() {
                 return false;
             }
-            let Some(directory) = writer.path.parent() else {
-                return false;
-            };
-            let Ok(filesystem) = writer.lock.filesystem() else {
-                return false;
-            };
-            (
-                filesystem,
-                super::fork_cursor_store_path(directory, &writer.session_id),
-            )
+        }
+        let Some(observer) = &self.observer else {
+            return false;
+        };
+        let Some((filesystem, path)) = Self::target(observer, store) else {
+            return false;
         };
         self.persist(&filesystem, &path, store)
+    }
+
+    fn target(
+        observer: &super::SessionObserver,
+        store: &DurableForkCursorStore,
+    ) -> Option<(fs::Fs, std::path::PathBuf)> {
+        let writer = observer.0.lock().ok()?;
+        if writer.session_id != store.session_id
+            || writer.session_incarnation != store.session_incarnation
+        {
+            return None;
+        }
+        let directory = writer.path.parent()?;
+        Some((
+            writer.lock.filesystem().ok()?,
+            super::fork_cursor_store_path(directory, &writer.session_id),
+        ))
     }
 
     fn persist(
@@ -280,7 +302,7 @@ mod tests {
             .to_owned();
         let path = session::fork_cursor_store_path(&scoped, "s");
         let mut store = DurableForkCursorStore::empty("s", opened.session_incarnation.clone());
-        let mut journal = CursorJournal::attached(&opened.observer);
+        let mut journal = CursorJournal::attached(&opened.observer, &store);
         store.entries.push(entry("first"));
         assert!(journal.save(root.path(), &store));
         let snapshot = std::fs::read(&path).unwrap();

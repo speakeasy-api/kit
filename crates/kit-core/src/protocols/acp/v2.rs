@@ -1443,7 +1443,7 @@ impl Server {
         );
         if let Some(observer) = &metadata_observer {
             cursors.track_replace_generation(observer.replace_generation_counter());
-            cursors.journal = crate::session::CursorJournal::attached(observer);
+            cursors.journal = crate::session::CursorJournal::attached(observer, &cursors.store);
         }
         let pending_cursors = cursors.take_dirty_snapshot();
         replay_updates.extend(cursor_updates);
@@ -12154,7 +12154,7 @@ for line in sys.stdin:
             &transcript,
             &replay,
         );
-        tracker.journal = crate::session::CursorJournal::attached(&opened.observer);
+        tracker.journal = crate::session::CursorJournal::attached(&opened.observer, &tracker.store);
         tracker.flush_dirty();
         assert!(!tracker.dirty);
         let scoped = opened
