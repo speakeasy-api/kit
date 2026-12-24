@@ -3266,7 +3266,11 @@ fn error_diagnostic_notification(
         session_id.clone(),
         wire::SessionUpdate::Notice(
             wire::Notice::new(wire::NoticeSeverity::Error, "Turn failed")
-                .description(error.to_string()),
+                .description(error.to_string())
+                .meta(Map::from_iter([(
+                    "kit/turnFailure".into(),
+                    Value::Bool(true),
+                )])),
         ),
     )
 }
@@ -5249,6 +5253,7 @@ mod tests {
         };
         assert_eq!(notice.severity, wire::NoticeSeverity::Error);
         assert_eq!(notice.title, "Turn failed");
+        assert_eq!(notice.meta.as_ref().unwrap()["kit/turnFailure"], true);
         assert!(notice.description.as_deref().unwrap().contains(detail));
     }
 

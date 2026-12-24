@@ -4640,6 +4640,24 @@ fn display_character(c: &char) -> bool {
 }
 
 fn notice_update(notice: wire::Notice) -> Option<Update> {
+    // The terminal error belongs in the transcript rather than a bounded toast.
+    if notice.severity == wire::NoticeSeverity::Error
+        && notice
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("kit/turnFailure"))
+            == Some(&serde_json::Value::Bool(true))
+        && let Some(description) = &notice.description
+    {
+        let detail = description
+            .chars()
+            .filter(display_character)
+            .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+            .collect::<String>();
+        if !detail.trim().is_empty() {
+            return Some(Update::TurnFailure(detail));
+        }
+    }
     // Normalize whitespace and bound both fields before queuing the update.
     let line = |text: &str| {
         text.chars()
@@ -6253,6 +6271,56 @@ mod tests {
             Some("Warning: Retrying request — Attempt 2")
         );
         assert_eq!(app.blocks.len(), before);
+    }
+
+    #[test]
+    fn turn_failure_notice_preserves_full_sanitized_detail_in_transcript() {
+        use super::app::Block;
+
+        let mut app = App::new(
+            "/tmp".into(),
+            "provider".into(),
+            "model".into(),
+            "a2a".into(),
+        );
+        let detail = format!(
+            "{}: authentication expired",
+            "provider response ".repeat(20)
+        );
+        let failure = wire::Notice::new(wire::NoticeSeverity::Error, "Turn failed")
+            .description(format!("\u{1b}{detail}\u{202e}"))
+            .meta(serde_json::Map::from_iter([(
+                "kit/turnFailure".into(),
+                json!(true),
+            )]));
+        let running = SessionUpdate::StateUpdate(StateUpdate::Running(RunningStateUpdate::new()));
+        let failed = SessionUpdate::StateUpdate(StateUpdate::Idle(
+            IdleStateUpdate::new()
+                .stop_reason(wire::StopReason::Error(wire::ErrorStopReason::new())),
+        ));
+        for update in [
+            running.clone(),
+            SessionUpdate::Notice(failure),
+            failed.clone(),
+            running,
+            failed,
+        ] {
+            for event in
+                translate_for_session(UpdateSessionNotification::new("active", update), "active")
+            {
+                app.apply(event);
+            }
+        }
+        assert!(app.live_notices().next().is_none());
+        let notes = app
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Notice(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(notes, [detail.as_str(), "turn failed"]);
     }
 
     #[test]

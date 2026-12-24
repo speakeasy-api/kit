@@ -491,7 +491,7 @@ mod tests {
         let Foreground::Idle(reason) = state.clone() else {
             panic!("accepted prompt must settle");
         };
-        assert!(completion(reason).is_err());
+        assert!(completion(reason, None).is_err());
         assert!(!state.advance(update("idle", Some("end_turn"))));
         assert!(!state.advance(update("running", None)));
     }
@@ -542,7 +542,17 @@ impl Foreground {
 
 /// Missing reasons are legal in v2; preserve normal completion in that case.
 /// Unknown reasons must settle the route, but must not be reported as success.
-pub(super) fn completion(reason: Option<v2::StopReason>) -> Result<v1::PromptResponse, Error> {
+pub(super) fn completion(
+    reason: Option<v2::StopReason>,
+    detail: Option<String>,
+) -> Result<v1::PromptResponse, Error> {
+    let failure = || {
+        let message = match detail {
+            Some(detail) => format!("nested agent turn failed: {detail}"),
+            None => "nested agent turn failed".to_owned(),
+        };
+        Error::into_internal_error(std::io::Error::other(message))
+    };
     let reason = match reason {
         None | Some(v2::StopReason::EndTurn) => v1::StopReason::EndTurn,
         Some(v2::StopReason::MaxTokens) => v1::StopReason::MaxTokens,
@@ -550,14 +560,10 @@ pub(super) fn completion(reason: Option<v2::StopReason>) -> Result<v1::PromptRes
         Some(v2::StopReason::Refusal) => v1::StopReason::Refusal,
         Some(v2::StopReason::Cancelled) => v1::StopReason::Cancelled,
         Some(v2::StopReason::Error(_)) => {
-            return Err(Error::into_internal_error(std::io::Error::other(
-                "nested agent turn failed",
-            )));
+            return Err(failure());
         }
         Some(v2::StopReason::Other(reason)) if reason.stop_reason == "_error" => {
-            return Err(Error::into_internal_error(std::io::Error::other(
-                "nested agent turn failed",
-            )));
+            return Err(failure());
         }
         Some(_) => {
             return Err(Error::into_internal_error(std::io::Error::other(

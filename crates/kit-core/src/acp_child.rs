@@ -745,13 +745,16 @@ fn prompt_boundary(capture: &Mutex<capture::Capture>) -> Result<capture::Boundar
 async fn wait_for_prompt_boundary(
     capture: &Mutex<capture::Capture>,
     mut updates: watch::Receiver<()>,
-) -> Result<Option<agent_client_protocol::v2::schema::StopReason>, ChildError> {
+) -> Result<PromptResponse, ChildError> {
     loop {
         // Mark the watch seen before reading capture: a notification after the
         // read must wake us, and one before it is reflected in capture.
         updates.borrow_and_update();
         match prompt_boundary(capture)? {
-            capture::Boundary::Settled(reason) => return Ok(reason),
+            capture::Boundary::Settled(reason, detail) => {
+                return protocol::completion(reason, detail)
+                    .map_err(|error| ChildError::Failed(error.to_string()));
+            }
             capture::Boundary::Waiting => {}
             capture::Boundary::UnverifiedIdle(observed) => {
                 let deadline = observed + UNVERIFIED_IDLE_SETTLE;
@@ -917,12 +920,16 @@ pub(crate) struct ChildOutput {
     pub updates_truncated: bool,
     update_bytes: usize,
     messages: messages::Messages,
+    turn_failure: Option<String>,
     terminal_start: usize,
 }
 
 impl ChildOutput {
     fn retained_bytes(&self) -> usize {
-        self.text.len() + self.update_bytes + self.messages.retained_bytes()
+        self.text.len()
+            + self.update_bytes
+            + self.messages.retained_bytes()
+            + self.turn_failure.as_ref().map_or(0, String::len)
     }
 
     fn finish_messages(&mut self) {
@@ -1031,6 +1038,21 @@ impl ChildOutput {
     }
 
     fn record(&mut self, update: SessionUpdate) {
+        // The parent may not support notices. Keep the failure with this turn
+        // even if its ordinary update budget is already exhausted.
+        if let SessionUpdate::Notice(notice) = &update
+            && notice.severity == agentkit_acp::NoticeSeverity::Error
+            && notice
+                .meta
+                .as_ref()
+                .and_then(|meta| meta.get("kit/turnFailure"))
+                == Some(&Value::Bool(true))
+            && let Some(detail) = &notice.description
+            && !detail.is_empty()
+        {
+            let end = detail.floor_char_boundary(MAX_CAPTURED_UPDATE_BYTES);
+            self.turn_failure = Some(detail[..end].to_owned());
+        }
         // Legacy chunks have no message IDs. A tool call separates progress
         // from the assistant's next response.
         if matches!(update, SessionUpdate::ToolCall(_)) {
@@ -2149,8 +2171,7 @@ async fn run(
                                     let _ = fatal.send(());
                                     return std::future::pending().await;
                                 }
-                                let reason = wait_for_prompt_boundary(&capture, boundary_updates).await?;
-                                protocol::completion(reason).map_err(request_error)
+                                wait_for_prompt_boundary(&capture, boundary_updates).await
                             };
                             tokio::pin!(request);
                             // Response-first matches the original biased race.
@@ -2441,6 +2462,39 @@ mod tests {
         assert_eq!(output.updates.len(), 1);
         assert_eq!(output.updates[0]["description"], "Delay details");
         assert!(output.text.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delegated_failure_keeps_the_matching_turn_notice_without_a_parent_stream() {
+        use agent_client_protocol::v2::schema::{ErrorStopReason, MessageId, StopReason};
+        use protocol::Foreground;
+
+        let mut capture = capture::Capture::new(true);
+        for id in ["ours", "another"] {
+            capture.state(Foreground::Running, false);
+            capture.echo(id);
+            capture.record_output(|output| {
+                output.record(update(json!({
+                    "sessionUpdate": "notice", "severity": "error", "title": "Turn failed",
+                    "description": format!("{id}: deadline exceeded"), "_meta": {"kit/turnFailure": true}
+                })));
+                output.record(update(json!({
+                    "sessionUpdate": "notice", "severity": "error", "title": "Unrelated",
+                    "description": "other notice"
+                })));
+            });
+            capture.state(
+                Foreground::Idle(Some(StopReason::Error(ErrorStopReason::new()))),
+                false,
+            );
+        }
+        capture.receipt(MessageId::new("ours"));
+        let (_, updates) = watch::channel(());
+        let error = wait_for_prompt_boundary(&Mutex::new(capture), updates)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("ours: deadline exceeded"), "{error}");
     }
 
     #[test]
