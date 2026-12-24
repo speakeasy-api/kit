@@ -77,7 +77,23 @@ pub fn open_checked_regular(path: &Path) -> io::Result<File> {
     )
 }
 
+/// Lookup errors reject a mutation. Only a failed open of an existing
+/// file may be eligible for buffered fallback.
+pub enum WritePreflight {
+    Fallback,
+    Existing(io::Result<Box<dyn BackendFile>>),
+}
+
 pub trait Backend: Send + Sync {
+    /// Validate the parent and leaf and open an existing file without
+    /// creating or truncating it. Only used with a clean namespace.
+    fn preflight_write(
+        &self,
+        _path: &Path,
+        _options: &DiskOpenOptions,
+    ) -> io::Result<WritePreflight> {
+        Ok(WritePreflight::Fallback)
+    }
     fn open(&self, path: &Path, options: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>>;
     fn metadata(&self, path: &Path, follow: bool) -> io::Result<fs::Metadata>;
     fn identity(&self, path: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
@@ -177,6 +193,22 @@ impl BackendFile for File {
 #[derive(Default)]
 pub struct DiskBackend;
 impl Backend for DiskBackend {
+    #[cfg(unix)]
+    fn preflight_write(
+        &self,
+        path: &Path,
+        options: &DiskOpenOptions,
+    ) -> io::Result<WritePreflight> {
+        if options.create || options.create_new || options.truncate || options.custom_flags != 0 {
+            return Ok(WritePreflight::Fallback);
+        }
+        // Pinning the immediate parent is speculative. A missing leaf may
+        // still be creatable through buffered replay if the pin fails.
+        let Ok(parent) = native::parent(path) else {
+            return Ok(WritePreflight::Fallback);
+        };
+        parent.preflight_write(options)
+    }
     fn open(&self, path: &Path, o: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
         Ok(Box::new(native::open(path, o)?))
     }
@@ -462,6 +494,43 @@ mod native {
         ))
     }
     impl Parent {
+        pub(super) fn preflight_write(
+            &self,
+            options: &DiskOpenOptions,
+        ) -> io::Result<WritePreflight> {
+            if self.dir.metadata()?.permissions().readonly() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "parent directory is read-only",
+                ));
+            }
+            let info = match self.stat(false) {
+                Ok(info) => info,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // A missing leaf has no post-open identity check. Resolve
+                    // it again through the ordinary creation path.
+                    return Ok(WritePreflight::Fallback);
+                }
+                Err(e) => return Err(e),
+            };
+            if info.st_mode & libc::S_IFMT == libc::S_IFLNK {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "symlink in managed path",
+                ));
+            }
+            super::super::validate_write_target(
+                info.st_mode & libc::S_IFMT == libc::S_IFREG,
+                info.st_nlink > 1,
+                info.st_mode & 0o222 == 0,
+            )?;
+            // Parent::open walks from root again and checks both identities
+            // before returning a writable descriptor.
+            let file = self.open(options);
+            Ok(WritePreflight::Existing(
+                file.map(|file| Box::new(file) as Box<dyn BackendFile>),
+            ))
+        }
         pub(super) fn open(&self, o: &DiskOpenOptions) -> io::Result<File> {
             if !(o.read || o.write || o.append)
                 || ((o.truncate || o.create || o.create_new) && !(o.write || o.append))
@@ -719,30 +788,34 @@ mod native {
         if path.file_name().is_none() {
             return file_identity(&parent(&path.join(".kit-identity-anchor"))?.dir);
         }
-        let p = parent(path)?;
-        // fstatat reads identity relative to the pinned parent, including a
-        // symlink itself when follow=false. It never opens for mutation.
-        let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
-        // SAFETY: live parent descriptor, terminated name, writable stat storage.
-        if unsafe {
-            libc::fstatat(
-                p.dir.as_raw_fd(),
-                p.name.as_ptr(),
-                info.as_mut_ptr(),
-                if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: successful fstatat initialized the structure.
-        let info = unsafe { info.assume_init() };
+        let info = parent(path)?.stat(follow)?;
         // dev_t is signed on macOS and u64 on Linux.
         #[allow(clippy::unnecessary_cast)]
         Ok(FileIdentity {
             volume: info.st_dev as u64,
             file: info.st_ino,
         })
+    }
+    impl Parent {
+        fn stat(&self, follow: bool) -> io::Result<libc::stat> {
+            // fstatat reads identity relative to the pinned parent, including a
+            // symlink itself when follow=false. It never opens for mutation.
+            let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
+            // SAFETY: live parent descriptor, terminated name, writable stat storage.
+            if unsafe {
+                libc::fstatat(
+                    self.dir.as_raw_fd(),
+                    self.name.as_ptr(),
+                    info.as_mut_ptr(),
+                    if follow { 0 } else { libc::AT_SYMLINK_NOFOLLOW },
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: successful fstatat initialized the structure.
+            Ok(unsafe { info.assume_init() })
+        }
     }
     pub(super) fn read_token(file: &File, token: &mut [u8]) -> io::Result<()> {
         file.read_exact_at(token, 0)
@@ -1382,6 +1455,29 @@ mod tests {
                 .rename(&file, &temp.0.join("alias/new"))
                 .is_err()
         );
+    }
+    #[test]
+    fn pinned_preflight_rejects_symlink_back_to_original_ancestor() {
+        let temp = Temp::new();
+        let ancestor = temp.0.join("ancestor");
+        let directory = ancestor.join("dir");
+        fs::create_dir_all(&directory).unwrap();
+        let path = directory.join("file");
+        fs::write(&path, b"unchanged").unwrap();
+        let parent = native::parent(&path).unwrap();
+        let moved = temp.0.join("moved");
+        fs::rename(&ancestor, &moved).unwrap();
+        symlink(&moved, &ancestor).unwrap();
+        let Ok(WritePreflight::Existing(Err(e))) = parent.preflight_write(&DiskOpenOptions {
+            write: true,
+            append: true,
+            ..Default::default()
+        }) else {
+            panic!("expected the fresh walk to reject the symlink");
+        };
+        let service = super::super::Fs::new(std::sync::Arc::new(DiskBackend));
+        assert!(!service.best_effort(1024, 4).bufferable(&e));
+        assert_eq!(fs::read(&path).unwrap(), b"unchanged");
     }
     #[test]
     fn lease_parent_replacement_fences_owner() {

@@ -18,6 +18,21 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+fn validate_write_target(regular: bool, linked: bool, readonly: bool) -> io::Result<()> {
+    if !regular {
+        return Err(error(io::ErrorKind::InvalidInput, "not a regular file"));
+    }
+    if linked {
+        return Err(error(
+            io::ErrorKind::Unsupported,
+            "hard-linked mutation unsupported",
+        ));
+    }
+    if readonly {
+        return Err(error(io::ErrorKind::PermissionDenied, "read-only file"));
+    }
+    Ok(())
+}
 fn error(kind: io::ErrorKind, msg: &str) -> io::Error {
     io::Error::new(kind, msg)
 }
@@ -1653,51 +1668,50 @@ impl Fs {
         options: DiskOpenOptions,
     ) -> io::Result<Option<Box<dyn BackendFile>>> {
         self.authority(path)?;
-        self.secure_path(s, path, false)?;
-        self.parent(s, path)?;
-        let existing = match self.lookup(s, path) {
-            Ok(m) => Some(m),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e),
+        let options = DiskOpenOptions {
+            write: true,
+            ..options
         };
-        if let Some(m) = existing {
-            if !m.is_file() {
-                return Err(error(io::ErrorKind::InvalidInput, "not a regular file"));
-            }
-            #[cfg(unix)]
-            if let Some(d) = m.disk_metadata() {
-                use std::os::unix::fs::MetadataExt;
-                if d.nlink() > 1 {
-                    return Err(error(
-                        io::ErrorKind::Unsupported,
-                        "hard-linked mutation unsupported",
-                    ));
-                }
-            }
-            if m.permissions().readonly() {
-                return Err(error(io::ErrorKind::PermissionDenied, "read-only file"));
-            }
-            match self.service.backend.open(
-                path,
-                &DiskOpenOptions {
-                    write: true,
-                    ..options
-                },
-            ) {
-                Ok(file) => return Ok(Some(file)),
-                Err(e) if self.bufferable(&e) => return Ok(None),
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        && s.entries
-                            .iter()
-                            .any(|e| e.path == path && e.object.is_some()) =>
-                {
-                    return Ok(None);
-                }
-                Err(e) => return Err(e),
+        // Only the transcript and journal append paths expect an existing
+        // file. Creation and overlay operations use ordinary lookup directly.
+        if options.append && s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
+        {
+            match self.service.backend.preflight_write(path, &options)? {
+                WritePreflight::Existing(Ok(file)) => return Ok(Some(file)),
+                WritePreflight::Existing(Err(e)) if !self.bufferable(&e) => return Err(e),
+                // An open error can precede the fresh post-open walk. Never
+                // authorize buffering from a potentially detached parent.
+                WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => {}
             }
         }
-        Ok(None)
+        self.secure_path(s, path, false)?;
+        self.parent(s, path)?;
+        let m = match self.lookup(s, path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        #[cfg(unix)]
+        let linked = {
+            use std::os::unix::fs::MetadataExt;
+            m.disk_metadata().is_some_and(|d| d.nlink() > 1)
+        };
+        #[cfg(not(unix))]
+        let linked = false;
+        validate_write_target(m.is_file(), linked, m.permissions().readonly())?;
+        match self.service.backend.open(path, &options) {
+            Ok(file) => Ok(Some(file)),
+            Err(e) if self.bufferable(&e) => Ok(None),
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && s.entries
+                        .iter()
+                        .any(|e| e.path == path && e.object.is_some()) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
     }
     /// Extend an unchanged private journal without replacing its directory entry.
     /// The caller owns the single-writer lease, frames crash-tolerant records,
