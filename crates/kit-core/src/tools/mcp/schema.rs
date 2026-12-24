@@ -250,18 +250,17 @@ impl Tool for ToolSchema {
             ));
         }
         let scope = DiscoveryScope::new(&self.artifact_root, &request);
-        let super::SearchCatalog {
-            records,
-            tools: available,
-            ..
-        } = self
+        let mut catalog = self
             .runtime
             .discovery_catalog(false, super::login::Reload::Discover)
             .await?;
+        if let Some(sound) = &self.runtime.inner.sound {
+            sound.include_cached(&mut catalog);
+        }
         let output = tokio::task::spawn_blocking(move || {
-            for (server, tools) in available {
+            for (server, tools) in catalog.tools {
                 for spec in tools.iter() {
-                    if scope.reference(&server, &records[&server].fingerprint, spec)
+                    if scope.reference(&server, &catalog.records[&server].fingerprint, spec)
                         == input.schema_ref
                     {
                         return walk(&scope, &spec.input_schema, &input);

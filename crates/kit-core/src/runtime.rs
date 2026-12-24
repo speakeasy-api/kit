@@ -2389,7 +2389,9 @@ impl Runtime {
             )))
             .register(Observed::new(AuthTool::new(mcp.clone())))
             .register(Observed::new(McpSubscriptionTool::new(mcp.clone())))
-            .register(Observed::new(McpTool::new(mcp.clone())));
+            .register(Observed::new(
+                McpTool::new(mcp.clone()).with_root(self.root.clone()),
+            ));
         let local = self.dynamic_skill_tool.clone().or_else(|| {
             skills
                 .tool_registry()
@@ -2417,7 +2419,7 @@ impl Runtime {
             }
         });
         children.register(observe_shared(Arc::new(
-            mcp_skills::InventorySkillTool::new(local, mcp),
+            mcp_skills::InventorySkillTool::new(local, mcp.clone()).with_sound(mcp.sound_enabled()),
         )));
         if let Some(hooks) = &self.hooks {
             children = crate::ahp::hooked_tools(children, hooks);

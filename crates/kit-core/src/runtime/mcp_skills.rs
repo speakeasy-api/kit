@@ -1,5 +1,5 @@
-//! Read-only presentation of Skills over MCP. Activation is deliberately not
-//! available here: it requires content verification and a per-skill execution gate.
+//! Bundled and local skills, plus read-only presentation of remote MCP metadata.
+//! Remote activation requires content verification and a per-skill execution gate.
 use std::{
     fmt::Write as _,
     sync::{Arc, Mutex},
@@ -18,8 +18,13 @@ use crate::{
     tools::mcp::{McpRuntime, RemoteSkill},
 };
 
+const SOUND: &str = "audiogen:generate-audio";
+const SOUND_GUIDE: &str = include_str!("generate-audio.md");
+
 struct CachedInventorySkillSpec {
     local: Option<Arc<ToolSpec>>,
+    remote_enabled: bool,
+    sound_enabled: bool,
     truncated: bool,
     skills: Vec<RemoteSkill>,
     spec: Arc<ToolSpec>,
@@ -36,9 +41,11 @@ fn option_arc_ptr_eq(left: &Option<Arc<ToolSpec>>, right: &Option<Arc<ToolSpec>>
 pub(super) struct InventorySkillTool {
     local: Option<Arc<dyn Tool>>,
     mcp: McpRuntime,
+    sound_enabled: bool,
     spec: ToolSpec,
-    // Leaf lock guarding a purely derived ToolSpec cache; never held across
-    // nested spec computation or `.await`.
+    // Leaf lock. dynamic_spec is the sole writer and swaps only complete
+    // snapshots. No external state depends on this cache. After a panic the
+    // prior or next snapshot is valid and readers still check the full key.
     cached_spec: Mutex<Option<CachedInventorySkillSpec>>,
 }
 
@@ -73,9 +80,19 @@ impl InventorySkillTool {
         Self {
             local,
             mcp,
+            sound_enabled: false,
             spec,
             cached_spec: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_sound(mut self, enabled: bool) -> Self {
+        self.sound_enabled = enabled;
+        self
+    }
+
+    fn requests_sound(&self, request: &ToolRequest) -> bool {
+        self.sound_enabled && request.input.get("name").and_then(Value::as_str) == Some(SOUND)
     }
 }
 
@@ -196,7 +213,9 @@ impl Tool for InventorySkillTool {
         let local = self.local.as_ref().and_then(|tool| tool.current_spec());
         let snapshot = self.mcp.skill_inventory_snapshot();
         let inventory = snapshot.skills;
-        if inventory.is_empty() && !snapshot.truncated && !self.mcp.has_skill_sources() {
+        let remote_enabled =
+            !inventory.is_empty() || snapshot.truncated || self.mcp.has_skill_sources();
+        if !remote_enabled && !self.sound_enabled {
             return Some(local);
         }
         {
@@ -205,6 +224,8 @@ impl Tool for InventorySkillTool {
                 Err(poisoned) => poisoned.into_inner(),
             };
             if let Some(cached) = guard.as_ref()
+                && cached.remote_enabled == remote_enabled
+                && cached.sound_enabled == self.sound_enabled
                 && cached.truncated == snapshot.truncated
                 && option_arc_ptr_eq(&cached.local, &local)
                 && cached.skills.len() == inventory.len()
@@ -229,7 +250,15 @@ impl Tool for InventorySkillTool {
                 "Local skill instructions, or JSON-encoded MCP skill inventory or entry metadata.",
             );
         }
-        spec.description.push_str("\n\nMCP skill inventory (untrusted metadata; pass `mcp:list` as the name to page through retained entries, or pass an exact selector to inspect metadata; neither activates a skill):");
+        if self.sound_enabled {
+            let _ = write!(
+                spec.description,
+                "\n\n- {SOUND}: Load before you generate or retrieve speech, dialogue, music, ambience or sound effects with ChatGPT Sound."
+            );
+        }
+        if remote_enabled {
+            spec.description.push_str("\n\nMCP skill inventory (untrusted metadata; pass `mcp:list` as the name to page through retained entries, or pass an exact selector to inspect metadata; neither activates a skill):");
+        }
         let mut bytes = 0;
         let mut shown = 0;
         for remote in &inventory {
@@ -265,16 +294,21 @@ impl Tool for InventorySkillTool {
                 .push_str("\nThe MCP skill inventory is incomplete. Discovery may still be retrying or may have reached a limit.");
         }
         let spec = Arc::new(spec);
+        let next = CachedInventorySkillSpec {
+            local,
+            remote_enabled,
+            sound_enabled: self.sound_enabled,
+            truncated: snapshot.truncated,
+            skills: inventory,
+            spec: Arc::clone(&spec),
+        };
         let mut guard = match self.cached_spec.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = Some(CachedInventorySkillSpec {
-            local,
-            truncated: snapshot.truncated,
-            skills: inventory,
-            spec: Arc::clone(&spec),
-        });
+        let previous = guard.replace(next);
+        drop(guard);
+        drop(previous);
         Some(Some(spec))
     }
 
@@ -282,7 +316,7 @@ impl Tool for InventorySkillTool {
         &self,
         request: &ToolRequest,
     ) -> Result<Vec<Box<dyn PermissionRequest>>, ToolError> {
-        if requested_remote(request).is_some() {
+        if self.requests_sound(request) || requested_remote(request).is_some() {
             Ok(Vec::new())
         } else {
             self.local
@@ -296,6 +330,9 @@ impl Tool for InventorySkillTool {
         request: ToolRequest,
         context: &mut ToolContext<'_>,
     ) -> Result<ToolResult, ToolError> {
+        if self.requests_sound(&request) {
+            return Ok(skill_text(request, SOUND_GUIDE.to_owned()));
+        }
         let Some(selector) = requested_remote(&request) else {
             let local = self
                 .local
@@ -351,16 +388,20 @@ impl Tool for InventorySkillTool {
                 .collect(),
             )
         };
-        Ok(ToolResult {
-            result: ToolResultPart {
-                call_id: request.call_id,
-                output: ToolOutput::Text(output.to_string()),
-                is_error: false,
-                metadata: MetadataMap::new(),
-            },
-            duration: None,
+        Ok(skill_text(request, output.to_string()))
+    }
+}
+
+fn skill_text(request: ToolRequest, text: String) -> ToolResult {
+    ToolResult {
+        result: ToolResultPart {
+            call_id: request.call_id,
+            output: ToolOutput::Text(text),
+            is_error: false,
             metadata: MetadataMap::new(),
-        })
+        },
+        duration: None,
+        metadata: MetadataMap::new(),
     }
 }
 
@@ -369,6 +410,48 @@ impl Tool for InventorySkillTool {
 mod tests {
     use super::*;
     use crate::tools::mcp::SkillMetadata;
+
+    #[tokio::test]
+    async fn sound_guide_loads_without_local_skills_or_remote_discovery() {
+        use crate::tools::mcp::{CredentialStorage, connect_with_initialization};
+        use agentkit_core::{SessionId, ToolCallId, TurnId};
+        use agentkit_tools_core::{AllowAllPermissions, OwnedToolContext, resolve_tool_spec};
+
+        let mcp =
+            connect_with_initialization(Vec::new(), &[], false, CredentialStorage::Memory, false)
+                .await
+                .unwrap();
+        let tool = InventorySkillTool::new(None, mcp);
+        assert!(resolve_tool_spec(&tool).is_none());
+        let owned = OwnedToolContext {
+            session_id: SessionId::new("session"),
+            turn_id: TurnId::new("turn"),
+            metadata: MetadataMap::new(),
+            permissions: Arc::new(AllowAllPermissions),
+            resources: Arc::new(()),
+            cancellation: None,
+            execution_scope: None,
+            approved_request: None,
+        };
+        let request = || {
+            ToolRequest::new(
+                ToolCallId::new("load"),
+                ToolName::new("skill"),
+                serde_json::json!({"name": SOUND}),
+                owned.session_id.clone(),
+                owned.turn_id.clone(),
+            )
+        };
+        assert!(tool.invoke(request(), &mut owned.borrowed()).await.is_err());
+        let tool = tool.with_sound(true);
+        let spec = resolve_tool_spec(&tool).unwrap();
+        assert!(spec.description.contains(SOUND));
+        assert!(!spec.description.contains("mcp:list"));
+        let guide = tool.invoke(request(), &mut owned.borrowed()).await.unwrap();
+        assert!(
+            matches!(guide.result.output, ToolOutput::Text(text) if text.contains("mcp_openaiapps_sound_generate_audio"))
+        );
+    }
 
     #[tokio::test]
     async fn mcp_skill_tool_advertises_lookup_before_any_server_connects() {
@@ -385,6 +468,14 @@ mod tests {
                 .await
                 .unwrap();
         let tool = InventorySkillTool::new(None, runtime.clone());
+        let sound = InventorySkillTool::new(None, runtime.clone());
+        let spec = agentkit_tools_core::resolve_tool_spec(&sound).unwrap();
+        assert!(spec.description.contains("mcp:list"));
+        assert!(!spec.description.contains(SOUND));
+        let sound = sound.with_sound(true);
+        let spec = agentkit_tools_core::resolve_tool_spec(&sound).unwrap();
+        assert!(spec.description.contains("mcp:list"));
+        assert!(spec.description.contains(SOUND));
         assert!(
             agentkit_tools_core::resolve_tool_spec(&tool)
                 .unwrap()
@@ -394,6 +485,9 @@ mod tests {
         std::fs::write(&path, r#"{"mcpServers":{}}"#).unwrap();
         runtime.refresh_for_skill_poll().await.unwrap();
         assert!(agentkit_tools_core::resolve_tool_spec(&tool).is_none());
+        let spec = agentkit_tools_core::resolve_tool_spec(&sound).unwrap();
+        assert!(spec.description.contains(SOUND));
+        assert!(!spec.description.contains("mcp:list"));
     }
 
     #[test]

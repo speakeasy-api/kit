@@ -1,0 +1,242 @@
+use super::*;
+use axum::{Json, Router, http, response::IntoResponse, routing::post};
+use serde_json::json;
+
+async fn hosted_apps(
+    headers: header::HeaderMap,
+    Json(request): Json<Value>,
+) -> axum::response::Response {
+    assert_eq!(headers[header::AUTHORIZATION], "Bearer test-token");
+    assert_eq!(headers["chatgpt-account-id"], "test-account");
+    assert_eq!(headers["originator"], "kit");
+    let reply = |value: Value| Json(json!({"jsonrpc":"2.0","id":request["id"],"result":value}));
+    if request["method"] == "initialize" {
+        assert_eq!(request["params"]["clientInfo"]["name"], "kit");
+        return (
+            [(SESSION_ID, "test-session")],
+            reply(json!({"protocolVersion":VERSION})),
+        )
+            .into_response();
+    }
+    assert_eq!(headers[SESSION_ID], "test-session");
+    assert_eq!(headers["mcp-protocol-version"], VERSION);
+    match request["method"].as_str().unwrap() {
+        "notifications/initialized" => {
+            assert!(request.get("id").is_none());
+            StatusCode::NO_CONTENT.into_response()
+        }
+        "tools/list" => {
+            let result = if request["params"].get("cursor").is_none() {
+                json!({"tools":[{"name":"sound.generate_audio"},{"name":"sound.unapproved"}],"nextCursor":"more"})
+            } else {
+                assert_eq!(request["params"]["cursor"], "more");
+                json!({"tools":[{"name":"other.read"},{"name":"sound.list_voices"}]})
+            };
+            reply(result).into_response()
+        }
+        "tools/call" => match request["params"]["arguments"]["seconds"].as_u64().unwrap() {
+            5 => reply(json!({"content":[{"type":"text","text":"done"}]})).into_response(),
+            6 => (
+                StatusCode::TEMPORARY_REDIRECT,
+                [(header::LOCATION, "/redirected")],
+            )
+                .into_response(),
+            _ => StatusCode::UNAUTHORIZED.into_response(),
+        },
+        _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+fn save(storage: &CredentialStorage, token: &str, account: &str, generation: &str) {
+    let record = auth::test_support::token_record(token, account, generation);
+    storage
+        .entry("openai-subscription", "subscription")
+        .save(&serde_json::to_vec(&record).unwrap())
+        .unwrap();
+}
+
+async fn fixture() -> (tempfile::TempDir, Login) {
+    let temp = tempfile::tempdir().unwrap();
+    let storage = CredentialStorage::Filesystem(temp.path().to_owned());
+    save(&storage, "test-token", "test-account", "test-generation");
+    (temp, Login::bind(&storage).await.unwrap())
+}
+
+async fn mock_server() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let router = Router::new()
+        .route("/mcp", post(hosted_apps))
+        .route("/redirected", post(|| async { StatusCode::BAD_REQUEST }));
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (endpoint, server)
+}
+
+#[tokio::test]
+async fn discovers_only_allowed_tools_and_keeps_calls_on_the_original_endpoint() {
+    let (_temp, login) = fixture().await;
+    let (endpoint, server) = mock_server().await;
+    let session = Session::open(&login, &endpoint).await.unwrap();
+    let tools = session.discover().await.unwrap();
+    assert_eq!(
+        tools,
+        vec![
+            json!({"name":"sound.generate_audio"}),
+            json!({"name":"sound.list_voices"})
+        ]
+    );
+    for (seconds, expected) in [(5, None), (6, Some("307")), (7, Some("401"))] {
+        let session = Session::open(&login, &endpoint).await.unwrap();
+        let result = session
+            .call("sound.generate_audio", json!({"seconds":seconds}))
+            .await;
+        match expected {
+            Some(code) => assert!(result.unwrap_err().to_string().contains(code)),
+            None => assert_eq!(result.unwrap()["content"][0]["text"], "done"),
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn refuses_account_switch_between_handshake_and_submission() {
+    let (_temp, login) = fixture().await;
+    let (endpoint, server) = mock_server().await;
+    let session = Session::open(&login, &endpoint).await.unwrap();
+    save(
+        &login.storage,
+        "other-token",
+        "other-account",
+        "test-generation",
+    );
+    let error = session
+        .call("sound.generate_audio", json!({"seconds":5}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("login changed"));
+    assert!(!error.to_string().contains("outcome unknown"));
+    assert_eq!(login.account(), "test-account");
+    server.abort();
+}
+
+#[tokio::test]
+async fn refuses_same_account_relogin_before_poll() {
+    let (_temp, login) = fixture().await;
+    let (endpoint, server) = mock_server().await;
+    let session = Session::open(&login, &endpoint).await.unwrap();
+    let poll_login = login.clone();
+    save(
+        &login.storage,
+        "new-token",
+        "test-account",
+        "new-generation",
+    );
+    let error = session
+        .call("sound.get_audio_result", json!({"task_id":"test-id"}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("login changed"));
+    // Polls also open fresh MCP sessions with the original login.
+    let error = Session::open(&poll_login, &endpoint).await.err().unwrap();
+    assert!(error.to_string().contains("login changed"));
+    server.abort();
+}
+
+#[tokio::test]
+async fn rejects_a_different_login_during_unauthorized_refresh() {
+    let (_temp, login) = fixture().await;
+    let rejected = login.token(None).await.unwrap();
+    save(
+        &login.storage,
+        "other-token",
+        "other-account",
+        "new-generation",
+    );
+    let error = login.token(Some(rejected)).await.err().unwrap();
+    assert!(error.to_string().contains("login changed"));
+}
+
+#[tokio::test]
+async fn accepts_rotated_token_within_the_same_login() {
+    let (_temp, login) = fixture().await;
+    save(&login.storage, "rotated", "test-account", "test-generation");
+    assert_eq!(login.token(None).await.unwrap().access_token(), "rotated");
+}
+
+#[tokio::test]
+async fn rejects_non_sound_tools_before_dispatch() {
+    let (_temp, login) = fixture().await;
+    let result = call(&login, "sound.unapproved", json!({})).await;
+    assert!(matches!(result, Err(ToolError::InvalidInput(_))));
+}
+
+#[tokio::test]
+async fn handles_split_sse_and_stops_at_the_matching_response() {
+    let chunks = [
+        ": ping\r\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\r\n\r\n",
+        "data: {\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{}}\n\nda",
+        "ta: {\"jsonrpc\":\"2.0\",\"id\":2,\r\nda",
+        "ta: \"result\":{\"ok\":true}}\r\n\r\n",
+        "data: invalid\n\n",
+    ];
+    let body = reqwest::Body::wrap_stream(futures_util::stream::iter(
+        chunks.map(Ok::<_, std::io::Error>),
+    ));
+    let response = http::Response::builder()
+        .header(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")
+        .body(body)
+        .unwrap();
+    let mut remaining = 1024;
+    assert_eq!(
+        read_result(response.into(), 2, &mut remaining)
+            .await
+            .unwrap(),
+        json!({"ok":true})
+    );
+}
+
+#[tokio::test]
+async fn limits_bytes_across_pages_and_hides_server_errors() {
+    let response = || {
+        Response::from(
+            http::Response::builder()
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)
+                .unwrap(),
+        )
+    };
+    let mut remaining = 60;
+    read_result(response(), 2, &mut remaining).await.unwrap();
+    assert!(
+        read_result(response(), 2, &mut remaining)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("too large")
+    );
+    let err = parse_result(
+        br#"{"jsonrpc":"2.0","id":2,"error":{"message":"secret-url"}}"#,
+        2,
+    )
+    .unwrap_err();
+    assert!(!err.to_string().contains("secret-url"));
+}
+
+#[tokio::test]
+#[ignore = "uses the ChatGPT login from KIT_SOUND_CREDENTIAL_DIR or the OS keychain; discovery only"]
+async fn live_sound_catalog() {
+    let storage = std::env::var_os("KIT_SOUND_CREDENTIAL_DIR")
+        .map_or(CredentialStorage::Keychain, |path| {
+            CredentialStorage::Filesystem(path.into())
+        });
+    let login = Login::bind(&storage).await.unwrap();
+    let tools = discover(&login).await.unwrap();
+    for name in NAMES {
+        assert!(
+            tools
+                .iter()
+                .any(|t| t["name"] == *name && t["inputSchema"].is_object()),
+            "missing {name}"
+        );
+    }
+}
