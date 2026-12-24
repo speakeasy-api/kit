@@ -738,6 +738,9 @@ struct Writer {
 struct SessionLock {
     path: PathBuf,
     lease: Lease,
+    // A guarded handle is tied to this exact lease. Writer::recover replaces
+    // the whole lock, so a reconstructed session never reuses the old handle.
+    sidecars: Option<Fs>,
 }
 
 /// Removes an incompletely bootstrapped new transcript unless opening commits.
@@ -2073,13 +2076,14 @@ impl SessionObserver {
     pub(crate) fn save_generated_title(&self, title: &str) -> Result<(), String> {
         let title = normalize_generated_title(title)?;
         let (filesystem, path, session_incarnation) = {
-            let writer = self.metadata_writer()?;
+            let mut writer = self.metadata_writer()?;
+            let filesystem = writer.lock.sidecar_filesystem()?;
             let directory = writer
                 .path
                 .parent()
                 .ok_or("session transcript has no parent")?;
             (
-                writer.lock.filesystem()?,
+                filesystem,
                 generated_title_path(directory, &writer.session_id),
                 writer
                     .session_incarnation
@@ -2855,7 +2859,11 @@ impl SessionLock {
                     format!("could not acquire session lock {}: {error}", path.display())
                 }
             })?;
-        Ok(Self { path, lease })
+        Ok(Self {
+            path,
+            lease,
+            sidecars: None,
+        })
     }
 
     fn strict_filesystem(&self) -> Result<Fs, String> {
@@ -2868,6 +2876,18 @@ impl SessionLock {
         fs::best_effort_global()
             .guarded(&self.lease)
             .map_err(|error| format!("session lock was lost: {error}"))
+    }
+
+    // Cursor and generated-title writes run outside the writer mutex. Reuse
+    // the guarded handle, not a validation result: append and replacement
+    // both check the lease again before mutating the sidecar.
+    fn sidecar_filesystem(&mut self) -> Result<Fs, String> {
+        if let Some(filesystem) = &self.sidecars {
+            return Ok(filesystem.clone());
+        }
+        let filesystem = self.filesystem()?;
+        self.sidecars = Some(filesystem.clone());
+        Ok(filesystem)
     }
 
     fn check(&self) -> Result<(), LockError> {
