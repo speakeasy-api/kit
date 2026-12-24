@@ -164,6 +164,10 @@ impl BackendFile for File {
         native::sync_data(self)
     }
     fn sync_all(&self) -> io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.metadata()?.is_file() {
+            native::preflush(self)?;
+        }
         File::sync_all(self)
     }
     fn set_permissions(&self, p: Permissions) -> io::Result<()> {
@@ -660,6 +664,26 @@ mod native {
         }
         file.set_permissions(permissions)
     }
+    // Staging dirty pages separately can shorten the full flush on APFS.
+    // Per fcntl(2), F_BARRIERFSYNC only orders writes. The caller must still
+    // issue F_FULLFSYNC to persist them, even when this succeeds.
+    #[cfg(target_os = "macos")]
+    pub(super) fn preflush(file: &File) -> io::Result<()> {
+        loop {
+            // SAFETY: file owns the live descriptor; this command takes no argument.
+            if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // Match XNU's unsupported-command fallback, never a writeback error.
+                Some(libc::ENOTTY | libc::ENOTSUP | libc::EINVAL) => return Ok(()),
+                _ => return Err(error),
+            }
+        }
+    }
+
     pub(super) fn sync_data(file: &File) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         {
