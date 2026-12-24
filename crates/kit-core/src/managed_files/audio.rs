@@ -5,6 +5,7 @@ use std::{
     io::{Read, Seek, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
 };
 use tempfile::NamedTempFile;
 
@@ -182,6 +183,23 @@ impl FileStore {
             return Err("managed audio payload is truncated or corrupt".into());
         }
         private_directory(&exports)?;
+        // A playback path can disappear or change inodes during repair. Use a
+        // stable sibling of the snapshot, shared by all processes, and inspect
+        // the export only after the previous repair has finished publishing.
+        let lock = directory.join(format!("{}.repair.lock", reference.id));
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let _lease = loop {
+            match fs::global().acquire_lease(&lock, &export, fs::LeaseMode::ExistingOrNew) {
+                Ok(lease) => break lease,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::WouldBlock
+                        && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(display(error)),
+            }
+        };
         let modified = match std::fs::symlink_metadata(&export) {
             Ok(meta) if meta.is_file() => {
                 if meta.len() == size {

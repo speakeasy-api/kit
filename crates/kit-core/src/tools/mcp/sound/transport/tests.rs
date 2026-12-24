@@ -165,6 +165,77 @@ async fn refuses_same_account_relogin_before_poll() {
 }
 
 #[tokio::test]
+async fn refreshes_only_once_per_lookup_without_replaying_the_submission() {
+    let (_temp, login) = fixture().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let storage = login.storage.clone();
+    let router = Router::new().route(
+        "/mcp",
+        post(
+            move |headers: header::HeaderMap, Json(request): Json<Value>| async move {
+                if request["method"] != "tools/call" {
+                    return hosted_apps(headers, Json(request)).await;
+                }
+                assert_eq!(headers[SESSION_ID], "test-session");
+                let name = request["params"]["name"].as_str().unwrap();
+                let token = headers[header::AUTHORIZATION].to_str().unwrap();
+                tx.send((name.to_owned(), token.to_owned())).unwrap();
+                let reply = |status: &str| {
+                    Json(json!({"jsonrpc":"2.0","id":request["id"],"result":{"status":status}}))
+                        .into_response()
+                };
+                if name == "sound.generate_audio" {
+                    return reply("pending");
+                }
+                if token == "Bearer rotated" && request["params"]["arguments"]["task_id"] == "job" {
+                    return reply("completed");
+                }
+                // Simulate a concurrent refresh before returning the 401. Each
+                // rejected token already has a replacement in this login's store.
+                let next = match token {
+                    "Bearer test-token" => "rotated",
+                    "Bearer rotated" => "again",
+                    "Bearer again" => "final",
+                    _ => return StatusCode::BAD_REQUEST.into_response(),
+                };
+                save(&storage, next, "test-account", "test-generation");
+                StatusCode::UNAUTHORIZED.into_response()
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut op = Operation {
+        endpoint: &endpoint,
+        ..Operation::new(&login)
+    };
+    op.call("sound.generate_audio", json!({"seconds":5}))
+        .await
+        .unwrap();
+    let lookup = "sound.get_audio_result";
+    let result = op.call(lookup, json!({"task_id":"job"})).await.unwrap();
+    assert_eq!(result["status"], "completed");
+    let error = op
+        .call(lookup, json!({"task_id":"rejected"}))
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("401"));
+    for (name, token) in [
+        ("sound.generate_audio", "Bearer test-token"),
+        (lookup, "Bearer test-token"),
+        (lookup, "Bearer rotated"),
+        (lookup, "Bearer rotated"),
+        (lookup, "Bearer again"),
+    ] {
+        let call = rx.try_recv().unwrap();
+        assert_eq!((call.0.as_str(), call.1.as_str()), (name, token));
+    }
+    assert!(rx.try_recv().is_err());
+    server.abort();
+}
+
+#[tokio::test]
 async fn rejects_a_different_login_during_unauthorized_refresh() {
     let (_temp, login) = fixture().await;
     let rejected = login.token(None).await.unwrap();

@@ -5457,7 +5457,7 @@ fn render_search_scoped(
         }
         // Only relevant searches include a failed built-in Sound discovery.
         // Its service name need not occur in a query such as "speech".
-        if name == sound::SERVER && record.fingerprint == sound::SERVER.as_bytes() {
+        if name.starts_with(sound::SERVER) && record.fingerprint == sound::SERVER.as_bytes() {
             strong_servers.push((name.as_str(), 0));
             continue;
         }

@@ -293,6 +293,17 @@ fn queued_receipts_are_checked_once_and_rejections_hide_diagnostics() {
         assert!(!error.contains("resubmit"));
     }
     assert!(check_response("sound.generate_audio", &raw).is_ok());
+    for (status, expected) in [
+        ("moderation_blocked", "blocked"),
+        ("expired", "failed"),
+        ("unconfirmed", "unconfirmed"),
+    ] {
+        let raw = json!({"isError":true,"structuredContent":{"task_id":"job","status":status}});
+        check_response(GET, &raw).unwrap();
+        assert_eq!(Reply::parse(&raw).status, expected);
+    }
+    let pending = json!({"isError":true,"structuredContent":{"status":"pending"}});
+    assert!(check_response(GET, &pending).is_err());
 }
 
 #[test]

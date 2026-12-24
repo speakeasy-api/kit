@@ -18,7 +18,7 @@ use std::{
 
 // Configured servers always route through mcp_*. Keep built-ins distinct
 // even across a config reload between discovery and invocation.
-pub(super) const SERVER: &str = "openaiapps";
+pub(super) const SERVER: &str = "kit-sound";
 const NAMES: &[&str] = &[
     "sound.generate_audio",
     "sound.extend_audio",
@@ -146,21 +146,21 @@ impl Catalog {
         catalog: &mut SearchCatalog,
     ) {
         let status = query.normalized == "mcp";
-        if (!status && !relevant(query)) || catalog.records.contains_key(SERVER) {
+        if !status && !relevant(query) {
             return;
         }
         let snapshot = match self.current(storage).await {
             Ok(Some(snapshot)) => snapshot,
             Ok(None) => return,
-            Err(error) => return insert(catalog, ServerStatus::Error(error.to_string())),
+            Err(error) => return insert(catalog, ServerStatus::Error(error.to_string()), None),
         };
         if status && !snapshot.tools.initialized() {
-            insert(catalog, ServerStatus::Uninitialized);
+            insert(catalog, ServerStatus::Uninitialized, None);
             return;
         }
         match snapshot.tools().await {
             Ok(tools) => publish(catalog, tools),
-            Err(error) => insert(catalog, ServerStatus::Error(error.to_string())),
+            Err(error) => insert(catalog, ServerStatus::Error(error.to_string()), None),
         }
     }
 
@@ -169,7 +169,7 @@ impl Catalog {
         storage: &CredentialStorage,
         catalog: &mut SearchCatalog,
     ) {
-        if catalog.records.contains_key(SERVER) || self.0.lock().await.is_none() {
+        if self.0.lock().await.is_none() {
             return;
         }
         if let Ok(Some(snapshot)) = self.current(storage).await
@@ -226,13 +226,23 @@ impl Catalog {
 }
 
 fn publish(catalog: &mut SearchCatalog, tools: &Specs) {
-    insert(catalog, ServerStatus::Connected);
-    catalog.tools.insert(SERVER.into(), Arc::clone(tools));
+    insert(catalog, ServerStatus::Connected, Some(tools));
 }
 
-fn insert(catalog: &mut SearchCatalog, status: ServerStatus) {
+fn insert(catalog: &mut SearchCatalog, status: ServerStatus, tools: Option<&Specs>) {
+    // Only the search group needs a unique label. Tool names and routing
+    // remain stable even if a configured server owns the preferred label.
+    let mut name = SERVER.to_owned();
+    let mut suffix = 2;
+    while catalog.records.contains_key(&name) {
+        name = format!("{SERVER}-{suffix}");
+        suffix += 1;
+    }
+    if let Some(tools) = tools {
+        catalog.tools.insert(name.clone(), Arc::clone(tools));
+    }
     catalog.records.insert(
-        SERVER.into(),
+        name,
         ServerRecord {
             description: "ChatGPT Sound: audio, speech, voices, effects and music".into(),
             url: None,
@@ -374,7 +384,12 @@ mod tests {
 
     #[tokio::test]
     async fn configured_names_remain_available_to_their_owners() {
-        for server in [SERVER, "openaiapps_staging", "openaiapps_sound"] {
+        for server in [
+            SERVER,
+            "openaiapps",
+            "openaiapps_staging",
+            "openaiapps_sound",
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let config = dir.path().join("mcp.json");
             std::fs::write(
@@ -382,16 +397,27 @@ mod tests {
                 json!({"mcpServers":{(server):{"command":"unused"}}}).to_string(),
             )
             .unwrap();
+            let storage = CredentialStorage::Filesystem(dir.path().into());
+            sign_in(&storage, "account", "generation");
             let runtime = super::super::connect_with_initialization(
                 Some(config.as_path()),
                 &[],
                 false,
-                CredentialStorage::Memory,
+                storage,
                 false,
             )
             .await
             .unwrap();
             assert!(runtime.inner.servers.read().await.contains_key(server));
+            let status = runtime.search("mcp").await.unwrap();
+            assert_eq!(status["total_servers"], 2);
+            let servers = status["servers"].as_array().unwrap();
+            assert!(servers.iter().any(|s| s["name"] == server));
+            assert!(
+                servers
+                    .iter()
+                    .any(|s| s["name"] != server && s["status"] == "available")
+            );
         }
     }
 

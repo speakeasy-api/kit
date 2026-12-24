@@ -78,6 +78,40 @@ fn wav_round_trips_privately_and_never_delivers_image_or_audio_parts() {
 }
 
 #[test]
+fn concurrent_recovery_restores_one_export_and_preserves_each_edit_once() {
+    let f = Fixture::new();
+    let bytes = pcm16();
+    let file = f.store.import_wav("session", &bytes).unwrap();
+    let export = Path::new(file.path.as_ref().unwrap());
+    let recover = || {
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let store = FileStore {
+                        base: f.store.base.clone(),
+                    };
+                    start.wait();
+                    store.verify_wav("session", &file).unwrap();
+                });
+            }
+        });
+        assert_eq!(disk::read(export).unwrap(), bytes);
+    };
+    disk::remove_file(export).unwrap();
+    recover();
+    disk::write(export, b"user edit").unwrap();
+    recover();
+    let backups: Vec<_> = disk::read_dir(export.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path != export)
+        .map(|path| disk::read(path).unwrap())
+        .collect();
+    assert_eq!(backups, [b"user edit".to_vec()]);
+}
+
+#[test]
 fn rejects_conflicting_descriptors_and_forged_paths() {
     let f = Fixture::new();
     let encoded = json!(f.store.import_wav("session", &pcm16()).unwrap());

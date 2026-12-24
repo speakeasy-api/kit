@@ -75,6 +75,7 @@ fn check_response(name: &str, result: &Value) -> Result<(), ToolError> {
         LIST => Err(failure(
             "Sound rejected the history query. Check the pagination arguments and account access.",
         )),
+        GET if Reply::parse(result).terminal_status => Ok(()),
         GET => Err(failure(
             "Sound rejected the task lookup. Check the clip in this account's history.",
         )),
@@ -260,6 +261,7 @@ async fn settle(
 struct Reply {
     task: Option<String>,
     status: &'static str,
+    terminal_status: bool,
     wait: Duration,
     metadata: Value,
     quiet: bool,
@@ -298,10 +300,13 @@ impl Reply {
             .trim()
             .to_ascii_lowercase();
         let error = result["isError"] == true;
-        let status = match status.as_str() {
-            "moderation_blocked" | "blocked" => "blocked",
-            "failed" | "error" | "cancelled" | "canceled" | "expired" => "failed",
-            "unconfirmed" => "unconfirmed",
+        let terminal = match status.as_str() {
+            "moderation_blocked" | "blocked" => Some("blocked"),
+            "failed" | "error" | "cancelled" | "canceled" | "expired" => Some("failed"),
+            "unconfirmed" => Some("unconfirmed"),
+            _ => None,
+        };
+        let status = terminal.unwrap_or_else(|| match status.as_str() {
             _ if error => "failed",
             "pending" => "pending",
             "" if metadata.get("status").is_none()
@@ -311,7 +316,7 @@ impl Reply {
             }
             "completed" => "completed",
             _ => "unknown",
-        };
+        });
         let delay = metadata["retry_after_seconds"]
             .as_u64()
             .or_else(|| metadata["poll_after_seconds"].as_u64())
@@ -328,6 +333,7 @@ impl Reply {
         Self {
             task,
             status,
+            terminal_status: terminal.is_some(),
             wait: Duration::from_secs(delay.max(1)),
             metadata,
             quiet: lines().any(|s| s.contains("long quiet ending")),

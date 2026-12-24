@@ -111,6 +111,7 @@ mod response;
 enum RequestError {
     Permanent(ToolError),
     Authentication(ToolError),
+    Rejected(Box<auth::TokenRecord>),
     Transient(&'static str),
     Status(StatusCode),
 }
@@ -126,6 +127,7 @@ impl From<RequestError> for ToolError {
         match error {
             RequestError::Permanent(error) | RequestError::Authentication(error) => error,
             RequestError::Transient(message) => failure(message),
+            RequestError::Rejected(_) => failure("Sound returned HTTP 401"),
             RequestError::Status(code) => failure(format!("Sound returned HTTP {}", code.as_u16())),
         }
     }
@@ -272,6 +274,9 @@ impl<'a> Session<'a> {
             response = post(&refreshed)
                 .await
                 .map_err(|_| RequestError::Transient("Sound transport failed"))?;
+        } else if response.status() == StatusCode::UNAUTHORIZED && request["method"] == "tools/call"
+        {
+            return Err(RequestError::Rejected(Box::new(token)));
         }
         if !response.status().is_success() {
             return Err(RequestError::Status(response.status()));
@@ -380,9 +385,17 @@ impl<'a> Operation<'a> {
         // A 404 on a stateful connection signals an expired MCP session.
         let mut delays = [1, 2, 4].into_iter();
         let mut reopened = false;
+        let mut refreshed = false;
         loop {
             let error = match self.send(name, args.clone()).await {
                 Ok(value) => return Ok(value),
+                // A long-running session may outlive its token. Refresh once
+                // per lookup, even across transient or expired-session retries.
+                Err(RequestError::Rejected(token)) if !refreshed => {
+                    self.login.token(Some(*token)).await?;
+                    refreshed = true;
+                    continue;
+                }
                 Err(e) => e,
             };
             if !reopened
