@@ -165,6 +165,7 @@ struct InjectedLease {
 impl BackendLease for InjectedLease {
     fn check(&self) -> io::Result<()> {
         self.disk.check()?;
+        self.faults.pause_at(Point::LeaseCheck);
         self.faults.panic_at(Point::LeaseCheck);
         self.faults.check(Point::LeaseCheck)
     }
@@ -3799,6 +3800,37 @@ fn guarded_append_checks_live_name_and_refreshes_external_length() {
         GuardedAppend::Attempted(Ok(()))
     ));
     assert_eq!(native::read(&path).unwrap(), b"external+next+next");
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_append_resolves_the_live_alias_after_lease_validation() {
+    use std::os::unix::fs::symlink;
+    use std::sync::Barrier;
+    let t = Fixture::new();
+    let (fs, lease, path, file) = guarded_log(&t);
+    let alias = t.path("current");
+    symlink(&t.root, &alias).unwrap();
+    let other = t.path("other");
+    native::create_dir(&other).unwrap();
+    native::write(other.join("log"), b"replacement").unwrap();
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+    *t.faults.3.lock().unwrap() = Some((Point::LeaseCheck, entered.clone(), resume.clone()));
+    std::thread::scope(|scope| {
+        let append = scope.spawn(|| file.try_append_guarded(&lease, &alias.join("log"), b"bad"));
+        entered.wait();
+        native::remove_file(&alias).unwrap();
+        symlink(&other, &alias).unwrap();
+        resume.wait();
+        assert!(matches!(
+            append.join().unwrap().unwrap(),
+            GuardedAppend::Fallback
+        ));
+    });
+    assert_eq!(native::read(path).unwrap(), b"old");
+    assert_eq!(native::read(alias.join("log")).unwrap(), b"replacement");
+    assert_eq!(fs.best_effort_status(), Some(BestEffortStatus::Ready));
 }
 
 #[test]

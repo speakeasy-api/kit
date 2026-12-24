@@ -1802,19 +1802,16 @@ impl Fs {
         }
         // Share the fresh post-prefix name walk with the first lease
         // lookup only. No directory survives the write or full sync.
-        let named = {
-            let mut pin = AppendParent::empty();
-            match self.service.backend.append_identity(&path, &mut pin) {
-                Some(result) => {
-                    let named = result?;
-                    self.check_authority(&path, Some(&mut pin))?;
-                    Some(named)
-                }
-                None => {
-                    let named = self.service.backend.identity(&path, false)?;
-                    self.authority(&path)?;
-                    named
-                }
+        let named = match self.service.backend.append_identity(&path) {
+            Some(result) => {
+                let (named, mut pin) = result?;
+                self.check_authority(&path, Some(&mut pin))?;
+                Some(named)
+            }
+            None => {
+                let named = self.service.backend.identity(&path, false)?;
+                self.authority(&path)?;
+                named
             }
         };
         let verified = file.metadata()?;
@@ -3922,32 +3919,24 @@ impl File {
         drop(s);
         // As in the owner's normal existence check, do not serialize unrelated
         // sessions behind a potentially slow lease or metadata read.
-        // Normalize before obtaining a pin: norm can wait on the namespace.
-        // A lost lease still takes precedence over an inspection error.
-        let normalized = self.fs.norm(path);
-        let (path, named) = {
-            let mut pin = AppendParent::empty();
-            if let Err(error) = lease.inner.check_inner(Some(&mut pin)) {
-                return Ok(if error.kind() == io::ErrorKind::NotFound {
-                    GuardedAppend::Fallback
-                } else {
-                    GuardedAppend::LeaseFailed(error)
-                });
-            }
-            let path = normalized?;
-            // A no-follow stat in the checked lease directory suffices for
-            // preliminary identity only. Never carry it into the mutation.
-            let named = match self.fs.service.backend.append_identity(&path, &mut pin) {
-                Some(Ok(identity)) => Some(identity),
-                _ => match self.fs.disk_metadata(&path) {
-                    Ok(metadata) => metadata.disk_identity,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        return Ok(GuardedAppend::Fallback);
-                    }
-                    Err(e) => return Err(e),
-                },
-            };
-            (path, named)
+        if let Err(error) = lease.check() {
+            return Ok(if error.kind() == io::ErrorKind::NotFound {
+                GuardedAppend::Fallback
+            } else {
+                GuardedAppend::LeaseFailed(error)
+            });
+        }
+        let path = self.fs.norm(path)?;
+        // Walk the live path after checking ownership. A detached lease
+        // parent must not hide a missing transcript from owner recovery.
+        let inspected = match self.fs.service.backend.append_identity(&path) {
+            Some(result) => result.map(|(identity, _)| Some(identity)),
+            None => self.fs.disk_metadata(&path).map(|m| m.disk_identity),
+        };
+        let named = match inspected {
+            Ok(identity) => identity,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(GuardedAppend::Fallback),
+            Err(e) => return Err(e),
         };
         let mut s = self.fs.state()?;
         if !s.pending.is_empty()
@@ -4007,15 +3996,16 @@ impl File {
                             "native file identity unavailable",
                         ));
                     }
-                    let mut pin = AppendParent::empty();
                     let backend = &self.fs.service.backend;
-                    let named = match backend.append_identity(&path, &mut pin) {
-                        Some(result) => result.map(Some),
-                        None => backend.identity(&path, false),
+                    let named = match backend.append_identity(&path) {
+                        Some(result) => result.map(|(id, pin)| (Some(id), pin)),
+                        None => backend
+                            .identity(&path, false)
+                            .map(|id| (id, AppendParent::empty())),
                     };
-                    let same_named = match named {
-                        Ok(named) if same_disk_identity(disk_identity, named) => true,
-                        Ok(None) => {
+                    let checked = match named {
+                        Ok((named, pin)) if same_disk_identity(disk_identity, named) => Some(pin),
+                        Ok((None, _)) => {
                             return Err(error(
                                 io::ErrorKind::PermissionDenied,
                                 "native identity unavailable",
@@ -4023,15 +4013,15 @@ impl File {
                         }
                         Ok(_) => {
                             object.path = None;
-                            false
+                            None
                         }
                         Err(e) if e.kind() == io::ErrorKind::NotFound => {
                             object.path = None;
-                            false
+                            None
                         }
                         Err(e) => return Err(e),
                     };
-                    if same_named {
+                    if let Some(pin) = checked {
                         let start = meta.len();
                         let end = start
                             .checked_add(data.len() as u64)

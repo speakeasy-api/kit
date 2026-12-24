@@ -120,15 +120,10 @@ pub trait Backend: Send + Sync {
         None
     }
 
-    /// Inspect an append target without following links. A native backend can
-    /// share a walk with the adjacent lease check in either direction. None
-    /// leaves the caller on its usual metadata or identity path.
+    /// A fresh, no-follow name lookup that also yields the directory for
+    /// an adjacent lease check. None keeps the ordinary lookup path.
     #[doc(hidden)]
-    fn append_identity(
-        &self,
-        _path: &Path,
-        _pin: &mut AppendParent,
-    ) -> Option<io::Result<FileIdentity>> {
+    fn append_identity(&self, _path: &Path) -> Option<io::Result<(FileIdentity, AppendParent)>> {
         None
     }
 
@@ -264,23 +259,16 @@ impl Backend for DiskBackend {
     }
 
     #[cfg(unix)]
-    fn append_identity(
-        &self,
-        path: &Path,
-        pin: &mut AppendParent,
-    ) -> Option<io::Result<FileIdentity>> {
-        let parent = match pin.parent.take() {
-            Some(lease) => lease.into_sibling(path)?,
-            None => match native::parent(path) {
-                Ok(parent) => parent,
-                Err(error) => return Some(Err(error)),
-            },
-        };
-        let result = parent.identity(false);
-        if result.is_ok() {
-            pin.parent = Some(parent);
-        }
-        Some(result)
+    fn append_identity(&self, path: &Path) -> Option<io::Result<(FileIdentity, AppendParent)>> {
+        Some(native::parent(path).and_then(|parent| {
+            let identity = parent.identity(false)?;
+            Ok((
+                identity,
+                AppendParent {
+                    parent: Some(parent),
+                },
+            ))
+        }))
     }
     #[cfg(unix)]
     fn preflight_write(
@@ -755,7 +743,13 @@ mod native {
             file: &File,
             sibling: Option<Self>,
         ) -> io::Result<Self> {
-            let current = match sibling.and_then(|p| p.into_sibling(&self.path)) {
+            // A target lookup can have seen a transient replacement. Never
+            // fence the lease based on a lock in an unrelated directory.
+            // Keep the ordinary post-open directory check in either case.
+            let sibling = sibling
+                .and_then(|p| p.into_sibling(&self.path))
+                .filter(|p| self.check_directory(p).is_ok());
+            let current = match sibling {
                 Some(parent) => parent,
                 None => parent(&self.path)?,
             };
@@ -1680,6 +1674,27 @@ mod tests {
     }
 
     #[test]
+    fn target_in_a_transient_directory_cannot_fence_the_restored_lease() {
+        let temp = Temp::new();
+        let dir = temp.0.join("session");
+        let original = temp.0.join("original");
+        fs::create_dir(&dir).unwrap();
+        let mut request = temp.request(false);
+        request.path = dir.join("lock");
+        let lease = DiskBackend.acquire_lease(&request).unwrap();
+        fs::rename(&dir, &original).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("journal");
+        fs::write(&path, b"replacement").unwrap();
+        let (_, mut pin) = DiskBackend.append_identity(&path).unwrap().unwrap();
+        fs::rename(&dir, temp.0.join("replacement")).unwrap();
+        fs::rename(&original, &dir).unwrap();
+        lease.check_for_append(&mut pin).unwrap();
+        fs::write(&request.path, [0; 64]).unwrap();
+        assert!(lease.check().is_err());
+    }
+
+    #[test]
     fn target_walk_cannot_authorize_a_detached_lease() {
         let temp = Temp::new();
         let dir = temp.0.join("session");
@@ -1690,11 +1705,7 @@ mod tests {
         request.path = dir.join("lock");
         let lease = DiskBackend.acquire_lease(&request).unwrap();
         let lookup = || {
-            let mut pin = AppendParent::empty();
-            let id = DiskBackend
-                .append_identity(&path, &mut pin)
-                .unwrap()
-                .unwrap();
+            let (id, pin) = DiskBackend.append_identity(&path).unwrap().unwrap();
             assert_eq!(Some(id), DiskBackend.identity(&path, false).unwrap());
             pin
         };
