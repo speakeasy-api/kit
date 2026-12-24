@@ -10,13 +10,14 @@ pub(crate) struct CursorJournal {
     observer: Option<super::SessionObserver>,
     initial: Option<(fs::Fs, std::path::PathBuf)>,
     #[cfg(unix)]
-    prefix: Option<Prefix>,
+    prefix: Option<Box<Prefix>>,
 }
 
 #[cfg(unix)]
 struct Prefix {
     metadata: fs::Metadata,
     bytes: Vec<u8>,
+    hasher: blake3::Hasher,
     entries: usize,
 }
 
@@ -96,16 +97,17 @@ impl CursorJournal {
             && !entries.is_empty()
             && let Ok(mut record) = serde_json::to_vec(entries)
         {
-            let checksum = blake3::Hasher::new()
-                .update(&prefix.bytes)
-                .update(&record)
-                .finalize();
+            // The running checksum saves rehashing the journal, never the
+            // exact on-disk comparison. Discard both on any failed append.
+            let checksum = prefix.hasher.update(&record).finalize();
+            let payload_len = record.len();
             record.push(b'\t');
             record.extend_from_slice(checksum.to_hex().as_bytes());
             record.push(b'\n');
             if let Ok(Some(metadata)) =
                 filesystem.try_append_private(path, &prefix.metadata, &prefix.bytes, &record)
             {
+                prefix.hasher.update(&record[payload_len..]);
                 prefix.bytes.extend_from_slice(&record);
                 prefix.metadata = metadata;
                 prefix.entries = store.entries.len();
@@ -129,11 +131,14 @@ impl CursorJournal {
             if metadata.disk_identity().is_none() {
                 return false;
             }
-            self.prefix = Some(Prefix {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(&bytes);
+            self.prefix = Some(Box::new(Prefix {
+                hasher,
                 metadata,
                 bytes,
                 entries: store.entries.len(),
-            });
+            }));
         }
         true
     }
@@ -427,6 +432,11 @@ mod tests {
         fs.replace_private(&path, &base).unwrap();
         store.entries.push(entry("d"));
         journal.persist(&fs, &path, &store);
+        // The replacement must also reset the running checksum.
+        let repaired = fs.metadata(&path).unwrap();
+        store.entries.push(entry("e"));
+        assert!(journal.persist(&fs, &path, &store));
+        assert!(repaired.same_identity(&fs.metadata(&path).unwrap()));
         assert_eq!(decode(&fs.read(path).unwrap()), Some(store));
     }
 }
