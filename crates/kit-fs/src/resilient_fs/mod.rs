@@ -1667,7 +1667,7 @@ impl Fs {
         Ok(())
     }
     fn preflight(&self, s: &State, path: &Path) -> io::Result<()> {
-        self.preflight_open(s, path, DiskOpenOptions::default())
+        self.preflight_open(s, path, DiskOpenOptions::default(), AppendParent::empty())
             .map(|_| ())
     }
     fn preflight_open(
@@ -1675,6 +1675,7 @@ impl Fs {
         s: &State,
         path: &Path,
         options: DiskOpenOptions,
+        mut pin: AppendParent,
     ) -> io::Result<Option<Box<dyn BackendFile>>> {
         let options = DiskOpenOptions {
             write: true,
@@ -1684,7 +1685,6 @@ impl Fs {
         // file. Creation and overlay operations use ordinary lookup directly.
         if options.append && s.entries.is_empty() && s.pending.is_empty() && s.redirects.is_empty()
         {
-            let mut pin = AppendParent::empty();
             self.check_authority(path, Some(&mut pin))?;
             match self.service.backend.preflight_append(path, &options, pin)? {
                 WritePreflight::Existing(Ok(file)) => return Ok(Some(file)),
@@ -1775,7 +1775,8 @@ impl Fs {
             append: true,
             ..Default::default()
         };
-        let Some(mut file) = self.preflight_open(&state, &path, options)? else {
+        let Some(mut file) = self.preflight_open(&state, &path, options, AppendParent::empty())?
+        else {
             return Ok(None);
         };
         let meta = file.metadata()?;
@@ -1799,8 +1800,23 @@ impl Fs {
                 return Ok(None);
             }
         }
-        let named = self.service.backend.identity(&path, false)?;
-        self.authority(&path)?;
+        // Share the fresh post-prefix name walk with the first lease
+        // lookup only. No directory survives the write or full sync.
+        let named = {
+            let mut pin = AppendParent::empty();
+            match self.service.backend.append_identity(&path, &mut pin) {
+                Some(result) => {
+                    let named = result?;
+                    self.check_authority(&path, Some(&mut pin))?;
+                    Some(named)
+                }
+                None => {
+                    let named = self.service.backend.identity(&path, false)?;
+                    self.authority(&path)?;
+                    named
+                }
+            }
+        };
         let verified = file.metadata()?;
         if !same_disk_identity(previous.disk_identity(), named)
             || !private(&verified)
@@ -3906,18 +3922,32 @@ impl File {
         drop(s);
         // As in the owner's normal existence check, do not serialize unrelated
         // sessions behind a potentially slow lease or metadata read.
-        if let Err(error) = lease.check() {
-            return Ok(if error.kind() == io::ErrorKind::NotFound {
-                GuardedAppend::Fallback
-            } else {
-                GuardedAppend::LeaseFailed(error)
-            });
-        }
-        let path = self.fs.norm(path)?;
-        let named = match self.fs.disk_metadata(&path) {
-            Ok(metadata) => metadata.disk_identity,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(GuardedAppend::Fallback),
-            Err(e) => return Err(e),
+        // Normalize before obtaining a pin: norm can wait on the namespace.
+        // A lost lease still takes precedence over an inspection error.
+        let normalized = self.fs.norm(path);
+        let (path, named) = {
+            let mut pin = AppendParent::empty();
+            if let Err(error) = lease.inner.check_inner(Some(&mut pin)) {
+                return Ok(if error.kind() == io::ErrorKind::NotFound {
+                    GuardedAppend::Fallback
+                } else {
+                    GuardedAppend::LeaseFailed(error)
+                });
+            }
+            let path = normalized?;
+            // A no-follow stat in the checked lease directory suffices for
+            // preliminary identity only. Never carry it into the mutation.
+            let named = match self.fs.service.backend.append_identity(&path, &mut pin) {
+                Some(Ok(identity)) => Some(identity),
+                _ => match self.fs.disk_metadata(&path) {
+                    Ok(metadata) => metadata.disk_identity,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        return Ok(GuardedAppend::Fallback);
+                    }
+                    Err(e) => return Err(e),
+                },
+            };
+            (path, named)
         };
         let mut s = self.fs.state()?;
         if !s.pending.is_empty()
@@ -3977,7 +4007,13 @@ impl File {
                             "native file identity unavailable",
                         ));
                     }
-                    let same_named = match self.fs.service.backend.identity(&path, false) {
+                    let mut pin = AppendParent::empty();
+                    let backend = &self.fs.service.backend;
+                    let named = match backend.append_identity(&path, &mut pin) {
+                        Some(result) => result.map(Some),
+                        None => backend.identity(&path, false),
+                    };
+                    let same_named = match named {
                         Ok(named) if same_disk_identity(disk_identity, named) => true,
                         Ok(None) => {
                             return Err(error(
@@ -4013,6 +4049,7 @@ impl File {
                                 append: true,
                                 ..Default::default()
                             },
+                            pin,
                         )?;
                         if let Some(mut writable) = writable
                             && same_disk_identity(disk_identity, writable.identity()?)

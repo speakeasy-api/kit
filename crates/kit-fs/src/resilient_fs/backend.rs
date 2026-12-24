@@ -92,8 +92,9 @@ pub enum Sidecar {
     Missing,
 }
 
-/// The parent opened by the final, post-token lease check. Consumed by
-/// the adjacent append preflight; never retained by an open file or lease.
+/// One directory walk shared between adjacent sibling lookups. A target
+/// lookup can supply the first lease walk; only a fresh post-token walk
+/// can supply writable preflight. Never retained by an open file or lease.
 #[doc(hidden)]
 pub struct AppendParent {
     #[cfg(unix)]
@@ -116,6 +117,18 @@ pub trait Backend: Send + Sync {
         _preferred: &std::ffi::OsStr,
         _alternate: Option<&std::ffi::OsStr>,
     ) -> Option<(Sidecar, std::time::SystemTime)> {
+        None
+    }
+
+    /// Inspect an append target without following links. A native backend can
+    /// share a walk with the adjacent lease check in either direction. None
+    /// leaves the caller on its usual metadata or identity path.
+    #[doc(hidden)]
+    fn append_identity(
+        &self,
+        _path: &Path,
+        _pin: &mut AppendParent,
+    ) -> Option<io::Result<FileIdentity>> {
         None
     }
 
@@ -250,6 +263,25 @@ impl Backend for DiskBackend {
         native::read_sidecar_snapshot(source, preferred, alternate).ok()
     }
 
+    #[cfg(unix)]
+    fn append_identity(
+        &self,
+        path: &Path,
+        pin: &mut AppendParent,
+    ) -> Option<io::Result<FileIdentity>> {
+        let parent = match pin.parent.take() {
+            Some(lease) => lease.into_sibling(path)?,
+            None => match native::parent(path) {
+                Ok(parent) => parent,
+                Err(error) => return Some(Err(error)),
+            },
+        };
+        let result = parent.identity(false);
+        if result.is_ok() {
+            pin.parent = Some(parent);
+        }
+        Some(result)
+    }
     #[cfg(unix)]
     fn preflight_write(
         &self,
@@ -716,7 +748,17 @@ mod native {
             Ok(file)
         }
         pub(super) fn check(&self, file: &File) -> io::Result<Self> {
-            let current = parent(&self.path)?;
+            self.check_with_sibling(file, None)
+        }
+        pub(super) fn check_with_sibling(
+            &self,
+            file: &File,
+            sibling: Option<Self>,
+        ) -> io::Result<Self> {
+            let current = match sibling.and_then(|p| p.into_sibling(&self.path)) {
+                Some(parent) => parent,
+                None => parent(&self.path)?,
+            };
             let named = open_named(&current.dir, &current.name, false)?;
             self.check_directory(&current)?;
             let a = file.metadata()?;
@@ -920,15 +962,18 @@ mod native {
         if path.file_name().is_none() {
             return file_identity(&parent(&path.join(".kit-identity-anchor"))?.dir);
         }
-        let info = parent(path)?.stat(follow)?;
-        // dev_t is signed on macOS and u64 on Linux.
-        #[allow(clippy::unnecessary_cast)]
-        Ok(FileIdentity {
-            volume: info.st_dev as u64,
-            file: info.st_ino,
-        })
+        parent(path)?.identity(follow)
     }
     impl Parent {
+        pub(super) fn identity(&self, follow: bool) -> io::Result<FileIdentity> {
+            let info = self.stat(follow)?;
+            // dev_t is signed on macOS and u64 on Linux.
+            #[allow(clippy::unnecessary_cast)]
+            Ok(FileIdentity {
+                volume: info.st_dev as u64,
+                file: info.st_ino,
+            })
+        }
         fn stat(&self, follow: bool) -> io::Result<libc::stat> {
             // fstatat reads identity relative to the pinned parent, including a
             // symlink itself when follow=false. It never opens for mutation.
@@ -1228,8 +1273,11 @@ struct DiskLease {
 }
 impl DiskLease {
     fn check_identity(&self) -> io::Result<AppendParent> {
+        self.check_identity_in(AppendParent::empty())
+    }
+    fn check_identity_in(&self, _pin: AppendParent) -> io::Result<AppendParent> {
         #[cfg(unix)]
-        let current = self.parent.check(&self.file)?;
+        let current = self.parent.check_with_sibling(&self.file, _pin.parent)?;
         #[cfg(not(unix))]
         self.parent.check(&self.file)?;
         if !native::private_regular(&self.file.metadata()?) {
@@ -1246,7 +1294,7 @@ impl BackendLease for DiskLease {
         self.check_for_append(&mut AppendParent::empty())
     }
     fn check_for_append(&self, pin: &mut AppendParent) -> io::Result<()> {
-        self.check_identity()?;
+        self.check_identity_in(std::mem::replace(pin, AppendParent::empty()))?;
         if self.file.metadata()?.len() != self.token.len() as u64 {
             return Err(denied());
         }
@@ -1629,6 +1677,39 @@ mod tests {
             append: true,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn target_walk_cannot_authorize_a_detached_lease() {
+        let temp = Temp::new();
+        let dir = temp.0.join("session");
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("journal");
+        fs::write(&path, b"old").unwrap();
+        let mut request = temp.request(false);
+        request.path = dir.join("lock");
+        let lease = DiskBackend.acquire_lease(&request).unwrap();
+        let lookup = || {
+            let mut pin = AppendParent::empty();
+            let id = DiskBackend
+                .append_identity(&path, &mut pin)
+                .unwrap()
+                .unwrap();
+            assert_eq!(Some(id), DiskBackend.identity(&path, false).unwrap());
+            pin
+        };
+        let mut pin = lookup();
+        fs::set_permissions(&dir, Permissions::from_mode(0o100)).unwrap();
+        if File::open(&dir).is_err() {
+            assert!(lease.check_for_append(&mut pin).is_err());
+        }
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+        let mut pin = lookup();
+        let moved = temp.0.join("moved");
+        fs::rename(&dir, &moved).unwrap();
+        symlink(&moved, &dir).unwrap();
+        assert!(lease.check_for_append(&mut pin).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"old");
     }
 
     #[test]
