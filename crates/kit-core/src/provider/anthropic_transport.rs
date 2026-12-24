@@ -13,12 +13,8 @@ pub(super) fn transport(
     budget: RequestBudget,
 ) -> (agentkit_http::Http, agentkit_http::ResilienceConfig) {
     let mut policy = budget.resilience();
-    // Keep one idle timer in this transport so we can record the cause of a
-    // replay. Reserve another try after silence under a short explicit budget.
-    let idle = policy
-        .stream_idle_timeout
-        .take()
-        .map(|limit| limit.min(policy.retry_budget / 2));
+    // Keep one body idle timer here so we can record the cause of a replay.
+    let idle = policy.stream_idle_timeout.take();
     (budget.inference_client(Transport { client, idle }), policy)
 }
 
@@ -31,18 +27,9 @@ struct Transport<C> {
 impl<C: HttpClient> HttpClient for Transport<C> {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let _ = CURRENT.try_with(|trace| trace.borrow_mut().start_attempt());
-        let send = self.client.execute(request);
-        let response = match self.idle {
-            Some(idle) => tokio::time::timeout(idle, send).await.map_err(|_| {
-                record_failure("idle_timeout");
-                HttpError::Timeout {
-                    operation: "Anthropic response headers",
-                    timeout: idle,
-                }
-            })?,
-            None => send.await,
-        }
-        .inspect_err(|_| record_failure("transport"))?;
+        let response = self.client.execute(request).await.inspect_err(|_| {
+            record_failure("transport");
+        })?;
         let status = response.status();
         let _ = CURRENT.try_with(|trace| {
             let mut trace = trace.borrow_mut();
@@ -154,7 +141,9 @@ impl Trace {
         }
         self.attempt += 1;
         self.status = None;
-        self.reason = "transport";
+        // A header timeout drops execute before it can report a result.
+        // Actual transport errors override this fallback in execute.
+        self.reason = "idle_timeout";
     }
 
     pub(super) fn observe(&mut self, event: &agentkit_loop::ModelTurnEvent) {
@@ -386,9 +375,9 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn silent_headers_and_body_replay_but_heartbeats_keep_the_next_stream_alive() {
+    async fn silent_body_replays_but_heartbeats_keep_the_next_stream_alive() {
         let (http, mut policy) = transport(
-            StalledThenHealthy(AtomicUsize::new(0)),
+            StalledThenHealthy(AtomicUsize::new(1)),
             RequestBudget::default(),
         );
         policy.max_backoff = Duration::ZERO;
@@ -421,10 +410,20 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn finite_budget_reserves_another_attempt_after_body_silence() {
+    async fn finite_budget_reserves_another_attempt_after_silent_headers_or_body() {
         let (http, _) = transport(
-            StalledThenHealthy(AtomicUsize::new(1)),
+            StalledThenHealthy(AtomicUsize::new(0)),
             RequestBudget::try_from(60).unwrap(),
+        );
+        let error = http
+            .execute(HttpRequest::new(
+                agentkit_http::Method::POST,
+                "https://example.invalid",
+            ))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, HttpError::Timeout { timeout, .. } if timeout == Duration::from_secs(30))
         );
         let mut body = http
             .execute(HttpRequest::new(
