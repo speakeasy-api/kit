@@ -8,6 +8,7 @@ mod backend;
 pub use backend::*;
 pub use std::fs::Permissions;
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     ffi::OsString,
     io::{self, Read, Seek, SeekFrom, Write},
@@ -1207,9 +1208,9 @@ impl Fs {
         let _state = self.state()?;
         // Canonicalize a real ancestor, never collapse `..` through a symlink.
         let absolute = if path.is_absolute() {
-            path.to_path_buf()
+            Cow::Borrowed(path)
         } else {
-            std::env::current_dir()?.join(path)
+            Cow::Owned(std::env::current_dir()?.join(path))
         };
         if absolute
             .components()
@@ -1219,20 +1220,20 @@ impl Fs {
         }
         let mut ancestor = absolute.parent().unwrap_or(&absolute);
         let mut suffix = Vec::new();
-        if let Some(name) = absolute.file_name() {
-            suffix.push(name.to_os_string());
-        }
         loop {
             match self.service.backend.canonicalize(ancestor) {
                 Ok(mut base) => {
                     for part in suffix.iter().rev() {
                         base.push(part);
                     }
+                    if let Some(name) = absolute.file_name() {
+                        base.push(name);
+                    }
                     return Ok(base);
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     if let Some(name) = ancestor.file_name() {
-                        suffix.push(name.to_os_string());
+                        suffix.push(name);
                     }
                     ancestor = ancestor.parent().ok_or(e)?;
                 }
@@ -1346,7 +1347,10 @@ impl Fs {
         }
         Ok(())
     }
-    fn disk_path(s: &State, path: &Path) -> PathBuf {
+    fn disk_path<'a>(s: &State, path: &'a Path) -> Cow<'a, Path> {
+        if s.redirects.is_empty() && s.pending.is_empty() {
+            return Cow::Borrowed(path);
+        }
         let mut mapped = if let Some((_, from, relative)) = s
             .redirects
             .iter()
@@ -1376,7 +1380,7 @@ impl Fs {
                 };
             }
         }
-        mapped
+        Cow::Owned(mapped)
     }
     fn prepare(s: &mut State, entries: usize) -> io::Result<()> {
         s.entries
@@ -3041,7 +3045,7 @@ impl Fs {
             .filter(|e| e.path.starts_with(&from))
             .count();
         Self::prepare(&mut s, count + 2)?;
-        let source = Self::disk_path(&s, &from);
+        let source = Self::disk_path(&s, &from).into_owned();
         // Capture only a descriptor and metadata, never directory descendants or
         // file payloads. A redirect merges unchanged descendants during fallback.
         let root = if meta.is_file() {

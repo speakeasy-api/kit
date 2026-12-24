@@ -982,6 +982,21 @@ fn recovery_does_not_truncate_a_replaced_or_hardlinked_temp() {
 
 #[test]
 #[cfg(unix)]
+fn missing_suffix_under_alias_survives_buffering_and_recovery() {
+    let t = Fixture::new();
+    native::create_dir(t.path("actual")).unwrap();
+    std::os::unix::fs::symlink(t.path("actual"), t.path("alias")).unwrap();
+    t.faults.arm(Point::Mkdir, libc::ENOSPC);
+    t.fs.create_dir_all(t.path("alias/a/b")).unwrap();
+    t.fs.write(t.path("alias/a/b/file"), b"value").unwrap();
+    assert_eq!(t.fs.read(t.path("actual/a/b/file")).unwrap(), b"value");
+    t.settle();
+    assert_eq!(native::read(t.path("actual/a/b/file")).unwrap(), b"value");
+    assert_eq!(t.fs.read(t.path("alias/a/b/file")).unwrap(), b"value");
+}
+
+#[test]
+#[cfg(unix)]
 fn renamed_directory_redirects_follow_partially_completed_recovery() {
     let t = Fixture::new();
     native::create_dir(t.path("a")).unwrap();
