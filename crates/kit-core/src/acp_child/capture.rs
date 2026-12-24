@@ -51,7 +51,7 @@ pub(super) enum Receipt {
 pub(super) enum Boundary {
     Waiting,
     UnverifiedIdle(Instant),
-    Settled(Option<StopReason>),
+    Settled(Option<StopReason>, Option<String>),
 }
 
 pub(super) enum Capture {
@@ -79,7 +79,7 @@ impl Capture {
 
     pub(super) fn boundary(&self) -> Boundary {
         match self {
-            Self::Legacy(turn) => turn.idle().map_or(Boundary::Waiting, Boundary::Settled),
+            Self::Legacy(turn) => turn.settled().unwrap_or(Boundary::Waiting),
             Self::Correlated(correlation) => correlation.boundary(),
         }
     }
@@ -171,9 +171,12 @@ impl Turn {
         self.foreground.advance(state) && matches!(self.foreground, Foreground::Idle(_))
     }
 
-    fn idle(&self) -> Option<Option<StopReason>> {
+    fn settled(&self) -> Option<Boundary> {
         match &self.foreground {
-            Foreground::Idle(reason) => Some(reason.clone()),
+            Foreground::Idle(reason) => Some(Boundary::Settled(
+                reason.clone(),
+                self.output.turn_failure.clone(),
+            )),
             _ => None,
         }
     }
@@ -229,8 +232,8 @@ impl Correlation {
             return Boundary::Waiting;
         };
         let idle = if self.matched {
-            if let Some(reason) = self.current.turn.idle() {
-                return Boundary::Settled(reason);
+            if let Some(boundary) = self.current.turn.settled() {
+                return boundary;
             }
             self.current.unverified_idle
         } else {
@@ -486,6 +489,6 @@ mod tests {
         assert!(matches!(capture.boundary(), Boundary::UnverifiedIdle(_)));
         assert!(capture.state(Foreground::Running, false));
         assert!(capture.state(Foreground::Idle(None), false));
-        assert!(matches!(capture.boundary(), Boundary::Settled(None)));
+        assert!(matches!(capture.boundary(), Boundary::Settled(None, None)));
     }
 }

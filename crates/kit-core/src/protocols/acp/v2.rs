@@ -104,7 +104,6 @@ fn client_mcp_servers(
 
 const PAGE_SIZE: usize = 100;
 
-static NEXT_ERROR_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_THOUGHT_MESSAGE_ID: AtomicU64 = AtomicU64::new(1);
 
 fn available_commands_update(
@@ -2920,12 +2919,9 @@ async fn follow_up_failed<S: ModelSession + Send + 'static>(
         .retire_interrupted_turn()
         .await
         .map_err(|error| map_loop_error(context.session_id, &error))?;
-    let diagnostic = AcpRuntimeError::Loop(format!("Persistent follow-up failed: {error}"));
-    context.sink.update(error_diagnostic_notification(
-        context.session_id,
-        &diagnostic,
-    ))?;
-    Err(diagnostic)
+    Err(AcpRuntimeError::Loop(format!(
+        "Persistent follow-up failed: {error}"
+    )))
 }
 
 async fn drive_prompt_inner<S>(
@@ -3266,16 +3262,15 @@ fn error_diagnostic_notification(
     session_id: &wire::SessionId,
     error: &AcpRuntimeError,
 ) -> wire::UpdateSessionNotification {
-    let sequence = NEXT_ERROR_MESSAGE_ID.fetch_add(1, Ordering::Relaxed);
     wire::UpdateSessionNotification::new(
         session_id.clone(),
-        wire::SessionUpdate::AgentMessage(
-            wire::AgentMessage::new(wire::MessageId::new(format!(
-                "{session_id}-error-{sequence}"
-            )))
-            .content(vec![wire::ContentBlock::Text(wire::TextContent::new(
-                error.to_string(),
-            ))]),
+        wire::SessionUpdate::Notice(
+            wire::Notice::new(wire::NoticeSeverity::Error, "Turn failed")
+                .description(error.to_string())
+                .meta(Map::from_iter([(
+                    "kit/turnFailure".into(),
+                    Value::Bool(true),
+                )])),
         ),
     )
 }
@@ -5252,6 +5247,16 @@ mod tests {
         }
     }
 
+    fn assert_error_notice(update: &wire::SessionUpdate, detail: &str) {
+        let wire::SessionUpdate::Notice(notice) = update else {
+            panic!("expected an error notice, got {update:?}");
+        };
+        assert_eq!(notice.severity, wire::NoticeSeverity::Error);
+        assert_eq!(notice.title, "Turn failed");
+        assert_eq!(notice.meta.as_ref().unwrap()["kit/turnFailure"], true);
+        assert!(notice.description.as_deref().unwrap().contains(detail));
+    }
+
     fn assert_running_then_idle(
         updates: &[wire::UpdateSessionNotification],
         stop_reason: wire::StopReason,
@@ -6816,15 +6821,7 @@ mod tests {
             updates[0].update,
             wire::SessionUpdate::StateUpdate(wire::StateUpdate::Running(_))
         ));
-        assert!(
-            serde_json::to_string(&updates[2].update)
-                .unwrap()
-                .contains("provider failed")
-        );
-        assert!(matches!(
-            updates[2].update,
-            wire::SessionUpdate::AgentMessage(_)
-        ));
+        assert_error_notice(&updates[2].update, "provider failed");
         assert_eq!(
             updates
                 .iter()
@@ -7669,8 +7666,8 @@ mod tests {
             driver
                 .submit_input(vec![Item::text(ItemKind::User, "work")])
                 .unwrap();
-            let result = drive_prompt(
-                &TurnContext {
+            let result = finish_active_turn(
+                TurnContext {
                     session_id: &session_id,
                     integration: &integration,
                     handle: &handle,
@@ -7678,26 +7675,29 @@ mod tests {
                     activity: &activity,
                 },
                 &mut driver,
+                &mut SessionCursorTracker::default(),
                 TurnOptions {
                     allow_follow_up: true,
                     cancellation: handle.cancellation_handle().checkpoint(),
                     structured: None,
                     delivery: None,
                 },
+                Ok(()),
             )
             .await;
             assert_eq!(turns.load(Ordering::Relaxed), 2);
-            if truncated {
-                assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
-            } else {
-                assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
-                let updates = recording.updates.lock().unwrap();
-                assert!(updates.iter().any(|update| {
-                    serde_json::to_string(&update.update)
-                        .unwrap()
-                        .contains("Persistent follow-up failed")
-                }));
+            assert!(matches!(result, Err(AcpRuntimeError::Loop(_))));
+            let updates = recording.updates.lock().unwrap();
+            let notices: Vec<_> = updates
+                .iter()
+                .filter(|update| matches!(update.update, wire::SessionUpdate::Notice(_)))
+                .collect();
+            assert_eq!(notices.len(), 1);
+            let error = result.unwrap_err().to_string();
+            if !truncated {
+                assert!(error.contains("Persistent follow-up failed"));
             }
+            assert_error_notice(&notices[0].update, &error);
         }
     }
 
@@ -8027,15 +8027,7 @@ mod tests {
         assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
         let updates = recording.updates.lock().unwrap();
         assert_eq!(updates.len(), 3);
-        assert!(
-            serde_json::to_string(&updates[1].update)
-                .unwrap()
-                .contains("provider failed")
-        );
-        assert!(matches!(
-            updates[1].update,
-            wire::SessionUpdate::AgentMessage(_)
-        ));
+        assert_error_notice(&updates[1].update, "provider failed");
         assert_running_then_idle(&updates, error_stop_reason());
     }
 
@@ -8166,14 +8158,9 @@ mod tests {
         assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
         let updates = recording.updates.lock().unwrap();
         assert_running_then_idle(&updates, error_stop_reason());
-        assert!(matches!(
-            updates[updates.len() - 2].update,
-            wire::SessionUpdate::AgentMessage(_)
-        ));
-        assert!(
-            serde_json::to_string(&updates[updates.len() - 2])
-                .unwrap()
-                .contains(&AcpRuntimeError::ClientClosed.to_string())
+        assert_error_notice(
+            &updates[updates.len() - 2].update,
+            &AcpRuntimeError::ClientClosed.to_string(),
         );
     }
 
@@ -8242,15 +8229,7 @@ mod tests {
         assert_eq!(recording.flushes.load(Ordering::Relaxed), 1);
         let updates = recording.updates.lock().unwrap();
         assert_eq!(updates.len(), 3);
-        assert!(matches!(
-            updates[1].update,
-            wire::SessionUpdate::AgentMessage(_)
-        ));
-        assert!(
-            serde_json::to_string(&updates[1].update)
-                .unwrap()
-                .contains("loop error: model turn failed")
-        );
+        assert_error_notice(&updates[1].update, "loop error: model turn failed");
         assert_running_then_idle(&updates, error_stop_reason());
     }
 

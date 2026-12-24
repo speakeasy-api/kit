@@ -53,6 +53,7 @@ pub use focus::ChildView;
 pub enum Update {
     /// Live ACP feedback, never a transcript block.
     Notice(String),
+    TurnFailure(String),
     SubagentSession {
         root: String,
         notification: Box<super::UpdateSessionNotification>,
@@ -1097,6 +1098,7 @@ pub struct App {
     pub(super) pending_clipboard: Vec<String>,
     pub phase: Phase,
     pub turn_started: Option<Instant>,
+    turn_failure: Option<String>,
     /// When the most recent user message entered the conversation.
     prompt_started: Option<Instant>,
     prompt_seen: bool,
@@ -1585,6 +1587,7 @@ impl App {
             pending_clipboard: Vec::new(),
             phase: Phase::Idle,
             turn_started: None,
+            turn_failure: None,
             prompt_started: None,
             prompt_seen: false,
             observation_time: None,
@@ -2520,6 +2523,8 @@ impl App {
     }
 
     fn finish_with_stop_reason(&mut self, reason: Option<StopReason>) {
+        let detail = self.turn_failure.take();
+        let failure = || (false, Some(detail.unwrap_or_else(|| "turn failed".into())));
         let (successful, notice) = match reason {
             Some(StopReason::EndTurn) => (true, None),
             Some(StopReason::Cancelled) => (false, Some("turn interrupted".into())),
@@ -2532,10 +2537,8 @@ impl App {
                 Some("turn stopped: maximum turn-request limit reached".into()),
             ),
             Some(StopReason::Refusal) => (false, Some("turn refused".into())),
-            Some(StopReason::Other(reason)) if reason.stop_reason == "_error" => {
-                (false, Some("turn failed".into()))
-            }
-            Some(StopReason::Error(_)) => (false, Some("turn failed".into())),
+            Some(StopReason::Other(reason)) if reason.stop_reason == "_error" => failure(),
+            Some(StopReason::Error(_)) => failure(),
             Some(StopReason::Other(reason)) => {
                 (false, Some(format!("turn stopped: {}", reason.stop_reason)))
             }
@@ -2774,6 +2777,7 @@ impl App {
                 result,
             } => self.child_steer_finished(&id, generation, result),
             Update::OpenUserImage(_) => {}
+            Update::TurnFailure(detail) => self.turn_failure = Some(detail),
             Update::Notice(text) => {
                 // ACP notices have no stable identity. Refresh exact duplicates
                 // and show the newest three distinct messages, newest first.
@@ -3143,6 +3147,7 @@ impl App {
                     if self.phase == Phase::Idle {
                         self.agent_stream_sealed = true;
                         self.turn_started = at;
+                        self.turn_failure = None;
                     }
                     if self.phase != Phase::Cancelling {
                         self.phase = if matches!(state, StateUpdate::Running(_)) {
