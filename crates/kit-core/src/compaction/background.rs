@@ -16,7 +16,48 @@ use tokio::task::JoinHandle;
 type Factory = dyn Fn() -> Result<(StrategyCompactor, u64), String> + Send + Sync;
 type Revision = dyn Fn() -> Result<u64, String> + Send + Sync;
 
+const MAX_ATTEMPTS: u8 = 3;
+
+// Never include model output, provider errors or transcript contents in diagnostics.
+#[derive(Clone)]
+struct Attempt {
+    directory: Option<std::path::PathBuf>,
+    number: u8,
+    ticket: u64,
+    started: tokio::time::Instant,
+    timeout_seconds: u64,
+}
+
+impl Attempt {
+    fn record(&self, outcome: &'static str) {
+        self.record_elapsed(outcome, self.started.elapsed());
+    }
+
+    fn record_elapsed(&self, outcome: &'static str, elapsed: Duration) {
+        let Some(directory) = &self.directory else {
+            return;
+        };
+        #[derive(serde::Serialize)]
+        struct Event {
+            attempt: u8,
+            ticket: u64,
+            timeout_seconds: u64,
+            elapsed_ms: u128,
+            outcome: &'static str,
+        }
+        let event = Event {
+            attempt: self.number,
+            ticket: self.ticket,
+            timeout_seconds: self.timeout_seconds,
+            elapsed_ms: elapsed.as_millis(),
+            outcome,
+        };
+        crate::fatal::append_diagnostic(directory, "precompaction.jsonl", &event);
+    }
+}
+
 pub(super) struct Preparation {
+    directory: Option<std::path::PathBuf>,
     factory: Box<Factory>,
     revision: Box<Revision>,
     state: Mutex<State>,
@@ -35,8 +76,8 @@ struct Checkpoint {
 struct State {
     // Writers: arm reserves/publishes, take transfers ownership, cancel invalidates.
     // Reservations survive callback failure/unwind. A distinct usage checkpoint,
-    // cancellation generation, or selection revision can reserve the second (last)
-    // attempt; only successful foreground compaction resets the cycle.
+    // cancellation generation, or selection revision can reserve another
+    // attempt up to MAX_ATTEMPTS; only successful foreground compaction resets the cycle.
     // All guarded fields are scalars except task, which is always moved out before
     // drop. Task/Preparation destruction and unwinding abort without a held guard.
     attempts: u8,
@@ -46,6 +87,7 @@ struct State {
 }
 
 struct Task {
+    attempt: Attempt,
     snapshot: Arc<[Arc<Item>]>,
     revision: u64,
     cancellation: Option<TurnCancellation>,
@@ -58,6 +100,13 @@ struct Task {
     handle: JoinHandle<Result<Vec<Arc<Item>>, CompactionError>>,
 }
 
+impl Task {
+    fn discard(&self, reason: &'static str) {
+        self.handle.abort();
+        self.attempt.record(reason);
+    }
+}
+
 impl Drop for Task {
     fn drop(&mut self) {
         self.handle.abort();
@@ -66,10 +115,12 @@ impl Drop for Task {
 
 impl Preparation {
     pub(super) fn new(
+        session_id: String,
         factory: impl Fn() -> Result<(StrategyCompactor, u64), String> + Send + Sync + 'static,
         revision: impl Fn() -> Result<u64, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
+            directory: crate::fatal::diagnostic_directory(&session_id),
             factory: Box::new(factory),
             revision: Box::new(revision),
             state: Mutex::new(State::default()),
@@ -89,7 +140,9 @@ impl Preparation {
         };
         // Task abort/drop and all callbacks run outside the state lock. Poison
         // disables speculation; we never repair or trust a poisoned registry.
-        drop(task);
+        if let Some(task) = task {
+            task.discard("cancelled");
+        }
     }
 
     pub(super) fn arm(
@@ -98,8 +151,8 @@ impl Preparation {
         policy: &CompactionConfig,
         cancellation: Option<TurnCancellation>,
     ) {
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_secs(crate::request_budget::RequestBudget::current().seconds());
+        let started = tokio::time::Instant::now();
+        let deadline = started + Duration::from_secs(policy.precompute_timeout_seconds);
         let Ok(revision) = (self.revision)() else {
             self.cancel(false);
             return;
@@ -128,16 +181,16 @@ impl Preparation {
             generation: cancellation.as_ref().map(TurnCancellation::generation),
             revision,
         };
-        let (ticket, old_task, eligible) = {
+        let (ticket, old_task, eligible, number) = {
             let Ok(mut state) = self.state.lock() else {
                 return;
             };
             let invalid = state.task.as_ref().is_some_and(|task| {
                 task.revision != revision
-                    // New provider usage permits one retry of a completed
+                    // New provider usage permits a retry of a completed
                     // failure, never replacement of a paid successful summary.
                     || (eligible
-                        && state.attempts < 2
+                        && state.attempts < MAX_ATTEMPTS
                         && task.handle.is_finished()
                         && !task.succeeded.load(Ordering::Acquire)
                         && state.checkpoint != Some(checkpoint))
@@ -149,7 +202,7 @@ impl Preparation {
             let old_task = if invalid { state.task.take() } else { None };
             let eligible = eligible
                 && state.task.is_none()
-                && state.attempts < 2
+                && state.attempts < MAX_ATTEMPTS
                 && state.checkpoint != Some(checkpoint);
             if invalid || eligible {
                 state.ticket = state.ticket.wrapping_add(1);
@@ -158,16 +211,38 @@ impl Preparation {
                 state.attempts += 1;
                 state.checkpoint = Some(checkpoint);
             }
-            (state.ticket, old_task, eligible)
+            (state.ticket, old_task, eligible, state.attempts)
         };
-        drop(old_task);
+        if let Some(task) = old_task {
+            task.discard(if task.revision != revision {
+                "selection_changed"
+            } else if task
+                .cancellation
+                .as_ref()
+                .is_some_and(TurnCancellation::is_cancelled)
+            {
+                "cancelled"
+            } else {
+                "retrying"
+            });
+        }
         if !eligible {
             return;
         }
+        let attempt = Attempt {
+            directory: self.directory.clone(),
+            number,
+            ticket,
+            started,
+            timeout_seconds: policy.precompute_timeout_seconds,
+        };
+        attempt.record("started");
         let Ok((compactor, frozen_revision)) = (self.factory)() else {
+            attempt.record("snapshot_failed");
             return;
         };
         if frozen_revision != revision {
+            attempt.record("selection_changed");
             return;
         }
         let snapshot: Arc<[Arc<Item>]> = live
@@ -179,6 +254,7 @@ impl Preparation {
         let arm_cancellation = cancellation.clone();
         let succeeded = Arc::new(AtomicBool::new(false));
         let completion = succeeded.clone();
+        let worker = attempt.clone();
         let handle = tokio::spawn(async move {
             let cancelled = async {
                 if let Some(cancellation) = &cancellation {
@@ -193,22 +269,43 @@ impl Preparation {
                 cancellation.clone(),
             );
             // Poll cancellation first when both futures are ready.
+            let compact = crate::request_budget::RequestBudget::during_preparation(
+                worker.timeout_seconds,
+                compact,
+            );
             let compact = tokio::time::timeout_at(deadline, compact);
             let result = match select(pin!(cancelled), pin!(compact)).await {
                 Either::Left(_) => Err(CompactionError::Cancelled),
-                Either::Right((result, _)) => result.unwrap_or_else(|_| {
-                    Err(CompactionError::Failed(
+                Either::Right((Ok(result), _)) => result,
+                Either::Right((Err(_), _)) => {
+                    worker.record("timed_out");
+                    return Err(CompactionError::Failed(
                         "preparation request budget expired".into(),
-                    ))
-                }),
+                    ));
+                }
             };
-            completion.store(
-                result.as_ref().is_ok_and(|items| !items.is_empty()),
-                Ordering::Release,
-            );
+            // Do not put diagnostic file I/O between a successful summary and
+            // publishing its result: the taker shares this deadline.
+            if result.as_ref().is_ok_and(|items| !items.is_empty()) {
+                completion.store(true, Ordering::Release);
+                if worker.directory.is_some() {
+                    let elapsed = worker.started.elapsed();
+                    tokio::task::spawn_blocking(move || {
+                        worker.record_elapsed("completed", elapsed)
+                    });
+                }
+                return result;
+            }
+            worker.record(match &result {
+                Ok(_) => "empty",
+                Err(CompactionError::Cancelled) => "cancelled",
+                Err(_) if tokio::time::Instant::now() >= deadline => "timed_out",
+                Err(_) => "failed",
+            });
             result
         });
         let mut task = Some(Task {
+            attempt,
             snapshot,
             revision,
             cancellation: arm_cancellation,
@@ -222,7 +319,23 @@ impl Preparation {
         {
             state.task = task.take();
         }
-        drop(task);
+        if let Some(task) = task {
+            task.discard("cancelled");
+        }
+    }
+
+    fn valid(&self, task: &Task, cancellation: Option<&TurnCancellation>) -> bool {
+        if cancellation.is_some_and(TurnCancellation::is_cancelled)
+            || task.cancellation.as_ref().is_some_and(|c| c.is_cancelled())
+        {
+            task.discard("cancelled");
+            return false;
+        }
+        if (self.revision)().ok() != Some(task.revision) {
+            task.discard("selection_changed");
+            return false;
+        }
+        true
     }
 
     pub(super) async fn take(
@@ -230,21 +343,32 @@ impl Preparation {
         live: &[Arc<Item>],
         cancellation: Option<TurnCancellation>,
     ) -> Option<Vec<Arc<Item>>> {
-        let task = {
+        let (task, attempts) = {
             let mut state = self.state.lock().ok()?;
             state.ticket = state.ticket.wrapping_add(1);
-            state.task.take()
+            (state.task.take(), state.attempts)
         };
-        let mut task = task?;
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-            || task.cancellation.as_ref().is_some_and(|c| c.is_cancelled())
-            || (self.revision)().ok()? != task.revision
-        {
+        let Some(mut task) = task else {
+            #[derive(serde::Serialize)]
+            struct Unavailable {
+                outcome: &'static str,
+                attempts: u8,
+            }
+            crate::fatal::append_diagnostic(
+                self.directory.as_deref()?,
+                "precompaction.jsonl",
+                &Unavailable {
+                    outcome: "unavailable",
+                    attempts,
+                },
+            );
+            return None;
+        };
+        if !self.valid(&task, cancellation.as_ref()) {
             return None;
         }
         if !live.starts_with(&task.snapshot) {
+            task.discard("prefix_changed");
             return None;
         }
         let cancelled = async {
@@ -260,19 +384,23 @@ impl Preparation {
         // reusable after this computation deadline, which is not a cache TTL.
         // Timeout drops Task (aborting it), allowing foreground fallback.
         let wait = tokio::time::timeout_at(task.deadline, &mut task.handle);
-        let compacted = match select(pin!(cancelled), pin!(wait)).await {
-            Either::Left(_) => return None,
-            Either::Right((result, _)) => result.ok()?.ok()?.ok()?,
+        let outcome = match select(pin!(cancelled), pin!(wait)).await {
+            Either::Left(_) => Err("cancelled"),
+            Either::Right((Err(_), _)) => Err("wait_timed_out"),
+            Either::Right((Ok(Err(_)), _)) => Err("join_failed"),
+            Either::Right((Ok(Ok(result)), _)) => result.map_err(|_| "fallback"),
         };
-        if cancellation
-            .as_ref()
-            .is_some_and(TurnCancellation::is_cancelled)
-            || task.cancellation.as_ref().is_some_and(|c| c.is_cancelled())
-            || (self.revision)().ok()? != task.revision
-        {
+        let compacted = outcome.map_err(|reason| task.discard(reason)).ok()?;
+        if !self.valid(&task, cancellation.as_ref()) {
             return None;
         }
-        merge(&task.snapshot, compacted, live)
+        let result = merge(&task.snapshot, compacted, live);
+        task.attempt.record(if result.is_some() {
+            "merged"
+        } else {
+            "merge_failed"
+        });
+        result
     }
 }
 
@@ -428,6 +556,7 @@ mod tests {
         let dropped = Arc::new(Notify::new());
         let (start, drop) = (started.clone(), dropped.clone());
         let preparation = Preparation::new(
+            String::new(),
             move || {
                 Ok((
                     StrategyCompactor::new(
@@ -443,6 +572,25 @@ mod tests {
             || Ok(0),
         );
         (preparation, started, dropped)
+    }
+
+    fn enable_diagnostics(preparation: &mut Preparation) -> tempfile::TempDir {
+        let root = tempfile::tempdir().unwrap();
+        preparation.directory = Some(root.path().to_owned());
+        root
+    }
+
+    fn diagnostics(preparation: &Preparation) -> Vec<serde_json::Value> {
+        let file = preparation
+            .directory
+            .as_ref()
+            .unwrap()
+            .join("precompaction.jsonl");
+        std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap()["event"].clone())
+            .collect()
     }
 
     async fn observed(notify: &Notify) {
@@ -478,6 +626,8 @@ mod tests {
     async fn current_turn_cancellation_interrupts_pending_candidate() {
         let (preparation, started, dropped) = pending();
         let live = [response(145_000)];
+        let mut preparation = preparation;
+        let _root = enable_diagnostics(&mut preparation);
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
         let cancellation = CancellationController::new();
@@ -485,6 +635,10 @@ mod tests {
         cancellation.interrupt();
         assert!(preparation.take(&live, Some(checkpoint)).await.is_none());
         observed(&dropped).await;
+        assert_eq!(
+            diagnostics(&preparation).last().unwrap()["outcome"],
+            "cancelled"
+        );
     }
 
     #[tokio::test]
@@ -505,6 +659,7 @@ mod tests {
         let revision = Arc::new(AtomicU64::new(0));
         let current = revision.clone();
         let preparation = Preparation::new(
+            String::new(),
             || {
                 Ok((
                     StrategyCompactor::new(
@@ -564,6 +719,7 @@ mod tests {
         let release = Arc::new(Notify::new());
         let (start, gate) = (started.clone(), release.clone());
         let preparation = Preparation::new(
+            String::new(),
             move || {
                 Ok((
                     StrategyCompactor::new(
@@ -706,7 +862,7 @@ mod tests {
 
     #[test]
     fn factory_unwind_spends_reservation_without_poisoning_registry() {
-        let preparation = Preparation::new(|| panic!("factory failed"), || Ok(0));
+        let preparation = Preparation::new(String::new(), || panic!("factory failed"), || Ok(0));
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             preparation.arm(&[response(145_000)], &CompactionConfig::default(), None);
         }));
@@ -761,6 +917,7 @@ mod tests {
         let release = Arc::new(Notify::new());
         let (start, gate) = (started.clone(), release.clone());
         let preparation = Preparation::new(
+            String::new(),
             move || {
                 Ok((
                     StrategyCompactor::new(
@@ -777,6 +934,8 @@ mod tests {
         );
         let live = [response(145_000)];
         let policy = CompactionConfig::default();
+        let mut preparation = preparation;
+        let _root = enable_diagnostics(&mut preparation);
         preparation.arm(&live, &policy, None);
         observed(&started).await;
         let mut take = Box::pin(preparation.take(&live, None));
@@ -784,27 +943,45 @@ mod tests {
         revision.store(1, Ordering::SeqCst);
         release.notify_one();
         assert!(take.await.is_none());
+        assert!(
+            diagnostics(&preparation)
+                .iter()
+                .any(|event| event["outcome"] == "selection_changed")
+        );
     }
     #[tokio::test(start_paused = true)]
     async fn preparation_expires_without_a_taker() {
         let (preparation, started, dropped) = pending();
+        let mut preparation = preparation;
+        let _root = enable_diagnostics(&mut preparation);
         preparation.arm(&[response(145_000)], &CompactionConfig::default(), None);
         observed(&started).await;
         tokio::time::advance(Duration::from_secs(
-            crate::request_budget::RequestBudget::current().seconds(),
+            CompactionConfig::default().precompute_timeout_seconds,
         ))
         .await;
         observed(&dropped).await;
         assert!(preparation.take(&[response(145_000)], None).await.is_none());
+        let events = diagnostics(&preparation);
+        assert_eq!(events[0]["outcome"], "started");
+        assert_eq!(events[0]["attempt"], 1);
+        assert_eq!(events[0]["timeout_seconds"], 300);
+        assert_eq!(events[1]["outcome"], "timed_out");
+        assert_eq!(events[1]["elapsed_ms"], 300_000);
+        assert_eq!(events[2]["outcome"], "fallback");
     }
 
     #[tokio::test(start_paused = true)]
     async fn take_waits_only_for_remaining_arm_budget() {
         let (preparation, started, dropped) = pending();
         let live = [response(145_000)];
-        preparation.arm(&live, &CompactionConfig::default(), None);
+        let policy = CompactionConfig {
+            precompute_timeout_seconds: 17,
+            ..Default::default()
+        };
+        preparation.arm(&live, &policy, None);
         observed(&started).await;
-        let budget = Duration::from_secs(crate::request_budget::RequestBudget::current().seconds());
+        let budget = Duration::from_secs(17);
         tokio::time::advance(budget - Duration::from_millis(1)).await;
         let mut take = Box::pin(preparation.take(&live, None));
         assert!(futures_util::poll!(&mut take).is_pending());
@@ -814,7 +991,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancellation_rearms_once_on_new_checkpoint_not_each_boundary() {
+    async fn cancellation_rearms_twice_on_new_checkpoints_not_each_boundary() {
         let (preparation, started, dropped) = pending();
         let policy = CompactionConfig::default();
         let mut live = vec![response(145_000)];
@@ -830,6 +1007,11 @@ mod tests {
         preparation.cancel(false);
         observed(&dropped).await;
         live.push(response(145_002));
+        preparation.arm(&live, &policy, None);
+        observed(&started).await;
+        preparation.cancel(false);
+        observed(&dropped).await;
+        live.push(response(145_003));
         preparation.arm(&live, &policy, None);
         assert!(preparation.state.lock().unwrap().task.is_none());
         preparation.cancel(true);
@@ -858,6 +1040,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let count = calls.clone();
         let preparation = Preparation::new(
+            String::new(),
             move || {
                 count.fetch_add(1, Ordering::SeqCst);
                 Err("unavailable".into())
@@ -866,6 +1049,8 @@ mod tests {
         );
         let policy = CompactionConfig::default();
         let mut live = vec![response(145_000)];
+        let mut preparation = preparation;
+        let _root = enable_diagnostics(&mut preparation);
         preparation.arm(&live, &policy, None);
         preparation.arm(&live, &policy, None);
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -873,7 +1058,11 @@ mod tests {
         preparation.arm(&live, &policy, None);
         live.push(response(145_000));
         preparation.arm(&live, &policy, None);
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let events = diagnostics(&preparation);
+        assert_eq!(events.last().unwrap()["outcome"], "snapshot_failed");
+        assert_eq!(events.last().unwrap()["attempt"], 3);
+        assert!(!format!("{events:?}").contains("unavailable"));
     }
     #[tokio::test]
     async fn selection_revision_can_rearm_after_failure_without_new_usage() {
@@ -882,6 +1071,7 @@ mod tests {
         let factory_revision = revision.clone();
         let current = revision.clone();
         let preparation = Preparation::new(
+            String::new(),
             move || {
                 if factory_revision.load(Ordering::SeqCst) == 0 {
                     return Err("old selection unavailable".into());
@@ -935,6 +1125,8 @@ mod tests {
     async fn completed_summary_remains_reusable_after_preparation_deadline() {
         let (preparation, started, release) = gated();
         let live = [response(145_000)];
+        let mut preparation = preparation;
+        let _root = enable_diagnostics(&mut preparation);
         preparation.arm(&live, &CompactionConfig::default(), None);
         observed(&started).await;
         release.notify_one();
@@ -954,26 +1146,27 @@ mod tests {
             tokio::task::yield_now().await;
         }
         tokio::time::advance(Duration::from_secs(
-            crate::request_budget::RequestBudget::current().seconds() + 1,
+            CompactionConfig::default().precompute_timeout_seconds + 1,
         ))
         .await;
         assert!(preparation.take(&live, None).await.is_some());
+        assert!(
+            diagnostics(&preparation)
+                .iter()
+                .any(|event| event["outcome"] == "merged")
+        );
     }
     #[tokio::test(start_paused = true)]
-    async fn timed_out_task_rearms_once_at_new_usage_checkpoint() {
+    async fn timed_out_task_rearms_at_new_usage_checkpoint() {
         let (preparation, started, dropped) = pending();
         let mut live = vec![response(145_000)];
         let policy = CompactionConfig::default();
-        preparation.arm(&live, &policy, None);
-        observed(&started).await;
-        tokio::time::advance(Duration::from_secs(
-            crate::request_budget::RequestBudget::current().seconds(),
-        ))
-        .await;
-        observed(&dropped).await;
-        // Wait for task completion, not just pipeline-future destruction.
-        loop {
-            if preparation
+        for attempt in 1..=3 {
+            preparation.arm(&live, &policy, None);
+            observed(&started).await;
+            tokio::time::advance(Duration::from_secs(policy.precompute_timeout_seconds)).await;
+            observed(&dropped).await;
+            while !preparation
                 .state
                 .lock()
                 .unwrap()
@@ -983,26 +1176,25 @@ mod tests {
                 .handle
                 .is_finished()
             {
-                break;
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
+            live.push(response(145_000 + attempt));
         }
-        live.push(response(145_001));
         preparation.arm(&live, &policy, None);
-        observed(&started).await;
-        assert_eq!(preparation.state.lock().unwrap().attempts, 2);
+        assert!(preparation.take(&live, None).await.is_none());
+        assert_eq!(preparation.state.lock().unwrap().attempts, 3);
     }
     #[tokio::test]
-    async fn successful_preparation_survives_new_usage_on_either_attempt() {
-        for cancel_first in [false, true] {
+    async fn successful_preparation_survives_new_usage_on_any_attempt() {
+        for cancellations in 0..3 {
             let (preparation, started, release) = gated();
             let policy = CompactionConfig::default();
             let mut live = vec![response(145_000)];
-            if cancel_first {
+            for n in 0..cancellations {
                 preparation.arm(&live, &policy, None);
                 observed(&started).await;
                 preparation.cancel(false);
-                live.push(response(145_001));
+                live.push(response(145_001 + u64::from(n)));
             }
             preparation.arm(&live, &policy, None);
             observed(&started).await;
@@ -1036,7 +1228,7 @@ mod tests {
             }
             assert_eq!(
                 preparation.state.lock().unwrap().attempts,
-                if cancel_first { 2 } else { 1 }
+                cancellations + 1
             );
         }
     }

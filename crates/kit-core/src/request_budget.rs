@@ -29,10 +29,26 @@ impl std::str::FromStr for RequestBudget {
 
 static BUDGET: OnceLock<RequestBudget> = OnceLock::new();
 
+tokio::task_local! {
+    static PREPARATION_BUDGET: RequestBudget;
+}
+
 impl RequestBudget {
-    /// Context recovery and speculative compaction always have a finite deadline.
+    /// Legacy ACP children accept only numeric budgets.
     pub fn seconds(self) -> u64 {
         self.0.unwrap_or(60)
+    }
+
+    /// Foreground compaction and context recovery must finish even for unbounded inference.
+    pub(crate) fn compaction_seconds(self) -> u64 {
+        self.0.unwrap_or(120)
+    }
+
+    /// Keep provider retry budgets inside preparation independent of foreground requests.
+    pub(crate) async fn during_preparation<F: Future>(seconds: u64, operation: F) -> F::Output {
+        PREPARATION_BUDGET
+            .scope(Self(Some(seconds)), operation)
+            .await
     }
 
     pub(crate) fn cli_value(self) -> String {
@@ -61,7 +77,9 @@ impl RequestBudget {
     }
 
     pub(crate) fn current() -> Self {
-        BUDGET.get().copied().unwrap_or_default()
+        PREPARATION_BUDGET
+            .try_with(|budget| *budget)
+            .unwrap_or_else(|_| BUDGET.get().copied().unwrap_or_default())
     }
 
     pub(crate) fn inference_client(
@@ -100,6 +118,34 @@ impl RequestBudget {
 #[allow(clippy::disallowed_methods, clippy::disallowed_macros)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn foreground_compaction_respects_explicit_budgets() {
+        assert_eq!(RequestBudget::default().compaction_seconds(), 120);
+        for seconds in [1, 60, 300, 3600] {
+            assert_eq!(
+                RequestBudget::try_from(seconds)
+                    .unwrap()
+                    .compaction_seconds(),
+                seconds
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preparation_scopes_provider_limits_to_its_own_request() {
+        let original = RequestBudget::current();
+        RequestBudget::during_preparation(270, async {
+            let budget = RequestBudget::current();
+            assert_eq!(budget.resilience().retry_budget, Duration::from_secs(270));
+            assert_eq!(
+                budget.subscription_resilience().retry_budget,
+                Duration::from_secs(270)
+            );
+        })
+        .await;
+        assert_eq!(RequestBudget::current(), original);
+    }
 
     #[test]
     fn finite_budget_preserves_attempt_limits_and_transient_status_policy() {
