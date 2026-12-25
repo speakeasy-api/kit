@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use agentkit_tools_core::ToolRequest;
@@ -85,13 +88,19 @@ impl Routes {
         }
     }
 
+    fn buses(&self, session: &str) -> Option<Arc<Buses>> {
+        self.lock()
+            .get(session)
+            .map(|route| Arc::clone(&route.buses))
+    }
+
+    #[cfg(test)]
     fn senders(
         &self,
         session: &str,
     ) -> Option<(broadcast::Sender<Update>, broadcast::Sender<Update>)> {
-        self.lock()
-            .get(session)
-            .map(|route| (route.buses.v1.clone(), route.buses.v2.clone()))
+        self.buses(session)
+            .map(|buses| (buses.v1.clone(), buses.v2.clone()))
     }
 
     fn subscriber_count(&self, session: &str) -> usize {
@@ -147,6 +156,7 @@ fn routes() -> &'static Routes {
 struct Buses {
     v1: broadcast::Sender<Update>,
     v2: broadcast::Sender<Update>,
+    published: AtomicU64,
 }
 
 impl Buses {
@@ -154,22 +164,27 @@ impl Buses {
         Self {
             v1: broadcast::channel(CAPACITY).0,
             v2: broadcast::channel(CAPACITY).0,
+            published: AtomicU64::new(0),
         }
     }
 }
 
 fn publish(update: Update) {
-    if let Some((v1, v2)) = routes().senders(&update.session) {
-        let send_v1 = !update.v2_only() && v1.receiver_count() > 0;
-        let send_v2 = v2.receiver_count() > 0;
+    if let Some(buses) = routes().buses(&update.session) {
+        let send_v1 = !update.v2_only() && buses.v1.receiver_count() > 0;
+        let send_v2 = buses.v2.receiver_count() > 0;
         if send_v1 && send_v2 {
-            let _ = v1.send(update.clone());
-            let _ = v2.send(update);
+            let _ = buses.v1.send(update.clone());
+            let _ = buses.v2.send(update);
         } else if send_v1 {
-            let _ = v1.send(update);
+            let _ = buses.v1.send(update);
         } else if send_v2 {
-            let _ = v2.send(update);
+            let _ = buses.v2.send(update);
         }
+        // Release after enqueuing onto the broadcast channels so any
+        // `Subscription::drain` that observes this increment is guaranteed to
+        // fence the already-published frame.
+        buses.published.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -450,6 +465,8 @@ impl Update {
 pub(super) struct Subscription {
     task: tokio::task::JoinHandle<()>,
     drains: tokio::sync::mpsc::Sender<Drain>,
+    buses: Arc<Buses>,
+    last_drained: AtomicU64,
 }
 
 type Drain = tokio::sync::oneshot::Sender<Result<(), agentkit_acp::AcpRuntimeError>>;
@@ -476,6 +493,8 @@ impl Subscription {
         session: String,
         send: impl Fn(Update) -> bool + Send + 'static,
     ) -> Self {
+        let buses = Arc::clone(&registration.buses);
+        let initial = buses.published.load(Ordering::Acquire);
         let (drains, commands) = tokio::sync::mpsc::channel(1);
         Self {
             task: tokio::spawn(async move {
@@ -483,18 +502,28 @@ impl Subscription {
                 forward(receiver, session, send, commands).await;
             }),
             drains,
+            buses,
+            last_drained: AtomicU64::new(initial),
         }
     }
 
     /// Fence already-published frames, not running tools. Only session finalization
     /// waits here; publication from an invocation stays synchronous and bounded.
     pub(super) async fn drain(&self) -> Result<(), agentkit_acp::AcpRuntimeError> {
+        let current = self.buses.published.load(Ordering::Acquire);
+        if current == self.last_drained.load(Ordering::Acquire) && !self.task.is_finished() {
+            return Ok(());
+        }
         let (reply, response) = tokio::sync::oneshot::channel();
         self.drains
             .send(reply)
             .await
             .map_err(|_| delivery_error())?;
-        response.await.map_err(|_| delivery_error())?
+        let result = response.await.map_err(|_| delivery_error())?;
+        if result.is_ok() {
+            self.last_drained.fetch_max(current, Ordering::Release);
+        }
+        result
     }
 }
 

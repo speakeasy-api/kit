@@ -500,7 +500,7 @@ async fn real_shell_cancellation_and_timeout_exit_terminal_before_failed_card() 
 
 #[tokio::test]
 async fn terminal_bursts_never_enter_the_v1_queue_with_mixed_clients() {
-    let buses = Buses::new();
+    let buses = Arc::new(Buses::new());
     let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
     let (drains, commands) = tokio::sync::mpsc::channel(1);
     let subscription = Subscription {
@@ -511,6 +511,8 @@ async fn terminal_bursts_never_enter_the_v1_queue_with_mixed_clients() {
             commands,
         )),
         drains,
+        buses: Arc::clone(&buses),
+        last_drained: AtomicU64::new(0),
     };
     let mut v2 = buses.v2.subscribe();
     let start = Update {
@@ -602,6 +604,7 @@ impl Buses {
             let _ = self.v1.send(update.clone());
         }
         let _ = self.v2.send(update);
+        self.published.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -776,4 +779,35 @@ fn dual_protocol_subscribers_share_arc_payload_and_decode_without_cloning() {
     let done_v2 = rx_v2.try_recv().unwrap();
     assert!(done_v1.v1().is_ok());
     assert!(done_v2.v2().is_ok());
+}
+
+#[tokio::test]
+async fn idle_drain_fast_path_fences_publications_and_surfaces_stopped_forwarder() {
+    let session = "idle-drain-fast-path";
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let subscription =
+        Subscription::start_v2(session.into(), move |update| send.send(update).is_ok());
+    // Idle drain with no publications succeeds immediately.
+    subscription.drain().await.unwrap();
+    assert!(receive.try_recv().is_err());
+
+    // Publishing an update advances the published counter and forces a real fence.
+    let req = request(session, "shell", json!({"command": "echo hi"}));
+    let inv = Invocation::start(&req, None).unwrap();
+    inv.finish(true);
+    subscription.drain().await.unwrap();
+    assert!(receive.try_recv().is_ok());
+    assert!(receive.try_recv().is_ok());
+
+    // Subsequent idle drain returns Ok with no new frames.
+    subscription.drain().await.unwrap();
+
+    // Closing the delivery receiver causes the next failure to stop the forwarder;
+    // even if no new publications happen afterward, drain must surface the failure.
+    drop(receive);
+    let req2 = request(session, "shell", json!({"command": "echo fail"}));
+    let inv2 = Invocation::start(&req2, None).unwrap();
+    inv2.finish(true);
+    assert!(subscription.drain().await.is_err());
+    assert!(subscription.drain().await.is_err());
 }

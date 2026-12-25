@@ -3855,32 +3855,94 @@ async fn connect_stdio(component: impl ConnectTo<Client>) -> Result<(), AcpRunti
                 }
             }
         });
-    let (send, mut receive) = tokio::sync::mpsc::channel::<(
-        String,
-        tokio::sync::oneshot::Sender<std::io::Result<()>>,
-    )>(1);
+    enum Outgoing {
+        Line(String),
+        Flush(tokio::sync::oneshot::Sender<std::io::Result<()>>),
+    }
+
+    let (send, mut receive) = tokio::sync::mpsc::channel::<Outgoing>(64);
+    let flush_tx = send.clone();
+    // Leaf mutex written once by the stdout thread immediately before exiting
+    // on write error, and read only after the channel closes.
+    let write_error = Arc::new(std::sync::Mutex::new(None::<std::io::Error>));
+    let thread_error = Arc::clone(&write_error);
     std::thread::Builder::new()
         .name("kit-acp-stdout".into())
         .spawn(move || {
-            while let Some((line, reply)) = receive.blocking_recv() {
-                let mut stdout = std::io::stdout().lock();
-                let result = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
-                let failed = result.is_err();
-                let _ = reply.send(result);
-                if failed {
-                    break;
+            let mut batch = Vec::with_capacity(4096);
+            while let Some(first) = receive.blocking_recv() {
+                batch.clear();
+                let mut pending_flush = None;
+                match first {
+                    Outgoing::Line(line) => {
+                        batch.extend_from_slice(line.as_bytes());
+                        batch.push(b'\n');
+                    }
+                    Outgoing::Flush(reply) => {
+                        pending_flush = Some(reply);
+                    }
+                }
+                if pending_flush.is_none() {
+                    while let Ok(next) = receive.try_recv() {
+                        match next {
+                            Outgoing::Line(line) => {
+                                batch.extend_from_slice(line.as_bytes());
+                                batch.push(b'\n');
+                            }
+                            Outgoing::Flush(reply) => {
+                                pending_flush = Some(reply);
+                                break;
+                            }
+                        }
+                    }
+                }
+                let result = if batch.is_empty() {
+                    Ok(())
+                } else {
+                    let mut stdout = std::io::stdout().lock();
+                    stdout.write_all(&batch).and_then(|()| stdout.flush())
+                };
+                match result {
+                    Ok(()) => {
+                        if let Some(reply) = pending_flush {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        let kind = err.kind();
+                        if let Some(reply) = pending_flush {
+                            let _ = reply.send(Err(err));
+                            if let Ok(mut guard) = thread_error.lock() {
+                                *guard = Some(std::io::Error::new(kind, "ACP stdout write failed"));
+                            }
+                        } else if let Ok(mut guard) = thread_error.lock() {
+                            *guard = Some(err);
+                        }
+                        break;
+                    }
                 }
             }
         })
         .map_err(|error| AcpRuntimeError::Sdk(error.to_string()))?;
-    let outgoing = futures_util::sink::unfold(send, async |send, line: String| {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        send.send((line, reply))
-            .await
-            .map_err(std::io::Error::other)?;
-        result.await.map_err(std::io::Error::other)??;
-        Ok::<_, std::io::Error>(send)
-    });
+    let outgoing = futures_util::sink::unfold(
+        (send, Arc::clone(&write_error)),
+        async |(send, write_error), line: String| {
+            if send.send(Outgoing::Line(line)).await.is_err() {
+                let err = write_error
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                    .unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "ACP stdout writer closed",
+                        )
+                    });
+                return Err(err);
+            }
+            Ok::<_, std::io::Error>((send, write_error))
+        },
+    );
     let transport = agent_client_protocol::Lines::new(Box::pin(outgoing), Box::pin(incoming));
     // On a tie, report the connection outcome before EOF. Both outcomes were
     // permitted by the former unbiased race; connection errors stay visible.
@@ -3893,8 +3955,18 @@ async fn connect_stdio(component: impl ConnectTo<Client>) -> Result<(), AcpRunti
         }
     };
     match outcome {
-        Some(result) => result.map_err(|error| AcpRuntimeError::Sdk(error.to_string())),
-        None => Ok(()),
+        Some(result) => {
+            let (reply, flushed) = tokio::sync::oneshot::channel();
+            if flush_tx.send(Outgoing::Flush(reply)).await.is_ok() {
+                drop(flush_tx);
+                let _ = flushed.await;
+            }
+            result.map_err(|error| AcpRuntimeError::Sdk(error.to_string()))
+        }
+        None => {
+            drop(flush_tx);
+            Ok(())
+        }
     }
 }
 

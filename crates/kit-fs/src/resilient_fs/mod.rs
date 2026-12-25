@@ -1291,6 +1291,19 @@ impl Fs {
     fn authority(&self, path: &Path) -> io::Result<()> {
         self.check_authority(path, None)
     }
+    #[doc(hidden)]
+    pub fn check_lease(&self) -> io::Result<()> {
+        if let Some(l) = &self.lease {
+            l.check()?;
+        }
+        Ok(())
+    }
+    #[doc(hidden)]
+    pub fn same_lease(&self, lease: &Lease) -> bool {
+        self.lease
+            .as_ref()
+            .is_some_and(|held| Arc::ptr_eq(held, &lease.inner))
+    }
     fn check_authority(&self, path: &Path, pin: Option<&mut AppendParent>) -> io::Result<()> {
         if let Some(l) = &self.lease {
             l.check_inner(pin)?;
@@ -1725,10 +1738,112 @@ impl Fs {
             Err(e) => Err(e),
         }
     }
+    /// Fast 1-walk lease-fenced append for a private journal on `DiskBackend`.
+    /// Verifies lease authority, symlink-free readable ancestors (including
+    /// ACLs), fresh `openat` write/append permissions, private ownership,
+    /// identity, length, and ctime in one root traversal, then enforces a full
+    /// `sync_all` durability barrier (`F_BARRIERFSYNC` + `F_FULLFSYNC` on macOS).
+    /// Falls back to `try_append_private` on non-`DiskBackend` implementations
+    /// or unleased handles.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub fn try_append_private_guarded(
+        &self,
+        path: &Path,
+        previous: &Metadata,
+        expected: &[u8],
+        record: &[u8],
+    ) -> io::Result<Option<Metadata>> {
+        use std::os::unix::fs::MetadataExt;
+
+        let Some(lease) = &self.lease else {
+            return self.try_append_private(path, previous, expected, record);
+        };
+        let mut pin = AppendParent::empty();
+        lease.check_inner(Some(&mut pin))?;
+        let path = if pin.is_canonical_sibling(path) {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(self.norm(path)?)
+        };
+        if !path.starts_with(&lease.scope) {
+            return Err(error(
+                io::ErrorKind::PermissionDenied,
+                "mutation outside lease scope",
+            ));
+        }
+        let options = DiskOpenOptions {
+            write: true,
+            append: true,
+            ..Default::default()
+        };
+        let Some(preflight) = self
+            .service
+            .backend
+            .open_sibling_append(&path, &options, &pin)
+        else {
+            return self.try_append_private(&path, previous, expected, record);
+        };
+        let mut file = match preflight? {
+            WritePreflight::Existing(Ok(file)) => file,
+            WritePreflight::Existing(Err(e)) if !self.bufferable(&e) => return Err(e),
+            WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => return Ok(None),
+        };
+        // Reserve in-flight lease authority before releasing the service state
+        // lock so foreign registries cannot reacquire the lease while the
+        // single-writer `sync_all` barrier runs unlocked.
+        let _pending_lease = PendingLease::new(lease.authority.clone());
+        {
+            let state = self.state()?;
+            if !state.pending.is_empty()
+                || !state.entries.is_empty()
+                || !state.redirects.is_empty()
+                || state
+                    .lost_creates
+                    .iter()
+                    .any(|p| p.as_path() == path.as_ref())
+            {
+                return Ok(None);
+            }
+            for object in state.objects.iter().filter_map(|object| object.upgrade()) {
+                let held = lock(&object)?;
+                if held.path.as_deref() == Some(path.as_ref())
+                    || same_disk_identity(held.meta.disk_identity, previous.disk_identity())
+                {
+                    return Ok(None);
+                }
+            }
+        }
+        let (meta, disk_identity) = file.metadata_and_identity()?;
+        // SAFETY: geteuid has no preconditions.
+        let owner = unsafe { libc::geteuid() };
+        let private = |m: &std::fs::Metadata| {
+            m.uid() == owner && m.mode() & 0o7777 == 0o600 && m.nlink() == 1
+        };
+        if !private(&meta)
+            || meta.len() != expected.len() as u64
+            || previous.unix_ctime() != Some((meta.ctime(), meta.ctime_nsec()))
+            || !same_disk_identity(previous.disk_identity(), disk_identity)
+        {
+            return Ok(None);
+        }
+        if let Err(error) = file.write_all(record).and_then(|()| file.sync_all()) {
+            // A failed rollback can leave a torn final record. Never retry an
+            // append or build an overlay on it; the caller has a full snapshot.
+            let _ = file.set_len(meta.len()).and_then(|()| file.sync_all());
+            return Err(error);
+        }
+        let after = file.metadata()?;
+        if !private(&after) || after.len() != meta.len().saturating_add(record.len() as u64) {
+            return Ok(None);
+        }
+        Ok(Some(Metadata::disk(after, disk_identity)))
+    }
+
     /// Extend an unchanged private journal without replacing its directory entry.
     /// The caller owns the single-writer lease, frames crash-tolerant records,
     /// and must replace the complete image on None or error. No write is queued
-    /// here: only a completed full file barrier returns a new append stamp.
+    /// here: only a completed `sync_all` barrier returns a new append stamp.
     #[cfg(unix)]
     #[doc(hidden)]
     pub fn try_append_private(
@@ -1740,7 +1855,24 @@ impl Fs {
     ) -> io::Result<Option<Metadata>> {
         use std::os::unix::fs::MetadataExt;
 
-        let path = self.norm(path)?;
+        let mut initial_pin = AppendParent::empty();
+        let (path, prechecked_authority) = if let Some(lease) = &self.lease {
+            lease.check_inner(Some(&mut initial_pin))?;
+            let normalized = if initial_pin.is_canonical_sibling(path) {
+                path.to_path_buf()
+            } else {
+                self.norm(path)?
+            };
+            if !normalized.starts_with(&lease.scope) {
+                return Err(error(
+                    io::ErrorKind::PermissionDenied,
+                    "mutation outside lease scope",
+                ));
+            }
+            (normalized, true)
+        } else {
+            (self.norm(path)?, false)
+        };
         let mut state = self.state()?;
         // Never bypass a pending namespace operation, or change an inode
         // underneath a live object whose image and cursor would become stale.
@@ -1760,8 +1892,7 @@ impl Fs {
         };
         if !Self::needs_rebase(&state) && available(&state)? {
             // Under the state lock there is no replay or dirty rebase to
-            // authorize. Keep accounting and pruning; preflight_open checks
-            // the lease and scope before the first filesystem operation.
+            // authorize. Keep accounting and pruning.
             self.rebase(&mut state)?;
             Self::prune(&mut state);
         } else {
@@ -1772,12 +1903,36 @@ impl Fs {
         }
         let options = DiskOpenOptions {
             read: true,
+            write: true,
             append: true,
             ..Default::default()
         };
-        let Some(mut file) = self.preflight_open(&state, &path, options, AppendParent::empty())?
-        else {
-            return Ok(None);
+        let mut file = if prechecked_authority
+            && state.entries.is_empty()
+            && state.pending.is_empty()
+            && state.redirects.is_empty()
+            && let Some(preflight) =
+                self.service
+                    .backend
+                    .open_sibling_append(&path, &options, &initial_pin)
+        {
+            match preflight? {
+                WritePreflight::Existing(Ok(file)) => file,
+                WritePreflight::Existing(Err(e)) if !self.bufferable(&e) => return Err(e),
+                WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => {
+                    let Some(file) =
+                        self.preflight_open(&state, &path, options, AppendParent::empty())?
+                    else {
+                        return Ok(None);
+                    };
+                    file
+                }
+            }
+        } else {
+            let Some(file) = self.preflight_open(&state, &path, options, initial_pin)? else {
+                return Ok(None);
+            };
+            file
         };
         let meta = file.metadata()?;
         // SAFETY: geteuid has no preconditions.
@@ -1800,19 +1955,13 @@ impl Fs {
                 return Ok(None);
             }
         }
-        // Share the fresh post-prefix name walk with the first lease
-        // lookup only. No directory survives the write or full sync.
-        let named = match self.service.backend.append_identity(&path) {
-            Some(result) => {
-                let (named, mut pin) = result?;
-                self.check_authority(&path, Some(&mut pin))?;
-                Some(named)
-            }
-            None => {
-                let named = self.service.backend.identity(&path, false)?;
-                self.authority(&path)?;
-                named
-            }
+        // Recheck lease ownership and sibling identity in one fresh root walk
+        // after reading the prefix and before writing the new batch.
+        let mut pre_pin = AppendParent::empty();
+        self.check_authority(&path, Some(&mut pre_pin))?;
+        let named = match self.service.backend.sibling_identity(&path, &pre_pin) {
+            Some(result) => Some(result?),
+            None => self.service.backend.identity(&path, false)?,
         };
         let verified = file.metadata()?;
         if !same_disk_identity(previous.disk_identity(), named)
@@ -1828,11 +1977,16 @@ impl Fs {
             let _ = file.set_len(meta.len()).and_then(|()| file.sync_all());
             return Err(error);
         }
-        self.authority(&path)?;
+        let mut post_pin = AppendParent::empty();
+        self.check_authority(&path, Some(&mut post_pin))?;
+        let post_named = match self.service.backend.sibling_identity(&path, &post_pin) {
+            Some(result) => Some(result?),
+            None => self.service.backend.identity(&path, false)?,
+        };
         let after = file.metadata()?;
         if !private(&after)
             || after.len() != meta.len().saturating_add(record.len() as u64)
-            || !same_disk_identity(named, self.service.backend.identity(&path, false)?)
+            || !same_disk_identity(named, post_named)
         {
             return Ok(None);
         }
@@ -2663,6 +2817,65 @@ impl Fs {
             .backend
             .read_sidecar_snapshot(&source, preferred.file_name()?, alternate)
     }
+    /// Validate this handle's lease in one fresh root traversal and, when the
+    /// namespace is clean, read the preferred/alternate sidecar and source
+    /// mtime directly from that verified directory descriptor. Returns `Err` on
+    /// lease loss, `Ok(None)` when the caller must fall back to ordinary reads.
+    #[doc(hidden)]
+    pub fn read_leased_sidecar_snapshot(
+        &self,
+        source: &Path,
+        preferred: &Path,
+        alternate: Option<&Path>,
+    ) -> io::Result<Option<(Sidecar, SystemTime)>> {
+        let Some(lease) = &self.lease else {
+            return Ok(None);
+        };
+        let Some(directory) = source.parent() else {
+            return Ok(None);
+        };
+        if source.components().any(|part| part == Component::ParentDir)
+            || preferred.parent() != Some(directory)
+            || alternate.is_some_and(|p| p.parent() != Some(directory))
+        {
+            return Ok(None);
+        }
+        let Some(preferred_name) = preferred.file_name() else {
+            return Ok(None);
+        };
+        let alternate_name = match alternate {
+            Some(path) => match path.file_name() {
+                Some(name) => Some(name),
+                None => return Ok(None),
+            },
+            None => None,
+        };
+        {
+            let s = self.state()?;
+            if !s.entries.is_empty() || !s.pending.is_empty() || !s.redirects.is_empty() {
+                return Ok(None);
+            }
+        }
+        let mut pin = AppendParent::empty();
+        lease.check_inner(Some(&mut pin))?;
+        let source = if pin.is_canonical_sibling(source) {
+            Cow::Borrowed(source)
+        } else {
+            Cow::Owned(self.norm(source)?)
+        };
+        if !source.starts_with(&lease.scope) {
+            return Err(error(
+                io::ErrorKind::PermissionDenied,
+                "read outside lease scope",
+            ));
+        }
+        Ok(self.service.backend.read_sidecar_snapshot_in_parent(
+            &pin,
+            &source,
+            preferred_name,
+            alternate_name,
+        ))
+    }
     /// Fetch metadata for multiple direct children of `dir`, amortizing
     /// directory canonicalization and ancestor symlink checks on the clean-disk
     /// fast path. Falls back to per-path `metadata` when overlay/pending state exists.
@@ -2813,6 +3026,23 @@ impl Fs {
         self.replace_impl(path.as_ref(), contents, true, Replacement::Replace)
             .map(drop)
     }
+    /// Atomically replace a best-effort private sidecar (such as a generated
+    /// session title) using `sync_data` instead of full NVMe `sync_all` +
+    /// directory sync barriers. Preserves atomic rename, 0600 permissions,
+    /// lease fencing, and ACL write preflight; falls back to the resilient
+    /// path when overlays or bufferable faults are active.
+    #[doc(hidden)]
+    pub fn replace_private_data<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
+        let path = self.norm(path.as_ref())?;
+        if self
+            .try_replace_private_unlocked(&path, contents, Replacement::Replace, false)?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.replace_impl(&path, contents, true, Replacement::Replace)
+            .map(drop)
+    }
     pub fn create_new<P: AsRef<Path>>(&self, path: P, contents: &[u8]) -> io::Result<()> {
         self.replace_impl(path.as_ref(), contents, false, Replacement::CreateNew)
             .map(drop)
@@ -2841,6 +3071,355 @@ impl Fs {
         self.replace_impl(path, contents, true, Replacement::LeasedCache)
     }
 
+    fn try_replace_private_unlocked(
+        &self,
+        path: &Path,
+        contents: &[u8],
+        replacement: Replacement,
+        full_sync: bool,
+    ) -> io::Result<Option<Option<Metadata>>> {
+        let directory = path.parent().ok_or_else(|| {
+            error(
+                io::ErrorKind::InvalidInput,
+                "replacement path has no parent",
+            )
+        })?;
+        struct AbandonOnDrop<'a> {
+            fs: &'a Fs,
+            action: Option<Action>,
+        }
+        impl Drop for AbandonOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(action) = self.action.take() {
+                    self.fs.abandon(&action);
+                }
+            }
+        }
+        let (data, perms, action) = {
+            let mut s = self.state()?;
+            if !s.pending.is_empty() || !s.entries.is_empty() || !s.redirects.is_empty() {
+                return Ok(None);
+            }
+            for object in s.objects.iter().filter_map(|w| w.upgrade()) {
+                if lock(&object)?.path.as_ref() == Some(&path.to_path_buf()) {
+                    return Ok(None);
+                }
+            }
+            let perms = self.new_permissions(&s, path, true, false)?;
+            let data = Arc::new(bytes(contents)?);
+            let action = Self::put_action(
+                &mut s,
+                path,
+                Image::memory(data.clone()),
+                perms.clone(),
+                false,
+                None,
+            );
+            (data, perms, action)
+        };
+        // Reserve in-flight lease authority before releasing the state lock so
+        // a foreign registry cannot reacquire the lease while this write runs.
+        let mut pending_lease = self
+            .lease
+            .as_ref()
+            .map(|c| PendingLease::new(c.authority.clone()));
+        let mut guard = AbandonOnDrop {
+            fs: self,
+            action: Some(action),
+        };
+        self.authority(path)?;
+        self.secure_path_disk(path, false)?;
+        let b = &self.service.backend;
+        match b.metadata(directory, false) {
+            Ok(parent) => {
+                if !parent.is_dir() {
+                    return Err(error(
+                        io::ErrorKind::NotADirectory,
+                        "replacement parent changed",
+                    ));
+                }
+                if parent.permissions().readonly() {
+                    return Err(error(
+                        io::ErrorKind::PermissionDenied,
+                        "parent directory is read-only",
+                    ));
+                }
+            }
+            Err(e) if self.bufferable(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        match b.metadata(path, false) {
+            Ok(m) => {
+                #[cfg(unix)]
+                let linked = {
+                    use std::os::unix::fs::MetadataExt;
+                    m.nlink() > 1
+                };
+                #[cfg(not(unix))]
+                let linked = false;
+                validate_write_target(m.is_file(), linked, m.permissions().readonly())?;
+                // Match `preflight_open`: open the existing target for write so
+                // kernel ACLs (such as macOS `deny write,append`) reject
+                // replacement rather than letting atomic rename bypass them.
+                match b.open(
+                    path,
+                    &DiskOpenOptions {
+                        write: true,
+                        ..Default::default()
+                    },
+                ) {
+                    Ok(_) => {}
+                    Err(e) if self.bufferable(&e) => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) if self.bufferable(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let stage_res: io::Result<()> = (|| {
+            let Some(Action::Put {
+                temp,
+                temp_file,
+                parent_identity,
+                image,
+                permissions,
+                stage,
+                ..
+            }) = guard.action.as_mut()
+            else {
+                return Err(error(io::ErrorKind::InvalidData, "missing put action"));
+            };
+            *parent_identity = b.identity(directory, false)?;
+            if parent_identity.is_none() {
+                return Err(error(
+                    io::ErrorKind::PermissionDenied,
+                    "replacement parent identity unavailable",
+                ));
+            }
+            let file = b.open(
+                temp,
+                &DiskOpenOptions {
+                    read: true,
+                    write: true,
+                    create_new: true,
+                    private: true,
+                    ..Default::default()
+                },
+            )?;
+            let file_arc = Arc::new(Mutex::new(file));
+            *temp_file = Some(file_arc.clone());
+            *stage = 1;
+            let mut file = lock(&file_arc)?;
+            #[cfg(unix)]
+            let named = b.metadata(temp, false)?;
+            if !same_disk_identity(file.identity()?, b.identity(temp, false)?)
+                || !same_disk_identity(*parent_identity, b.identity(directory, false)?)
+            {
+                return Err(error(
+                    io::ErrorKind::PermissionDenied,
+                    "temporary file or parent identity changed",
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if named.nlink() != 1 {
+                    return Err(error(
+                        io::ErrorKind::PermissionDenied,
+                        "temporary file is hard-linked",
+                    ));
+                }
+            }
+            file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
+            file.set_permissions(permissions.clone())?;
+            image.write_to(&mut **file)?;
+            if full_sync {
+                file.sync_all()?;
+            } else {
+                file.sync_data()?;
+            }
+            *stage = 2;
+            Ok(())
+        })();
+        if let Err(e) = stage_res {
+            if !self.bufferable(&e) {
+                return Err(e);
+            }
+            let Some(action) = guard.action.take() else {
+                return Err(e);
+            };
+            let mut s = self.state()?;
+            self.buffer_unlocked_put(
+                &mut s,
+                path,
+                action,
+                data,
+                perms,
+                replacement,
+                pending_lease.take(),
+            )?;
+            return Ok(Some(None));
+        }
+        // Serialize rename against namespace mutations and overlays without
+        // holding the global state lock across file.sync_all or sync_directory.
+        {
+            let mut s = self.state()?;
+            let clean = s.pending.is_empty()
+                && s.entries.is_empty()
+                && s.redirects.is_empty()
+                && !s.objects.iter().filter_map(|w| w.upgrade()).any(|obj| {
+                    lock(&obj)
+                        .map(|o| o.path.as_ref() == Some(&path.to_path_buf()))
+                        .unwrap_or(true)
+                });
+            if !clean {
+                return Ok(None);
+            }
+            self.authority(path)?;
+            let rename_res: io::Result<()> = (|| {
+                let Some(Action::Put {
+                    temp,
+                    temp_file,
+                    parent_identity,
+                    stage,
+                    ..
+                }) = guard.action.as_mut()
+                else {
+                    return Err(error(io::ErrorKind::InvalidData, "missing put action"));
+                };
+                let file_arc = temp_file.as_ref().ok_or_else(|| {
+                    error(io::ErrorKind::InvalidData, "missing temporary descriptor")
+                })?;
+                let file = lock(file_arc)?;
+                #[cfg(unix)]
+                let named = b.metadata(temp, false)?;
+                if !same_disk_identity(file.identity()?, b.identity(temp, false)?)
+                    || !same_disk_identity(*parent_identity, b.identity(directory, false)?)
+                {
+                    return Err(error(
+                        io::ErrorKind::PermissionDenied,
+                        "temporary file or parent identity changed",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if named.nlink() != 1 {
+                        return Err(error(
+                            io::ErrorKind::PermissionDenied,
+                            "temporary file is hard-linked",
+                        ));
+                    }
+                }
+                b.rename(temp, path)?;
+                drop(file);
+                *temp_file = None;
+                *stage = 3;
+                Ok(())
+            })();
+            if let Err(e) = rename_res {
+                if !self.bufferable(&e) {
+                    return Err(e);
+                }
+                let Some(action) = guard.action.take() else {
+                    return Err(e);
+                };
+                self.buffer_unlocked_put(
+                    &mut s,
+                    path,
+                    action,
+                    data,
+                    perms,
+                    replacement,
+                    pending_lease.take(),
+                )?;
+                return Ok(Some(None));
+            }
+            if let Some(Action::Put { image, .. }) = guard.action.as_mut() {
+                *image = Image::memory(Arc::new(Zeroizing::new(Vec::new())));
+            }
+        }
+        if full_sync && let Err(e) = b.sync_directory(directory) {
+            let Some(action) = guard.action.take() else {
+                return Err(e);
+            };
+            let mut s = self.state()?;
+            self.buffer_unlocked_put(
+                &mut s,
+                path,
+                action,
+                data,
+                perms,
+                replacement,
+                pending_lease.take(),
+            )?;
+            return Ok(Some(None));
+        }
+        guard.action = None;
+        drop(pending_lease);
+        if replacement == Replacement::LeasedCache {
+            self.authority(path)?;
+            return self.disk_metadata(path).map(|m| Some(Some(m)));
+        }
+        Ok(Some(None))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn buffer_unlocked_put(
+        &self,
+        s: &mut State,
+        path: &Path,
+        mut action: Action,
+        data: Arc<Zeroizing<Vec<u8>>>,
+        perms: Permissions,
+        replacement: Replacement,
+        lease: Option<PendingLease>,
+    ) -> io::Result<()> {
+        if s.pending.try_reserve(1).is_err()
+            || s.entries.try_reserve(1).is_err()
+            || s.objects.try_reserve(1).is_err()
+        {
+            self.abandon(&action);
+            return Err(allocation_oom());
+        }
+        if let Err(e) = self.reserve(s, action.bytes().saturating_mul(2), 1) {
+            self.abandon(&action);
+            return Err(e);
+        }
+        let meta = Metadata {
+            identity: next_identity(),
+            disk_identity: None,
+            disk: None,
+            unix_ctime: None,
+            kind: FileType {
+                file: true,
+                dir: false,
+                symlink: false,
+            },
+            len: data.len() as u64,
+            permissions: perms,
+            modified: SystemTime::now(),
+        };
+        let object = Arc::new(Mutex::new(Object::memory(data, meta)));
+        if let Action::Put {
+            object: slot,
+            discard_if_fenced,
+            ..
+        } = &mut action
+        {
+            *slot = Some(Arc::downgrade(&object));
+            *discard_if_fenced = replacement == Replacement::LeasedCache;
+        }
+        s.pending.push_back(Pending { action, lease });
+        crate::storage_runtime::notify_recovery_worker();
+        Self::entry(s, path.to_path_buf(), Some(object))?;
+        self.rebase(s)?;
+        Self::prune(s);
+        Ok(())
+    }
+
     fn replace_impl(
         &self,
         path: &Path,
@@ -2851,6 +3430,15 @@ impl Fs {
         let new_object = replacement != Replacement::Write;
         let create_new = replacement == Replacement::CreateNew;
         let path = self.norm(path)?;
+        if self.service.best_effort
+            && private
+            && !create_new
+            && matches!(replacement, Replacement::Replace | Replacement::LeasedCache)
+            && let Some(result) =
+                self.try_replace_private_unlocked(&path, contents, replacement, true)?
+        {
+            return Ok(result);
+        }
         let mut s = self.state()?;
         self.recover_before(&mut s)?;
         if create_new {
@@ -3918,15 +4506,128 @@ impl File {
         }
         drop(s);
         // As in the owner's normal existence check, do not serialize unrelated
-        // sessions behind a potentially slow lease or metadata read.
-        if let Err(error) = lease.check() {
+        // sessions behind a potentially slow lease or metadata read. Share the
+        // post-token lease parent with the adjacent append open when supported.
+        let mut pin = AppendParent::empty();
+        if let Err(error) = lease.inner.check_inner(Some(&mut pin)) {
             return Ok(if error.kind() == io::ErrorKind::NotFound {
                 GuardedAppend::Fallback
             } else {
                 GuardedAppend::LeaseFailed(error)
             });
         }
-        let path = self.fs.norm(path)?;
+        let path = if pin.is_canonical_sibling(path) {
+            Cow::Borrowed(path)
+        } else {
+            Cow::Owned(self.fs.norm(path)?)
+        };
+        if !path.starts_with(&lease.inner.scope) {
+            return Ok(GuardedAppend::LeaseFailed(error(
+                io::ErrorKind::PermissionDenied,
+                "mutation outside lease scope",
+            )));
+        }
+        let open_opts = DiskOpenOptions {
+            write: true,
+            append: true,
+            ..Default::default()
+        };
+        let preflight = match self
+            .fs
+            .service
+            .backend
+            .open_sibling_append(&path, &open_opts, &pin)
+        {
+            Some(result) => result?,
+            None => self
+                .fs
+                .service
+                .backend
+                .preflight_append(&path, &open_opts, pin)?,
+        };
+        let preopened = match preflight {
+            WritePreflight::Existing(Ok(file)) => Some(file),
+            WritePreflight::Existing(Err(e)) if !self.fs.bufferable(&e) => {
+                return Ok(GuardedAppend::Attempted(Err(e)));
+            }
+            WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => None,
+        };
+        if let Some(mut writable) = preopened {
+            let mut s = self.fs.state()?;
+            if !s.pending.is_empty()
+                || !s.entries.is_empty()
+                || !s.redirects.is_empty()
+                || s.lost_creates.iter().any(|p| p.as_path() == path.as_ref())
+                || lock(&lease.inner.fenced)?.is_some()
+            {
+                return Ok(GuardedAppend::Fallback);
+            }
+            for object in s.objects.iter().filter_map(|object| object.upgrade()) {
+                let object = lock(&object)?;
+                if object.dirty && object.path.is_some() && object.meta.is_file() {
+                    return Ok(GuardedAppend::Fallback);
+                }
+            }
+            let mut cursor = lock(&self.cursor)?;
+            let mut object = lock(&self.object)?;
+            if object.path.as_deref() != Some(path.as_ref())
+                || object.dirty
+                || !matches!(object.image.source, Source::Native(_))
+            {
+                return Ok(GuardedAppend::Fallback);
+            }
+            let (meta, disk_identity) = match &object.image.source {
+                Source::Native(native) => lock(native)?.metadata_and_identity()?,
+                _ => return Ok(GuardedAppend::Fallback),
+            };
+            let (writable_meta, writable_identity) = writable.metadata_and_identity()?;
+            if disk_identity.is_none()
+                || !same_disk_identity(disk_identity, object.meta.disk_identity)
+                || !same_disk_identity(disk_identity, writable_identity)
+                || writable_meta.len() != meta.len()
+            {
+                return Ok(GuardedAppend::Fallback);
+            }
+            let start = meta.len();
+            let end = start
+                .checked_add(data.len() as u64)
+                .ok_or_else(allocation_oom)?;
+            object.image.base_len = start;
+            object.image.len = start;
+            let identity = object.meta.identity;
+            object.meta = Metadata::disk(meta, disk_identity);
+            object.meta.identity = identity;
+            drop(object);
+            match writable.write_all(data).and_then(|()| writable.sync_data()) {
+                Ok(()) => {
+                    let mut object = lock(&self.object)?;
+                    object.image.base_len = end;
+                    object.image.len = end;
+                    object.meta.len = end;
+                    object.meta.modified = SystemTime::now();
+                    object.meta.disk = None;
+                    *cursor = end;
+                    drop(object);
+                    drop(cursor);
+                    self.fs.rebase(&mut s)?;
+                    Fs::prune(&mut s);
+                    return Ok(GuardedAppend::Attempted(Ok(())));
+                }
+                Err(e) => {
+                    let rolled_back = writable
+                        .set_len(start)
+                        .and_then(|()| writable.metadata())
+                        .is_ok_and(|meta| meta.len() == start);
+                    if !rolled_back || !self.fs.bufferable(&e) {
+                        return Ok(GuardedAppend::Attempted(Err(e)));
+                    }
+                    drop(cursor);
+                    drop(s);
+                    let res = self.mutate(None, data, None).and_then(|_| self.sync_data());
+                    return Ok(GuardedAppend::Attempted(res));
+                }
+            }
+        }
         // Walk the live path after checking ownership. A detached lease
         // parent must not hide a missing transcript from owner recovery.
         let inspected = match self.fs.service.backend.append_identity(&path) {
@@ -3942,7 +4643,7 @@ impl File {
         if !s.pending.is_empty()
             || !s.entries.is_empty()
             || !s.redirects.is_empty()
-            || s.lost_creates.contains(&path)
+            || s.lost_creates.iter().any(|p| p.as_path() == path.as_ref())
             || lock(&lease.inner.fenced)?.is_some()
         {
             return Ok(GuardedAppend::Fallback);
@@ -3954,7 +4655,7 @@ impl File {
             }
         }
         let object = lock(&self.object)?;
-        if object.path.as_ref() != Some(&path)
+        if object.path.as_deref() != Some(path.as_ref())
             || object.dirty
             || !matches!(object.image.source, Source::Native(_))
             || !same_disk_identity(named, object.meta.disk_identity)
