@@ -4845,3 +4845,303 @@ fn try_append_private_guarded_rejects_post_sync_rename_and_unlocked_replace_chec
         io::ErrorKind::NotFound
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn guarded_fast_paths_recheck_live_authority_and_names_at_write_and_sync_boundaries() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Hook {
+        None,
+        PauseAfterPrefixRead,
+        PauseAfterSiblingOpen,
+        FailPublishedMetaOnce,
+        PauseInDirSync,
+    }
+    struct BoundaryBackend {
+        disk: DiskBackend,
+        hook: Arc<Mutex<Hook>>,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        fired: Arc<AtomicBool>,
+    }
+    struct BoundaryFile {
+        inner: Box<dyn BackendFile>,
+        hook: Arc<Mutex<Hook>>,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        fired: Arc<AtomicBool>,
+        is_temp: bool,
+    }
+    impl Read for BoundaryFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            if n == 0
+                && *self.hook.lock().unwrap() == Hook::PauseAfterPrefixRead
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            Ok(n)
+        }
+    }
+    impl Write for BoundaryFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for BoundaryFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl BackendFile for BoundaryFile {
+        fn metadata(&self) -> io::Result<native::Metadata> {
+            self.inner.metadata()
+        }
+        fn identity(&self) -> io::Result<Option<FileIdentity>> {
+            self.inner.identity()
+        }
+        fn metadata_and_identity(&self) -> io::Result<(native::Metadata, Option<FileIdentity>)> {
+            if self.is_temp
+                && *self.hook.lock().unwrap() == Hook::FailPublishedMetaOnce
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            let res = self.inner.metadata_and_identity()?;
+            if !self.is_temp
+                && *self.hook.lock().unwrap() == Hook::PauseAfterSiblingOpen
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            Ok(res)
+        }
+        fn set_len(&self, size: u64) -> io::Result<()> {
+            self.inner.set_len(size)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn sync_all(&self) -> io::Result<()> {
+            self.inner.sync_all()
+        }
+        fn set_permissions(&self, p: Permissions) -> io::Result<()> {
+            self.inner.set_permissions(p)
+        }
+    }
+    impl Backend for BoundaryBackend {
+        fn supports_sibling_append(&self) -> bool {
+            true
+        }
+        fn sibling_identity(
+            &self,
+            path: &Path,
+            pin: &AppendParent,
+        ) -> Option<io::Result<FileIdentity>> {
+            self.disk.sibling_identity(path, pin)
+        }
+        fn open_sibling_append(
+            &self,
+            path: &Path,
+            options: &DiskOpenOptions,
+            pin: &AppendParent,
+        ) -> Option<io::Result<WritePreflight>> {
+            let res = self.disk.open_sibling_append(path, options, pin)?;
+            Some(res.map(|pf| match pf {
+                WritePreflight::Existing(Ok(file)) => {
+                    WritePreflight::Existing(Ok(Box::new(BoundaryFile {
+                        inner: file,
+                        hook: self.hook.clone(),
+                        entered: self.entered.clone(),
+                        resume: self.resume.clone(),
+                        fired: self.fired.clone(),
+                        is_temp: false,
+                    }) as Box<dyn BackendFile>))
+                }
+                other => other,
+            }))
+        }
+        fn open(&self, p: &Path, o: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+            let f = self.disk.open(p, o)?;
+            if o.create_new {
+                return Ok(Box::new(BoundaryFile {
+                    inner: f,
+                    hook: self.hook.clone(),
+                    entered: self.entered.clone(),
+                    resume: self.resume.clone(),
+                    fired: self.fired.clone(),
+                    is_temp: true,
+                }));
+            }
+            Ok(f)
+        }
+        fn metadata(&self, p: &Path, follow: bool) -> io::Result<native::Metadata> {
+            self.disk.metadata(p, follow)
+        }
+        fn identity(&self, p: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+            self.disk.identity(p, follow)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<DiskEntry>> {
+            self.disk.read_dir(p)
+        }
+        fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+            self.disk.read_link(p)
+        }
+        fn create_dir(&self, p: &Path, private: bool) -> io::Result<()> {
+            self.disk.create_dir(p, private)
+        }
+        fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_dir(p)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename_no_replace(from, to)
+        }
+        fn set_permissions(&self, p: &Path, perm: Permissions) -> io::Result<()> {
+            self.disk.set_permissions(p, perm)
+        }
+        fn sync_directory(&self, p: &Path) -> io::Result<()> {
+            if *self.hook.lock().unwrap() == Hook::PauseInDirSync
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            self.disk.sync_directory(p)
+        }
+        fn acquire_lease(&self, r: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+            self.disk.acquire_lease(r)
+        }
+        fn open_beneath(&self, root: &Path, rel: &Path) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open_beneath(root, rel)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.canonicalize(path)
+        }
+    }
+
+    let make_env = || {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = native::canonicalize(temp.path()).unwrap();
+        let hook = Arc::new(Mutex::new(Hook::None));
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let fired = Arc::new(AtomicBool::new(false));
+        let owner = Fs::new(Arc::new(BoundaryBackend {
+            disk: DiskBackend,
+            hook: hook.clone(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+            fired: fired.clone(),
+        }));
+        let lock_path = dir.join("session.lock");
+        let lease = owner
+            .acquire_lease(&lock_path, &dir, LeaseMode::CreateNew)
+            .unwrap();
+        let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+        (temp, dir, owner, lease, fs, hook, entered, resume, fired)
+    };
+
+    // 1. Lease replacement by another process during cursor prefix read must fence before writing.
+    {
+        let (_temp, dir, _owner, _lease, fs, hook, entered, resume, fired) = make_env();
+        let journal = dir.join("s.cursors.v1.json");
+        let expected = b"{\"v\":1}\n".to_vec();
+        let stamp = fs
+            .replace_private_cache(&journal, &expected)
+            .unwrap()
+            .unwrap();
+        *hook.lock().unwrap() = Hook::PauseAfterPrefixRead;
+        fired.store(false, Ordering::Release);
+        let other_process = Fs::new(Arc::new(DiskBackend));
+        std::thread::scope(|scope| {
+            let append = scope
+                .spawn(|| fs.try_append_private_guarded(&journal, &stamp, &expected, b"stale\n"));
+            entered.wait();
+            native::remove_file(dir.join("session.lock")).unwrap();
+            let _winner = other_process
+                .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+                .unwrap();
+            resume.wait();
+            assert!(append.join().unwrap().is_err());
+        });
+        assert_eq!(native::read(&journal).unwrap(), expected);
+    }
+
+    // 2. External rename after sibling open in try_append_guarded must not append to moved file.
+    {
+        let (_temp, dir, _owner, lease, fs, hook, entered, resume, fired) = make_env();
+        let transcript = dir.join("s.jsonl");
+        let moved = dir.join("moved.jsonl");
+        native::write(&transcript, b"old").unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .open_in(&fs, &transcript)
+            .unwrap();
+        *hook.lock().unwrap() = Hook::PauseAfterSiblingOpen;
+        fired.store(false, Ordering::Release);
+        std::thread::scope(|scope| {
+            let append =
+                scope.spawn(|| file.try_append_guarded(&lease, &transcript, b"new-record\n"));
+            entered.wait();
+            native::rename(&transcript, &moved).unwrap();
+            native::write(&transcript, b"replacement").unwrap();
+            resume.wait();
+            assert!(matches!(
+                append.join().unwrap().unwrap(),
+                GuardedAppend::Fallback
+            ));
+        });
+        assert_eq!(native::read(&moved).unwrap(), b"old");
+        assert_eq!(native::read(&transcript).unwrap(), b"replacement");
+    }
+
+    // 3. Metadata error on the published descriptor after rename must not requeue stage 2.
+    {
+        let (_temp, dir, _owner, _lease, fs, hook, _entered, _resume, fired) = make_env();
+        let journal = dir.join("s.cursors.v1.json");
+        *hook.lock().unwrap() = Hook::FailPublishedMetaOnce;
+        fired.store(false, Ordering::Release);
+        assert!(
+            fs.replace_private_cache(&journal, b"snapshot")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(native::read(&journal).unwrap(), b"snapshot");
+        assert_eq!(fs.recover().remaining_operations, 0);
+    }
+
+    // 4. Moving the journal aside during directory sync must not return a durable cache stamp.
+    {
+        let (_temp, dir, _owner, _lease, fs, hook, entered, resume, fired) = make_env();
+        let journal = dir.join("s.cursors.v1.json");
+        let moved = dir.join("moved.cursors.v1.json");
+        *hook.lock().unwrap() = Hook::PauseInDirSync;
+        fired.store(false, Ordering::Release);
+        std::thread::scope(|scope| {
+            let put = scope.spawn(|| fs.replace_private_cache(&journal, b"snapshot"));
+            entered.wait();
+            native::rename(&journal, &moved).unwrap();
+            native::write(&journal, b"replacement").unwrap();
+            resume.wait();
+            assert!(!matches!(put.join().unwrap(), Ok(Some(_))));
+        });
+        assert_eq!(native::read(&journal).unwrap(), b"replacement");
+    }
+}

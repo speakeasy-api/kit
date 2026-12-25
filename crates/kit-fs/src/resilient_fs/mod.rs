@@ -1837,6 +1837,27 @@ impl Fs {
         if Self::read_native_to_end(&mut *file)? != expected {
             return Ok(None);
         }
+        // Recheck live lease authority, named pathname identity, and descriptor
+        // metadata right at the write boundary after reading the prefix.
+        let mut pre_write_pin = AppendParent::empty();
+        lease.check_inner(Some(&mut pre_write_pin))?;
+        let pre_write_named = match self.service.backend.sibling_identity(&path, &pre_write_pin) {
+            Some(Ok(id)) => Some(id),
+            Some(Err(_)) => return Ok(None),
+            None => match self.service.backend.identity(&path, false) {
+                Ok(id) => id,
+                Err(_) => return Ok(None),
+            },
+        };
+        let live_meta = file.metadata()?;
+        if !same_disk_identity(disk_identity, pre_write_named)
+            || !private(&live_meta)
+            || live_meta.len() != meta.len()
+            || live_meta.ctime() != meta.ctime()
+            || live_meta.ctime_nsec() != meta.ctime_nsec()
+        {
+            return Ok(None);
+        }
         if let Err(error) = file.write_all(record).and_then(|()| file.sync_all()) {
             // A failed rollback can leave a torn final record. Never retry an
             // append or build an overlay on it; the caller has a full snapshot.
@@ -3180,18 +3201,23 @@ impl Fs {
         } else {
             b.rename(temp, path)?;
         }
+        // Publication succeeded on disk: advance stage immediately so a later
+        // metadata read failure can never requeue the already-consumed temp path.
+        *stage = 3;
         // When a LeasedCache caller needs a durable stamp, capture post-rename
         // metadata directly from the descriptor we just published so a
         // concurrent replacement can never be stamped instead.
         let published = if capture_meta {
-            let (published_meta, published_identity) = file.metadata_and_identity()?;
-            Some(Metadata::disk(published_meta, published_identity))
+            file.metadata_and_identity()
+                .ok()
+                .map(|(published_meta, published_identity)| {
+                    Metadata::disk(published_meta, published_identity)
+                })
         } else {
             None
         };
         drop(file);
         *temp_file = None;
-        *stage = 3;
         Ok(published)
     }
 
@@ -3389,7 +3415,27 @@ impl Fs {
         }
         drop(pending_lease);
         if replacement == Replacement::LeasedCache {
-            return Ok(Some(published_meta));
+            let Some(published) = published_meta else {
+                return Ok(Some(None));
+            };
+            // Verify that both the live lease and the published pathname inode
+            // survived the directory barrier before returning a durable stamp.
+            let mut post_pin = AppendParent::empty();
+            if let Some(lease) = &self.lease {
+                lease.check_inner(Some(&mut post_pin))?;
+            }
+            let live_identity = match b.sibling_identity(path, &post_pin) {
+                Some(Ok(id)) => Some(id),
+                Some(Err(_)) => return Ok(Some(None)),
+                None => match b.identity(path, false) {
+                    Ok(id) => id,
+                    Err(_) => return Ok(Some(None)),
+                },
+            };
+            if !same_disk_identity(published.disk_identity(), live_identity) {
+                return Ok(Some(None));
+            }
+            return Ok(Some(Some(published)));
         }
         Ok(Some(None))
     }
@@ -4606,6 +4652,33 @@ impl File {
                     || !same_disk_identity(disk_identity, writable_identity)
                     || writable_meta.len() != meta.len()
                 {
+                    return Ok(GuardedAppend::Fallback);
+                }
+                // Recheck live lease authority and live pathname identity right
+                // at the write boundary so an external rename after opening the
+                // sibling descriptor cannot direct bytes into a moved file.
+                let mut pre_write_pin = AppendParent::empty();
+                if let Err(error) = lease.inner.check_inner(Some(&mut pre_write_pin)) {
+                    return Ok(if error.kind() == io::ErrorKind::NotFound {
+                        GuardedAppend::Fallback
+                    } else {
+                        GuardedAppend::LeaseFailed(error)
+                    });
+                }
+                let live_named = match self
+                    .fs
+                    .service
+                    .backend
+                    .sibling_identity(&path, &pre_write_pin)
+                {
+                    Some(Ok(id)) => Some(id),
+                    Some(Err(_)) => return Ok(GuardedAppend::Fallback),
+                    None => match self.fs.service.backend.identity(&path, false) {
+                        Ok(id) => id,
+                        Err(_) => return Ok(GuardedAppend::Fallback),
+                    },
+                };
+                if !same_disk_identity(disk_identity, live_named) {
                     return Ok(GuardedAppend::Fallback);
                 }
                 let start = meta.len();
