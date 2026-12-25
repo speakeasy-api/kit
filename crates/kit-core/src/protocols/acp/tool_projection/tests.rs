@@ -236,6 +236,8 @@ async fn lag_invalidates_active_cards_and_recovers_for_fresh_calls() {
                 .is_ok()
         },
         commands,
+        Arc::new(Buses::new()),
+        Arc::new(AtomicU64::new(0)),
     ));
     let update = Update {
         session: "lag".into(),
@@ -395,6 +397,8 @@ async fn lag_exits_live_terminal_before_invalidating_its_card() {
         "terminal-lag".into(),
         move |u| send.send(u).is_ok(),
         commands,
+        Arc::new(Buses::new()),
+        Arc::new(AtomicU64::new(0)),
     ));
     let start = Update {
         session: "terminal-lag".into(),
@@ -500,17 +504,22 @@ async fn real_shell_cancellation_and_timeout_exit_terminal_before_failed_card() 
 
 #[tokio::test]
 async fn terminal_bursts_never_enter_the_v1_queue_with_mixed_clients() {
-    let buses = Buses::new();
+    let buses = Arc::new(Buses::new());
     let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
     let (drains, commands) = tokio::sync::mpsc::channel(1);
+    let last_drained = Arc::new(AtomicU64::new(0));
     let subscription = Subscription {
         task: tokio::spawn(forward(
             buses.v1.subscribe(),
             "v1-isolated".into(),
             move |u| send.send(u).is_ok(),
             commands,
+            Arc::clone(&buses),
+            Arc::clone(&last_drained),
         )),
         drains,
+        buses: Arc::clone(&buses),
+        last_drained,
     };
     let mut v2 = buses.v2.subscribe();
     let start = Update {
@@ -598,10 +607,12 @@ async fn cumulative_budget_bounds_a_stalled_transport_across_calls() {
 
 impl Buses {
     fn publish(&self, update: Update) {
+        self.publish_started.fetch_add(1, Ordering::SeqCst);
         if !update.v2_only() {
             let _ = self.v1.send(update.clone());
         }
         let _ = self.v2.send(update);
+        self.publish_completed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -776,4 +787,54 @@ fn dual_protocol_subscribers_share_arc_payload_and_decode_without_cloning() {
     let done_v2 = rx_v2.try_recv().unwrap();
     assert!(done_v1.v1().is_ok());
     assert!(done_v2.v2().is_ok());
+}
+
+#[tokio::test]
+async fn idle_drain_fast_path_fences_publications_and_surfaces_stopped_forwarder() {
+    let session = "idle-drain-fast-path";
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let subscription =
+        Subscription::start_v2(session.into(), move |update| send.send(update).is_ok());
+    // Idle drain with no publications succeeds immediately.
+    subscription.drain().await.unwrap();
+    assert!(receive.try_recv().is_err());
+
+    // Publishing an update advances the published counter and forces a real fence.
+    let req = request(session, "shell", json!({"command": "echo hi"}));
+    let inv = Invocation::start(&req, None).unwrap();
+    inv.finish(true);
+    subscription.drain().await.unwrap();
+    assert!(receive.try_recv().is_ok());
+    assert!(receive.try_recv().is_ok());
+
+    // Subsequent idle drain returns Ok with no new frames.
+    subscription.drain().await.unwrap();
+
+    // Closing the delivery receiver causes the next failure to stop the forwarder;
+    // even if no new publications happen afterward, drain must surface the failure.
+    drop(receive);
+    let req2 = request(session, "shell", json!({"command": "echo fail"}));
+    let inv2 = Invocation::start(&req2, None).unwrap();
+    inv2.finish(true);
+    assert!(subscription.drain().await.is_err());
+    assert!(subscription.drain().await.is_err());
+}
+
+#[tokio::test]
+async fn drain_delivers_frame_published_before_subscription_wrapper_starts() {
+    let session = "pre-subscribed-drain";
+    let registration = routes().register(session.into());
+    let receiver = registration.buses().v2.subscribe();
+    let req = request(session, "shell", json!({"command": "echo queued"}));
+    let inv = Invocation::start(&req, None).unwrap();
+    inv.finish(true);
+
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let subscription =
+        Subscription::with_receiver(receiver, registration, session.into(), move |u| {
+            send.send(u).is_ok()
+        });
+    subscription.drain().await.unwrap();
+    assert!(receive.try_recv().is_ok());
+    assert!(receive.try_recv().is_ok());
 }
