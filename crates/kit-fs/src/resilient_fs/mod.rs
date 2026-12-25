@@ -780,6 +780,17 @@ impl LeaseInner {
     fn check(&self) -> io::Result<()> {
         self.check_inner(None)
     }
+    fn check_fenced(&self) -> io::Result<()> {
+        let fenced = lock(&self.fenced)?;
+        if fenced.is_some() {
+            drop(fenced);
+            return self.check_inner(None);
+        }
+        Ok(())
+    }
+    fn held_parent(&self) -> Option<AppendParent> {
+        self.native.held_parent()
+    }
     fn check_inner(&self, pin: Option<&mut AppendParent>) -> io::Result<()> {
         let mut fenced = lock(&self.fenced)?;
         if let Some(kind) = *fenced {
@@ -4586,65 +4597,86 @@ impl File {
             if !s.pending.is_empty() || !s.entries.is_empty() || !s.redirects.is_empty() {
                 return Ok(GuardedAppend::Fallback);
             }
-            let mut pin = AppendParent::empty();
-            if let Err(error) = lease.inner.check_inner(Some(&mut pin)) {
-                return Ok(if error.kind() == io::ErrorKind::NotFound {
+            let lease_failure = |error: io::Error| {
+                if error.kind() == io::ErrorKind::NotFound {
                     GuardedAppend::Fallback
                 } else {
                     GuardedAppend::LeaseFailed(error)
-                });
-            }
-            let path = if pin.is_canonical_sibling(path) {
-                Cow::Borrowed(path)
-            } else {
-                Cow::Owned(self.fs.norm_locked(&s, path)?)
-            };
-            if !path.starts_with(&lease.inner.scope) {
-                return Ok(GuardedAppend::LeaseFailed(error(
-                    io::ErrorKind::PermissionDenied,
-                    "mutation outside lease scope",
-                )));
-            }
-            if s.lost_creates.iter().any(|p| p.as_path() == path.as_ref()) {
-                return Ok(GuardedAppend::Fallback);
-            }
-            for object in s.objects.iter().filter_map(|object| object.upgrade()) {
-                let object = lock(&object)?;
-                if object.dirty && object.path.is_some() && object.meta.is_file() {
-                    return Ok(GuardedAppend::Fallback);
                 }
-            }
-            let open_opts = DiskOpenOptions {
-                write: true,
-                append: true,
-                ..Default::default()
             };
-            if let Some(preflight) = self
-                .fs
-                .service
-                .backend
-                .open_sibling_append(&path, &open_opts, &pin)
-            {
-                let mut writable = match preflight? {
+            let held = lease
+                .inner
+                .held_parent()
+                .filter(|pin| pin.is_canonical_sibling(path));
+            let (path, open_pin, deferred) = if let Some(pin) = held {
+                if let Err(error) = lease.inner.check_fenced() {
+                    return Ok(lease_failure(error));
+                }
+                (Cow::Borrowed(path), pin, true)
+            } else {
+                let mut pin = AppendParent::empty();
+                if let Err(error) = lease.inner.check_inner(Some(&mut pin)) {
+                    return Ok(lease_failure(error));
+                }
+                let path = if pin.is_canonical_sibling(path) {
+                    Cow::Borrowed(path)
+                } else {
+                    Cow::Owned(self.fs.norm_locked(&s, path)?)
+                };
+                (path, pin, false)
+            };
+            // The held directory only locates the file. Defer classification
+            // of every outcome (including metadata errors) until the live
+            // lease check below, so a lost lease takes precedence.
+            let inspected = (|| -> io::Result<_> {
+                if !path.starts_with(&lease.inner.scope) {
+                    return Ok(Err(GuardedAppend::LeaseFailed(error(
+                        io::ErrorKind::PermissionDenied,
+                        "mutation outside lease scope",
+                    ))));
+                }
+                if s.lost_creates.iter().any(|p| p.as_path() == path.as_ref()) {
+                    return Ok(Err(GuardedAppend::Fallback));
+                }
+                for object in s.objects.iter().filter_map(|object| object.upgrade()) {
+                    let object = lock(&object)?;
+                    if object.dirty && object.path.is_some() && object.meta.is_file() {
+                        return Ok(Err(GuardedAppend::Fallback));
+                    }
+                }
+                let open_opts = DiskOpenOptions {
+                    write: true,
+                    append: true,
+                    ..Default::default()
+                };
+                let Some(preflight) = self
+                    .fs
+                    .service
+                    .backend
+                    .open_sibling_append(&path, &open_opts, &open_pin)
+                else {
+                    return Ok(Err(GuardedAppend::Fallback));
+                };
+                let writable = match preflight? {
                     WritePreflight::Existing(Ok(file)) => file,
                     WritePreflight::Existing(Err(e)) if !self.fs.bufferable(&e) => {
-                        return Ok(GuardedAppend::Attempted(Err(e)));
+                        return Ok(Err(GuardedAppend::Attempted(Err(e))));
                     }
                     WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => {
-                        return Ok(GuardedAppend::Fallback);
+                        return Ok(Err(GuardedAppend::Fallback));
                     }
                 };
-                let mut cursor = lock(&self.cursor)?;
-                let mut object = lock(&self.object)?;
+                let cursor = lock(&self.cursor)?;
+                let object = lock(&self.object)?;
                 if object.path.as_deref() != Some(path.as_ref())
                     || object.dirty
                     || !matches!(object.image.source, Source::Native(_))
                 {
-                    return Ok(GuardedAppend::Fallback);
+                    return Ok(Err(GuardedAppend::Fallback));
                 }
                 let (meta, disk_identity) = match &object.image.source {
                     Source::Native(native) => lock(native)?.metadata_and_identity()?,
-                    _ => return Ok(GuardedAppend::Fallback),
+                    _ => return Ok(Err(GuardedAppend::Fallback)),
                 };
                 let (writable_meta, writable_identity) = writable.metadata_and_identity()?;
                 if disk_identity.is_none()
@@ -4652,76 +4684,75 @@ impl File {
                     || !same_disk_identity(disk_identity, writable_identity)
                     || writable_meta.len() != meta.len()
                 {
-                    return Ok(GuardedAppend::Fallback);
+                    return Ok(Err(GuardedAppend::Fallback));
                 }
-                // Recheck live lease authority and live pathname identity right
-                // at the write boundary so an external rename after opening the
-                // sibling descriptor cannot direct bytes into a moved file.
-                let mut pre_write_pin = AppendParent::empty();
-                if let Err(error) = lease.inner.check_inner(Some(&mut pre_write_pin)) {
-                    return Ok(if error.kind() == io::ErrorKind::NotFound {
-                        GuardedAppend::Fallback
-                    } else {
-                        GuardedAppend::LeaseFailed(error)
-                    });
+                Ok(Ok((writable, cursor, object, meta, disk_identity)))
+            })();
+            let mut pre_write_pin = AppendParent::empty();
+            if (deferred || matches!(inspected, Ok(Ok(_))))
+                && let Err(error) = lease.inner.check_inner(Some(&mut pre_write_pin))
+            {
+                return Ok(lease_failure(error));
+            }
+            let (mut writable, mut cursor, mut object, meta, disk_identity) = match inspected? {
+                Ok(ready) => ready,
+                Err(outcome) => return Ok(outcome),
+            };
+            let live_named = match self
+                .fs
+                .service
+                .backend
+                .sibling_identity(&path, &pre_write_pin)
+            {
+                Some(Ok(id)) => Some(id),
+                Some(Err(_)) => return Ok(GuardedAppend::Fallback),
+                None => match self.fs.service.backend.identity(&path, false) {
+                    Ok(id) => id,
+                    Err(_) => return Ok(GuardedAppend::Fallback),
+                },
+            };
+            if !same_disk_identity(disk_identity, live_named) {
+                return Ok(GuardedAppend::Fallback);
+            }
+            let start = meta.len();
+            let end = start
+                .checked_add(data.len() as u64)
+                .ok_or_else(allocation_oom)?;
+            object.image.base_len = start;
+            object.image.len = start;
+            let identity = object.meta.identity;
+            object.meta = Metadata::disk(meta, disk_identity);
+            object.meta.identity = identity;
+            drop(object);
+            match writable.write_all(data).and_then(|()| writable.sync_data()) {
+                Ok(()) => {
+                    let mut object = lock(&self.object)?;
+                    object.image.base_len = end;
+                    object.image.len = end;
+                    object.meta.len = end;
+                    object.meta.modified = SystemTime::now();
+                    object.meta.disk = None;
+                    *cursor = end;
+                    drop(object);
+                    drop(cursor);
+                    self.fs.rebase(&mut s)?;
+                    Fs::prune(&mut s);
+                    return Ok(GuardedAppend::Attempted(Ok(())));
                 }
-                let live_named = match self
-                    .fs
-                    .service
-                    .backend
-                    .sibling_identity(&path, &pre_write_pin)
-                {
-                    Some(Ok(id)) => Some(id),
-                    Some(Err(_)) => return Ok(GuardedAppend::Fallback),
-                    None => match self.fs.service.backend.identity(&path, false) {
-                        Ok(id) => id,
-                        Err(_) => return Ok(GuardedAppend::Fallback),
-                    },
-                };
-                if !same_disk_identity(disk_identity, live_named) {
-                    return Ok(GuardedAppend::Fallback);
-                }
-                let start = meta.len();
-                let end = start
-                    .checked_add(data.len() as u64)
-                    .ok_or_else(allocation_oom)?;
-                object.image.base_len = start;
-                object.image.len = start;
-                let identity = object.meta.identity;
-                object.meta = Metadata::disk(meta, disk_identity);
-                object.meta.identity = identity;
-                drop(object);
-                match writable.write_all(data).and_then(|()| writable.sync_data()) {
-                    Ok(()) => {
-                        let mut object = lock(&self.object)?;
-                        object.image.base_len = end;
-                        object.image.len = end;
-                        object.meta.len = end;
-                        object.meta.modified = SystemTime::now();
-                        object.meta.disk = None;
-                        *cursor = end;
-                        drop(object);
-                        drop(cursor);
-                        self.fs.rebase(&mut s)?;
-                        Fs::prune(&mut s);
-                        return Ok(GuardedAppend::Attempted(Ok(())));
+                Err(e) => {
+                    let rolled_back = writable
+                        .set_len(start)
+                        .and_then(|()| writable.metadata())
+                        .is_ok_and(|meta| meta.len() == start);
+                    if !rolled_back || !self.fs.bufferable(&e) {
+                        return Ok(GuardedAppend::Attempted(Err(e)));
                     }
-                    Err(e) => {
-                        let rolled_back = writable
-                            .set_len(start)
-                            .and_then(|()| writable.metadata())
-                            .is_ok_and(|meta| meta.len() == start);
-                        if !rolled_back || !self.fs.bufferable(&e) {
-                            return Ok(GuardedAppend::Attempted(Err(e)));
-                        }
-                        drop(cursor);
-                        drop(s);
-                        let res = self.mutate(None, data, None).and_then(|_| self.sync_data());
-                        return Ok(GuardedAppend::Attempted(res));
-                    }
+                    drop(cursor);
+                    drop(s);
+                    let res = self.mutate(None, data, None).and_then(|_| self.sync_data());
+                    return Ok(GuardedAppend::Attempted(res));
                 }
             }
-            return Ok(GuardedAppend::Fallback);
         }
         let Ok(s) = self.fs.state() else {
             return Ok(GuardedAppend::Fallback);
