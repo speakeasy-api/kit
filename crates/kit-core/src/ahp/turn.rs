@@ -7,6 +7,7 @@ use agentkit_core::FinishReason;
 use agentkit_loop::{AgentEvent, LoopObserver, ObservedEvent};
 
 use super::Hooks;
+use super::failures::Disposition;
 
 pub(super) type TurnQueues = Arc<Mutex<HashMap<String, SessionTurns>>>;
 
@@ -82,7 +83,7 @@ impl Hooks {
                         &session,
                         EventType::TurnStart,
                         super::dispatch(sdk.turn_start(input.with_sources()), None).await,
-                        false,
+                        end_disposition(&result.finish_reason),
                     );
                 }
                 deliver(&sdk, &messages, owner.clone(), event).await;
@@ -114,6 +115,14 @@ fn next(queues: &TurnQueues, session: &str) -> Option<(AgentEvent, bool)> {
     let needs_start = matches!(&event, AgentEvent::TurnFinished(result)
         if !turns.started.remove(&result.turn_id.to_string()));
     Some((event, needs_start))
+}
+
+fn end_disposition(reason: &FinishReason) -> Disposition {
+    if *reason == FinishReason::Cancelled {
+        Disposition::Cancelled
+    } else {
+        Disposition::NonBlocking
+    }
 }
 
 async fn deliver(
@@ -177,7 +186,7 @@ async fn deliver(
             &session,
             EventType::TurnEnd,
             super::dispatch(sdk.turn_end(input), None).await,
-            false,
+            end_disposition(&result.finish_reason),
         );
     }
 }

@@ -21,6 +21,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::Hooks;
+use super::failures::Disposition;
 
 /// Wraps every tool so `tool.before` and `tool.after` surround its invocation.
 pub(crate) fn hooked_tools(registry: ToolRegistry, hooks: &Arc<Hooks>) -> ToolRegistry {
@@ -99,32 +100,38 @@ impl HookedTool {
             Err(error) => Err(super::DispatchError::Hook(error)),
         };
         let session = request.session_id.as_str();
-        let outcome =
-            match self
-                .hooks
-                .messages
-                .resolve(session, EventType::ToolBefore, result, true)
-            {
-                Ok(outcome) => outcome,
-                Err(agentkit_loop::LoopError::Cancelled) => {
-                    return Before::Return(ToolExecutionOutcome::FailedBeforeInvocation(
-                        ToolError::Cancelled,
-                    ));
-                }
-                Err(error) => return Before::Return(denied(super::failure_message(error))),
-            };
-        self.hooks
-            .messages
-            .report(session, EventType::ToolBefore, &outcome.diagnostics, true);
+        let outcome = match self.hooks.messages.resolve(
+            session,
+            EventType::ToolBefore,
+            result,
+            Disposition::Blocking,
+        ) {
+            Ok(outcome) => outcome,
+            Err(agentkit_loop::LoopError::Cancelled) => {
+                return Before::Return(ToolExecutionOutcome::FailedBeforeInvocation(
+                    ToolError::Cancelled,
+                ));
+            }
+            Err(error) => return Before::Return(denied(super::failure_message(error))),
+        };
+        self.hooks.messages.report(
+            session,
+            EventType::ToolBefore,
+            &outcome.diagnostics,
+            Disposition::Blocking,
+        );
         self.hooks
             .deliver_messages(session, &outcome.outcome.messages);
         if outcome.outcome.is_denied() {
             return Before::Return(denied(super::denial(&outcome.outcome)));
         }
         if let Err(error) = super::enqueue_injections(producer, &outcome.outcome) {
-            self.hooks
-                .messages
-                .invalid_effect(session, EventType::ToolBefore, &error);
+            self.hooks.messages.invalid_effect(
+                session,
+                EventType::ToolBefore,
+                &error,
+                Disposition::Blocking,
+            );
             return Before::Return(denied(error));
         }
         if let Some(value) = outcome.outcome.supplied_result() {
@@ -274,6 +281,7 @@ impl HookedTool {
             }
             ToolExecutionOutcome::Interrupted(_) => return outcome,
         };
+        let cancelled = status == ToolAfterInputOutcome::Cancelled;
         let mut input = ToolAfterInput::new(
             request.call_id.to_string(),
             Box::new(execution),
@@ -315,7 +323,13 @@ impl HookedTool {
         let completed = matches!(outcome, ToolExecutionOutcome::Completed(_));
         // A dispatch failure must not replace a native failure. Observers are
         // best effort; interceptors fail closed if no settled result exists.
-        let can_block = completed && self.hooks.sdk.intercepts(EventType::ToolAfter);
+        let disposition = if cancelled {
+            Disposition::Cancelled
+        } else if completed && self.hooks.sdk.intercepts(EventType::ToolAfter) {
+            Disposition::Blocking
+        } else {
+            Disposition::NonBlocking
+        };
         if result.is_err()
             && context
                 .cancellation
@@ -328,25 +342,33 @@ impl HookedTool {
             EventType::ToolAfter,
             result,
             request.session_id.as_str(),
-            can_block,
+            disposition,
         ) {
             Ok(edited) => edited,
             Err(agentkit_loop::LoopError::Cancelled) => {
                 return ToolExecutionOutcome::Failed(ToolError::Cancelled);
             }
-            Err(error) if can_block => return blocked(super::failure_message(error)),
+            Err(error) if disposition == Disposition::Blocking => {
+                return blocked(super::failure_message(error));
+            }
             Err(_) => return outcome,
         };
         if !edited.outcome.stopped
             && !edited.outcome.is_denied()
             && let Err(error) = super::enqueue_injections(producer, &edited.outcome)
         {
+            let impact = if completed {
+                Disposition::Blocking
+            } else {
+                disposition
+            };
             self.hooks.messages.invalid_effect(
                 request.session_id.as_str(),
                 EventType::ToolAfter,
                 &error,
+                impact,
             );
-            return blocked(error);
+            return if completed { blocked(error) } else { outcome };
         }
         // There is no completed output to replace or withhold.
         if !completed {
@@ -377,6 +399,7 @@ impl HookedTool {
                                 request.session_id.as_str(),
                                 EventType::ToolAfter,
                                 reason,
+                                Disposition::Blocking,
                             );
                             return blocked(reason.into());
                         }

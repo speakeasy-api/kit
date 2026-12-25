@@ -524,7 +524,11 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
         }
     }
 
-    fn with_hook_messages(mut self, hooks: Option<&crate::ahp::Hooks>) -> Self {
+    fn with_hook_messages(
+        mut self,
+        hooks: Option<&crate::ahp::Hooks>,
+        notices: super::hook_notices::HookNotices,
+    ) -> Self {
         let Some(hooks) = hooks else {
             return self;
         };
@@ -533,40 +537,49 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
         self.hook_messages = Some(hooks.subscribe_messages(
             self.session_id.to_string(),
             move |level, text| {
-                use crate::ahp::messages::Level;
-
-                let update = match level {
-                    Level::Info => {
-                        static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
-                        let sequence = NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed);
-                        wire::SessionUpdate::AgentMessage(
-                            wire::AgentMessage::new(wire::MessageId::new(format!(
-                                "{message_session}-hook-{sequence}"
-                            )))
-                            .content(vec![wire::ContentBlock::Text(
-                                wire::TextContent::new(format!("Hook: {text}")),
-                            )]),
-                        )
-                    }
-                    Level::Warning => wire::SessionUpdate::Notice(wire::Notice::new(
-                        wire::NoticeSeverity::Warning,
-                        text,
-                    )),
-                    Level::Error => wire::SessionUpdate::Notice(wire::Notice::new(
-                        wire::NoticeSeverity::Error,
-                        text,
-                    )),
-                };
-                message_sink
-                    .update(wire::UpdateSessionNotification::new(
-                        message_session.clone(),
-                        update,
-                    ))
-                    .is_ok()
+                notices.deliver(level, text, |level, text| {
+                    notify_hook_message(&message_sink, &message_session, level, text)
+                })
             },
         ));
         self
     }
+}
+
+fn notify_hook_message(
+    sink: &impl AcpSessionUpdateSink,
+    session: &wire::SessionId,
+    level: crate::ahp::messages::Level,
+    text: &str,
+) -> bool {
+    use crate::ahp::messages::{Level, notice_parts};
+
+    let update = match level {
+        Level::Info => {
+            static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
+            let sequence = NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed);
+            wire::SessionUpdate::AgentMessage(
+                wire::AgentMessage::new(wire::MessageId::new(format!("{session}-hook-{sequence}")))
+                    .content(vec![wire::ContentBlock::Text(wire::TextContent::new(
+                        format!("Hook: {text}"),
+                    ))]),
+            )
+        }
+        Level::Warning | Level::Error => {
+            let (title, description) = notice_parts(text);
+            let severity = if level == Level::Warning {
+                wire::NoticeSeverity::Warning
+            } else {
+                wire::NoticeSeverity::Error
+            };
+            wire::SessionUpdate::Notice(wire::Notice::new(severity, title).description(description))
+        }
+    };
+    sink.update(wire::UpdateSessionNotification::new(
+        session.clone(),
+        update,
+    ))
+    .is_ok()
 }
 
 impl<S: AcpSessionUpdateSink> ResponseReplacementObserver<S> {
@@ -746,6 +759,7 @@ struct SessionHandle {
 }
 
 struct AttachedSession<C = ()> {
+    hook_notices: super::hook_notices::HookNotices,
     creation: C,
     session_id: wire::SessionId,
     config_options: Vec<wire::SessionConfigOption>,
@@ -755,6 +769,7 @@ struct AttachedSession<C = ()> {
 }
 
 struct PreparedFork {
+    hook_notices: super::hook_notices::HookNotices,
     response: wire::ForkSessionResponse,
     replay_updates: Vec<wire::UpdateSessionNotification>,
     activation: oneshot::Sender<()>,
@@ -781,7 +796,10 @@ impl PreparedFork {
         let creation = match self.creation.prepare_creation() {
             Ok(creation) => creation,
             Err(error) => {
-                respond(Err(sdk_error(AcpRuntimeError::Loop(error))))?;
+                let error = self
+                    .hook_notices
+                    .attachment_failed(AcpRuntimeError::Loop(error));
+                respond(Err(sdk_error(error)))?;
                 return Ok(None);
             }
         };
@@ -1315,6 +1333,7 @@ impl Server {
             )
             .await?;
         Ok(PreparedFork {
+            hook_notices: attached.hook_notices,
             response: wire::ForkSessionResponse::new(attached.session_id)
                 .config_options(attached.config_options),
             replay_updates: attached.replay_updates,
@@ -1328,9 +1347,24 @@ impl Server {
         self: &Arc<Self>,
         setup: SessionSetup,
         connection: V2ConnectionTo<Client>,
+        claim: crate::runtime::SessionClaim,
+        forked: Option<ForkSource>,
+        commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
+    ) -> Result<AttachedSession<C>, AcpRuntimeError> {
+        let notices = super::hook_notices::HookNotices::default();
+        self.prepare_session(setup, connection, claim, forked, commit, notices.clone())
+            .await
+            .map_err(|error| notices.attachment_failed(error))
+    }
+
+    async fn prepare_session<C>(
+        self: &Arc<Self>,
+        setup: SessionSetup,
+        connection: V2ConnectionTo<Client>,
         mut claim: crate::runtime::SessionClaim,
         forked: Option<ForkSource>,
         commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
+        notices: super::hook_notices::HookNotices,
     ) -> Result<AttachedSession<C>, AcpRuntimeError> {
         let SessionSetup {
             cwd,
@@ -1402,7 +1436,7 @@ impl Server {
             session_id.clone(),
             activity.clone(),
         )
-        .with_hook_messages(runtime.hooks());
+        .with_hook_messages(runtime.hooks(), notices.clone());
         let context = AcpDriverContext {
             activity: activity.clone(),
             ask_user,
@@ -1516,6 +1550,7 @@ impl Server {
         let subagents = driver.subagents.clone();
         let subagent_updates = subagents.subscribe_updates(session_id.to_string(), replay_history);
         let initial_cancellation = handle.cancellation_handle().checkpoint();
+        let hook_notices = notices.clone();
         let actor_task = tokio::spawn(async move {
             let _guard = guard;
             let _cancel_initializers = cancel_initializers;
@@ -1539,6 +1574,9 @@ impl Server {
                         )),
                     ));
                 }
+                notices.activate(|level, text| {
+                    notify_hook_message(&sink.inner, &session_id, level, text)
+                });
                 let actor = std::pin::pin!(super::subagents::with_updates(
                     session_actor(actor, initial_cancellation),
                     {
@@ -1664,6 +1702,7 @@ impl Server {
         };
         drop(actor_task);
         Ok(AttachedSession {
+            hook_notices,
             creation,
             session_id,
             config_options,
@@ -5312,11 +5351,14 @@ mod tests {
         let (hooks, backend) = crate::ahp::test_support::hooks(vec![
             crate::ahp::test_support::intercept(&["context.compact.before"]),
         ]);
-        let observer = observer.with_hook_messages(Some(&hooks));
+        let observer = observer.with_hook_messages(
+            Some(&hooks),
+            crate::protocols::acp::hook_notices::HookNotices::default(),
+        );
         backend.respond(
             "context.compact.before",
             json!([
-                {"type": "message", "text": "First notice"},
+                {"type": "message", "text": "First notice\nSecond line"},
                 {"type": "message", "text": "Second notice"},
             ]),
         );
@@ -5331,7 +5373,7 @@ mod tests {
         let mut ids = Vec::new();
         for (notification, expected) in updates
             .iter()
-            .zip(["Hook: First notice", "Hook: Second notice"])
+            .zip(["Hook: First notice\nSecond line", "Hook: Second notice"])
         {
             assert_eq!(notification.session_id, session_id);
             let wire::SessionUpdate::AgentMessage(message) = &notification.update else {
@@ -5366,13 +5408,14 @@ mod tests {
             let session_id = wire::SessionId::new("v2-hook-failure-test");
             let activity = native_activity(session_id.clone(), sink.clone());
             let hooks = hooks_with_backend(vec![subscription], Arc::new(UnreachableBackend));
+            let notices = crate::protocols::acp::hook_notices::HookNotices::default();
             let _observer = ResponseReplacementObserver::new(
                 AcpIntegration::default(),
-                sink,
+                sink.clone(),
                 session_id.clone(),
                 activity,
             )
-            .with_hook_messages(Some(&hooks));
+            .with_hook_messages(Some(&hooks), notices.clone());
 
             let outcome = hooks
                 .compact_before(&session_id.to_string(), &[], true, "summarize", None)
@@ -5382,6 +5425,9 @@ mod tests {
                 matches!(outcome, Some(crate::ahp::Compaction::Denied(_))),
                 blocked
             );
+            assert!(recording.updates.lock().unwrap().is_empty());
+            notices
+                .activate(|level, text| notify_hook_message(&sink.inner, &session_id, level, text));
             let updates = recording.updates.lock().unwrap();
             let [notification] = updates.as_slice() else {
                 panic!("expected exactly one hook failure notice, got {updates:?}");
@@ -5392,13 +5438,10 @@ mod tests {
             };
             assert_eq!(notice.severity, severity);
             assert!(notice.title.contains(event));
-            assert!(notice.title.contains("dev.kit.test"));
-            assert!(
-                notice
-                    .title
-                    .contains("Check the configured command or endpoint")
-            );
-            assert!(!notice.title.contains("private backend detail"));
+            let description = notice.description.as_deref().unwrap();
+            assert!(description.contains("dev.kit.test"));
+            assert!(description.contains("Check the configured command or endpoint"));
+            assert!(!description.contains("private backend detail"));
         }
     }
 
@@ -9442,6 +9485,7 @@ mod tests {
             };
             let (activation, mut activated) = oneshot::channel();
             let prepared = PreparedFork {
+                hook_notices: Default::default(),
                 response: wire::ForkSessionResponse::new(id.clone()),
                 replay_updates: Vec::new(),
                 activation,

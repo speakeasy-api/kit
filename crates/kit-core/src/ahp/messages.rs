@@ -13,6 +13,12 @@ pub(crate) enum Level {
     Error,
 }
 
+/// Failures have a one-line title followed by recovery instructions. Ordinary
+/// message effects are opaque and must not be split for presentation.
+pub(crate) fn notice_parts(text: &str) -> (&str, &str) {
+    text.split_once('\n').unwrap_or((text, ""))
+}
+
 type Sink = dyn Fn(Level, &str) -> bool + Send + Sync;
 type Subscribers = HashMap<String, Vec<Weak<Sink>>>;
 
@@ -45,24 +51,33 @@ impl Routes {
         })
     }
 
-    /// Informational notices use the currently attached session, not an execution
-    /// generation. Resolve before callbacks so no callback runs under the lock.
-    pub(super) fn deliver(&self, session: &str, level: Level, text: &str) {
+    /// Resolve before callbacks so no callback runs under the registry lock.
+    fn broadcast(&self, session: &str, level: Level, text: &str) -> bool {
         let targets = self.lock().get(session).cloned().unwrap_or_default();
         let sinks: Vec<_> = targets.iter().filter_map(Weak::upgrade).collect();
-        if sinks.is_empty() {
-            let prefix = match level {
-                Level::Info => "kit hook",
-                Level::Warning => "kit hook warning",
-                Level::Error => "kit hook error",
-            };
-            eprintln!("{prefix}: {text}");
-        } else {
-            for sink in &sinks {
-                sink(level, text);
-            }
+        let mut accepted = false;
+        for sink in sinks {
+            // Never short-circuit: every attached client must see the notice.
+            accepted |= sink(level, text);
+        }
+        accepted
+    }
+
+    pub(super) fn deliver(&self, session: &str, level: Level, text: &str) {
+        if !self.broadcast(session, level, text) {
+            fallback(level, text);
         }
     }
+}
+
+pub(crate) fn fallback(level: Level, text: &str) {
+    use std::io::Write as _;
+    let prefix = match level {
+        Level::Info => "kit hook",
+        Level::Warning => "kit hook warning",
+        Level::Error => "kit hook error",
+    };
+    let _ = writeln!(std::io::stderr(), "{prefix}: {text}");
 }
 
 impl super::Hooks {
@@ -107,6 +122,21 @@ impl Drop for Subscription {
 #[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fallback_is_needed_only_when_every_sink_rejects() {
+        let routes = Routes::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _rejected = routes.subscribe("s".into(), |_, _| false);
+        assert!(!routes.broadcast("s", Level::Warning, "failed"));
+        let _accepted = routes.subscribe("s".into(), |_, _| true);
+        let _last = routes.subscribe("s".into(), move |level, _| {
+            sender.send(level).unwrap();
+            false
+        });
+        assert!(routes.broadcast("s", Level::Error, "failed"));
+        assert_eq!(receiver.try_recv().unwrap(), Level::Error);
+    }
 
     #[test]
     fn subscriptions_are_session_scoped_and_removed_independently() {

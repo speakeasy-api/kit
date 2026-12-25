@@ -19,6 +19,7 @@ use agentkit_loop::{
 };
 
 use super::Hooks;
+use super::failures::Disposition;
 
 const ADMITTED_PROMPT: &str = "kit.admitted_prompt_index";
 
@@ -251,7 +252,7 @@ impl Call {
             EventType::ModelError,
             super::dispatch(self.hooks.sdk.model_error(input), None).await,
             &self.session.id,
-            false,
+            Disposition::NonBlocking,
         );
     }
 
@@ -333,7 +334,7 @@ impl Call {
             EventType::ModelResponseAfter,
             dispatched,
             &self.session.id,
-            true,
+            Disposition::Blocking,
         )?;
         if outcome.outcome.stopped || outcome.outcome.is_denied() {
             return Err(invalid("model response stopped by agent hook"));
@@ -350,6 +351,7 @@ impl Call {
                     &self.session.id,
                     EventType::ModelResponseAfter,
                     &error.to_string(),
+                    Disposition::Blocking,
                 )
             })?;
             if result.finish_reason == FinishReason::ToolCall
@@ -487,7 +489,7 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
             EventType::ModelRequestBefore,
             result,
             &call.session.id,
-            true,
+            Disposition::Blocking,
         )?;
         if outcome.outcome.is_denied() {
             return Err(invalid(&format!(
@@ -503,6 +505,7 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
                 &call.session.id,
                 EventType::ModelRequestBefore,
                 &error.to_string(),
+                Disposition::Blocking,
             )
         };
         producer
@@ -512,6 +515,7 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
                     &call.session.id,
                     EventType::ModelRequestBefore,
                     reason,
+                    Disposition::Blocking,
                 )
             })
             .map_err(LoopError::InvalidState)?;

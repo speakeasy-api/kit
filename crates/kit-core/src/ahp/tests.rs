@@ -949,10 +949,15 @@ async fn tool_after_observer_preparation_failure_preserves_native_binary_output(
     assert_eq!(result.duration, Some(std::time::Duration::from_millis(7)));
     assert_eq!(echo.received.lock().unwrap().len(), 1);
     assert!(backend.events("tool.after").is_empty());
-    assert_eq!(
-        receiver.try_iter().collect::<Vec<_>>(),
-        [(super::messages::Level::Warning, "The tool.after hook failed without blocking the operation. Kit could not prepare the hook payload. Check the hook's content selection and any attachments or large results.".into())]
+    let (level, text) = receiver.try_recv().unwrap();
+    assert_eq!(level, super::messages::Level::Warning);
+    assert!(text.contains("tool.after hook failed"), "{text}");
+    assert!(!text.contains("withheld"), "{text}");
+    assert!(
+        text.contains("Check the hook's content selection"),
+        "{text}"
     );
+    assert!(receiver.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -970,9 +975,18 @@ async fn tool_after_interceptor_preparation_failure_withholds_native_binary_outp
         let ToolExecutionOutcome::Failed(ToolError::PermissionDenied(denial)) = outcome else {
             panic!("interceptor preparation failure did not withhold output");
         };
-        assert_eq!(
-            denial.message,
-            "The tool.after hook withheld the tool result. Kit could not prepare the hook payload. Check the hook's content selection and any attachments or large results."
+        assert!(denial.message.contains("tool.after"), "{}", denial.message);
+        assert!(
+            denial.message.contains("withheld the tool result"),
+            "{}",
+            denial.message
+        );
+        assert!(
+            denial
+                .message
+                .contains("Check the hook's content selection"),
+            "{}",
+            denial.message
         );
         assert_eq!(
             receiver.try_iter().collect::<Vec<_>>(),
@@ -982,15 +996,91 @@ async fn tool_after_interceptor_preparation_failure_withholds_native_binary_outp
     }
 }
 
+/// Records attempted deliveries while simulating an unreachable hook backend.
+#[derive(Default)]
+struct UnreachableRecordingBackend(super::test_support::Backend);
+
+impl agenthooksprotocol::adapters::registered::ManagedBackend for UnreachableRecordingBackend {
+    fn call(
+        &self,
+        request: Value,
+        timeout: std::time::Duration,
+    ) -> agenthooksprotocol::client::LocalFuture<
+        '_,
+        Result<Value, agenthooksprotocol::client::HookError>,
+    > {
+        Box::pin(async move {
+            self.0.call(request, timeout).await?;
+            Err(agenthooksprotocol::client::HookError::new(
+                "test backend unreachable",
+            ))
+        })
+    }
+
+    fn shutdown(
+        &self,
+    ) -> agenthooksprotocol::client::LocalFuture<
+        '_,
+        Result<(), agenthooksprotocol::client::HookError>,
+    > {
+        self.0.shutdown()
+    }
+}
+
 #[tokio::test]
-async fn tool_after_preserves_native_cancellation() {
+async fn tool_after_preserves_native_cancellation_without_failure_notices() {
     for subscription in [observe(&["tool.after"]), intercept(&["tool.after"])] {
-        let (hooks, _) = hooks(vec![subscription]);
+        let backend = Arc::new(UnreachableRecordingBackend::default());
+        let hooks = super::test_support::hooks_with_backend(vec![subscription], backend.clone());
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _subscription = hooks.subscribe_messages("session".into(), move |level, text| {
+            sender.send((level, text.to_owned())).is_ok()
+        });
         assert!(matches!(
             call(&hooks, &Echo::new(), json!({"text": "cancelled"})).await,
             ToolExecutionOutcome::Failed(ToolError::Cancelled)
         ));
+        let events = backend.0.events("tool.after");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["outcome"], "cancelled");
+        assert!(receiver.try_recv().is_err());
     }
+}
+
+#[tokio::test]
+async fn rejected_tool_after_injection_preserves_native_failure() {
+    let (hooks, backend) = hooks(vec![intercept(&["tool.after"])]);
+    let _lease = hooks
+        .session_start(
+            "session",
+            SessionStartInputTrigger::Startup,
+            None,
+            false,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _subscription = hooks.subscribe_messages("session".into(), move |level, text| {
+        sender.send((level, text.to_owned())).is_ok()
+    });
+    backend.respond(
+        "tool.after",
+        json!([context_injection(&"x".repeat(1024 * 1024 + 1))]),
+    );
+    assert!(matches!(
+        call(&hooks, &Echo::new(), json!({"text": "unavailable"})).await,
+        ToolExecutionOutcome::FailedBeforeInvocation(ToolError::Unavailable(reason)) if reason == "offline"
+    ));
+    let (level, text) = receiver.try_recv().unwrap();
+    assert_eq!(level, super::messages::Level::Warning);
+    assert!(text.contains("tool.after hook failed"), "{text}");
+    assert!(
+        text.contains("injected context exceeds byte limit"),
+        "{text}"
+    );
+    assert!(receiver.try_recv().is_err());
 }
 
 #[tokio::test]
@@ -1919,6 +2009,7 @@ async fn turn_boundaries_keep_native_ids_across_turns_and_sessions() {
 /// Holds the intercept response after transport arrival until native cancellation.
 struct HoldTurnStart {
     event_type: &'static str,
+    fail_cleanup: bool,
     events: Arc<super::test_support::Backend>,
     reached: tokio::sync::Notify,
     release: tokio::sync::Notify,
@@ -1934,8 +2025,16 @@ impl agenthooksprotocol::adapters::registered::ManagedBackend for HoldTurnStart 
         Result<Value, agenthooksprotocol::client::HookError>,
     > {
         Box::pin(async move {
-            let hold = request["params"]["event"]["type"] == self.event_type;
+            let event_type = request["params"]["event"]["type"].as_str();
+            let hold = event_type == Some(self.event_type);
+            let fail =
+                self.fail_cleanup && !hold && matches!(event_type, Some("turn.start" | "turn.end"));
             let response = self.events.call(request, timeout).await?;
+            if fail {
+                return Err(agenthooksprotocol::client::HookError::new(
+                    "test backend unreachable",
+                ));
+            }
             if hold {
                 self.reached.notify_one();
                 self.release.notified().await;
@@ -2018,18 +2117,66 @@ async fn notification_cancelled_before_start_dispatch_pairs_empty_start_without_
 }
 
 #[tokio::test]
+async fn cancelled_turn_drains_paired_boundaries_without_failure_notices() {
+    for (finish_reason, outcome, notice_count) in [
+        (FinishReason::Cancelled, "cancelled", 0),
+        (FinishReason::Error, "failed", 2),
+    ] {
+        let backend = Arc::new(UnreachableRecordingBackend::default());
+        let hooks = super::test_support::hooks_with_backend(
+            vec![intercept(&["turn.start"]), observe(&["turn.end"])],
+            backend.clone(),
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _subscription = hooks.subscribe_messages("session".into(), move |level, text| {
+            sender.send((level, text.to_owned())).is_ok()
+        });
+        // An idle approval can end a turn before the prompt hook has claimed its start.
+        agentkit_loop::LoopObserver::handle_event(
+            &TurnHook(hooks.clone()),
+            &agentkit_loop::ObservedEvent {
+                session_id: Arc::new(SessionId::new("session")),
+                event: agentkit_loop::AgentEvent::TurnFinished(Box::new(
+                    agentkit_loop::TurnResult {
+                        turn_id: agentkit_core::TurnId::new("idle-approval"),
+                        finish_reason,
+                        items: Vec::new(),
+                        usage: None,
+                        metadata: MetadataMap::new(),
+                    },
+                )),
+            },
+        );
+        hooks.drain_turn_events("session").await;
+        let events = backend.0.all_events();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "turn.start");
+        assert_eq!(events[1]["type"], "turn.end");
+        assert_eq!(events[0]["turn"], events[1]["turn"]);
+        assert_eq!(events[1]["outcome"], outcome);
+        assert_eq!(receiver.try_iter().count(), notice_count);
+    }
+}
+
+#[tokio::test]
 async fn cancelled_turn_start_preserves_prompt_and_orders_cancelled_end_before_session_end() {
-    cancelled_prompt_hook("turn.start").await;
+    cancelled_prompt_hook("turn.start", false).await;
 }
 
 #[tokio::test]
 async fn cancelled_user_inbound_pairs_turn_start_without_committing_effects() {
-    cancelled_prompt_hook("user.message.inbound").await;
+    cancelled_prompt_hook("user.message.inbound", false).await;
 }
 
-async fn cancelled_prompt_hook(event_type: &'static str) {
+#[tokio::test]
+async fn cancelled_user_inbound_suppresses_pairing_delivery_failure_notices() {
+    cancelled_prompt_hook("user.message.inbound", true).await;
+}
+
+async fn cancelled_prompt_hook(event_type: &'static str, fail_cleanup: bool) {
     let backend = Arc::new(HoldTurnStart {
         event_type,
+        fail_cleanup,
         events: Arc::default(),
         reached: tokio::sync::Notify::new(),
         release: tokio::sync::Notify::new(),
@@ -2047,6 +2194,10 @@ async fn cancelled_prompt_hook(event_type: &'static str) {
         ],
         backend.clone(),
     );
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let _subscription = hooks.subscribe_messages("cancel-start".into(), move |level, text| {
+        sender.send((level, text.to_owned())).is_ok()
+    });
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("sessions");
     let opened = crate::session::open_in(
@@ -2126,6 +2277,7 @@ async fn cancelled_prompt_hook(event_type: &'static str) {
     let ends = backend.events.events("turn.end");
     assert_eq!(ends[0]["outcome"], "cancelled");
     assert_eq!(starts[0]["turn"], ends[0]["turn"]);
+    assert!(receiver.try_recv().is_err());
 }
 
 /// Holds `turn.end` at the hook transport until the test releases it.

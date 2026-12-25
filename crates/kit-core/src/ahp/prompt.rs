@@ -17,6 +17,7 @@ use agentkit_loop::{
 use async_trait::async_trait;
 
 use super::Hooks;
+use super::failures::Disposition;
 use crate::session::{SessionObserver, TransientTranscript};
 
 const ACP_MESSAGE_ID: &str = "dev.kit.acp.message_id";
@@ -204,9 +205,14 @@ impl PromptHook {
         if matches!(&result, Err(super::DispatchError::Cancelled)) {
             return Err(LoopError::Cancelled);
         }
+        let disposition = if index.is_some() {
+            Disposition::Blocking
+        } else {
+            Disposition::NonBlocking
+        };
         let resolution =
             self.hooks
-                .settle(event_type, result, ctx.session_id.as_str(), index.is_some());
+                .settle(event_type, result, ctx.session_id.as_str(), disposition);
         let mut failure_reported = match &resolution {
             Err(_) => true,
             Ok(outcome) => outcome
@@ -230,9 +236,12 @@ impl PromptHook {
                 .ok_or_else(|| "injection session is closed".to_owned())
                 .and_then(|producer| producer.enqueue_turn(&outcome.outcome));
             if let Err(error) = queued {
-                self.hooks
-                    .messages
-                    .invalid_effect(ctx.session_id.as_str(), event_type, &error);
+                self.hooks.messages.invalid_effect(
+                    ctx.session_id.as_str(),
+                    event_type,
+                    &error,
+                    disposition,
+                );
                 failure_reported = true;
                 settled = Err(error);
             }
@@ -271,6 +280,7 @@ impl PromptHook {
                                 ctx.session_id.as_str(),
                                 event_type,
                                 &error.to_string(),
+                                disposition,
                             );
                             return Err(error);
                         }
@@ -414,7 +424,7 @@ impl LoopMutator for PromptHook {
                             EventType::TurnStart,
                             super::dispatch(self.hooks.sdk.turn_start(input.with_sources()), None)
                                 .await,
-                            false,
+                            Disposition::Cancelled,
                         );
                     }
                 }

@@ -9,7 +9,7 @@ mod tool;
 mod turn;
 mod usage;
 
-use self::failures::DispatchError;
+use self::failures::{DispatchError, Disposition};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -185,11 +185,11 @@ impl Hooks {
         event: EventType,
         result: Result<EventOutcome, DispatchError>,
         session: &str,
-        can_block: bool,
+        disposition: Disposition,
     ) -> Result<EventOutcome, LoopError> {
         let outcome = self
             .messages
-            .settle_event(session, event, result, can_block)?;
+            .settle_event(session, event, result, disposition)?;
         self.deliver_messages(session, &outcome.outcome.messages);
         Ok(outcome)
     }
@@ -332,11 +332,20 @@ impl Hooks {
             return Ok(());
         }
         let outcome = self
-            .settle(EventType::SessionStart, result, session, true)
+            .settle(
+                EventType::SessionStart,
+                result,
+                session,
+                Disposition::Blocking,
+            )
             .map_err(failure_message)?;
         enqueue_injections(producer.as_ref(), &outcome.outcome).inspect_err(|reason| {
-            self.messages
-                .invalid_effect(session, EventType::SessionStart, reason);
+            self.messages.invalid_effect(
+                session,
+                EventType::SessionStart,
+                reason,
+                Disposition::Blocking,
+            );
         })
     }
 
@@ -353,11 +362,20 @@ impl Hooks {
             .start_event(session, trigger, model, resumed_from, parent_event)
             .await;
         let outcome = self
-            .settle(EventType::SessionStart, result, session, true)
+            .settle(
+                EventType::SessionStart,
+                result,
+                session,
+                Disposition::Blocking,
+            )
             .map_err(failure_message)?;
         enqueue_injections(producer.as_ref(), &outcome.outcome).inspect_err(|reason| {
-            self.messages
-                .invalid_effect(session, EventType::SessionStart, reason);
+            self.messages.invalid_effect(
+                session,
+                EventType::SessionStart,
+                reason,
+                Disposition::Blocking,
+            );
         })
     }
 
@@ -392,13 +410,18 @@ impl Hooks {
         }
         self.drain_turn_events(session).await;
         self.forget_turn_events(session);
+        let disposition = if outcome == SessionEndInputOutcome::Cancelled {
+            Disposition::Cancelled
+        } else {
+            Disposition::NonBlocking
+        };
         let reason = outcome.as_str().to_owned();
         let input = SessionEndInput::new(outcome, reason, self.session(session));
         let _ = self.settle(
             EventType::SessionEnd,
             dispatch(self.sdk.session_end(input), None).await,
             session,
-            false,
+            disposition,
         );
     }
 
@@ -428,7 +451,12 @@ impl Hooks {
             .sdk
             .context_compact_before(input.with_sources().with_items(messages(items)));
         let result = dispatch(boundary, cancellation).await;
-        let outcome = match self.settle(EventType::ContextCompactBefore, result, session, true) {
+        let outcome = match self.settle(
+            EventType::ContextCompactBefore,
+            result,
+            session,
+            Disposition::Blocking,
+        ) {
             Ok(outcome) => outcome,
             Err(error) => return Some(Compaction::Denied(failure_message(error))),
         };
@@ -436,8 +464,12 @@ impl Hooks {
             return Some(Compaction::Denied(denial(&outcome.outcome)));
         }
         if let Err(error) = enqueue_injections(producer.as_ref(), &outcome.outcome) {
-            self.messages
-                .invalid_effect(session, EventType::ContextCompactBefore, &error);
+            self.messages.invalid_effect(
+                session,
+                EventType::ContextCompactBefore,
+                &error,
+                Disposition::Blocking,
+            );
             return Some(Compaction::Denied(error));
         }
         if let Some(SettledCandidate::Summary(summary)) = outcome.outcome.candidate() {
@@ -486,7 +518,7 @@ impl Hooks {
                 EventType::ContextCompactAfter,
                 dispatch(self.sdk.context_compact_after(input), None).await,
                 session,
-                false,
+                Disposition::NonBlocking,
             )
             .map(|outcome| outcome.event)
         {

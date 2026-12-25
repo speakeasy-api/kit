@@ -8,6 +8,15 @@ use agentkit_loop::LoopError;
 use super::EventType;
 use super::messages::{Level, Routes};
 
+/// The host's response to a failed delivery. Cancellation cleanup still runs
+/// hooks and records diagnostics, but must not emit failure notices.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Disposition {
+    Blocking,
+    NonBlocking,
+    Cancelled,
+}
+
 pub(super) enum DispatchError {
     Cancelled,
     Hook(HookError),
@@ -23,13 +32,10 @@ impl Routes {
         session: &str,
         event: EventType,
         result: Result<EventOutcome, DispatchError>,
-        can_block: bool,
+        disposition: Disposition,
     ) -> Result<EventOutcome, LoopError> {
-        let outcome = self.resolve(session, event, result, can_block)?;
-        // Startup propagates a failed dispatch but accepts settled outcomes
-        // regardless of the SDK's synthetic permission decision.
-        let honors_denial = can_block && event != EventType::SessionStart;
-        self.report(session, event, &outcome.diagnostics, honors_denial);
+        let outcome = self.resolve(session, event, result, disposition)?;
+        self.report(session, event, &outcome.diagnostics, disposition);
         Ok(outcome)
     }
 
@@ -38,20 +44,20 @@ impl Routes {
         session: &str,
         event: EventType,
         result: Result<T, DispatchError>,
-        can_block: bool,
+        disposition: Disposition,
     ) -> Result<T, LoopError> {
         let explanation = match result {
             Ok(outcome) => return Ok(outcome),
             Err(DispatchError::Cancelled) => return Err(LoopError::Cancelled),
             Err(DispatchError::Hook(error)) => explanation(error.code(), error.auth_code()),
             Err(DispatchError::MissingForkSource) => {
-                "Kit could not identify the source session. Select an existing session to fork from."
+                "Select an existing session to fork from. Kit could not identify the source session."
             }
             Err(DispatchError::TaskFailed) => {
-                "Kit could not finish running the hook. Check the Kit logs for details."
+                "Check the Kit logs. The hook task stopped unexpectedly."
             }
         };
-        let text = self.failure(session, event, None, explanation, can_block);
+        let text = self.failure(session, event, None, explanation, disposition);
         Err(LoopError::InvalidState(text))
     }
 
@@ -60,7 +66,7 @@ impl Routes {
         session: &str,
         event: EventType,
         diagnostics: &[DeliveryDiagnostic],
-        can_block: bool,
+        disposition: Disposition,
     ) {
         for diagnostic in diagnostics {
             self.failure(
@@ -73,17 +79,31 @@ impl Routes {
                         .unwrap_or(&diagnostic.subscription_id),
                 ),
                 explanation(diagnostic.code, diagnostic.auth_code),
-                can_block && diagnostic.synthetic_denial,
+                // Startup propagates a failed dispatch, but accepts settled outcomes.
+                match disposition {
+                    Disposition::Blocking
+                        if !diagnostic.synthetic_denial || event == EventType::SessionStart =>
+                    {
+                        Disposition::NonBlocking
+                    }
+                    other => other,
+                },
             );
         }
     }
 
     /// Only pass Kit's own validation errors, never raw backend responses.
-    pub(super) fn invalid_effect(&self, session: &str, event: EventType, reason: &str) {
+    pub(super) fn invalid_effect(
+        &self,
+        session: &str,
+        event: EventType,
+        reason: &str,
+        disposition: Disposition,
+    ) {
         let explanation = format!(
-            "Kit could not apply the hook response: {reason}. Check the hook's response format and content limits."
+            "Check the hook response format and content limits. Kit rejected the response: {reason}."
         );
-        self.failure(session, event, None, &explanation, true);
+        self.failure(session, event, None, &explanation, disposition);
     }
 
     fn failure(
@@ -92,20 +112,34 @@ impl Routes {
         event: EventType,
         backend: Option<&str>,
         explanation: &str,
-        blocked: bool,
+        disposition: Disposition,
     ) -> String {
-        let scope = match backend {
-            Some(id) => format!("{} hook ({id})", event.as_str()),
-            None => format!("{} hook", event.as_str()),
+        let event_name = event.as_str();
+        let (title, level) = match (disposition, event) {
+            (Disposition::Blocking, EventType::ToolAfter) => (
+                format!("{event_name} hook withheld the tool result"),
+                Level::Error,
+            ),
+            (Disposition::Blocking, _) => (
+                format!("{event_name} hook blocked the operation"),
+                Level::Error,
+            ),
+            _ => (format!("{event_name} hook failed"), Level::Warning),
         };
-        let (impact, level) = match (blocked, event) {
-            (true, EventType::ToolAfter) => ("withheld the tool result", Level::Error),
-            (true, _) => ("blocked the operation", Level::Error),
-            (false, _) => ("failed without blocking the operation", Level::Warning),
-        };
-        let text = format!("The {scope} {impact}. {explanation}");
-        tracing::warn!(event = event.as_str(), backend, blocked, "{explanation}");
-        self.deliver(session, level, &text);
+        let mut text = format!("{title}\n{explanation}");
+        if let Some(id) = backend {
+            text.push_str(" Hook: ");
+            text.push_str(id);
+        }
+        tracing::warn!(
+            event = event_name,
+            backend,
+            blocked = level == Level::Error,
+            "{explanation}"
+        );
+        if disposition != Disposition::Cancelled {
+            self.deliver(session, level, &text);
+        }
         text
     }
 }
@@ -113,44 +147,72 @@ impl Routes {
 fn explanation(code: DeliveryDiagnosticCode, auth: Option<AuthErrorCode>) -> &'static str {
     if let Some(auth) = auth {
         return match auth.recovery() {
-            AuthRecovery::Login => {
-                "The hook backend needs you to sign in again or grant access. Sign in to the backend and try again."
-            }
+            AuthRecovery::Login => "Run `kit hooks login <backend-id>` to sign in or renew access.",
             AuthRecovery::Configure => {
-                "The hook backend could not authenticate. Check its credential and authentication configuration."
+                "Check the hook's credentials and authentication settings. Kit could not authenticate."
             }
             AuthRecovery::None => {
-                "The hook backend denied access. Ask the backend administrator to check your permissions."
+                "Ask the backend administrator to check your permissions. Access was denied."
             }
             AuthRecovery::Retry => {
-                "The hook backend could not reach its sign-in provider. Check the provider status and connectivity."
+                "Check the hook's credential provider and try again. Kit could not obtain credentials."
             }
-            _ => {
-                "The hook backend could not authenticate. Check its sign-in status and configuration."
-            }
+            _ => "Check the hook's sign-in status and configuration. Authentication failed.",
         };
     }
     match code {
         DeliveryDiagnosticCode::ProtocolRejection => {
-            "The hook request or response did not match the hooks protocol. Check that the hook backend and Kit use compatible protocol versions."
+            "Check the hook's protocol version and response format. The request or response did not match the hooks protocol."
         }
         DeliveryDiagnosticCode::RemoteRpc => {
-            "The hook backend returned an error. Check the backend logs for details."
+            "Check the hook backend logs. The backend returned an error."
         }
         DeliveryDiagnosticCode::Transport => {
-            "Kit could not communicate with the hook backend. Check the configured command or endpoint and make sure the backend is running."
+            "Check the configured command or endpoint and make sure the backend is running. Kit could not communicate with it."
         }
         DeliveryDiagnosticCode::Cancelled => {
-            "Hook delivery was cancelled before it finished. Check whether the backend was stopped or restarted."
+            "Check whether the backend stopped or restarted. Hook delivery was cancelled."
         }
         DeliveryDiagnosticCode::DeadlineExceeded => {
-            "The hook backend did not finish in time. Check whether it is responsive or increase the hook timeout."
+            "Check backend responsiveness or increase the hook timeout. The hook took too long."
         }
         DeliveryDiagnosticCode::Preparation => {
-            "Kit could not prepare the hook payload. Check the hook's content selection and any attachments or large results."
+            "Check the hook's content selection and any attachments or large results. Kit could not prepare the hook payload."
         }
         DeliveryDiagnosticCode::Capacity => {
-            "The hook backend has too many pending requests. Reduce concurrent work or wait for the backlog to clear."
+            "Reduce concurrent work or wait for the backlog to clear. Too many hook requests are pending."
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_macros)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auth_recovery_does_not_infer_a_network_failure() {
+        let advice = |code| explanation(DeliveryDiagnosticCode::Transport, Some(code));
+        let provider = advice(AuthErrorCode::ProviderFailed);
+        assert!(provider.contains("try again"));
+        assert!(!provider.contains("connect"));
+        assert!(
+            advice(AuthErrorCode::InteractionRequired).contains("kit hooks login <backend-id>")
+        );
+    }
+
+    #[test]
+    fn recovery_precedes_even_a_long_backend_id() {
+        let routes = Routes::default();
+        let text = routes.failure(
+            "s",
+            EventType::TurnEnd,
+            Some(&"a".repeat(120)),
+            explanation(DeliveryDiagnosticCode::Transport, None),
+            Disposition::NonBlocking,
+        );
+        let (title, description) = super::super::messages::notice_parts(&text);
+        assert_eq!(title, "turn.end hook failed");
+        assert!(description.starts_with("Check the configured command or endpoint"));
     }
 }
