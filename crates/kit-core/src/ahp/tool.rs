@@ -2,7 +2,7 @@ use std::sync::{Arc, Mutex};
 
 use agenthooksprotocol::client::Permission;
 use agenthooksprotocol::contracts::Contract;
-use agenthooksprotocol::generated::Presence;
+use agenthooksprotocol::generated::{DeliveryDiagnosticCode, Presence};
 use agenthooksprotocol::inputs::{MessageInput, ToolAfterInput, ToolBeforeInput};
 use agenthooksprotocol::{
     Attachment, CanonicalMessageRole, EventType, ExecutionEventError, ExecutionEventExecution,
@@ -21,6 +21,23 @@ use async_trait::async_trait;
 use serde_json::Value;
 
 use super::Hooks;
+use super::messages::Severity;
+
+fn after_failure_reason(code: DeliveryDiagnosticCode) -> &'static str {
+    match code {
+        DeliveryDiagnosticCode::Preparation => "Kit couldn't prepare the tool result for the hook.",
+        DeliveryDiagnosticCode::ProtocolRejection => {
+            "The hook request or response didn't match the expected format."
+        }
+        DeliveryDiagnosticCode::RemoteRpc => {
+            "The hook returned an error while processing the tool result."
+        }
+        DeliveryDiagnosticCode::Transport => "Kit couldn't communicate with the hook.",
+        DeliveryDiagnosticCode::Cancelled => "The hook was cancelled.",
+        DeliveryDiagnosticCode::DeadlineExceeded => "The hook timed out.",
+        DeliveryDiagnosticCode::Capacity => "The hook couldn't accept more work.",
+    }
+}
 
 /// Wraps every tool so `tool.before` and `tool.after` surround its invocation.
 pub(crate) fn hooked_tools(registry: ToolRegistry, hooks: &Arc<Hooks>) -> ToolRegistry {
@@ -238,22 +255,20 @@ impl HookedTool {
             return ToolExecutionOutcome::Failed(ToolError::Cancelled);
         }
         tracing::warn!(event = "tool.after", error = %message, "agent hook dispatch failed");
-        self.hooks.deliver_messages(
-            request.session_id.as_str(),
-            &[agenthooksprotocol::generated::MessageEffect::new(
-                message.clone(),
-            )],
-        );
-        // Observer delivery is best effort. Interceptors remain fail closed even
-        // when a payload-dependent route filter might not have selected this call.
-        // A dispatch failure must not replace a native failure or cancellation.
-        if !self.hooks.sdk.intercepts(EventType::ToolAfter)
-            || !matches!(outcome, ToolExecutionOutcome::Completed(_))
-        {
-            outcome
+        // Interceptors fail closed, but never replace a native failure or cancellation.
+        let withhold = self.hooks.sdk.intercepts(EventType::ToolAfter)
+            && matches!(outcome, ToolExecutionOutcome::Completed(_));
+        let (severity, message) = if withhold {
+            (
+                Severity::Error,
+                format!("{message} Kit withheld the tool output."),
+            )
         } else {
-            blocked(message)
-        }
+            (Severity::Warning, message)
+        };
+        self.hooks
+            .report_failure(request.session_id.as_str(), severity, &message);
+        if withhold { blocked(message) } else { outcome }
     }
 
     async fn after(
@@ -341,10 +356,7 @@ impl HookedTool {
         // Arbitrary error text can contain native output or backend secrets.
         let operation = async {
             boundary.await.map_err(|error| {
-                agenthooksprotocol::client::HookError::new(format!(
-                    "tool.after hook dispatch failed ({:?})",
-                    error.code()
-                ))
+                agenthooksprotocol::client::HookError::new(after_failure_reason(error.code()))
             })
         };
         let result = super::dispatch(operation, context.cancellation.as_ref()).await;
@@ -361,7 +373,7 @@ impl HookedTool {
                     request,
                     outcome,
                     context,
-                    "tool.after hook dispatch failed".into(),
+                    "Kit could not run the hook after the tool finished.".into(),
                 );
             }
         };
@@ -383,7 +395,7 @@ impl HookedTool {
             return outcome;
         }
         let Some(edited) = edited else {
-            return blocked("tool.after hook dispatch failed".into());
+            return blocked("Kit could not run the hook after the tool finished.".into());
         };
         if edited.outcome.stopped || edited.outcome.is_denied() {
             return blocked("tool output blocked by tool.after hook".into());
