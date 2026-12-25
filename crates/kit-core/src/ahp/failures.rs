@@ -46,10 +46,14 @@ impl Routes {
         result: Result<T, DispatchError>,
         disposition: Disposition,
     ) -> Result<T, LoopError> {
+        let scoped;
         let explanation = match result {
             Ok(outcome) => return Ok(outcome),
             Err(DispatchError::Cancelled) => return Err(LoopError::Cancelled),
-            Err(DispatchError::Hook(error)) => explanation(error.code(), error.auth_code()),
+            Err(DispatchError::Hook(error)) => {
+                scoped = guidance(error.code(), error.auth_code(), error.required_scopes());
+                &scoped
+            }
             Err(DispatchError::MissingForkSource) => {
                 "Select an existing session to fork from. Kit could not identify the source session."
             }
@@ -78,7 +82,11 @@ impl Routes {
                         .as_deref()
                         .unwrap_or(&diagnostic.subscription_id),
                 ),
-                explanation(diagnostic.code, diagnostic.auth_code),
+                &guidance(
+                    diagnostic.code,
+                    diagnostic.auth_code,
+                    &diagnostic.required_scopes,
+                ),
                 // Startup propagates a failed dispatch, but accepts settled outcomes.
                 match disposition {
                     Disposition::Blocking
@@ -144,6 +152,22 @@ impl Routes {
     }
 }
 
+fn guidance(
+    code: DeliveryDiagnosticCode,
+    auth: Option<AuthErrorCode>,
+    required_scopes: &[String],
+) -> String {
+    if auth == Some(AuthErrorCode::InteractionRequired) && !required_scopes.is_empty() {
+        // A configured preset cannot be overridden by CLI flags. Keep the
+        // backend-supplied scope names separate from the command template.
+        return format!(
+            "Update the scope preset in hooks.json, or use --scope for each required scope if there is no preset. Sign in with `kit hooks login <backend-id>`. Required scopes: {}.",
+            required_scopes.join(", ")
+        );
+    }
+    explanation(code, auth).to_owned()
+}
+
 fn explanation(code: DeliveryDiagnosticCode, auth: Option<AuthErrorCode>) -> &'static str {
     if let Some(auth) = auth {
         return match auth.recovery() {
@@ -199,6 +223,28 @@ mod tests {
         assert!(
             advice(AuthErrorCode::InteractionRequired).contains("kit hooks login <backend-id>")
         );
+    }
+
+    #[test]
+    fn missing_scopes_require_more_than_renewing_the_grant() {
+        let login = |scopes: &[String]| {
+            guidance(
+                DeliveryDiagnosticCode::Transport,
+                Some(AuthErrorCode::InteractionRequired),
+                scopes,
+            )
+        };
+        let scoped = login(&["hooks:read".into(), "hooks:write".into()]);
+        for detail in [
+            "hooks.json",
+            "--scope",
+            "kit hooks login",
+            "hooks:read",
+            "hooks:write",
+        ] {
+            assert!(scoped.contains(detail));
+        }
+        assert!(!login(&[]).contains("--scope"));
     }
 
     #[test]
