@@ -4658,6 +4658,23 @@ fn notice_update(notice: wire::Notice) -> Option<Update> {
             return Some(Update::TurnFailure(detail));
         }
     }
+    // Keep hook instructions available in scrollback after ordinary toasts expire.
+    if notice.meta.as_ref().and_then(|meta| meta.get("kit/hook"))
+        == Some(&serde_json::Value::Bool(true))
+    {
+        let label = match notice.severity {
+            wire::NoticeSeverity::Error => "Hook error",
+            wire::NoticeSeverity::Warning => "Hook warning",
+            _ => "Hook",
+        };
+        let text = notice
+            .title
+            .chars()
+            .filter(display_character)
+            .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
+            .collect::<String>();
+        return (!text.trim().is_empty()).then(|| Update::HookNotice(format!("{label}: {text}")));
+    }
     // Normalize whitespace and bound both fields before queuing the update.
     let line = |text: &str| {
         text.chars()
@@ -6321,6 +6338,30 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(notes, [detail.as_str(), "turn failed"]);
+    }
+
+    #[test]
+    fn hook_notice_keeps_full_sanitized_instructions_in_scrollback() {
+        let mut app = App::new(
+            "/tmp".into(),
+            "provider".into(),
+            "model".into(),
+            "a2a".into(),
+        );
+        let text = format!("{}Run the setup command.", "explanation ".repeat(30));
+        let notice = wire::Notice::new(
+            wire::NoticeSeverity::Warning,
+            format!("\u{1b}{text}\u{202e}"),
+        )
+        .meta(serde_json::Map::from_iter([(
+            "kit/hook".into(),
+            json!(true),
+        )]));
+        app.apply(super::notice_update(notice).unwrap());
+        assert!(
+            matches!(app.blocks.last(), Some(super::app::Block::Notice(note)) if note == &format!("Hook warning: {text}"))
+        );
+        assert!(app.live_notices().next().is_none());
     }
 
     #[test]

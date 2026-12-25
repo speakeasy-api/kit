@@ -81,7 +81,10 @@ impl super::Hooks {
         self.messages.deliver(
             session,
             Severity::Info,
-            messages.iter().map(|message| message.text.as_str()),
+            messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .filter(|text| !text.trim().is_empty()),
         );
     }
 

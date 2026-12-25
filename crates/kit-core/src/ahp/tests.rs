@@ -932,6 +932,60 @@ fn oversized_binary_output() -> ToolOutput {
 }
 
 #[tokio::test]
+async fn tool_after_delivery_failures_follow_the_actual_denial_policy() {
+    use super::messages::Severity;
+    use agenthooksprotocol::client::LocalFuture;
+    struct Unavailable;
+    impl agenthooksprotocol::adapters::registered::ManagedBackend for Unavailable {
+        fn call(
+            &self,
+            _: Value,
+            _: std::time::Duration,
+        ) -> LocalFuture<'_, Result<Value, HookError>> {
+            Box::pin(async {
+                Err(HookError::new("private backend details").classified(
+                    agenthooksprotocol::generated::DeliveryDiagnosticCode::DeadlineExceeded,
+                ))
+            })
+        }
+        fn shutdown(&self) -> LocalFuture<'_, Result<(), HookError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let mut open = intercept(&["tool.after"]);
+    open["failurePolicy"] = json!("fail-open");
+    for (route, severity) in [
+        (observe(&["tool.after"]), Severity::Warning),
+        (open, Severity::Warning),
+        (intercept(&["tool.after"]), Severity::Error),
+    ] {
+        let hooks = test_support::hooks_with_backend(vec![route], Arc::new(Unavailable));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _subscription = hooks.subscribe_messages("session".into(), move |severity, text| {
+            sender.send((severity, text.to_owned())).is_ok()
+        });
+        let outcome = call(&hooks, &Echo::new(), json!({"text":"hello"})).await;
+        let expected = if severity == Severity::Error {
+            let ToolExecutionOutcome::Failed(ToolError::PermissionDenied(denial)) = outcome else {
+                panic!("expected withheld output")
+            };
+            assert_eq!(
+                denial.message,
+                "The hook timed out. Kit withheld the tool output."
+            );
+            denial.message
+        } else {
+            assert_eq!(output(outcome), ToolOutput::text("hello"));
+            "The hook timed out.".to_owned()
+        };
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [(severity, expected)]
+        );
+    }
+}
+
+#[tokio::test]
 async fn tool_after_observer_preparation_failure_preserves_native_binary_output() {
     let (hooks, backend) = hooks(vec![observe(&["tool.after"])]);
     let (sender, receiver) = std::sync::mpsc::channel();

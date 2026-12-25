@@ -53,6 +53,7 @@ pub use focus::ChildView;
 pub enum Update {
     /// Live ACP feedback, never a transcript block.
     Notice(String),
+    HookNotice(String),
     TurnFailure(String),
     SubagentSession {
         root: String,
@@ -2777,6 +2778,7 @@ impl App {
                 result,
             } => self.child_steer_finished(&id, generation, result),
             Update::OpenUserImage(_) => {}
+            Update::HookNotice(text) => self.note(text),
             Update::TurnFailure(detail) => self.turn_failure = Some(detail),
             Update::Notice(text) => {
                 // ACP notices have no stable identity. Refresh exact duplicates

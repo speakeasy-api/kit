@@ -258,6 +258,16 @@ impl HookedTool {
         // Interceptors fail closed, but never replace a native failure or cancellation.
         let withhold = self.hooks.sdk.intercepts(EventType::ToolAfter)
             && matches!(outcome, ToolExecutionOutcome::Completed(_));
+        let message = self.report_after_failure(request, message, withhold);
+        if withhold { blocked(message) } else { outcome }
+    }
+
+    fn report_after_failure(
+        &self,
+        request: &ToolRequest,
+        message: String,
+        withhold: bool,
+    ) -> String {
         let (severity, message) = if withhold {
             (
                 Severity::Error,
@@ -268,7 +278,7 @@ impl HookedTool {
         };
         self.hooks
             .report_failure(request.session_id.as_str(), severity, &message);
-        if withhold { blocked(message) } else { outcome }
+        message
     }
 
     async fn after(
@@ -377,6 +387,22 @@ impl HookedTool {
                 );
             }
         };
+        // A successful dispatch can still contain individual delivery failures.
+        // Only a synthetic denial can attribute blocked output to that failure.
+        let mut failure = None;
+        for diagnostic in &result.diagnostics {
+            let withhold = diagnostic.synthetic_denial
+                && result.outcome.is_denied()
+                && matches!(outcome, ToolExecutionOutcome::Completed(_));
+            let message = self.report_after_failure(
+                request,
+                after_failure_reason(diagnostic.code).into(),
+                withhold,
+            );
+            if withhold {
+                failure.get_or_insert(message);
+            }
+        }
         let edited = self.hooks.settle(
             EventType::ToolAfter,
             Ok(result),
@@ -398,7 +424,9 @@ impl HookedTool {
             return blocked("Kit could not run the hook after the tool finished.".into());
         };
         if edited.outcome.stopped || edited.outcome.is_denied() {
-            return blocked("tool output blocked by tool.after hook".into());
+            return blocked(
+                failure.unwrap_or_else(|| "tool output blocked by tool.after hook".into()),
+            );
         }
         if !super::has_modification(&edited) {
             return outcome;

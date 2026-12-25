@@ -542,7 +542,10 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
                 message_sink
                     .update(wire::UpdateSessionNotification::new(
                         message_session.clone(),
-                        wire::SessionUpdate::Notice(wire::Notice::new(severity, text)),
+                        wire::SessionUpdate::Notice(
+                            wire::Notice::new(severity, text)
+                                .meta(Map::from_iter([("kit/hook".into(), Value::Bool(true))])),
+                        ),
                     ))
                     .is_ok()
             },
@@ -5299,6 +5302,7 @@ mod tests {
             "context.compact.before",
             json!([
                 {"type": "message", "text": "First notice"},
+                {"type": "message", "text": ""},
                 {"type": "message", "text": "Second notice"},
             ]),
         );
@@ -5333,6 +5337,7 @@ mod tests {
             };
             assert_eq!(notice.severity, severity);
             assert_eq!(notice.title, title);
+            assert_eq!(notice.meta.as_ref().unwrap()["kit/hook"], true);
         }
     }
 
