@@ -6,7 +6,14 @@ use std::{
 
 use agenthooksprotocol::generated::MessageEffect;
 
-type Sink = dyn Fn(&str) -> bool + Send + Sync;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Severity {
+    Info,
+    Warning,
+    Error,
+}
+
+type Sink = dyn Fn(Severity, &str) -> bool + Send + Sync;
 type Subscribers = HashMap<String, Vec<Weak<Sink>>>;
 
 /// Owned by one Hooks instance; subscriptions retain only this routing state.
@@ -24,7 +31,7 @@ impl Routes {
     fn subscribe(
         &self,
         session: String,
-        sink: impl Fn(&str) -> bool + Send + Sync + 'static,
+        sink: impl Fn(Severity, &str) -> bool + Send + Sync + 'static,
     ) -> Arc<Subscription> {
         let sink: Arc<Sink> = Arc::new(sink);
         self.lock()
@@ -38,17 +45,22 @@ impl Routes {
         })
     }
 
-    /// Informational notices use the currently attached session, not an execution
+    /// Hook notices use the currently attached session, not an execution
     /// generation. Resolve before callbacks so no callback runs under the lock.
-    fn deliver(&self, session: &str, messages: &[MessageEffect]) {
+    fn deliver<'a>(
+        &self,
+        session: &str,
+        severity: Severity,
+        messages: impl IntoIterator<Item = &'a str>,
+    ) {
         let targets = self.lock().get(session).cloned().unwrap_or_default();
         let sinks: Vec<_> = targets.iter().filter_map(Weak::upgrade).collect();
         for message in messages {
             if sinks.is_empty() {
-                eprintln!("kit hook: {}", message.text);
+                eprintln!("kit hook: {message}");
             } else {
                 for sink in &sinks {
-                    sink(&message.text);
+                    sink(severity, message);
                 }
             }
         }
@@ -59,14 +71,25 @@ impl super::Hooks {
     pub(crate) fn subscribe_messages(
         &self,
         session: String,
-        sink: impl Fn(&str) -> bool + Send + Sync + 'static,
+        sink: impl Fn(Severity, &str) -> bool + Send + Sync + 'static,
     ) -> Arc<Subscription> {
         self.messages.subscribe(session, sink)
     }
 
     /// Deliver only settled message effects, including outcomes with deny effects.
     pub(super) fn deliver_messages(&self, session: &str, messages: &[MessageEffect]) {
-        self.messages.deliver(session, messages);
+        self.messages.deliver(
+            session,
+            Severity::Info,
+            messages
+                .iter()
+                .map(|message| message.text.as_str())
+                .filter(|text| !text.trim().is_empty()),
+        );
+    }
+
+    pub(crate) fn report_failure(&self, session: &str, severity: Severity, message: &str) {
+        self.messages.deliver(session, severity, [message]);
     }
 }
 
@@ -100,13 +123,13 @@ mod tests {
     fn subscriptions_are_session_scoped_and_removed_independently() {
         let routes = Routes::default();
         let (sender, receiver) = std::sync::mpsc::channel();
-        let first = routes.subscribe("session".into(), move |text| {
+        let first = routes.subscribe("session".into(), move |_, text| {
             sender.send(text.to_owned()).is_ok()
         });
-        let second = routes.subscribe("session".into(), |_| false);
+        let second = routes.subscribe("session".into(), |_, _| false);
         assert!(!routes.lock().contains_key("another-session"));
         assert_eq!(routes.lock()["session"].len(), 2);
-        routes.deliver("session", &[MessageEffect::new("hello")]);
+        routes.deliver("session", Severity::Info, ["hello"]);
         assert_eq!(receiver.recv().unwrap(), "hello");
         drop(first);
         assert_eq!(routes.lock()["session"].len(), 1);
@@ -118,14 +141,14 @@ mod tests {
     fn callback_reentry_and_unwind_leave_registry_usable() {
         let routes = Routes::default();
         let nested_routes = routes.clone();
-        let subscription = routes.subscribe("session".into(), move |_| {
-            let nested = nested_routes.subscribe("nested".into(), |_| true);
+        let subscription = routes.subscribe("session".into(), move |_, _| {
+            let nested = nested_routes.subscribe("nested".into(), |_, _| true);
             drop(nested);
             panic!("external sink failed");
         });
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                routes.deliver("session", &[MessageEffect::new("hello")]);
+                routes.deliver("session", Severity::Info, ["hello"]);
             }))
             .is_err()
         );
@@ -138,16 +161,16 @@ mod tests {
         let first = Routes::default();
         let second = Routes::default();
         let (sender, receiver) = std::sync::mpsc::channel();
-        let _subscription = first.subscribe("same-session".into(), move |text| {
+        let _subscription = first.subscribe("same-session".into(), move |_, text| {
             sender.send(text.to_owned()).is_ok()
         });
-        let _other = second.subscribe("same-session".into(), |_| true);
-        second.deliver("same-session", &[MessageEffect::new("other runtime")]);
+        let _other = second.subscribe("same-session".into(), |_, _| true);
+        second.deliver("same-session", Severity::Info, ["other runtime"]);
         assert_eq!(
             receiver.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         );
-        first.deliver("same-session", &[MessageEffect::new("own runtime")]);
+        first.deliver("same-session", Severity::Info, ["own runtime"]);
         assert_eq!(receiver.recv().unwrap(), "own runtime");
     }
 }

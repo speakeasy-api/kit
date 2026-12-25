@@ -1479,11 +1479,17 @@ impl ResponseInterruptionNoticeObserver {
         let message_session = self.session_id.clone();
         self.hook_messages = Some(hooks.subscribe_messages(
             self.session_id.to_string(),
-            move |text| {
+            move |severity, text| {
+                use crate::ahp::messages::Severity;
+                let severity = match severity {
+                    Severity::Info => NoticeSeverity::Info,
+                    Severity::Warning => NoticeSeverity::Warning,
+                    Severity::Error => NoticeSeverity::Error,
+                };
                 message_client
                     .notify_session(SessionNotification::new(
                         message_session.clone(),
-                        SessionUpdate::Notice(Notice::new(NoticeSeverity::Info, text)),
+                        SessionUpdate::Notice(Notice::new(severity, text)),
                     ))
                     .is_ok()
             },
@@ -7308,6 +7314,18 @@ pub(super) mod tests {
         };
         assert_eq!(notice.severity, NoticeSeverity::Info);
         assert_eq!(notice.title, "Compaction hook notice");
+
+        hooks.report_failure(
+            &session_id.to_string(),
+            crate::ahp::messages::Severity::Warning,
+            "The hook timed out.",
+        );
+        let AcpClientMessage::SessionNotification(notification) = messages.try_recv().unwrap()
+        else {
+            panic!("expected a hook warning");
+        };
+        assert!(matches!(notification.update, SessionUpdate::Notice(notice)
+            if notice.severity == NoticeSeverity::Warning && notice.title == "The hook timed out."));
         assert!(messages.try_recv().is_err());
     }
 

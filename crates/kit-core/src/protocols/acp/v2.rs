@@ -532,19 +532,19 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
         let message_session = self.session_id.clone();
         self.hook_messages = Some(hooks.subscribe_messages(
             self.session_id.to_string(),
-            move |text| {
-                static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
-                let sequence = NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed);
+            move |severity, text| {
+                use crate::ahp::messages::Severity;
+                let severity = match severity {
+                    Severity::Info => wire::NoticeSeverity::Info,
+                    Severity::Warning => wire::NoticeSeverity::Warning,
+                    Severity::Error => wire::NoticeSeverity::Error,
+                };
                 message_sink
                     .update(wire::UpdateSessionNotification::new(
                         message_session.clone(),
-                        wire::SessionUpdate::AgentMessage(
-                            wire::AgentMessage::new(wire::MessageId::new(format!(
-                                "{message_session}-hook-{sequence}"
-                            )))
-                            .content(vec![wire::ContentBlock::Text(
-                                wire::TextContent::new(format!("Hook: {text}")),
-                            )]),
+                        wire::SessionUpdate::Notice(
+                            wire::Notice::new(severity, text)
+                                .meta(Map::from_iter([("kit/hook".into(), Value::Bool(true))])),
                         ),
                     ))
                     .is_ok()
@@ -5302,34 +5302,43 @@ mod tests {
             "context.compact.before",
             json!([
                 {"type": "message", "text": "First notice"},
+                {"type": "message", "text": ""},
                 {"type": "message", "text": "Second notice"},
             ]),
         );
         hooks
             .compact_before(&session_id.to_string(), &[], true, "summarize", None)
             .await;
+        hooks.report_failure(
+            &session_id.to_string(),
+            crate::ahp::messages::Severity::Warning,
+            "The hook timed out.",
+        );
+        hooks.report_failure(
+            &session_id.to_string(),
+            crate::ahp::messages::Severity::Error,
+            "Kit withheld the tool output.",
+        );
         // Hook presentation must not become model-response replacement state.
         observer.clear_current();
 
         let updates = recording.updates.lock().unwrap();
-        assert_eq!(updates.len(), 2);
-        let mut ids = Vec::new();
-        for (notification, expected) in updates
-            .iter()
-            .zip(["Hook: First notice", "Hook: Second notice"])
-        {
+        let expected = [
+            (wire::NoticeSeverity::Info, "First notice"),
+            (wire::NoticeSeverity::Info, "Second notice"),
+            (wire::NoticeSeverity::Warning, "The hook timed out."),
+            (wire::NoticeSeverity::Error, "Kit withheld the tool output."),
+        ];
+        assert_eq!(updates.len(), expected.len());
+        for (notification, (severity, title)) in updates.iter().zip(expected) {
             assert_eq!(notification.session_id, session_id);
-            let wire::SessionUpdate::AgentMessage(message) = &notification.update else {
-                panic!("hook message must use a standalone v2 agent message");
+            let wire::SessionUpdate::Notice(notice) = &notification.update else {
+                panic!("expected a hook notice");
             };
-            assert!(matches!(
-                &message.content,
-                MaybeUndefined::Value(content)
-                    if matches!(content.as_slice(), [wire::ContentBlock::Text(text)] if text.text == expected)
-            ));
-            ids.push(&message.message_id);
+            assert_eq!(notice.severity, severity);
+            assert_eq!(notice.title, title);
+            assert_eq!(notice.meta.as_ref().unwrap()["kit/hook"], true);
         }
-        assert_ne!(ids[0], ids[1]);
     }
 
     #[test]
