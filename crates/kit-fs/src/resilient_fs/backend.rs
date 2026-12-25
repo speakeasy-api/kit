@@ -303,6 +303,10 @@ pub trait BackendLease: Send + Sync {
     fn check_for_append(&self, _pin: &mut AppendParent) -> io::Result<()> {
         self.check()
     }
+    #[doc(hidden)]
+    fn held_parent(&self) -> Option<AppendParent> {
+        None
+    }
 }
 impl BackendFile for File {
     fn metadata(&self) -> io::Result<fs::Metadata> {
@@ -874,6 +878,13 @@ mod native {
         ))
     }
     impl Parent {
+        pub(super) fn clone_ref(&self) -> Self {
+            Self {
+                dir: std::sync::Arc::clone(&self.dir),
+                name: std::sync::Arc::clone(&self.name),
+                path: std::sync::Arc::clone(&self.path),
+            }
+        }
         pub(super) fn is_canonical_sibling(&self, path: &Path) -> bool {
             if !path.is_absolute()
                 || path.file_name().is_none()
@@ -1696,6 +1707,12 @@ impl BackendLease for DiskLease {
         // across the token read or trust a potentially stale directory walk.
         *pin = self.check_identity()?;
         Ok(())
+    }
+    #[cfg(unix)]
+    fn held_parent(&self) -> Option<AppendParent> {
+        Some(AppendParent {
+            parent: Some(self.parent.clone_ref()),
+        })
     }
 }
 impl Drop for DiskLease {

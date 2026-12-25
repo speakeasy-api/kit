@@ -780,6 +780,17 @@ impl LeaseInner {
     fn check(&self) -> io::Result<()> {
         self.check_inner(None)
     }
+    fn check_fenced(&self) -> io::Result<()> {
+        let fenced = lock(&self.fenced)?;
+        if fenced.is_some() {
+            drop(fenced);
+            return self.check_inner(None);
+        }
+        Ok(())
+    }
+    fn held_parent(&self) -> Option<AppendParent> {
+        self.native.held_parent()
+    }
     fn check_inner(&self, pin: Option<&mut AppendParent>) -> io::Result<()> {
         let mut fenced = lock(&self.fenced)?;
         if let Some(kind) = *fenced {
@@ -4586,20 +4597,42 @@ impl File {
             if !s.pending.is_empty() || !s.entries.is_empty() || !s.redirects.is_empty() {
                 return Ok(GuardedAppend::Fallback);
             }
-            let mut pin = AppendParent::empty();
-            if let Err(error) = lease.inner.check_inner(Some(&mut pin)) {
+            if let Err(error) = lease.inner.check_fenced() {
                 return Ok(if error.kind() == io::ErrorKind::NotFound {
                     GuardedAppend::Fallback
                 } else {
                     GuardedAppend::LeaseFailed(error)
                 });
             }
-            let path = if pin.is_canonical_sibling(path) {
-                Cow::Borrowed(path)
-            } else {
-                Cow::Owned(self.fs.norm_locked(&s, path)?)
+            let (path, open_pin, prechecked_lease) = match lease.inner.held_parent() {
+                Some(held_pin) if held_pin.is_canonical_sibling(path) => {
+                    (Cow::Borrowed(path), held_pin, false)
+                }
+                _ => {
+                    let mut pin = AppendParent::empty();
+                    if let Err(error) = lease.inner.check_inner(Some(&mut pin)) {
+                        return Ok(if error.kind() == io::ErrorKind::NotFound {
+                            GuardedAppend::Fallback
+                        } else {
+                            GuardedAppend::LeaseFailed(error)
+                        });
+                    }
+                    let path = if pin.is_canonical_sibling(path) {
+                        Cow::Borrowed(path)
+                    } else {
+                        Cow::Owned(self.fs.norm_locked(&s, path)?)
+                    };
+                    (path, pin, true)
+                }
             };
             if !path.starts_with(&lease.inner.scope) {
+                if !prechecked_lease && let Err(error) = lease.inner.check_inner(None) {
+                    return Ok(if error.kind() == io::ErrorKind::NotFound {
+                        GuardedAppend::Fallback
+                    } else {
+                        GuardedAppend::LeaseFailed(error)
+                    });
+                }
                 return Ok(GuardedAppend::LeaseFailed(error(
                     io::ErrorKind::PermissionDenied,
                     "mutation outside lease scope",
@@ -4623,15 +4656,39 @@ impl File {
                 .fs
                 .service
                 .backend
-                .open_sibling_append(&path, &open_opts, &pin)
+                .open_sibling_append(&path, &open_opts, &open_pin)
             {
-                let mut writable = match preflight? {
-                    WritePreflight::Existing(Ok(file)) => file,
-                    WritePreflight::Existing(Err(e)) if !self.fs.bufferable(&e) => {
+                let mut writable = match preflight {
+                    Ok(WritePreflight::Existing(Ok(file))) => file,
+                    Ok(WritePreflight::Existing(Err(e))) if !self.fs.bufferable(&e) => {
+                        if !prechecked_lease && let Err(error) = lease.inner.check_inner(None) {
+                            return Ok(if error.kind() == io::ErrorKind::NotFound {
+                                GuardedAppend::Fallback
+                            } else {
+                                GuardedAppend::LeaseFailed(error)
+                            });
+                        }
                         return Ok(GuardedAppend::Attempted(Err(e)));
                     }
-                    WritePreflight::Existing(Err(_)) | WritePreflight::Fallback => {
+                    Ok(WritePreflight::Existing(Err(_)) | WritePreflight::Fallback) => {
+                        if !prechecked_lease && let Err(error) = lease.inner.check_inner(None) {
+                            return Ok(if error.kind() == io::ErrorKind::NotFound {
+                                GuardedAppend::Fallback
+                            } else {
+                                GuardedAppend::LeaseFailed(error)
+                            });
+                        }
                         return Ok(GuardedAppend::Fallback);
+                    }
+                    Err(e) => {
+                        if !prechecked_lease && let Err(error) = lease.inner.check_inner(None) {
+                            return Ok(if error.kind() == io::ErrorKind::NotFound {
+                                GuardedAppend::Fallback
+                            } else {
+                                GuardedAppend::LeaseFailed(error)
+                            });
+                        }
+                        return Err(e);
                     }
                 };
                 let mut cursor = lock(&self.cursor)?;
