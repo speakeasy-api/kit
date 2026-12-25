@@ -159,17 +159,24 @@ pub trait Backend: Send + Sync {
         None
     }
 
-    /// Clean-disk sidecar + mtime read inside a freshly-walked lease parent.
+    /// Clean-disk sidecar + mtime read that runs `verify_lease` AFTER reading
+    /// the sidecar and verifies the parent directory was not swapped.
     /// Only `DiskBackend` opts in.
     #[doc(hidden)]
-    fn read_sidecar_snapshot_in_parent(
+    fn read_sidecar_snapshot_with_lease(
         &self,
-        _pin: &AppendParent,
         _source: &Path,
         _preferred: &std::ffi::OsStr,
         _alternate: Option<&std::ffi::OsStr>,
-    ) -> Option<(Sidecar, std::time::SystemTime)> {
+        _verify_lease: &mut dyn FnMut(&mut AppendParent) -> io::Result<()>,
+    ) -> Option<io::Result<Option<(Sidecar, std::time::SystemTime)>>> {
         None
+    }
+
+    /// Whether this backend supports `open_sibling_append` directly under `State`.
+    #[doc(hidden)]
+    fn supports_sibling_append(&self) -> bool {
+        false
     }
 
     /// A fresh, no-follow name lookup that also yields the directory for
@@ -341,15 +348,24 @@ impl Backend for DiskBackend {
     }
 
     #[cfg(unix)]
-    fn read_sidecar_snapshot_in_parent(
+    fn read_sidecar_snapshot_with_lease(
         &self,
-        pin: &AppendParent,
         source: &Path,
         preferred: &std::ffi::OsStr,
         alternate: Option<&std::ffi::OsStr>,
-    ) -> Option<(Sidecar, std::time::SystemTime)> {
-        let parent = pin.parent.as_ref()?;
-        native::read_sidecar_snapshot_in_parent(parent, source, preferred, alternate).ok()
+        verify_lease: &mut dyn FnMut(&mut AppendParent) -> io::Result<()>,
+    ) -> Option<io::Result<Option<(Sidecar, std::time::SystemTime)>>> {
+        Some(native::read_sidecar_snapshot_with_lease(
+            source,
+            preferred,
+            alternate,
+            verify_lease,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn supports_sibling_append(&self) -> bool {
+        true
     }
 
     #[cfg(unix)]
@@ -710,30 +726,50 @@ mod native {
         }
         Ok((sidecar, modified_time(&stat)))
     }
-    pub(super) fn read_sidecar_snapshot_in_parent(
-        pin: &Parent,
+    pub(super) fn read_sidecar_snapshot_with_lease(
         source: &Path,
         preferred: &std::ffi::OsStr,
         alternate: Option<&std::ffi::OsStr>,
-    ) -> io::Result<(Sidecar, std::time::SystemTime)> {
-        if !pin.is_canonical_sibling(source) {
-            return Err(denied());
-        }
+        verify_lease: &mut dyn FnMut(&mut AppendParent) -> io::Result<()>,
+    ) -> io::Result<Option<(Sidecar, std::time::SystemTime)>> {
+        let Ok(pinned) = parent(source) else {
+            // Even when sidecar reading falls back, run the lease verification
+            // so callers still observe lease loss directly.
+            let mut pin = AppendParent::empty();
+            verify_lease(&mut pin)?;
+            return Ok(None);
+        };
         let mut sidecar = Sidecar::Missing;
         for (index, name) in std::iter::once(preferred).chain(alternate).enumerate() {
             if Path::new(name).file_name() != Some(name) {
-                return Err(denied());
+                let mut pin = AppendParent::empty();
+                verify_lease(&mut pin)?;
+                return Ok(None);
             }
-            let mut file = match open_at(&pin.dir, name, false) {
+            let mut file = match open_at(&pinned.dir, name, false) {
                 Ok(file) => file,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(e),
+                Err(_) => {
+                    let mut pin = AppendParent::empty();
+                    verify_lease(&mut pin)?;
+                    return Ok(None);
+                }
             };
-            let meta = file.metadata()?;
+            let Ok(meta) = file.metadata() else {
+                let mut pin = AppendParent::empty();
+                verify_lease(&mut pin)?;
+                return Ok(None);
+            };
             if !meta.is_file() || meta.nlink() != 1 {
-                return Err(denied());
+                let mut pin = AppendParent::empty();
+                verify_lease(&mut pin)?;
+                return Ok(None);
             }
-            let bytes = super::super::Fs::read_native_to_end(&mut file)?;
+            let Ok(bytes) = super::super::Fs::read_native_to_end(&mut file) else {
+                let mut pin = AppendParent::empty();
+                verify_lease(&mut pin)?;
+                return Ok(None);
+            };
             sidecar = if index == 0 {
                 Sidecar::Preferred(bytes)
             } else {
@@ -741,13 +777,26 @@ mod native {
             };
             break;
         }
-        let stat = pin
+        // Linearize AFTER reading the sidecar: verify the live lease in a fresh
+        // root traversal, confirm the parent directory was not swapped during
+        // the read, and stat the transcript through that verified directory.
+        let mut current = AppendParent::empty();
+        verify_lease(&mut current)?;
+        let Some(current_parent) = current.parent.as_ref() else {
+            return Ok(None);
+        };
+        if !current_parent.is_canonical_sibling(source)
+            || pinned.check_directory(current_parent).is_err()
+        {
+            return Ok(None);
+        }
+        let Ok(Ok(stat)) = current_parent
             .with_sibling_c_name(source, |c_name| {
                 let mut info = std::mem::MaybeUninit::<libc::stat>::uninit();
                 // SAFETY: live parent descriptor, NUL-terminated sibling name, valid stat buffer.
                 if unsafe {
                     libc::fstatat(
-                        pin.dir.as_raw_fd(),
+                        current_parent.dir.as_raw_fd(),
                         c_name.as_ptr(),
                         info.as_mut_ptr(),
                         libc::AT_SYMLINK_NOFOLLOW,
@@ -759,102 +808,19 @@ mod native {
                 // SAFETY: successful fstatat initialized `info`.
                 Ok(unsafe { info.assume_init() })
             })
-            .ok_or_else(denied)??;
+            .ok_or_else(denied)
+        else {
+            return Ok(None);
+        };
         if stat.st_mode & libc::S_IFMT != libc::S_IFREG || stat.st_nlink != 1 || stat.st_mtime < 0 {
-            return Err(denied());
+            return Ok(None);
         }
-        Ok((sidecar, modified_time(&stat)))
+        Ok(Some((sidecar, modified_time(&stat))))
     }
     pub(super) struct Parent {
         dir: std::sync::Arc<File>,
         name: std::sync::Arc<CStr>,
         path: std::sync::Arc<Path>,
-    }
-    fn root_dir() -> io::Result<&'static File> {
-        static ROOT: std::sync::OnceLock<File> = std::sync::OnceLock::new();
-        if let Some(root) = ROOT.get() {
-            return Ok(root);
-        }
-        let opened = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
-            .open("/")?;
-        Ok(ROOT.get_or_init(|| opened))
-    }
-    #[cfg(target_os = "macos")]
-    fn try_parent_fast(absolute: &Path) -> Option<Parent> {
-        let bytes = absolute.as_os_str().as_bytes();
-        // Fast path handles canonical absolute paths with at least one
-        // directory component before the leaf, fitting in a stack buffer.
-        if !bytes.starts_with(b"/") || bytes.len() < 3 || bytes.len() >= 512 {
-            return None;
-        }
-        let slash = bytes.iter().rposition(|&b| b == b'/')?;
-        if slash == 0 || slash + 1 >= bytes.len() || bytes.contains(&0) {
-            return None;
-        }
-        let parent_bytes = &bytes[..slash];
-        let leaf_bytes = &bytes[slash + 1..];
-        for seg in bytes[1..].split(|&b| b == b'/') {
-            if seg.is_empty() || seg == b"." || seg == b".." {
-                return None;
-            }
-        }
-        // SAFETY: geteuid has no preconditions.
-        let euid = unsafe { libc::geteuid() };
-        if euid == 0 {
-            return None;
-        }
-        let mut buf = [0u8; 512];
-        buf[..parent_bytes.len()].copy_from_slice(parent_bytes);
-        buf[parent_bytes.len()] = 0;
-
-        // O_NOFOLLOW_ANY guarantees in a single syscall that no symlink exists
-        // anywhere in parent_bytes, every ancestor is traversable (+x), and the
-        // parent directory itself is a readable directory (+r). Any error falls
-        // back to the exact openat loop to preserve error kinds.
-        let flags = libc::O_RDONLY
-            | libc::O_DIRECTORY
-            | libc::O_CLOEXEC
-            | libc::O_NONBLOCK
-            | libc::O_NOFOLLOW_ANY;
-        // SAFETY: buf[..=parent_bytes.len()] is NUL-terminated.
-        let fd = unsafe { libc::open(buf.as_ptr().cast::<libc::c_char>(), flags) };
-        if fd < 0 {
-            return None;
-        }
-        // SAFETY: open returned a fresh descriptor owned by this function.
-        let dir = unsafe { File::from_raw_fd(fd) };
-
-        // Enforce the same ancestor readability policy as the openat walk,
-        // including macOS ACL `deny list` entries: every intermediate ancestor
-        // must pass `faccessat(..., R_OK, AT_EACCESS)`. Any failure falls back
-        // to the exact component-by-component openat walk.
-        for i in 1..parent_bytes.len() {
-            if buf[i] != b'/' {
-                continue;
-            }
-            buf[i] = 0;
-            // SAFETY: buf[..=i] is NUL-terminated.
-            let rc = unsafe {
-                libc::faccessat(
-                    libc::AT_FDCWD,
-                    buf.as_ptr().cast::<libc::c_char>(),
-                    libc::R_OK,
-                    libc::AT_EACCESS,
-                )
-            };
-            buf[i] = b'/';
-            if rc != 0 {
-                return None;
-            }
-        }
-        let name = CString::new(leaf_bytes).ok()?;
-        Some(Parent {
-            dir: std::sync::Arc::new(dir),
-            name: name.into(),
-            path: std::sync::Arc::from(absolute),
-        })
     }
     pub(super) fn parent(path: &Path) -> io::Result<Parent> {
         let absolute = if path.is_absolute() {
@@ -862,10 +828,6 @@ mod native {
         } else {
             std::env::current_dir()?.join(path)
         };
-        #[cfg(target_os = "macos")]
-        if let Some(fast) = try_parent_fast(&absolute) {
-            return Ok(fast);
-        }
         let mut dir: Option<File> = None;
         let mut parts = absolute.components().peekable();
         while let Some(part) = parts.next() {
@@ -890,9 +852,16 @@ mod native {
                     });
                 }
                 Component::Normal(name) => {
+                    let root;
                     let base = match dir.as_ref() {
                         Some(d) => d,
-                        None => root_dir()?,
+                        None => {
+                            root = OpenOptions::new()
+                                .read(true)
+                                .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+                                .open("/")?;
+                            &root
+                        }
                     };
                     dir = Some(open_at(base, name, true)?);
                 }

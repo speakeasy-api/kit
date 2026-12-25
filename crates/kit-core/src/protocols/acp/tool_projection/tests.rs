@@ -236,6 +236,8 @@ async fn lag_invalidates_active_cards_and_recovers_for_fresh_calls() {
                 .is_ok()
         },
         commands,
+        Arc::new(Buses::new()),
+        Arc::new(AtomicU64::new(0)),
     ));
     let update = Update {
         session: "lag".into(),
@@ -395,6 +397,8 @@ async fn lag_exits_live_terminal_before_invalidating_its_card() {
         "terminal-lag".into(),
         move |u| send.send(u).is_ok(),
         commands,
+        Arc::new(Buses::new()),
+        Arc::new(AtomicU64::new(0)),
     ));
     let start = Update {
         session: "terminal-lag".into(),
@@ -503,16 +507,19 @@ async fn terminal_bursts_never_enter_the_v1_queue_with_mixed_clients() {
     let buses = Arc::new(Buses::new());
     let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
     let (drains, commands) = tokio::sync::mpsc::channel(1);
+    let last_drained = Arc::new(AtomicU64::new(0));
     let subscription = Subscription {
         task: tokio::spawn(forward(
             buses.v1.subscribe(),
             "v1-isolated".into(),
             move |u| send.send(u).is_ok(),
             commands,
+            Arc::clone(&buses),
+            Arc::clone(&last_drained),
         )),
         drains,
         buses: Arc::clone(&buses),
-        last_drained: AtomicU64::new(0),
+        last_drained,
     };
     let mut v2 = buses.v2.subscribe();
     let start = Update {
@@ -600,11 +607,12 @@ async fn cumulative_budget_bounds_a_stalled_transport_across_calls() {
 
 impl Buses {
     fn publish(&self, update: Update) {
+        self.publish_started.fetch_add(1, Ordering::SeqCst);
         if !update.v2_only() {
             let _ = self.v1.send(update.clone());
         }
         let _ = self.v2.send(update);
-        self.published.fetch_add(1, Ordering::Release);
+        self.publish_completed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -810,4 +818,23 @@ async fn idle_drain_fast_path_fences_publications_and_surfaces_stopped_forwarder
     inv2.finish(true);
     assert!(subscription.drain().await.is_err());
     assert!(subscription.drain().await.is_err());
+}
+
+#[tokio::test]
+async fn drain_delivers_frame_published_before_subscription_wrapper_starts() {
+    let session = "pre-subscribed-drain";
+    let registration = routes().register(session.into());
+    let receiver = registration.buses().v2.subscribe();
+    let req = request(session, "shell", json!({"command": "echo queued"}));
+    let inv = Invocation::start(&req, None).unwrap();
+    inv.finish(true);
+
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let subscription =
+        Subscription::with_receiver(receiver, registration, session.into(), move |u| {
+            send.send(u).is_ok()
+        });
+    subscription.drain().await.unwrap();
+    assert!(receive.try_recv().is_ok());
+    assert!(receive.try_recv().is_ok());
 }

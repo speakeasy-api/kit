@@ -720,7 +720,6 @@ struct Writer {
     generation: u64,
     metadata: LiveSessionInfo,
     path: PathBuf,
-    append_path: PathBuf,
     workspace_root: PathBuf,
     // None permanently disables this writer; there is no session retry queue.
     file: Option<File>,
@@ -1644,13 +1643,11 @@ fn open_with_initial_timestamps_in(
             }
             Vec::new()
         };
-        let append_path = canonical_sibling_path(&path);
         let writer = Writer {
             session_id: session_id.into(),
             generation: 0,
             metadata,
             path,
-            append_path,
             workspace_root,
             file: None,
             persistence_error: None,
@@ -1937,13 +1934,11 @@ fn open_with_initial_timestamps_in(
             initial,
         )
     };
-    let append_path = canonical_sibling_path(&path);
     let writer = Writer {
         session_id: session_id.into(),
         generation,
         metadata,
         path,
-        append_path,
         workspace_root,
         file,
         persistence_error: None,
@@ -2154,7 +2149,7 @@ impl SessionObserver {
             let primary_fs = writer.lock.sidecar_filesystem()?;
             (
                 writer.metadata.clone(),
-                writer.append_path.clone(),
+                writer.path.clone(),
                 writer.session_id.clone(),
                 writer.session_incarnation.clone(),
                 primary_fs,
@@ -2505,13 +2500,6 @@ impl TranscriptObserver for SessionObserver {
     }
 }
 
-fn canonical_sibling_path(path: &Path) -> PathBuf {
-    path.parent()
-        .and_then(|parent| fs::global().canonicalize(parent).ok())
-        .and_then(|dir| Some(dir.join(path.file_name()?)))
-        .unwrap_or_else(|| path.to_path_buf())
-}
-
 fn live_title_and_modified_for(
     filesystem: &Fs,
     path: &Path,
@@ -2771,7 +2759,7 @@ impl Writer {
             }
         };
         if let Some(file) = &self.file {
-            match file.try_append_guarded(&self.lock.lease, &self.append_path, &encoded) {
+            match file.try_append_guarded(&self.lock.lease, &self.path, &encoded) {
                 Ok(fs::GuardedAppend::Fallback) => {}
                 Ok(fs::GuardedAppend::LeaseFailed(error)) => {
                     return self.retire_record(format!("session lock was lost: {error}"));

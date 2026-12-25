@@ -86,7 +86,7 @@ impl CursorJournal {
         {
             return None;
         }
-        let path = super::fork_cursor_store_path(writer.append_path.parent()?, &writer.session_id);
+        let path = super::fork_cursor_store_path(writer.path.parent()?, &writer.session_id);
         Some((writer.lock.sidecar_filesystem().ok()?, path))
     }
 
@@ -625,5 +625,76 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repointed_session_directory_alias_does_not_keep_writing_to_old_directory() {
+        use std::os::unix::fs::symlink;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap();
+        let old_base = root.join("old");
+        let new_base = root.join("new");
+        let old_dir = old_base.join("sessions");
+        let new_dir = new_base.join("sessions");
+        let alias = root.join("alias");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&new_dir).unwrap();
+        symlink(&old_base, &alias).unwrap();
+
+        let alias_dir = alias.join("sessions");
+        let alias_transcript = alias_dir.join("s.jsonl");
+        let old_transcript = old_dir.join("s.jsonl");
+        let alias_cursor = alias_dir.join("s.cursors.v1.json");
+        let old_cursor = old_dir.join("s.cursors.v1.json");
+        std::fs::write(&old_transcript, b"init\n").unwrap();
+
+        let owner = fs::Fs::new(std::sync::Arc::new(fs::DiskBackend));
+        let lease = owner
+            .acquire_lease(
+                alias_dir.join("s.lock"),
+                &alias_dir,
+                fs::LeaseMode::CreateNew,
+            )
+            .unwrap();
+        let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .open_in(&fs, &alias_transcript)
+            .unwrap();
+        let mut store = DurableForkCursorStore::empty("s", Some("inc-1".into()));
+        let mut journal = CursorJournal::default();
+
+        assert!(matches!(
+            file.try_append_guarded(&lease, &alias_transcript, b"first\n")
+                .unwrap(),
+            fs::GuardedAppend::Attempted(Ok(()))
+        ));
+        store.entries.push(entry("first"));
+        assert!(journal.persist(&fs, &alias_cursor, &store));
+
+        let old_transcript_before = std::fs::read(&old_transcript).unwrap();
+        let old_cursor_before = std::fs::read(&old_cursor).unwrap();
+
+        // Repoint the configured alias while old_dir and its lock remain intact.
+        std::fs::remove_file(&alias).unwrap();
+        symlink(&new_base, &alias).unwrap();
+
+        assert!(matches!(
+            file.try_append_guarded(&lease, &alias_transcript, b"stale\n")
+                .unwrap(),
+            fs::GuardedAppend::LeaseFailed(_)
+        ));
+        store.entries.push(entry("stale"));
+        assert!(!journal.persist(&fs, &alias_cursor, &store));
+
+        assert_eq!(
+            std::fs::read(&old_transcript).unwrap(),
+            old_transcript_before
+        );
+        assert_eq!(std::fs::read(&old_cursor).unwrap(), old_cursor_before);
     }
 }
