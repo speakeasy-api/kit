@@ -1479,11 +1479,16 @@ impl ResponseInterruptionNoticeObserver {
         let message_session = self.session_id.clone();
         self.hook_messages = Some(hooks.subscribe_messages(
             self.session_id.to_string(),
-            move |text| {
+            move |level, text| {
+                let severity = match level {
+                    crate::ahp::messages::Level::Info => NoticeSeverity::Info,
+                    crate::ahp::messages::Level::Warning => NoticeSeverity::Warning,
+                    crate::ahp::messages::Level::Error => NoticeSeverity::Error,
+                };
                 message_client
                     .notify_session(SessionNotification::new(
                         message_session.clone(),
-                        SessionUpdate::Notice(Notice::new(NoticeSeverity::Info, text)),
+                        SessionUpdate::Notice(Notice::new(severity, text)),
                     ))
                     .is_ok()
             },

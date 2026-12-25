@@ -760,7 +760,7 @@ fn only_response_interceptors_require_buffering() {
 async fn hook_messages_reach_the_owning_session_without_entering_tool_output() {
     let (sender, receiver) = std::sync::mpsc::channel();
     let (hooks, backend) = hooks(vec![intercept(&["tool.before", "tool.after"])]);
-    let _subscription = hooks.subscribe_messages("session".into(), move |text| {
+    let _subscription = hooks.subscribe_messages("session".into(), move |_, text| {
         sender.send(text.to_owned()).is_ok()
     });
     backend.respond("tool.before", json!([{"type":"message", "text":"before"}]));
@@ -935,8 +935,8 @@ fn oversized_binary_output() -> ToolOutput {
 async fn tool_after_observer_preparation_failure_preserves_native_binary_output() {
     let (hooks, backend) = hooks(vec![observe(&["tool.after"])]);
     let (sender, receiver) = std::sync::mpsc::channel();
-    let _subscription = hooks.subscribe_messages("session".into(), move |text| {
-        sender.send(text.to_owned()).is_ok()
+    let _subscription = hooks.subscribe_messages("session".into(), move |level, text| {
+        sender.send((level, text.to_owned())).is_ok()
     });
     let echo = Echo::new();
     let outcome = call(&hooks, &echo, json!({"text": "oversized-binary"})).await;
@@ -951,7 +951,7 @@ async fn tool_after_observer_preparation_failure_preserves_native_binary_output(
     assert!(backend.events("tool.after").is_empty());
     assert_eq!(
         receiver.try_iter().collect::<Vec<_>>(),
-        ["tool.after hook dispatch failed (Preparation)"]
+        [(super::messages::Level::Warning, "The tool.after hook failed without blocking the operation. Kit could not prepare the hook payload. Check the hook's content selection and any attachments or large results.".into())]
     );
 }
 
@@ -962,13 +962,21 @@ async fn tool_after_interceptor_preparation_failure_withholds_native_binary_outp
         vec![observe(&["tool.after"]), intercept(&["tool.after"])],
     ] {
         let (hooks, backend) = hooks(subscriptions);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _subscription = hooks.subscribe_messages("session".into(), move |level, text| {
+            sender.send((level, text.to_owned())).is_ok()
+        });
         let outcome = call(&hooks, &Echo::new(), json!({"text": "oversized-binary"})).await;
         let ToolExecutionOutcome::Failed(ToolError::PermissionDenied(denial)) = outcome else {
             panic!("interceptor preparation failure did not withhold output");
         };
         assert_eq!(
             denial.message,
-            "tool.after hook dispatch failed (Preparation)"
+            "The tool.after hook withheld the tool result. Kit could not prepare the hook payload. Check the hook's content selection and any attachments or large results."
+        );
+        assert_eq!(
+            receiver.try_iter().collect::<Vec<_>>(),
+            [(super::messages::Level::Error, denial.message)]
         );
         assert!(backend.events("tool.after").is_empty());
     }
@@ -1541,7 +1549,7 @@ async fn turn_start_replacement_preserves_host_acp_replay_identity() {
 async fn turn_start_messages_reach_the_session_after_inbound_and_before_model() {
     let (hooks, backend) = hooks(vec![intercept(&["*"]), observe(&["turn.end"])]);
     let (sender, receiver) = std::sync::mpsc::channel();
-    let _subscription = hooks.subscribe_messages("abc".into(), move |text| {
+    let _subscription = hooks.subscribe_messages("abc".into(), move |_, text| {
         sender.send(text.to_owned()).is_ok()
     });
     backend.respond(
@@ -3256,11 +3264,11 @@ async fn invalid_fork_session_start_preserves_dispatch_cause() {
         .err()
         .expect("fork without lineage must fail validation");
     assert!(
-        error.starts_with("session.start hook dispatch failed: "),
+        error.contains("session.start hook blocked the operation"),
         "{error}"
     );
     assert!(
-        error.contains("invalid canonical intercept-request"),
+        error.contains("Select an existing session to fork from"),
         "{error}"
     );
 }

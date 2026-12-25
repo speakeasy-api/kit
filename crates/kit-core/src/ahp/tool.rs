@@ -86,38 +86,45 @@ impl HookedTool {
         input.turn = Some(agenthooksprotocol::ToolBeforeInputTurn::new(
             request.turn_id.to_string(),
         ));
-        let boundary = match self
+        let boundary = self
             .hooks
             .sdk
             .tool_before(input)
             .arguments_contract(Contract::<Value>::validated(move |input| {
                 validator.validate(input).map_err(|error| error.to_string())
             }))
-            .initial_snapshot(state::initial(Permission::Allow))
-        {
-            Ok(boundary) => boundary,
-            Err(error) => return Before::Return(denied(error.to_string())),
+            .initial_snapshot(state::initial(Permission::Allow));
+        let result = match boundary {
+            Ok(boundary) => super::dispatch(boundary, context.cancellation.as_ref()).await,
+            Err(error) => Err(super::DispatchError::Hook(error)),
         };
-        let result = super::dispatch(boundary, context.cancellation.as_ref()).await;
-        let outcome = match result {
-            Ok(outcome) => outcome,
-            Err(agentkit_loop::LoopError::Cancelled) => {
-                return Before::Return(ToolExecutionOutcome::FailedBeforeInvocation(
-                    ToolError::Cancelled,
-                ));
-            }
-            Err(error) => {
-                tracing::warn!(event = "tool.before", %error, "agent hook dispatch failed");
-                return Before::Return(denied(error.to_string()));
-            }
-        };
-        super::report(EventType::ToolBefore, &outcome.diagnostics);
+        let session = request.session_id.as_str();
+        let outcome =
+            match self
+                .hooks
+                .messages
+                .resolve(session, EventType::ToolBefore, result, true)
+            {
+                Ok(outcome) => outcome,
+                Err(agentkit_loop::LoopError::Cancelled) => {
+                    return Before::Return(ToolExecutionOutcome::FailedBeforeInvocation(
+                        ToolError::Cancelled,
+                    ));
+                }
+                Err(error) => return Before::Return(denied(super::failure_message(error))),
+            };
         self.hooks
-            .deliver_messages(request.session_id.as_str(), &outcome.outcome.messages);
+            .messages
+            .report(session, EventType::ToolBefore, &outcome.diagnostics, true);
+        self.hooks
+            .deliver_messages(session, &outcome.outcome.messages);
         if outcome.outcome.is_denied() {
             return Before::Return(denied(super::denial(&outcome.outcome)));
         }
         if let Err(error) = super::enqueue_injections(producer, &outcome.outcome) {
+            self.hooks
+                .messages
+                .invalid_effect(session, EventType::ToolBefore, &error);
             return Before::Return(denied(error));
         }
         if let Some(value) = outcome.outcome.supplied_result() {
@@ -223,39 +230,6 @@ impl HookedTool {
         None
     }
 
-    fn after_dispatch_failed(
-        &self,
-        request: &ToolRequest,
-        outcome: ToolExecutionOutcome,
-        context: &ToolContext<'_>,
-        message: String,
-    ) -> ToolExecutionOutcome {
-        if context
-            .cancellation
-            .as_ref()
-            .is_some_and(agentkit_core::TurnCancellation::is_cancelled)
-        {
-            return ToolExecutionOutcome::Failed(ToolError::Cancelled);
-        }
-        tracing::warn!(event = "tool.after", error = %message, "agent hook dispatch failed");
-        self.hooks.deliver_messages(
-            request.session_id.as_str(),
-            &[agenthooksprotocol::generated::MessageEffect::new(
-                message.clone(),
-            )],
-        );
-        // Observer delivery is best effort. Interceptors remain fail closed even
-        // when a payload-dependent route filter might not have selected this call.
-        // A dispatch failure must not replace a native failure or cancellation.
-        if !self.hooks.sdk.intercepts(EventType::ToolAfter)
-            || !matches!(outcome, ToolExecutionOutcome::Completed(_))
-        {
-            outcome
-        } else {
-            blocked(message)
-        }
-    }
-
     async fn after(
         &self,
         request: &ToolRequest,
@@ -337,54 +311,47 @@ impl HookedTool {
             .hooks
             .sdk
             .tool_after(input.with_sources::<Attachment>().with_items(items));
-        // Keep the SDK's typed cause before dispatch erases it into LoopError.
-        // Arbitrary error text can contain native output or backend secrets.
-        let operation = async {
-            boundary.await.map_err(|error| {
-                agenthooksprotocol::client::HookError::new(format!(
-                    "tool.after hook dispatch failed ({:?})",
-                    error.code()
-                ))
-            })
-        };
-        let result = super::dispatch(operation, context.cancellation.as_ref()).await;
-        if matches!(&result, Err(agentkit_loop::LoopError::Cancelled)) {
+        let result = super::dispatch(boundary, context.cancellation.as_ref()).await;
+        let completed = matches!(outcome, ToolExecutionOutcome::Completed(_));
+        // A dispatch failure must not replace a native failure. Observers are
+        // best effort; interceptors fail closed if no settled result exists.
+        let can_block = completed && self.hooks.sdk.intercepts(EventType::ToolAfter);
+        if result.is_err()
+            && context
+                .cancellation
+                .as_ref()
+                .is_some_and(agentkit_core::TurnCancellation::is_cancelled)
+        {
             return ToolExecutionOutcome::Failed(ToolError::Cancelled);
         }
-        let result = match result {
-            Ok(result) => result,
-            Err(agentkit_loop::LoopError::InvalidState(message)) => {
-                return self.after_dispatch_failed(request, outcome, context, message);
-            }
-            Err(_) => {
-                return self.after_dispatch_failed(
-                    request,
-                    outcome,
-                    context,
-                    "tool.after hook dispatch failed".into(),
-                );
-            }
-        };
-        let edited = self.hooks.settle(
+        let edited = match self.hooks.settle(
             EventType::ToolAfter,
-            Ok(result),
+            result,
             request.session_id.as_str(),
-        );
-        if let Some(edited) = &edited
-            && !edited.outcome.stopped
+            can_block,
+        ) {
+            Ok(edited) => edited,
+            Err(agentkit_loop::LoopError::Cancelled) => {
+                return ToolExecutionOutcome::Failed(ToolError::Cancelled);
+            }
+            Err(error) if can_block => return blocked(super::failure_message(error)),
+            Err(_) => return outcome,
+        };
+        if !edited.outcome.stopped
             && !edited.outcome.is_denied()
             && let Err(error) = super::enqueue_injections(producer, &edited.outcome)
         {
+            self.hooks.messages.invalid_effect(
+                request.session_id.as_str(),
+                EventType::ToolAfter,
+                &error,
+            );
             return blocked(error);
         }
-        // There is no completed output to replace or withhold. Retain native
-        // failures (including cancellation and pre-invocation policy failures).
-        if !matches!(outcome, ToolExecutionOutcome::Completed(_)) {
+        // There is no completed output to replace or withhold.
+        if !completed {
             return outcome;
         }
-        let Some(edited) = edited else {
-            return blocked("tool.after hook dispatch failed".into());
-        };
         if edited.outcome.stopped || edited.outcome.is_denied() {
             return blocked("tool output blocked by tool.after hook".into());
         }
@@ -404,7 +371,15 @@ impl HookedTool {
                         agenthooksprotocol::ContentItem::TextBodyPart(body) => {
                             texts.push(body.text.clone());
                         }
-                        _ => return blocked("tool.after replacement requires text bodies".into()),
+                        _ => {
+                            let reason = "tool.after replacement requires text bodies";
+                            self.hooks.messages.invalid_effect(
+                                request.session_id.as_str(),
+                                EventType::ToolAfter,
+                                reason,
+                            );
+                            return blocked(reason.into());
+                        }
                     }
                 }
             }

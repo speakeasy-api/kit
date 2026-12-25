@@ -532,12 +532,13 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
         let message_session = self.session_id.clone();
         self.hook_messages = Some(hooks.subscribe_messages(
             self.session_id.to_string(),
-            move |text| {
-                static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
-                let sequence = NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed);
-                message_sink
-                    .update(wire::UpdateSessionNotification::new(
-                        message_session.clone(),
+            move |level, text| {
+                use crate::ahp::messages::Level;
+
+                let update = match level {
+                    Level::Info => {
+                        static NEXT_MESSAGE: AtomicU64 = AtomicU64::new(1);
+                        let sequence = NEXT_MESSAGE.fetch_add(1, Ordering::Relaxed);
                         wire::SessionUpdate::AgentMessage(
                             wire::AgentMessage::new(wire::MessageId::new(format!(
                                 "{message_session}-hook-{sequence}"
@@ -545,7 +546,21 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
                             .content(vec![wire::ContentBlock::Text(
                                 wire::TextContent::new(format!("Hook: {text}")),
                             )]),
-                        ),
+                        )
+                    }
+                    Level::Warning => wire::SessionUpdate::Notice(wire::Notice::new(
+                        wire::NoticeSeverity::Warning,
+                        text,
+                    )),
+                    Level::Error => wire::SessionUpdate::Notice(wire::Notice::new(
+                        wire::NoticeSeverity::Error,
+                        text,
+                    )),
+                };
+                message_sink
+                    .update(wire::UpdateSessionNotification::new(
+                        message_session.clone(),
+                        update,
                     ))
                     .is_ok()
             },
@@ -5330,6 +5345,61 @@ mod tests {
             ids.push(&message.message_id);
         }
         assert_ne!(ids[0], ids[1]);
+    }
+
+    #[tokio::test]
+    async fn hook_transport_failures_use_v2_notices_with_policy_severity() {
+        use crate::ahp::test_support::{
+            UnreachableBackend, hooks_with_backend, intercept, observe,
+        };
+
+        let event = "context.compact.before";
+        let mut fail_open = intercept(&[event]);
+        fail_open["failurePolicy"] = json!("fail-open");
+        for (subscription, severity) in [
+            (observe(&[event]), wire::NoticeSeverity::Warning),
+            (fail_open, wire::NoticeSeverity::Warning),
+            (intercept(&[event]), wire::NoticeSeverity::Error),
+        ] {
+            let recording = RecordingSink::default();
+            let sink = ResponseReplacementSink::new(recording.clone());
+            let session_id = wire::SessionId::new("v2-hook-failure-test");
+            let activity = native_activity(session_id.clone(), sink.clone());
+            let hooks = hooks_with_backend(vec![subscription], Arc::new(UnreachableBackend));
+            let _observer = ResponseReplacementObserver::new(
+                AcpIntegration::default(),
+                sink,
+                session_id.clone(),
+                activity,
+            )
+            .with_hook_messages(Some(&hooks));
+
+            let outcome = hooks
+                .compact_before(&session_id.to_string(), &[], true, "summarize", None)
+                .await;
+            let blocked = severity == wire::NoticeSeverity::Error;
+            assert_eq!(
+                matches!(outcome, Some(crate::ahp::Compaction::Denied(_))),
+                blocked
+            );
+            let updates = recording.updates.lock().unwrap();
+            let [notification] = updates.as_slice() else {
+                panic!("expected exactly one hook failure notice, got {updates:?}");
+            };
+            assert_eq!(notification.session_id, session_id);
+            let wire::SessionUpdate::Notice(notice) = &notification.update else {
+                panic!("expected notice, got {:?}", notification.update);
+            };
+            assert_eq!(notice.severity, severity);
+            assert!(notice.title.contains(event));
+            assert!(notice.title.contains("dev.kit.test"));
+            assert!(
+                notice
+                    .title
+                    .contains("Check the configured command or endpoint")
+            );
+            assert!(!notice.title.contains("private backend detail"));
+        }
     }
 
     #[test]

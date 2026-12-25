@@ -62,6 +62,19 @@ impl ManagedBackend for Backend {
     }
 }
 
+/// A backend that cannot be reached, with raw details that must stay off the wire.
+pub(crate) struct UnreachableBackend;
+
+impl ManagedBackend for UnreachableBackend {
+    fn call(&self, _: Value, _: Duration) -> LocalFuture<'_, Result<Value, HookError>> {
+        Box::pin(async { Err(HookError::new("private backend detail")) })
+    }
+
+    fn shutdown(&self) -> LocalFuture<'_, Result<(), HookError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 pub(crate) fn intercept(events: &[&str]) -> Value {
     json!({
         "events": events,
