@@ -4008,6 +4008,22 @@ fn guarded_append_revalidates_permissions_links_and_replacement() {
     ));
     assert_eq!(native::read(&moved).unwrap(), b"base\none\ntwo\n");
     assert_eq!(native::read(&path).unwrap(), b"replacement\n");
+
+    // A replaced lock takes precedence over the transcript mismatch, even
+    // when opening the replacement transcript succeeds. Restoring the old
+    // lock name must not revive the fenced lease.
+    let lock_path = dir.join("session.lock");
+    let old_lock = dir.join("previous.lock");
+    native::rename(&lock_path, &old_lock).unwrap();
+    native::write(&lock_path, b"new owner").unwrap();
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"stale\n").unwrap(),
+        GuardedAppend::LeaseFailed(_)
+    ));
+    native::rename(&old_lock, &lock_path).unwrap();
+    assert!(lease.check().is_err());
+    assert_eq!(native::read(&moved).unwrap(), b"base\none\ntwo\n");
+    assert_eq!(native::read(&path).unwrap(), b"replacement\n");
 }
 
 #[cfg(unix)]

@@ -878,6 +878,7 @@ mod native {
         ))
     }
     impl Parent {
+        #[cfg(target_os = "macos")]
         pub(super) fn clone_ref(&self) -> Self {
             Self {
                 dir: std::sync::Arc::clone(&self.dir),
@@ -1708,7 +1709,10 @@ impl BackendLease for DiskLease {
         *pin = self.check_identity()?;
         Ok(())
     }
-    #[cfg(unix)]
+    // Only enable this on macOS. In particular, a Linux bind mount can
+    // change writability without changing the device or inode. There we
+    // must always open through the freshly resolved directory.
+    #[cfg(target_os = "macos")]
     fn held_parent(&self) -> Option<AppendParent> {
         Some(AppendParent {
             parent: Some(self.parent.clone_ref()),
