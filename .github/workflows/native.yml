@@ -28,9 +28,13 @@ jobs:
           shared-key: windows-native-probe
           cache-on-failure: true
       - run: mise run build
+      - name: Filesystem regression tests
+        run: cargo test --locked -p kit-fs --test canonical_paths
       - name: Verify CLI
+        if: always()
         run: ./target/debug/kit.exe --version
       - name: Probe ACP startup with native and Git Bash home settings
+        if: always()
         timeout-minutes: 2
         shell: pwsh
         run: |
@@ -49,6 +53,11 @@ jobs:
                   (home / '.kit').mkdir(exist_ok=True)
                   (home / '.kit/config.toml').touch(exist_ok=True)
               print(mode, 'HOME set:', 'HOME' in env, flush=True)
+              for opt in ['--version','--help']:
+                  subprocess.run([exe,opt],env=env,stdout=subprocess.PIPE,check=True,timeout=10)
+              if mode == 'empty-config':
+                  subprocess.run([exe,'config','get'],env=env,stdout=subprocess.PIPE,check=True,timeout=10)
+              print('CLI passed',flush=True)
               p = subprocess.Popen([exe, 'acp', '--protocol-version', '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
               try:
                   print(json.dumps(request), file=p.stdin, flush=True)
@@ -56,7 +65,7 @@ jobs:
                   assert line and json.loads(line)['result']['protocolVersion'] == 1, line[:200]
                   print('ACP v1 initialized')
                   p.stdin.close()
-                  p.wait(timeout=15)
+                  assert p.wait(timeout=15)==0
               except Exception as e:
                   failed.append(mode)
                   print(repr(e))
