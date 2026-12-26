@@ -50,6 +50,15 @@ jobs:
       - name: Build and verify
         shell: bash
         run: python .github/r101.py
+      - name: Verify retained fingerprints
+        shell: bash
+        run: |
+          python - <<'PY'
+          import runpy, pathlib
+          t=pathlib.Path('target'); m=runpy.run_path('scripts/sync-ci-mtimes.py'); newest=m['max_fingerprint_mtime_ns'](t)
+          stamps=list(t.rglob('invoked.timestamp')); print('CHECK fingerprints',len(stamps),newest)
+          assert newest >= max(x.stat().st_mtime_ns for x in stamps) > 0
+          PY
       - name: Save fingerprints
         if: inputs.mode == 'ci' && github.job == 'cold'
         run: python scripts/sync-ci-mtimes.py save .ci-mtimes.json --target-dir target
@@ -59,6 +68,10 @@ jobs:
         run: python .github/r101.py edit
   warm:
     needs: cold
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [1, 2, 3]
     runs-on: *runner
     timeout-minutes: 24
     steps: *steps

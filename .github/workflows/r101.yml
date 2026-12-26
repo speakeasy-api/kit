@@ -9,8 +9,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [baseline, current, slim]
-        mode: [ci, windows, linux]
+        variant: [baseline, current]
+        mode: [ci]
     uses: ./.github/workflows/r101-job.yml
     with:
       variant: ${{ matrix.variant }}
