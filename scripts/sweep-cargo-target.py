@@ -494,7 +494,7 @@ def prune_orphaned_binaries(
     last_used = last_used or {}
 
     for profile in iter_profile_dirs(target_dir):
-        by_stem: dict[tuple[str, str], list[tuple[bool, float, Path]]] = {}
+        by_stem: dict[tuple[str, str, bool], list[tuple[bool, float, Path]]] = {}
         for directory, unit in _artifact_dirs(profile):
             # Build-script run outputs are arbitrary files, not Cargo binaries.
             if unit is not None and is_real_dir(unit / "run"):
@@ -505,7 +505,11 @@ def prune_orphaned_binaries(
                     stem, hash_part = match.groups()
                     if unit is not None and hash_part != unit.name:
                         continue
-                elif unit is not None and "." not in entry.name and entry.name != "build_script_build":
+                elif (
+                    unit is not None
+                    and "." not in entry.name
+                    and entry.name != "build_script_build"
+                ):
                     stem, hash_part = entry.name, unit.name
                 else:
                     continue
@@ -523,7 +527,8 @@ def prune_orphaned_binaries(
                 )
                 eff_time = max(st.st_mtime, last_used.get(hash_part, 0.0))
                 package = unit.parent.name if unit is not None else ""
-                by_stem.setdefault((package, stem), []).append(
+                # The ordinary binary and test harness can share a stem.
+                by_stem.setdefault((package, stem, match is not None), []).append(
                     (is_protected, eff_time, Path(entry.path))
                 )
 
