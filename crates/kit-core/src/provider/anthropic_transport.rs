@@ -465,9 +465,9 @@ mod tests {
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
             assert_eq!(entries.len(), 4);
-            for pair in entries.chunks_exact(2) {
-                let scheduled = &pair[0]["event"];
-                let terminal = &pair[1]["event"];
+            for [scheduled, terminal] in entries.as_chunks::<2>().0 {
+                let scheduled = &scheduled["event"];
+                let terminal = &terminal["event"];
                 assert_eq!(scheduled["event"], "retry_scheduled");
                 assert_eq!(terminal["event"], "terminal_rejection");
                 assert_eq!(terminal["http_status"], 302);
