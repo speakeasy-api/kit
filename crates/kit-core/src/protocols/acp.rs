@@ -5473,7 +5473,7 @@ pub(super) mod tests {
         let mut admission = registry.begin_attachment().unwrap();
         let waker = std::task::Waker::from(Arc::new(PanicOnWake(registry.clone())));
         let mut context = std::task::Context::from_waker(&waker);
-        let mut waiting = Box::pin(registry.wait_for_pending_attachments());
+        let mut waiting = std::pin::pin!(registry.wait_for_pending_attachments());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         let (registered, session, actor, _received) = legacy_pending_publication(&server, "wake");
         let completed = registered.completed.clone();
@@ -5767,7 +5767,7 @@ pub(super) mod tests {
         let wake = Arc::new(ReenterOnWake(registry.clone(), AtomicBool::new(false)));
         let waker = std::task::Waker::from(Arc::clone(&wake));
         let mut context = std::task::Context::from_waker(&waker);
-        let mut waiting = Box::pin(registry.wait_for_pending_attachments());
+        let mut waiting = std::pin::pin!(registry.wait_for_pending_attachments());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         let token = registry.next_token().unwrap();
         register_test_v2(&registry, &mut admission, token, Arc::new(|| {})).unwrap();
