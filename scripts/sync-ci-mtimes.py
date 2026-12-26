@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -113,32 +114,40 @@ def compute_dir_hashes(entry_identities: dict[str, tuple[str, str]]) -> dict[str
     return dir_hashes
 
 
+def child_dirs(path: Path) -> list[Path]:
+    try:
+        with os.scandir(path) as entries:
+            return [Path(e.path) for e in entries if e.is_dir(follow_symlinks=False)]
+    except OSError:
+        return []
+
+
 def iter_fingerprint_dirs(target_dir: Path) -> list[Path]:
+    """Find both Cargo layouts, including profiles under a target triple."""
     if not is_real_dir(target_dir):
         return []
     found: list[Path] = []
-    try:
-        with os.scandir(target_dir) as it:
-            for entry in it:
-                if not entry.is_dir(follow_symlinks=False):
-                    continue
-                p = Path(entry.path)
-                fp = p / ".fingerprint"
-                if is_real_dir(fp):
-                    found.append(fp)
-                else:
-                    try:
-                        with os.scandir(p) as sub_it:
-                            for sub in sub_it:
-                                if not sub.is_dir(follow_symlinks=False):
-                                    continue
-                                sfp = Path(sub.path) / ".fingerprint"
-                                if is_real_dir(sfp):
-                                    found.append(sfp)
-                    except OSError:
+    profiles = []
+    for entry in child_dirs(target_dir):
+        if is_real_dir(entry / ".fingerprint") or is_real_dir(entry / "build"):
+            profiles.append(entry)
+        else:
+            profiles.extend(child_dirs(entry))
+    for profile in profiles:
+        legacy = profile / ".fingerprint"
+        if is_real_dir(legacy):
+            found.append(legacy)
+        # Cargo 1.100+ stores each unit's fingerprint beside its output.
+        # An upgraded cache can still contain the old .fingerprint tree.
+        build = profile / "build"
+        if is_real_dir(build):
+            for crate in child_dirs(build):
+                for unit in child_dirs(crate):
+                    if not re.fullmatch(r"[0-9a-f]{16}", unit.name):
                         continue
-    except OSError:
-        pass
+                    fingerprint = unit / "fingerprint"
+                    if is_real_dir(fingerprint):
+                        found.append(fingerprint)
     return found
 
 
