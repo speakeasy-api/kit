@@ -64,6 +64,22 @@ impl agentkit_http::AuthenticationProvider for InitialAuthentication {
 }
 
 impl SessionPurpose {
+    pub(super) fn diagnostic_name(self, session: &SessionConfig) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Foreground
+                if session
+                    .metadata
+                    .get(crate::compaction::SUMMARY_SESSION)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true) =>
+            {
+                "compaction"
+            }
+            Self::Foreground => "foreground",
+        }
+    }
+
     pub(super) fn authentication(
         self,
         auth: agentkit_http::Authentication,
@@ -2401,14 +2417,18 @@ impl KitAdapter {
                 .map_err(LoopError::InvalidState)?;
                 let client =
                     shared_anthropic_inference_client().map_err(LoopError::InvalidState)?;
-                let (http, policy) =
-                    super::anthropic_transport::transport(client, RequestBudget::current());
+                let (http, policy) = super::anthropic_transport::transport(
+                    client,
+                    RequestBudget::current(),
+                    purpose.diagnostic_name(&config),
+                );
                 let inner = AnthropicAdapter::with_client(provider_config, http)
+                    .with_terminal_failure_observer(super::anthropic_transport::terminal_failure)
                     .with_resilience(purpose.resilience(policy));
                 inner
                     .start_session(config)
                     .await
-                    .map(|session| KitSession::Anthropic(session, context_window))
+                    .map(|session| KitSession::Anthropic(session, context_window, None))
             }
             Self::Gemini(adapter) => {
                 let (resolved, from_detail) = if discover {
@@ -2456,7 +2476,12 @@ impl KitAdapter {
                 let client = shared_gemini_transport_client().map_err(LoopError::InvalidState)?;
                 let inner = GeminiAdapter::with_client(
                     provider_config,
-                    RequestBudget::current().inference_client(client),
+                    super::retry::with_terminal_log(
+                        RequestBudget::current().inference_client(client),
+                        config.session_id.to_string(),
+                        "gemini",
+                        purpose.diagnostic_name(&config),
+                    ),
                 )
                 .with_resilience(purpose.resilience(RequestBudget::current().resilience()));
                 inner
@@ -2504,7 +2529,11 @@ pub enum KitSession {
     OpenAiSubscription(OpenAiSubscriptionSession),
     OpenRouter(OpenRouterKitSession),
     Speakeasy(SpeakeasyKitSession),
-    Anthropic(AnthropicSession, Option<u64>),
+    Anthropic(
+        AnthropicSession,
+        Option<u64>,
+        Option<Arc<dyn agentkit_loop::RetryObserver>>,
+    ),
     Gemini(GeminiSession, Option<u64>),
 }
 
@@ -2805,7 +2834,7 @@ impl ModelSession for KitSession {
             Self::OpenAiSubscription(session) => session.set_retry_observer(observer),
             Self::OpenRouter(session) => session.inner.set_retry_observer(observer),
             Self::Speakeasy(session) => session.inner.set_retry_observer(observer),
-            Self::Anthropic(session, _) => session.set_retry_observer(observer),
+            Self::Anthropic(_, _, slot) => *slot = observer,
             Self::Gemini(session, _) => session.set_retry_observer(observer),
         }
     }
@@ -2820,7 +2849,7 @@ impl ModelSession for KitSession {
             request
         } else {
             let native_tool_images = match self {
-                Self::Anthropic(_, _) => true,
+                Self::Anthropic(..) => true,
                 Self::Gemini(session, _) => session
                     .model_name()
                     .is_some_and(gemini_supports_native_tool_images),
@@ -2833,7 +2862,7 @@ impl ModelSession for KitSession {
             Self::OpenAiSubscription(session) => Some(session.system_prompt_cache_mut()),
             Self::OpenRouter(session) => Some(&mut session.system_prompt_cache),
             Self::Speakeasy(session) => Some(&mut session.system_prompt_cache),
-            Self::Anthropic(_, _) | Self::Gemini(_, _) => None,
+            Self::Anthropic(..) | Self::Gemini(_, _) => None,
         };
         apply_model_system_prompt(
             &mut request,
@@ -2859,7 +2888,7 @@ impl ModelSession for KitSession {
                     federation: None,
                 })
                 .map(KitTurn::OpenRouter),
-            Self::Anthropic(session, context_window) => {
+            Self::Anthropic(session, context_window, observer) => {
                 let request = project_anthropic_reasoning(request);
                 let context_window = *context_window;
                 let mut trace = super::anthropic_transport::Trace::new(
@@ -2867,9 +2896,15 @@ impl ModelSession for KitSession {
                     request.turn_id.to_string(),
                     session.model_name(),
                 );
-                let turn = trace.run(session.begin_turn(request, cancellation)).await?;
+                trace.observer = observer.clone();
+                let (turn, trace) = trace
+                    .begin(session.begin_turn(request, cancellation))
+                    .await?;
                 Ok(KitTurn::Anthropic(
-                    Box::new(AnthropicKitTurn { turn, trace }),
+                    Box::new(AnthropicKitTurn {
+                        turn: Some(turn),
+                        trace,
+                    }),
                     context_window,
                 ))
             }
@@ -2908,7 +2943,7 @@ impl ModelSession for KitSession {
             Self::OpenAiSubscription(session) => session.model_name(),
             Self::OpenRouter(session) => session.inner.model_name(),
             Self::Speakeasy(session) => session.inner.model_name(),
-            Self::Anthropic(session, _) => session.model_name(),
+            Self::Anthropic(session, ..) => session.model_name(),
             Self::Gemini(session, _) => session.model_name(),
         }
     }
@@ -2918,7 +2953,7 @@ impl ModelSession for KitSession {
             Self::OpenAiSubscription(session) => session.provider_name(),
             Self::OpenRouter(session) => session.inner.provider_name(),
             Self::Speakeasy(_) => Some("speakeasy"),
-            Self::Anthropic(_, _) => Some("anthropic"),
+            Self::Anthropic(..) => Some("anthropic"),
             Self::Gemini(_, _) => Some("gemini"),
         }
     }
@@ -2933,8 +2968,15 @@ pub enum KitTurn {
 }
 
 pub struct AnthropicKitTurn {
-    turn: AnthropicTurn,
+    turn: Option<AnthropicTurn>,
     trace: super::anthropic_transport::Trace,
+}
+
+impl Drop for AnthropicKitTurn {
+    fn drop(&mut self) {
+        // Dropping a turn can abandon a replacement retained between event polls.
+        self.trace.scope(|| drop(self.turn.take()));
+    }
 }
 
 pub struct OpenRouterKitTurn {
@@ -2949,7 +2991,13 @@ impl ModelTurn for KitTurn {
     fn on_cancelled(&mut self) {
         match self {
             Self::OpenAiSubscription(turn) => turn.on_cancelled(),
-            Self::Anthropic(turn, _) => turn.turn.on_cancelled(),
+            Self::Anthropic(turn, _) => {
+                turn.trace
+                    .finish(Some(agentkit_loop::ProviderFailureReason::Cancelled));
+                if let Some(inner) = &mut turn.turn {
+                    inner.on_cancelled();
+                }
+            }
             Self::Gemini(turn, _) => turn.on_cancelled(),
             Self::OpenRouter(turn) | Self::Speakeasy(turn) => turn.inner.on_cancelled(),
         }
@@ -2962,10 +3010,15 @@ impl ModelTurn for KitTurn {
         match self {
             Self::OpenAiSubscription(turn) => turn.next_event(cancellation).await,
             Self::Anthropic(turn, context_window) => {
-                let mut event = turn.trace.run(turn.turn.next_event(cancellation)).await?;
+                let Some(inner) = &mut turn.turn else {
+                    return Ok(None);
+                };
+                let mut event = turn.trace.run(inner.next_event(cancellation)).await?;
                 if let Some(event) = &mut event {
                     turn.trace.observe(event);
                     normalize_anthropic_event(event, *context_window);
+                } else {
+                    turn.trace.finish(None);
                 }
                 Ok(event)
             }
@@ -2997,7 +3050,9 @@ impl ModelTurn for KitTurn {
         match self {
             Self::OpenAiSubscription(turn) => turn.drain_ready(out),
             Self::Anthropic(turn, context_window) => {
-                turn.turn.drain_ready(out);
+                if let Some(inner) = &mut turn.turn {
+                    inner.drain_ready(out);
+                }
                 for event in out.range_mut(start..) {
                     turn.trace.observe(event);
                     normalize_anthropic_event(event, *context_window);
@@ -5566,7 +5621,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session.model_name(), Some("custom-id"));
-        assert!(matches!(session, super::KitSession::Anthropic(_, None)));
+        assert!(matches!(session, super::KitSession::Anthropic(_, None, _)));
         provider.effort = Some(super::ReasoningEffort::High);
         let result = KitAdapter::Anthropic(provider)
             .start_session(SessionConfig::new("explicit"))
