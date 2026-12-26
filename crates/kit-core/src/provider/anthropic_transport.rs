@@ -1,11 +1,16 @@
-//! Record Anthropic retries at the HTTP boundary, where we can distinguish
-//! inactive connections from a live stream carrying only SSE pings.
+//! AgentKit reports retry decisions. Track actual sends separately so visible
+//! output stays associated with its original attempt across failed replays.
 use std::{future::poll_fn, time::Duration};
 
 use agentkit_http::{BodyStream, HttpClient, HttpError, HttpRequest, HttpResponse};
+use agentkit_loop::{
+    LoopError, ProviderFailureReason as Reason, ProviderRetryEvent, ProviderRoute, RetryAccounting,
+    RetryProgress,
+};
 use futures_util::{StreamExt, stream};
 use tokio::time::Instant;
 
+use super::retry::Decision;
 use crate::request_budget::RequestBudget;
 
 pub(super) fn transport(
@@ -13,9 +18,19 @@ pub(super) fn transport(
     budget: RequestBudget,
 ) -> (agentkit_http::Http, agentkit_http::ResilienceConfig) {
     let mut policy = budget.resilience();
-    // Keep one body idle timer here so we can record the cause of a replay.
+    // Keep one body idle timer across cancelled event polls.
     let idle = policy.stream_idle_timeout.take();
-    (budget.inference_client(Transport { client, idle }), policy)
+    let http = budget
+        .inference_client(Transport { client, idle })
+        .with_retry_observer(|observation| {
+            let _ = CURRENT.try_with(|trace| {
+                let notice = trace.borrow_mut().decision(&observation);
+                if let Some((observer, progress)) = notice {
+                    observer.on_retry_event(ProviderRetryEvent::Scheduled(progress));
+                }
+            });
+        });
+    (http, policy)
 }
 
 struct Transport<C> {
@@ -27,19 +42,9 @@ struct Transport<C> {
 impl<C: HttpClient> HttpClient for Transport<C> {
     async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         let _ = CURRENT.try_with(|trace| trace.borrow_mut().start_attempt());
-        let response = self.client.execute(request).await.inspect_err(|_| {
-            record_failure("transport");
-        })?;
+        let response = self.client.execute(request).await?;
         let status = response.status();
-        let _ = CURRENT.try_with(|trace| {
-            let mut trace = trace.borrow_mut();
-            trace.status = Some(status.as_u16());
-            trace.reason = if status.is_success() {
-                "stream_replay"
-            } else {
-                "http_status"
-            };
-        });
+        let _ = CURRENT.try_with(|trace| trace.borrow_mut().status = Some(status.as_u16()));
         Ok(HttpResponse::new(
             status,
             response.headers().clone(),
@@ -60,24 +65,15 @@ fn activity_stream(body: BodyStream, idle: Option<Duration>) -> BodyStream {
         match tokio::time::timeout(idle, body.next()).await {
             Ok(Some(Ok(bytes))) => Ok(Some((bytes, body))),
             Ok(None) => Ok(None),
-            Ok(Some(Err(error))) => {
-                record_failure("body_read");
-                Err(error)
-            }
-            Err(_) => {
-                record_failure("idle_timeout");
-                Err(HttpError::Timeout {
-                    operation: "Anthropic body activity",
-                    timeout: idle,
-                })
-            }
+            Ok(Some(Err(error))) => Err(error),
+            // Use the operation recognized by RetryCause::from_stream_error.
+            Err(_) => Err(HttpError::Timeout {
+                operation: "response stream idle",
+                timeout: idle,
+            }),
         }
     })
     .boxed()
-}
-
-fn record_failure(reason: &'static str) {
-    let _ = CURRENT.try_with(|trace| trace.borrow_mut().reason = reason);
 }
 
 // The adapter retries internally, including during next_event. Scope accounting
@@ -88,6 +84,9 @@ tokio::task_local! {
 
 #[derive(Default)]
 pub(super) struct Trace {
+    pub(super) observer: Option<std::sync::Arc<dyn agentkit_loop::RetryObserver>>,
+    scheduled: Option<RetryProgress>,
+    completed_backoff: Duration,
     session: String,
     turn_id: Option<String>,
     request_id: String,
@@ -96,7 +95,6 @@ pub(super) struct Trace {
     attempt: u64,
     visible: Option<(u64, Option<u16>)>,
     status: Option<u16>,
-    reason: &'static str,
 }
 
 impl Trace {
@@ -121,7 +119,10 @@ impl Trace {
         }
     }
 
-    pub(super) async fn run<T>(&mut self, future: impl Future<Output = T>) -> T {
+    pub(super) async fn run<T>(
+        &mut self,
+        future: impl Future<Output = Result<T, LoopError>>,
+    ) -> Result<T, LoopError> {
         let mut future = std::pin::pin!(future);
         // A cancelled next_event poll can leave a live replay in the adapter.
         // Restore its counters before each Pending, not just on completion.
@@ -133,20 +134,96 @@ impl Trace {
             })
         })
         .await
+        .inspect_err(|error| {
+            let reason = if matches!(error, LoopError::Cancelled) {
+                Reason::Cancelled
+            } else if self.status.is_some_and(|status| status >= 400) {
+                Reason::HttpStatus
+            } else {
+                error
+                    .provider_failure()
+                    .map_or(Reason::Protocol, |failure| failure.reason)
+            };
+            self.finish(Some(reason));
+        })
+    }
+
+    fn decision(
+        &mut self,
+        observation: &agentkit_http::RetryObservation,
+    ) -> Option<(
+        std::sync::Arc<dyn agentkit_loop::RetryObserver>,
+        RetryProgress,
+    )> {
+        use agentkit_http::RetryCause;
+        self.record(self.attempt, Decision::new(observation, self.status));
+        let next_delay = observation.delay?;
+        let observer = self.observer.clone()?;
+        let reason = match &observation.cause {
+            RetryCause::HttpRejection(_) => Reason::HttpStatus,
+            RetryCause::StreamIdle => Reason::IdleTimeout,
+            RetryCause::ProviderFailure => Reason::ResponseFailed,
+            _ => Reason::Transport,
+        };
+        // AgentKit has no Anthropic route yet. Keep the provider and request
+        // identifiers in the dedicated journal, not in the live notice.
+        let progress = RetryProgress {
+            route: ProviderRoute::Unknown,
+            reason,
+            next_delay,
+            upstream: agentkit_loop::ProviderClassification {
+                http_status: self.status.filter(|s| *s >= 400),
+                ..Default::default()
+            },
+            accounting: self.accounting(),
+        };
+        self.scheduled = Some(progress);
+        Some((observer, progress))
+    }
+
+    fn accounting(&self) -> RetryAccounting {
+        RetryAccounting {
+            attempts: self.attempt,
+            completed_backoff: self.completed_backoff,
+            elapsed: self.started.map_or(Duration::ZERO, |t| t.elapsed()),
+        }
+    }
+
+    pub(super) fn finish(&mut self, failure: Option<Reason>) {
+        let (Some(previous), Some(observer)) = (self.scheduled.take(), self.observer.as_ref())
+        else {
+            return;
+        };
+        let accounting = self.accounting();
+        let route = previous.route;
+        let event = match failure {
+            None => ProviderRetryEvent::Succeeded { route, accounting },
+            Some(reason) => ProviderRetryEvent::Stopped(agentkit_loop::ProviderFailure {
+                route,
+                accounting,
+                reason,
+                last_attempt_reason: Some(previous.reason),
+                upstream: agentkit_loop::ProviderClassification {
+                    http_status: self.status.filter(|s| *s >= 400),
+                    ..Default::default()
+                },
+            }),
+        };
+        observer.on_retry_event(event);
     }
 
     fn start_attempt(&mut self) {
-        if self.attempt > 0 {
-            self.record("retry", self.attempt, self.status, Some(self.reason));
+        if let Some(progress) = &self.scheduled {
+            self.completed_backoff = self.completed_backoff.saturating_add(progress.next_delay);
         }
         self.attempt += 1;
         self.status = None;
-        // A header timeout drops execute before it can report a result.
-        // Actual transport errors override this fallback in execute.
-        self.reason = "idle_timeout";
     }
 
     pub(super) fn observe(&mut self, event: &agentkit_loop::ModelTurnEvent) {
+        if matches!(event, agentkit_loop::ModelTurnEvent::Finished(_)) {
+            self.finish(None);
+        }
         // Supersession arrives only after a replacement stream opens. There
         // may have been several failed HTTP sends since the visible output.
         if matches!(
@@ -154,25 +231,35 @@ impl Trace {
             agentkit_loop::ModelTurnEvent::ResponseAttemptSuperseded
         ) {
             if let Some((attempt, status)) = self.visible.take() {
-                self.record("output_superseded", attempt, status, None);
+                #[derive(serde::Serialize)]
+                struct Superseded {
+                    event: &'static str,
+                    http_status: Option<u16>,
+                }
+                self.record(
+                    attempt,
+                    Superseded {
+                        event: "output_superseded",
+                        http_status: status,
+                    },
+                );
             }
         } else {
             self.visible = Some((self.attempt, self.status));
         }
     }
 
-    fn record(&self, event: &str, attempt: u64, status: Option<u16>, reason: Option<&str>) {
+    fn record<T: serde::Serialize>(&self, attempt: u64, event: T) {
         #[derive(serde::Serialize)]
-        struct Observation<'a> {
+        struct Observation<'a, T> {
             provider: &'static str,
             turn_id: Option<&'a str>,
             request_id: &'a str,
             model: Option<&'a str>,
-            event: &'a str,
+            #[serde(flatten)]
+            event: T,
             attempt: u64,
             elapsed_ms: Option<u128>,
-            http_status: Option<u16>,
-            reason: Option<&'a str>,
         }
         let observation = Observation {
             provider: "anthropic",
@@ -182,8 +269,6 @@ impl Trace {
             event,
             attempt,
             elapsed_ms: self.started.map(|t| t.elapsed().as_millis()),
-            http_status: status,
-            reason,
         };
         crate::fatal::append_retry(&self.session, "anthropic-retries.jsonl", &observation);
     }
@@ -211,6 +296,7 @@ mod tests {
     impl HttpClient for Responses {
         async fn execute(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
             let mut status = StatusCode::OK;
+            let mut headers = agentkit_http::HeaderMap::new();
             let body: BodyStream = match self.0.fetch_add(1, Ordering::Relaxed) {
                 0 | 2 => {
                     status = StatusCode::SERVICE_UNAVAILABLE;
@@ -230,14 +316,22 @@ mod tests {
                     Ok(Bytes::from_static(chunk.as_bytes()))
                 })
                 .boxed(),
-                _ => panic!("live stream replayed"),
+                index @ (4 | 5) => {
+                    status = StatusCode::BAD_REQUEST;
+                    headers.insert("request-id", "req_provider".parse().unwrap());
+                    headers.insert("x-amzn-requestid", "aws_123".parse().unwrap());
+                    headers.insert("x-private", "private-header".parse().unwrap());
+                    headers.insert("retry-after", "3".parse().unwrap());
+                    let body = if index == 4 {
+                        br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.0: private content"}}"#.as_slice()
+                    } else {
+                        br#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: private content"}}"#.as_slice()
+                    };
+                    stream::once(async move { Ok(Bytes::from_static(body)) }).boxed()
+                }
+                _ => panic!("unexpected replay"),
             };
-            Ok(HttpResponse::new(
-                status,
-                Default::default(),
-                request.url,
-                body,
-            ))
+            Ok(HttpResponse::new(status, headers, request.url, body))
         }
     }
 
@@ -277,12 +371,32 @@ mod tests {
                 .lines()
                 .map(|line| serde_json::from_str(line).unwrap())
                 .collect();
-            assert_eq!(entries.len(), 8);
+            assert_eq!(entries.len(), 10);
+            let scheduled = &entries[8]["event"];
+            let terminal = &entries[9]["event"];
+            assert_eq!(scheduled["request_id"], terminal["request_id"]);
+            for event in [scheduled, terminal] {
+                assert_eq!(event["cause"], "http_rejection");
+                assert_eq!(event["http_status"], 400);
+                assert_eq!(event["provider_request_id"], "req_provider");
+                assert_eq!(event["aws_request_id"], "aws_123");
+                assert_eq!(event["error_type"], "invalid_request_error");
+            }
+            assert_eq!(scheduled["event"], "retry_scheduled");
+            assert_eq!(scheduled["classification"], "invalid_message");
+            assert_eq!(scheduled["delay_ms"], 3000);
+            assert_eq!(scheduled["elapsed_ms"], 0);
+            assert_eq!(scheduled["retry_number"], 0);
+            assert_eq!(terminal["event"], "terminal_rejection");
+            assert_eq!(terminal["classification"], "context_length_exceeded");
+            assert_eq!(terminal["attempt"], 2);
+            assert!(terminal["retry_number"].is_null());
+            assert!(terminal["delay_ms"].is_null());
             assert_ne!(
                 entries[0]["event"]["request_id"],
                 entries[4]["event"]["request_id"]
             );
-            for entries in entries.as_chunks::<4>().0 {
+            for entries in entries[..8].as_chunks::<4>().0 {
                 let request_id = entries[0]["event"]["request_id"].as_str().unwrap();
                 assert!(!request_id.is_empty());
                 for entry in entries {
@@ -293,19 +407,26 @@ mod tests {
                 assert_eq!(entries[3]["event"]["event"], "output_superseded");
                 assert_eq!(entries[3]["event"]["attempt"], 2);
                 assert_eq!(entries[0]["event"]["http_status"], 503);
-                assert_eq!(entries[0]["event"]["reason"], "http_status");
+                assert_eq!(entries[0]["event"]["cause"], "http_rejection");
+                for (index, entry) in entries[..3].iter().enumerate() {
+                    assert_eq!(entry["event"]["event"], "retry_scheduled");
+                    assert_eq!(entry["event"]["retry_number"], index);
+                    assert_eq!(entry["event"]["delay_ms"], 0);
+                }
                 let idle = &entries[1]["event"];
-                assert_eq!(idle["reason"], "idle_timeout");
+                assert_eq!(idle["cause"], "stream_idle");
                 assert_eq!(idle["attempt"], 2);
                 assert_eq!(idle["model"], "claude-test");
                 assert_eq!(idle["elapsed_ms"], 300_000);
             }
             return;
         }
-        for _ in 0..2 {
+        for first_response in [0, 0, 4] {
             let id = SESSION.to_owned();
-            let (http, mut policy) =
-                transport(Responses(AtomicUsize::new(0)), RequestBudget::default());
+            let (http, mut policy) = transport(
+                Responses(AtomicUsize::new(first_response)),
+                RequestBudget::default(),
+            );
             assert_eq!(policy.attempt_timeout, None);
             assert_eq!(policy.stream_idle_timeout, None);
             policy.max_backoff = Duration::ZERO;
@@ -326,7 +447,36 @@ mod tests {
                 cache: None,
                 metadata: Default::default(),
             };
-            let mut session = crate::provider::KitSession::Anthropic(session, None);
+            let mut session = crate::provider::KitSession::Anthropic(session, None, None);
+            let (tx, rx) = std::sync::mpsc::channel();
+            session.set_retry_observer(Some(std::sync::Arc::new(move |event| {
+                tx.send(event).unwrap()
+            })));
+            if first_response == 4 {
+                assert!(session.begin_turn(request, None).await.is_err());
+                let ProviderRetryEvent::Scheduled(progress) = rx.try_recv().unwrap() else {
+                    panic!("missing scheduled retry")
+                };
+                assert_eq!(progress.upstream.http_status, Some(400));
+                let projection = crate::protocols::acp::retry_projection::Projection::default();
+                let notice = projection
+                    .observe(&agentkit_loop::AgentEvent::ProviderRetry(
+                        ProviderRetryEvent::Scheduled(progress),
+                    ))
+                    .unwrap();
+                let notice = serde_json::to_string(&notice).unwrap();
+                assert!(notice.contains("HTTP 400"));
+                assert!(notice.contains("3000 ms"));
+                assert!(!notice.contains("req_provider"));
+                assert!(!notice.contains("private"));
+                assert_eq!(progress.accounting.attempts, 1);
+                let ProviderRetryEvent::Stopped(failure) = rx.try_recv().unwrap() else {
+                    panic!("missing terminal notice")
+                };
+                assert_eq!(failure.accounting.attempts, 2);
+                assert!(rx.try_recv().is_err());
+                continue;
+            }
             let mut turn = session.begin_turn(request, None).await.unwrap();
             assert!(matches!(
                 turn.next_event(None).await.unwrap(),
@@ -343,6 +493,10 @@ mod tests {
                 finished |= matches!(event, ModelTurnEvent::Finished(_));
             }
             assert!(finished);
+            let events: Vec<_> = rx.try_iter().collect();
+            assert!(
+                matches!(events.as_slice(), [ProviderRetryEvent::Scheduled(_), ProviderRetryEvent::Scheduled(_), ProviderRetryEvent::Scheduled(_), ProviderRetryEvent::Succeeded { accounting, .. }] if accounting.attempts == 4)
+            );
         }
     }
 

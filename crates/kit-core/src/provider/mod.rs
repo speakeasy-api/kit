@@ -14,6 +14,7 @@ pub use gemini_auth::{GeminiAuthCommand, execute_gemini_auth};
 pub mod chatgpt;
 pub(crate) mod openai_auth;
 mod openrouter_auth;
+mod retry;
 mod speakeasy_auth;
 pub(crate) mod typesafe_auth;
 pub mod usage;
