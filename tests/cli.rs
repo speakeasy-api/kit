@@ -418,3 +418,53 @@ fn partial_subagent_config_starts_acp_and_can_be_repaired() {
     assert!(output.status.success(), "{output:?}");
     assert!(!String::from_utf8_lossy(&output.stderr).contains("subagent.harness is missing"));
 }
+
+#[cfg(windows)]
+#[test]
+fn windows_acp_initializes_with_native_and_explicit_home() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    for (explicit_home, config) in [(false, false), (true, false), (true, true)] {
+        let profile = tempfile::tempdir().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        if config {
+            fs::create_dir(home.path().join(".kit")).unwrap();
+            fs::write(home.path().join(".kit/config.toml"), "").unwrap();
+        }
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kit"));
+        command
+            .env_remove("HOME")
+            .env("USERPROFILE", profile.path());
+        if explicit_home {
+            command.env("HOME", home.path());
+        }
+        let mut child = command
+            .current_dir(root.path())
+            .args([
+                "acp",
+                "--protocol-version",
+                "1",
+                "--credential-store",
+                "memory",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let request = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1, "clientCapabilities": {}}
+        });
+        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
+        let mut line = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+        let response: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(response["id"], 1);
+        assert_eq!(response["result"]["protocolVersion"], 1);
+    }
+}
