@@ -11,14 +11,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - rust: 1.99.0
-            flags: ''
-          - rust: 1.101.0
-            flags: ''
+        rust: ['1.99.0', '1.101.0']
+        trial: [1, 2]
     env:
       RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
-      RUSTFLAGS: ${{ matrix.flags }}
       CARGO_PROFILE_DEV_DEBUG: '0'
     steps:
       - uses: useblacksmith/checkout@v1
@@ -38,6 +34,7 @@ jobs:
           target="$CARGO_TARGET_DIR"
           mkdir "$target"
           for phase in cold warm edit verify; do
+            echo "PHASE $phase"
             if [[ $phase != cold ]]; then
               sleep 2 # Simulate separate jobs beyond the one-second skew margin.
               git ls-files -z | xargs -0 touch -h
@@ -47,8 +44,9 @@ jobs:
               sed -i 's/\.version(env!("CARGO_PKG_VERSION"))/.version(concat!(env!("CARGO_PKG_VERSION"), "-bench"))/' src/main.rs
               git diff -- src/main.rs
             fi
-            python3 scripts/sweep-cargo-target.py --pre-check --cargo-home "$CARGO_HOME" "$target"
-            python3 scripts/sync-ci-mtimes.py restore --target-dir "$target" "$state"
+            start=$SECONDS
+            /usr/bin/time -f "TIMES $phase pre %e" python3 scripts/sweep-cargo-target.py --pre-check --cargo-home "$CARGO_HOME" "$target"
+            /usr/bin/time -f "TIMES $phase restore %e" python3 scripts/sync-ci-mtimes.py restore --target-dir "$target" "$state"
             /usr/bin/time -f "BENCH $phase seconds=%e rss_kb=%M" cargo build --locked --bin kit 2>&1 | tee "$RUNNER_TEMP/$phase.log"
             echo "BENCH $phase compiled=$(grep -c 'Compiling ' "$RUNNER_TEMP/$phase.log" || true) target_kb=$(du -sk "$target" | cut -f1)"
             if [[ $phase == cold ]]; then
@@ -59,15 +57,21 @@ jobs:
           sync = runpy.run_path('scripts/sync-ci-mtimes.py')
           sweep = runpy.run_path('scripts/sweep-cargo-target.py')
           print('LAYOUT profiles', sweep['iter_profile_dirs'](target))
-          print('LAYOUT fingerprint mtime', sync['max_fingerprint_mtime_ns'](target))
+          mtime = sync['max_fingerprint_mtime_ns'](target)
+          stamps = list(target.rglob('invoked.timestamp'))
+          print('CHECK fingerprints',len(stamps), mtime)
+          assert mtime >= max(x.stat().st_mtime_ns for x in stamps) > 0
           for pattern in ('.fingerprint', 'deps', '*.rlib', '*.rmeta', 'invoked.timestamp', 's-*'):
               paths = list(target.rglob(pattern))
               print('LAYOUT', pattern, len(paths), paths[:1])
           PYTHON
               du -ah --max-depth=2 "$target" | sort -rh | head -15 || true
             fi
-            python3 scripts/sweep-cargo-target.py --cargo-home "$CARGO_HOME" "$target"
-            python3 scripts/sync-ci-mtimes.py save --target-dir "$target" "$state"
+            /usr/bin/time -f "TIMES $phase sweep %e" python3 scripts/sweep-cargo-target.py --cargo-home "$CARGO_HOME" "$target"
+            /usr/bin/time -f "TIMES $phase save %e" python3 scripts/sync-ci-mtimes.py save --target-dir "$target" "$state"
+            if [[ $phase == warm || $phase == verify ]]; then
+              if grep -q 'Compiling ' "$RUNNER_TEMP/$phase.log"; then exit 1; fi
+            fi
             version=$("$target/debug/kit" --version)
             echo "BENCH $phase version=$version"
             if [[ $phase == cold ]]; then original=$version; fi
@@ -78,3 +82,28 @@ jobs:
             fi
           done
           git diff --exit-code -- Cargo.lock
+      - name: Verify real cache pressure and recovery
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, runpy, time
+          from pathlib import Path
+          t = Path(os.environ['CARGO_TARGET_DIR'])
+          b = t / 'debug' / 'kit'
+          link, = [p for p in (t / 'debug').rglob('kit*') if p != b and p.is_file() and p.samefile(b)]
+          s = runpy.run_path('scripts/sweep-cargo-target.py')
+          before = s['entry_size_bytes'](t)
+          protected = s['collect_protected_artifacts'](t, [], time.time())[1]
+          print('CHECK protect',link,protected)
+          assert protected
+          stats = s['run_post_sweep'](t, cargo_home=None, max_cargo_home_bytes=0, max_size_bytes=before-1024, max_fs_percent=99, incremental_days=7)
+          after = s['entry_size_bytes'](t)
+          print('CHECK eviction',stats.stage_triggered,before,after,stats.items_removed)
+          assert stats.stage_triggered == 'stage2-evict-oldest-hashes' and stats.within_limits
+          assert link.samefile(b) and after < before
+          PY
+          before=$("$CARGO_TARGET_DIR/debug/kit" --version)
+          /usr/bin/time -f "BENCH recovery seconds=%e" cargo build --locked --bin kit
+          after=$("$CARGO_TARGET_DIR/debug/kit" --version)
+          test "$before" = "$after"
+          echo "CHECK recovery $after"
