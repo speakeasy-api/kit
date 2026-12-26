@@ -1,0 +1,64 @@
+name: Rust comparison pair
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        required: true
+      variant:
+        type: string
+        required: true
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: ${{ inputs.variant == 'baseline' && '1.99.0' || '1.101.0' }}
+  RUSTFLAGS: ${{ inputs.variant == 'slim' && '-Cembed-metadata=no' || '' }}
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+  MODE: ${{ inputs.mode }}
+jobs:
+  cold:
+    runs-on: &runner ${{ inputs.mode == 'linux' && 'blacksmith-32vcpu-ubuntu-2404' || 'blacksmith-16vcpu-windows-2025' }}
+    timeout-minutes: 24
+    steps: &steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compiler
+        shell: bash
+        run: |
+          set -e
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -Vv
+          cargo -V
+      - uses: Swatinem/rust-cache@v2
+        id: deps
+        with:
+          shared-key: rust101-${{ github.run_id }}-${{ inputs.mode }}-${{ inputs.variant }}
+          cache-workspace-crates: ${{ inputs.mode == 'ci' }}
+          cache-directories: .ci-mtimes.json
+          save-if: ${{ github.job == 'cold' }}
+      - name: Cache verification
+        shell: bash
+        env:
+          HIT: ${{ steps.deps.outputs.cache-hit }}
+        run: |
+          echo "Cache hit: $HIT"
+          if [[ $GITHUB_JOB == warm ]]; then test "$HIT" = true; else test "$HIT" != true; fi
+          if [[ $MODE == ci ]]; then python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target; fi
+      - name: Build and verify
+        shell: bash
+        run: python .github/r101.py
+      - name: Save fingerprints
+        if: inputs.mode == 'ci' && github.job == 'cold'
+        run: python scripts/sync-ci-mtimes.py save .ci-mtimes.json --target-dir target
+      - name: Verify source edit
+        if: github.job == 'warm'
+        shell: bash
+        run: python .github/r101.py edit
+  warm:
+    needs: cold
+    runs-on: *runner
+    timeout-minutes: 24
+    steps: *steps

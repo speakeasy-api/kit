@@ -1,0 +1,17 @@
+name: Rust 1.101 comparison
+on:
+  push:
+    branches: [bench/rust101]
+permissions:
+  contents: read
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, current, slim]
+        mode: [ci, windows, linux]
+    uses: ./.github/workflows/r101-job.yml
+    with:
+      variant: ${{ matrix.variant }}
+      mode: ${{ matrix.mode }}
