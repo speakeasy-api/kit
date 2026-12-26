@@ -6,16 +6,20 @@ use agentkit_tools_core::ToolRequest;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 mod budget;
 pub(super) use budget::{Budget, State};
 
-/// A reader retains only routing IDs, never command text or accumulated output.
+/// Readers retain routing IDs and a shared frame allowance, never output or commands.
 #[derive(Clone)]
 pub(crate) struct Output {
     session: String,
     call: String,
-    remaining: usize,
+    remaining: Arc<AtomicUsize>,
 }
 
 impl Output {
@@ -24,22 +28,26 @@ impl Output {
             session: self.session.clone(),
             call: self.call.clone(),
             start: None,
-            patch: Some(std::sync::Arc::new(patch)),
+            patch: Some(Arc::new(patch)),
             ok: false,
         });
     }
 
-    pub(crate) fn chunk(&mut self, bytes: &[u8]) {
+    pub(crate) fn chunk(&self, bytes: &[u8]) {
         // The real shell reader uses this same bounded buffer size. Keep the
         // boundary safe for other callers too, including non-UTF-8 output.
         for bytes in bytes.chunks(8192) {
-            // Each pipe publishes in order. Any subscriber tracking this call
-            // has seen all prior chunks from this pipe or lost the call on lag.
-            // Send one over budget to trigger its incomplete-output notice.
-            if self.remaining == 0 {
+            // Both pipes feed one terminal. Reserve one extra frame so the
+            // subscriber can signal truncation. Readers joining after start
+            // or losing the call on lag ignore subsequent chunks.
+            // This counter only allocates slots; the bus orders delivery.
+            if self
+                .remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
+            {
                 break;
             }
-            self.remaining -= 1;
             self.publish(Value::Object(Map::from_iter([
                 ("sessionUpdate".into(), Value::from("terminal_output_chunk")),
                 ("terminalId".into(), Value::from(self.call.clone())),
@@ -79,7 +87,7 @@ impl Terminal {
         let output = Output {
             session: request.session_id.to_string(),
             call: request.call_id.to_string(),
-            remaining: budget::MAX_CHUNKS + 1,
+            remaining: Arc::new(AtomicUsize::new(budget::MAX_CHUNKS + 1)),
         };
         let mut patch = Value::Object(Map::from_iter([
             ("sessionUpdate".into(), Value::from("terminal_update")),

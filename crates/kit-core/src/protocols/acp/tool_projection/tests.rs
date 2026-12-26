@@ -564,9 +564,11 @@ async fn large_terminal_burst_preserves_exit_without_lagging_the_bus() {
     request.call_id = ToolCallId::new("parent:compose:burst");
     let invocation = Invocation::start(&request, None).unwrap();
     let terminal = terminal::Terminal::start(&request, "printf lots", Path::new("/tmp"));
-    let mut output = terminal.output().unwrap();
-    for _ in 0..CAPACITY * 2 {
-        output.chunk(b"x");
+    let stdout = terminal.output().unwrap();
+    let stderr = terminal.output().unwrap();
+    for _ in 0..CAPACITY {
+        stdout.chunk(b"x");
+        stderr.chunk(b"y");
     }
     terminal.finish(Some(0));
     invocation.finish(true);
@@ -574,7 +576,8 @@ async fn large_terminal_burst_preserves_exit_without_lagging_the_bus() {
     let values: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok())
         .map(|u| serde_json::to_value(u.v2().unwrap()).unwrap())
         .collect();
-    assert_eq!(values.iter().filter(|v| v["data"] == "eA==").count(), 128);
+    assert_eq!(values.iter().filter(|v| v["data"] == "eA==").count(), 64);
+    assert_eq!(values.iter().filter(|v| v["data"] == "eQ==").count(), 64);
     let mut incomplete = values
         .iter()
         .filter(|v| v["_meta"]["kit/outputIncomplete"] == true);

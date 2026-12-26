@@ -290,7 +290,7 @@ async fn abort_output_task(task: &mut OutputTask, finished: bool) {
 
 async fn read_output(
     mut reader: impl tokio::io::AsyncRead + Unpin,
-    mut output: Option<Output>,
+    output: Option<Output>,
 ) -> std::io::Result<String> {
     let mut content = Vec::new();
     let mut buffer = [0_u8; 8192];
@@ -304,7 +304,7 @@ async fn read_output(
                 "shell output exceeds {MAX_INTERNAL_OUTPUT_BYTES} bytes"
             )));
         }
-        if let Some(output) = &mut output {
+        if let Some(output) = &output {
             output.chunk(&buffer[..read]);
         }
         content.extend_from_slice(&buffer[..read]);
