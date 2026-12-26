@@ -420,10 +420,13 @@ fn partial_subagent_config_starts_acp_and_can_be_repaired() {
 }
 
 #[cfg(windows)]
-#[test]
-fn windows_acp_initializes_with_native_and_explicit_home() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::process::Stdio;
+#[tokio::test]
+async fn windows_acp_initializes_with_native_and_explicit_home() {
+    use std::{process::Stdio, time::Duration};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::time::timeout;
+
+    const WAIT: Duration = Duration::from_secs(20);
 
     for (explicit_home, config) in [(false, false), (true, false), (true, true)] {
         let profile = tempfile::tempdir().unwrap();
@@ -433,7 +436,7 @@ fn windows_acp_initializes_with_native_and_explicit_home() {
             fs::create_dir(home.path().join(".kit")).unwrap();
             fs::write(home.path().join(".kit/config.toml"), "").unwrap();
         }
-        let mut command = Command::new(env!("CARGO_BIN_EXE_kit"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_kit"));
         command
             .env_remove("HOME")
             .env("USERPROFILE", profile.path());
@@ -451,18 +454,30 @@ fn windows_acp_initializes_with_native_and_explicit_home() {
             ])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            .kill_on_drop(true)
             .spawn()
             .unwrap();
         let request = serde_json::json!({
             "jsonrpc": "2.0", "id": 1, "method": "initialize",
             "params": {"protocolVersion": 1, "clientCapabilities": {}}
         });
-        writeln!(child.stdin.as_mut().unwrap(), "{request}").unwrap();
-        let mut line = String::new();
-        BufReader::new(child.stdout.take().unwrap())
-            .read_line(&mut line)
+        let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(format!("{request}\n").as_bytes())
+            .await
             .unwrap();
-        assert!(child.wait().unwrap().success());
+        let mut stdout = BufReader::new(child.stdout.take().unwrap()).lines();
+        let line = timeout(WAIT, stdout.next_line())
+            .await
+            .expect("ACP initialize timed out")
+            .unwrap()
+            .expect("ACP exited without a response");
+        drop(stdin);
+        let status = timeout(WAIT, child.wait())
+            .await
+            .expect("ACP did not exit after EOF")
+            .unwrap();
+        assert!(status.success(), "{status}");
         let response: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(response["id"], 1);
         assert_eq!(response["result"]["protocolVersion"], 1);
