@@ -1529,10 +1529,21 @@ struct RequestProjection {
     // Weak references prevent address reuse without keeping message contents
     // alive. A rewrite via Arc::make_mut also changes the allocation.
     plain: Vec<std::sync::Weak<agentkit_core::Item>>,
+    requires_projection: Option<(usize, std::sync::Weak<agentkit_core::Item>)>,
 }
 
 impl RequestProjection {
     fn is_plain(&mut self, items: &[Arc<agentkit_core::Item>]) -> bool {
+        // One retained tool result is enough to select the full path. Check it
+        // first so a late tool call does not add a prefix scan on every turn.
+        if let Some((at, source)) = &self.requires_projection
+            && items
+                .get(*at)
+                .is_some_and(|item| std::ptr::eq(source.as_ptr(), Arc::as_ptr(item)))
+        {
+            return false;
+        }
+        self.requires_projection = None;
         let unchanged = self
             .plain
             .iter()
@@ -1548,6 +1559,8 @@ impl RequestProjection {
                 || crate::protocols::acp::model_switch::is_compact_marker(item)
                 || crate::compaction::pursuit::may_project(item)
             {
+                self.requires_projection = Some((self.plain.len(), Arc::downgrade(item)));
+                self.plain = Vec::new();
                 return false;
             }
             self.plain.push(Arc::downgrade(item));
@@ -5500,7 +5513,10 @@ mod tests {
         let mut before_result = request.clone();
         before_result.transcript.pop();
         projection.apply(&mut before_result, Default::default());
+        let mut first = request.clone();
+        projection.apply(&mut first, Default::default());
         projection.apply(&mut request, Default::default());
+        assert_eq!(first, request);
 
         let Part::ToolResult(result) = &request.transcript[1].parts[0] else {
             panic!("expected tool result");
