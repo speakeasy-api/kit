@@ -364,6 +364,128 @@ pub(super) async fn prompt(
     }
 }
 
+// Per-route state is private to one serialized turn. Only notifications write
+// Running/Idle; an initial idle is ignored until that turn has started. No lock
+// guard is held across request dispatch, wakeup, output recording, or await.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Foreground {
+    Waiting,
+    Unknown,
+    Running,
+    Idle(Option<v2::StopReason>),
+}
+impl Foreground {
+    pub(super) fn advance(&mut self, next: Self) -> bool {
+        if next == Self::Unknown
+            || matches!(self, Self::Idle(_))
+            || (*self == Self::Waiting && matches!(next, Self::Idle(_)))
+        {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+
+/// Missing reasons are legal in v2; preserve normal completion in that case.
+/// Unknown reasons must settle the route, but must not be reported as success.
+pub(super) fn completion(
+    reason: Option<v2::StopReason>,
+    detail: Option<String>,
+) -> Result<v1::PromptResponse, Error> {
+    let failure = || {
+        let message = match detail {
+            Some(detail) => format!("nested agent turn failed: {detail}"),
+            None => "nested agent turn failed".to_owned(),
+        };
+        Error::into_internal_error(std::io::Error::other(message))
+    };
+    let reason = match reason {
+        None | Some(v2::StopReason::EndTurn) => v1::StopReason::EndTurn,
+        Some(v2::StopReason::MaxTokens) => v1::StopReason::MaxTokens,
+        Some(v2::StopReason::MaxTurnRequests) => v1::StopReason::MaxTurnRequests,
+        Some(v2::StopReason::Refusal) => v1::StopReason::Refusal,
+        Some(v2::StopReason::Cancelled) => v1::StopReason::Cancelled,
+        Some(v2::StopReason::Error(_)) => {
+            return Err(failure());
+        }
+        Some(v2::StopReason::Other(reason)) if reason.stop_reason == "_error" => {
+            return Err(failure());
+        }
+        Some(_) => {
+            return Err(Error::into_internal_error(std::io::Error::other(
+                "nested agent returned an unknown stop reason",
+            )));
+        }
+    };
+    Ok(v1::PromptResponse::new(reason))
+}
+
+/// Replay is complete when resume responds, not when a historical idle arrives.
+pub(super) async fn resume(
+    connection: &ConnectionTo<Agent>,
+    version: Version,
+    session_id: v1::SessionId,
+    root: std::path::PathBuf,
+    additional_directories: Vec<std::path::PathBuf>,
+) -> Result<v1::NewSessionResponse, Error> {
+    if version == Version::V1 {
+        let response = connection
+            .send_request(
+                v1::LoadSessionRequest::new(session_id.clone(), root)
+                    .additional_directories(additional_directories),
+            )
+            .block_task()
+            .await?;
+        let mut value = serde_json::to_value(response)?;
+        value["sessionId"] = serde_json::to_value(session_id)?;
+        return session_response(value);
+    }
+    let response = connection
+        .send_request(
+            v2::ResumeSessionRequest::new(session_id.to_string(), root)
+                .additional_directories(additional_directories)
+                .replay_from(v2::ReplayFrom::Start(v2::ReplayFromStart::default())),
+        )
+        .block_task()
+        .await?;
+    let mut value = serde_json::to_value(response)?;
+    value["sessionId"] = serde_json::to_value(session_id)?;
+    session_response(value)
+}
+
+pub(super) fn foreground(params: &Value) -> Result<Option<Foreground>, Error> {
+    if params["update"]["sessionUpdate"] != "state_update" {
+        return Ok(None);
+    }
+    let notification = <v2::UpdateSessionNotification as Deserialize>::deserialize(params)?;
+    Ok(match notification.update {
+        v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(idle)) => {
+            Some(Foreground::Idle(idle.stop_reason))
+        }
+        // Capture only distinguishes active work from idle, including when
+        // the workflow is blocked waiting for user action.
+        v2::SessionUpdate::StateUpdate(
+            v2::StateUpdate::Running(_) | v2::StateUpdate::RequiresAction(_),
+        ) => Some(Foreground::Running),
+        v2::SessionUpdate::StateUpdate(_) => Some(Foreground::Unknown),
+        _ => None,
+    })
+}
+
+pub(super) fn cancel(
+    connection: &ConnectionTo<Agent>,
+    version: Version,
+    session_id: v1::SessionId,
+) -> Result<(), Error> {
+    match version {
+        Version::V1 => connection.send_notification(v1::CancelNotification::new(session_id)),
+        Version::V2 => {
+            connection.send_notification(v2::CancelSessionNotification::new(session_id.to_string()))
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -514,127 +636,5 @@ mod tests {
             .unwrap()
             .is_none()
         );
-    }
-}
-
-// Per-route state is private to one serialized turn. Only notifications write
-// Running/Idle; an initial idle is ignored until that turn has started. No lock
-// guard is held across request dispatch, wakeup, output recording, or await.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) enum Foreground {
-    Waiting,
-    Unknown,
-    Running,
-    Idle(Option<v2::StopReason>),
-}
-impl Foreground {
-    pub(super) fn advance(&mut self, next: Self) -> bool {
-        if next == Self::Unknown
-            || matches!(self, Self::Idle(_))
-            || (*self == Self::Waiting && matches!(next, Self::Idle(_)))
-        {
-            return false;
-        }
-        *self = next;
-        true
-    }
-}
-
-/// Missing reasons are legal in v2; preserve normal completion in that case.
-/// Unknown reasons must settle the route, but must not be reported as success.
-pub(super) fn completion(
-    reason: Option<v2::StopReason>,
-    detail: Option<String>,
-) -> Result<v1::PromptResponse, Error> {
-    let failure = || {
-        let message = match detail {
-            Some(detail) => format!("nested agent turn failed: {detail}"),
-            None => "nested agent turn failed".to_owned(),
-        };
-        Error::into_internal_error(std::io::Error::other(message))
-    };
-    let reason = match reason {
-        None | Some(v2::StopReason::EndTurn) => v1::StopReason::EndTurn,
-        Some(v2::StopReason::MaxTokens) => v1::StopReason::MaxTokens,
-        Some(v2::StopReason::MaxTurnRequests) => v1::StopReason::MaxTurnRequests,
-        Some(v2::StopReason::Refusal) => v1::StopReason::Refusal,
-        Some(v2::StopReason::Cancelled) => v1::StopReason::Cancelled,
-        Some(v2::StopReason::Error(_)) => {
-            return Err(failure());
-        }
-        Some(v2::StopReason::Other(reason)) if reason.stop_reason == "_error" => {
-            return Err(failure());
-        }
-        Some(_) => {
-            return Err(Error::into_internal_error(std::io::Error::other(
-                "nested agent returned an unknown stop reason",
-            )));
-        }
-    };
-    Ok(v1::PromptResponse::new(reason))
-}
-
-/// Replay is complete when resume responds, not when a historical idle arrives.
-pub(super) async fn resume(
-    connection: &ConnectionTo<Agent>,
-    version: Version,
-    session_id: v1::SessionId,
-    root: std::path::PathBuf,
-    additional_directories: Vec<std::path::PathBuf>,
-) -> Result<v1::NewSessionResponse, Error> {
-    if version == Version::V1 {
-        let response = connection
-            .send_request(
-                v1::LoadSessionRequest::new(session_id.clone(), root)
-                    .additional_directories(additional_directories),
-            )
-            .block_task()
-            .await?;
-        let mut value = serde_json::to_value(response)?;
-        value["sessionId"] = serde_json::to_value(session_id)?;
-        return session_response(value);
-    }
-    let response = connection
-        .send_request(
-            v2::ResumeSessionRequest::new(session_id.to_string(), root)
-                .additional_directories(additional_directories)
-                .replay_from(v2::ReplayFrom::Start(v2::ReplayFromStart::default())),
-        )
-        .block_task()
-        .await?;
-    let mut value = serde_json::to_value(response)?;
-    value["sessionId"] = serde_json::to_value(session_id)?;
-    session_response(value)
-}
-
-pub(super) fn foreground(params: &Value) -> Result<Option<Foreground>, Error> {
-    if params["update"]["sessionUpdate"] != "state_update" {
-        return Ok(None);
-    }
-    let notification = <v2::UpdateSessionNotification as Deserialize>::deserialize(params)?;
-    Ok(match notification.update {
-        v2::SessionUpdate::StateUpdate(v2::StateUpdate::Idle(idle)) => {
-            Some(Foreground::Idle(idle.stop_reason))
-        }
-        // Capture only distinguishes active work from idle, including when
-        // the workflow is blocked waiting for user action.
-        v2::SessionUpdate::StateUpdate(
-            v2::StateUpdate::Running(_) | v2::StateUpdate::RequiresAction(_),
-        ) => Some(Foreground::Running),
-        v2::SessionUpdate::StateUpdate(_) => Some(Foreground::Unknown),
-        _ => None,
-    })
-}
-
-pub(super) fn cancel(
-    connection: &ConnectionTo<Agent>,
-    version: Version,
-    session_id: v1::SessionId,
-) -> Result<(), Error> {
-    match version {
-        Version::V1 => connection.send_notification(v1::CancelNotification::new(session_id)),
-        Version::V2 => {
-            connection.send_notification(v2::CancelSessionNotification::new(session_id.to_string()))
-        }
     }
 }

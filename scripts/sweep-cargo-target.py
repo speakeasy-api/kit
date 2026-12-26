@@ -7,7 +7,7 @@ Prevents sticky-disk bloat from exhausting disk space (ENOSPC) by:
      compiled target eviction.
   3. Compacting incremental compilation sessions to the newest session per crate
      and pruning idle incremental crate directories older than `--incremental-days`.
-  4. Pruning orphaned large compiled binaries in `deps/` when more than 2 build
+  4. Pruning orphaned large compiled binaries when more than 2 build
      hashes accumulate for the same stem, while protecting artifacts used by the
      current job (profile-root hard links and `--protect-path`/`--protect-paths-file`).
   5. Enforcing hard size (`--max-size-gb`) and filesystem-utilization
@@ -19,6 +19,7 @@ Prevents sticky-disk bloat from exhausting disk space (ENOSPC) by:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 import json
 import os
@@ -273,6 +274,30 @@ def iter_profile_dirs(target_dir: Path) -> list[Path]:
     return profiles
 
 
+def _entries(directory: Path) -> Iterator[os.DirEntry[str]]:
+    if not is_real_dir(directory):
+        return
+    try:
+        with os.scandir(directory) as entries:
+            yield from entries
+    except OSError:
+        return
+
+
+def _build_units(package: Path) -> Iterator[Path]:
+    """Cargo 1.100+ stores separate compilation units in build/<package>/<hash>."""
+    for entry in _entries(package):
+        if re.fullmatch(r"[0-9a-f]{16}", entry.name) and entry.is_dir(follow_symlinks=False):
+            yield Path(entry.path)
+
+
+def _artifact_dirs(profile: Path) -> Iterator[tuple[Path, Path | None]]:
+    yield profile / "deps", None
+    for package in _entries(profile / "build"):
+        for unit in _build_units(Path(package.path)):
+            yield unit / "out", unit
+
+
 def collect_protected_artifacts(
     target_dir: Path,
     protect_paths: list[Path],
@@ -319,32 +344,37 @@ def collect_protected_artifacts(
         except OSError:
             continue
 
+    # Explicit outputs can live in run/out or artifact/<kind>, not just out/.
+    build_roots = {Path(os.path.abspath(profile)) / "build" for profile in iter_profile_dirs(target_dir)}
     for p in protect_paths:
         _register(p)
+        for parent in Path(os.path.abspath(p)).parents:
+            if parent.parent.parent in build_roots and re.fullmatch(r"[0-9a-f]{16}", parent.name):
+                protected_hashes.add(parent.name)
+                last_used[parent.name] = now
+                break
 
-    # Also match protected inodes to their deps/<name>-<hash> entries to record hashes.
+    # A profile output may be a hard link to an unhashed binary. Protect
+    # its entire unit, including the fingerprint, using the directory hash.
     if protected_inodes:
         for profile in iter_profile_dirs(target_dir):
-            deps = profile / "deps"
-            if not is_real_dir(deps):
-                continue
-            try:
-                with os.scandir(deps) as it:
-                    for entry in it:
-                        if not entry.is_file(follow_symlinks=False):
+            for directory, unit in _artifact_dirs(profile):
+                for entry in _entries(directory):
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if (st.st_dev, st.st_ino) not in protected_inodes:
+                        continue
+                    if unit is not None:
+                        h = unit.name
+                    else:
+                        match = CARGO_HASH_RE.search(entry.name)
+                        if not match:
                             continue
-                        try:
-                            st = entry.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        if (st.st_dev, st.st_ino) in protected_inodes:
-                            match = CARGO_HASH_RE.search(entry.name)
-                            if match:
-                                h = match.group(1)
-                                protected_hashes.add(h)
-                                last_used[h] = now
-            except OSError:
-                continue
+                        h = match.group(1)
+                    protected_hashes.add(h)
+                    last_used[h] = now
 
     return (protected_inodes, protected_hashes, last_used)
 
@@ -465,56 +495,63 @@ def prune_orphaned_binaries(
     protected_hashes: set[str] | None = None,
     last_used: dict[str, float] | None = None,
 ) -> None:
-    """Keep active and newest MAX_HASHES_PER_BIN_STEM large executables per stem in deps/."""
+    """Keep active and newest large executables per package and stem."""
     protected_inodes = protected_inodes or set()
     protected_hashes = protected_hashes or set()
     last_used = last_used or {}
 
     for profile in iter_profile_dirs(target_dir):
-        deps_dir = profile / "deps"
-        if not is_real_dir(deps_dir):
-            continue
-        by_stem: dict[str, list[tuple[bool, float, Path, str]]] = {}
-        try:
-            with os.scandir(deps_dir) as it:
-                for entry in it:
-                    if "." in entry.name or not entry.is_file(follow_symlinks=False):
-                        continue
-                    match = EXEC_BIN_RE.match(entry.name)
+        by_stem: dict[tuple[str, str], list[tuple[bool, float, Path]]] = {}
+        for directory, unit in _artifact_dirs(profile):
+            # Fingerprints distinguish same-named bins, examples and tests.
+            # Ignore custom build scripts and unknown or incomplete units.
+            if unit is not None:
+                for marker in _entries(unit / "fingerprint"):
+                    if (
+                        marker.name.startswith(("bin-", "example-", "test-", "bench-"))
+                        and not marker.name.endswith(".json")
+                        and marker.is_file(follow_symlinks=False)
+                    ):
+                        key = (unit.parent.name, marker.name)
+                        hash_part = unit.name
+                        break
+                else:
+                    continue
+            for entry in _entries(directory):
+                name = entry.name.removesuffix(".exe")
+                if "." in name:
+                    continue
+                if unit is None:
+                    match = EXEC_BIN_RE.fullmatch(name)
                     if not match:
                         continue
-                    try:
-                        st = entry.stat(follow_symlinks=False)
-                    except OSError:
-                        continue
-                    if st.st_size < MIN_ORPHAN_BIN_BYTES:
-                        continue
-                    if not (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)):
-                        continue
-                    stem, hash_part = match.group(1), match.group(2)
-                    is_protected = (
-                        (st.st_dev, st.st_ino) in protected_inodes
-                        or hash_part in protected_hashes
-                    )
-                    eff_time = max(st.st_mtime, last_used.get(hash_part, 0.0))
-                    by_stem.setdefault(stem, []).append(
-                        (is_protected, eff_time, Path(entry.path), hash_part)
-                    )
-        except OSError:
-            continue
+                    stem, hash_part = match.groups()
+                    key = ("", stem)
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size < MIN_ORPHAN_BIN_BYTES:
+                    continue
+                if not (st.st_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)):
+                    continue
+                is_protected = (
+                    (st.st_dev, st.st_ino) in protected_inodes
+                    or hash_part in protected_hashes
+                )
+                eff_time = max(st.st_mtime, last_used.get(hash_part, 0.0))
+                by_stem.setdefault(key, []).append(
+                    (is_protected, eff_time, Path(entry.path))
+                )
 
-        for stem, entries in by_stem.items():
-            if len(entries) <= MAX_HASHES_PER_BIN_STEM:
-                continue
+        for entries in by_stem.values():
             entries.sort(key=lambda item: (item[0], item[1]), reverse=True)
-            for is_protected, _eff_time, bin_path, hash_part in entries[
-                MAX_HASHES_PER_BIN_STEM:
-            ]:
+            for is_protected, _eff_time, bin_path in entries[MAX_HASHES_PER_BIN_STEM:]:
                 if is_protected:
                     continue
                 remove_path(bin_path, stats, root=target_dir)
-                dep_info = deps_dir / f"{stem}-{hash_part}.d"
-                if dep_info.exists() and not dep_info.is_symlink():
+                dep_info = bin_path.with_suffix(".d")
+                if not dep_info.is_symlink() and dep_info.is_file():
                     remove_path(dep_info, stats, root=target_dir)
 
 
@@ -532,67 +569,80 @@ def evict_oldest_artifact_groups(
     stats: SweepStats,
     protected_hashes: set[str] | None = None,
     last_used: dict[str, float] | None = None,
-) -> None:
-    """Evict oldest unprotected Cargo build-hash groups across deps/build/.fingerprint/examples."""
+) -> set[Path]:
+    """Evict oldest groups and return protected paths for emergency cleanup."""
+    retained: set[Path] = set()
     protected_hashes = protected_hashes or set()
     last_used = last_used or {}
     groups: dict[tuple[Path, str], tuple[str | None, list[Path]]] = {}
     subdirs = ("deps", "build", ".fingerprint", "examples")
 
+    scored: list[tuple[float, list[Path]]] = []
     for profile in iter_profile_dirs(target_dir):
         for sub in subdirs:
-            sub_path = profile / sub
-            if not is_real_dir(sub_path):
-                continue
-            try:
-                with os.scandir(sub_path) as it:
-                    for entry in it:
-                        p = Path(entry.path)
-                        match = CARGO_HASH_RE.search(entry.name)
-                        if match:
-                            h = match.group(1)
-                            key = (profile, f"hash:{h}")
-                        else:
-                            h = None
-                            key = (profile, f"item:{sub}/{entry.name}")
-                        if key not in groups:
-                            groups[key] = (h, [p])
-                        else:
-                            groups[key][1].append(p)
-            except OSError:
-                continue
+            for entry in _entries(profile / sub):
+                p = Path(entry.path)
+                match = CARGO_HASH_RE.search(entry.name)
+                if sub == "build":
+                    # Never evict a package wholesale, even if its name ends
+                    # in a hash. Each unit owns its out/, fingerprint/ and run/.
+                    units = list(_build_units(p))
+                    for unit in units:
+                        if unit.name in protected_hashes:
+                            retained.add(unit)
+                            continue
+                        newest = max(
+                            (entry_newest_mtime(Path(child.path)) for child in _entries(unit)),
+                            default=0.0,
+                        )
+                        scored.append((max(newest, last_used.get(unit.name, 0.0)), [unit]))
+                    if units or not match:
+                        continue
+                if match:
+                    h = match.group(1)
+                    key = (profile, f"hash:{h}")
+                else:
+                    h = None
+                    key = (profile, f"item:{sub}/{entry.name}")
+                groups.setdefault(key, (h, []))[1].append(p)
 
-    scored: list[tuple[bool, float, list[Path]]] = []
     for hash_part, paths in groups.values():
+        if hash_part in protected_hashes:
+            retained.update(paths)
+            continue
         newest = max((entry_newest_mtime(p) for p in paths), default=0.0)
         if hash_part is not None:
             newest = max(newest, last_used.get(hash_part, 0.0))
-        is_protected = hash_part is not None and hash_part in protected_hashes
-        scored.append((is_protected, newest, paths))
-    scored.sort(key=lambda item: (item[0], item[1]))
+        scored.append((newest, paths))
+    scored.sort(key=lambda item: item[0])
 
     est_bytes = entry_size_bytes(target_dir)
-    for _is_protected, _mtime, paths in scored:
+    for _mtime, paths in scored:
         if est_bytes <= goal_bytes and fs_used_percent(target_dir) <= goal_fs_percent:
             est_bytes = entry_size_bytes(target_dir)
             if est_bytes <= goal_bytes and fs_used_percent(target_dir) <= goal_fs_percent:
                 break
         for p in paths:
             est_bytes -= remove_path(p, stats, root=target_dir)
+    return retained
 
 
-def wipe_target_contents(target_dir: Path, stats: SweepStats) -> None:
-    """Wipe all compiled contents inside target_dir while keeping the directory itself."""
-    if not is_real_dir(target_dir):
-        return
-    try:
-        entries = list(os.scandir(target_dir))
-    except OSError:
-        return
-    for entry in entries:
-        if entry.name == "CACHEDIR.TAG":
-            continue
-        remove_path(Path(entry.path), stats, root=target_dir)
+def wipe_target_contents(
+    target_dir: Path, stats: SweepStats, retained: set[Path] | None = None
+) -> None:
+    """Clear residual data without deleting retained groups or their ancestors."""
+    keep = retained or set()
+    ancestors = {parent for path in keep for parent in path.parents}
+    pending = [target_dir]
+    while pending:
+        for entry in _entries(pending.pop()):
+            path = Path(entry.path)
+            if path in keep or path == target_dir / "CACHEDIR.TAG":
+                continue
+            if path in ancestors:
+                pending.append(path)
+            else:
+                remove_path(path, stats, root=target_dir)
 
 
 def _cargo_home_cache_roots(cargo_home: Path, include_emergency: bool = False) -> list[Path]:
@@ -825,7 +875,7 @@ def run_post_sweep(
 
             if current_bytes > max_size_bytes or current_fs >= max_fs_percent:
                 stats.stage_triggered = "stage2-evict-oldest-hashes"
-                evict_oldest_artifact_groups(
+                retained = evict_oldest_artifact_groups(
                     target_dir,
                     goal_bytes,
                     goal_fs,
@@ -838,8 +888,20 @@ def run_post_sweep(
 
             if current_bytes > max_size_bytes or current_fs >= max_fs_percent:
                 stats.stage_triggered = "stage3-wipe-target"
-                wipe_target_contents(target_dir, stats)
-                last_used.clear()
+                # Keep profile aliases and explicitly named files too.
+                for profile in iter_profile_dirs(target_dir):
+                    for entry in _entries(profile):
+                        if entry.is_file(follow_symlinks=False):
+                            retained.add(Path(entry.path))
+                # Normalize parent segments without following symlinks. Keep keys
+                # in the same spelling as the traversal rooted at target_dir.
+                root = Path(os.path.abspath(target_dir))
+                for path in protect_paths:
+                    normalized = Path(os.path.abspath(path))
+                    if normalized.is_relative_to(root):
+                        retained.add(target_dir / normalized.relative_to(root))
+                wipe_target_contents(target_dir, stats, retained)
+                last_used = {h: t for h, t in last_used.items() if h in protected_hashes}
                 current_bytes = entry_size_bytes(target_dir)
                 current_fs = fs_used_percent(target_dir)
 

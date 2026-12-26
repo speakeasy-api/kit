@@ -2778,7 +2778,7 @@ async fn background_registration_waker_unwind_cleans_up_without_poison() {
     let jobs = &compose.backgroundable.background_jobs;
     let wake = Arc::new(ReenterAndPanic(jobs.clone(), AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&wake));
-    let mut waiting = Box::pin(jobs.activity_after(jobs.activity().generation));
+    let mut waiting = std::pin::pin!(jobs.activity_after(jobs.activity().generation));
     assert!(
         waiting
             .as_mut()
@@ -2842,12 +2842,12 @@ async fn background_finish_and_acknowledgement_wake_with_committed_state() {
     let observe = Arc::new(ObserveDebt(jobs.clone(), AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&observe));
     let mut context = Context::from_waker(&waker);
-    let mut waiting = Box::pin(jobs.activity_after(jobs.activity().generation));
+    let mut waiting = std::pin::pin!(jobs.activity_after(jobs.activity().generation));
     assert!(waiting.as_mut().poll(&mut context).is_pending());
     jobs.finish_for_test("terminal");
     assert!(observe.1.load(Ordering::SeqCst));
     assert!(waiting.as_mut().poll(&mut context).is_ready());
-    let mut waiting = Box::pin(jobs.activity_after(jobs.activity().generation));
+    let mut waiting = std::pin::pin!(jobs.activity_after(jobs.activity().generation));
     assert!(waiting.as_mut().poll(&mut context).is_pending());
     jobs.acknowledge_terminal(&ToolCallId::new("terminal"));
     assert!(!observe.1.load(Ordering::SeqCst));
