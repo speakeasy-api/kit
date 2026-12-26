@@ -23,8 +23,8 @@ jobs:
         run: |
           Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors
           Write-Host "cores=$env:NUMBER_OF_PROCESSORS"
-      - name: Expose Git for Windows unzip to mise
-        run: Add-Content $env:GITHUB_PATH "C:\Program Files\Git\usr\bin"
+      - name: Install unzip for mise
+        run: choco install unzip -y --no-progress
       - uses: jdx/mise-action@v4
       - uses: Swatinem/rust-cache@v2
         id: deps
