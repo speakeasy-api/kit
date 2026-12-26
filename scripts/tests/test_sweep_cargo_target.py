@@ -117,6 +117,7 @@ class SweepCargoTargetTests(unittest.TestCase):
             for i in range(4):
                 h = f"{i:016x}"
                 out = build / "kit-core" / h / "out"
+                make_file(out.parent / "fingerprint/test-lib-kit-core", 8, now)
                 binary = make_file(out / f"kit_core-{h}", size, now - 100 + i, True)
                 make_file(binary.with_suffix(".d"), 64, now)
                 binaries.append(binary)
@@ -135,6 +136,42 @@ class SweepCargoTargetTests(unittest.TestCase):
                 self.assertEqual(binary.with_suffix(".d").exists(), i < 2)
             self.assertTrue(other.exists())
             self.assertTrue(sidecar.exists())
+
+    def test_unit_pruning_distinguishes_target_kinds_and_executable_suffix(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            package = target / "debug/build/kit"
+            binaries = []
+            for i, kind in enumerate(("example", "bin", "example", "bin", "bin")):
+                unit = package / f"{i:016x}"
+                make_file(unit / "fingerprint" / f"{kind}-demo", 8, now)
+                binaries.append(make_file(unit / "out/demo.exe", SWEEP.MIB, now + i, True))
+                make_file(unit / "out/demo.d", 8, now)
+            SWEEP.prune_orphaned_binaries(target, SWEEP.SweepStats())
+            for i, binary in enumerate(binaries):
+                self.assertEqual(binary.exists(), i != 1)
+                self.assertEqual(binary.with_suffix(".d").exists(), i != 1)
+
+    def test_emergency_cleanup_keeps_explicit_nested_outputs_and_active_unit(self):
+        now = time.time()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            profile = target / "debug"
+            package = profile / "build/kit"
+            binary = make_file(package / "aaaaaaaaaaaaaaaa/out/kit", 512, now, True)
+            os.link(binary, profile / "kit")
+            outputs = [
+                make_file(package / "bbbbbbbbbbbbbbbb/run/out/data", 512, now),
+                make_file(package / "cccccccccccccccc/artifact/bin/tool", 512, now, True),
+            ]
+            docs = make_file(target / "doc/large.html", 8192, now)
+            with mock.patch.object(SWEEP, "fs_used_percent", return_value=20.0):
+                stats = SWEEP.run_post_sweep(target, None, 4096, 70.0, 7.0, 0, outputs, now)
+            self.assertTrue(stats.within_limits)
+            self.assertFalse(docs.exists())
+            self.assertTrue(binary.samefile(profile / "kit"))
+            self.assertTrue(all(path.exists() for path in outputs))
 
     def test_pressure_evicts_one_unit_and_preserves_active_hard_link(self):
         now = time.time()
@@ -180,10 +217,12 @@ class SweepCargoTargetTests(unittest.TestCase):
                 link.symlink_to(dest, target_is_directory=True)
                 victim = dest / (unit / "out").relative_to(link) / "kit"
                 victims.append(make_file(victim, SWEEP.MIB, now - 500, True))
+                make_file(unit / "fingerprint/bin-kit", 8, now)
                 # If traversal follows the link, the victim is the oldest of three.
                 base = dest if link == package else package
                 for k in (1, 2):
                     make_file(base / f"{k:016x}" / "out" / "kit", SWEEP.MIB, now, True)
+                    make_file(base / f"{k:016x}" / "fingerprint/bin-kit", 8, now)
             stats = SWEEP.SweepStats()
             SWEEP.prune_orphaned_binaries(target, stats)
             SWEEP.evict_oldest_artifact_groups(target, 0, 100, stats)

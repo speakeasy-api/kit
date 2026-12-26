@@ -5,7 +5,7 @@
 # intentionally aliases slim.
 # The official builder images can lag the pinned compiler release.
 ARG RUST_IMAGE_VERSION=1.99.0
-ARG RUST_VERSION=1.101.0
+ARG KIT_RUST_VERSION=1.101.0
 ARG DEBIAN_SUITE=bookworm
 ARG ALPINE_VERSION=3.23
 # Release jobs select musl-cross on amd64 and arm64. Other platforms keep
@@ -17,8 +17,9 @@ ARG REVISION=unknown
 ARG CARGO_ARGS="--no-default-features"
 
 FROM rust:${RUST_IMAGE_VERSION}-slim-${DEBIAN_SUITE} AS rust-gnu
-ARG RUST_VERSION
-RUN rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update --default
+ARG KIT_RUST_VERSION
+RUN rustup toolchain install "$KIT_RUST_VERSION" --profile minimal --no-self-update --default \
+    && test "$(rustc --version | cut -d " " -f 2)" = "$KIT_RUST_VERSION"
 
 FROM rust-gnu AS builder-gnu
 
@@ -56,8 +57,9 @@ RUN apk add --no-cache ca-certificates git libstdc++ \
     && chown kit:kit /workspace
 
 FROM rust:${RUST_IMAGE_VERSION}-alpine${ALPINE_VERSION} AS musl-native
-ARG RUST_VERSION
-RUN rustup toolchain install "$RUST_VERSION" --profile minimal --no-self-update --default
+ARG KIT_RUST_VERSION
+RUN rustup toolchain install "$KIT_RUST_VERSION" --profile minimal --no-self-update --default \
+    && test "$(rustc --version | cut -d " " -f 2)" = "$KIT_RUST_VERSION"
 RUN apk add --no-cache build-base cmake jemalloc linux-headers perl pkgconf
 ENV RUSTFLAGS="-C target-feature=-crt-static" LD_PRELOAD=/usr/lib/libjemalloc.so.2
 

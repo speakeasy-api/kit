@@ -344,8 +344,15 @@ def collect_protected_artifacts(
         except OSError:
             continue
 
+    # Explicit outputs can live in run/out or artifact/<kind>, not just out/.
+    build_roots = {profile.absolute() / "build" for profile in iter_profile_dirs(target_dir)}
     for p in protect_paths:
         _register(p)
+        for parent in p.absolute().parents:
+            if parent.parent.parent in build_roots and re.fullmatch(r"[0-9a-f]{16}", parent.name):
+                protected_hashes.add(parent.name)
+                last_used[parent.name] = now
+                break
 
     # A profile output may be a hard link to an unhashed binary. Protect
     # its entire unit, including the fingerprint, using the directory hash.
@@ -494,25 +501,32 @@ def prune_orphaned_binaries(
     last_used = last_used or {}
 
     for profile in iter_profile_dirs(target_dir):
-        by_stem: dict[tuple[str, str, bool], list[tuple[bool, float, Path]]] = {}
+        by_stem: dict[tuple[str, str], list[tuple[bool, float, Path]]] = {}
         for directory, unit in _artifact_dirs(profile):
-            # Build-script run outputs are arbitrary files, not Cargo binaries.
-            if unit is not None and is_real_dir(unit / "run"):
-                continue
-            for entry in _entries(directory):
-                match = EXEC_BIN_RE.fullmatch(entry.name)
-                if match:
-                    stem, hash_part = match.groups()
-                    if unit is not None and hash_part != unit.name:
-                        continue
-                elif (
-                    unit is not None
-                    and "." not in entry.name
-                    and entry.name != "build_script_build"
-                ):
-                    stem, hash_part = entry.name, unit.name
+            # Fingerprints distinguish same-named bins, examples and tests.
+            # Ignore custom build scripts and unknown or incomplete units.
+            if unit is not None:
+                for marker in _entries(unit / "fingerprint"):
+                    if (
+                        marker.name.startswith(("bin-", "example-", "test-", "bench-"))
+                        and not marker.name.endswith(".json")
+                        and marker.is_file(follow_symlinks=False)
+                    ):
+                        key = (unit.parent.name, marker.name)
+                        hash_part = unit.name
+                        break
                 else:
                     continue
+            for entry in _entries(directory):
+                name = entry.name.removesuffix(".exe")
+                if "." in name:
+                    continue
+                if unit is None:
+                    match = EXEC_BIN_RE.fullmatch(name)
+                    if not match:
+                        continue
+                    stem, hash_part = match.groups()
+                    key = ("", stem)
                 try:
                     st = entry.stat(follow_symlinks=False)
                 except OSError:
@@ -526,9 +540,7 @@ def prune_orphaned_binaries(
                     or hash_part in protected_hashes
                 )
                 eff_time = max(st.st_mtime, last_used.get(hash_part, 0.0))
-                package = unit.parent.name if unit is not None else ""
-                # The ordinary binary and test harness can share a stem.
-                by_stem.setdefault((package, stem, match is not None), []).append(
+                by_stem.setdefault(key, []).append(
                     (is_protected, eff_time, Path(entry.path))
                 )
 
@@ -557,8 +569,9 @@ def evict_oldest_artifact_groups(
     stats: SweepStats,
     protected_hashes: set[str] | None = None,
     last_used: dict[str, float] | None = None,
-) -> None:
-    """Evict oldest unprotected Cargo build-hash groups across deps/build/.fingerprint/examples."""
+) -> set[Path]:
+    """Evict oldest groups and return protected paths for emergency cleanup."""
+    retained: set[Path] = set()
     protected_hashes = protected_hashes or set()
     last_used = last_used or {}
     groups: dict[tuple[Path, str], tuple[str | None, list[Path]]] = {}
@@ -576,6 +589,7 @@ def evict_oldest_artifact_groups(
                     units = list(_build_units(p))
                     for unit in units:
                         if unit.name in protected_hashes:
+                            retained.add(unit)
                             continue
                         newest = max(
                             (entry_newest_mtime(Path(child.path)) for child in _entries(unit)),
@@ -594,6 +608,7 @@ def evict_oldest_artifact_groups(
 
     for hash_part, paths in groups.values():
         if hash_part in protected_hashes:
+            retained.update(paths)
             continue
         newest = max((entry_newest_mtime(p) for p in paths), default=0.0)
         if hash_part is not None:
@@ -609,20 +624,25 @@ def evict_oldest_artifact_groups(
                 break
         for p in paths:
             est_bytes -= remove_path(p, stats, root=target_dir)
+    return retained
 
 
-def wipe_target_contents(target_dir: Path, stats: SweepStats) -> None:
-    """Wipe all compiled contents inside target_dir while keeping the directory itself."""
-    if not is_real_dir(target_dir):
-        return
-    try:
-        entries = list(os.scandir(target_dir))
-    except OSError:
-        return
-    for entry in entries:
-        if entry.name == "CACHEDIR.TAG":
-            continue
-        remove_path(Path(entry.path), stats, root=target_dir)
+def wipe_target_contents(
+    target_dir: Path, stats: SweepStats, retained: set[Path] | None = None
+) -> None:
+    """Clear residual data without deleting retained groups or their ancestors."""
+    keep = retained or set()
+    ancestors = {parent for path in keep for parent in path.parents}
+    pending = [target_dir]
+    while pending:
+        for entry in _entries(pending.pop()):
+            path = Path(entry.path)
+            if path in keep or path == target_dir / "CACHEDIR.TAG":
+                continue
+            if path in ancestors:
+                pending.append(path)
+            else:
+                remove_path(path, stats, root=target_dir)
 
 
 def _cargo_home_cache_roots(cargo_home: Path, include_emergency: bool = False) -> list[Path]:
@@ -855,7 +875,7 @@ def run_post_sweep(
 
             if current_bytes > max_size_bytes or current_fs >= max_fs_percent:
                 stats.stage_triggered = "stage2-evict-oldest-hashes"
-                evict_oldest_artifact_groups(
+                retained = evict_oldest_artifact_groups(
                     target_dir,
                     goal_bytes,
                     goal_fs,
@@ -866,13 +886,18 @@ def run_post_sweep(
                 current_bytes = entry_size_bytes(target_dir)
                 current_fs = fs_used_percent(target_dir)
 
-            # Report an unmet limit rather than undoing protection with a wipe.
-            if not protected_hashes and (
-                current_bytes > max_size_bytes or current_fs >= max_fs_percent
-            ):
+            if current_bytes > max_size_bytes or current_fs >= max_fs_percent:
                 stats.stage_triggered = "stage3-wipe-target"
-                wipe_target_contents(target_dir, stats)
-                last_used.clear()
+                # Keep profile aliases and explicitly named files too.
+                for profile in iter_profile_dirs(target_dir):
+                    for entry in _entries(profile):
+                        if entry.is_file(follow_symlinks=False):
+                            retained.add(Path(entry.path))
+                for path in protect_paths:
+                    if path.absolute().is_relative_to(target_dir.absolute()):
+                        retained.add(target_dir / path.absolute().relative_to(target_dir.absolute()))
+                wipe_target_contents(target_dir, stats, retained)
+                last_used = {h: t for h, t in last_used.items() if h in protected_hashes}
                 current_bytes = entry_size_bytes(target_dir)
                 current_fs = fs_used_percent(target_dir)
 
