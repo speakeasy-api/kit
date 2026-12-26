@@ -1,0 +1,19 @@
+name: Rust builder checks
+on:
+  push:
+    branches: [bench/rust101-builders]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        stage: [builder-gnu, musl-native, musl-cross]
+    steps:
+      - uses: actions/checkout@v6
+      - run: |
+          sed '/^FROM rust-gnu AS builder-gnu/,/^FROM alpine:/{ /^WORKDIR /,/^FROM alpine:/{ /^FROM alpine:/!d; }; }' Dockerfile > Dockerfile.verify
+          docker build --target ${{ matrix.stage }} -f Dockerfile.verify -t kitcheck .
+          docker run --rm kitcheck sh -ec 'rustc -V | grep "rustc 1.101.0 "; cargo -V; rustup target list --installed; echo "fn main(){}" > /tmp/check.rs; rustc /tmp/check.rs -o /tmp/check; /tmp/check'
