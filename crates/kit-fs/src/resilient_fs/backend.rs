@@ -340,9 +340,16 @@ impl BackendFile for File {
         File::sync_all(self)
     }
     fn set_permissions(&self, p: Permissions) -> io::Result<()> {
-        let mut own = self.metadata()?.permissions();
-        own.set_readonly(p.readonly());
-        File::set_permissions(self, own).inspect_err(|e| eprintln!("set_permissions {e}"))
+        // A new file's logical permissions can come from its parent. Windows
+        // Permissions also contains FILE_ATTRIBUTE_DIRECTORY, which cannot be
+        // applied to a file. Carry only the readonly bit to the staged file.
+        #[cfg(windows)]
+        let p = {
+            let mut own = self.metadata()?.permissions();
+            own.set_readonly(p.readonly());
+            own
+        };
+        File::set_permissions(self, p)
     }
 }
 #[derive(Default)]
@@ -1496,7 +1503,7 @@ mod native {
             .read(true)
             .share_mode(1)
             .custom_flags(REPARSE | BACKUP)
-            .open(path).inspect_err(|e| eprintln!("pin {path:?}: {e}"))?;
+            .open(path)?;
         let m = f.metadata()?;
         if !m.is_dir() || m.file_attributes() & REPARSE_ATTRIBUTE != 0 {
             return Err(denied());
@@ -1581,17 +1588,74 @@ mod native {
         let p = parent(path)?;
         fs::create_dir(&p.path)
     }
-    pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
-        let a = parent(from)?;
-        let b = parent(to)?;
-        fs::rename(&a.path, &b.path).inspect_err(|e| eprintln!("rename {e}"))
+    // MoveFileEx opens the destination directory for write, conflicting with
+    // our ancestor pins. A native rename with a bare leaf and no root handle
+    // resolves relative to the source's directory without reopening it.
+    fn rename_sibling(from: &Path, name: &std::ffi::OsStr, replace: bool) -> io::Result<()> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FILE_RENAME_INFORMATION, FileRenameInformation, NtSetInformationFile,
+        };
+        use windows_sys::Win32::Foundation::RtlNtStatusToDosError;
+        use windows_sys::Win32::Storage::FileSystem::DELETE;
+        use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+        let source = OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(REPARSE | BACKUP)
+            .open(from)?;
+        let leaf: Vec<u16> = name.encode_wide().collect();
+        if leaf.iter().any(|&c| matches!(c, 0 | 47 | 58 | 92)) {
+            return Err(denied());
+        }
+        let bytes = size_of_val(leaf.as_slice());
+        let len = size_of::<FILE_RENAME_INFORMATION>() + bytes;
+        let length = u32::try_from(len).map_err(|_| denied())?;
+        let mut buffer = vec![0usize; len.div_ceil(size_of::<usize>())];
+        let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFORMATION>();
+        let mut result = IO_STATUS_BLOCK::default();
+        // SAFETY: the zeroed buffer has pointer alignment and room for the
+        // header and UTF-16 tail. RootDirectory stays null. The synchronous
+        // handle and both buffers remain live through the call.
+        let status = unsafe {
+            (*info).Anonymous.ReplaceIfExists = replace;
+            (*info).FileNameLength = bytes as u32;
+            (&raw mut (*info).FileName)
+                .cast::<u16>()
+                .copy_from_nonoverlapping(leaf.as_ptr(), leaf.len());
+            NtSetInformationFile(
+                source.as_raw_handle(),
+                &mut result,
+                info.cast(),
+                length,
+                FileRenameInformation,
+            )
+        };
+        if status < 0 {
+            // SAFETY: the native call returned this NTSTATUS.
+            let code = unsafe { RtlNtStatusToDosError(status) };
+            return Err(io::Error::from_raw_os_error(code as i32));
+        }
+        Ok(())
     }
-    pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+    fn rename_pinned(from: &Path, to: &Path, replace: bool) -> io::Result<()> {
         let a = parent(from)?;
         let b = parent(to)?;
+        if a.path.parent() == b.path.parent() {
+            return rename_sibling(&a.path, b.path.file_name().ok_or_else(denied)?, replace);
+        }
+        if replace {
+            return fs::rename(&a.path, &b.path);
+        }
         fs::hard_link(&a.path, &b.path)?;
         let _ = fs::remove_file(&a.path);
         Ok(())
+    }
+    pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
+        rename_pinned(from, to, true)
+    }
+    pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
+        rename_pinned(from, to, false)
     }
     pub(super) fn set_permissions(path: &Path, permissions: Permissions) -> io::Result<()> {
         let p = parent(path)?;
