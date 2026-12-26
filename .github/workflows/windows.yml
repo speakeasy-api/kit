@@ -1,27 +1,22 @@
 name: Windows smoke tests
 
-# Follow completed main builds. Neither required CI nor release waits on Windows.
 on:
-  workflow_run:
-    workflows: [ci]
-    branches: [main]
-    types: [completed]
+  push:
+    branches: [bench/windows-post-ci]
 
 permissions:
   contents: read
 
 jobs:
-  windows:
-    if: github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success'
+  cold:
     runs-on: blacksmith-16vcpu-windows-2025
     timeout-minutes: 12
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
-    steps:
+    steps: &smoke
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
       - name: Select the Rust version pinned in mise.toml
         run: |
@@ -31,7 +26,7 @@ jobs:
           rustup override set $version
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-smoke-v1
+          shared-key: windows-smoke-trial-1
           cache-workspace-crates: true
           cache-directories: .ci-mtimes.json
       - name: Restore unchanged source timestamps
@@ -40,3 +35,11 @@ jobs:
         run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
       - name: Save source timestamps with the build cache
         run: python scripts/sync-ci-mtimes.py save .ci-mtimes.json --target-dir target
+  warm:
+    needs: cold
+    runs-on: blacksmith-16vcpu-windows-2025
+    timeout-minutes: 12
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps: *smoke
