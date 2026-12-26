@@ -35,29 +35,13 @@ jobs:
         run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
       - name: Save source timestamps with the build cache
         run: python scripts/sync-ci-mtimes.py save .ci-mtimes.json --target-dir target
-      - name: Prepare focused cache and inspect build sizes
+      - name: Strip expendable outputs from the temporary build cache
         run: |
-          foreach ($dir in @('target/debug/deps','target/debug/build', 'target/debug/.fingerprint', "$HOME/.cargo/registry/cache", "$HOME/.cargo/registry/index", "$HOME/.cargo/registry/src")) {
-            $f = Get-ChildItem $dir -File -Recurse
-            "$dir files=$($f.Count) MB=$([int](($f | Measure-Object Length -Sum).Sum/1MB))"
-          }
-          Get-ChildItem target/debug/deps -File | Group-Object Extension | ForEach-Object {"$($_.Name) files=$($_.Count) MB=$([int](($_.Group | Measure-Object Length -Sum).Sum/1MB))"}
-          $tar = "$env:SystemRoot/System32/tar.exe"
-          & $tar -cf smoke.tar --exclude '*.pdb' --exclude '*.d' --exclude '*.rmeta' target/debug/deps target/debug/build target/debug/.fingerprint .ci-mtimes.json -C $HOME .cargo/registry/cache .cargo/registry/index
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & $tar -cf full.tar --exclude '*.pdb' target/debug/deps target/debug/build target/debug/.fingerprint .ci-mtimes.json -C $HOME .cargo/registry/cache .cargo/registry/index
+          Get-ChildItem target/debug/deps -File -Include *.pdb,*.d,*.rmeta,*.exp -Recurse | Remove-Item
       - uses: actions/cache/save@v4
         with:
-          key: win-native-small-1
-          path: smoke.tar
-      - uses: actions/cache/save@v4
-        with:
-          key: win-native-full-1
-          path: full.tar
-      - uses: actions/cache/save@v4
-        with:
-          key: win-native-direct-1
-          path: |
+          key: win-trim-v2
+          path: &paths |
             target/debug/deps
             target/debug/build
             target/debug/.fingerprint
@@ -71,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [small, full, direct]
+        variant: [trim, tar, full]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
@@ -79,42 +63,31 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Start pinned Rust in parallel
+      - name: Install pinned compiler
         run: |
           $version = (Select-String '^rust = .*version = "([0-9.]+)"' mise.toml).Matches.Groups[1].Value
-          $job = Start-Process rustup -ArgumentList "toolchain install $version --profile minimal --no-self-update" -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP/rust.out" -RedirectStandardError "$env:RUNNER_TEMP/rust.err"
-          "RUSTUP_TOOLCHAIN=$version" >> $env:GITHUB_ENV
-          "RUST_PID=$($job.Id)" >> $env:GITHUB_ENV
-      - uses: actions/cache/restore@v4
-        if: matrix.variant == 'direct'
-        with:
-          key: win-native-direct-1
-          fail-on-cache-miss: true
-          path: |
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            .ci-mtimes.json
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-      - uses: actions/cache/restore@v4
-        if: matrix.variant != 'direct'
-        with:
-          key: win-native-${{ matrix.variant }}-1
-          fail-on-cache-miss: true
-          path: ${{ matrix.variant == 'small' && 'smoke.tar' || 'full.tar' }}
-      - name: Unpack via native tar
-        if: matrix.variant != 'direct'
-        run: |
-          $tar = "$env:SystemRoot/System32/tar.exe"
-          & $tar -xf (Get-Item *.tar).FullName
+          rustup toolchain install $version --profile minimal --no-self-update
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          "CARGO_HOME=$PWD/.cargo" >> $env:GITHUB_ENV
-      - name: Verify toolchain and restore timestamps
+          rustup override set $version
+      - uses: actions/cache/restore@v4
+        if: matrix.variant == 'trim'
+        with:
+          key: win-trim-v2
+          fail-on-cache-miss: true
+          path: *paths
+      - uses: actions/cache/restore@v4
+        if: matrix.variant != 'trim'
+        with:
+          key: ${{ matrix.variant == 'tar' && 'win-native-small-1' || 'win-native-full-1' }}
+          fail-on-cache-miss: true
+          path: ${{ matrix.variant == 'tar' && 'smoke.tar' || 'full.tar' }}
+      - name: Native unpack with original registry location
+        if: matrix.variant != 'trim'
         run: |
-          if (Get-Process -Id $env:RUST_PID -ErrorAction SilentlyContinue) { Wait-Process -Id $env:RUST_PID -Timeout 90 }
-          Get-Content "$env:RUNNER_TEMP/rust.err" | Select-Object -Last 3
-          rustc -Vv
-          python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
-      - name: Native CLI, ACP and filesystem tests
+          & "$env:SystemRoot/System32/tar.exe" -xf (Get-Item *.tar).FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Move-Item .cargo/registry $HOME/.cargo/registry
+      - name: Restore fingerprints
+        run: python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
+      - name: Test
         run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
