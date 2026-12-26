@@ -2434,6 +2434,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // spawning background workers so `--version`, `--help`, and invalid flags
     // exit without thread-pool startup overhead.
     let cli = Cli::parse();
+    // Native Windows shells normally provide only USERPROFILE. Give CLI
+    // commands and the runtime the same home, preserving explicit overrides.
+    #[cfg(windows)]
+    if env::var_os("HOME").is_none()
+        && let Some(profile) = env::var_os("USERPROFILE")
+        && Path::new(&profile).is_absolute()
+    {
+        // SAFETY: main is still single-threaded, before Tokio starts.
+        unsafe { env::set_var("HOME", profile) };
+    }
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
