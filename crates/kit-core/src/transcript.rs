@@ -266,6 +266,7 @@ pub(crate) fn fork_boundaries(
         transcript,
         message_id_key,
         is_replayable_part,
+        None,
         |source, prefix_len, _source_end_idx| {
             let kind = match source {
                 ForkBoundarySource::BeforeUserMessage { id, .. } => {
@@ -288,6 +289,77 @@ pub(crate) fn fork_boundaries(
     boundaries
 }
 
+/// Identities that can invalidate a previously scanned prefix. Include even
+/// ambiguous and unannounced anchors: they still count against uniqueness.
+#[derive(Default)]
+pub(crate) struct ForkAppendIndex {
+    users_and_groups: HashSet<String>,
+    agents: HashSet<String>,
+    settled: bool,
+}
+
+impl ForkAppendIndex {
+    /// A new user separates assistant runs. With fresh identities and a settled
+    /// prefix, a plain text exchange cannot change any earlier boundary.
+    pub(crate) fn visit_append(
+        &mut self,
+        suffix: &[impl std::borrow::Borrow<Item>],
+        base: usize,
+        message_id_key: &str,
+        mut visit: impl FnMut(ForkBoundarySource<'_>, usize, usize),
+    ) -> bool {
+        let [user, agent] = suffix else { return false };
+        let (user, agent) = (user.borrow(), agent.borrow());
+        if !self.settled
+            || user.kind != ItemKind::User
+            || agent.kind != ItemKind::Assistant
+            || !matches!(user.parts.as_slice(), [Part::Text(_)])
+            || is_interrupted_assistant(agent)
+            || [user, agent].into_iter().any(|item| {
+                crate::compaction::is_compaction_summary(item)
+                    || crate::protocols::acp::model_switch::is_compact_marker(item)
+            })
+        {
+            return false;
+        }
+        let [Part::Text(text)] = agent.parts.as_slice() else {
+            return false;
+        };
+        let Some(user_id) = user.metadata.get(message_id_key).and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(agent_id) = text.metadata.get(message_id_key).and_then(Value::as_str) else {
+            return false;
+        };
+        if user_id.is_empty()
+            || agent_id.is_empty()
+            || self.users_and_groups.contains(user_id)
+            || self.agents.contains(agent_id)
+        {
+            return false;
+        }
+        self.users_and_groups.insert(user_id.to_owned());
+        self.agents.insert(agent_id.to_owned());
+        visit(
+            ForkBoundarySource::BeforeUserMessage {
+                id: user_id,
+                item: user,
+            },
+            base,
+            base,
+        );
+        visit(
+            ForkBoundarySource::AfterAgentMessage {
+                id: agent_id,
+                items: &[agent],
+            },
+            base + 2,
+            base + 1,
+        );
+        true
+    }
+}
+
 /// Scans every safe, unambiguous fork boundary in `transcript` in timeline order,
 /// invoking `visit(source, prefix_len, source_end_idx)` without computing digests
 /// up front so callers can hash selectively or reuse cached prefix digests.
@@ -295,6 +367,7 @@ pub(crate) fn scan_fork_boundaries(
     transcript: &[impl std::borrow::Borrow<Item>],
     message_id_key: &str,
     is_replayable_part: impl Fn(&Part) -> bool,
+    append_index: Option<&mut ForkAppendIndex>,
     mut visit: impl FnMut(ForkBoundarySource<'_>, usize, usize),
 ) {
     let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
@@ -599,6 +672,31 @@ pub(crate) fn scan_fork_boundaries(
             ItemKind::System | ItemKind::Developer | ItemKind::Context => {
                 pos += 1;
             }
+        }
+    }
+    if let Some(index) = append_index {
+        // Avoid copying the identity maps on every tool step. A plain exchange
+        // following a complex turn will seed the next append via a full scan.
+        index.settled = matches!(transcript, [.., user, agent]
+            if user.borrow().kind == ItemKind::User && agent.borrow().kind == ItemKind::Assistant
+                && matches!(agent.borrow().parts.as_slice(), [Part::Text(_)]))
+            && !active.is_empty()
+            && !prefix_tainted
+            && open_calls.is_empty()
+            && pending_detached_calls.is_empty();
+        index.users_and_groups.clear();
+        index.agents.clear();
+        if index.settled {
+            index.users_and_groups.extend(
+                user_id_counts
+                    .into_keys()
+                    .chain(prompt_group_counts.into_keys())
+                    .chain(absorbed_user_ids)
+                    .map(str::to_owned),
+            );
+            index
+                .agents
+                .extend(agent_id_runs.into_keys().map(str::to_owned));
         }
     }
 }
