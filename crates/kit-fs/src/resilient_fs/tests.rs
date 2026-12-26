@@ -17,6 +17,8 @@ enum Point {
     Remove,
     #[cfg(unix)]
     Canonicalize,
+    #[cfg(unix)]
+    PublishAfterMiss,
     ProbeCollision,
     ProbeSwap,
     #[cfg(unix)]
@@ -174,6 +176,16 @@ impl BackendLease for InjectedLease {
 }
 impl Backend for Injected {
     #[cfg(unix)]
+    fn missing_without_links(&self, path: &Path) -> bool {
+        let missing =
+            self.faults.check(Point::Canonicalize).is_ok() && self.disk.missing_without_links(path);
+        if missing && self.faults.check(Point::PublishAfterMiss).is_err() {
+            let parent = path.parent().unwrap();
+            native::rename(parent.with_extension("next"), parent).unwrap();
+        }
+        missing
+    }
+    #[cfg(unix)]
     fn read_sidecar_snapshot(
         &self,
         source: &Path,
@@ -279,6 +291,54 @@ impl Backend for Injected {
     fn open_beneath(&self, root: &Path, p: &Path) -> io::Result<Box<dyn BackendFile>> {
         self.disk.open_beneath(root, p)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn optional_config_rechecks_the_name_after_a_descriptor_miss() {
+    let fixture = Fixture::new();
+    let root = native::canonicalize(&fixture.root).unwrap();
+    native::create_dir(root.join("current")).unwrap();
+    native::create_dir(root.join("current.next")).unwrap();
+    native::write(root.join("current.next/config"), b"published").unwrap();
+    fixture.faults.arm(Point::PublishAfterMiss, libc::ENOENT);
+    let bytes =
+        crate::config_files::read_optional_in(&fixture.fs, &root.join("current/config")).unwrap();
+    assert_eq!(bytes.unwrap(), b"published");
+}
+
+#[cfg(unix)]
+#[test]
+fn absent_config_keeps_backend_denials() {
+    let fixture = Fixture::new();
+    let path = fixture.path("config.toml");
+    fixture.faults.arm(Point::Canonicalize, libc::EACCES);
+    assert_eq!(
+        crate::config_files::read_optional_in(&fixture.fs, &path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn config_reads_buffered_contents_despite_disk_miss() {
+    let fixture = Fixture::new();
+    let path = native::canonicalize(&fixture.root)
+        .unwrap()
+        .join("config.toml");
+    fixture.faults.arm(Point::Open, libc::ENOSPC);
+    fixture.fs.write(&path, b"pending").unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        crate::config_files::read_optional_in(&fixture.fs, &path)
+            .unwrap()
+            .unwrap(),
+        b"pending"
+    );
+    fixture.settle();
+    assert_eq!(native::read(path).unwrap(), b"pending");
 }
 
 #[cfg(unix)]

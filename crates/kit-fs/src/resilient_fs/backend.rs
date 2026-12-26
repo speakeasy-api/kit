@@ -257,6 +257,12 @@ pub trait Backend: Send + Sync {
     fn supports_direct_canonicalize(&self) -> bool {
         false
     }
+    /// Confirm absence by traversing every ancestor without following links.
+    /// Backends without a descriptor walk must use ordinary resolution.
+    #[doc(hidden)]
+    fn missing_without_links(&self, _path: &Path) -> bool {
+        false
+    }
     fn create_dir(&self, path: &Path, private: bool) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
@@ -500,6 +506,10 @@ impl Backend for DiskBackend {
     }
     fn supports_direct_canonicalize(&self) -> bool {
         true
+    }
+    #[cfg(unix)]
+    fn missing_without_links(&self, path: &Path) -> bool {
+        native::path_identity(path, false).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
     }
     fn create_dir(&self, path: &Path, private: bool) -> io::Result<()> {
         native::create_dir(path, private)
