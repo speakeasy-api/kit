@@ -1,4 +1,4 @@
-name: Windows runtime CI benchmark
+name: Windows filesystem CI benchmark
 on:
   push:
     branches: [bench/windows-ci]
@@ -14,12 +14,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpu: [16, 32]
+        cpu: [16]
         pass: [cold]
     steps: &steps
       - uses: actions/checkout@v4
         with:
-          ref: f25ff97e83562721902393d2b5874e4b93f29ef5
+          ref: c2f6b3f99c91c7550c943ba3dedb8e0bdf276b2a
           persist-credentials: false
       - name: Configure pinned Rust
         run: |
@@ -32,53 +32,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         id: deps
         with:
-          shared-key: windows-runtime-${{ matrix.cpu }}-${{ github.run_id }}
+          shared-key: windows-fs-${{ matrix.cpu }}-${{ github.run_id }}
           save-if: ${{ matrix.pass == 'cold' }}
-      - name: Build native CLI
+      - name: Test native filesystem
         run: |
           $hit = '${{ steps.deps.outputs.cache-hit }}'
           Write-Host "Cache hit: $hit"
           if (('${{ matrix.pass }}' -eq 'warm') -ne ($hit -eq 'true')) { throw 'Unexpected cache state' }
-          cargo build --locked --bin kit
-      - name: Test canonical paths
-        run: cargo test --locked -p kit-fs --test canonical_paths
-      - name: Verify CLI
-        run: ./target/debug/kit.exe --version
-      - name: Probe ACP startup with native and Git Bash home settings
-        timeout-minutes: 2
-        shell: pwsh
-        run: |
-          @'
-          import json, os, pathlib, subprocess
-          exe = 'target/debug/kit.exe'
-          request = dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion=1, clientCapabilities={}))
-          home = pathlib.Path(os.environ['USERPROFILE'])
-          failed = []
-          for mode in ['native', 'explicit-home', 'empty-config']:
-              env = os.environ.copy()
-              if mode == 'native':
-                  env.pop('HOME', None)
-              else:
-                  env['HOME'] = str(home)
-              if mode == 'empty-config':
-                  (home / '.kit').mkdir(exist_ok=True)
-                  (home / '.kit/config.toml').touch(exist_ok=True)
-              print(mode, 'HOME set:', 'HOME' in env, flush=True)
-              p = subprocess.Popen([exe, 'acp', '--protocol-version', '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
-              try:
-                  print(json.dumps(request), file=p.stdin, flush=True)
-                  line = p.stdout.readline()
-                  assert line and json.loads(line)['result']['protocolVersion'] == 1, line[:200]
-                  print('ACP v1 initialized')
-                  p.stdin.close()
-                  assert p.wait(timeout=15) == 0
-              except Exception as e:
-                  failed.append(mode)
-                  print(repr(e))
-              finally:
-                  if p.poll() is None: p.kill()
-          if failed: raise SystemExit('ACP probe failed: ' + ', '.join(failed))
-          '@ | python -
+          cargo test --locked -p kit-fs --test canonical_paths
   warm:
     needs: cold
     timeout-minutes: 15
@@ -86,7 +47,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cpu: [16, 32]
+        cpu: [16]
         pass: [warm]
         run: [1, 2]
     steps: *steps
