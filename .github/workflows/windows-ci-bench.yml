@@ -1,0 +1,52 @@
+name: Windows CI benchmark
+on:
+  push:
+    branches: [bench/windows-ci]
+permissions:
+  contents: read
+env:
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_TERM_COLOR: never
+jobs:
+  cold:
+    timeout-minutes: 20
+    runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [16, 32]
+        pass: [cold]
+    steps: &steps
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure pinned Rust
+        run: |
+          $version = (Select-String '^rust = .*version = "([0-9.]+)"' mise.toml).Matches.Groups[1].Value
+          Write-Host "cores=$env:NUMBER_OF_PROCESSORS rust=$version"
+          rustup toolchain install $version --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set $version
+          rustc -Vv
+      - uses: Swatinem/rust-cache@v2
+        id: deps
+        with:
+          shared-key: windows-check-${{ matrix.cpu }}-${{ github.run_id }}
+          save-if: ${{ matrix.pass == 'cold' }}
+      - name: Check Windows CLI
+        run: |
+          $hit = '${{ steps.deps.outputs.cache-hit }}'
+          Write-Host "Cache hit: $hit"
+          if (('${{ matrix.pass }}' -eq 'warm') -ne ($hit -eq 'true')) { throw 'Unexpected cache state' }
+          cargo check --locked --workspace --bins --lib
+  warm:
+    needs: cold
+    timeout-minutes: 15
+    runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [16, 32]
+        pass: [warm]
+        run: [1, 2]
+    steps: *steps
