@@ -77,7 +77,9 @@ jobs:
       - name: Config roundtrip
         run: |
           ./target/debug/kit.exe config set model example
-          ./target/debug/kit.exe config get model
+          $model = ./target/debug/kit.exe config get model
+          if ($model -ne '"example"') { throw 'model not saved' }
+          ./target/debug/kit.exe config unset model
       - name: Native config integration tests
         if: always()
         run: cargo test --locked --test cli config_

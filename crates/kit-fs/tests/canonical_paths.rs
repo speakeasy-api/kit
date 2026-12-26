@@ -38,3 +38,26 @@ fn canonical_paths_still_reject_hard_linked_files() -> io::Result<()> {
     ));
     Ok(())
 }
+
+#[cfg(windows)]
+#[test]
+fn pinned_sibling_rename_respects_replace_policy() -> io::Result<()> {
+    use kit_fs::Backend;
+
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().canonicalize()?;
+    let staged = root.join("staged");
+    let destination = root.join("設定-📁.toml");
+    std::fs::write(&staged, "first")?;
+    DiskBackend.rename_no_replace(&staged, &destination)?;
+    std::fs::write(&staged, "second")?;
+    assert!(matches!(
+        DiskBackend.rename_no_replace(&staged, &destination),
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists
+    ));
+    assert_eq!(std::fs::read_to_string(&destination)?, "first");
+    DiskBackend.rename(&staged, &destination)?;
+    assert_eq!(std::fs::read_to_string(&destination)?, "second");
+    assert!(!staged.try_exists()?);
+    Ok(())
+}

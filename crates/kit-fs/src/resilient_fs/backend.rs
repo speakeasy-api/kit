@@ -1604,10 +1604,16 @@ mod native {
             .access_mode(DELETE)
             .custom_flags(REPARSE | BACKUP)
             .open(from)?;
-        let leaf: Vec<u16> = name.encode_wide().collect();
-        if leaf.iter().any(|&c| matches!(c, 0 | 47 | 58 | 92)) {
+        // Keep the native call strictly leaf-relative, including on verbatim
+        // paths where forward slashes can occur inside a Rust component.
+        if name
+            .as_encoded_bytes()
+            .iter()
+            .any(|c| matches!(c, 0 | b'/' | b':' | b'\\'))
+        {
             return Err(denied());
         }
+        let leaf: Vec<u16> = name.encode_wide().collect();
         let bytes = size_of_val(leaf.as_slice());
         let len = size_of::<FILE_RENAME_INFORMATION>() + bytes;
         let length = u32::try_from(len).map_err(|_| denied())?;
