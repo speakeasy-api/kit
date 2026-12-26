@@ -4297,7 +4297,12 @@ fn build_skill_registry_with_canonical_defaults(
         .map(|(path, _)| path.clone())
         .collect();
     SkillRegistry::from_paths(roots).with_filter(move |skill: &agentkit_tool_skills::Skill| {
-        let Ok(base) = crate::resilient_fs::canonicalize(&skill.base_dir) else {
+        // The registry reads disk-ready roots through the native filesystem.
+        // Resolve the entire directory, including ancestor symlinks, in one
+        // pass. Keep the overlay-aware fallback for paths missing on disk.
+        let Ok(base) = std::fs::canonicalize(&skill.base_dir)
+            .or_else(|_| crate::resilient_fs::canonicalize(&skill.base_dir))
+        else {
             return false;
         };
         if canonical_defaults
