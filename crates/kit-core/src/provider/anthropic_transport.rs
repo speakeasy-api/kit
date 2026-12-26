@@ -161,7 +161,10 @@ impl Trace {
     ) -> Result<(T, Self), LoopError> {
         let mut scoped = std::pin::pin!(CURRENT.scope(self.into(), future));
         let result = scoped.as_mut().await;
-        let mut trace = scoped.take_value().expect("opening trace").into_inner();
+        let mut trace = scoped
+            .take_value()
+            .ok_or_else(|| LoopError::InvalidState("missing Anthropic request trace".into()))?
+            .into_inner();
         let turn = trace.check(result)?;
         Ok((turn, trace))
     }

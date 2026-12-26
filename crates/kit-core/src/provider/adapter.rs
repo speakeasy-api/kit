@@ -2994,7 +2994,9 @@ impl ModelTurn for KitTurn {
             Self::Anthropic(turn, _) => {
                 turn.trace
                     .finish(Some(agentkit_loop::ProviderFailureReason::Cancelled));
-                turn.turn.as_mut().expect("live turn").on_cancelled();
+                if let Some(inner) = &mut turn.turn {
+                    inner.on_cancelled();
+                }
             }
             Self::Gemini(turn, _) => turn.on_cancelled(),
             Self::OpenRouter(turn) | Self::Speakeasy(turn) => turn.inner.on_cancelled(),
@@ -3008,15 +3010,10 @@ impl ModelTurn for KitTurn {
         match self {
             Self::OpenAiSubscription(turn) => turn.next_event(cancellation).await,
             Self::Anthropic(turn, context_window) => {
-                let mut event = turn
-                    .trace
-                    .run(
-                        turn.turn
-                            .as_mut()
-                            .expect("live turn")
-                            .next_event(cancellation),
-                    )
-                    .await?;
+                let Some(inner) = &mut turn.turn else {
+                    return Ok(None);
+                };
+                let mut event = turn.trace.run(inner.next_event(cancellation)).await?;
                 if let Some(event) = &mut event {
                     turn.trace.observe(event);
                     normalize_anthropic_event(event, *context_window);
@@ -3053,7 +3050,9 @@ impl ModelTurn for KitTurn {
         match self {
             Self::OpenAiSubscription(turn) => turn.drain_ready(out),
             Self::Anthropic(turn, context_window) => {
-                turn.turn.as_mut().expect("live turn").drain_ready(out);
+                if let Some(inner) = &mut turn.turn {
+                    inner.drain_ready(out);
+                }
                 for event in out.range_mut(start..) {
                     turn.trace.observe(event);
                     normalize_anthropic_event(event, *context_window);
