@@ -6,15 +6,20 @@ use agentkit_tools_core::ToolRequest;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde_json::{Map, Value};
 use std::path::Path;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 mod budget;
 pub(super) use budget::{Budget, State};
 
-/// A reader retains only routing IDs, never command text or accumulated output.
+/// Readers retain routing IDs and a shared frame allowance, never output or commands.
 #[derive(Clone)]
 pub(crate) struct Output {
     session: String,
     call: String,
+    remaining: Arc<AtomicUsize>,
 }
 
 impl Output {
@@ -23,7 +28,7 @@ impl Output {
             session: self.session.clone(),
             call: self.call.clone(),
             start: None,
-            patch: Some(std::sync::Arc::new(patch)),
+            patch: Some(Arc::new(patch)),
             ok: false,
         });
     }
@@ -32,6 +37,17 @@ impl Output {
         // The real shell reader uses this same bounded buffer size. Keep the
         // boundary safe for other callers too, including non-UTF-8 output.
         for bytes in bytes.chunks(8192) {
+            // Both pipes feed one terminal. Reserve one extra frame so the
+            // subscriber can signal truncation. Readers joining after start
+            // or losing the call on lag ignore subsequent chunks.
+            // This counter only allocates slots; the bus orders delivery.
+            if self
+                .remaining
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                .is_err()
+            {
+                break;
+            }
             self.publish(Value::Object(Map::from_iter([
                 ("sessionUpdate".into(), Value::from("terminal_output_chunk")),
                 ("terminalId".into(), Value::from(self.call.clone())),
@@ -71,6 +87,7 @@ impl Terminal {
         let output = Output {
             session: request.session_id.to_string(),
             call: request.call_id.to_string(),
+            remaining: Arc::new(AtomicUsize::new(budget::MAX_CHUNKS + 1)),
         };
         let mut patch = Value::Object(Map::from_iter([
             ("sessionUpdate".into(), Value::from("terminal_update")),
