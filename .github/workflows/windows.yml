@@ -8,7 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  seed:
+  cold:
     runs-on: blacksmith-16vcpu-windows-2025
     timeout-minutes: 12
     env:
@@ -35,59 +35,46 @@ jobs:
         run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
       - name: Save source timestamps with the build cache
         run: python scripts/sync-ci-mtimes.py save .ci-mtimes.json --target-dir target
-      - name: Strip expendable outputs from the temporary build cache
+      - name: Pack with native tar and parallel zstd
         run: |
-          Get-ChildItem target/debug/deps -File -Include *.pdb,*.d,*.rmeta,*.exp -Recurse | Remove-Item
+          tar -cf - --exclude '*.pdb' target/debug/deps target/debug/build target/debug/.fingerprint .ci-mtimes.json -C $HOME .cargo/registry/cache .cargo/registry/index | zstd -T8 -3 -o smoke.tar.zst
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          Get-Item smoke.tar.zst | Select-Object Length
       - uses: actions/cache/save@v4
         with:
-          key: win-trim-v2
-          path: &paths |
-            target/debug/deps
-            target/debug/build
-            target/debug/.fingerprint
-            .ci-mtimes.json
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
+          key: packed-tooling-3
+          path: smoke.tar.zst
   warm:
-    needs: seed
+    needs: cold
     runs-on: blacksmith-16vcpu-windows-2025
     timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [trim, tar, full]
     env:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CARGO_INCREMENTAL: '0'
+    strategy:
+      fail-fast: false
+      matrix:
+        pass: [1, 2]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Install pinned compiler
+      - uses: actions/cache/restore@v4
+        with:
+          key: packed-tooling-3
+          path: smoke.tar.zst
+          fail-on-cache-miss: true
+      - name: Prepare compiler and restore native archive concurrently
         run: |
           $version = (Select-String '^rust = .*version = "([0-9.]+)"' mise.toml).Matches.Groups[1].Value
-          rustup toolchain install $version --profile minimal --no-self-update
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup override set $version
-      - uses: actions/cache/restore@v4
-        if: matrix.variant == 'trim'
-        with:
-          key: win-trim-v2
-          fail-on-cache-miss: true
-          path: *paths
-      - uses: actions/cache/restore@v4
-        if: matrix.variant != 'trim'
-        with:
-          key: ${{ matrix.variant == 'tar' && 'win-native-small-1' || 'win-native-full-1' }}
-          fail-on-cache-miss: true
-          path: ${{ matrix.variant == 'tar' && 'smoke.tar' || 'full.tar' }}
-      - name: Native unpack with original registry location
-        if: matrix.variant != 'trim'
-        run: |
-          & "$env:SystemRoot/System32/tar.exe" -xf (Get-Item *.tar).FullName
+          $install = Start-Process rustup -ArgumentList "toolchain install $version --profile minimal --no-self-update" -PassThru -NoNewWindow
+          zstd -dc smoke.tar.zst | tar -xf -
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Move-Item .cargo/registry $HOME/.cargo/registry
-      - name: Restore fingerprints
-        run: python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
+          python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $install.WaitForExit()
+          if ($install.ExitCode) {exit $install.ExitCode}
+          rustup override set $version
       - name: Test
         run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
