@@ -165,11 +165,16 @@ class SweepCargoTargetTests(unittest.TestCase):
                 make_file(package / "bbbbbbbbbbbbbbbb/run/out/data", 512, now),
                 make_file(package / "cccccccccccccccc/artifact/bin/tool", 512, now, True),
             ]
+            sibling = target.parent / "scripts"
+            sibling.mkdir()
+            generated = make_file(target / "doc/generated-aaaaaaaaaaaaaaaa.js", 256, now)
+            aliases = [sibling / ".." / path.relative_to(target.parent) for path in [*outputs, generated]]
             docs = make_file(target / "doc/large.html", 8192, now)
             with mock.patch.object(SWEEP, "fs_used_percent", return_value=20.0):
-                stats = SWEEP.run_post_sweep(target, None, 4096, 70.0, 7.0, 0, outputs, now)
+                stats = SWEEP.run_post_sweep(target, None, 4096, 70.0, 7.0, 0, aliases, now)
             self.assertTrue(stats.within_limits)
             self.assertFalse(docs.exists())
+            self.assertTrue(generated.exists())
             self.assertTrue(binary.samefile(profile / "kit"))
             self.assertTrue(all(path.exists() for path in outputs))
 

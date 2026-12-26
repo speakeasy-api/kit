@@ -345,10 +345,10 @@ def collect_protected_artifacts(
             continue
 
     # Explicit outputs can live in run/out or artifact/<kind>, not just out/.
-    build_roots = {profile.absolute() / "build" for profile in iter_profile_dirs(target_dir)}
+    build_roots = {Path(os.path.abspath(profile)) / "build" for profile in iter_profile_dirs(target_dir)}
     for p in protect_paths:
         _register(p)
-        for parent in p.absolute().parents:
+        for parent in Path(os.path.abspath(p)).parents:
             if parent.parent.parent in build_roots and re.fullmatch(r"[0-9a-f]{16}", parent.name):
                 protected_hashes.add(parent.name)
                 last_used[parent.name] = now
@@ -893,9 +893,13 @@ def run_post_sweep(
                     for entry in _entries(profile):
                         if entry.is_file(follow_symlinks=False):
                             retained.add(Path(entry.path))
+                # Normalize parent segments without following symlinks. Keep keys
+                # in the same spelling as the traversal rooted at target_dir.
+                root = Path(os.path.abspath(target_dir))
                 for path in protect_paths:
-                    if path.absolute().is_relative_to(target_dir.absolute()):
-                        retained.add(target_dir / path.absolute().relative_to(target_dir.absolute()))
+                    normalized = Path(os.path.abspath(path))
+                    if normalized.is_relative_to(root):
+                        retained.add(target_dir / normalized.relative_to(root))
                 wipe_target_contents(target_dir, stats, retained)
                 last_used = {h: t for h, t in last_used.items() if h in protected_hashes}
                 current_bytes = entry_size_bytes(target_dir)
