@@ -316,6 +316,29 @@ fn sessions_rename_sets_replaces_lists_and_clears_a_display_name() {
     assert_eq!(fs::read_to_string(metadata).unwrap(), "{}\n");
 }
 
+#[cfg(windows)]
+#[test]
+fn windows_config_uses_user_profile_unless_home_is_set() {
+    let profile = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    for (directory, value) in [(profile.path(), "native"), (home.path(), "override")] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_kit"));
+        command
+            .env("USERPROFILE", profile.path())
+            .env_remove("HOME");
+        if directory == home.path() {
+            command.env("HOME", directory);
+        }
+        let output = command
+            .args(["config", "set", "model", value])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let config = fs::read_to_string(directory.join(".kit/config.toml")).unwrap();
+        assert!(config.contains(value), "{config}");
+    }
+}
+
 #[test]
 fn config_commands_report_disk_errors_and_preserve_missing_unsets() {
     let home = tempfile::tempdir().unwrap();
