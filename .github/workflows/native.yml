@@ -1,0 +1,79 @@
+name: Windows native probe
+on:
+  push:
+    branches: [bench/windows-acp-fix]
+permissions:
+  contents: read
+jobs:
+  cold:
+    runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
+    timeout-minutes: 55
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps: &build
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Runner
+        run: |
+          Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors
+          Write-Host "cores=$env:NUMBER_OF_PROCESSORS"
+      - name: Install unzip for mise
+        run: choco install unzip -y --no-progress
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        id: deps
+        with:
+          shared-key: windows-native-probe
+          cache-on-failure: true
+      - run: mise run build
+      - name: Verify CLI
+        run: ./target/debug/kit.exe --version
+      - name: Probe ACP startup with native and Git Bash home settings
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          @'
+          import json, os, pathlib, subprocess
+          exe = 'target/debug/kit.exe'
+          request = dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion=1, clientCapabilities={}))
+          home = pathlib.Path(os.environ['USERPROFILE'])
+          failed = []
+          for mode in ['native', 'explicit-home', 'empty-config']:
+              env = os.environ.copy()
+              if mode != 'native':
+                  env['HOME'] = str(home)
+              if mode == 'empty-config':
+                  (home / '.kit').mkdir(exist_ok=True)
+                  (home / '.kit/config.toml').touch(exist_ok=True)
+              print(mode, 'HOME set:', 'HOME' in env, flush=True)
+              p = subprocess.Popen([exe, 'acp', '--protocol-version', '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+              try:
+                  print(json.dumps(request), file=p.stdin, flush=True)
+                  line = p.stdout.readline()
+                  assert line and json.loads(line)['result']['protocolVersion'] == 1, line[:200]
+                  print('ACP v1 initialized')
+                  p.stdin.close()
+                  p.wait(timeout=15)
+              except Exception as e:
+                  failed.append(mode)
+                  print(repr(e))
+              finally:
+                  if p.poll() is None: p.kill()
+          if failed: raise SystemExit('ACP probe failed: ' + ', '.join(failed))
+          '@ | python -
+  warm:
+    needs: cold
+    if: ${{ !cancelled() }}
+    runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [16, 32]
+        pass: [warm]
+    env:
+      KIT_RELEASE_BINARY: '1'
+      CARGO_TERM_COLOR: never
+    steps: *build
