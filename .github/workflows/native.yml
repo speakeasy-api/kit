@@ -73,3 +73,6 @@ jobs:
                   if p.poll() is None: p.kill()
           if failed: raise SystemExit('ACP probe failed: ' + ', '.join(failed))
           '@ | python -
+      - name: Native config integration tests
+        if: always()
+        run: cargo test --locked --test cli config_
