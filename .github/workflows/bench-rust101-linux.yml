@@ -1,0 +1,67 @@
+name: Isolated Linux Rust benchmark
+on:
+  push:
+    branches: [bench/rust101-linux]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: blacksmith-8vcpu-ubuntu-2404
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - rust: 1.99.0
+            flags: ''
+          - rust: 1.101.0
+            flags: ''
+          - rust: 1.101.0
+            flags: '-Cembed-metadata=no'
+    env:
+      RUSTUP_TOOLCHAIN: ${{ matrix.rust }}
+      RUSTFLAGS: ${{ matrix.flags }}
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: useblacksmith/checkout@v1
+      - name: Provision isolated toolchain and fetch locked dependencies
+        shell: bash
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustc -Vv
+          export CARGO_HOME="$RUNNER_TEMP/bench-cargo" CARGO_TARGET_DIR="$RUNNER_TEMP/bench-target"
+          echo "CARGO_HOME=$CARGO_HOME" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" >> "$GITHUB_ENV"
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+      - name: Build and verify across checkout simulations
+        shell: bash
+        run: |
+          state="$RUNNER_TEMP/src-mtimes.json"
+          target="$CARGO_TARGET_DIR"
+          mkdir "$target"
+          for phase in cold warm edit verify; do
+            if [[ $phase != cold ]]; then
+              git ls-files -z | xargs -0 touch -h
+              git ls-files -z | xargs -0 dirname -z | sort -zu | xargs -0 touch -h
+            fi
+            if [[ $phase == edit ]]; then
+              sed -i 's/\.version(env!("CARGO_PKG_VERSION"))/.version(concat!(env!("CARGO_PKG_VERSION"), "-bench"))/' src/main.rs
+              git diff -- src/main.rs
+            fi
+            python3 scripts/sweep-cargo-target.py --pre-check --cargo-home "$CARGO_HOME" "$target"
+            python3 scripts/sync-ci-mtimes.py restore --target-dir "$target" "$state"
+            /usr/bin/time -f "BENCH $phase seconds=%e rss_kb=%M" cargo build --locked --bin kit 2>&1 | tee "$RUNNER_TEMP/$phase.log"
+            echo "BENCH $phase compiled=$(grep -c 'Compiling ' "$RUNNER_TEMP/$phase.log" || true) target_kb=$(du -sk "$target" | cut -f1)"
+            echo "BENCH $phase rlibs=$(find "$target/debug/deps" -name '*.rlib' | wc -l) rmeta=$(find "$target/debug/deps" -name '*.rmeta' | wc -l) fingerprints=$(find "$target/debug/.fingerprint" -mindepth 1 -maxdepth 1 | wc -l) incremental=$(find "$target/debug/incremental" -name 's-*' -type d | wc -l)"
+            python3 scripts/sweep-cargo-target.py --cargo-home "$CARGO_HOME" "$target"
+            python3 scripts/sync-ci-mtimes.py save --target-dir "$target" "$state"
+            version=$("$target/debug/kit" --version)
+            echo "BENCH $phase version=$version"
+            if [[ $phase == cold ]]; then original=$version; fi
+            if [[ $phase == edit || $phase == verify ]]; then
+              [[ $version == "$original-bench" ]]
+            else
+              [[ $version == "$original" ]]
+            fi
+          done
+          git diff --exit-code -- Cargo.lock
