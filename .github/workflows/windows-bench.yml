@@ -1,0 +1,66 @@
+name: Windows release benchmark
+on:
+  push:
+    branches: [bench/windows-release]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 55
+    strategy:
+      max-parallel: 1
+      matrix:
+        pass: [cold, warm]
+    env:
+      KIT_RELEASE_BINARY: '1'
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Runner
+        run: |
+          Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors
+          Write-Host "cores=$env:NUMBER_OF_PROCESSORS"
+      - uses: jdx/mise-action@v4
+      - uses: Swatinem/rust-cache@v2
+        id: deps
+        with:
+          shared-key: windows-bench-${{ github.run_id }}
+          save-if: ${{ matrix.pass == 'cold' }}
+      - name: Check cache
+        run: |
+          $hit = '${{ steps.deps.outputs.cache-hit }}'
+          Write-Host "Cache hit: $hit"
+          if (('${{ matrix.pass }}' -eq 'warm') -ne ($hit -eq 'true')) { throw 'Unexpected cache state' }
+          rustc -Vv
+      - name: Native release build
+        run: mise run build:release -- --target x86_64-pc-windows-msvc
+      - name: Verify CLI and ACP
+        shell: bash
+        run: |
+          set -eo pipefail
+          exe=target/x86_64-pc-windows-msvc/release/kit.exe
+          "$exe" --version
+          python - <<'PY'
+          import json, subprocess
+          p = subprocess.Popen(['target/x86_64-pc-windows-msvc/release/kit.exe', 'acp', '--protocol-version', '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+          request = dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion=1, clientCapabilities={}))
+          print(json.dumps(request), file=p.stdin, flush=True)
+          response = json.loads(p.stdout.readline())
+          assert response['result']['protocolVersion'] == 1, response
+          print('ACP v1 initialized')
+          p.stdin.close()
+          p.wait(timeout=20)
+          PY
+      - name: Package
+        run: |
+          Compress-Archive target/x86_64-pc-windows-msvc/release/kit.exe kit.zip
+          Get-FileHash kit.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-${{ matrix.pass }}
+          path: kit.zip
+          retention-days: 1
+          compression-level: 0
