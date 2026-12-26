@@ -51,10 +51,17 @@ impl<'a> Decision<'a> {
 
 // Gemini and Responses already emit scheduled retries through the loop's
 // ProviderRetry observer. Only add the terminal HTTP rejection here.
-pub(super) fn with_terminal_log(client: Http, session: String, provider: &'static str) -> Http {
+pub(super) fn with_terminal_log(
+    client: Http,
+    session: String,
+    provider: &'static str,
+    purpose: &'static str,
+) -> Http {
     #[derive(Serialize)]
     struct Terminal<'a> {
         provider: &'static str,
+        purpose: &'static str,
+        request_id: String,
         elapsed_ms: u128,
         #[serde(flatten)]
         decision: Decision<'a>,
@@ -63,6 +70,8 @@ pub(super) fn with_terminal_log(client: Http, session: String, provider: &'stati
         if observation.retry_number.is_none() {
             let event = Terminal {
                 provider,
+                purpose,
+                request_id: format!("req-{}", crate::session::new_id()),
                 elapsed_ms: observation.elapsed.as_millis(),
                 decision: Decision::new(&observation, None),
             };
@@ -101,28 +110,55 @@ mod tests {
                     .join("http-rejections.jsonl"),
             )
             .unwrap();
-            let entry: serde_json::Value = serde_json::from_str(&log).unwrap();
-            assert_eq!(entry["event"]["event"], "terminal_rejection");
-            assert_eq!(entry["event"]["provider"], "gemini");
-            assert_eq!(entry["event"]["http_status"], 403);
+            let entries: Vec<serde_json::Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(entries.len(), 2);
+            for (entry, purpose) in entries.iter().zip(["foreground", "compaction"]) {
+                let event = &entry["event"];
+                assert_eq!(event["event"], "terminal_rejection");
+                assert_eq!(event["provider"], "gemini");
+                assert_eq!(event["http_status"], 403);
+                assert_eq!(event["purpose"], purpose);
+                assert!(event["request_id"].as_str().unwrap().starts_with("req-"));
+            }
+            assert_ne!(
+                entries[0]["event"]["request_id"],
+                entries[1]["event"]["request_id"]
+            );
             assert!(!log.contains("private"));
             return;
         }
-        let client = with_terminal_log(Http::new(reqwest::Client::new()), SESSION.into(), "gemini");
-        let response = HttpResponse::new(
-            StatusCode::FORBIDDEN,
-            Default::default(),
-            "https://example.invalid/private".into(),
-            Box::pin(futures_util::stream::empty()),
-        );
-        let rejection = HttpRejection::from_response(&response);
-        let started = Instant::now();
-        client.observe_retry(
-            started,
-            0,
-            Duration::ZERO,
-            RetryCause::HttpRejection(rejection.clone()),
-        );
-        client.observe_rejection(started, rejection);
+        for summary in [false, true] {
+            let mut config = agentkit_loop::SessionConfig::new(SESSION);
+            if summary {
+                config
+                    .metadata
+                    .insert(crate::compaction::SUMMARY_SESSION.into(), true.into());
+            }
+            let client = with_terminal_log(
+                Http::new(reqwest::Client::new()),
+                SESSION.into(),
+                "gemini",
+                super::super::adapter::SessionPurpose::Foreground.diagnostic_name(&config),
+            );
+            let response = HttpResponse::new(
+                StatusCode::FORBIDDEN,
+                Default::default(),
+                "https://example.invalid/private".into(),
+                Box::pin(futures_util::stream::empty()),
+            );
+            let rejection = HttpRejection::from_response(&response);
+            let started = Instant::now();
+            client.observe_retry(
+                started,
+                0,
+                Duration::ZERO,
+                RetryCause::HttpRejection(rejection.clone()),
+            );
+            client.observe_rejection(started, rejection);
+        }
+        crate::fatal::flush_retry_log();
     }
 }

@@ -31,6 +31,7 @@ mod discovery;
 pub mod docs;
 pub mod events;
 mod fatal;
+pub use fatal::flush_retry_log;
 #[doc(hidden)]
 pub mod file_search;
 pub mod gateway;

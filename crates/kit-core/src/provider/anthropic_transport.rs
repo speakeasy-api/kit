@@ -16,15 +16,20 @@ use crate::request_budget::RequestBudget;
 pub(super) fn transport(
     client: impl HttpClient,
     budget: RequestBudget,
+    purpose: &'static str,
 ) -> (agentkit_http::Http, agentkit_http::ResilienceConfig) {
     let mut policy = budget.resilience();
     // Keep one body idle timer across cancelled event polls.
     let idle = policy.stream_idle_timeout.take();
     let http = budget
         .inference_client(Transport { client, idle })
-        .with_retry_observer(|observation| {
+        .with_retry_observer(move |observation| {
             let _ = CURRENT.try_with(|trace| {
-                let notice = trace.borrow_mut().decision(&observation);
+                let notice = {
+                    let mut trace = trace.borrow_mut();
+                    trace.purpose = purpose;
+                    trace.decision(&observation)
+                };
                 if let Some((observer, progress)) = notice {
                     observer.on_retry_event(ProviderRetryEvent::Scheduled(progress));
                 }
@@ -82,10 +87,21 @@ tokio::task_local! {
     static CURRENT: std::cell::RefCell<Trace>;
 }
 
+pub(super) fn terminal_failure(
+    _session: &agentkit_core::SessionId,
+    reason: Reason,
+    last: Option<Reason>,
+) {
+    let _ = CURRENT.try_with(|trace| trace.borrow_mut().stop = Some((reason, last)));
+}
+
 #[derive(Default)]
 pub(super) struct Trace {
     pub(super) observer: Option<std::sync::Arc<dyn agentkit_loop::RetryObserver>>,
+    purpose: &'static str,
     scheduled: Option<RetryProgress>,
+    stop: Option<(Reason, Option<Reason>)>,
+    last_rejection: Option<u16>,
     completed_backoff: Duration,
     session: String,
     turn_id: Option<String>,
@@ -95,6 +111,16 @@ pub(super) struct Trace {
     attempt: u64,
     visible: Option<(u64, Option<u16>)>,
     status: Option<u16>,
+}
+
+// The trace belongs to the logical request, not a single poll. Recovery can
+// abandon begin_turn or the whole turn without returning an adapter error.
+impl Drop for Trace {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            self.finish(Some(Reason::Cancelled));
+        }
+    }
 }
 
 impl Trace {
@@ -115,7 +141,15 @@ impl Trace {
             request_id: format!("req-{}", crate::session::new_id()),
             model: model.map(str::to_owned),
             started: Some(Instant::now()),
-            ..Self::default()
+            observer: None,
+            purpose: "foreground",
+            scheduled: None,
+            stop: None,
+            last_rejection: None,
+            completed_backoff: Duration::ZERO,
+            attempt: 0,
+            visible: None,
+            status: None,
         }
     }
 
@@ -135,16 +169,15 @@ impl Trace {
         })
         .await
         .inspect_err(|error| {
-            let reason = if matches!(error, LoopError::Cancelled) {
-                Reason::Cancelled
-            } else if self.status.is_some_and(|status| status >= 400) {
-                Reason::HttpStatus
+            if let Some(failure) = error.provider_failure() {
+                self.stopped(*failure);
+            } else if matches!(error, LoopError::Cancelled) {
+                self.finish(Some(Reason::Cancelled));
             } else {
-                error
-                    .provider_failure()
-                    .map_or(Reason::Protocol, |failure| failure.reason)
-            };
-            self.finish(Some(reason));
+                self.finish(Some(
+                    self.stop.map_or(Reason::Protocol, |(reason, _)| reason),
+                ));
+            }
         })
     }
 
@@ -157,6 +190,15 @@ impl Trace {
     )> {
         use agentkit_http::RetryCause;
         self.record(self.attempt, Decision::new(observation, self.status));
+        let http_status = match &observation.cause {
+            RetryCause::HttpRejection(rejection) => Some(rejection.status.as_u16()),
+            _ => None,
+        };
+        // A resend can receive successful headers but time out reading its
+        // body. Preserve the last rejection independently of those headers.
+        if http_status.is_some() {
+            self.last_rejection = http_status;
+        }
         let next_delay = observation.delay?;
         let observer = self.observer.clone()?;
         let reason = match &observation.cause {
@@ -172,7 +214,7 @@ impl Trace {
             reason,
             next_delay,
             upstream: agentkit_loop::ProviderClassification {
-                http_status: self.status.filter(|s| *s >= 400),
+                http_status,
                 ..Default::default()
             },
             accounting: self.accounting(),
@@ -189,27 +231,44 @@ impl Trace {
         }
     }
 
+    fn stopped(&mut self, mut failure: agentkit_loop::ProviderFailure) {
+        if self.scheduled.take().is_some()
+            && let Some(observer) = &self.observer
+        {
+            failure.accounting = self.accounting();
+            observer.on_retry_event(ProviderRetryEvent::Stopped(failure));
+        }
+    }
+
     pub(super) fn finish(&mut self, failure: Option<Reason>) {
-        let (Some(previous), Some(observer)) = (self.scheduled.take(), self.observer.as_ref())
-        else {
+        let Some(previous) = self.scheduled else {
             return;
         };
         let accounting = self.accounting();
         let route = previous.route;
-        let event = match failure {
-            None => ProviderRetryEvent::Succeeded { route, accounting },
-            Some(reason) => ProviderRetryEvent::Stopped(agentkit_loop::ProviderFailure {
+        if let Some(reason) = failure {
+            let last_attempt_reason = match self.stop {
+                Some((_, last)) => last,
+                None if previous.accounting.attempts == self.attempt => Some(previous.reason),
+                None if reason == Reason::Cancelled => None,
+                None => Some(reason),
+            };
+            self.stopped(agentkit_loop::ProviderFailure {
                 route,
                 accounting,
                 reason,
-                last_attempt_reason: Some(previous.reason),
+                last_attempt_reason,
                 upstream: agentkit_loop::ProviderClassification {
-                    http_status: self.status.filter(|s| *s >= 400),
+                    http_status: self
+                        .last_rejection
+                        .filter(|_| last_attempt_reason == Some(Reason::HttpStatus)),
                     ..Default::default()
                 },
-            }),
-        };
-        observer.on_retry_event(event);
+            });
+        } else if let Some(observer) = &self.observer {
+            self.scheduled = None;
+            observer.on_retry_event(ProviderRetryEvent::Succeeded { route, accounting });
+        }
     }
 
     fn start_attempt(&mut self) {
@@ -253,6 +312,7 @@ impl Trace {
         #[derive(serde::Serialize)]
         struct Observation<'a, T> {
             provider: &'static str,
+            purpose: &'static str,
             turn_id: Option<&'a str>,
             request_id: &'a str,
             model: Option<&'a str>,
@@ -263,6 +323,7 @@ impl Trace {
         }
         let observation = Observation {
             provider: "anthropic",
+            purpose: self.purpose,
             turn_id: self.turn_id.as_deref(),
             request_id: &self.request_id,
             model: self.model.as_deref(),
@@ -316,6 +377,11 @@ mod tests {
                     Ok(Bytes::from_static(chunk.as_bytes()))
                 })
                 .boxed(),
+                6 => {
+                    status = StatusCode::FOUND;
+                    headers.insert("retry-after", "60".parse().unwrap());
+                    stream::empty().boxed()
+                }
                 index @ (4 | 5) => {
                     status = StatusCode::BAD_REQUEST;
                     headers.insert("request-id", "req_provider".parse().unwrap());
@@ -335,6 +401,69 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn abandonment_and_budget_expiry_clear_the_pending_redirect_notice() {
+        for abandon in [true, false] {
+            let (http, mut policy) = transport(
+                Responses(AtomicUsize::new(6)),
+                RequestBudget::default(),
+                "foreground",
+            );
+            if !abandon {
+                policy.retry_budget = Duration::from_millis(100);
+            }
+            let adapter = AnthropicAdapter::with_client(
+                AnthropicConfig::new("key", "model", 1024).unwrap(),
+                http,
+            )
+            .with_terminal_failure_observer(terminal_failure)
+            .with_resilience(policy);
+            let inner = adapter
+                .start_session(SessionConfig::new("abandoned"))
+                .await
+                .unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut session = crate::provider::KitSession::Anthropic(inner, None, None);
+            session.set_retry_observer(Some(std::sync::Arc::new(move |event| {
+                tx.send(event).unwrap()
+            })));
+            let request = TurnRequest {
+                session_id: agentkit_core::SessionId::new("abandoned"),
+                turn_id: agentkit_core::TurnId::new("turn"),
+                transcript: vec![],
+                available_tools: std::sync::Arc::from([]),
+                cache: None,
+                metadata: Default::default(),
+            };
+            {
+                let mut turn = std::pin::pin!(session.begin_turn(request, None));
+                assert!(futures_util::poll!(turn.as_mut()).is_pending());
+                let ProviderRetryEvent::Scheduled(progress) = rx.try_recv().unwrap() else {
+                    panic!("missing schedule")
+                };
+                assert_eq!(progress.upstream.http_status, Some(302));
+                assert!(rx.try_recv().is_err());
+                if !abandon {
+                    assert!(turn.await.is_err());
+                }
+            }
+            let ProviderRetryEvent::Stopped(failure) = rx.try_recv().unwrap() else {
+                panic!("missing stop")
+            };
+            assert_eq!(
+                failure.reason,
+                if abandon {
+                    Reason::Cancelled
+                } else {
+                    Reason::RetryBudget
+                }
+            );
+            assert_eq!(failure.last_attempt_reason, Some(Reason::HttpStatus));
+            assert_eq!(failure.upstream.http_status, Some(302));
+            assert_eq!(failure.accounting.completed_backoff, Duration::ZERO);
+            assert!(rx.try_recv().is_err());
+        }
+    }
     #[tokio::test(start_paused = true)]
     async fn silent_stream_replays_but_keepalives_and_split_frames_extend_activity() {
         const CHILD: &str = "KIT_TEST_ANTHROPIC_REPLAY_LOG";
@@ -378,6 +507,7 @@ mod tests {
             for event in [scheduled, terminal] {
                 assert_eq!(event["cause"], "http_rejection");
                 assert_eq!(event["http_status"], 400);
+                assert_eq!(event["purpose"], "foreground");
                 assert_eq!(event["provider_request_id"], "req_provider");
                 assert_eq!(event["aws_request_id"], "aws_123");
                 assert_eq!(event["error_type"], "invalid_request_error");
@@ -426,6 +556,7 @@ mod tests {
             let (http, mut policy) = transport(
                 Responses(AtomicUsize::new(first_response)),
                 RequestBudget::default(),
+                "foreground",
             );
             assert_eq!(policy.attempt_timeout, None);
             assert_eq!(policy.stream_idle_timeout, None);
@@ -474,6 +605,11 @@ mod tests {
                     panic!("missing terminal notice")
                 };
                 assert_eq!(failure.accounting.attempts, 2);
+                assert_eq!(failure.reason, Reason::InvalidRequest);
+                assert_eq!(
+                    failure.upstream.code,
+                    agentkit_loop::UpstreamErrorKind::ContextLengthExceeded
+                );
                 assert!(rx.try_recv().is_err());
                 continue;
             }
@@ -498,6 +634,7 @@ mod tests {
                 matches!(events.as_slice(), [ProviderRetryEvent::Scheduled(_), ProviderRetryEvent::Scheduled(_), ProviderRetryEvent::Scheduled(_), ProviderRetryEvent::Succeeded { accounting, .. }] if accounting.attempts == 4)
             );
         }
+        crate::fatal::flush_retry_log();
     }
 
     struct StalledThenHealthy(AtomicUsize);
@@ -533,6 +670,7 @@ mod tests {
         let (http, mut policy) = transport(
             StalledThenHealthy(AtomicUsize::new(1)),
             RequestBudget::default(),
+            "foreground",
         );
         policy.max_backoff = Duration::ZERO;
         let mut session = AnthropicAdapter::with_client(
@@ -568,6 +706,7 @@ mod tests {
         let (http, _) = transport(
             StalledThenHealthy(AtomicUsize::new(0)),
             RequestBudget::try_from(60).unwrap(),
+            "foreground",
         );
         let error = http
             .execute(HttpRequest::new(
@@ -598,6 +737,7 @@ mod tests {
         let (_, policy) = transport(
             Responses(AtomicUsize::new(0)),
             RequestBudget::try_from(7).unwrap(),
+            "foreground",
         );
         assert_eq!(policy.attempt_timeout, None);
         assert_eq!(policy.retry_budget, Duration::from_secs(7));

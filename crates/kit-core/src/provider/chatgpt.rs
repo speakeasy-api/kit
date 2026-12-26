@@ -613,6 +613,7 @@ impl OpenAiSubscriptionAdapter {
             self.responses_client.clone(),
             session.session_id.to_string(),
             "openai-subscription",
+            purpose.diagnostic_name(&session),
         );
         let pending = (purpose == SessionPurpose::Foreground
             && self.reasoning_effort.is_none()

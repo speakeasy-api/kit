@@ -2444,6 +2444,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 kit::tui::set_program_resume_token(token, cli.replayable);
             }
             let result = run_cli(cli).await;
+            kit::flush_retry_log();
             // Finish synchronously: a detached task can be terminated with the process,
             // and timing out spawn_blocking would still make runtime teardown wait.
             kit::resilient_fs::finish_best_effort_recovery(kit::resilient_fs::best_effort_global());

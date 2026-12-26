@@ -1,7 +1,11 @@
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::resilient_fs as fs;
@@ -566,9 +570,71 @@ impl agentkit_loop::LoopObserver for RetryLog {
     }
 }
 
-pub(crate) fn append_retry(session_id: &str, filename: &str, event: &impl Serialize) {
+// One FIFO preserves observation order across providers. A stalled home
+// filesystem drops new entries at capacity rather than delaying retries.
+enum RetryWrite {
+    Line(PathBuf, &'static str, Vec<u8>),
+    Flush(mpsc::Sender<()>),
+}
+
+static RETRY_WRITER: OnceLock<Option<mpsc::SyncSender<RetryWrite>>> = OnceLock::new();
+
+fn start_retry_writer() -> Option<mpsc::SyncSender<RetryWrite>> {
+    let (sender, receiver) = mpsc::sync_channel(256);
+    std::thread::Builder::new()
+        .name("retry-log".into())
+        .spawn(move || {
+            for write in receiver {
+                match write {
+                    RetryWrite::Line(directory, filename, line) => {
+                        append_line(&directory, filename, &line);
+                    }
+                    RetryWrite::Flush(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(sender)
+}
+
+pub(crate) fn append_retry(session_id: &str, filename: &'static str, event: &impl Serialize) {
     if let Some(directory) = diagnostic_directory(session_id) {
-        append_diagnostic(&directory, filename, event, SystemTime::now());
+        enqueue_retry(directory, filename, event);
+    }
+}
+
+fn enqueue_retry(directory: PathBuf, filename: &'static str, event: &impl Serialize) {
+    let Some(line) = diagnostic_line(event, SystemTime::now()) else {
+        return;
+    };
+    if let Some(writer) = RETRY_WRITER.get_or_init(start_retry_writer) {
+        let _ = writer.try_send(RetryWrite::Line(directory, filename, line));
+    }
+}
+
+/// At process shutdown, wait briefly for previously accepted writes to finish.
+/// This is a queue barrier, not a guarantee of successful or durable storage.
+pub fn flush_retry_log() {
+    let Some(Some(writer)) = RETRY_WRITER.get() else {
+        return;
+    };
+    let deadline = Instant::now() + Duration::from_secs(1);
+    let (done, receiver) = mpsc::channel();
+    let mut barrier = RetryWrite::Flush(done);
+    loop {
+        match writer.try_send(barrier) {
+            Ok(()) => {
+                let _ = receiver.recv_timeout(deadline.saturating_duration_since(Instant::now()));
+                return;
+            }
+            Err(mpsc::TrySendError::Full(pending)) if Instant::now() < deadline => {
+                barrier = pending;
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Err(_) => return,
+        }
     }
 }
 
@@ -584,9 +650,12 @@ pub(crate) fn append_diagnostic(
     event: &impl Serialize,
     at: SystemTime,
 ) {
-    if create_private_directory(directory).is_err() {
-        return;
+    if let Some(line) = diagnostic_line(event, at) {
+        append_line(directory, filename, &line);
     }
+}
+
+fn diagnostic_line(event: &impl Serialize, at: SystemTime) -> Option<Vec<u8>> {
     #[derive(Serialize)]
     struct RetryLogEntry<'a, T> {
         at_ms: u128,
@@ -598,10 +667,15 @@ pub(crate) fn append_diagnostic(
             .map_or(0, |elapsed| elapsed.as_millis()),
         event,
     };
-    let Ok(mut line) = serde_json::to_vec(&entry) else {
-        return;
-    };
+    let mut line = serde_json::to_vec(&entry).ok()?;
     line.push(b'\n');
+    Some(line)
+}
+
+fn append_line(directory: &Path, filename: &str, line: &[u8]) {
+    if create_private_directory(directory).is_err() {
+        return;
+    }
     let mut options = std::fs::OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -612,7 +686,7 @@ pub(crate) fn append_diagnostic(
     use std::io::Write;
     let _ = options
         .open(directory.join(filename))
-        .and_then(|mut file| file.write_all(&line));
+        .and_then(|mut file| file.write_all(line));
 }
 
 fn write_default(
@@ -799,6 +873,30 @@ mod tests {
         TransportSource, TransportStage, bounded, classify, event_order, record_loop_error,
         render_loop_error, split_diagnostics, write_in_with_diagnostics,
     };
+
+    #[test]
+    fn retry_log_flush_preserves_observation_order() {
+        let home = tempfile::tempdir().unwrap();
+        let directory = home.path().join("session");
+        for attempt in 1..=3 {
+            super::enqueue_retry(
+                directory.clone(),
+                "retries.jsonl",
+                &json!({"attempt": attempt}),
+            );
+        }
+        super::flush_retry_log();
+        let log = fs::read_to_string(directory.join("retries.jsonl")).unwrap();
+        let attempts = log
+            .lines()
+            .map(|line| {
+                let entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert!(entry["at_ms"].is_u64());
+                entry["event"]["attempt"].as_u64().unwrap()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(attempts, [1, 2, 3]);
+    }
 
     fn write_in(
         base: &Path,

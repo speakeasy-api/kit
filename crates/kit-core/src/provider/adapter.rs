@@ -64,6 +64,22 @@ impl agentkit_http::AuthenticationProvider for InitialAuthentication {
 }
 
 impl SessionPurpose {
+    pub(super) fn diagnostic_name(self, session: &SessionConfig) -> &'static str {
+        match self {
+            Self::Title => "title",
+            Self::Foreground
+                if session
+                    .metadata
+                    .get(crate::compaction::SUMMARY_SESSION)
+                    .and_then(serde_json::Value::as_bool)
+                    == Some(true) =>
+            {
+                "compaction"
+            }
+            Self::Foreground => "foreground",
+        }
+    }
+
     pub(super) fn authentication(
         self,
         auth: agentkit_http::Authentication,
@@ -2401,9 +2417,13 @@ impl KitAdapter {
                 .map_err(LoopError::InvalidState)?;
                 let client =
                     shared_anthropic_inference_client().map_err(LoopError::InvalidState)?;
-                let (http, policy) =
-                    super::anthropic_transport::transport(client, RequestBudget::current());
+                let (http, policy) = super::anthropic_transport::transport(
+                    client,
+                    RequestBudget::current(),
+                    purpose.diagnostic_name(&config),
+                );
                 let inner = AnthropicAdapter::with_client(provider_config, http)
+                    .with_terminal_failure_observer(super::anthropic_transport::terminal_failure)
                     .with_resilience(purpose.resilience(policy));
                 inner
                     .start_session(config)
@@ -2460,6 +2480,7 @@ impl KitAdapter {
                         RequestBudget::current().inference_client(client),
                         config.session_id.to_string(),
                         "gemini",
+                        purpose.diagnostic_name(&config),
                     ),
                 )
                 .with_resilience(purpose.resilience(RequestBudget::current().resilience()));
