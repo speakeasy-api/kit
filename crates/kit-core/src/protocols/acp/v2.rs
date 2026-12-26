@@ -4065,6 +4065,7 @@ impl SessionCursorTracker {
         }
         let mut old_digests = std::mem::take(&mut self.cached_digests);
         if !can_reuse {
+            self.append_index = Default::default();
             old_digests.clear();
         }
         let mut old_idx = 0usize;
@@ -12249,11 +12250,20 @@ for line in sys.stdin:
             ("u1", "a1"),
             ("u2", "a2"),
             ("u3", "a3"),
+            ("resource1", "ra1"),
+            ("resource2", "ra2"),
             ("u2", "a4"),
             ("u5", "a3"),
             ("group", "a6"),
             ("u7", "a7"),
         ] {
+            if user.starts_with("resource") {
+                let mut attachment = Item::text(ItemKind::Context, "resource contents");
+                attachment
+                    .metadata
+                    .insert(identity::PROMPT_GROUP_KEY.into(), json!(user));
+                history.push(attachment);
+            }
             history.push(cursor_user("question", user));
             history.push(cursor_agent("answer", agent));
             tracker.sync(&session_id, &history, |_| {});
