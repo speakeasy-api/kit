@@ -1629,6 +1629,32 @@ fn plugin_skills_join_the_catalog_without_broadening_discovery() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn discovery_rejects_skills_below_a_retargeted_root() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let initial = temp.path().join("initial");
+    let outside = temp.path().join("outside");
+    let root = temp.path().join("skills");
+    write_skill(&initial.join("demo"), "demo", "Original skill.", "safe");
+    write_skill(&outside.join("demo"), "demo", "Outside skill.", "outside");
+    symlink(&initial, &root).unwrap();
+    let roots = [root.clone()];
+    let canonical = [std::fs::canonicalize(&root).unwrap()];
+    let registry = || {
+        super::build_skill_registry_with_canonical_defaults(&roots, &canonical, &[], &[], &[true])
+    };
+    assert!(registry().discover_skills().await.has_skills());
+
+    // The skill directory itself is ordinary in both trees. Only its ancestor changed.
+    let pending = registry();
+    std::fs::remove_file(&root).unwrap();
+    symlink(outside, root).unwrap();
+    assert!(!pending.discover_skills().await.has_skills());
+}
+
+#[cfg(unix)]
 #[test]
 fn plugin_skill_symlink_retargeting_fails_closed() {
     use std::os::unix::fs::symlink;

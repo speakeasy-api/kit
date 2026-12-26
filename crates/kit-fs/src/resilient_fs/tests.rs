@@ -15,6 +15,8 @@ enum Point {
     DirectorySync,
     Chmod,
     Remove,
+    #[cfg(unix)]
+    Canonicalize,
     ProbeCollision,
     ProbeSwap,
     #[cfg(unix)]
@@ -231,6 +233,8 @@ impl Backend for Injected {
         self.disk.read_link(p)
     }
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        #[cfg(unix)]
+        self.faults.check(Point::Canonicalize)?;
         self.disk.canonicalize(p)
     }
     fn create_dir(&self, p: &Path, private: bool) -> io::Result<()> {
@@ -276,6 +280,29 @@ impl Backend for Injected {
         self.disk.open_beneath(root, p)
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn disk_ready_resolution_respects_backend_denials_for_existing_paths() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("skill");
+    native::create_dir(&path).unwrap();
+    fixture.faults.arm(Point::Canonicalize, libc::EACCES);
+    assert_eq!(
+        fixture
+            .fs
+            .canonicalize_disk_ready(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    fixture.faults.clear();
+    assert_eq!(
+        fixture.fs.canonicalize_disk_ready(&path).unwrap(),
+        native::canonicalize(&path).unwrap()
+    );
+}
+
 struct Fixture {
     root: PathBuf,
     fs: Fs,
