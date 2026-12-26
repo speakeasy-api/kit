@@ -8,44 +8,7 @@ permissions:
   contents: read
 
 jobs:
-  cold:
-    runs-on: blacksmith-16vcpu-windows-2025
-    timeout-minutes: 12
-    env:
-      CARGO_PROFILE_DEV_DEBUG: '0'
-      CARGO_INCREMENTAL: '0'
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Select the Rust version pinned in mise.toml
-        run: |
-          $version = (Select-String '^rust = .*version = "([0-9.]+)"' mise.toml).Matches.Groups[1].Value
-          rustup toolchain install $version --profile minimal --no-self-update
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          rustup override set $version
-      - uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: windows-smoke-trial-1
-          cache-workspace-crates: true
-          cache-directories: .ci-mtimes.json
-      - name: Restore unchanged source timestamps
-        run: python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
-      - name: Run native CLI and filesystem integration tests
-        run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
-      - name: Save source timestamps with the build cache
-        run: python scripts/sync-ci-mtimes.py save .ci-mtimes.json --target-dir target
-      - name: Pack with native tar and parallel zstd
-        run: |
-          tar -cf - --exclude '*.pdb' target/debug/deps target/debug/build target/debug/.fingerprint .ci-mtimes.json -C $HOME .cargo/registry/cache .cargo/registry/index | zstd -T8 -3 -o smoke.tar.zst
-          if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          Get-Item smoke.tar.zst | Select-Object Length
-      - uses: actions/cache/save@v4
-        with:
-          key: packed-tooling-3
-          path: smoke.tar.zst
   warm:
-    needs: cold
     runs-on: blacksmith-16vcpu-windows-2025
     timeout-minutes: 10
     env:
@@ -68,7 +31,9 @@ jobs:
         run: |
           $version = (Select-String '^rust = .*version = "([0-9.]+)"' mise.toml).Matches.Groups[1].Value
           $install = Start-Process rustup -ArgumentList "toolchain install $version --profile minimal --no-self-update" -PassThru -NoNewWindow
-          zstd -dc smoke.tar.zst | tar -xf -
+          zstd -d smoke.tar.zst -o "$env:RUNNER_TEMP/kit-smoke.tar"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          tar -xf "$env:RUNNER_TEMP/kit-smoke.tar"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Move-Item .cargo/registry $HOME/.cargo/registry
           python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
