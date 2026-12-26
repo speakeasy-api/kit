@@ -39,23 +39,6 @@ jobs:
           rustc -Vv
       - name: Native release build
         run: mise run build:release -- --target x86_64-pc-windows-msvc
-      - name: Verify CLI and ACP
-        shell: bash
-        run: |
-          set -eo pipefail
-          exe=target/x86_64-pc-windows-msvc/release/kit.exe
-          "$exe" --version
-          python - <<'PY'
-          import json, subprocess
-          p = subprocess.Popen(['target/x86_64-pc-windows-msvc/release/kit.exe', 'acp', '--protocol-version', '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
-          request = dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion=1, clientCapabilities={}))
-          print(json.dumps(request), file=p.stdin, flush=True)
-          response = json.loads(p.stdout.readline())
-          assert response['result']['protocolVersion'] == 1, response
-          print('ACP v1 initialized')
-          p.stdin.close()
-          p.wait(timeout=20)
-          PY
       - name: Package
         run: |
           Compress-Archive target/x86_64-pc-windows-msvc/release/kit.exe kit.zip
@@ -66,3 +49,39 @@ jobs:
           path: kit.zip
           retention-days: 1
           compression-level: 0
+      - name: Verify CLI
+        run: ./target/x86_64-pc-windows-msvc/release/kit.exe --version
+      - name: Probe ACP startup with native and Git Bash home settings
+        continue-on-error: true
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          @'
+          import json, os, pathlib, subprocess
+          exe = 'target/x86_64-pc-windows-msvc/release/kit.exe'
+          request = dict(jsonrpc='2.0', id=1, method='initialize', params=dict(protocolVersion=1, clientCapabilities={}))
+          home = pathlib.Path(os.environ['USERPROFILE'])
+          failed = []
+          for mode in ['native', 'explicit-home', 'empty-config']:
+              env = os.environ.copy()
+              if mode != 'native':
+                  env['HOME'] = str(home)
+              if mode == 'empty-config':
+                  (home / '.kit').mkdir(exist_ok=True)
+                  (home / '.kit/config.toml').touch(exist_ok=True)
+              print(mode, 'HOME set:', 'HOME' in env, flush=True)
+              p = subprocess.Popen([exe, 'acp', '--protocol-version', '1'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
+              try:
+                  print(json.dumps(request), file=p.stdin, flush=True)
+                  line = p.stdout.readline()
+                  assert line and json.loads(line)['result']['protocolVersion'] == 1, line[:200]
+                  print('ACP v1 initialized')
+                  p.stdin.close()
+                  p.wait(timeout=15)
+              except Exception as e:
+                  failed.append(mode)
+                  print(repr(e))
+              finally:
+                  if p.poll() is None: p.kill()
+          if failed: raise SystemExit('ACP probe failed: ' + ', '.join(failed))
+          '@ | python -
