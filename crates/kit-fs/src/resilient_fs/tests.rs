@@ -17,6 +17,8 @@ enum Point {
     Remove,
     #[cfg(unix)]
     Canonicalize,
+    #[cfg(unix)]
+    PublishAfterMiss,
     ProbeCollision,
     ProbeSwap,
     #[cfg(unix)]
@@ -175,7 +177,13 @@ impl BackendLease for InjectedLease {
 impl Backend for Injected {
     #[cfg(unix)]
     fn missing_without_links(&self, path: &Path) -> bool {
-        self.faults.check(Point::Canonicalize).is_ok() && self.disk.missing_without_links(path)
+        let missing =
+            self.faults.check(Point::Canonicalize).is_ok() && self.disk.missing_without_links(path);
+        if missing && self.faults.check(Point::PublishAfterMiss).is_err() {
+            let parent = path.parent().unwrap();
+            native::rename(parent.with_extension("next"), parent).unwrap();
+        }
+        missing
     }
     #[cfg(unix)]
     fn read_sidecar_snapshot(
@@ -283,6 +291,20 @@ impl Backend for Injected {
     fn open_beneath(&self, root: &Path, p: &Path) -> io::Result<Box<dyn BackendFile>> {
         self.disk.open_beneath(root, p)
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn optional_config_rechecks_the_name_after_a_descriptor_miss() {
+    let fixture = Fixture::new();
+    let root = native::canonicalize(&fixture.root).unwrap();
+    native::create_dir(root.join("current")).unwrap();
+    native::create_dir(root.join("current.next")).unwrap();
+    native::write(root.join("current.next/config"), b"published").unwrap();
+    fixture.faults.arm(Point::PublishAfterMiss, libc::ENOENT);
+    let bytes =
+        crate::config_files::read_optional_in(&fixture.fs, &root.join("current/config")).unwrap();
+    assert_eq!(bytes.unwrap(), b"published");
 }
 
 #[cfg(unix)]

@@ -2904,8 +2904,15 @@ impl Fs {
                 return Ok(false);
             }
         }
+        // A replacement can leave the descriptor pointing into an old tree.
+        // Require the current pathname to agree before reporting absence.
         Ok(self.service.backend.missing_without_links(path)
-            && self.secure_path_disk(path, false).is_ok())
+            && self.secure_path_disk(path, true).is_ok()
+            && self
+                .service
+                .backend
+                .metadata(path, false)
+                .is_err_and(|error| error.kind() == io::ErrorKind::NotFound))
     }
 
     pub fn symlink_metadata<P: AsRef<Path>>(&self, path: P) -> io::Result<Metadata> {
