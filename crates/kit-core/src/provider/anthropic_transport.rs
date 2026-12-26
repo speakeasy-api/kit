@@ -153,6 +153,27 @@ impl Trace {
         }
     }
 
+    // Tokio drops the opening future inside its task-local scope. AgentKit
+    // may report a terminal rejection from that drop during backoff.
+    pub(super) async fn begin<T>(
+        self,
+        future: impl Future<Output = Result<T, LoopError>>,
+    ) -> Result<(T, Self), LoopError> {
+        let mut scoped = std::pin::pin!(CURRENT.scope(self.into(), future));
+        let result = scoped.as_mut().await;
+        let mut trace = scoped.take_value().expect("opening trace").into_inner();
+        let turn = trace.check(result)?;
+        Ok((turn, trace))
+    }
+
+    pub(super) fn scope<T>(&mut self, f: impl FnOnce() -> T) -> T {
+        CURRENT.sync_scope(std::mem::take(self).into(), || {
+            let result = f();
+            *self = CURRENT.with(std::cell::RefCell::take);
+            result
+        })
+    }
+
     pub(super) async fn run<T>(
         &mut self,
         future: impl Future<Output = Result<T, LoopError>>,
@@ -160,15 +181,12 @@ impl Trace {
         let mut future = std::pin::pin!(future);
         // A cancelled next_event poll can leave a live replay in the adapter.
         // Restore its counters before each Pending, not just on completion.
-        poll_fn(|cx| {
-            CURRENT.sync_scope(std::mem::take(self).into(), || {
-                let result = future.as_mut().poll(cx);
-                *self = CURRENT.with(std::cell::RefCell::take);
-                result
-            })
-        })
-        .await
-        .inspect_err(|error| {
+        let result = poll_fn(|cx| self.scope(|| future.as_mut().poll(cx))).await;
+        self.check(result)
+    }
+
+    fn check<T>(&mut self, result: Result<T, LoopError>) -> Result<T, LoopError> {
+        result.inspect_err(|error| {
             if let Some(failure) = error.provider_failure() {
                 self.stopped(*failure);
             } else if matches!(error, LoopError::Cancelled) {
@@ -401,8 +419,60 @@ mod tests {
         }
     }
 
+    fn child_log(test: &str, session: &str) -> Option<String> {
+        const CHILD: &str = "KIT_TEST_ANTHROPIC_REPLAY_LOG";
+
+        if std::env::var_os(CHILD).is_none() {
+            let home = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    &format!("provider::anthropic_transport::tests::{test}"),
+                ])
+                .env(CHILD, "1")
+                .env("HOME", home.path())
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let log = std::fs::read_to_string(
+                home.path()
+                    .join(".kit/errors")
+                    .join(session)
+                    .join("anthropic-retries.jsonl"),
+            )
+            .unwrap();
+            return Some(log);
+        }
+        None
+    }
+
     #[tokio::test]
     async fn abandonment_and_budget_expiry_clear_the_pending_redirect_notice() {
+        if let Some(log) = child_log(
+            "abandonment_and_budget_expiry_clear_the_pending_redirect_notice",
+            "abandoned",
+        ) {
+            let entries: Vec<serde_json::Value> = log
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(entries.len(), 4);
+            for pair in entries.chunks_exact(2) {
+                let scheduled = &pair[0]["event"];
+                let terminal = &pair[1]["event"];
+                assert_eq!(scheduled["event"], "retry_scheduled");
+                assert_eq!(terminal["event"], "terminal_rejection");
+                assert_eq!(terminal["http_status"], 302);
+                assert_eq!(terminal["attempt"], 1);
+                assert_eq!(scheduled["request_id"], terminal["request_id"]);
+            }
+            return;
+        }
         for abandon in [true, false] {
             let (http, mut policy) = transport(
                 Responses(AtomicUsize::new(6)),
@@ -463,38 +533,16 @@ mod tests {
             assert_eq!(failure.accounting.completed_backoff, Duration::ZERO);
             assert!(rx.try_recv().is_err());
         }
+        crate::fatal::flush_retry_log();
     }
+
     #[tokio::test(start_paused = true)]
     async fn silent_stream_replays_but_keepalives_and_split_frames_extend_activity() {
-        const CHILD: &str = "KIT_TEST_ANTHROPIC_REPLAY_LOG";
         const SESSION: &str = "anthropic-activity";
-        if std::env::var_os(CHILD).is_none() {
-            let home = tempfile::tempdir().unwrap();
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    concat!(
-                        "provider::anthropic_transport::tests::",
-                        "silent_stream_replays_but_keepalives_and_split_frames_extend_activity"
-                    ),
-                ])
-                .env(CHILD, "1")
-                .env("HOME", home.path())
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            let log = std::fs::read_to_string(
-                home.path()
-                    .join(".kit/errors")
-                    .join(SESSION)
-                    .join("anthropic-retries.jsonl"),
-            )
-            .unwrap();
+        if let Some(log) = child_log(
+            "silent_stream_replays_but_keepalives_and_split_frames_extend_activity",
+            SESSION,
+        ) {
             assert!(!log.contains("private"));
             let entries: Vec<serde_json::Value> = log
                 .lines()
