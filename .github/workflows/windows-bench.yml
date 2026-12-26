@@ -1,24 +1,25 @@
-name: Windows release benchmark
+name: Windows fixed release validation
 on:
   push:
     branches: [bench/windows-release]
 permissions:
   contents: read
 jobs:
-  cold:
+  validate:
     runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
     timeout-minutes: 55
     strategy:
       fail-fast: false
       matrix:
-        cpu: [16, 32]
-        pass: [cold]
+        cpu: [16]
+        pass: [fixed]
     env:
       KIT_RELEASE_BINARY: '1'
       CARGO_TERM_COLOR: never
     steps: &build
       - uses: actions/checkout@v4
         with:
+          ref: c2f6b3f99c91c7550c943ba3dedb8e0bdf276b2a
           persist-credentials: false
       - name: Runner
         run: |
@@ -30,13 +31,12 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         id: deps
         with:
-          shared-key: windows-bench-${{ matrix.cpu }}-${{ github.run_id }}
+          shared-key: windows-bench-16-51962222350
           save-if: ${{ matrix.pass == 'cold' }}
       - name: Check cache
         run: |
           $hit = '${{ steps.deps.outputs.cache-hit }}'
           Write-Host "Cache hit: $hit"
-          if (('${{ matrix.pass }}' -eq 'warm') -ne ($hit -eq 'true')) { throw 'Unexpected cache state' }
           rustc -Vv
       - name: Native release build
         run: mise run build:release -- --target x86_64-pc-windows-msvc
@@ -53,7 +53,6 @@ jobs:
       - name: Verify CLI
         run: ./target/x86_64-pc-windows-msvc/release/kit.exe --version
       - name: Probe ACP startup with native and Git Bash home settings
-        continue-on-error: true
         timeout-minutes: 2
         shell: pwsh
         run: |
@@ -65,7 +64,9 @@ jobs:
           failed = []
           for mode in ['native', 'explicit-home', 'empty-config']:
               env = os.environ.copy()
-              if mode != 'native':
+              if mode == 'native':
+                  env.pop('HOME', None)
+              else:
                   env['HOME'] = str(home)
               if mode == 'empty-config':
                   (home / '.kit').mkdir(exist_ok=True)
@@ -78,7 +79,7 @@ jobs:
                   assert line and json.loads(line)['result']['protocolVersion'] == 1, line[:200]
                   print('ACP v1 initialized')
                   p.stdin.close()
-                  p.wait(timeout=15)
+                  assert p.wait(timeout=15) == 0
               except Exception as e:
                   failed.append(mode)
                   print(repr(e))
@@ -86,17 +87,10 @@ jobs:
                   if p.poll() is None: p.kill()
           if failed: raise SystemExit('ACP probe failed: ' + ', '.join(failed))
           '@ | python -
-  warm:
-    needs: cold
-    if: ${{ !cancelled() }}
-    runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
-    timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        cpu: [16, 32]
-        pass: [warm]
-    env:
-      KIT_RELEASE_BINARY: '1'
-      CARGO_TERM_COLOR: never
-    steps: *build
+      - name: Round trip config
+        run: |
+          $exe = './target/x86_64-pc-windows-msvc/release/kit.exe'
+          & $exe config set model example
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if ((& $exe config get model) -ne '"example"') { throw 'configuration not saved' }
+          & $exe config unset model
