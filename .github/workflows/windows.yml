@@ -1,37 +1,120 @@
-name: Windows runner capabilities
+name: Windows smoke tests
+
 on:
   push:
     branches: [bench/windows-post-ci]
+
 permissions:
   contents: read
+
 jobs:
-  probe:
+  seed:
     runs-on: blacksmith-16vcpu-windows-2025
-    timeout-minutes: 6
+    timeout-minutes: 12
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Select the Rust version pinned in mise.toml
+        run: |
+          $version = (Select-String '^rust = .*version = "([0-9.]+)"' mise.toml).Matches.Groups[1].Value
+          rustup toolchain install $version --profile minimal --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set $version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-smoke-trial-1
+          cache-workspace-crates: true
+          cache-directories: .ci-mtimes.json
+      - name: Restore unchanged source timestamps
+        run: python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
+      - name: Run native CLI and filesystem integration tests
+        run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
+      - name: Save source timestamps with the build cache
+        run: python scripts/sync-ci-mtimes.py save .ci-mtimes.json --target-dir target
+      - name: Prepare focused cache and inspect build sizes
+        run: |
+          foreach ($dir in @('target/debug/deps','target/debug/build', 'target/debug/.fingerprint', "$HOME/.cargo/registry/cache", "$HOME/.cargo/registry/index", "$HOME/.cargo/registry/src")) {
+            $f = Get-ChildItem $dir -File -Recurse
+            "$dir files=$($f.Count) MB=$([int](($f | Measure-Object Length -Sum).Sum/1MB))"
+          }
+          Get-ChildItem target/debug/deps -File | Group-Object Extension | ForEach-Object {"$($_.Name) files=$($_.Count) MB=$([int](($_.Group | Measure-Object Length -Sum).Sum/1MB))"}
+          $tar = "$env:SystemRoot/System32/tar.exe"
+          & $tar -cf smoke.tar --exclude '*.pdb' --exclude '*.d' --exclude '*.rmeta' target/debug/deps target/debug/build target/debug/.fingerprint .ci-mtimes.json -C $HOME .cargo/registry/cache .cargo/registry/index
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $tar -cf full.tar --exclude '*.pdb' target/debug/deps target/debug/build target/debug/.fingerprint .ci-mtimes.json -C $HOME .cargo/registry/cache .cargo/registry/index
+      - uses: actions/cache/save@v4
+        with:
+          key: win-native-small-1
+          path: smoke.tar
+      - uses: actions/cache/save@v4
+        with:
+          key: win-native-full-1
+          path: full.tar
+      - uses: actions/cache/save@v4
+        with:
+          key: win-native-direct-1
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            .ci-mtimes.json
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+  warm:
+    needs: seed
+    runs-on: blacksmith-16vcpu-windows-2025
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        checkout: [github, blacksmith]
-        sample: [1, 2]
+        variant: [small, full, direct]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
     steps:
-      - uses: useblacksmith/checkout@v1
-        if: matrix.checkout == 'blacksmith'
-        with:
-          persist-credentials: false
       - uses: actions/checkout@v4
-        if: matrix.checkout == 'github'
         with:
           persist-credentials: false
-      - name: Preinstalled toolchains
-        if: always()
+      - name: Start pinned Rust in parallel
         run: |
-          rustup toolchain list -v
-          rustc -Vv
-          Get-Command tar,zstd,python | Select-Object Name,Source
-      - uses: useblacksmith/stickydisk@v1
-        if: always() && matrix.sample == 1 && matrix.checkout == 'blacksmith'
-        timeout-minutes: 2
+          $version = (Select-String '^rust = .*version = "([0-9.]+)"' mise.toml).Matches.Groups[1].Value
+          $job = Start-Process rustup -ArgumentList "toolchain install $version --profile minimal --no-self-update" -PassThru -RedirectStandardOutput "$env:RUNNER_TEMP/rust.out" -RedirectStandardError "$env:RUNNER_TEMP/rust.err"
+          "RUSTUP_TOOLCHAIN=$version" >> $env:GITHUB_ENV
+          "RUST_PID=$($job.Id)" >> $env:GITHUB_ENV
+      - uses: actions/cache/restore@v4
+        if: matrix.variant == 'direct'
         with:
-          path: ${{ runner.temp }}/kit-ci-probe
-          key: kit-windows-bench-capability-v1
-          commit: 'false'
+          key: win-native-direct-1
+          fail-on-cache-miss: true
+          path: |
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+            .ci-mtimes.json
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+      - uses: actions/cache/restore@v4
+        if: matrix.variant != 'direct'
+        with:
+          key: win-native-${{ matrix.variant }}-1
+          fail-on-cache-miss: true
+          path: ${{ matrix.variant == 'small' && 'smoke.tar' || 'full.tar' }}
+      - name: Unpack via native tar
+        if: matrix.variant != 'direct'
+        run: |
+          $tar = "$env:SystemRoot/System32/tar.exe"
+          & $tar -xf (Get-Item *.tar).FullName
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "CARGO_HOME=$PWD/.cargo" >> $env:GITHUB_ENV
+      - name: Verify toolchain and restore timestamps
+        run: |
+          if (Get-Process -Id $env:RUST_PID -ErrorAction SilentlyContinue) { Wait-Process -Id $env:RUST_PID -Timeout 90 }
+          Get-Content "$env:RUNNER_TEMP/rust.err" | Select-Object -Last 3
+          rustc -Vv
+          python scripts/sync-ci-mtimes.py restore .ci-mtimes.json --target-dir target
+      - name: Native CLI, ACP and filesystem tests
+        run: cargo test --locked -p kit -p kit-fs --test cli --test canonical_paths
