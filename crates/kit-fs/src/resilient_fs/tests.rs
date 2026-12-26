@@ -4115,6 +4115,35 @@ fn guarded_append_revalidates_permissions_links_and_replacement() {
 
 #[cfg(unix)]
 #[test]
+fn journal_comparison_requires_exact_contents_through_eof() {
+    let expected = vec![42; 32 * 1024 + 7];
+    let (first, rest) = expected.split_at(3);
+    assert!(matches_private_prefix(&mut first.chain(rest), &expected).unwrap());
+    assert!(!matches_private_prefix(&mut &expected[..3], &expected).unwrap());
+    assert!(!matches_private_prefix(&mut expected.as_slice(), first).unwrap());
+    assert!(matches_private_prefix(&mut io::empty(), b"").unwrap());
+
+    struct InterruptedOnce(bool);
+    impl Read for InterruptedOnce {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            if std::mem::take(&mut self.0) {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                Err(io::ErrorKind::PermissionDenied.into())
+            }
+        }
+    }
+    let mut failed = expected.as_slice().chain(InterruptedOnce(true));
+    assert_eq!(
+        matches_private_prefix(&mut failed, &expected)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn try_append_private_guarded_enforces_invariants_and_lease_fencing() {
     use std::os::unix::fs::PermissionsExt;
 
@@ -4150,6 +4179,28 @@ fn try_append_private_guarded_enforces_invariants_and_lease_fencing() {
         expected.extend_from_slice(batch);
     }
     assert_eq!(native::read(&journal).unwrap(), expected);
+
+    // A mismatch beyond the first buffer must leave both the file and the
+    // stamp usable for a retry with the original contents.
+    let batch = vec![7; 32 * 1024];
+    stamp = fs
+        .try_append_private_guarded(&journal, &stamp, &expected, &batch)
+        .unwrap()
+        .unwrap();
+    expected.extend_from_slice(&batch);
+    let mut wrong = expected.clone();
+    *wrong.last_mut().unwrap() ^= 1;
+    assert!(
+        fs.try_append_private_guarded(&journal, &stamp, &wrong, b"bad")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(native::read(&journal).unwrap(), expected);
+    stamp = fs
+        .try_append_private_guarded(&journal, &stamp, &expected, b"ok")
+        .unwrap()
+        .unwrap();
+    expected.extend_from_slice(b"ok");
 
     // Non-private permissions must reject append without mutating the file.
     native::set_permissions(&journal, Permissions::from_mode(0o644)).unwrap();

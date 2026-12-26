@@ -18,6 +18,26 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// The caller already retains the journal prefix. Compare through EOF without
+// allocating a second copy or trusting the length observed before the read.
+#[cfg(unix)]
+fn matches_private_prefix(reader: &mut dyn Read, mut expected: &[u8]) -> io::Result<bool> {
+    let mut chunk = Zeroizing::new([0; 8192]);
+    loop {
+        match reader.read(&mut *chunk) {
+            Ok(0) => return Ok(expected.is_empty()),
+            Ok(n) => {
+                let Some(rest) = expected.strip_prefix(&chunk[..n]) else {
+                    return Ok(false);
+                };
+                expected = rest;
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 fn validate_write_target(regular: bool, linked: bool, readonly: bool) -> io::Result<()> {
     if !regular {
         return Err(error(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -1845,7 +1865,8 @@ impl Fs {
         // Verify the exact bytes covered by the caller's running checksum so a
         // same-length rewrite within filesystem ctime granularity forces full
         // snapshot replacement.
-        if Self::read_native_to_end(&mut *file)? != expected {
+        file.seek(SeekFrom::Start(0))?;
+        if !matches_private_prefix(&mut *file, expected)? {
             return Ok(None);
         }
         // Recheck live lease authority, named pathname identity, and descriptor
