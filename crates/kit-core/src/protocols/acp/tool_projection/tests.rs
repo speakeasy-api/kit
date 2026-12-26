@@ -557,6 +557,34 @@ async fn terminal_bursts_never_enter_the_v1_queue_with_mixed_clients() {
 }
 
 #[tokio::test]
+async fn large_terminal_burst_preserves_exit_without_lagging_the_bus() {
+    let (send, mut receive) = tokio::sync::mpsc::unbounded_channel();
+    let subscription = Subscription::start_v2("burst".into(), move |u| send.send(u).is_ok());
+    let mut request = request("burst", "shell", json!({}));
+    request.call_id = ToolCallId::new("parent:compose:burst");
+    let invocation = Invocation::start(&request, None).unwrap();
+    let terminal = terminal::Terminal::start(&request, "printf lots", Path::new("/tmp"));
+    let mut output = terminal.output().unwrap();
+    for _ in 0..CAPACITY * 2 {
+        output.chunk(b"x");
+    }
+    terminal.finish(Some(0));
+    invocation.finish(true);
+    subscription.drain().await.unwrap();
+    let values: Vec<_> = std::iter::from_fn(|| receive.try_recv().ok())
+        .map(|u| serde_json::to_value(u.v2().unwrap()).unwrap())
+        .collect();
+    assert_eq!(values.iter().filter(|v| v["data"] == "eA==").count(), 128);
+    let mut incomplete = values
+        .iter()
+        .filter(|v| v["_meta"]["kit/outputIncomplete"] == true);
+    assert!(incomplete.next().unwrap().get("exitStatus").is_none());
+    assert_eq!(incomplete.next().unwrap()["exitStatus"]["exitCode"], 0);
+    assert!(incomplete.next().is_none());
+    assert_eq!(values.last().unwrap()["status"], "completed");
+}
+
+#[tokio::test]
 async fn cumulative_budget_bounds_a_stalled_transport_across_calls() {
     for size in [1, 8192] {
         // This external sink deliberately accepts without consumption, like the

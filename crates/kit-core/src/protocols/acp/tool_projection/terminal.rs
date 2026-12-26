@@ -15,6 +15,7 @@ pub(super) use budget::{Budget, State};
 pub(crate) struct Output {
     session: String,
     call: String,
+    remaining: usize,
 }
 
 impl Output {
@@ -28,10 +29,17 @@ impl Output {
         });
     }
 
-    pub(crate) fn chunk(&self, bytes: &[u8]) {
+    pub(crate) fn chunk(&mut self, bytes: &[u8]) {
         // The real shell reader uses this same bounded buffer size. Keep the
         // boundary safe for other callers too, including non-UTF-8 output.
         for bytes in bytes.chunks(8192) {
+            // Each pipe publishes in order. Any subscriber tracking this call
+            // has seen all prior chunks from this pipe or lost the call on lag.
+            // Send one over budget to trigger its incomplete-output notice.
+            if self.remaining == 0 {
+                break;
+            }
+            self.remaining -= 1;
             self.publish(Value::Object(Map::from_iter([
                 ("sessionUpdate".into(), Value::from("terminal_output_chunk")),
                 ("terminalId".into(), Value::from(self.call.clone())),
@@ -71,6 +79,7 @@ impl Terminal {
         let output = Output {
             session: request.session_id.to_string(),
             call: request.call_id.to_string(),
+            remaining: budget::MAX_CHUNKS + 1,
         };
         let mut patch = Value::Object(Map::from_iter([
             ("sessionUpdate".into(), Value::from("terminal_update")),
