@@ -401,6 +401,14 @@ pub(super) fn unfinished_worker(history: &[Arc<Item>]) -> bool {
     worker(history).is_some_and(|worker| worker.open)
 }
 
+/// Worker starts (including legacy assignments) are notifications. Summaries
+/// and decisions may also change the inference copy without a worker start.
+pub(crate) fn may_project(item: &Item) -> bool {
+    item.kind == ItemKind::Notification
+        || is_compaction_summary(item)
+        || item.metadata.contains_key(DECISION)
+}
+
 /// Project only the inference copy. Keep every part of the current worker's
 /// conversation, including calls, results, steers and detached continuations.
 pub(crate) fn project(transcript: &mut Vec<Arc<Item>>) {

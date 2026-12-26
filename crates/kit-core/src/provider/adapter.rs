@@ -1304,7 +1304,7 @@ pub struct SelectableSession {
     active: SessionSelection,
     inner: KitSession,
     retry_observer: Option<Arc<dyn agentkit_loop::RetryObserver>>,
-    system_mode_cache: crate::modes::SystemModeCache,
+    projection: RequestProjection,
 }
 
 #[derive(Clone)]
@@ -1407,7 +1407,7 @@ impl ModelAdapter for SelectableAdapter {
             active,
             inner,
             retry_observer: None,
-            system_mode_cache: crate::modes::SystemModeCache::default(),
+            projection: Default::default(),
         })
     }
 
@@ -1523,6 +1523,60 @@ fn apply_model_system_prompt(
     }
 }
 
+#[derive(Default)]
+struct RequestProjection {
+    system_mode: crate::modes::SystemModeCache,
+    // Weak references prevent address reuse without keeping message contents
+    // alive. A rewrite via Arc::make_mut also changes the allocation.
+    plain: Vec<std::sync::Weak<agentkit_core::Item>>,
+}
+
+impl RequestProjection {
+    fn is_plain(&mut self, items: &[Arc<agentkit_core::Item>]) -> bool {
+        let unchanged = self
+            .plain
+            .iter()
+            .zip(items)
+            .take_while(|(old, item)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(item)))
+            .count();
+        self.plain.truncate(unchanged);
+        if self.plain.capacity() > items.len().saturating_mul(2).max(32) {
+            self.plain.shrink_to_fit();
+        }
+        for item in &items[unchanged..] {
+            if item.kind == agentkit_core::ItemKind::Tool
+                || crate::protocols::acp::model_switch::is_compact_marker(item)
+                || crate::compaction::pursuit::may_project(item)
+            {
+                return false;
+            }
+            self.plain.push(Arc::downgrade(item));
+        }
+        true
+    }
+
+    fn apply(
+        &mut self,
+        request: &mut TurnRequest,
+        modes: crate::ExecutionModes,
+    ) -> crate::modes::FollowUp {
+        let plain = self.is_plain(&request.transcript);
+        if !plain {
+            request
+                .transcript
+                .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
+            crate::compaction::pursuit::project(&mut request.transcript);
+        }
+        // Modes can change between identical requests and only add system or
+        // notification items, never the tool results that need call IDs.
+        let follow_up = modes.apply_with_cache(request, Some(&mut self.system_mode));
+        if !plain {
+            expose_background_call_ids(request);
+        }
+        follow_up
+    }
+}
+
 fn expose_background_call_ids(request: &mut TurnRequest) {
     for result in crate::modes::detached_results(&mut request.transcript) {
         result.output = ToolOutput::Text(format!(
@@ -1598,14 +1652,9 @@ impl ModelSession for SelectableSession {
         if let Some(prompt) = crate::ahp::take_admitted_prompt(&mut request) {
             self.start_title(prompt);
         }
-        request
-            .transcript
-            .retain(|item| !crate::protocols::acp::model_switch::is_compact_marker(item));
-        crate::compaction::pursuit::project(&mut request.transcript);
         let mut modes = self.active.execution_modes;
         modes.persistent &= crate::compaction::pursuit::eligible();
-        let follow_up = modes.apply_with_cache(&mut request, Some(&mut self.system_mode_cache));
-        expose_background_call_ids(&mut request);
+        let follow_up = self.projection.apply(&mut request, modes);
         let inner = self.inner.begin_turn(request, cancellation).await?;
         Ok(SelectableTurn {
             follow_up,
@@ -5353,6 +5402,46 @@ mod tests {
     }
 
     #[test]
+    fn request_projection_rechecks_rewritten_history_and_current_modes() {
+        let mut projection = super::RequestProjection::default();
+        let mut request = TurnRequest {
+            session_id: SessionId::new("session"),
+            turn_id: TurnId::new("turn"),
+            transcript: vec![
+                Item::text(ItemKind::System, "base instructions").into(),
+                Item::text(ItemKind::User, "question").into(),
+                Item::text(ItemKind::Assistant, "answer").into(),
+            ],
+            available_tools: Arc::default(),
+            cache: None,
+            metadata: MetadataMap::new(),
+        };
+        projection.apply(&mut request, Default::default());
+        let mut ultra = request.clone();
+        projection.apply(
+            &mut ultra,
+            crate::ExecutionModes {
+                ultra: true,
+                persistent: false,
+            },
+        );
+        assert_ne!(ultra.transcript[0], request.transcript[0]);
+        drop(ultra);
+
+        // Change only metadata, preserving the message identity and length.
+        Arc::make_mut(&mut request.transcript[2])
+            .metadata
+            .insert("kit.persistent.decision".into(), true.into());
+        projection.apply(&mut request, Default::default());
+        assert_eq!(request.transcript.len(), 2);
+        request.transcript[1] = Item::text(ItemKind::User, "/compact")
+            .with_id(agentkit_core::MessageId::new("kit-model-switch-1"))
+            .into();
+        projection.apply(&mut request, Default::default());
+        assert_eq!(request.transcript.len(), 1);
+    }
+
+    #[test]
     fn detached_results_tell_the_model_their_call_id_and_remind_it_to_stop() {
         let call = agentkit_core::ToolCallPart::new(
             "call_background",
@@ -5407,7 +5496,11 @@ mod tests {
             expose_background_call_ids(&mut finished);
             assert_eq!(finished, original);
         }
-        expose_background_call_ids(&mut request);
+        let mut projection = super::RequestProjection::default();
+        let mut before_result = request.clone();
+        before_result.transcript.pop();
+        projection.apply(&mut before_result, Default::default());
+        projection.apply(&mut request, Default::default());
 
         let Part::ToolResult(result) = &request.transcript[1].parts[0] else {
             panic!("expected tool result");
@@ -5889,7 +5982,7 @@ mod tests {
             active,
             inner,
             retry_observer: None,
-            system_mode_cache: crate::modes::SystemModeCache::default(),
+            projection: Default::default(),
         }
     }
 
