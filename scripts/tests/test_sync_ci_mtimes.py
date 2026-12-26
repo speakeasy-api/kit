@@ -147,6 +147,33 @@ class SyncCiMtimesTests(unittest.TestCase):
             self.assertGreater(src.stat().st_mtime_ns, t100)
             self.assertFalse(fp.exists())
 
+    def test_mixed_cargo_layouts_and_target_triples_respect_newest_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            profile = target / "x86_64-pc-windows-msvc" / "debug"
+            paths = [
+                profile / ".fingerprint" / "kit-1234",
+                target / "release/build/kit/1234567890abcdef/fingerprint",
+                profile / "build/kit/abcde12345678901/fingerprint",
+            ]
+            for i, path in enumerate(paths):
+                path.mkdir(parents=True)
+                stamp = path / "invoked.timestamp"
+                stamp.touch()
+                future = 2_000_000_000_000_000_000 + i * 1_000_000_000
+                os.utime(stamp, ns=(future, future))
+                self.assertEqual(MTIMES.max_fingerprint_mtime_ns(target), future)
+
+    def test_unit_fingerprint_scan_does_not_follow_directory_symlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "target"
+            build = target / "debug/build"
+            build.mkdir(parents=True)
+            outside = Path(tmp) / "outside"
+            (outside / "1234567890abcdef/fingerprint").mkdir(parents=True)
+            (build / "kit").symlink_to(outside, target_is_directory=True)
+            self.assertEqual(MTIMES.max_fingerprint_mtime_ns(target), 0)
+
     def test_missing_or_corrupt_state_invalidates_non_empty_target(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"
