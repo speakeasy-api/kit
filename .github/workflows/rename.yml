@@ -1,0 +1,37 @@
+name: Native rename probe
+on:
+  push:
+    branches: [bench/windows-acp-fix]
+    paths: [.github/workflows/rename.yml]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: blacksmith-16vcpu-windows-2025
+    steps:
+      - name: Check native rename
+        run: |
+          @'
+          import ctypes as c, os, tempfile, pathlib, struct
+          k=c.WinDLL('kernel32',use_last_error=True)
+          n=c.WinDLL('ntdll',use_last_error=True)
+          k.CreateFileW.restype=c.c_void_p
+          d=pathlib.Path(tempfile.mkdtemp()); a=d/'a'; b=d/'b'
+          for share in [1,3]:
+              for mode in ['std','win','nt','ntroot']:
+                  for exist in [False,True]:
+                      a.write_text('hi'); b.unlink(missing_ok=True)
+                      if exist: b.touch()
+                      h=k.CreateFileW(str(d),0x80000000,share,None,3,0x02200000,None)
+                      f=c.c_void_p(k.CreateFileW(str(a),0x10000,7,None,3,0x200000,None))
+                      data=struct.pack('<QQI',1,h if mode=='ntroot' else 0,2)+b'b\0'+bytes(8)
+                      if mode=='std':
+                          try: os.replace(a,b); result='ok'
+                          except Exception as e: result=e
+                      elif mode=='win':
+                          result=k.SetFileInformationByHandle(f,3,data,len(data)) or ('fail',c.get_last_error())
+                      else:
+                          result=hex(0xffffffff & n.NtSetInformationFile(f,bytes(16),data,len(data),10))
+                      k.CloseHandle(f); k.CloseHandle(c.c_void_p(h))
+                      print('RESULT',mode,share,exist,result,not a.exists() and b.read_text()=='hi')
+          '@ | python -

@@ -2,6 +2,7 @@ name: Windows native probe
 on:
   push:
     branches: [bench/windows-acp-fix]
+    paths-ignore: [.github/workflows/rename.yml]
 permissions:
   contents: read
 jobs:
