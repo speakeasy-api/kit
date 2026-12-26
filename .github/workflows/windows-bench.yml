@@ -5,17 +5,18 @@ on:
 permissions:
   contents: read
 jobs:
-  build:
-    runs-on: windows-2025
+  cold:
+    runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
     timeout-minutes: 55
     strategy:
-      max-parallel: 1
+      fail-fast: false
       matrix:
-        pass: [cold, warm]
+        cpu: [16, 32]
+        pass: [cold]
     env:
       KIT_RELEASE_BINARY: '1'
       CARGO_TERM_COLOR: never
-    steps:
+    steps: &build
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
@@ -29,7 +30,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         id: deps
         with:
-          shared-key: windows-bench-${{ github.run_id }}
+          shared-key: windows-bench-${{ matrix.cpu }}-${{ github.run_id }}
           save-if: ${{ matrix.pass == 'cold' }}
       - name: Check cache
         run: |
@@ -45,7 +46,7 @@ jobs:
           Get-FileHash kit.zip
       - uses: actions/upload-artifact@v4
         with:
-          name: windows-${{ matrix.pass }}
+          name: windows-${{ matrix.cpu }}-${{ matrix.pass }}
           path: kit.zip
           retention-days: 1
           compression-level: 0
@@ -85,3 +86,17 @@ jobs:
                   if p.poll() is None: p.kill()
           if failed: raise SystemExit('ACP probe failed: ' + ', '.join(failed))
           '@ | python -
+  warm:
+    needs: cold
+    if: ${{ !cancelled() }}
+    runs-on: blacksmith-${{ matrix.cpu }}vcpu-windows-2025
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [16, 32]
+        pass: [warm]
+    env:
+      KIT_RELEASE_BINARY: '1'
+      CARGO_TERM_COLOR: never
+    steps: *build
