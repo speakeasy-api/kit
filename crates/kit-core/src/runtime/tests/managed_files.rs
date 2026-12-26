@@ -45,7 +45,7 @@ impl Fixture {
         assert_eq!(compose.specs().len(), 1);
         assert_eq!(compose.specs()[0].name.0, "compose");
         assert!(compose.specs()[0].description.contains("read_file"));
-        let source: Arc<dyn ToolSource> = Arc::new(compose.compose.clone());
+        let source: Arc<dyn ToolSource> = Arc::new(compose.backgroundable.inner.clone());
         let executor: Arc<dyn ToolExecutor> = Arc::new(BasicToolExecutor::new([source]));
         let permissions = Arc::new(AllowAllPermissions);
         let resources: Arc<dyn agentkit_tools_core::ToolResources> = Arc::new(());

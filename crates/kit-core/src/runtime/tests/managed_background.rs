@@ -90,13 +90,12 @@ impl Fixture {
         let inner = agentkit_tool_compose::ComposeTool::wrap(children.clone())
             .with_backend(super::super::HiddenRunletBackend(children.clone()));
         let compose = super::super::ComposeOnly {
-            compose: inner.clone(),
-            backgroundable: BackgroundableCompose::new(
+            backgroundable: Arc::new(BackgroundableCompose::new(
                 inner,
                 BackgroundJobs::default(),
                 self.root.path().to_path_buf(),
                 children,
-            ),
+            )),
         };
         let executor: Arc<dyn ToolExecutor> = Arc::new(BasicToolExecutor::new([
             Arc::new(compose) as Arc<dyn ToolSource>

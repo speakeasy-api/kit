@@ -1932,11 +1932,9 @@ async fn compose_can_load_a_skill_added_after_its_spec_is_frozen() {
     );
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let compose = runtime.compose(0);
+    let handle = compose.get(&ToolName::new("compose")).unwrap();
     let frozen_description = &compose.specs()[0].description;
-    assert_eq!(
-        &compose.backgroundable.spec().description,
-        frozen_description
-    );
+    assert_eq!(&handle.spec().description, frozen_description);
     assert!(frozen_description.contains("- name: reusable"));
     assert!(!frozen_description.contains(r#""enum":["reusable"]"#));
     write_skill(
@@ -1950,7 +1948,14 @@ async fn compose_can_load_a_skill_added_after_its_spec_is_frozen() {
             .description
             .contains("- name: added-later")
     );
-    let source: Arc<dyn ToolSource> = Arc::new(compose.compose.clone());
+    assert!(
+        handle
+            .current_spec()
+            .unwrap()
+            .description
+            .contains("- name: added-later")
+    );
+    let source: Arc<dyn ToolSource> = Arc::new(compose.backgroundable.inner.clone());
     let executor: Arc<dyn ToolExecutor> = Arc::new(BasicToolExecutor::new([source]));
     let permissions = Arc::new(AllowAllPermissions);
     let resources: Arc<dyn agentkit_tools_core::ToolResources> = Arc::new(());
@@ -1973,8 +1978,7 @@ async fn compose_can_load_a_skill_added_after_its_spec_is_frozen() {
         }),
         approved_request: None,
     };
-    let outcome = compose
-        .backgroundable
+    let outcome = handle
         .invoke_outcome(
             ToolRequest::new(
                 ToolCallId::new("call"),
@@ -2066,7 +2070,7 @@ async fn exact_mcp_name_cannot_bypass_the_tool_meta_dispatch() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let compose = runtime.compose(0);
-    assert!(ToolSource::get(&compose.compose, &ToolName::new("mcp_exact_tool")).is_none());
+    assert!(ToolSource::get(&compose, &ToolName::new("mcp_exact_tool")).is_none());
     let session_id = SessionId::new("session");
     let turn_id = TurnId::new("turn");
     let owned = OwnedToolContext {
@@ -2103,7 +2107,7 @@ fn delegation_tools_are_identical_at_every_depth() {
     let root = tempfile::tempdir().unwrap();
     let runtime = Runtime::new(root.path(), "gpt-5.4").unwrap();
     let describe = |depth, name| {
-        ToolSource::get(&runtime.compose(depth).compose, &ToolName::new(name))
+        ToolSource::get(&runtime.compose(depth), &ToolName::new(name))
             .unwrap()
             .current_spec()
             .unwrap()
@@ -2205,8 +2209,8 @@ async fn close_tool_can_cancel_a_detached_compose() {
         "an initially backgroundable call can still be detached immediately",
     );
 
-    let close = ToolSource::get(&compose.compose, &ToolName::new("close"))
-        .expect("close tool is registered");
+    let close =
+        ToolSource::get(&compose, &ToolName::new("close")).expect("close tool is registered");
     close
         .invoke(
             ToolRequest::new(

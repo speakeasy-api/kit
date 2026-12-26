@@ -2445,13 +2445,12 @@ impl Runtime {
         .with_backend(HiddenRunletBackend(hidden_tools.clone()))
         .with_source(children);
         ComposeOnly {
-            backgroundable: BackgroundableCompose::new(
-                compose.clone(),
+            backgroundable: Arc::new(BackgroundableCompose::new(
+                compose,
                 background_jobs,
                 self.root.clone(),
                 hidden_tools,
-            ),
-            compose,
+            )),
         }
     }
 
@@ -4340,8 +4339,7 @@ pub(crate) fn agents_directories(root: &Path) -> Vec<PathBuf> {
 }
 
 pub struct ComposeOnly {
-    compose: ComposeTool,
-    backgroundable: BackgroundableCompose,
+    backgroundable: Arc<BackgroundableCompose>,
 }
 
 impl ToolSource for ComposeOnly {
@@ -4351,9 +4349,9 @@ impl ToolSource for ComposeOnly {
 
     fn get(&self, name: &ToolName) -> Option<Arc<dyn Tool>> {
         if name.0 == agentkit_tool_compose::COMPOSE_TOOL_NAME {
-            Some(Arc::new(self.backgroundable.clone()))
+            Some(self.backgroundable.clone())
         } else {
-            ToolSource::get(&self.compose, name)
+            ToolSource::get(&self.backgroundable.inner, name)
         }
     }
 }
@@ -4691,17 +4689,16 @@ struct CachedComposeSpec {
     specs_slice: Arc<[Arc<ToolSpec>]>,
 }
 
-#[derive(Clone)]
 struct BackgroundableCompose {
     inner: ComposeTool,
-    spec: ToolSpec,
+    spec: Arc<ToolSpec>,
     static_specs: Arc<[Arc<ToolSpec>]>,
     background_jobs: BackgroundJobs,
     root: PathBuf,
     hidden_tools: agentkit_tools_core::ToolRegistry,
     // Leaf lock guarding a purely derived ToolSpec cache; never held across
     // nested spec computation or `.await`.
-    cached_spec: Arc<std::sync::Mutex<Option<CachedComposeSpec>>>,
+    cached_spec: Mutex<Option<CachedComposeSpec>>,
 }
 
 impl BackgroundableCompose {
@@ -4711,8 +4708,8 @@ impl BackgroundableCompose {
         root: PathBuf,
         hidden_tools: agentkit_tools_core::ToolRegistry,
     ) -> Self {
-        let spec = backgroundable_spec(inner.spec().clone());
-        let static_specs: Arc<[Arc<ToolSpec>]> = Arc::from([Arc::new(spec.clone())]);
+        let spec = Arc::new(backgroundable_spec(inner.spec().clone()));
+        let static_specs = Arc::from([Arc::clone(&spec)]);
         Self {
             inner,
             spec,
@@ -4720,7 +4717,7 @@ impl BackgroundableCompose {
             background_jobs,
             root,
             hidden_tools,
-            cached_spec: Arc::new(std::sync::Mutex::new(None)),
+            cached_spec: Mutex::new(None),
         }
     }
 
