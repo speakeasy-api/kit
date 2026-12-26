@@ -33,5 +33,5 @@ jobs:
                       else:
                           result=hex(0xffffffff & n.NtSetInformationFile(f,bytes(16),data,len(data),10))
                       k.CloseHandle(f); k.CloseHandle(c.c_void_p(h))
-                      print('RESULT',mode,share,exist,result,not a.exists() and b.read_text()=='hi')
+                      print('RESULT',mode,share,exist,result,not a.exists() and b.exists() and b.read_text()=='hi')
           '@ | python -
