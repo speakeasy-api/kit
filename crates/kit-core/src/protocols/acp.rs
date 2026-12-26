@@ -3918,46 +3918,168 @@ async fn connect_stdio(component: impl ConnectTo<Client>) -> Result<(), AcpRunti
                 }
             }
         });
-    let (send, mut receive) = tokio::sync::mpsc::channel::<(
-        String,
-        tokio::sync::oneshot::Sender<std::io::Result<()>>,
-    )>(1);
+    const MAX_BATCH_FRAMES: usize = 64;
+    const MAX_BATCH_BYTES: usize = 64 * 1024;
+    const BASE_BATCH_CAPACITY: usize = 4096;
+
+    enum Outgoing {
+        Line(String),
+        Flush(tokio::sync::oneshot::Sender<std::io::Result<()>>),
+    }
+
+    let (send, mut receive) = tokio::sync::mpsc::channel::<Outgoing>(64);
+    let flush_tx = send.clone();
+    // Leaf mutex written once by the stdout thread immediately before exiting
+    // on write error, and read only after the channel closes.
+    let write_error = Arc::new(std::sync::Mutex::new(None::<std::io::Error>));
+    let thread_error = Arc::clone(&write_error);
+    let (failed_tx, failed_rx) = tokio::sync::oneshot::channel::<std::io::Error>();
     std::thread::Builder::new()
         .name("kit-acp-stdout".into())
         .spawn(move || {
-            while let Some((line, reply)) = receive.blocking_recv() {
-                let mut stdout = std::io::stdout().lock();
-                let result = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
-                let failed = result.is_err();
-                let _ = reply.send(result);
-                if failed {
-                    break;
+            let mut failed_tx = Some(failed_tx);
+            let mut batch = Vec::with_capacity(BASE_BATCH_CAPACITY);
+            while let Some(first) = receive.blocking_recv() {
+                batch.clear();
+                let mut frames = 0usize;
+                let mut pending_flush = None;
+                match first {
+                    Outgoing::Line(line) => {
+                        batch.extend_from_slice(line.as_bytes());
+                        batch.push(b'\n');
+                        frames = 1;
+                    }
+                    Outgoing::Flush(reply) => {
+                        pending_flush = Some(reply);
+                    }
+                }
+                if pending_flush.is_none() {
+                    while frames < MAX_BATCH_FRAMES && batch.len() < MAX_BATCH_BYTES {
+                        match receive.try_recv() {
+                            Ok(Outgoing::Line(line)) => {
+                                batch.extend_from_slice(line.as_bytes());
+                                batch.push(b'\n');
+                                frames += 1;
+                            }
+                            Ok(Outgoing::Flush(reply)) => {
+                                pending_flush = Some(reply);
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+                let result = if batch.is_empty() {
+                    Ok(())
+                } else {
+                    let mut stdout = std::io::stdout().lock();
+                    stdout.write_all(&batch).and_then(|()| stdout.flush())
+                };
+                if batch.capacity() > MAX_BATCH_BYTES {
+                    batch.clear();
+                    batch.shrink_to(BASE_BATCH_CAPACITY);
+                }
+                match result {
+                    Ok(()) => {
+                        if let Some(reply) = pending_flush {
+                            let _ = reply.send(Ok(()));
+                        }
+                    }
+                    Err(err) => {
+                        let kind = err.kind();
+                        let message = err.to_string();
+                        if let Some(reply) = pending_flush {
+                            let _ = reply.send(Err(std::io::Error::new(kind, message.clone())));
+                        }
+                        if let Ok(mut guard) = thread_error.lock() {
+                            *guard = Some(std::io::Error::new(kind, message));
+                        }
+                        if let Some(tx) = failed_tx.take() {
+                            let _ = tx.send(err);
+                        }
+                        break;
+                    }
                 }
             }
         })
         .map_err(|error| AcpRuntimeError::Sdk(error.to_string()))?;
-    let outgoing = futures_util::sink::unfold(send, async |send, line: String| {
-        let (reply, result) = tokio::sync::oneshot::channel();
-        send.send((line, reply))
-            .await
-            .map_err(std::io::Error::other)?;
-        result.await.map_err(std::io::Error::other)??;
-        Ok::<_, std::io::Error>(send)
-    });
+    let outgoing = futures_util::sink::unfold(
+        (send, Arc::clone(&write_error)),
+        async |(send, write_error), line: String| {
+            if send.send(Outgoing::Line(line)).await.is_err() {
+                let err = write_error
+                    .lock()
+                    .ok()
+                    .and_then(|mut guard| guard.take())
+                    .unwrap_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "ACP stdout writer closed",
+                        )
+                    });
+                return Err(err);
+            }
+            Ok::<_, std::io::Error>((send, write_error))
+        },
+    );
     let transport = agent_client_protocol::Lines::new(Box::pin(outgoing), Box::pin(incoming));
-    // On a tie, report the connection outcome before EOF. Both outcomes were
-    // permitted by the former unbiased race; connection errors stay visible.
+    enum StdioOutcome {
+        Connection(Result<(), agent_client_protocol::Error>),
+        Eof,
+        WriteError(std::io::Error),
+    }
+    // On a tie, report the connection outcome before EOF, and surface async
+    // stdout write failures even when stdin stays open with no further sends.
     let outcome = {
         let connection = std::pin::pin!(component.connect_to(transport));
         let eof = std::pin::pin!(eof.cancelled());
-        match select(connection, eof).await {
-            Either::Left((result, _pending)) => Some(result),
-            Either::Right(((), _pending)) => None,
+        let writer_failed = std::pin::pin!(async {
+            match failed_rx.await {
+                Ok(err) => err,
+                Err(_) => std::future::pending().await,
+            }
+        });
+        match select(connection, select(writer_failed, eof)).await {
+            Either::Left((result, _pending)) => StdioOutcome::Connection(result),
+            Either::Right((Either::Left((err, _)), _)) => StdioOutcome::WriteError(err),
+            Either::Right((Either::Right(((), _)), _)) => StdioOutcome::Eof,
+        }
+    };
+    let take_writer_error = || {
+        write_error
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take())
+            .map(|error| AcpRuntimeError::Sdk(error.to_string()))
+    };
+    let flush_stdout = async |flush_tx: tokio::sync::mpsc::Sender<Outgoing>| {
+        let (reply, flushed) = tokio::sync::oneshot::channel();
+        if flush_tx.send(Outgoing::Flush(reply)).await.is_err() {
+            return match take_writer_error() {
+                Some(err) => Err(err),
+                None => Err(AcpRuntimeError::Sdk("ACP stdout writer closed".into())),
+            };
+        }
+        drop(flush_tx);
+        match flushed.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(AcpRuntimeError::Sdk(error.to_string())),
+            Err(_) => match take_writer_error() {
+                Some(err) => Err(err),
+                None => Err(AcpRuntimeError::Sdk("ACP stdout writer closed".into())),
+            },
         }
     };
     match outcome {
-        Some(result) => result.map_err(|error| AcpRuntimeError::Sdk(error.to_string())),
-        None => Ok(()),
+        StdioOutcome::Connection(Ok(())) | StdioOutcome::Eof => flush_stdout(flush_tx).await,
+        StdioOutcome::Connection(Err(error)) => {
+            drop(flush_tx);
+            Err(AcpRuntimeError::Sdk(error.to_string()))
+        }
+        StdioOutcome::WriteError(error) => {
+            drop(flush_tx);
+            Err(AcpRuntimeError::Sdk(error.to_string()))
+        }
     }
 }
 
@@ -5441,7 +5563,7 @@ pub(super) mod tests {
         let mut admission = registry.begin_attachment().unwrap();
         let waker = std::task::Waker::from(Arc::new(PanicOnWake(registry.clone())));
         let mut context = std::task::Context::from_waker(&waker);
-        let mut waiting = Box::pin(registry.wait_for_pending_attachments());
+        let mut waiting = std::pin::pin!(registry.wait_for_pending_attachments());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         let (registered, session, actor, _received) = legacy_pending_publication(&server, "wake");
         let completed = registered.completed.clone();
@@ -5735,7 +5857,7 @@ pub(super) mod tests {
         let wake = Arc::new(ReenterOnWake(registry.clone(), AtomicBool::new(false)));
         let waker = std::task::Waker::from(Arc::clone(&wake));
         let mut context = std::task::Context::from_waker(&waker);
-        let mut waiting = Box::pin(registry.wait_for_pending_attachments());
+        let mut waiting = std::pin::pin!(registry.wait_for_pending_attachments());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         let token = registry.next_token().unwrap();
         register_test_v2(&registry, &mut admission, token, Arc::new(|| {})).unwrap();

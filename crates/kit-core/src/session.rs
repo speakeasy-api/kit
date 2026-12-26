@@ -702,11 +702,17 @@ impl LiveSessionInfo {
 // reconstruct storage. Shared scope validity is rechecked after metadata I/O.
 // All summary values have inert drops; no callback or await separates generation
 // and summary assignment. Best-effort accepted buffering is not a disk guarantee.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MetadataVersion {
+    pub(crate) all: u64,
+    pub(crate) urgent: u64,
+}
+
 #[derive(Clone)]
 pub struct SessionObserver(
     Arc<Mutex<Writer>>,
     Arc<AtomicU64>,
-    tokio::sync::watch::Sender<u64>,
+    tokio::sync::watch::Sender<MetadataVersion>,
 );
 
 struct Writer {
@@ -2014,7 +2020,7 @@ fn finish_open(
         observer: SessionObserver(
             Arc::new(Mutex::new(writer)),
             Arc::new(AtomicU64::new(0)),
-            tokio::sync::watch::Sender::new(0),
+            tokio::sync::watch::Sender::new(MetadataVersion::default()),
         ),
     })
 }
@@ -2022,11 +2028,20 @@ fn finish_open(
 impl SessionObserver {
     fn notify_metadata_changed(&self) {
         self.2.send_modify(|version| {
-            *version = version.wrapping_add(1);
+            version.all = version.all.wrapping_add(1);
+            version.urgent = version.urgent.wrapping_add(1);
         });
     }
 
-    pub(crate) fn subscribe_metadata_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+    fn notify_transcript_appended(&self) {
+        self.2.send_modify(|version| {
+            version.all = version.all.wrapping_add(1);
+        });
+    }
+
+    pub(crate) fn subscribe_metadata_changes(
+        &self,
+    ) -> tokio::sync::watch::Receiver<MetadataVersion> {
         self.2.subscribe()
     }
 
@@ -2036,7 +2051,7 @@ impl SessionObserver {
         Some(metadata_path(directory, &writer.session_id))
     }
 
-    fn metadata_writer(&self) -> Result<std::sync::MutexGuard<'_, Writer>, String> {
+    fn metadata_writer_unlocked_check(&self) -> Result<std::sync::MutexGuard<'_, Writer>, String> {
         let writer = self
             .0
             .lock()
@@ -2048,7 +2063,6 @@ impl SessionObserver {
         {
             return Err("session creation is awaiting publication".into());
         }
-        writer.check_ownership()?;
         if let Some(error) = &writer.persistence_error {
             return Err(format!("session transcript is not durable: {error}"));
         }
@@ -2076,7 +2090,10 @@ impl SessionObserver {
     pub(crate) fn save_generated_title(&self, title: &str) -> Result<(), String> {
         let title = normalize_generated_title(title)?;
         let (filesystem, path, session_incarnation) = {
-            let mut writer = self.metadata_writer()?;
+            let mut writer = self.metadata_writer_unlocked_check()?;
+            if !writer.legacy_locks.is_empty() {
+                writer.check_ownership()?;
+            }
             let filesystem = writer.lock.sidecar_filesystem()?;
             let directory = writer
                 .path
@@ -2097,7 +2114,7 @@ impl SessionObserver {
         })
         .map_err(|error| error.to_string())?;
         filesystem
-            .replace_private(path, &bytes)
+            .replace_private_data(path, &bytes)
             .map_err(|error| error.to_string())?;
         self.notify_metadata_changed();
         Ok(())
@@ -2106,20 +2123,110 @@ impl SessionObserver {
     /// Reads only the writer summary, title sidecars, and file metadata.
     /// Does not discover sessions or parse transcripts, including for subagents.
     pub(crate) fn metadata(&self) -> Result<LiveSessionInfo, String> {
-        let writer = self.metadata_writer()?;
-        let filesystem = fs::best_effort_global();
-        let mut metadata = writer.metadata.clone();
-        let (title, modified) = writer.live_title_and_modified(filesystem);
-        metadata.title = title.or(metadata.title);
+        let (mut metadata, path, session_id, incarnation, primary_fs) = {
+            let mut writer = self.metadata_writer_unlocked_check()?;
+            if !writer.legacy_locks.is_empty() {
+                // Rare legacy-resume path: keep full ownership check under lock.
+                writer.check_ownership()?;
+                let filesystem = fs::best_effort_global();
+                let mut metadata = writer.metadata.clone();
+                let (title, modified) = live_title_and_modified_for(
+                    filesystem,
+                    &writer.path,
+                    &writer.session_id,
+                    writer.session_incarnation.as_deref(),
+                );
+                metadata.title = title.or(metadata.title);
+                let file_updated = modified
+                    .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+                    .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+                    .unwrap_or(0);
+                metadata.updated_at = metadata.updated_at.max(file_updated);
+                writer.check_ownership()?;
+                Self::check_metadata_scope()?;
+                return Ok(metadata);
+            }
+            let primary_fs = writer.lock.sidecar_filesystem()?;
+            (
+                writer.metadata.clone(),
+                writer.path.clone(),
+                writer.session_id.clone(),
+                writer.session_incarnation.clone(),
+                primary_fs,
+            )
+        };
+        // Perform sidecar and lease I/O outside the writer mutex so foreground
+        // transcript appends never block behind metadata refreshes. On clean
+        // disk, combine the lease verification and sidecar/mtime read into a
+        // single fresh root traversal.
+        let (title, modified) = if let Some(directory) = path.parent()
+            && let Some((sidecar, modified)) = primary_fs
+                .read_leased_sidecar_snapshot(
+                    &path,
+                    &metadata_path(directory, &session_id),
+                    incarnation
+                        .as_deref()
+                        .map(|_| generated_title_path(directory, &session_id))
+                        .as_deref(),
+                )
+                .map_err(|error| format!("session lock was lost: {error}"))?
+        {
+            match sidecar {
+                fs::Sidecar::Preferred(bytes) => {
+                    if let Some(title) = decode_display_name(&bytes) {
+                        (Some(title), Some(modified))
+                    } else {
+                        let filesystem = fs::best_effort_global();
+                        let pair = live_title_and_modified_for(
+                            filesystem,
+                            &path,
+                            &session_id,
+                            incarnation.as_deref(),
+                        );
+                        primary_fs
+                            .check_lease()
+                            .map_err(|error| format!("session lock was lost: {error}"))?;
+                        pair
+                    }
+                }
+                fs::Sidecar::Alternate(bytes) => (
+                    incarnation
+                        .as_deref()
+                        .and_then(|id| decode_generated_title(&bytes, id)),
+                    Some(modified),
+                ),
+                fs::Sidecar::Missing => (None, Some(modified)),
+            }
+        } else {
+            let filesystem = fs::best_effort_global();
+            let pair =
+                live_title_and_modified_for(filesystem, &path, &session_id, incarnation.as_deref());
+            // Sidecar/metadata I/O can itself discover loss, and another writer can
+            // abandon the domain during these reads. The final ownership and scope
+            // check is the read's linearization point; subsequent loss invalidates
+            // future reads.
+            primary_fs
+                .check_lease()
+                .map_err(|error| format!("session lock was lost: {error}"))?;
+            pair
+        };
         let file_updated = modified
             .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
             .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
             .unwrap_or(0);
-        metadata.updated_at = metadata.updated_at.max(file_updated);
-        // Sidecar/metadata I/O can itself discover loss, and another writer can
-        // abandon the domain during these reads. The final status check is the
-        // read's linearization point; subsequent loss invalidates future reads.
-        writer.check_ownership()?;
+        {
+            let writer = self.metadata_writer_unlocked_check()?;
+            if !primary_fs.same_lease(&writer.lock.lease) || !writer.legacy_locks.is_empty() {
+                writer.check_ownership()?;
+            }
+            metadata.updated_at = metadata
+                .updated_at
+                .max(writer.metadata.updated_at)
+                .max(file_updated);
+            metadata.title = title
+                .or(metadata.title)
+                .or_else(|| writer.metadata.title.clone());
+        }
         Self::check_metadata_scope()?;
         Ok(metadata)
     }
@@ -2371,65 +2478,68 @@ impl TranscriptObserver for SessionObserver {
         // Persistence must not prevent the loop from committing its in-memory
         // transcript. Poison still isolates the writer: never recover a guard
         // whose file or lease transition may have been interrupted.
-        let appended = if let Ok(mut writer) = self.0.lock() {
+        let (appended, title_changed) = if let Ok(mut writer) = self.0.lock() {
+            let had_title = writer.metadata.title.is_some();
             match writer.append(event.item) {
-                Ok(()) => true,
+                Ok(()) => (true, !had_title && writer.metadata.title.is_some()),
                 Err(error) => {
                     writer.persistence_error.get_or_insert(error);
-                    false
+                    (false, false)
                 }
             }
         } else {
-            false
+            (false, false)
         };
         if appended {
-            self.notify_metadata_changed();
+            if title_changed {
+                self.notify_metadata_changed();
+            } else {
+                self.notify_transcript_appended();
+            }
         }
     }
 }
 
-impl Writer {
-    fn live_title_and_modified(&self, filesystem: &Fs) -> (Option<String>, Option<SystemTime>) {
-        let read_modified = || {
-            filesystem
-                .metadata(&self.path)
-                .and_then(|m| m.modified())
-                .ok()
+fn live_title_and_modified_for(
+    filesystem: &Fs,
+    path: &Path,
+    session_id: &str,
+    incarnation: Option<&str>,
+) -> (Option<String>, Option<SystemTime>) {
+    let read_modified = || filesystem.metadata(path).and_then(|m| m.modified()).ok();
+    let Some(directory) = path.parent() else {
+        return (None, read_modified());
+    };
+    let generated = generated_title_path(directory, session_id);
+    let read_generated = || {
+        read_generated_title(filesystem, &generated, incarnation)
+            .ok()
+            .flatten()
+    };
+    if let Some((sidecar, modified)) = filesystem.read_sidecar_snapshot(
+        path,
+        &metadata_path(directory, session_id),
+        incarnation.map(|_| generated.as_path()),
+    ) {
+        let title = match sidecar {
+            fs::Sidecar::Preferred(bytes) => {
+                let Some(title) = decode_display_name(&bytes) else {
+                    return (read_generated(), read_modified());
+                };
+                Some(title)
+            }
+            fs::Sidecar::Alternate(bytes) => {
+                incarnation.and_then(|id| decode_generated_title(&bytes, id))
+            }
+            fs::Sidecar::Missing => None,
         };
-        let Some(directory) = self.path.parent() else {
-            return (None, read_modified());
-        };
-        let generated = generated_title_path(directory, &self.session_id);
-        let incarnation = self.session_incarnation.as_deref();
-        let read_generated = || {
-            read_generated_title(filesystem, &generated, incarnation)
-                .ok()
-                .flatten()
-        };
-        if let Some((sidecar, modified)) = filesystem.read_sidecar_snapshot(
-            &self.path,
-            &metadata_path(directory, &self.session_id),
-            incarnation.map(|_| generated.as_path()),
-        ) {
-            let title = match sidecar {
-                fs::Sidecar::Preferred(bytes) => {
-                    let Some(title) = decode_display_name(&bytes) else {
-                        return (read_generated(), read_modified());
-                    };
-                    Some(title)
-                }
-                fs::Sidecar::Alternate(bytes) => {
-                    incarnation.and_then(|id| decode_generated_title(&bytes, id))
-                }
-                fs::Sidecar::Missing => None,
-            };
-            return (title, Some(modified));
-        }
-        let title =
-            read_display_name_with(filesystem, directory, &self.session_id).or_else(read_generated);
-        (title, read_modified())
+        return (title, Some(modified));
     }
+    let title = read_display_name_with(filesystem, directory, session_id).or_else(read_generated);
+    (title, read_modified())
+}
 
+impl Writer {
     fn set_execution_modes(&mut self, modes: crate::ExecutionModes) -> Result<(), String> {
         self.ensure_lock()?;
         if self.execution_modes == Some(modes) {

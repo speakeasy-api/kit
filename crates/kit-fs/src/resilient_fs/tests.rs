@@ -15,6 +15,10 @@ enum Point {
     DirectorySync,
     Chmod,
     Remove,
+    #[cfg(unix)]
+    Canonicalize,
+    #[cfg(unix)]
+    PublishAfterMiss,
     ProbeCollision,
     ProbeSwap,
     #[cfg(unix)]
@@ -172,6 +176,16 @@ impl BackendLease for InjectedLease {
 }
 impl Backend for Injected {
     #[cfg(unix)]
+    fn missing_without_links(&self, path: &Path) -> bool {
+        let missing =
+            self.faults.check(Point::Canonicalize).is_ok() && self.disk.missing_without_links(path);
+        if missing && self.faults.check(Point::PublishAfterMiss).is_err() {
+            let parent = path.parent().unwrap();
+            native::rename(parent.with_extension("next"), parent).unwrap();
+        }
+        missing
+    }
+    #[cfg(unix)]
     fn read_sidecar_snapshot(
         &self,
         source: &Path,
@@ -231,6 +245,8 @@ impl Backend for Injected {
         self.disk.read_link(p)
     }
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+        #[cfg(unix)]
+        self.faults.check(Point::Canonicalize)?;
         self.disk.canonicalize(p)
     }
     fn create_dir(&self, p: &Path, private: bool) -> io::Result<()> {
@@ -276,6 +292,77 @@ impl Backend for Injected {
         self.disk.open_beneath(root, p)
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn optional_config_rechecks_the_name_after_a_descriptor_miss() {
+    let fixture = Fixture::new();
+    let root = native::canonicalize(&fixture.root).unwrap();
+    native::create_dir(root.join("current")).unwrap();
+    native::create_dir(root.join("current.next")).unwrap();
+    native::write(root.join("current.next/config"), b"published").unwrap();
+    fixture.faults.arm(Point::PublishAfterMiss, libc::ENOENT);
+    let bytes =
+        crate::config_files::read_optional_in(&fixture.fs, &root.join("current/config")).unwrap();
+    assert_eq!(bytes.unwrap(), b"published");
+}
+
+#[cfg(unix)]
+#[test]
+fn absent_config_keeps_backend_denials() {
+    let fixture = Fixture::new();
+    let path = fixture.path("config.toml");
+    fixture.faults.arm(Point::Canonicalize, libc::EACCES);
+    assert_eq!(
+        crate::config_files::read_optional_in(&fixture.fs, &path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn config_reads_buffered_contents_despite_disk_miss() {
+    let fixture = Fixture::new();
+    let path = native::canonicalize(&fixture.root)
+        .unwrap()
+        .join("config.toml");
+    fixture.faults.arm(Point::Open, libc::ENOSPC);
+    fixture.fs.write(&path, b"pending").unwrap();
+    assert!(!path.exists());
+    assert_eq!(
+        crate::config_files::read_optional_in(&fixture.fs, &path)
+            .unwrap()
+            .unwrap(),
+        b"pending"
+    );
+    fixture.settle();
+    assert_eq!(native::read(path).unwrap(), b"pending");
+}
+
+#[cfg(unix)]
+#[test]
+fn disk_ready_resolution_respects_backend_denials_for_existing_paths() {
+    let fixture = Fixture::new();
+    let path = fixture.root.join("skill");
+    native::create_dir(&path).unwrap();
+    fixture.faults.arm(Point::Canonicalize, libc::EACCES);
+    assert_eq!(
+        fixture
+            .fs
+            .canonicalize_disk_ready(&path)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+    fixture.faults.clear();
+    assert_eq!(
+        fixture.fs.canonicalize_disk_ready(&path).unwrap(),
+        native::canonicalize(&path).unwrap()
+    );
+}
+
 struct Fixture {
     root: PathBuf,
     fs: Fs,
@@ -3934,4 +4021,1230 @@ fn guarded_append_rechecks_name_after_descriptor_metadata() {
     assert!(path.is_dir());
     assert_eq!(native::read(moved).unwrap(), b"old");
     assert_eq!(fs.best_effort_status(), Some(BestEffortStatus::Ready));
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_append_revalidates_permissions_links_and_replacement() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = native::canonicalize(temp.path()).unwrap();
+    let dir = root.join("session");
+    native::create_dir(&dir).unwrap();
+    let path = dir.join("session.jsonl");
+    native::write(&path, b"base\n").unwrap();
+    let owner = Fs::new(Arc::new(DiskBackend));
+    let lease = owner
+        .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .append(true)
+        .open_in(&fs, &path)
+        .unwrap();
+
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"one\n").unwrap(),
+        GuardedAppend::Attempted(Ok(()))
+    ));
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"two\n").unwrap(),
+        GuardedAppend::Attempted(Ok(()))
+    ));
+    assert_eq!(native::read(&path).unwrap(), b"base\none\ntwo\n");
+
+    // Read-only target must be rejected without writing.
+    native::set_permissions(&path, Permissions::from_mode(0o444)).unwrap();
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"denied\n"),
+        Err(e) | Ok(GuardedAppend::Attempted(Err(e))) if e.kind() == io::ErrorKind::PermissionDenied
+    ));
+    assert_eq!(native::read(&path).unwrap(), b"base\none\ntwo\n");
+    native::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+
+    // Hard-linked target must be rejected without writing.
+    let link = dir.join("hardlink");
+    native::hard_link(&path, &link).unwrap();
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"linked\n"),
+        Err(e) | Ok(GuardedAppend::Attempted(Err(e))) if e.kind() == io::ErrorKind::Unsupported
+    ));
+    assert_eq!(native::read(&path).unwrap(), b"base\none\ntwo\n");
+    native::remove_file(&link).unwrap();
+
+    // Read-only parent directory must be rejected without writing.
+    native::set_permissions(&dir, Permissions::from_mode(0o555)).unwrap();
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"rodir\n"),
+        Err(e) | Ok(GuardedAppend::Attempted(Err(e))) if e.kind() == io::ErrorKind::PermissionDenied
+    ));
+    native::set_permissions(&dir, Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(native::read(&path).unwrap(), b"base\none\ntwo\n");
+
+    // External replacement must detect identity mismatch and return Fallback without
+    // writing to either the old unlinked inode or the replacement.
+    let moved = dir.join("moved.jsonl");
+    native::rename(&path, &moved).unwrap();
+    native::write(&path, b"replacement\n").unwrap();
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"stale\n").unwrap(),
+        GuardedAppend::Fallback
+    ));
+    assert_eq!(native::read(&moved).unwrap(), b"base\none\ntwo\n");
+    assert_eq!(native::read(&path).unwrap(), b"replacement\n");
+
+    // A replaced lock takes precedence over the transcript mismatch, even
+    // when opening the replacement transcript succeeds. Restoring the old
+    // lock name must not revive the fenced lease.
+    let lock_path = dir.join("session.lock");
+    let old_lock = dir.join("previous.lock");
+    native::rename(&lock_path, &old_lock).unwrap();
+    native::write(&lock_path, b"new owner").unwrap();
+    assert!(matches!(
+        file.try_append_guarded(&lease, &path, b"stale\n").unwrap(),
+        GuardedAppend::LeaseFailed(_)
+    ));
+    native::rename(&old_lock, &lock_path).unwrap();
+    assert!(lease.check().is_err());
+    assert_eq!(native::read(&moved).unwrap(), b"base\none\ntwo\n");
+    assert_eq!(native::read(&path).unwrap(), b"replacement\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn try_append_private_guarded_enforces_invariants_and_lease_fencing() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = native::canonicalize(temp.path()).unwrap();
+    let dir = root.join("session");
+    native::create_dir(&dir).unwrap();
+    let owner = Fs::new(Arc::new(DiskBackend));
+    let lease = owner
+        .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+
+    let title = dir.join("title.json");
+    fs.replace_private(&title, br#"{"title":"First"}"#).unwrap();
+    assert_eq!(native::read(&title).unwrap(), br#"{"title":"First"}"#);
+    assert_eq!(
+        native::metadata(&title).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    let journal = dir.join("cursors.v1.json");
+    let mut expected = b"{\"v\":1}\n".to_vec();
+    let mut stamp = fs
+        .replace_private_cache(&journal, &expected)
+        .unwrap()
+        .unwrap();
+    for batch in [&b"batch1\n"[..], &b"batch2\n"[..]] {
+        stamp = fs
+            .try_append_private_guarded(&journal, &stamp, &expected, batch)
+            .unwrap()
+            .unwrap();
+        expected.extend_from_slice(batch);
+    }
+    assert_eq!(native::read(&journal).unwrap(), expected);
+
+    // Non-private permissions must reject append without mutating the file.
+    native::set_permissions(&journal, Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        fs.try_append_private_guarded(&journal, &stamp, &expected, b"bad\n")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(native::read(&journal).unwrap(), expected);
+
+    // Lease loss fences both replace_private and try_append_private_guarded.
+    native::remove_file(dir.join("session.lock")).unwrap();
+    let _winner = owner
+        .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    assert!(fs.replace_private(&title, br#"{"title":"Stale"}"#).is_err());
+    assert_eq!(native::read(&title).unwrap(), br#"{"title":"First"}"#);
+    assert!(
+        fs.try_append_private_guarded(&journal, &stamp, &expected, b"stale\n")
+            .is_err()
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn macos_acl_revocation_blocks_guarded_transcript_and_cursor_writes_and_replacement() {
+    use std::os::unix::fs::MetadataExt;
+    use std::process::Command;
+
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let user = String::from_utf8(
+        Command::new("id")
+            .arg("-un")
+            .output()
+            .expect("id -un")
+            .stdout,
+    )
+    .expect("utf-8 username");
+    let user = user.trim().to_owned();
+
+    struct AclGuard(PathBuf);
+    impl Drop for AclGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("/bin/chmod")
+                .args(["-a#", "0"])
+                .arg(&self.0)
+                .status();
+        }
+    }
+    let apply_deny = |target: &Path, deny: &str| -> Option<AclGuard> {
+        let status = Command::new("/bin/chmod")
+            .arg("+a#")
+            .arg("0")
+            .arg(format!("user:{user} deny {deny}"))
+            .arg(target)
+            .status()
+            .ok()?;
+        status.success().then(|| AclGuard(target.to_path_buf()))
+    };
+
+    for deny in ["list", "write,append"] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = native::canonicalize(temp.path()).unwrap();
+        let dir = root.join("session");
+        native::create_dir(&dir).unwrap();
+        let transcript = dir.join("session.jsonl");
+        let journal = dir.join("session.cursors.v1.json");
+        native::write(&transcript, b"base").unwrap();
+
+        let owner = Fs::new(Arc::new(DiskBackend));
+        let lease = owner
+            .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+            .unwrap();
+        let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .open_in(&fs, &transcript)
+            .unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                file.try_append_guarded(&lease, &transcript, b"+").unwrap(),
+                GuardedAppend::Attempted(Ok(()))
+            ));
+        }
+
+        let mut expected = b"base".to_vec();
+        let mut stamp = fs
+            .replace_private_cache(&journal, &expected)
+            .unwrap()
+            .unwrap();
+        for _ in 0..2 {
+            stamp = fs
+                .try_append_private_guarded(&journal, &stamp, &expected, b"+")
+                .unwrap()
+                .unwrap();
+            expected.push(b'+');
+        }
+        let transcript_ino = native::metadata(&transcript).unwrap().ino();
+        let journal_ino = native::metadata(&journal).unwrap().ino();
+
+        // 1. Transcript revocation (ancestor list OR file write,append)
+        let target = if deny == "list" { &root } else { &transcript };
+        let Some(guard) = apply_deny(target, deny) else {
+            // Filesystem without ACL support (e.g. non-APFS/HFS volume).
+            return;
+        };
+        let os_check = if deny == "list" {
+            native::File::open(&root)
+        } else {
+            native::OpenOptions::new().append(true).open(&transcript)
+        };
+        assert_eq!(
+            os_check.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let res = file.try_append_guarded(&lease, &transcript, b"REVOKED");
+        assert!(
+            matches!(
+                res,
+                Ok(GuardedAppend::LeaseFailed(ref e))
+                    | Ok(GuardedAppend::Attempted(Err(ref e)))
+                    if e.kind() == io::ErrorKind::PermissionDenied
+            ),
+            "expected PermissionDenied for transcript ACL deny {deny}, got {res:?}"
+        );
+        drop(guard);
+        assert_eq!(native::read(&transcript).unwrap(), b"base++");
+        assert_eq!(native::metadata(&transcript).unwrap().ino(), transcript_ino);
+
+        // 2. Cursor journal revocation (ancestor list OR file write,append),
+        //    verifying neither warm append nor replace_private_cache mutates or replaces it.
+        let target = if deny == "list" { &root } else { &journal };
+        let guard = apply_deny(target, deny).expect("apply cursor ACL");
+        let os_check = if deny == "list" {
+            native::File::open(&root)
+        } else {
+            native::OpenOptions::new().append(true).open(&journal)
+        };
+        assert_eq!(
+            os_check.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+
+        let append_err = fs
+            .try_append_private_guarded(&journal, &stamp, &expected, b"REVOKED")
+            .unwrap_err();
+        assert_eq!(append_err.kind(), io::ErrorKind::PermissionDenied);
+        let replace_err = fs.replace_private_cache(&journal, b"REPLACED").unwrap_err();
+        assert_eq!(replace_err.kind(), io::ErrorKind::PermissionDenied);
+        // For file-only cursor revocation, unaffected transcript appends must still work.
+        if deny != "list" {
+            assert!(matches!(
+                file.try_append_guarded(&lease, &transcript, b"!").unwrap(),
+                GuardedAppend::Attempted(Ok(()))
+            ));
+        }
+        drop(guard);
+        assert_eq!(native::read(&journal).unwrap(), b"base++");
+        assert_eq!(native::metadata(&journal).unwrap().ino(), journal_ino);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn read_leased_sidecar_snapshot_enforces_lease_fencing_and_clean_disk_invariants() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = native::canonicalize(temp.path()).unwrap();
+    let source = dir.join("session.jsonl");
+    let preferred = dir.join("session.display-name.json");
+    let alternate = dir.join("session.catalog.metadata.json");
+    native::write(&source, b"history\n").unwrap();
+
+    let owner = Fs::new(Arc::new(DiskBackend));
+    let lease = owner
+        .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+
+    // Missing sidecars still return the transcript mtime in one walk.
+    let (sidecar, modified) = fs
+        .read_leased_sidecar_snapshot(&source, &preferred, Some(&alternate))
+        .unwrap()
+        .unwrap();
+    assert!(matches!(sidecar, Sidecar::Missing));
+    assert_eq!(
+        modified,
+        native::metadata(&source).unwrap().modified().unwrap()
+    );
+
+    // Alternate then preferred sidecars are read in priority order.
+    native::write(&alternate, br#"{"title":"generated"}"#).unwrap();
+    assert!(matches!(
+        fs.read_leased_sidecar_snapshot(&source, &preferred, Some(&alternate))
+            .unwrap(),
+        Some((Sidecar::Alternate(ref bytes), _)) if bytes == br#"{"title":"generated"}"#
+    ));
+    native::write(&preferred, br#"{"title":"manual"}"#).unwrap();
+    assert!(matches!(
+        fs.read_leased_sidecar_snapshot(&source, &preferred, Some(&alternate))
+            .unwrap(),
+        Some((Sidecar::Preferred(ref bytes), _)) if bytes == br#"{"title":"manual"}"#
+    ));
+
+    // Symlinked or hard-linked sidecars force fallback (Ok(None)).
+    native::remove_file(&preferred).unwrap();
+    std::os::unix::fs::symlink(&source, &preferred).unwrap();
+    assert!(
+        fs.read_leased_sidecar_snapshot(&source, &preferred, Some(&alternate))
+            .unwrap()
+            .is_none()
+    );
+    native::remove_file(&preferred).unwrap();
+    native::hard_link(&alternate, &preferred).unwrap();
+    assert!(
+        fs.read_leased_sidecar_snapshot(&source, &preferred, Some(&alternate))
+            .unwrap()
+            .is_none()
+    );
+    native::remove_file(&preferred).unwrap();
+
+    // Lease loss must return Err (never serve stale metadata).
+    native::remove_file(dir.join("session.lock")).unwrap();
+    let _winner = owner
+        .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    assert!(
+        fs.read_leased_sidecar_snapshot(&source, &preferred, Some(&alternate))
+            .is_err()
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn try_append_private_guarded_enforces_sync_all_before_returning() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = native::canonicalize(temp.path()).unwrap();
+    let journal = dir.join("session.cursors.v1.json");
+    let faults = Arc::new(Faults::default());
+    let sync_all_count = Arc::new(AtomicUsize::new(0));
+
+    struct GuardedSyncObserver {
+        disk: DiskBackend,
+        faults: Arc<Faults>,
+        sync_all_count: Arc<AtomicUsize>,
+    }
+    struct SyncCountingFile {
+        inner: Box<dyn BackendFile>,
+        faults: Arc<Faults>,
+        sync_all_count: Arc<AtomicUsize>,
+    }
+    impl Read for SyncCountingFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Write for SyncCountingFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for SyncCountingFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl BackendFile for SyncCountingFile {
+        fn metadata(&self) -> io::Result<native::Metadata> {
+            self.inner.metadata()
+        }
+        fn identity(&self) -> io::Result<Option<FileIdentity>> {
+            self.inner.identity()
+        }
+        fn metadata_and_identity(&self) -> io::Result<(native::Metadata, Option<FileIdentity>)> {
+            self.inner.metadata_and_identity()
+        }
+        fn set_len(&self, size: u64) -> io::Result<()> {
+            self.inner.set_len(size)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn sync_all(&self) -> io::Result<()> {
+            self.sync_all_count.fetch_add(1, Ordering::AcqRel);
+            self.faults.check(Point::SyncAll)?;
+            self.inner.sync_all()
+        }
+        fn set_permissions(&self, p: Permissions) -> io::Result<()> {
+            self.inner.set_permissions(p)
+        }
+    }
+    impl Backend for GuardedSyncObserver {
+        fn supports_sibling_append(&self) -> bool {
+            true
+        }
+        fn sibling_identity(
+            &self,
+            path: &Path,
+            pin: &AppendParent,
+        ) -> Option<io::Result<FileIdentity>> {
+            self.disk.sibling_identity(path, pin)
+        }
+        fn open_sibling_append(
+            &self,
+            path: &Path,
+            options: &DiskOpenOptions,
+            pin: &AppendParent,
+        ) -> Option<io::Result<WritePreflight>> {
+            let res = self.disk.open_sibling_append(path, options, pin)?;
+            Some(res.map(|pf| match pf {
+                WritePreflight::Existing(Ok(file)) => {
+                    WritePreflight::Existing(Ok(Box::new(SyncCountingFile {
+                        inner: file,
+                        faults: self.faults.clone(),
+                        sync_all_count: self.sync_all_count.clone(),
+                    }) as Box<dyn BackendFile>))
+                }
+                other => other,
+            }))
+        }
+        fn open(&self, p: &Path, o: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open(p, o)
+        }
+        fn metadata(&self, p: &Path, follow: bool) -> io::Result<native::Metadata> {
+            self.disk.metadata(p, follow)
+        }
+        fn identity(&self, p: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+            self.disk.identity(p, follow)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<DiskEntry>> {
+            self.disk.read_dir(p)
+        }
+        fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+            self.disk.read_link(p)
+        }
+        fn create_dir(&self, p: &Path, private: bool) -> io::Result<()> {
+            self.disk.create_dir(p, private)
+        }
+        fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_dir(p)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename_no_replace(from, to)
+        }
+        fn set_permissions(&self, p: &Path, perm: Permissions) -> io::Result<()> {
+            self.disk.set_permissions(p, perm)
+        }
+        fn sync_directory(&self, p: &Path) -> io::Result<()> {
+            self.disk.sync_directory(p)
+        }
+        fn acquire_lease(&self, r: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+            self.disk.acquire_lease(r)
+        }
+        fn open_beneath(&self, root: &Path, rel: &Path) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open_beneath(root, rel)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.canonicalize(path)
+        }
+    }
+
+    let owner = Fs::new(Arc::new(GuardedSyncObserver {
+        disk: DiskBackend,
+        faults: faults.clone(),
+        sync_all_count: sync_all_count.clone(),
+    }));
+    let lease = owner
+        .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+    let expected = b"{\"v\":1}\n".to_vec();
+    let stamp = fs
+        .replace_private_cache(&journal, &expected)
+        .unwrap()
+        .unwrap();
+
+    // Warm guarded append must invoke sync_all before returning.
+    let before = sync_all_count.load(Ordering::Acquire);
+    let stamp = fs
+        .try_append_private_guarded(&journal, &stamp, &expected, b"record1\n")
+        .unwrap()
+        .unwrap();
+    assert_eq!(sync_all_count.load(Ordering::Acquire), before + 1);
+    let expected = [expected.as_slice(), b"record1\n"].concat();
+    assert_eq!(native::read(&journal).unwrap(), expected);
+
+    // A mismatched expected prefix of identical length must force fallback even
+    // when inode, length, and ctime still match the stored stamp.
+    let mut wrong_expected = expected.clone();
+    wrong_expected[0] ^= 0x01;
+    assert!(
+        fs.try_append_private_guarded(&journal, &stamp, &wrong_expected, b"bad\n")
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(native::read(&journal).unwrap(), expected);
+
+    // SyncAll failure must roll back the partial record cleanly.
+    faults.arm(Point::SyncAll, libc::EIO);
+    let err = fs
+        .try_append_private_guarded(&journal, &stamp, &expected, b"torn\n")
+        .unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::EIO));
+    assert_eq!(native::read(&journal).unwrap(), expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn try_append_private_guarded_rejects_post_sync_rename_and_unlocked_replace_checks_target() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Barrier;
+
+    // 1. Renaming the journal aside during sync_all must not return a durable stamp.
+    let temp = tempfile::tempdir().unwrap();
+    let dir = native::canonicalize(temp.path()).unwrap();
+    let journal = dir.join("session.cursors.v1.json");
+    let moved = dir.join("moved.cursors.v1.json");
+    let entered = Arc::new(Barrier::new(2));
+    let resume = Arc::new(Barrier::new(2));
+
+    struct SyncPauseBackend {
+        disk: DiskBackend,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    struct SyncPauseFile {
+        inner: Box<dyn BackendFile>,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        armed: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Read for SyncPauseFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Write for SyncPauseFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for SyncPauseFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl BackendFile for SyncPauseFile {
+        fn metadata(&self) -> io::Result<native::Metadata> {
+            self.inner.metadata()
+        }
+        fn identity(&self) -> io::Result<Option<FileIdentity>> {
+            self.inner.identity()
+        }
+        fn metadata_and_identity(&self) -> io::Result<(native::Metadata, Option<FileIdentity>)> {
+            self.inner.metadata_and_identity()
+        }
+        fn set_len(&self, size: u64) -> io::Result<()> {
+            self.inner.set_len(size)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn sync_all(&self) -> io::Result<()> {
+            if self.armed.swap(false, Ordering::AcqRel) {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            self.inner.sync_all()
+        }
+        fn set_permissions(&self, p: Permissions) -> io::Result<()> {
+            self.inner.set_permissions(p)
+        }
+    }
+    impl Backend for SyncPauseBackend {
+        fn supports_sibling_append(&self) -> bool {
+            true
+        }
+        fn sibling_identity(
+            &self,
+            path: &Path,
+            pin: &AppendParent,
+        ) -> Option<io::Result<FileIdentity>> {
+            self.disk.sibling_identity(path, pin)
+        }
+        fn open_sibling_append(
+            &self,
+            path: &Path,
+            options: &DiskOpenOptions,
+            pin: &AppendParent,
+        ) -> Option<io::Result<WritePreflight>> {
+            let res = self.disk.open_sibling_append(path, options, pin)?;
+            Some(res.map(|pf| match pf {
+                WritePreflight::Existing(Ok(file)) => {
+                    WritePreflight::Existing(Ok(Box::new(SyncPauseFile {
+                        inner: file,
+                        entered: self.entered.clone(),
+                        resume: self.resume.clone(),
+                        armed: self.armed.clone(),
+                    }) as Box<dyn BackendFile>))
+                }
+                other => other,
+            }))
+        }
+        fn open(&self, p: &Path, o: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+            let f = self.disk.open(p, o)?;
+            if o.create_new {
+                return Ok(Box::new(SyncPauseFile {
+                    inner: f,
+                    entered: self.entered.clone(),
+                    resume: self.resume.clone(),
+                    armed: self.armed.clone(),
+                }));
+            }
+            Ok(f)
+        }
+        fn metadata(&self, p: &Path, follow: bool) -> io::Result<native::Metadata> {
+            self.disk.metadata(p, follow)
+        }
+        fn identity(&self, p: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+            self.disk.identity(p, follow)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<DiskEntry>> {
+            self.disk.read_dir(p)
+        }
+        fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+            self.disk.read_link(p)
+        }
+        fn create_dir(&self, p: &Path, private: bool) -> io::Result<()> {
+            self.disk.create_dir(p, private)
+        }
+        fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_dir(p)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename_no_replace(from, to)
+        }
+        fn set_permissions(&self, p: &Path, perm: Permissions) -> io::Result<()> {
+            self.disk.set_permissions(p, perm)
+        }
+        fn sync_directory(&self, p: &Path) -> io::Result<()> {
+            self.disk.sync_directory(p)
+        }
+        fn acquire_lease(&self, r: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+            self.disk.acquire_lease(r)
+        }
+        fn open_beneath(&self, root: &Path, rel: &Path) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open_beneath(root, rel)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.canonicalize(path)
+        }
+    }
+
+    let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let owner = Fs::new(Arc::new(SyncPauseBackend {
+        disk: DiskBackend,
+        entered: entered.clone(),
+        resume: resume.clone(),
+        armed: armed.clone(),
+    }));
+    let lease = owner
+        .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+    let expected = b"{\"v\":1}\n".to_vec();
+    let stamp = fs
+        .replace_private_cache(&journal, &expected)
+        .unwrap()
+        .unwrap();
+
+    armed.store(true, Ordering::Release);
+    std::thread::scope(|scope| {
+        let append =
+            scope.spawn(|| fs.try_append_private_guarded(&journal, &stamp, &expected, b"record\n"));
+        entered.wait();
+        native::rename(&journal, &moved).unwrap();
+        native::write(&journal, b"replacement").unwrap();
+        resume.wait();
+        assert!(!matches!(append.join().unwrap(), Ok(Some(_))));
+    });
+    assert_eq!(native::read(&journal).unwrap(), b"replacement");
+
+    // 2. Making the target read-only during unlocked staging must reject
+    //    publication rather than renaming over the read-only destination.
+    let target = dir.join("target.json");
+    fs.replace_private(&target, b"old").unwrap();
+    armed.store(true, Ordering::Release);
+    std::thread::scope(|scope| {
+        let put = scope.spawn(|| fs.replace_private(&target, b"new"));
+        entered.wait();
+        native::set_permissions(&target, Permissions::from_mode(0o400)).unwrap();
+        resume.wait();
+        let err = put.join().unwrap().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+    });
+    native::set_permissions(&target, Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(native::read(&target).unwrap(), b"old");
+
+    // 3. A writable handle opened while unlocked staging is paused must be
+    //    detached when a bufferable staging failure accepts the replacement.
+    let detached_target = dir.join("detached.json");
+    fs.replace_private(&detached_target, b"old").unwrap();
+    struct StageFailBackend {
+        disk: DiskBackend,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        pause_armed: Arc<std::sync::atomic::AtomicBool>,
+        fail_sync_once: Arc<std::sync::atomic::AtomicBool>,
+        fail_dir_sync: Arc<std::sync::atomic::AtomicBool>,
+    }
+    struct StageFailFile {
+        inner: Box<dyn BackendFile>,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        pause_armed: Arc<std::sync::atomic::AtomicBool>,
+        fail_sync_once: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Read for StageFailFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Write for StageFailFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for StageFailFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl BackendFile for StageFailFile {
+        fn metadata(&self) -> io::Result<native::Metadata> {
+            self.inner.metadata()
+        }
+        fn identity(&self) -> io::Result<Option<FileIdentity>> {
+            self.inner.identity()
+        }
+        fn metadata_and_identity(&self) -> io::Result<(native::Metadata, Option<FileIdentity>)> {
+            self.inner.metadata_and_identity()
+        }
+        fn set_len(&self, size: u64) -> io::Result<()> {
+            self.inner.set_len(size)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn sync_all(&self) -> io::Result<()> {
+            if self.pause_armed.swap(false, Ordering::AcqRel) {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            if self.fail_sync_once.swap(false, Ordering::AcqRel) {
+                return Err(io::Error::from_raw_os_error(libc::ENOSPC));
+            }
+            self.inner.sync_all()
+        }
+        fn set_permissions(&self, p: Permissions) -> io::Result<()> {
+            self.inner.set_permissions(p)
+        }
+    }
+    impl Backend for StageFailBackend {
+        fn open(&self, p: &Path, o: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+            let f = self.disk.open(p, o)?;
+            if o.create_new {
+                return Ok(Box::new(StageFailFile {
+                    inner: f,
+                    entered: self.entered.clone(),
+                    resume: self.resume.clone(),
+                    pause_armed: self.pause_armed.clone(),
+                    fail_sync_once: self.fail_sync_once.clone(),
+                }));
+            }
+            Ok(f)
+        }
+        fn metadata(&self, p: &Path, follow: bool) -> io::Result<native::Metadata> {
+            self.disk.metadata(p, follow)
+        }
+        fn identity(&self, p: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+            self.disk.identity(p, follow)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<DiskEntry>> {
+            self.disk.read_dir(p)
+        }
+        fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+            self.disk.read_link(p)
+        }
+        fn create_dir(&self, p: &Path, private: bool) -> io::Result<()> {
+            self.disk.create_dir(p, private)
+        }
+        fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_dir(p)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename_no_replace(from, to)
+        }
+        fn set_permissions(&self, p: &Path, perm: Permissions) -> io::Result<()> {
+            self.disk.set_permissions(p, perm)
+        }
+        fn sync_directory(&self, p: &Path) -> io::Result<()> {
+            if self.fail_dir_sync.load(Ordering::Acquire) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            self.disk.sync_directory(p)
+        }
+        fn acquire_lease(&self, r: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+            self.disk.acquire_lease(r)
+        }
+        fn open_beneath(&self, root: &Path, rel: &Path) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open_beneath(root, rel)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.canonicalize(path)
+        }
+    }
+
+    let pause_armed = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_sync_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let fail_dir_sync = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let entered2 = Arc::new(Barrier::new(2));
+    let resume2 = Arc::new(Barrier::new(2));
+    let owner2 = Fs::new(Arc::new(StageFailBackend {
+        disk: DiskBackend,
+        entered: entered2.clone(),
+        resume: resume2.clone(),
+        pause_armed: pause_armed.clone(),
+        fail_sync_once: fail_sync_once.clone(),
+        fail_dir_sync: fail_dir_sync.clone(),
+    }));
+    let lease2 = owner2
+        .acquire_lease(dir.join("session2.lock"), &dir, LeaseMode::CreateNew)
+        .unwrap();
+    let fs2 = owner2.best_effort(16_384, 64).guarded(&lease2).unwrap();
+    let detach_path = dir.join("detach2.json");
+    native::write(&detach_path, b"old").unwrap();
+    std::thread::scope(|scope| {
+        let put = scope.spawn(|| fs2.replace_private(&detach_path, b"new"));
+        entered2.wait();
+        let mut old_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open_in(&fs2, &detach_path)
+            .unwrap();
+        resume2.wait();
+        put.join().unwrap().unwrap();
+        // Old handle was detached when the buffered replacement was accepted.
+        old_handle.write_all(b"stale-old").unwrap();
+    });
+    assert_eq!(fs2.recover().remaining_operations, 0);
+    assert_eq!(fs2.read(&detach_path).unwrap(), b"new");
+
+    // 4. A directory-sync failure after rename queues only `Action::Sync` and
+    //    must not resurrect a subsequently deleted file.
+    let dir_sync_path = dir.join("dirsync.json");
+    fail_dir_sync.store(true, Ordering::Release);
+    fs2.replace_private(&dir_sync_path, b"published").unwrap();
+    fs2.remove_file(&dir_sync_path).unwrap();
+    fail_dir_sync.store(false, Ordering::Release);
+    assert_eq!(fs2.recover().remaining_operations, 0);
+    assert_eq!(
+        fs2.metadata(&dir_sync_path).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_fast_paths_recheck_live_authority_and_names_at_write_and_sync_boundaries() {
+    use std::sync::Barrier;
+    use std::sync::atomic::AtomicBool;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Hook {
+        None,
+        PauseAfterPrefixRead,
+        PauseAfterSiblingOpen,
+        FailPublishedMetaOnce,
+        PauseInDirSync,
+    }
+    struct BoundaryBackend {
+        disk: DiskBackend,
+        hook: Arc<Mutex<Hook>>,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        fired: Arc<AtomicBool>,
+    }
+    struct BoundaryFile {
+        inner: Box<dyn BackendFile>,
+        hook: Arc<Mutex<Hook>>,
+        entered: Arc<Barrier>,
+        resume: Arc<Barrier>,
+        fired: Arc<AtomicBool>,
+        is_temp: bool,
+    }
+    impl Read for BoundaryFile {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.inner.read(buf)?;
+            if n == 0
+                && *self.hook.lock().unwrap() == Hook::PauseAfterPrefixRead
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            Ok(n)
+        }
+    }
+    impl Write for BoundaryFile {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    impl Seek for BoundaryFile {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl BackendFile for BoundaryFile {
+        fn metadata(&self) -> io::Result<native::Metadata> {
+            self.inner.metadata()
+        }
+        fn identity(&self) -> io::Result<Option<FileIdentity>> {
+            self.inner.identity()
+        }
+        fn metadata_and_identity(&self) -> io::Result<(native::Metadata, Option<FileIdentity>)> {
+            if self.is_temp
+                && *self.hook.lock().unwrap() == Hook::FailPublishedMetaOnce
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
+            }
+            let res = self.inner.metadata_and_identity()?;
+            if !self.is_temp
+                && *self.hook.lock().unwrap() == Hook::PauseAfterSiblingOpen
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            Ok(res)
+        }
+        fn set_len(&self, size: u64) -> io::Result<()> {
+            self.inner.set_len(size)
+        }
+        fn sync_data(&self) -> io::Result<()> {
+            self.inner.sync_data()
+        }
+        fn sync_all(&self) -> io::Result<()> {
+            self.inner.sync_all()
+        }
+        fn set_permissions(&self, p: Permissions) -> io::Result<()> {
+            self.inner.set_permissions(p)
+        }
+    }
+    impl Backend for BoundaryBackend {
+        fn supports_sibling_append(&self) -> bool {
+            true
+        }
+        fn sibling_identity(
+            &self,
+            path: &Path,
+            pin: &AppendParent,
+        ) -> Option<io::Result<FileIdentity>> {
+            self.disk.sibling_identity(path, pin)
+        }
+        fn open_sibling_append(
+            &self,
+            path: &Path,
+            options: &DiskOpenOptions,
+            pin: &AppendParent,
+        ) -> Option<io::Result<WritePreflight>> {
+            let res = self.disk.open_sibling_append(path, options, pin)?;
+            Some(res.map(|pf| match pf {
+                WritePreflight::Existing(Ok(file)) => {
+                    WritePreflight::Existing(Ok(Box::new(BoundaryFile {
+                        inner: file,
+                        hook: self.hook.clone(),
+                        entered: self.entered.clone(),
+                        resume: self.resume.clone(),
+                        fired: self.fired.clone(),
+                        is_temp: false,
+                    }) as Box<dyn BackendFile>))
+                }
+                other => other,
+            }))
+        }
+        fn open(&self, p: &Path, o: &DiskOpenOptions) -> io::Result<Box<dyn BackendFile>> {
+            let f = self.disk.open(p, o)?;
+            if o.create_new {
+                return Ok(Box::new(BoundaryFile {
+                    inner: f,
+                    hook: self.hook.clone(),
+                    entered: self.entered.clone(),
+                    resume: self.resume.clone(),
+                    fired: self.fired.clone(),
+                    is_temp: true,
+                }));
+            }
+            Ok(f)
+        }
+        fn metadata(&self, p: &Path, follow: bool) -> io::Result<native::Metadata> {
+            self.disk.metadata(p, follow)
+        }
+        fn identity(&self, p: &Path, follow: bool) -> io::Result<Option<FileIdentity>> {
+            self.disk.identity(p, follow)
+        }
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<DiskEntry>> {
+            self.disk.read_dir(p)
+        }
+        fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+            self.disk.read_link(p)
+        }
+        fn create_dir(&self, p: &Path, private: bool) -> io::Result<()> {
+            self.disk.create_dir(p, private)
+        }
+        fn remove_file(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_file(p)
+        }
+        fn remove_dir(&self, p: &Path) -> io::Result<()> {
+            self.disk.remove_dir(p)
+        }
+        fn rename(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename(from, to)
+        }
+        fn rename_no_replace(&self, from: &Path, to: &Path) -> io::Result<()> {
+            self.disk.rename_no_replace(from, to)
+        }
+        fn set_permissions(&self, p: &Path, perm: Permissions) -> io::Result<()> {
+            self.disk.set_permissions(p, perm)
+        }
+        fn sync_directory(&self, p: &Path) -> io::Result<()> {
+            if *self.hook.lock().unwrap() == Hook::PauseInDirSync
+                && !self.fired.swap(true, Ordering::AcqRel)
+            {
+                self.entered.wait();
+                self.resume.wait();
+            }
+            self.disk.sync_directory(p)
+        }
+        fn acquire_lease(&self, r: &LeaseRequest) -> io::Result<Box<dyn BackendLease>> {
+            self.disk.acquire_lease(r)
+        }
+        fn open_beneath(&self, root: &Path, rel: &Path) -> io::Result<Box<dyn BackendFile>> {
+            self.disk.open_beneath(root, rel)
+        }
+        fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
+            self.disk.canonicalize(path)
+        }
+    }
+
+    let make_env = || {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = native::canonicalize(temp.path()).unwrap();
+        let hook = Arc::new(Mutex::new(Hook::None));
+        let entered = Arc::new(Barrier::new(2));
+        let resume = Arc::new(Barrier::new(2));
+        let fired = Arc::new(AtomicBool::new(false));
+        let owner = Fs::new(Arc::new(BoundaryBackend {
+            disk: DiskBackend,
+            hook: hook.clone(),
+            entered: entered.clone(),
+            resume: resume.clone(),
+            fired: fired.clone(),
+        }));
+        let lock_path = dir.join("session.lock");
+        let lease = owner
+            .acquire_lease(&lock_path, &dir, LeaseMode::CreateNew)
+            .unwrap();
+        let fs = owner.best_effort(16_384, 64).guarded(&lease).unwrap();
+        (temp, dir, owner, lease, fs, hook, entered, resume, fired)
+    };
+
+    // 1. Lease replacement by another process during cursor prefix read must fence before writing.
+    {
+        let (_temp, dir, _owner, _lease, fs, hook, entered, resume, fired) = make_env();
+        let journal = dir.join("s.cursors.v1.json");
+        let expected = b"{\"v\":1}\n".to_vec();
+        let stamp = fs
+            .replace_private_cache(&journal, &expected)
+            .unwrap()
+            .unwrap();
+        *hook.lock().unwrap() = Hook::PauseAfterPrefixRead;
+        fired.store(false, Ordering::Release);
+        let other_process = Fs::new(Arc::new(DiskBackend));
+        std::thread::scope(|scope| {
+            let append = scope
+                .spawn(|| fs.try_append_private_guarded(&journal, &stamp, &expected, b"stale\n"));
+            entered.wait();
+            native::remove_file(dir.join("session.lock")).unwrap();
+            let _winner = other_process
+                .acquire_lease(dir.join("session.lock"), &dir, LeaseMode::CreateNew)
+                .unwrap();
+            resume.wait();
+            assert!(append.join().unwrap().is_err());
+        });
+        assert_eq!(native::read(&journal).unwrap(), expected);
+    }
+
+    // 2. External rename after sibling open in try_append_guarded must not append to moved file.
+    {
+        let (_temp, dir, _owner, lease, fs, hook, entered, resume, fired) = make_env();
+        let transcript = dir.join("s.jsonl");
+        let moved = dir.join("moved.jsonl");
+        native::write(&transcript, b"old").unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .append(true)
+            .open_in(&fs, &transcript)
+            .unwrap();
+        *hook.lock().unwrap() = Hook::PauseAfterSiblingOpen;
+        fired.store(false, Ordering::Release);
+        std::thread::scope(|scope| {
+            let append =
+                scope.spawn(|| file.try_append_guarded(&lease, &transcript, b"new-record\n"));
+            entered.wait();
+            native::rename(&transcript, &moved).unwrap();
+            native::write(&transcript, b"replacement").unwrap();
+            resume.wait();
+            assert!(matches!(
+                append.join().unwrap().unwrap(),
+                GuardedAppend::Fallback
+            ));
+        });
+        assert_eq!(native::read(&moved).unwrap(), b"old");
+        assert_eq!(native::read(&transcript).unwrap(), b"replacement");
+    }
+
+    // 3. Metadata error on the published descriptor after rename must not requeue stage 2.
+    {
+        let (_temp, dir, _owner, _lease, fs, hook, _entered, _resume, fired) = make_env();
+        let journal = dir.join("s.cursors.v1.json");
+        *hook.lock().unwrap() = Hook::FailPublishedMetaOnce;
+        fired.store(false, Ordering::Release);
+        assert!(
+            fs.replace_private_cache(&journal, b"snapshot")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(native::read(&journal).unwrap(), b"snapshot");
+        assert_eq!(fs.recover().remaining_operations, 0);
+    }
+
+    // 4. Moving the journal aside during directory sync must not return a durable cache stamp.
+    {
+        let (_temp, dir, _owner, _lease, fs, hook, entered, resume, fired) = make_env();
+        let journal = dir.join("s.cursors.v1.json");
+        let moved = dir.join("moved.cursors.v1.json");
+        *hook.lock().unwrap() = Hook::PauseInDirSync;
+        fired.store(false, Ordering::Release);
+        std::thread::scope(|scope| {
+            let put = scope.spawn(|| fs.replace_private_cache(&journal, b"snapshot"));
+            entered.wait();
+            native::rename(&journal, &moved).unwrap();
+            native::write(&journal, b"replacement").unwrap();
+            resume.wait();
+            assert!(!matches!(put.join().unwrap(), Ok(Some(_))));
+        });
+        assert_eq!(native::read(&journal).unwrap(), b"replacement");
+    }
 }

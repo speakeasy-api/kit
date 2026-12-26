@@ -5,7 +5,10 @@
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex, MutexGuard, OnceLock},
+    sync::{
+        Arc, Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use agentkit_tools_core::ToolRequest;
@@ -85,13 +88,19 @@ impl Routes {
         }
     }
 
+    fn buses(&self, session: &str) -> Option<Arc<Buses>> {
+        self.lock()
+            .get(session)
+            .map(|route| Arc::clone(&route.buses))
+    }
+
+    #[cfg(test)]
     fn senders(
         &self,
         session: &str,
     ) -> Option<(broadcast::Sender<Update>, broadcast::Sender<Update>)> {
-        self.lock()
-            .get(session)
-            .map(|route| (route.buses.v1.clone(), route.buses.v2.clone()))
+        self.buses(session)
+            .map(|buses| (buses.v1.clone(), buses.v2.clone()))
     }
 
     fn subscriber_count(&self, session: &str) -> usize {
@@ -147,6 +156,14 @@ fn routes() -> &'static Routes {
 struct Buses {
     v1: broadcast::Sender<Update>,
     v2: broadcast::Sender<Update>,
+    // Two-phase publication counters synchronized with the forwarder's drain
+    // watermark: `publish_started` increments before `broadcast::Sender::send`
+    // and `publish_completed` increments after. `Subscription::drain` skips the
+    // actor fence only when `publish_started == last_drained`, where
+    // `last_drained` advances only to a `publish_completed` watermark captured
+    // before draining the receiver to empty (or before subscribing).
+    publish_started: AtomicU64,
+    publish_completed: AtomicU64,
 }
 
 impl Buses {
@@ -154,22 +171,29 @@ impl Buses {
         Self {
             v1: broadcast::channel(CAPACITY).0,
             v2: broadcast::channel(CAPACITY).0,
+            publish_started: AtomicU64::new(0),
+            publish_completed: AtomicU64::new(0),
         }
     }
 }
 
 fn publish(update: Update) {
-    if let Some((v1, v2)) = routes().senders(&update.session) {
-        let send_v1 = !update.v2_only() && v1.receiver_count() > 0;
-        let send_v2 = v2.receiver_count() > 0;
-        if send_v1 && send_v2 {
-            let _ = v1.send(update.clone());
-            let _ = v2.send(update);
-        } else if send_v1 {
-            let _ = v1.send(update);
-        } else if send_v2 {
-            let _ = v2.send(update);
+    if let Some(buses) = routes().buses(&update.session) {
+        let send_v1 = !update.v2_only() && buses.v1.receiver_count() > 0;
+        let send_v2 = buses.v2.receiver_count() > 0;
+        if !send_v1 && !send_v2 {
+            return;
         }
+        buses.publish_started.fetch_add(1, Ordering::SeqCst);
+        if send_v1 && send_v2 {
+            let _ = buses.v1.send(update.clone());
+            let _ = buses.v2.send(update);
+        } else if send_v1 {
+            let _ = buses.v1.send(update);
+        } else if send_v2 {
+            let _ = buses.v2.send(update);
+        }
+        buses.publish_completed.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -450,6 +474,8 @@ impl Update {
 pub(super) struct Subscription {
     task: tokio::task::JoinHandle<()>,
     drains: tokio::sync::mpsc::Sender<Drain>,
+    buses: Arc<Buses>,
+    last_drained: Arc<AtomicU64>,
 }
 
 type Drain = tokio::sync::oneshot::Sender<Result<(), agentkit_acp::AcpRuntimeError>>;
@@ -457,8 +483,12 @@ type Drain = tokio::sync::oneshot::Sender<Result<(), agentkit_acp::AcpRuntimeErr
 impl Subscription {
     pub(super) fn start(session: String, send: impl Fn(Update) -> bool + Send + 'static) -> Self {
         let registration = routes().register(session.clone());
+        let initial = registration
+            .buses()
+            .publish_completed
+            .load(Ordering::SeqCst);
         let receiver = registration.buses().v1.subscribe();
-        Self::with_receiver(receiver, registration, session, send)
+        Self::with_receiver_at(receiver, registration, session, send, initial)
     }
 
     pub(super) fn start_v2(
@@ -466,29 +496,64 @@ impl Subscription {
         send: impl Fn(Update) -> bool + Send + 'static,
     ) -> Self {
         let registration = routes().register(session.clone());
+        let initial = registration
+            .buses()
+            .publish_completed
+            .load(Ordering::SeqCst);
         let receiver = registration.buses().v2.subscribe();
-        Self::with_receiver(receiver, registration, session, send)
+        Self::with_receiver_at(receiver, registration, session, send, initial)
     }
 
+    #[cfg(test)]
     fn with_receiver(
         receiver: broadcast::Receiver<Update>,
         registration: Registration,
         session: String,
         send: impl Fn(Update) -> bool + Send + 'static,
     ) -> Self {
+        // Callers passing an already-subscribed receiver may already have frames
+        // queued on it; start at 0 so the first drain always fences the actor.
+        Self::with_receiver_at(receiver, registration, session, send, 0)
+    }
+
+    fn with_receiver_at(
+        receiver: broadcast::Receiver<Update>,
+        registration: Registration,
+        session: String,
+        send: impl Fn(Update) -> bool + Send + 'static,
+        initial_drained: u64,
+    ) -> Self {
+        let buses = Arc::clone(&registration.buses);
+        let last_drained = Arc::new(AtomicU64::new(initial_drained));
+        let actor_buses = Arc::clone(&buses);
+        let actor_drained = Arc::clone(&last_drained);
         let (drains, commands) = tokio::sync::mpsc::channel(1);
         Self {
             task: tokio::spawn(async move {
                 let _registration = registration;
-                forward(receiver, session, send, commands).await;
+                forward(
+                    receiver,
+                    session,
+                    send,
+                    commands,
+                    actor_buses,
+                    actor_drained,
+                )
+                .await;
             }),
             drains,
+            buses,
+            last_drained,
         }
     }
 
     /// Fence already-published frames, not running tools. Only session finalization
     /// waits here; publication from an invocation stays synchronous and bounded.
     pub(super) async fn drain(&self) -> Result<(), agentkit_acp::AcpRuntimeError> {
+        let started = self.buses.publish_started.load(Ordering::SeqCst);
+        if started == self.last_drained.load(Ordering::SeqCst) && !self.task.is_finished() {
+            return Ok(());
+        }
         let (reply, response) = tokio::sync::oneshot::channel();
         self.drains
             .send(reply)
@@ -513,6 +578,8 @@ async fn forward(
     session: String,
     send: impl Fn(Update) -> bool,
     mut drains: tokio::sync::mpsc::Receiver<Drain>,
+    buses: Arc<Buses>,
+    last_drained: Arc<AtomicU64>,
 ) {
     use futures_util::future::{Either, select};
     let mut active = HashMap::new();
@@ -538,13 +605,22 @@ async fn forward(
         };
         match next {
             Either::Left(reply) => {
+                // Capture the completed-publication watermark BEFORE draining so
+                // every publication included in `watermark` is already visible in
+                // `receiver` and guaranteed to be delivered if we drain to empty.
+                let watermark = buses.publish_completed.load(Ordering::SeqCst);
                 // Snapshot the pending work: concurrent background tools must not
                 // turn this fence into an unbounded wait for future publication.
                 let mut result = Ok(());
-                for _ in 0..receiver.len().min(CAPACITY) {
+                let pending = receiver.len();
+                let mut drained_all = pending <= CAPACITY;
+                for _ in 0..pending.min(CAPACITY) {
                     let event = match receiver.try_recv() {
                         Ok(update) => Ok(update),
-                        Err(broadcast::error::TryRecvError::Empty) => break,
+                        Err(broadcast::error::TryRecvError::Empty) => {
+                            drained_all = true;
+                            break;
+                        }
                         Err(broadcast::error::TryRecvError::Lagged(n)) => {
                             Err(broadcast::error::RecvError::Lagged(n))
                         }
@@ -563,6 +639,9 @@ async fn forward(
                     if result.is_err() {
                         break;
                     }
+                }
+                if result.is_ok() && drained_all {
+                    last_drained.fetch_max(watermark, Ordering::SeqCst);
                 }
                 let failed = result.is_err();
                 let _ = reply.send(result);

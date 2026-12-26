@@ -1629,6 +1629,32 @@ fn plugin_skills_join_the_catalog_without_broadening_discovery() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn discovery_rejects_skills_below_a_retargeted_root() {
+    use std::os::unix::fs::symlink;
+
+    let temp = tempfile::tempdir().unwrap();
+    let initial = temp.path().join("initial");
+    let outside = temp.path().join("outside");
+    let root = temp.path().join("skills");
+    write_skill(&initial.join("demo"), "demo", "Original skill.", "safe");
+    write_skill(&outside.join("demo"), "demo", "Outside skill.", "outside");
+    symlink(&initial, &root).unwrap();
+    let roots = [root.clone()];
+    let canonical = [std::fs::canonicalize(&root).unwrap()];
+    let registry = || {
+        super::build_skill_registry_with_canonical_defaults(&roots, &canonical, &[], &[], &[true])
+    };
+    assert!(registry().discover_skills().await.has_skills());
+
+    // The skill directory itself is ordinary in both trees. Only its ancestor changed.
+    let pending = registry();
+    std::fs::remove_file(&root).unwrap();
+    symlink(outside, root).unwrap();
+    assert!(!pending.discover_skills().await.has_skills());
+}
+
+#[cfg(unix)]
 #[test]
 fn plugin_skill_symlink_retargeting_fails_closed() {
     use std::os::unix::fs::symlink;
@@ -2752,7 +2778,7 @@ async fn background_registration_waker_unwind_cleans_up_without_poison() {
     let jobs = &compose.backgroundable.background_jobs;
     let wake = Arc::new(ReenterAndPanic(jobs.clone(), AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&wake));
-    let mut waiting = Box::pin(jobs.activity_after(jobs.activity().generation));
+    let mut waiting = std::pin::pin!(jobs.activity_after(jobs.activity().generation));
     assert!(
         waiting
             .as_mut()
@@ -2816,12 +2842,12 @@ async fn background_finish_and_acknowledgement_wake_with_committed_state() {
     let observe = Arc::new(ObserveDebt(jobs.clone(), AtomicBool::new(false)));
     let waker = Waker::from(Arc::clone(&observe));
     let mut context = Context::from_waker(&waker);
-    let mut waiting = Box::pin(jobs.activity_after(jobs.activity().generation));
+    let mut waiting = std::pin::pin!(jobs.activity_after(jobs.activity().generation));
     assert!(waiting.as_mut().poll(&mut context).is_pending());
     jobs.finish_for_test("terminal");
     assert!(observe.1.load(Ordering::SeqCst));
     assert!(waiting.as_mut().poll(&mut context).is_ready());
-    let mut waiting = Box::pin(jobs.activity_after(jobs.activity().generation));
+    let mut waiting = std::pin::pin!(jobs.activity_after(jobs.activity().generation));
     assert!(waiting.as_mut().poll(&mut context).is_pending());
     jobs.acknowledge_terminal(&ToolCallId::new("terminal"));
     assert!(!observe.1.load(Ordering::SeqCst));

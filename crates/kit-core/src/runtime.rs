@@ -4297,7 +4297,8 @@ fn build_skill_registry_with_canonical_defaults(
         .map(|(path, _)| path.clone())
         .collect();
     SkillRegistry::from_paths(roots).with_filter(move |skill: &agentkit_tool_skills::Skill| {
-        let Ok(base) = crate::resilient_fs::canonicalize(&skill.base_dir) else {
+        let Ok(base) = crate::resilient_fs::global().canonicalize_disk_ready(&skill.base_dir)
+        else {
             return false;
         };
         if canonical_defaults
@@ -4732,9 +4733,14 @@ impl BackgroundableCompose {
                 Err(poisoned) => poisoned.into_inner(),
             };
             if let Some(cached) = guard.as_ref()
-                && ((Arc::ptr_eq(&cached.inner_spec, &inner_spec)
-                    && Arc::ptr_eq(&cached.hidden_specs, &hidden_specs))
-                    || (cached.inner_spec == inner_spec && cached.hidden_specs == hidden_specs))
+                && (Arc::ptr_eq(&cached.inner_spec, &inner_spec) || cached.inner_spec == inner_spec)
+                && (Arc::ptr_eq(&cached.hidden_specs, &hidden_specs)
+                    || (cached.hidden_specs.len() == hidden_specs.len()
+                        && cached
+                            .hidden_specs
+                            .iter()
+                            .zip(hidden_specs.iter())
+                            .all(|(a, b)| Arc::ptr_eq(a, b) || a == b)))
             {
                 return Some(ResolvedComposeSpec {
                     spec: Arc::clone(&cached.spec),

@@ -91,7 +91,7 @@ impl super::Hooks {
 
     /// Deliver only settled message effects, including outcomes with deny effects.
     pub(super) fn deliver_messages(&self, session: &str, messages: &[MessageEffect]) {
-        for message in messages {
+        for message in messages.iter().filter(|m| !m.text.trim().is_empty()) {
             self.messages.deliver(session, Level::Info, &message.text);
         }
     }

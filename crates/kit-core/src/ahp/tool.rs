@@ -338,10 +338,10 @@ impl HookedTool {
         {
             return ToolExecutionOutcome::Failed(ToolError::Cancelled);
         }
-        let edited = match self.hooks.settle(
+        let (edited, denial) = match self.hooks.messages.settle_event(
+            request.session_id.as_str(),
             EventType::ToolAfter,
             result,
-            request.session_id.as_str(),
             disposition,
         ) {
             Ok(edited) => edited,
@@ -353,6 +353,8 @@ impl HookedTool {
             }
             Err(_) => return outcome,
         };
+        self.hooks
+            .deliver_messages(request.session_id.as_str(), &edited.outcome.messages);
         if !edited.outcome.stopped
             && !edited.outcome.is_denied()
             && let Err(error) = super::enqueue_injections(producer, &edited.outcome)
@@ -375,7 +377,9 @@ impl HookedTool {
             return outcome;
         }
         if edited.outcome.stopped || edited.outcome.is_denied() {
-            return blocked("tool output blocked by tool.after hook".into());
+            return blocked(
+                denial.unwrap_or_else(|| "tool output blocked by tool.after hook".into()),
+            );
         }
         if !super::has_modification(&edited) {
             return outcome;

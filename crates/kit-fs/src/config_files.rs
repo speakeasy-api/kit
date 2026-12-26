@@ -80,6 +80,26 @@ pub fn read_in(filesystem: &crate::resilient_fs::Fs, path: &Path) -> io::Result<
     filesystem.read(resolve_in(filesystem, path, &mut 0, false)?)
 }
 
+/// Read an optional configuration source, distinguishing absence from errors.
+pub fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
+    read_optional_in(crate::resilient_fs::global(), path)
+}
+
+pub(crate) fn read_optional_in(
+    filesystem: &crate::resilient_fs::Fs,
+    path: &Path,
+) -> io::Result<Option<Vec<u8>>> {
+    #[cfg(unix)]
+    if filesystem.missing_plain_config(path)? {
+        return Ok(None);
+    }
+    match read_in(filesystem, path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 pub fn read(path: &Path) -> io::Result<Vec<u8>> {
     read_in(crate::resilient_fs::global(), path)
 }
@@ -119,6 +139,38 @@ pub fn resolve_for_write(path: &Path) -> io::Result<std::path::PathBuf> {
 mod tests {
     use super::resolve_for_write;
     use std::io::ErrorKind;
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_config_respects_ancestor_access_and_later_symlinks() {
+        use crate::resilient_fs::{DiskBackend, Fs};
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::sync::Arc;
+
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let dir = root.join("private");
+        fs::create_dir_all(dir.join("child")).unwrap();
+        let path = dir.join("child/config.toml");
+        let disk = Fs::new(Arc::new(DiskBackend));
+        assert_eq!(super::read_optional_in(&disk, &path).unwrap(), None);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o100)).unwrap();
+        if fs::File::open(&dir).is_err() {
+            assert_eq!(
+                super::read_optional_in(&disk, &path).unwrap_err().kind(),
+                ErrorKind::PermissionDenied
+            );
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink("../target", &path).unwrap();
+        assert_eq!(super::read_optional_in(&disk, &path).unwrap(), None);
+        fs::write(dir.join("target"), b"settings").unwrap();
+        assert_eq!(
+            super::read_optional_in(&disk, &path).unwrap().unwrap(),
+            b"settings"
+        );
+    }
 
     #[test]
     fn write_resolution_rejects_missing_directory_before_parent() {

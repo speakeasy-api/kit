@@ -14,6 +14,8 @@ use tokio::sync::Notify;
 
 const HEALTHY_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
 const DEGRADED_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+const APPEND_COALESCE: Duration = Duration::from_millis(15);
+const APPEND_MAX_DELAY: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Metadata {
@@ -356,6 +358,7 @@ pub(super) async fn poll<E>(
     };
     let mut previous = None;
     loop {
+        let seen_urgent = in_process.borrow_and_update().urgent;
         let observer_clone = observer.clone();
         let result = tokio::task::spawn_blocking(move || observer_clone.metadata()).await;
         if let Ok(Ok(info)) = result {
@@ -368,17 +371,48 @@ pub(super) async fn poll<E>(
             }
         }
         // A transient incomplete append/read must not clear known metadata.
-        match &watch {
+        let in_process_wake = match &watch {
             None => {
                 if in_process.changed().await.is_err() {
                     return;
                 }
+                true
             }
             Some(handle) => {
                 let in_proc = std::pin::pin!(in_process.changed());
                 let ext = std::pin::pin!(handle.wait_external());
-                if let Either::Left((Err(_), _)) = select(in_proc, ext).await {
-                    return;
+                match select(in_proc, ext).await {
+                    Either::Left((Err(_), _)) => return,
+                    Either::Left((Ok(()), _)) => true,
+                    Either::Right(((), _)) => false,
+                }
+            }
+        };
+        if !in_process_wake {
+            continue;
+        }
+        let version = *in_process.borrow_and_update();
+        if version.urgent != seen_urgent {
+            continue;
+        }
+        // Coalesce rapid transcript-append timestamp updates (such as user +
+        // assistant writes within one turn) while keeping title/replacement
+        // updates and bounded periodic refreshes immediate.
+        let deadline = tokio::time::Instant::now() + APPEND_MAX_DELAY;
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            let wait = APPEND_COALESCE.min(remaining);
+            match tokio::time::timeout(wait, in_process.changed()).await {
+                Err(_) => break,
+                Ok(Err(_)) => return,
+                Ok(Ok(())) => {
+                    let next = *in_process.borrow_and_update();
+                    if next.urgent != seen_urgent {
+                        break;
+                    }
                 }
             }
         }
@@ -547,6 +581,46 @@ mod tests {
             .unwrap();
         assert_eq!(updated.title.as_deref(), Some("Instant title"));
         assert!(started.elapsed() < Duration::from_millis(50));
+
+        // Ordinary transcript appends still publish fresh timestamps within
+        // the bounded debounce window, and an urgent title change wakes
+        // immediately even while an append debounce window is active.
+        let id = agentkit_core::SessionId::new("metadata-push");
+        let later = Timestamp(Timestamp::now().0 + 10_000);
+        let item = Item::text(ItemKind::Assistant, "follow-up").with_created_at(later);
+        let append_started = tokio::time::Instant::now();
+        opened
+            .observer
+            .on_transcript_event(agentkit_loop::TranscriptEvent {
+                session_id: &id,
+                item: &item.into(),
+            });
+        let appended = tokio::time::timeout(Duration::from_millis(50), receive.recv())
+            .await
+            .expect("transcript append should publish within bounded coalesce window")
+            .unwrap();
+        assert_ne!(appended.updated_at, updated.updated_at);
+        assert!(append_started.elapsed() <= APPEND_MAX_DELAY);
+
+        let even_later = Timestamp(later.0 + 10_000);
+        let item2 = Item::text(ItemKind::Assistant, "second").with_created_at(even_later);
+        opened
+            .observer
+            .on_transcript_event(agentkit_loop::TranscriptEvent {
+                session_id: &id,
+                item: &item2.into(),
+            });
+        let urgent_started = tokio::time::Instant::now();
+        opened
+            .observer
+            .save_generated_title("Urgent override")
+            .unwrap();
+        let urgent = tokio::time::timeout(Duration::from_millis(50), receive.recv())
+            .await
+            .expect("urgent title change should interrupt append debounce immediately")
+            .unwrap();
+        assert_eq!(urgent.title.as_deref(), Some("Urgent override"));
+        assert!(urgent_started.elapsed() < APPEND_COALESCE);
 
         task.abort();
         let _ = task.await;

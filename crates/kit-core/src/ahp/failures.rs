@@ -33,10 +33,10 @@ impl Routes {
         event: EventType,
         result: Result<EventOutcome, DispatchError>,
         disposition: Disposition,
-    ) -> Result<EventOutcome, LoopError> {
+    ) -> Result<(EventOutcome, Option<String>), LoopError> {
         let outcome = self.resolve(session, event, result, disposition)?;
-        self.report(session, event, &outcome.diagnostics, disposition);
-        Ok(outcome)
+        let denial = self.report(session, event, &outcome.diagnostics, disposition);
+        Ok((outcome, denial))
     }
 
     pub(super) fn resolve<T>(
@@ -71,9 +71,19 @@ impl Routes {
         event: EventType,
         diagnostics: &[DeliveryDiagnostic],
         disposition: Disposition,
-    ) {
+    ) -> Option<String> {
+        let mut denial = None;
         for diagnostic in diagnostics {
-            self.failure(
+            // Startup propagates a failed dispatch, but accepts settled outcomes.
+            let impact = match disposition {
+                Disposition::Blocking
+                    if !diagnostic.synthetic_denial || event == EventType::SessionStart =>
+                {
+                    Disposition::NonBlocking
+                }
+                other => other,
+            };
+            let message = self.failure(
                 session,
                 event,
                 Some(
@@ -87,17 +97,13 @@ impl Routes {
                     diagnostic.auth_code,
                     &diagnostic.required_scopes,
                 ),
-                // Startup propagates a failed dispatch, but accepts settled outcomes.
-                match disposition {
-                    Disposition::Blocking
-                        if !diagnostic.synthetic_denial || event == EventType::SessionStart =>
-                    {
-                        Disposition::NonBlocking
-                    }
-                    other => other,
-                },
+                impact,
             );
+            if impact == Disposition::Blocking && denial.is_none() {
+                denial = Some(message);
+            }
         }
+        denial
     }
 
     /// Only pass Kit's own validation errors, never raw backend responses.

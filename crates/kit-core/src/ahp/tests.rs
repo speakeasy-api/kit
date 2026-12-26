@@ -932,6 +932,60 @@ fn oversized_binary_output() -> ToolOutput {
 }
 
 #[tokio::test]
+async fn tool_after_delivery_failures_follow_the_actual_denial_policy() {
+    use super::messages::Level;
+    use agenthooksprotocol::client::{HookError, LocalFuture};
+    struct Unavailable;
+    impl agenthooksprotocol::adapters::registered::ManagedBackend for Unavailable {
+        fn call(
+            &self,
+            _: Value,
+            _: std::time::Duration,
+        ) -> LocalFuture<'_, Result<Value, HookError>> {
+            Box::pin(async {
+                Err(HookError::new("private backend details").classified(
+                    agenthooksprotocol::generated::DeliveryDiagnosticCode::DeadlineExceeded,
+                ))
+            })
+        }
+        fn shutdown(&self) -> LocalFuture<'_, Result<(), HookError>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+    let mut open = intercept(&["tool.after"]);
+    open["failurePolicy"] = json!("fail-open");
+    for (route, severity) in [
+        (observe(&["tool.after"]), Level::Warning),
+        (open, Level::Warning),
+        (intercept(&["tool.after"]), Level::Error),
+    ] {
+        let hooks = test_support::hooks_with_backend(vec![route], Arc::new(Unavailable));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _subscription = hooks.subscribe_messages("session".into(), move |severity, text| {
+            sender.send((severity, text.to_owned())).is_ok()
+        });
+        let outcome = call(&hooks, &Echo::new(), json!({"text":"hello"})).await;
+        let notices = receiver.try_iter().collect::<Vec<_>>();
+        let [(level, text)] = notices.as_slice() else {
+            panic!("expected one notice: {notices:?}");
+        };
+        assert_eq!(*level, severity);
+        assert!(text.contains("increase the hook timeout"), "{text}");
+        assert!(!text.contains("private backend details"));
+        if severity == Level::Error {
+            let ToolExecutionOutcome::Failed(ToolError::PermissionDenied(denial)) = outcome else {
+                panic!("expected withheld output")
+            };
+            assert!(text.contains("withheld"));
+            assert_eq!(&denial.message, text);
+        } else {
+            assert_eq!(output(outcome), ToolOutput::text("hello"));
+            assert!(!text.contains("withheld"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn tool_after_observer_preparation_failure_preserves_native_binary_output() {
     let (hooks, backend) = hooks(vec![observe(&["tool.after"])]);
     let (sender, receiver) = std::sync::mpsc::channel();

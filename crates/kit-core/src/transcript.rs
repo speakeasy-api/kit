@@ -266,6 +266,7 @@ pub(crate) fn fork_boundaries(
         transcript,
         message_id_key,
         is_replayable_part,
+        None,
         |source, prefix_len, _source_end_idx| {
             let kind = match source {
                 ForkBoundarySource::BeforeUserMessage { id, .. } => {
@@ -288,6 +289,79 @@ pub(crate) fn fork_boundaries(
     boundaries
 }
 
+/// Identities that can invalidate a previously scanned prefix. Include even
+/// ambiguous and unannounced anchors: they still count against uniqueness.
+#[derive(Default)]
+pub(crate) struct ForkAppendIndex {
+    users_and_groups: HashSet<String>,
+    agents: HashSet<String>,
+    indexed_len: usize,
+    settled: bool,
+}
+
+impl ForkAppendIndex {
+    /// A new user separates assistant runs. With fresh identities and a settled
+    /// prefix, a plain text exchange cannot change any earlier boundary.
+    pub(crate) fn visit_append(
+        &mut self,
+        suffix: &[impl std::borrow::Borrow<Item>],
+        base: usize,
+        message_id_key: &str,
+        mut visit: impl FnMut(ForkBoundarySource<'_>, usize, usize),
+    ) -> bool {
+        let [user, agent] = suffix else { return false };
+        let (user, agent) = (user.borrow(), agent.borrow());
+        if !self.settled
+            || user.kind != ItemKind::User
+            || agent.kind != ItemKind::Assistant
+            || !matches!(user.parts.as_slice(), [Part::Text(_)])
+            || is_interrupted_assistant(agent)
+            || [user, agent].into_iter().any(|item| {
+                crate::compaction::is_compaction_summary(item)
+                    || crate::protocols::acp::model_switch::is_compact_marker(item)
+            })
+        {
+            return false;
+        }
+        let [Part::Text(text)] = agent.parts.as_slice() else {
+            return false;
+        };
+        let Some(user_id) = user.metadata.get(message_id_key).and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(agent_id) = text.metadata.get(message_id_key).and_then(Value::as_str) else {
+            return false;
+        };
+        if user_id.is_empty()
+            || agent_id.is_empty()
+            || self.users_and_groups.contains(user_id)
+            || self.agents.contains(agent_id)
+        {
+            return false;
+        }
+        self.indexed_len = base + 2;
+        self.users_and_groups.insert(user_id.to_owned());
+        self.agents.insert(agent_id.to_owned());
+        visit(
+            ForkBoundarySource::BeforeUserMessage {
+                id: user_id,
+                item: user,
+            },
+            base,
+            base,
+        );
+        visit(
+            ForkBoundarySource::AfterAgentMessage {
+                id: agent_id,
+                items: &[agent],
+            },
+            base + 2,
+            base + 1,
+        );
+        true
+    }
+}
+
 /// Scans every safe, unambiguous fork boundary in `transcript` in timeline order,
 /// invoking `visit(source, prefix_len, source_end_idx)` without computing digests
 /// up front so callers can hash selectively or reuse cached prefix digests.
@@ -295,6 +369,7 @@ pub(crate) fn scan_fork_boundaries(
     transcript: &[impl std::borrow::Borrow<Item>],
     message_id_key: &str,
     is_replayable_part: impl Fn(&Part) -> bool,
+    mut append_index: Option<&mut ForkAppendIndex>,
     mut visit: impl FnMut(ForkBoundarySource<'_>, usize, usize),
 ) {
     let prompt_group_key = crate::protocols::acp::v2::identity::PROMPT_GROUP_KEY;
@@ -305,6 +380,11 @@ pub(crate) fn scan_fork_boundaries(
         }
     }
 
+    // On append-only fallback (e.g. a resource prompt), the full scan still
+    // counts every occurrence, but only the suffix can add new identities.
+    let indexed_len = append_index
+        .as_ref()
+        .map_or(usize::MAX, |index| index.indexed_len);
     // Pass 1: count entity identities across the transcript to reject ambiguous
     // anchors without letting a later duplicate tool ID taint an earlier prefix.
     let approx_turns = active.len() / 4;
@@ -326,6 +406,12 @@ pub(crate) fn scan_fork_boundaries(
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                 {
+                    if active[pos] >= indexed_len
+                        && let Some(index) = &mut append_index
+                        && !index.users_and_groups.contains(id)
+                    {
+                        index.users_and_groups.insert(id.to_owned());
+                    }
                     *user_id_counts.entry(id).or_default() += 1;
                 }
                 pos += 1;
@@ -337,6 +423,12 @@ pub(crate) fn scan_fork_boundaries(
                     .and_then(Value::as_str)
                     .filter(|id| !id.is_empty())
                 {
+                    if active[pos] >= indexed_len
+                        && let Some(index) = &mut append_index
+                        && !index.users_and_groups.contains(group)
+                    {
+                        index.users_and_groups.insert(group.to_owned());
+                    }
                     *prompt_group_counts.entry(group).or_default() += 1;
                 }
                 pos += 1;
@@ -357,6 +449,12 @@ pub(crate) fn scan_fork_boundaries(
                                     .and_then(Value::as_str)
                                     .filter(|id| !id.is_empty())
                                 {
+                                    if active[pos] >= indexed_len
+                                        && let Some(index) = &mut append_index
+                                        && !index.agents.contains(id)
+                                    {
+                                        index.agents.insert(id.to_owned());
+                                    }
                                     match first_agent_id {
                                         None => first_agent_id = Some(id),
                                         Some(first) if first == id => {}
@@ -425,6 +523,12 @@ pub(crate) fn scan_fork_boundaries(
             {
                 for id in ids.iter().filter_map(Value::as_str) {
                     if !id.is_empty() {
+                        if idx >= indexed_len
+                            && let Some(index) = &mut append_index
+                            && !index.users_and_groups.contains(id)
+                        {
+                            index.users_and_groups.insert(id.to_owned());
+                        }
                         absorbed_user_ids.insert(id);
                     }
                 }
@@ -600,6 +704,13 @@ pub(crate) fn scan_fork_boundaries(
                 pos += 1;
             }
         }
+    }
+    if let Some(index) = append_index {
+        index.indexed_len = transcript.len();
+        index.settled = !active.is_empty()
+            && !prefix_tainted
+            && open_calls.is_empty()
+            && pending_detached_calls.is_empty();
     }
 }
 
