@@ -7,6 +7,7 @@ use agentkit_core::FinishReason;
 use agentkit_loop::{AgentEvent, LoopObserver, ObservedEvent};
 
 use super::Hooks;
+use super::failures::Disposition;
 
 pub(super) type TurnQueues = Arc<Mutex<HashMap<String, SessionTurns>>>;
 
@@ -63,6 +64,7 @@ impl Hooks {
         let sdk = Arc::clone(&self.sdk);
         let queues = Arc::clone(&self.turn_events);
         let owner = self.session(session);
+        let messages = self.messages.clone();
         let session = session.to_owned();
         // A cancelled caller must not abandon an observation the SDK has begun delivering.
         let delivered = tokio::spawn(async move {
@@ -77,12 +79,14 @@ impl Hooks {
                         agenthooksprotocol::TurnStartInputTurn::new(result.turn_id.to_string()),
                     )
                     .with_session(owner.clone());
-                    super::settle(
+                    let _ = messages.settle_event(
+                        &session,
                         EventType::TurnStart,
                         super::dispatch(sdk.turn_start(input.with_sources()), None).await,
+                        end_disposition(&result.finish_reason),
                     );
                 }
-                deliver(&sdk, owner.clone(), event).await;
+                deliver(&sdk, &messages, owner.clone(), event).await;
             }
         });
         if delivered.await.is_err() {
@@ -113,7 +117,20 @@ fn next(queues: &TurnQueues, session: &str) -> Option<(AgentEvent, bool)> {
     Some((event, needs_start))
 }
 
-async fn deliver(sdk: &agenthooksprotocol::Hooks, owner: Box<Session>, event: AgentEvent) {
+fn end_disposition(reason: &FinishReason) -> Disposition {
+    if *reason == FinishReason::Cancelled {
+        Disposition::Cancelled
+    } else {
+        Disposition::NonBlocking
+    }
+}
+
+async fn deliver(
+    sdk: &agenthooksprotocol::Hooks,
+    messages: &super::messages::Routes,
+    owner: Box<Session>,
+    event: AgentEvent,
+) {
     if let AgentEvent::TurnFinished(result) = event {
         let outcome = match result.finish_reason {
             FinishReason::Cancelled => TurnEndInputOutcome::Cancelled,
@@ -125,6 +142,7 @@ async fn deliver(sdk: &agenthooksprotocol::Hooks, owner: Box<Session>, event: Ag
         let Some(continuations) = Integer::from_i64(0) else {
             return;
         };
+        let session = owner.id.clone();
         let mut input = TurnEndInput::new(
             continuations,
             Vec::new(),
@@ -164,9 +182,11 @@ async fn deliver(sdk: &agenthooksprotocol::Hooks, owner: Box<Session>, event: Ag
         let input = input
             .with_sources()
             .with_items(super::messages(&result.items));
-        super::settle(
+        let _ = messages.settle_event(
+            &session,
             EventType::TurnEnd,
             super::dispatch(sdk.turn_end(input), None).await,
+            end_disposition(&result.finish_reason),
         );
     }
 }

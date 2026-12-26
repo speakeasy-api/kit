@@ -524,7 +524,11 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
         }
     }
 
-    fn with_hook_messages(mut self, hooks: Option<&crate::ahp::Hooks>) -> Self {
+    fn with_hook_messages(
+        mut self,
+        hooks: Option<&crate::ahp::Hooks>,
+        notices: super::hook_notices::HookNotices,
+    ) -> Self {
         let Some(hooks) = hooks else {
             return self;
         };
@@ -532,26 +536,44 @@ impl<S: AcpSessionUpdateSink + Clone> ResponseReplacementObserver<S> {
         let message_session = self.session_id.clone();
         self.hook_messages = Some(hooks.subscribe_messages(
             self.session_id.to_string(),
-            move |severity, text| {
-                use crate::ahp::messages::Severity;
-                let severity = match severity {
-                    Severity::Info => wire::NoticeSeverity::Info,
-                    Severity::Warning => wire::NoticeSeverity::Warning,
-                    Severity::Error => wire::NoticeSeverity::Error,
-                };
-                message_sink
-                    .update(wire::UpdateSessionNotification::new(
-                        message_session.clone(),
-                        wire::SessionUpdate::Notice(
-                            wire::Notice::new(severity, text)
-                                .meta(Map::from_iter([("kit/hook".into(), Value::Bool(true))])),
-                        ),
-                    ))
-                    .is_ok()
+            move |level, text| {
+                notices.deliver(level, text, |level, text| {
+                    notify_hook_message(&message_sink, &message_session, level, text)
+                })
             },
         ));
         self
     }
+}
+
+fn notify_hook_message(
+    sink: &impl AcpSessionUpdateSink,
+    session: &wire::SessionId,
+    level: crate::ahp::messages::Level,
+    text: &str,
+) -> bool {
+    use crate::ahp::messages::{Level, notice_parts};
+
+    let notice = match level {
+        Level::Info => wire::Notice::new(wire::NoticeSeverity::Info, text),
+        Level::Warning | Level::Error => {
+            let (title, description) = notice_parts(text);
+            let severity = if level == Level::Warning {
+                wire::NoticeSeverity::Warning
+            } else {
+                wire::NoticeSeverity::Error
+            };
+            wire::Notice::new(severity, title).description(description)
+        }
+    };
+    let update = wire::SessionUpdate::Notice(
+        notice.meta(Map::from_iter([("kit/hook".into(), Value::Bool(true))])),
+    );
+    sink.update(wire::UpdateSessionNotification::new(
+        session.clone(),
+        update,
+    ))
+    .is_ok()
 }
 
 impl<S: AcpSessionUpdateSink> ResponseReplacementObserver<S> {
@@ -731,6 +753,7 @@ struct SessionHandle {
 }
 
 struct AttachedSession<C = ()> {
+    hook_notices: super::hook_notices::HookNotices,
     creation: C,
     session_id: wire::SessionId,
     config_options: Vec<wire::SessionConfigOption>,
@@ -740,6 +763,7 @@ struct AttachedSession<C = ()> {
 }
 
 struct PreparedFork {
+    hook_notices: super::hook_notices::HookNotices,
     response: wire::ForkSessionResponse,
     replay_updates: Vec<wire::UpdateSessionNotification>,
     activation: oneshot::Sender<()>,
@@ -766,7 +790,10 @@ impl PreparedFork {
         let creation = match self.creation.prepare_creation() {
             Ok(creation) => creation,
             Err(error) => {
-                respond(Err(sdk_error(AcpRuntimeError::Loop(error))))?;
+                let error = self
+                    .hook_notices
+                    .attachment_failed(AcpRuntimeError::Loop(error));
+                respond(Err(sdk_error(error)))?;
                 return Ok(None);
             }
         };
@@ -1300,6 +1327,7 @@ impl Server {
             )
             .await?;
         Ok(PreparedFork {
+            hook_notices: attached.hook_notices,
             response: wire::ForkSessionResponse::new(attached.session_id)
                 .config_options(attached.config_options),
             replay_updates: attached.replay_updates,
@@ -1313,9 +1341,24 @@ impl Server {
         self: &Arc<Self>,
         setup: SessionSetup,
         connection: V2ConnectionTo<Client>,
+        claim: crate::runtime::SessionClaim,
+        forked: Option<ForkSource>,
+        commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
+    ) -> Result<AttachedSession<C>, AcpRuntimeError> {
+        let notices = super::hook_notices::HookNotices::default();
+        self.prepare_session(setup, connection, claim, forked, commit, notices.clone())
+            .await
+            .map_err(|error| notices.attachment_failed(error))
+    }
+
+    async fn prepare_session<C>(
+        self: &Arc<Self>,
+        setup: SessionSetup,
+        connection: V2ConnectionTo<Client>,
         mut claim: crate::runtime::SessionClaim,
         forked: Option<ForkSource>,
         commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
+        notices: super::hook_notices::HookNotices,
     ) -> Result<AttachedSession<C>, AcpRuntimeError> {
         let SessionSetup {
             cwd,
@@ -1387,7 +1430,7 @@ impl Server {
             session_id.clone(),
             activity.clone(),
         )
-        .with_hook_messages(runtime.hooks());
+        .with_hook_messages(runtime.hooks(), notices.clone());
         let context = AcpDriverContext {
             activity: activity.clone(),
             ask_user,
@@ -1501,6 +1544,7 @@ impl Server {
         let subagents = driver.subagents.clone();
         let subagent_updates = subagents.subscribe_updates(session_id.to_string(), replay_history);
         let initial_cancellation = handle.cancellation_handle().checkpoint();
+        let hook_notices = notices.clone();
         let actor_task = tokio::spawn(async move {
             let _guard = guard;
             let _cancel_initializers = cancel_initializers;
@@ -1524,6 +1568,9 @@ impl Server {
                         )),
                     ));
                 }
+                notices.activate(|level, text| {
+                    notify_hook_message(&sink.inner, &session_id, level, text)
+                });
                 let actor = std::pin::pin!(super::subagents::with_updates(
                     session_actor(actor, initial_cancellation),
                     {
@@ -1649,6 +1696,7 @@ impl Server {
         };
         drop(actor_task);
         Ok(AttachedSession {
+            hook_notices,
             creation,
             session_id,
             config_options,
@@ -5343,47 +5391,93 @@ mod tests {
         let (hooks, backend) = crate::ahp::test_support::hooks(vec![
             crate::ahp::test_support::intercept(&["context.compact.before"]),
         ]);
-        let observer = observer.with_hook_messages(Some(&hooks));
+        let observer = observer.with_hook_messages(
+            Some(&hooks),
+            crate::protocols::acp::hook_notices::HookNotices::default(),
+        );
         backend.respond(
             "context.compact.before",
             json!([
-                {"type": "message", "text": "First notice"},
-                {"type": "message", "text": ""},
+                {"type": "message", "text": "First notice\nSecond line"},
+                {"type": "message", "text": " "},
                 {"type": "message", "text": "Second notice"},
             ]),
         );
         hooks
             .compact_before(&session_id.to_string(), &[], true, "summarize", None)
             .await;
-        hooks.report_failure(
-            &session_id.to_string(),
-            crate::ahp::messages::Severity::Warning,
-            "The hook timed out.",
-        );
-        hooks.report_failure(
-            &session_id.to_string(),
-            crate::ahp::messages::Severity::Error,
-            "Kit withheld the tool output.",
-        );
-        // Hook presentation must not become model-response replacement state.
         observer.clear_current();
-
         let updates = recording.updates.lock().unwrap();
-        let expected = [
-            (wire::NoticeSeverity::Info, "First notice"),
-            (wire::NoticeSeverity::Info, "Second notice"),
-            (wire::NoticeSeverity::Warning, "The hook timed out."),
-            (wire::NoticeSeverity::Error, "Kit withheld the tool output."),
-        ];
-        assert_eq!(updates.len(), expected.len());
-        for (notification, (severity, title)) in updates.iter().zip(expected) {
+        assert_eq!(updates.len(), 2);
+        for (notification, title) in updates
+            .iter()
+            .zip(["First notice\nSecond line", "Second notice"])
+        {
             assert_eq!(notification.session_id, session_id);
             let wire::SessionUpdate::Notice(notice) = &notification.update else {
                 panic!("expected a hook notice");
             };
-            assert_eq!(notice.severity, severity);
+            assert_eq!(notice.severity, wire::NoticeSeverity::Info);
+            assert_eq!(notice.description, None);
             assert_eq!(notice.title, title);
             assert_eq!(notice.meta.as_ref().unwrap()["kit/hook"], true);
+        }
+    }
+
+    #[tokio::test]
+    async fn hook_transport_failures_use_v2_notices_with_policy_severity() {
+        use crate::ahp::test_support::{
+            UnreachableBackend, hooks_with_backend, intercept, observe,
+        };
+
+        let event = "context.compact.before";
+        let mut fail_open = intercept(&[event]);
+        fail_open["failurePolicy"] = json!("fail-open");
+        for (subscription, severity) in [
+            (observe(&[event]), wire::NoticeSeverity::Warning),
+            (fail_open, wire::NoticeSeverity::Warning),
+            (intercept(&[event]), wire::NoticeSeverity::Error),
+        ] {
+            let recording = RecordingSink::default();
+            let sink = ResponseReplacementSink::new(recording.clone());
+            let session_id = wire::SessionId::new("v2-hook-failure-test");
+            let activity = native_activity(session_id.clone(), sink.clone());
+            let hooks = hooks_with_backend(vec![subscription], Arc::new(UnreachableBackend));
+            let notices = crate::protocols::acp::hook_notices::HookNotices::default();
+            let _observer = ResponseReplacementObserver::new(
+                AcpIntegration::default(),
+                sink.clone(),
+                session_id.clone(),
+                activity,
+            )
+            .with_hook_messages(Some(&hooks), notices.clone());
+
+            let outcome = hooks
+                .compact_before(&session_id.to_string(), &[], true, "summarize", None)
+                .await;
+            let blocked = severity == wire::NoticeSeverity::Error;
+            assert_eq!(
+                matches!(outcome, Some(crate::ahp::Compaction::Denied(_))),
+                blocked
+            );
+            assert!(recording.updates.lock().unwrap().is_empty());
+            notices
+                .activate(|level, text| notify_hook_message(&sink.inner, &session_id, level, text));
+            let updates = recording.updates.lock().unwrap();
+            let [notification] = updates.as_slice() else {
+                panic!("expected exactly one hook failure notice, got {updates:?}");
+            };
+            assert_eq!(notification.session_id, session_id);
+            let wire::SessionUpdate::Notice(notice) = &notification.update else {
+                panic!("expected notice, got {:?}", notification.update);
+            };
+            assert_eq!(notice.severity, severity);
+            assert!(notice.title.contains(event));
+            assert_eq!(notice.meta.as_ref().unwrap()["kit/hook"], true);
+            let description = notice.description.as_deref().unwrap();
+            assert!(description.contains("dev.kit.test"));
+            assert!(description.contains("Check the configured command or endpoint"));
+            assert!(!description.contains("private backend detail"));
         }
     }
 
@@ -9427,6 +9521,7 @@ mod tests {
             };
             let (activation, mut activated) = oneshot::channel();
             let prepared = PreparedFork {
+                hook_notices: Default::default(),
                 response: wire::ForkSessionResponse::new(id.clone()),
                 replay_updates: Vec::new(),
                 activation,

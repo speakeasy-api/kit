@@ -1,5 +1,6 @@
 //! Agent Hooks Protocol integration at Kit's native lifecycle seams.
 pub mod auth;
+mod failures;
 mod injection;
 pub(crate) mod messages;
 mod model;
@@ -8,13 +9,12 @@ mod tool;
 mod turn;
 mod usage;
 
+use self::failures::{DispatchError, Disposition};
 use std::path::Path;
 use std::sync::Arc;
 
 use agenthooksprotocol::capability::{self, HostCapabilities, Modify};
-use agenthooksprotocol::client::{
-    DeliveryDiagnostic, HookError, ProtocolOutcome, SettledCandidate,
-};
+use agenthooksprotocol::client::{HookError, ProtocolOutcome, SettledCandidate};
 use agenthooksprotocol::generated::{Effect, Event, Presence};
 use agenthooksprotocol::hooks::{EventOutcome, HooksOptions};
 use agenthooksprotocol::inputs::{
@@ -183,12 +183,15 @@ impl Hooks {
     fn settle(
         &self,
         event: EventType,
-        result: Result<EventOutcome, LoopError>,
+        result: Result<EventOutcome, DispatchError>,
         session: &str,
-    ) -> Option<EventOutcome> {
-        let outcome = settle(event, result)?;
+        disposition: Disposition,
+    ) -> Result<EventOutcome, LoopError> {
+        let (outcome, _) = self
+            .messages
+            .settle_event(session, event, result, disposition)?;
         self.deliver_messages(session, &outcome.outcome.messages);
-        Some(outcome)
+        Ok(outcome)
     }
 
     fn open_session_start(
@@ -282,6 +285,35 @@ impl Hooks {
         })
     }
 
+    async fn start_event(
+        &self,
+        session: &str,
+        trigger: SessionStartInputTrigger,
+        model: Option<&str>,
+        resumed_from: Option<&str>,
+        parent_event: Option<&str>,
+    ) -> Result<EventOutcome, DispatchError> {
+        // The SDK otherwise reports this local validation error as a transport failure.
+        if trigger == SessionStartInputTrigger::Fork && resumed_from.is_none() {
+            return Err(DispatchError::MissingForkSource);
+        }
+        let mut input = SessionStartInput::new(
+            Vec::new(),
+            "allow-all".into(),
+            self.session(session),
+            trigger,
+        );
+        if let Some(model) = model {
+            input.session.model = Presence::Present(model.to_owned());
+        }
+        if let Some(source) = resumed_from {
+            input.resumed_from = Some(SessionStartInputResumedFrom::new(source));
+        }
+        // A subagent's session names the parent's tool call that started it.
+        input.parent_event_id = parent_event.map(str::to_owned);
+        dispatch(self.sdk.session_start(input), None).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_session_start_with_producer(
         &self,
@@ -293,30 +325,28 @@ impl Hooks {
         resumed_from: Option<&str>,
         parent_event: Option<&str>,
     ) -> Result<(), String> {
-        let mut input = SessionStartInput::new(
-            Vec::new(),
-            "allow-all".into(),
-            self.session(session),
-            trigger,
-        );
-        if let Some(model) = model {
-            input.session.model = Presence::Present(model.to_owned());
-        }
-        if let Some(source) = resumed_from {
-            input.resumed_from = Some(SessionStartInputResumedFrom::new(source));
-        }
-        // A subagent's session names the parent's tool call that started it.
-        input.parent_event_id = parent_event.map(str::to_owned);
-        let outcome = dispatch(self.sdk.session_start(input), None)
-            .await
-            .map_err(|error| format!("session.start hook dispatch failed: {error}"))?;
+        let result = self
+            .start_event(session, trigger, model, resumed_from, parent_event)
+            .await;
         if !self.is_current_session_start(session, generation) {
             return Ok(());
         }
-        report(EventType::SessionStart, &outcome.diagnostics);
-        self.deliver_messages(session, &outcome.outcome.messages);
-        enqueue_injections(producer.as_ref(), &outcome.outcome)?;
-        Ok(())
+        let outcome = self
+            .settle(
+                EventType::SessionStart,
+                result,
+                session,
+                Disposition::Blocking,
+            )
+            .map_err(failure_message)?;
+        enqueue_injections(producer.as_ref(), &outcome.outcome).inspect_err(|reason| {
+            self.messages.invalid_effect(
+                session,
+                EventType::SessionStart,
+                reason,
+                Disposition::Blocking,
+            );
+        })
     }
 
     async fn dispatch_session_start(
@@ -328,27 +358,25 @@ impl Hooks {
         parent_event: Option<&str>,
     ) -> Result<(), String> {
         let producer = self.injections.producer(session);
-        let mut input = SessionStartInput::new(
-            Vec::new(),
-            "allow-all".into(),
-            self.session(session),
-            trigger,
-        );
-        if let Some(model) = model {
-            input.session.model = Presence::Present(model.to_owned());
-        }
-        if let Some(source) = resumed_from {
-            input.resumed_from = Some(SessionStartInputResumedFrom::new(source));
-        }
-        // A subagent's session names the parent's tool call that started it.
-        input.parent_event_id = parent_event.map(str::to_owned);
-        let outcome = dispatch(self.sdk.session_start(input), None)
-            .await
-            .map_err(|error| format!("session.start hook dispatch failed: {error}"))?;
-        report(EventType::SessionStart, &outcome.diagnostics);
-        self.deliver_messages(session, &outcome.outcome.messages);
-        enqueue_injections(producer.as_ref(), &outcome.outcome)?;
-        Ok(())
+        let result = self
+            .start_event(session, trigger, model, resumed_from, parent_event)
+            .await;
+        let outcome = self
+            .settle(
+                EventType::SessionStart,
+                result,
+                session,
+                Disposition::Blocking,
+            )
+            .map_err(failure_message)?;
+        enqueue_injections(producer.as_ref(), &outcome.outcome).inspect_err(|reason| {
+            self.messages.invalid_effect(
+                session,
+                EventType::SessionStart,
+                reason,
+                Disposition::Blocking,
+            );
+        })
     }
 
     async fn session_start(
@@ -382,12 +410,18 @@ impl Hooks {
         }
         self.drain_turn_events(session).await;
         self.forget_turn_events(session);
+        let disposition = if outcome == SessionEndInputOutcome::Cancelled {
+            Disposition::Cancelled
+        } else {
+            Disposition::NonBlocking
+        };
         let reason = outcome.as_str().to_owned();
         let input = SessionEndInput::new(outcome, reason, self.session(session));
-        self.settle(
+        let _ = self.settle(
             EventType::SessionEnd,
             dispatch(self.sdk.session_end(input), None).await,
             session,
+            disposition,
         );
     }
 
@@ -417,15 +451,25 @@ impl Hooks {
             .sdk
             .context_compact_before(input.with_sources().with_items(messages(items)));
         let result = dispatch(boundary, cancellation).await;
-        let Some(outcome) = self.settle(EventType::ContextCompactBefore, result, session) else {
-            return Some(Compaction::Denied(
-                "context.compact.before hook dispatch failed".into(),
-            ));
+        let outcome = match self.settle(
+            EventType::ContextCompactBefore,
+            result,
+            session,
+            Disposition::Blocking,
+        ) {
+            Ok(outcome) => outcome,
+            Err(error) => return Some(Compaction::Denied(failure_message(error))),
         };
         if outcome.outcome.is_denied() {
             return Some(Compaction::Denied(denial(&outcome.outcome)));
         }
         if let Err(error) = enqueue_injections(producer.as_ref(), &outcome.outcome) {
+            self.messages.invalid_effect(
+                session,
+                EventType::ContextCompactBefore,
+                &error,
+                Disposition::Blocking,
+            );
             return Some(Compaction::Denied(error));
         }
         if let Some(SettledCandidate::Summary(summary)) = outcome.outcome.candidate() {
@@ -474,10 +518,11 @@ impl Hooks {
                 EventType::ContextCompactAfter,
                 dispatch(self.sdk.context_compact_after(input), None).await,
                 session,
+                Disposition::NonBlocking,
             )
             .map(|outcome| outcome.event)
         {
-            Some(Event::ContextCompactAfter(event)) => parts_text(&event.0.summary),
+            Ok(Event::ContextCompactAfter(event)) => parts_text(&event.0.summary),
             _ => summary,
         }
     }
@@ -749,27 +794,10 @@ fn merge(merged: &mut Option<Registration>, next: Registration) {
     registration.protocol_version = next.protocol_version;
 }
 
-fn report(event: EventType, diagnostics: &[DeliveryDiagnostic]) {
-    for diagnostic in diagnostics {
-        tracing::warn!(
-            event = event.as_str(),
-            ?diagnostic,
-            "agent hook delivery failed"
-        );
-    }
-}
-
-/// Reports delivery diagnostics; a dispatch error is reported and yields `None`.
-fn settle(event: EventType, result: Result<EventOutcome, LoopError>) -> Option<EventOutcome> {
-    match result {
-        Ok(outcome) => {
-            report(event, &outcome.diagnostics);
-            Some(outcome)
-        }
-        Err(error) => {
-            tracing::warn!(event = event.as_str(), %error, "agent hook dispatch failed");
-            None
-        }
+fn failure_message(error: LoopError) -> String {
+    match error {
+        LoopError::InvalidState(message) => message,
+        error => error.to_string(),
     }
 }
 
@@ -789,7 +817,7 @@ fn enqueue_injections<C, P>(
 async fn dispatch<B, T>(
     boundary: B,
     cancellation: Option<&TurnCancellation>,
-) -> Result<T, LoopError>
+) -> Result<T, DispatchError>
 where
     B: std::future::IntoFuture<Output = Result<T, HookError>> + Send,
     B::IntoFuture: Send,
@@ -798,16 +826,16 @@ where
     let result = if let Some(cancellation) = cancellation {
         let cancelled = std::pin::pin!(cancellation.cancelled());
         match futures_util::future::select(cancelled, operation).await {
-            futures_util::future::Either::Left(_) => return Err(LoopError::Cancelled),
+            futures_util::future::Either::Left(_) => return Err(DispatchError::Cancelled),
             futures_util::future::Either::Right((result, _)) => result,
         }
     } else {
         operation.await
     };
     if cancellation.is_some_and(TurnCancellation::is_cancelled) {
-        return Err(LoopError::Cancelled);
+        return Err(DispatchError::Cancelled);
     }
-    result.map_err(|error| LoopError::InvalidState(error.to_string()))
+    result.map_err(DispatchError::Hook)
 }
 
 /// SDK outcomes include responses only after their effects are accepted.

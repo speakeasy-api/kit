@@ -17,6 +17,7 @@ use agentkit_loop::{
 use async_trait::async_trait;
 
 use super::Hooks;
+use super::failures::Disposition;
 use crate::session::{SessionObserver, TransientTranscript};
 
 const ACP_MESSAGE_ID: &str = "dev.kit.acp.message_id";
@@ -182,16 +183,16 @@ impl PromptHook {
             let operation = async move {
                 operation
                     .await
-                    .map_err(|error| LoopError::InvalidState(error.to_string()))?
+                    .map_err(|_| super::DispatchError::TaskFailed)?
             };
             let operation = std::pin::pin!(operation);
             if let Some(cancellation) = ctx.cancellation.as_ref() {
                 let cancelled = std::pin::pin!(cancellation.cancelled());
                 match futures_util::future::select(cancelled, operation).await {
-                    futures_util::future::Either::Left(_) => Err(LoopError::Cancelled),
+                    futures_util::future::Either::Left(_) => Err(super::DispatchError::Cancelled),
                     futures_util::future::Either::Right((result, _)) => {
                         if cancellation.is_cancelled() {
-                            Err(LoopError::Cancelled)
+                            Err(super::DispatchError::Cancelled)
                         } else {
                             result
                         }
@@ -201,20 +202,32 @@ impl PromptHook {
                 operation.await
             }
         };
-        if matches!(&result, Err(LoopError::Cancelled)) {
+        if matches!(&result, Err(super::DispatchError::Cancelled)) {
             return Err(LoopError::Cancelled);
         }
-        let mut settled = self
-            .hooks
-            .settle(event_type, result, ctx.session_id.as_str())
-            .map(Ok);
+        let disposition = if index.is_some() {
+            Disposition::Blocking
+        } else {
+            Disposition::NonBlocking
+        };
+        let resolution =
+            self.hooks
+                .settle(event_type, result, ctx.session_id.as_str(), disposition);
+        let mut failure_reported = match &resolution {
+            Err(_) => true,
+            Ok(outcome) => outcome
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.synthetic_denial),
+        };
+        let mut settled = resolution.map_err(super::failure_message);
         // Injected context is request-local and turn-scoped: it waits for this
         // turn's first model request, never enters the admitted prompt, and is
         // discarded if the turn ends without one (see `TurnHook`). Rejected
         // input starts no model request, so it queues nothing.
         if event_type == EventType::TurnStart
             && admitted
-            && let Some(Ok(outcome)) = &settled
+            && let Ok(outcome) = &settled
             && !outcome.outcome.is_denied()
             && !outcome.outcome.injections.is_empty()
         {
@@ -223,7 +236,14 @@ impl PromptHook {
                 .ok_or_else(|| "injection session is closed".to_owned())
                 .and_then(|producer| producer.enqueue_turn(&outcome.outcome));
             if let Err(error) = queued {
-                settled = Some(Err(error));
+                self.hooks.messages.invalid_effect(
+                    ctx.session_id.as_str(),
+                    event_type,
+                    &error,
+                    disposition,
+                );
+                failure_reported = true;
+                settled = Err(error);
             }
         }
         let discard = || {
@@ -232,16 +252,14 @@ impl PromptHook {
             }
         };
         let edited = match settled {
-            Some(Err(error)) => Err(error),
-            Some(Ok(outcome)) if outcome.outcome.is_denied() => {
-                Err(super::denial(&outcome.outcome))
-            }
-            Some(Ok(outcome))
+            Err(error) => Err(error),
+            Ok(outcome) if outcome.outcome.is_denied() => Err(super::denial(&outcome.outcome)),
+            Ok(outcome)
                 if event_type == EventType::TurnStart && !super::has_modification(&outcome) =>
             {
                 return Ok(true);
             }
-            Some(Ok(outcome)) => match outcome.event {
+            Ok(outcome) => match outcome.event {
                 Event::TurnStart(event) => {
                     // `prompt` replaces the entire admitted canonical item list,
                     // not just the final user's text. Reuse model-effect validation
@@ -258,6 +276,12 @@ impl PromptHook {
                         Err(error) => {
                             // The whole response is rejected, its context too.
                             discard();
+                            self.hooks.messages.invalid_effect(
+                                ctx.session_id.as_str(),
+                                event_type,
+                                &error.to_string(),
+                                disposition,
+                            );
                             return Err(error);
                         }
                     };
@@ -287,7 +311,6 @@ impl PromptHook {
                     .join("\n")),
                 _ => return Ok(true),
             },
-            None => Err("agent hook dispatch failed".into()),
         };
         let Some(index) = index else {
             return Ok(true);
@@ -307,9 +330,11 @@ impl PromptHook {
             Err(reason) => {
                 discard();
                 cursor.truncate(start);
-                ctx.emitter.emit(AgentEvent::Warning {
-                    message: format!("prompt blocked by agent hook: {reason}"),
-                });
+                if !failure_reported {
+                    ctx.emitter.emit(AgentEvent::Warning {
+                        message: format!("prompt blocked by agent hook: {reason}"),
+                    });
+                }
             }
         }
         self.persist(cursor, ctx);
@@ -394,10 +419,12 @@ impl LoopMutator for PromptHook {
                             TurnStartInputTurn::new(turn_id.to_string()),
                         )
                         .with_session(self.hooks.session(ctx.session_id.as_str()));
-                        super::settle(
+                        let _ = self.hooks.messages.settle_event(
+                            ctx.session_id.as_str(),
                             EventType::TurnStart,
                             super::dispatch(self.hooks.sdk.turn_start(input.with_sources()), None)
                                 .await,
+                            Disposition::Cancelled,
                         );
                     }
                 }

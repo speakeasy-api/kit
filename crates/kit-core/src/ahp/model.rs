@@ -19,6 +19,7 @@ use agentkit_loop::{
 };
 
 use super::Hooks;
+use super::failures::Disposition;
 
 const ADMITTED_PROMPT: &str = "kit.admitted_prompt_index";
 
@@ -247,10 +248,11 @@ impl Call {
         input.usage = usage.map(super::usage::attempt).map(Box::new);
         input.latency_ms =
             serde_json::Number::from_f64(self.started.elapsed().as_secs_f64() * 1000.0);
-        self.hooks.settle(
+        let _ = self.hooks.settle(
             EventType::ModelError,
             super::dispatch(self.hooks.sdk.model_error(input), None).await,
             &self.session.id,
+            Disposition::NonBlocking,
         );
     }
 
@@ -327,11 +329,13 @@ impl Call {
             .with_sources()
             .with_items(super::messages(&result.output_items));
         let boundary = self.hooks.sdk.model_response_after(input);
-        let outcome = super::dispatch(boundary, cancellation).await?;
-        let outcome = self
-            .hooks
-            .settle(EventType::ModelResponseAfter, Ok(outcome), &self.session.id)
-            .ok_or_else(|| invalid("model response hook dispatch failed"))?;
+        let dispatched = super::dispatch(boundary, cancellation).await;
+        let outcome = self.hooks.settle(
+            EventType::ModelResponseAfter,
+            dispatched,
+            &self.session.id,
+            Disposition::Blocking,
+        )?;
         if outcome.outcome.stopped || outcome.outcome.is_denied() {
             return Err(invalid("model response stopped by agent hook"));
         }
@@ -341,7 +345,15 @@ impl Call {
             result.output_items = canonical_items(
                 edited.0.items.iter().map(|item| item.0.as_ref()),
                 &result.output_items,
-            )?;
+            )
+            .inspect_err(|error| {
+                self.hooks.messages.invalid_effect(
+                    &self.session.id,
+                    EventType::ModelResponseAfter,
+                    &error.to_string(),
+                    Disposition::Blocking,
+                )
+            })?;
             if result.finish_reason == FinishReason::ToolCall
                 && !result
                     .output_items
@@ -472,11 +484,13 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
             .producer(&call.session.id)
             .ok_or_else(|| invalid("injection session is closed"))?;
         let boundary = hooks.sdk.model_request_before(input);
-        let result = super::dispatch(boundary, cancellation).await?;
-        let outcome = call
-            .hooks
-            .settle(EventType::ModelRequestBefore, Ok(result), &call.session.id)
-            .ok_or_else(|| invalid("model request hook dispatch failed"))?;
+        let result = super::dispatch(boundary, cancellation).await;
+        let outcome = call.hooks.settle(
+            EventType::ModelRequestBefore,
+            result,
+            &call.session.id,
+            Disposition::Blocking,
+        )?;
         if outcome.outcome.is_denied() {
             return Err(invalid(&format!(
                 "model request denied by agent hook: {}",
@@ -486,11 +500,28 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
         if outcome.outcome.stopped {
             return Err(invalid("model request stopped by agent hook"));
         }
+        let invalid_edit = |error: &LoopError| {
+            hooks.messages.invalid_effect(
+                &call.session.id,
+                EventType::ModelRequestBefore,
+                &error.to_string(),
+                Disposition::Blocking,
+            )
+        };
         producer
             .enqueue(&outcome.outcome)
+            .inspect_err(|reason| {
+                hooks.messages.invalid_effect(
+                    &call.session.id,
+                    EventType::ModelRequestBefore,
+                    reason,
+                    Disposition::Blocking,
+                )
+            })
             .map_err(LoopError::InvalidState)?;
         if let Some(SettledCandidate::Messages(messages)) = outcome.outcome.candidate() {
-            let output_items = canonical_items(messages.0.iter().map(Box::as_ref), &[])?;
+            let output_items = canonical_items(messages.0.iter().map(Box::as_ref), &[])
+                .inspect_err(invalid_edit)?;
             return Ok(HookedTurn {
                 source: TurnSource::Supplied(Some(Box::new(ModelTurnResult {
                     finish_reason: FinishReason::Completed,
@@ -511,7 +542,8 @@ impl<S: ModelSession> ModelSession for HookedSession<S> {
         {
             let messages: Vec<_> = event.0.items.iter().map(|item| item.0.as_ref()).collect();
             let index = edited_prompt_index(&request.transcript, &messages);
-            request.transcript = canonical_items(messages, &request.transcript)?;
+            request.transcript =
+                canonical_items(messages, &request.transcript).inspect_err(invalid_edit)?;
             index
         } else {
             request.transcript.len().checked_sub(1)

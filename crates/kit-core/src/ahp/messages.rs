@@ -7,13 +7,19 @@ use std::{
 use agenthooksprotocol::generated::MessageEffect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Severity {
+pub(crate) enum Level {
     Info,
     Warning,
     Error,
 }
 
-type Sink = dyn Fn(Severity, &str) -> bool + Send + Sync;
+/// Failures have a one-line title followed by recovery instructions. Ordinary
+/// message effects are opaque and must not be split for presentation.
+pub(crate) fn notice_parts(text: &str) -> (&str, &str) {
+    text.split_once('\n').unwrap_or((text, ""))
+}
+
+type Sink = dyn Fn(Level, &str) -> bool + Send + Sync;
 type Subscribers = HashMap<String, Vec<Weak<Sink>>>;
 
 /// Owned by one Hooks instance; subscriptions retain only this routing state.
@@ -31,7 +37,7 @@ impl Routes {
     fn subscribe(
         &self,
         session: String,
-        sink: impl Fn(Severity, &str) -> bool + Send + Sync + 'static,
+        sink: impl Fn(Level, &str) -> bool + Send + Sync + 'static,
     ) -> Arc<Subscription> {
         let sink: Arc<Sink> = Arc::new(sink);
         self.lock()
@@ -45,51 +51,49 @@ impl Routes {
         })
     }
 
-    /// Hook notices use the currently attached session, not an execution
-    /// generation. Resolve before callbacks so no callback runs under the lock.
-    fn deliver<'a>(
-        &self,
-        session: &str,
-        severity: Severity,
-        messages: impl IntoIterator<Item = &'a str>,
-    ) {
+    /// Resolve before callbacks so no callback runs under the registry lock.
+    fn broadcast(&self, session: &str, level: Level, text: &str) -> bool {
         let targets = self.lock().get(session).cloned().unwrap_or_default();
         let sinks: Vec<_> = targets.iter().filter_map(Weak::upgrade).collect();
-        for message in messages {
-            if sinks.is_empty() {
-                eprintln!("kit hook: {message}");
-            } else {
-                for sink in &sinks {
-                    sink(severity, message);
-                }
-            }
+        let mut accepted = false;
+        for sink in sinks {
+            // Never short-circuit: every attached client must see the notice.
+            accepted |= sink(level, text);
+        }
+        accepted
+    }
+
+    pub(super) fn deliver(&self, session: &str, level: Level, text: &str) {
+        if !self.broadcast(session, level, text) {
+            fallback(level, text);
         }
     }
+}
+
+pub(crate) fn fallback(level: Level, text: &str) {
+    use std::io::Write as _;
+    let prefix = match level {
+        Level::Info => "kit hook",
+        Level::Warning => "kit hook warning",
+        Level::Error => "kit hook error",
+    };
+    let _ = writeln!(std::io::stderr(), "{prefix}: {text}");
 }
 
 impl super::Hooks {
     pub(crate) fn subscribe_messages(
         &self,
         session: String,
-        sink: impl Fn(Severity, &str) -> bool + Send + Sync + 'static,
+        sink: impl Fn(Level, &str) -> bool + Send + Sync + 'static,
     ) -> Arc<Subscription> {
         self.messages.subscribe(session, sink)
     }
 
     /// Deliver only settled message effects, including outcomes with deny effects.
     pub(super) fn deliver_messages(&self, session: &str, messages: &[MessageEffect]) {
-        self.messages.deliver(
-            session,
-            Severity::Info,
-            messages
-                .iter()
-                .map(|message| message.text.as_str())
-                .filter(|text| !text.trim().is_empty()),
-        );
-    }
-
-    pub(crate) fn report_failure(&self, session: &str, severity: Severity, message: &str) {
-        self.messages.deliver(session, severity, [message]);
+        for message in messages.iter().filter(|m| !m.text.trim().is_empty()) {
+            self.messages.deliver(session, Level::Info, &message.text);
+        }
     }
 }
 
@@ -120,6 +124,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fallback_is_needed_only_when_every_sink_rejects() {
+        let routes = Routes::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let _rejected = routes.subscribe("s".into(), |_, _| false);
+        assert!(!routes.broadcast("s", Level::Warning, "failed"));
+        let _accepted = routes.subscribe("s".into(), |_, _| true);
+        let _last = routes.subscribe("s".into(), move |level, _| {
+            sender.send(level).unwrap();
+            false
+        });
+        assert!(routes.broadcast("s", Level::Error, "failed"));
+        assert_eq!(receiver.try_recv().unwrap(), Level::Error);
+    }
+
+    #[test]
     fn subscriptions_are_session_scoped_and_removed_independently() {
         let routes = Routes::default();
         let (sender, receiver) = std::sync::mpsc::channel();
@@ -129,7 +148,7 @@ mod tests {
         let second = routes.subscribe("session".into(), |_, _| false);
         assert!(!routes.lock().contains_key("another-session"));
         assert_eq!(routes.lock()["session"].len(), 2);
-        routes.deliver("session", Severity::Info, ["hello"]);
+        routes.deliver("session", Level::Info, "hello");
         assert_eq!(receiver.recv().unwrap(), "hello");
         drop(first);
         assert_eq!(routes.lock()["session"].len(), 1);
@@ -148,7 +167,7 @@ mod tests {
         });
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                routes.deliver("session", Severity::Info, ["hello"]);
+                routes.deliver("session", Level::Info, "hello");
             }))
             .is_err()
         );
@@ -165,12 +184,12 @@ mod tests {
             sender.send(text.to_owned()).is_ok()
         });
         let _other = second.subscribe("same-session".into(), |_, _| true);
-        second.deliver("same-session", Severity::Info, ["other runtime"]);
+        second.deliver("same-session", Level::Info, "other runtime");
         assert_eq!(
             receiver.try_recv(),
             Err(std::sync::mpsc::TryRecvError::Empty)
         );
-        first.deliver("same-session", Severity::Info, ["own runtime"]);
+        first.deliver("same-session", Level::Info, "own runtime");
         assert_eq!(receiver.recv().unwrap(), "own runtime");
     }
 }

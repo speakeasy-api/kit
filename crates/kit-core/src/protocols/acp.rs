@@ -58,6 +58,7 @@ use tracing::Instrument as _;
 
 pub(crate) mod activity;
 mod compaction_projection;
+mod hook_notices;
 #[doc(hidden)]
 pub mod model_switch;
 pub(crate) mod retry_projection;
@@ -1366,6 +1367,7 @@ struct SessionSetup {
 }
 
 struct AttachedSession<C> {
+    hook_notices: hook_notices::HookNotices,
     session_id: agentkit_acp::SessionId,
     config_options: Vec<SessionConfigOption>,
     canonical_transcript: Vec<Item>,
@@ -1380,6 +1382,7 @@ struct PreparedLoad {
 }
 
 struct PreparedFork {
+    hook_notices: hook_notices::HookNotices,
     response: ForkSessionResponse,
     activation: oneshot::Sender<()>,
     creation: crate::session::SessionObserver,
@@ -1395,7 +1398,10 @@ impl PreparedFork {
         let creation = match self.creation.prepare_creation() {
             Ok(creation) => creation,
             Err(error) => {
-                respond(Err(sdk_error(AcpRuntimeError::Loop(error))))?;
+                let error = self
+                    .hook_notices
+                    .attachment_failed(AcpRuntimeError::Loop(error));
+                respond(Err(sdk_error(error)))?;
                 return Ok(None);
             }
         };
@@ -1471,7 +1477,12 @@ impl ResponseInterruptionNoticeObserver {
         self
     }
 
-    fn with_hook_messages(mut self, hooks: Option<&crate::ahp::Hooks>) -> Self {
+    fn with_hook_messages(
+        mut self,
+        hooks: Option<&crate::ahp::Hooks>,
+        notices: hook_notices::HookNotices,
+        notices_supported: bool,
+    ) -> Self {
         let Some(hooks) = hooks else {
             return self;
         };
@@ -1479,23 +1490,49 @@ impl ResponseInterruptionNoticeObserver {
         let message_session = self.session_id.clone();
         self.hook_messages = Some(hooks.subscribe_messages(
             self.session_id.to_string(),
-            move |severity, text| {
-                use crate::ahp::messages::Severity;
-                let severity = match severity {
-                    Severity::Info => NoticeSeverity::Info,
-                    Severity::Warning => NoticeSeverity::Warning,
-                    Severity::Error => NoticeSeverity::Error,
-                };
-                message_client
-                    .notify_session(SessionNotification::new(
-                        message_session.clone(),
-                        SessionUpdate::Notice(Notice::new(severity, text)),
-                    ))
-                    .is_ok()
+            move |level, text| {
+                if level != crate::ahp::messages::Level::Info && !notices_supported {
+                    return false;
+                }
+                notices.deliver(level, text, |level, text| {
+                    notify_hook_message(&message_client, &message_session, level, text)
+                })
             },
         ));
         self
     }
+}
+
+fn notify_hook_message(
+    client: &AcpClientHandle,
+    session: &agentkit_acp::SessionId,
+    level: crate::ahp::messages::Level,
+    text: &str,
+) -> bool {
+    use crate::ahp::messages::{Level, notice_parts};
+
+    let notice = match level {
+        Level::Info => Notice::new(NoticeSeverity::Info, text),
+        Level::Warning | Level::Error => {
+            let (title, description) = notice_parts(text);
+            let severity = if level == Level::Warning {
+                NoticeSeverity::Warning
+            } else {
+                NoticeSeverity::Error
+            };
+            Notice::new(severity, title).description(description).meta(
+                [("kit/hookFailure".to_owned(), serde_json::Value::Bool(true))]
+                    .into_iter()
+                    .collect::<serde_json::Map<_, _>>(),
+            )
+        }
+    };
+    client
+        .notify_session(SessionNotification::new(
+            session.clone(),
+            SessionUpdate::Notice(notice),
+        ))
+        .is_ok()
 }
 
 impl LoopObserver for ResponseInterruptionNoticeObserver {
@@ -2039,6 +2076,7 @@ impl Server {
             )
             .await?;
         Ok(PreparedFork {
+            hook_notices: attached.hook_notices,
             response: ForkSessionResponse::new(attached.session_id)
                 .config_options(Some(attached.config_options)),
             activation: attached.activation,
@@ -2050,9 +2088,24 @@ impl Server {
         self: &Arc<Self>,
         setup: SessionSetup,
         connection: ConnectionTo<Client>,
+        claim: crate::runtime::SessionClaim,
+        forked: Option<ForkSource>,
+        commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
+    ) -> Result<AttachedSession<C>, AcpRuntimeError> {
+        let notices = hook_notices::HookNotices::default();
+        self.prepare_session(setup, connection, claim, forked, commit, notices.clone())
+            .await
+            .map_err(|error| notices.attachment_failed(error))
+    }
+
+    async fn prepare_session<C>(
+        self: &Arc<Self>,
+        setup: SessionSetup,
+        connection: ConnectionTo<Client>,
         mut claim: crate::runtime::SessionClaim,
         forked: Option<ForkSource>,
         commit: impl FnOnce(crate::runtime::SessionClaim) -> Result<C, AcpRuntimeError> + Send,
+        notices: hook_notices::HookNotices,
     ) -> Result<AttachedSession<C>, AcpRuntimeError> {
         let SessionSetup {
             replay_history,
@@ -2127,15 +2180,16 @@ impl Server {
             .bind_session(binding)
             .map_err(|error| record_acp_runtime_failure(&session_id, "session_bind", error))?;
         let binding = SessionBindingGuard::new(Arc::clone(&self.integration), session_id.clone());
+        let notices_supported = self.notices_supported.load(Ordering::Acquire);
         let observer = ResponseInterruptionNoticeObserver::new(
             self.integration.as_ref().clone(),
             client.clone(),
             session_id.clone(),
             activity.clone(),
         )
-        .with_retry_notices(self.notices_supported.load(Ordering::Acquire))
+        .with_retry_notices(notices_supported)
         .with_compaction(self.compaction_updates.load(Ordering::Acquire))
-        .with_hook_messages(runtime.hooks());
+        .with_hook_messages(runtime.hooks(), notices.clone(), notices_supported);
         let context = AcpDriverContext {
             activity: activity.clone(),
             ask_user: self.form_elicitation.load(Ordering::Acquire).then(|| {
@@ -2241,7 +2295,7 @@ impl Server {
         let subagent_updates = subagents
             .as_ref()
             .map(|subagents| subagents.subscribe_updates(subagent_parent.clone(), replay_history));
-        let notices_supported = self.notices_supported.load(Ordering::Acquire);
+        let hook_notices = notices.clone();
         let actor_task = tokio::spawn(async move {
             let _shutdown_bridge = shutdown_bridge;
             let _guard = guard;
@@ -2262,6 +2316,8 @@ impl Server {
                         SessionUpdate::Notice(Notice::new(NoticeSeverity::Warning, notice)),
                     ));
                 }
+                notices
+                    .activate(|level, text| notify_hook_message(&client, &session_id, level, text));
                 let actor = std::pin::pin!(subagents::with_updates(
                     session_actor(actor),
                     {
@@ -2351,6 +2407,7 @@ impl Server {
         };
         drop(actor_task);
         Ok(AttachedSession {
+            hook_notices,
             session_id,
             config_options,
             canonical_transcript: driver.canonical_transcript,
@@ -4507,7 +4564,40 @@ async fn drain_client_messages(
         match message {
             AcpClientMessage::SessionNotification(mut notification) => {
                 separate_follow_up(&mut notification.update, &separate);
-                failed |= connection.send_notification(notification).is_err();
+                // The local client queue can accept an update just before the
+                // SDK connection closes. Retain only redacted hook guidance.
+                let hook = match &notification.update {
+                    SessionUpdate::Notice(notice)
+                        if notice
+                            .meta
+                            .as_ref()
+                            .and_then(|meta| meta.get("kit/hookFailure"))
+                            .and_then(serde_json::Value::as_bool)
+                            == Some(true) =>
+                    {
+                        Some(notice.clone())
+                    }
+                    _ => None,
+                };
+                if connection.send_notification(notification).is_err() {
+                    failed = true;
+                    if let Some(notice) = hook {
+                        use crate::ahp::messages::{Level, fallback};
+                        let level = if notice.severity == NoticeSeverity::Error {
+                            Level::Error
+                        } else {
+                            Level::Warning
+                        };
+                        fallback(
+                            level,
+                            &format!(
+                                "{}\n{}",
+                                notice.title,
+                                notice.description.unwrap_or_default()
+                            ),
+                        );
+                    }
+                }
             }
             AcpClientMessage::Flush { response } => {
                 // A silent follow-up must not affect the next prompt.
@@ -7295,10 +7385,11 @@ pub(super) mod tests {
         let (hooks, backend) = crate::ahp::test_support::hooks(vec![
             crate::ahp::test_support::intercept(&["context.compact.before"]),
         ]);
-        let _observer = observer.with_hook_messages(Some(&hooks));
+        let _observer =
+            observer.with_hook_messages(Some(&hooks), hook_notices::HookNotices::default(), false);
         backend.respond(
             "context.compact.before",
-            json!([{"type": "message", "text": "Compaction hook notice"}]),
+            json!([{"type": "message", "text": "Compaction hook notice\nSecond line"}]),
         );
         hooks
             .compact_before(&session_id.to_string(), &[], true, "summarize", None)
@@ -7313,20 +7404,93 @@ pub(super) mod tests {
             panic!("hook message must use the v1 notice presentation");
         };
         assert_eq!(notice.severity, NoticeSeverity::Info);
-        assert_eq!(notice.title, "Compaction hook notice");
-
-        hooks.report_failure(
-            &session_id.to_string(),
-            crate::ahp::messages::Severity::Warning,
-            "The hook timed out.",
-        );
-        let AcpClientMessage::SessionNotification(notification) = messages.try_recv().unwrap()
-        else {
-            panic!("expected a hook warning");
-        };
-        assert!(matches!(notification.update, SessionUpdate::Notice(notice)
-            if notice.severity == NoticeSeverity::Warning && notice.title == "The hook timed out."));
+        assert_eq!(notice.title, "Compaction hook notice\nSecond line");
+        assert_eq!(notice.description, None);
         assert!(messages.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn v1_startup_hook_failure_waits_for_activation_and_requires_notices_capability() {
+        use crate::ahp::test_support::{UnreachableBackend, hooks_with_backend, observe};
+
+        let root = tempfile::tempdir().unwrap();
+        let integration = AcpIntegration::builder()
+            .name("startup-hook-failure-test")
+            .approval_resolver(AutoDenyResolver)
+            .build()
+            .unwrap();
+        let server = Server::new(
+            Runtime::new(root.path(), "gpt-5.4").unwrap(),
+            integration.clone(),
+            SessionRegistry::new(),
+        );
+        let event = "session.start";
+        for (capabilities, supported) in [
+            (json!({}), false),
+            (json!({"session": null}), false),
+            (json!({"session": {}}), false),
+            (json!({"session": {"notices": null}}), false),
+            (json!({"session": {"notices": {}}}), true),
+        ] {
+            server
+                .initialize(
+                    serde_json::from_value(json!({
+                        "protocolVersion": 1, "clientCapabilities": capabilities,
+                    }))
+                    .unwrap(),
+                )
+                .await;
+            let notices = hook_notices::HookNotices::default();
+            let session_id = agentkit_acp::SessionId::new("v1-startup-hook-failure-test");
+            let (client, mut messages) = AcpClientHandle::channel();
+            let hooks = hooks_with_backend(vec![observe(&[event])], Arc::new(UnreachableBackend));
+            let _observer = ResponseInterruptionNoticeObserver::new(
+                integration.clone(),
+                client.clone(),
+                session_id.clone(),
+                legacy_activity(session_id.clone(), |_| Ok(())),
+            )
+            .with_hook_messages(
+                Some(&hooks),
+                notices.clone(),
+                server.notices_supported.load(Ordering::Acquire),
+            );
+            let adapter = crate::ahp::HookedAdapter::new(
+                CancelAdapter,
+                Some(hooks.clone()),
+                agenthooksprotocol::SessionStartInputTrigger::Startup,
+            )
+            .with_background_session_start(true);
+            let _session = adapter
+                .start_session(SessionConfig::new(session_id.to_string()).without_cache())
+                .await
+                .unwrap();
+            hooks
+                .wait_session_start(&session_id.to_string())
+                .await
+                .unwrap();
+            assert!(messages.try_recv().is_err());
+
+            notices.activate(|level, text| notify_hook_message(&client, &session_id, level, text));
+            if supported {
+                let AcpClientMessage::SessionNotification(notification) =
+                    messages.try_recv().unwrap()
+                else {
+                    panic!("expected hook notification");
+                };
+                assert_eq!(notification.session_id, session_id);
+                let SessionUpdate::Notice(notice) = notification.update else {
+                    panic!("expected hook failure notice");
+                };
+                assert_eq!(notice.severity, NoticeSeverity::Warning);
+                assert!(notice.title.contains(event));
+                let description = notice.description.unwrap();
+                assert!(description.contains("dev.kit.test"));
+                assert!(description.contains("Check the configured command or endpoint"));
+                assert!(!description.contains("private backend detail"));
+            }
+            assert!(messages.try_recv().is_err());
+        }
     }
 
     #[test]
@@ -9774,6 +9938,7 @@ pub(super) mod tests {
             };
             let (activation, mut activated) = oneshot::channel();
             let prepared = PreparedFork {
+                hook_notices: Default::default(),
                 response: ForkSessionResponse::new(id.clone()),
                 activation,
                 creation: opened.observer.clone(),

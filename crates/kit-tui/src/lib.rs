@@ -4667,8 +4667,12 @@ fn notice_update(notice: wire::Notice) -> Option<Update> {
             wire::NoticeSeverity::Warning => "Hook warning",
             _ => "Hook",
         };
-        let text = notice
-            .title
+        let mut text = notice.title;
+        if let Some(detail) = notice.description.filter(|s| !s.is_empty()) {
+            text.push(' ');
+            text.push_str(&detail);
+        }
+        let text = text
             .chars()
             .filter(display_character)
             .map(|c| if matches!(c, '\n' | '\t') { ' ' } else { c })
@@ -6349,17 +6353,15 @@ mod tests {
             "a2a".into(),
         );
         let text = format!("{}Run the setup command.", "explanation ".repeat(30));
-        let notice = wire::Notice::new(
-            wire::NoticeSeverity::Warning,
-            format!("\u{1b}{text}\u{202e}"),
-        )
-        .meta(serde_json::Map::from_iter([(
-            "kit/hook".into(),
-            json!(true),
-        )]));
+        let notice = wire::Notice::new(wire::NoticeSeverity::Warning, "\u{1b}Timed out\u{202e}")
+            .description(text.clone())
+            .meta(serde_json::Map::from_iter([(
+                "kit/hook".into(),
+                json!(true),
+            )]));
         app.apply(super::notice_update(notice).unwrap());
         assert!(
-            matches!(app.blocks.last(), Some(super::app::Block::Notice(note)) if note == &format!("Hook warning: {text}"))
+            matches!(app.blocks.last(), Some(super::app::Block::Notice(note)) if note == &format!("Hook warning: Timed out {text}"))
         );
         assert!(app.live_notices().next().is_none());
     }
