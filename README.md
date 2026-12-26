@@ -137,7 +137,7 @@ USER kit
 
 ```sh
 git clone https://github.com/speakeasy-api/kit && cd kit
-mise install                   # Rust 1.99 with rustfmt and clippy; Python on macOS
+mise install                   # the pinned Rust toolchain with rustfmt and clippy; Python on macOS
 mise run setup:linux           # Debian/Ubuntu only: C/C++, CMake, pkg-config (sudo)
 mise run install               # cargo install into ~/.cargo/bin
 mise run dev -- tui --root .   # cargo run; arguments pass through
