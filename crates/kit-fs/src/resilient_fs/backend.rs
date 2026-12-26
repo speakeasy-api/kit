@@ -252,6 +252,11 @@ pub trait Backend: Send + Sync {
     }
     fn read_link(&self, path: &Path) -> io::Result<PathBuf>;
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf>;
+    /// Can an existing absolute path be resolved without normalizing its parent first?
+    #[doc(hidden)]
+    fn supports_direct_canonicalize(&self) -> bool {
+        false
+    }
     fn create_dir(&self, path: &Path, private: bool) -> io::Result<()>;
     fn remove_file(&self, path: &Path) -> io::Result<()>;
     fn remove_dir(&self, path: &Path) -> io::Result<()>;
@@ -492,6 +497,9 @@ impl Backend for DiskBackend {
     }
     fn canonicalize(&self, path: &Path) -> io::Result<PathBuf> {
         fs::canonicalize(path)
+    }
+    fn supports_direct_canonicalize(&self) -> bool {
+        true
     }
     fn create_dir(&self, path: &Path, private: bool) -> io::Result<()> {
         native::create_dir(path, private)

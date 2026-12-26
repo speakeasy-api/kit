@@ -3699,6 +3699,20 @@ impl Fs {
         }
         self.service.backend.read_link(&p)
     }
+    /// Resolve an existing disk path in one pass when the backend permits it.
+    /// Missing paths can still exist in the overlay, so retry through the normal
+    /// resolver on failure. Keep custom backends' parent checks by default.
+    #[doc(hidden)]
+    pub fn canonicalize_disk_ready(&self, path: &Path) -> io::Result<PathBuf> {
+        if path.is_absolute() && self.service.backend.supports_direct_canonicalize() {
+            let _state = self.state()?;
+            if let Ok(resolved) = self.service.backend.canonicalize(path) {
+                return Ok(resolved);
+            }
+        }
+        self.canonicalize(path)
+    }
+
     pub fn canonicalize<P: AsRef<Path>>(&self, path: P) -> io::Result<PathBuf> {
         let p = self.norm(path.as_ref())?;
         let s = self.state()?;
