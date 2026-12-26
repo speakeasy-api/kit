@@ -1775,14 +1775,12 @@ fn prepare_plugin_server(
 }
 
 fn read_disk_source(path: &Path, required: bool) -> Result<Option<Vec<u8>>, String> {
-    match crate::config_files::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if !required && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!(
-            "could not read MCP config {}: {error}",
-            path.display()
-        )),
-    }
+    let result = if required {
+        crate::config_files::read(path).map(Some)
+    } else {
+        crate::config_files::read_optional(path)
+    };
+    result.map_err(|error| format!("could not read MCP config {}: {error}", path.display()))
 }
 
 async fn read_source(source: &ConfigSource) -> Result<Option<Vec<u8>>, String> {

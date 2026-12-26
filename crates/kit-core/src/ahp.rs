@@ -725,13 +725,10 @@ fn load_registration(root: &Path) -> Option<(Registration, RegistrationOwners)> 
 }
 
 fn read(path: &Path) -> Result<Option<Registration>, String> {
-    match crate::config_files::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-    }
+    crate::config_files::read_optional(path)
+        .map_err(|error| error.to_string())?
+        .map(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+        .transpose()
 }
 
 fn merge(merged: &mut Option<Registration>, next: Registration) {

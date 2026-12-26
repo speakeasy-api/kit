@@ -2891,6 +2891,23 @@ impl Fs {
             .map(|name| self.metadata(dir_norm.join(name)))
             .collect())
     }
+    /// Optional configuration files are often absent. Avoid resolving each
+    /// component from the root again when one secure walk proves the miss.
+    #[cfg(unix)]
+    pub(crate) fn missing_plain_config(&self, path: &Path) -> io::Result<bool> {
+        if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
+            return Ok(false);
+        }
+        {
+            let s = self.state()?;
+            if !s.entries.is_empty() || !s.pending.is_empty() || !s.redirects.is_empty() {
+                return Ok(false);
+            }
+        }
+        Ok(self.service.backend.missing_without_links(path)
+            && self.secure_path_disk(path, false).is_ok())
+    }
+
     pub fn symlink_metadata<P: AsRef<Path>>(&self, path: P) -> io::Result<Metadata> {
         let path = self.norm(path.as_ref())?;
         let s = self.state()?;
