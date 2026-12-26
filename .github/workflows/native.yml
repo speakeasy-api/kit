@@ -19,6 +19,22 @@ jobs:
         run: |
           Get-CimInstance Win32_Processor | Format-List Name,NumberOfLogicalProcessors
           Write-Host "cores=$env:NUMBER_OF_PROCESSORS"
+      - name: Diagnose directory share modes
+        run: |
+          @'
+          import ctypes as c, os, tempfile, pathlib
+          k=c.WinDLL('kernel32',use_last_error=True)
+          k.CreateFileW.restype=c.c_void_p
+          d=pathlib.Path(tempfile.mkdtemp()); a=d/'a'; b=d/'b'
+          for share in [1,3,5,7]:
+              for exist in [False,True]:
+                  a.write_text('hi'); b.unlink(missing_ok=True)
+                  if exist: b.touch()
+                  h=k.CreateFileW(str(d),0x80000000,share,None,3,0x02200000,None)
+                  try: os.replace(a,b); print('rename OK',share,exist)
+                  except Exception as e: print('rename ERROR',share,exist,e)
+                  k.CloseHandle(c.c_void_p(h))
+          '@ | python -
       - name: Install unzip for mise
         run: choco install unzip -y --no-progress
       - uses: jdx/mise-action@v4
@@ -73,6 +89,10 @@ jobs:
                   if p.poll() is None: p.kill()
           if failed: raise SystemExit('ACP probe failed: ' + ', '.join(failed))
           '@ | python -
+      - name: Config roundtrip
+        run: |
+          ./target/debug/kit.exe config set model example
+          ./target/debug/kit.exe config get model
       - name: Native config integration tests
         if: always()
         run: cargo test --locked --test cli config_

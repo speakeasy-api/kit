@@ -340,7 +340,9 @@ impl BackendFile for File {
         File::sync_all(self)
     }
     fn set_permissions(&self, p: Permissions) -> io::Result<()> {
-        File::set_permissions(self, p)
+        let mut own = self.metadata()?.permissions();
+        own.set_readonly(p.readonly());
+        File::set_permissions(self, own).inspect_err(|e| eprintln!("set_permissions {e}"))
     }
 }
 #[derive(Default)]
@@ -1494,7 +1496,7 @@ mod native {
             .read(true)
             .share_mode(1)
             .custom_flags(REPARSE | BACKUP)
-            .open(path)?;
+            .open(path).inspect_err(|e| eprintln!("pin {path:?}: {e}"))?;
         let m = f.metadata()?;
         if !m.is_dir() || m.file_attributes() & REPARSE_ATTRIBUTE != 0 {
             return Err(denied());
@@ -1582,7 +1584,7 @@ mod native {
     pub(super) fn rename(from: &Path, to: &Path) -> io::Result<()> {
         let a = parent(from)?;
         let b = parent(to)?;
-        fs::rename(&a.path, &b.path)
+        fs::rename(&a.path, &b.path).inspect_err(|e| eprintln!("rename {e}"))
     }
     pub(super) fn rename_no_replace(from: &Path, to: &Path) -> io::Result<()> {
         let a = parent(from)?;
