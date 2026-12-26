@@ -18,6 +18,22 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+// A Windows prefix alone is not a directory: C: is drive-relative and a
+// verbatim drive prefix can name the volume device. Keep it in the path,
+// but start filesystem checks at the root separator, including for UNC.
+fn path_walk(path: &Path) -> (PathBuf, std::path::Components<'_>) {
+    let mut parts = path.components();
+    let mut current = PathBuf::new();
+    let mut start = parts.clone();
+    if let Some(Component::Prefix(prefix)) = start.next()
+        && start.next() == Some(Component::RootDir)
+    {
+        current.push(prefix.as_os_str());
+        parts.next();
+    }
+    (current, parts)
+}
+
 fn validate_write_target(regular: bool, linked: bool, readonly: bool) -> io::Result<()> {
     if !regular {
         return Err(error(io::ErrorKind::InvalidInput, "not a regular file"));
@@ -1331,8 +1347,8 @@ impl Fs {
         Ok(())
     }
     fn secure_path(&self, s: &State, path: &Path, final_link: bool) -> io::Result<()> {
-        let mut cur = PathBuf::new();
-        for c in path.components() {
+        let (mut cur, parts) = path_walk(path);
+        for c in parts {
             cur.push(c.as_os_str());
             if final_link && cur == path {
                 break;
@@ -2736,8 +2752,8 @@ impl Fs {
         file.sync_all()
     }
     fn secure_path_disk(&self, path: &Path, final_link: bool) -> io::Result<()> {
-        let mut cur = PathBuf::new();
-        for c in path.components() {
+        let (mut cur, parts) = path_walk(path);
+        for c in parts {
             cur.push(c.as_os_str());
             if final_link && cur == path {
                 break;
@@ -3938,8 +3954,8 @@ impl Fs {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        let mut cur = PathBuf::new();
-        for c in p.components() {
+        let (mut cur, parts) = path_walk(&p);
+        for c in parts {
             cur.push(c.as_os_str());
             match self.metadata(&cur) {
                 Ok(m) if m.is_dir() => {}
