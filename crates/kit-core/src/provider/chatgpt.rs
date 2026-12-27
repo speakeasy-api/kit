@@ -609,6 +609,12 @@ impl OpenAiSubscriptionAdapter {
         purpose: SessionPurpose,
     ) -> Result<(ResponsesSession, Option<Box<PendingModeHint>>), LoopError> {
         let modes = self.execution_modes;
+        let client = super::retry::with_terminal_log(
+            self.responses_client.clone(),
+            session.session_id.to_string(),
+            "openai-subscription",
+            purpose.diagnostic_name(&session),
+        );
         let pending = (purpose == SessionPurpose::Foreground
             && self.reasoning_effort.is_none()
             && config.reasoning_effort.is_none()
@@ -617,11 +623,11 @@ impl OpenAiSubscriptionAdapter {
                 Box::new(PendingModeHint {
                     config: config.clone(),
                     session: session.clone(),
-                    client: self.responses_client.clone(),
+                    client: client.clone(),
                     retry_observer: None,
                 })
             });
-        let adapter = OpenAIResponsesAdapter::with_client(config, self.responses_client.clone());
+        let adapter = OpenAIResponsesAdapter::with_client(config, client);
         let mut inner = ResponsesSession::start(adapter, session).await?;
         inner.allow_replay = purpose == SessionPurpose::Foreground;
         Ok((inner, pending))

@@ -85,6 +85,12 @@ impl Projection {
                 _ => return None,
             }
         };
+        let status = match event {
+            AgentEvent::ProviderRetry(ProviderRetryEvent::Scheduled(retry)) => {
+                retry.upstream.http_status
+            }
+            _ => None,
+        };
         let route = provider(progress.route);
         let delay = progress.completed_backoff_ms;
         let attempts = progress.attempts;
@@ -93,8 +99,9 @@ impl Projection {
                 NoticeSeverity::Info,
                 format!("Retrying {route} in {} ms", progress.next_delay_ms),
                 format!(
-                    "Attempt {attempts}: {}. Total retry delay: {delay} ms.",
-                    reason(progress.category?)
+                    "Attempt {attempts}: {}{}. Total retry delay: {delay} ms.",
+                    reason(progress.category?),
+                    status.map_or_else(String::new, |code| format!(" (HTTP {code})"))
                 ),
             ),
             RetryStatus::Succeeded => (
