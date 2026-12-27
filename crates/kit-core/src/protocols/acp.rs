@@ -3708,6 +3708,7 @@ async fn prompt_step<S: ModelSession>(
     driver: &mut LoopDriver<S>,
     cancellation: &agentkit_core::TurnCancellation,
     allow_follow_up: bool,
+    settle_handoff: bool,
     background: Option<(&TaskManagerHandle, &BackgroundJobs)>,
     progress: &mut PromptSteps,
 ) -> Result<Option<LoopStep>, LoopError> {
@@ -3734,11 +3735,16 @@ async fn prompt_step<S: ModelSession>(
                 return Ok(Some(LoopStep::Finished(result)));
             }
         }
+        // A real step supersedes the provisional result; an empty probe above
+        // must preserve its stop reason and any Persistent reminder.
+        progress.pending = None;
         let Some((tasks, jobs)) = background.filter(|_| allow_follow_up) else {
             return step.map(Some);
         };
         match step {
-            Ok(LoopStep::Finished(result)) if crate::modes::is_handoff(&result) => {
+            Ok(LoopStep::Finished(result))
+                if settle_handoff && crate::modes::is_handoff(&result) =>
+            {
                 progress.pending = Some(result);
                 failed = None;
             }
@@ -3746,10 +3752,7 @@ async fn prompt_step<S: ModelSession>(
             Err(error) if failed.is_none() && progress.assignment.recoverable(&error) => {
                 failed = Some(error);
             }
-            other => {
-                progress.pending = None;
-                return other.map(Some);
-            }
+            other => return other.map(Some),
         }
         match select(
             std::pin::pin!(cancellation.cancelled()),
@@ -3787,6 +3790,7 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
             driver,
             &cancellation,
             follow_up_output.is_some(),
+            true,
             follow_up.map(|(_, tasks, jobs, _)| (tasks, jobs)),
             &mut progress,
         )
@@ -3837,6 +3841,7 @@ async fn drive_domain_until_pause_with_cancellation<S: ModelSession>(
                 if let Some(state) = &mut structured
                     && state.needs_continuation().await?
                 {
+                    progress.pending = Some(result);
                     continue;
                 }
                 if let Some(output) = follow_up_output
@@ -8485,7 +8490,8 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn persistent_protocol_error_requires_a_real_background_result_to_resume() {
-        for detach in [false, true] {
+        for (detach, settle_handoff) in [(false, false), (true, false), (false, true), (true, true)]
+        {
             let entered = Arc::new(AtomicBool::new(false));
             let release = Arc::new(Notify::new());
             let manager =
@@ -8526,6 +8532,7 @@ pub(super) mod tests {
                         &mut driver,
                         &cancellation,
                         true,
+                        settle_handoff,
                         Some((&tasks, &jobs)),
                         &mut progress,
                     )
@@ -8662,12 +8669,12 @@ pub(super) mod tests {
                 None,
                 &activity
             ));
+            jobs.register_foreground_for_test("prior");
+            assert!(futures_util::poll!(&mut prompt).is_pending());
             if cancel {
-                jobs.register_foreground_for_test("prior");
-                assert!(futures_util::poll!(&mut prompt).is_pending());
                 integration.interrupt_session(&id).unwrap();
-                jobs.finish_for_test("prior");
             }
+            jobs.finish_for_test("prior");
             let reason = timeout(Duration::from_secs(2), prompt)
                 .await
                 .unwrap()
@@ -8681,6 +8688,13 @@ pub(super) mod tests {
                 }
             );
         }
+        assert!(
+            driver
+                .snapshot()
+                .transcript
+                .iter()
+                .any(|item| crate::modes::is_marker(item))
+        );
         drain.abort();
     }
 

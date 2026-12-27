@@ -3000,12 +3000,12 @@ where
                 driver,
                 cancellation,
                 options.allow_follow_up,
+                // Structured handoffs settle below so steers can interrupt them.
+                // Protocol-error recovery still needs the background context.
+                options.structured.is_none(),
                 options
                     .delivery
                     .as_deref()
-                    // Structured turns settle below, where steers can interrupt
-                    // the wait even at a Persistent worker handoff.
-                    .filter(|_| options.structured.is_none())
                     .map(|p| (p.tasks, p.background_jobs)),
                 &mut progress,
             ),
@@ -3035,12 +3035,7 @@ where
                 }
                 continue;
             }
-            Ok(Some(step)) => {
-                // prompt_step restores the pending handoff on AwaitingInput.
-                // Any actual synthesis step supersedes that worker result.
-                progress.pending = None;
-                Ok(step)
-            }
+            Ok(Some(step)) => Ok(step),
             Err(error) => Err(error),
         };
         let (terminal, model_boundary) = match &step {
@@ -3142,10 +3137,7 @@ where
             continue;
         }
         if std::mem::take(&mut background_continuation_owed) {
-            if let Ok(LoopStep::Finished(result)) = step
-                && options.allow_follow_up
-                && crate::modes::is_handoff(&result)
-            {
+            if let Ok(LoopStep::Finished(result)) = step {
                 progress.pending = Some(result);
             }
             continue;
@@ -7336,6 +7328,11 @@ mod tests {
 
     #[tokio::test]
     async fn structured_root_prompt_runs_persistent_follow_up() {
+        structured_follow_up(false).await;
+        structured_follow_up(true).await;
+    }
+
+    async fn structured_follow_up(truncated: bool) {
         let integration = AcpIntegration::default();
         let recording = RecordingSink::default();
         let sink = ResponseReplacementSink::new(recording.clone());
@@ -7365,40 +7362,45 @@ mod tests {
             .await
             .unwrap();
         let (mut driver, turns) = test_driver(
-            TestOutcome::PersistentThenError { truncated: false },
+            TestOutcome::PersistentThenError { truncated },
             "structured-persistent",
         )
         .await;
         let tasks = AsyncTaskManager::new();
-        let result = prepare_prompt(
-            TurnContext {
-                session_id: &session_id,
-                integration: &integration,
-                handle: &handle,
-                sink: &sink,
-                activity: &activity,
-            },
-            PromptPreparation {
-                adapter: None,
-                prompt_keys: &keys,
-                runtime: &runtime,
-                skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
-                tasks: &tasks.handle(),
-                background_jobs: &BackgroundJobs::default(),
-                structured_completion: runtime.structured_completion(),
-            },
-            &mut driver,
-            &mut SessionCursorTracker::default(),
-            handle.cancellation_handle().checkpoint(),
-        )
-        .await;
+        let jobs = BackgroundJobs::default();
+        jobs.register_foreground_for_test("prior");
+        let mut prompt = std::pin::pin!(async {
+            prepare_prompt(
+                TurnContext {
+                    session_id: &session_id,
+                    integration: &integration,
+                    handle: &handle,
+                    sink: &sink,
+                    activity: &activity,
+                },
+                PromptPreparation {
+                    adapter: None,
+                    prompt_keys: &keys,
+                    runtime: &runtime,
+                    skill_catalog: &mut skill_catalog::SkillCatalogMonitor::new(&[]).unwrap(),
+                    tasks: &tasks.handle(),
+                    background_jobs: &jobs,
+                    structured_completion: runtime.structured_completion(),
+                },
+                &mut driver,
+                &mut SessionCursorTracker::default(),
+                handle.cancellation_handle().checkpoint(),
+            )
+            .await
+        });
+        assert!(futures_util::poll!(&mut prompt).is_pending());
+        jobs.finish_for_test("prior");
+        let result = prompt.await;
         assert_eq!(turns.load(Ordering::Relaxed), 2);
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("Persistent follow-up failed")
-        );
+        let error = result.unwrap_err().to_string();
+        if !truncated {
+            assert!(error.contains("Persistent follow-up failed"));
+        }
         server.abort();
     }
 
